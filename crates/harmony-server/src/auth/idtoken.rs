@@ -227,14 +227,15 @@ impl IdTokenValidator {
         validation.validate_nbf = false;
         validation.validate_aud = false;
         validation.required_spec_claims.clear();
-        let data = jsonwebtoken::decode::<Claims>(token, &key, &validation).map_err(|err| {
-            match err.kind() {
-                jsonwebtoken::errors::ErrorKind::InvalidSignature
-                | jsonwebtoken::errors::ErrorKind::InvalidAlgorithm => TokenError::Signature,
-                jsonwebtoken::errors::ErrorKind::Json(_) => TokenError::Claim("claims"),
-                _ => TokenError::Malformed(err.to_string()),
-            }
-        })?;
+        let data =
+            jsonwebtoken::decode::<Claims>(token, &key, &validation).map_err(|err| {
+                match err.kind() {
+                    jsonwebtoken::errors::ErrorKind::InvalidSignature
+                    | jsonwebtoken::errors::ErrorKind::InvalidAlgorithm => TokenError::Signature,
+                    jsonwebtoken::errors::ErrorKind::Json(_) => TokenError::Claim("claims"),
+                    _ => TokenError::Malformed(err.to_string()),
+                }
+            })?;
         Ok(data.claims)
     }
 
@@ -248,7 +249,11 @@ impl IdTokenValidator {
             }
             _ => false,
         };
-        if ok { Ok(()) } else { Err(TokenError::Claim("aud")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(TokenError::Claim("aud"))
+        }
     }
 
     fn check_common(&self, claims: &Claims, now: u64) -> Result<(), TokenError> {
@@ -432,9 +437,15 @@ mod tests {
     async fn rejects_wrong_issuer_and_audience() {
         let e = Expect::default();
         let bad = with(claims(), "iss", json!("https://evil.test"));
-        assert_eq!(id_token(&keys::sign(&bad), &e).await.unwrap_err(), TokenError::Claim("iss"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &e).await.unwrap_err(),
+            TokenError::Claim("iss")
+        );
         let bad = with(claims(), "aud", json!("other"));
-        assert_eq!(id_token(&keys::sign(&bad), &e).await.unwrap_err(), TokenError::Claim("aud"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &e).await.unwrap_err(),
+            TokenError::Claim("aud")
+        );
         let bad = with(claims(), "aud", json!([CLIENT, "other"]));
         assert_eq!(
             id_token(&keys::sign(&bad), &e).await.unwrap_err(),
@@ -449,11 +460,20 @@ mod tests {
     async fn rejects_expired_and_future_tokens() {
         let e = Expect::default();
         let bad = with(claims(), "exp", json!(NOW - 31));
-        assert_eq!(id_token(&keys::sign(&bad), &e).await.unwrap_err(), TokenError::Claim("exp"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &e).await.unwrap_err(),
+            TokenError::Claim("exp")
+        );
         let skewed = with(claims(), "exp", json!(NOW - 5));
-        assert!(id_token(&keys::sign(&skewed), &e).await.is_ok(), "within leeway");
+        assert!(
+            id_token(&keys::sign(&skewed), &e).await.is_ok(),
+            "within leeway"
+        );
         let bad = with(claims(), "iat", json!(NOW + 600));
-        assert_eq!(id_token(&keys::sign(&bad), &e).await.unwrap_err(), TokenError::Claim("iat"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &e).await.unwrap_err(),
+            TokenError::Claim("iat")
+        );
         for missing in ["exp", "iat", "sub"] {
             let bad = with(claims(), missing, Value::Null);
             assert!(id_token(&keys::sign(&bad), &e).await.is_err(), "{missing}");
@@ -462,22 +482,40 @@ mod tests {
 
     #[tokio::test]
     async fn checks_nonce() {
-        let want = Expect { nonce: Some("n1"), max_auth_age: None };
+        let want = Expect {
+            nonce: Some("n1"),
+            max_auth_age: None,
+        };
         let bad = with(claims(), "nonce", json!("other"));
-        assert_eq!(id_token(&keys::sign(&bad), &want).await.unwrap_err(), TokenError::Claim("nonce"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &want).await.unwrap_err(),
+            TokenError::Claim("nonce")
+        );
         let bad = with(claims(), "nonce", Value::Null);
-        assert_eq!(id_token(&keys::sign(&bad), &want).await.unwrap_err(), TokenError::Claim("nonce"));
+        assert_eq!(
+            id_token(&keys::sign(&bad), &want).await.unwrap_err(),
+            TokenError::Claim("nonce")
+        );
     }
 
     #[tokio::test]
     async fn checks_auth_time_freshness() {
-        let want = Expect { nonce: None, max_auth_age: Some(120) };
+        let want = Expect {
+            nonce: None,
+            max_auth_age: Some(120),
+        };
         let old = with(claims(), "auth_time", json!(NOW - 121));
-        assert_eq!(id_token(&keys::sign(&old), &want).await.unwrap_err(), TokenError::Claim("auth_time"));
+        assert_eq!(
+            id_token(&keys::sign(&old), &want).await.unwrap_err(),
+            TokenError::Claim("auth_time")
+        );
         let edge = with(claims(), "auth_time", json!(NOW - 120));
         assert!(id_token(&keys::sign(&edge), &want).await.is_ok());
         let missing = with(claims(), "auth_time", Value::Null);
-        assert_eq!(id_token(&keys::sign(&missing), &want).await.unwrap_err(), TokenError::Claim("auth_time"));
+        assert_eq!(
+            id_token(&keys::sign(&missing), &want).await.unwrap_err(),
+            TokenError::Claim("auth_time")
+        );
         let future = with(claims(), "auth_time", json!(NOW + 3600));
         assert!(id_token(&keys::sign(&future), &want).await.is_err());
     }
@@ -486,7 +524,10 @@ mod tests {
     async fn rejects_a_bad_signature() {
         // Signed by key-b but claiming key-a.
         let forged = keys::sign_raw("key-b", Some("key-a"), &claims());
-        assert_eq!(id_token(&forged, &Expect::default()).await.unwrap_err(), TokenError::Signature);
+        assert_eq!(
+            id_token(&forged, &Expect::default()).await.unwrap_err(),
+            TokenError::Signature
+        );
     }
 
     #[tokio::test]
@@ -497,7 +538,10 @@ mod tests {
             &jsonwebtoken::EncodingKey::from_secret(b"secret"),
         )
         .unwrap();
-        assert_eq!(id_token(&hs, &Expect::default()).await.unwrap_err(), TokenError::Algorithm);
+        assert_eq!(
+            id_token(&hs, &Expect::default()).await.unwrap_err(),
+            TokenError::Algorithm
+        );
         let none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.e30.";
         assert!(id_token(none, &Expect::default()).await.is_err());
         assert!(id_token("not a jwt", &Expect::default()).await.is_err());
@@ -513,8 +557,15 @@ mod tests {
         assert_eq!(jwks.hits.load(Ordering::SeqCst), 1, "cached");
 
         let b = keys::sign_with("key-b", &claims(), true);
-        assert_eq!(v.validate_id_token(&b, &e, NOW).await.unwrap_err(), TokenError::UnknownKey);
-        assert_eq!(jwks.hits.load(Ordering::SeqCst), 2, "refetched for the unknown kid");
+        assert_eq!(
+            v.validate_id_token(&b, &e, NOW).await.unwrap_err(),
+            TokenError::UnknownKey
+        );
+        assert_eq!(
+            jwks.hits.load(Ordering::SeqCst),
+            2,
+            "refetched for the unknown kid"
+        );
 
         *jwks.body.lock().unwrap() = keys::jwks(&["key-a", "key-b"]);
         v.validate_id_token(&b, &e, NOW).await.unwrap();
@@ -526,7 +577,11 @@ mod tests {
         let (v, jwks) = validator(Duration::from_secs(3600)).await;
         let b = keys::sign_with("key-b", &claims(), true);
         for _ in 0..5 {
-            assert!(v.validate_id_token(&b, &Expect::default(), NOW).await.is_err());
+            assert!(
+                v.validate_id_token(&b, &Expect::default(), NOW)
+                    .await
+                    .is_err()
+            );
         }
         assert_eq!(jwks.hits.load(Ordering::SeqCst), 1);
     }
@@ -535,14 +590,24 @@ mod tests {
     async fn a_token_without_kid_uses_the_only_key() {
         let (v, _) = validator(Duration::ZERO).await;
         let token = keys::sign_with("key-a", &claims(), false);
-        assert!(v.validate_id_token(&token, &Expect::default(), NOW).await.is_ok());
+        assert!(
+            v.validate_id_token(&token, &Expect::default(), NOW)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn an_unreachable_jwks_is_an_error() {
-        let cache = JwksCache::new("http://127.0.0.1:1/jwks", reqwest::Client::new(), Duration::ZERO);
+        let cache = JwksCache::new(
+            "http://127.0.0.1:1/jwks",
+            reqwest::Client::new(),
+            Duration::ZERO,
+        );
         let v = IdTokenValidator::new(ISS, CLIENT, cache);
-        let err = v.validate_id_token(&keys::sign(&claims()), &Expect::default(), NOW).await;
+        let err = v
+            .validate_id_token(&keys::sign(&claims()), &Expect::default(), NOW)
+            .await;
         assert!(matches!(err, Err(TokenError::Jwks(_))));
     }
 

@@ -27,11 +27,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use harmony_client::login::{Hsat, LoginError, LoopbackLogin, SessionsClient};
 use harmony_core::{fid::Fid, pkce};
 use harmony_server::{
-    AppState, ApiError, Capability, Config, Extension,
-    auth::{
-        ActorLookup, HsatAuthenticator, IdpSettings, SensitiveAction, idtoken,
-        unix_now,
-    },
+    ApiError, AppState, Capability, Config, Extension,
+    auth::{ActorLookup, HsatAuthenticator, IdpSettings, SensitiveAction, idtoken, unix_now},
     gateway::{AuthError, BoxFuture, SessionAuthenticator},
     idp::pocket_id::OidcEndpoints,
     repo::sessions::SessionRepo,
@@ -82,7 +79,11 @@ async fn idp_authorize(
         ),
     );
     inner.requests.push(q.clone());
-    let sep = if q["redirect_uri"].contains('?') { '&' } else { '?' };
+    let sep = if q["redirect_uri"].contains('?') {
+        '&'
+    } else {
+        '?'
+    };
     Redirect::to(&format!(
         "{}{sep}code={code}&state={}",
         q["redirect_uri"], q["state"]
@@ -94,8 +95,15 @@ async fn idp_token(
     headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Result<Json<Value>, StatusCode> {
-    let expected = format!("Basic {}", STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}")));
-    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&expected) {
+    let expected = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+    );
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(&expected)
+    {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let inner = idp.inner.lock().unwrap();
@@ -200,7 +208,9 @@ async fn env() -> Option<Env> {
         "HARMONY_DOMAIN" => Some("example.org".into()),
         "HARMONY_PUBLIC_URL" => Some(url.clone()),
         "HARMONY_WEB_DIR" => Some("/nonexistent/harmony-web".into()),
-        "HARMONY_OIDC_DISCOVERY_URL" => Some(format!("{}/.well-known/openid-configuration", idp.base)),
+        "HARMONY_OIDC_DISCOVERY_URL" => {
+            Some(format!("{}/.well-known/openid-configuration", idp.base))
+        }
         _ => None,
     })
     .unwrap();
@@ -248,7 +258,10 @@ impl Env {
     }
 
     /// Logs in with the real native flow.
-    async fn login(&self, hint: &str) -> Result<(Hsat, harmony_core::auth::SessionRecord), LoginError> {
+    async fn login(
+        &self,
+        hint: &str,
+    ) -> Result<(Hsat, harmony_core::auth::SessionRecord), LoginError> {
         let login = LoopbackLogin::start(&self.url, Some(hint)).await?;
         let authorize = login.authorize_url().to_owned();
         let task = {
@@ -284,7 +297,15 @@ async fn native_login_returns_an_hsat_and_a_pending_session() {
 
     // The IdP saw the home server as a confidential client with PKCE, state
     // and nonce, and the callback is the server's, not the client's.
-    let idp_request = env.idp.inner.lock().unwrap().requests.last().unwrap().clone();
+    let idp_request = env
+        .idp
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .last()
+        .unwrap()
+        .clone();
     assert_eq!(idp_request["client_id"], CLIENT_ID);
     assert_eq!(idp_request["code_challenge_method"], "S256");
     assert_eq!(
@@ -368,7 +389,10 @@ async fn an_identity_without_an_actor_is_denied() {
     let Some(env) = env().await else { return };
     env.set_user("stranger");
     let err = env.login("nobody").await.unwrap_err();
-    assert!(matches!(&err, LoginError::Denied(e) if e == "access_denied"), "{err:?}");
+    assert!(
+        matches!(&err, LoginError::Denied(e) if e == "access_denied"),
+        "{err:?}"
+    );
     env.set_user("alice");
 }
 
@@ -390,7 +414,10 @@ async fn manual_code(env: &Env) -> (String, String, String) {
     assert_eq!(location.status(), 303);
     // server -> IdP -> server callback -> client redirect
     for _ in 0..2 {
-        let next = location.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        let next = location.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
         location = no_follow.get(&next).send().await.unwrap();
     }
     let back = url::Url::parse(location.headers()[header::LOCATION].to_str().unwrap()).unwrap();
@@ -441,7 +468,10 @@ async fn the_token_endpoint_enforces_pkce_and_single_use() {
     let hsat = Hsat::new(body["access_token"].as_str().unwrap());
     assert!(env.sessions(&hsat).list().await.is_ok());
     // Replaying the code is refused and revokes the session it created.
-    assert_eq!(redeem(&env, &code, &verifier, &redirect2).await.status(), 400);
+    assert_eq!(
+        redeem(&env, &code, &verifier, &redirect2).await.status(),
+        400
+    );
     assert!(env.sessions(&hsat).list().await.is_err());
     let _ = redirect;
 }
@@ -483,7 +513,10 @@ async fn authorize_rejects_bad_requests_without_redirecting() {
 #[tokio::test]
 async fn the_callback_rejects_unknown_and_replayed_state() {
     let Some(env) = env().await else { return };
-    let url = format!("{}/.p2/core/v1/auth/oidc/callback?code=x&state=unknown", env.url);
+    let url = format!(
+        "{}/.p2/core/v1/auth/oidc/callback?code=x&state=unknown",
+        env.url
+    );
     assert_eq!(env.http.get(&url).send().await.unwrap().status(), 400);
 }
 
@@ -501,7 +534,10 @@ fn logout_token(env: &Env, claims: &Value) -> String {
 
 async fn post_logout(env: &Env, token: &str) -> reqwest::Response {
     env.http
-        .post(format!("{}/.p2/core/v1/auth/oidc/backchannel-logout", env.url))
+        .post(format!(
+            "{}/.p2/core/v1/auth/oidc/backchannel-logout",
+            env.url
+        ))
         .form(&[("logout_token", token)])
         .send()
         .await
@@ -521,10 +557,14 @@ async fn backchannel_logout_revokes_the_matching_sessions() {
         .unwrap();
 
     // A forged token is refused.
-    let forged = keys::sign_raw("key-b", Some("key-a"), &json!({
-        "iss": env.idp.base, "aud": CLIENT_ID, "iat": unix_now(), "jti": "f",
-        "sid": sid1, "events": { idtoken::BACKCHANNEL_LOGOUT_EVENT: {} }
-    }));
+    let forged = keys::sign_raw(
+        "key-b",
+        Some("key-a"),
+        &json!({
+            "iss": env.idp.base, "aud": CLIENT_ID, "iat": unix_now(), "jti": "f",
+            "sid": sid1, "events": { idtoken::BACKCHANNEL_LOGOUT_EVENT: {} }
+        }),
+    );
     assert_eq!(post_logout(&env, &forged).await.status(), 400);
     assert!(env.sessions(&h1).list().await.is_ok());
 
@@ -532,9 +572,19 @@ async fn backchannel_logout_revokes_the_matching_sessions() {
     let ok = post_logout(&env, &token).await;
     assert_eq!(ok.status(), 200);
     assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
-    assert!(env.sessions(&h1).list().await.is_err(), "session of that sid is gone");
-    assert!(env.sessions(&h2).list().await.is_ok(), "other sessions stay");
-    assert_eq!(post_logout(&env, &token).await.status(), 400, "replay of the jti");
+    assert!(
+        env.sessions(&h1).list().await.is_err(),
+        "session of that sid is gone"
+    );
+    assert!(
+        env.sessions(&h2).list().await.is_ok(),
+        "other sessions stay"
+    );
+    assert_eq!(
+        post_logout(&env, &token).await.status(),
+        400,
+        "replay of the jti"
+    );
 
     // Without a sid, all sessions of the subject end.
     let all = logout_token(&env, &json!({ "sub": "alice" }));
@@ -561,13 +611,24 @@ async fn the_gateway_authenticator_accepts_only_active_sessions() {
     );
     let id: Uuid = session.id.parse().unwrap();
     let far = unix_now() + 3600;
-    assert!(env.repo().consume_initial_allowance(id, "dev1", 5, far).await.unwrap());
+    assert!(
+        env.repo()
+            .consume_initial_allowance(id, "dev1", 5, far)
+            .await
+            .unwrap()
+    );
     let key = auth.authenticate(hsat.expose()).await.unwrap();
     assert_eq!(key.fid.to_string(), "bob@example.org");
     assert_eq!(key.session.to_string(), "dev1");
-    assert_eq!(auth.authenticate("hsat_nope").await, Err(AuthError::Invalid));
+    assert_eq!(
+        auth.authenticate("hsat_nope").await,
+        Err(AuthError::Invalid)
+    );
     env.sessions(&hsat).logout().await.unwrap();
-    assert_eq!(auth.authenticate(hsat.expose()).await, Err(AuthError::Invalid));
+    assert_eq!(
+        auth.authenticate(hsat.expose()).await,
+        Err(AuthError::Invalid)
+    );
 }
 
 fn solution(env: &Env, sub: &str, nonce: &str, auth_age: u64) -> String {
@@ -596,7 +657,9 @@ async fn challenge(env: &Env, hsat: &Hsat) -> String {
     assert_eq!(body["type"], "sensitive_action_required");
     assert_eq!(body["max_auth_age"], 120);
     let nonce = body["nonce"].as_str().unwrap().to_owned();
-    assert!(harmony_core::auth::SensitiveChallenge::nonce_is_valid(&nonce));
+    assert!(harmony_core::auth::SensitiveChallenge::nonce_is_valid(
+        &nonce
+    ));
     nonce
 }
 
@@ -637,8 +700,15 @@ async fn sensitive_actions_need_a_fresh_proof_bound_to_a_nonce() {
     let good = solution(&env, "alice", &nonce, 5);
     let ok = sensitive(&env, &hsat, Some(&good)).await;
     assert_eq!(ok.status(), 200);
-    assert_eq!(ok.json::<Value>().await.unwrap()["actor"], "alice@example.org");
-    assert_eq!(sensitive(&env, &hsat, Some(&good)).await.status(), 403, "single use");
+    assert_eq!(
+        ok.json::<Value>().await.unwrap()["actor"],
+        "alice@example.org"
+    );
+    assert_eq!(
+        sensitive(&env, &hsat, Some(&good)).await.status(),
+        403,
+        "single use"
+    );
 
     // Without an HSAT there is no challenge, only 401.
     let anonymous = env
@@ -648,7 +718,14 @@ async fn sensitive_actions_need_a_fresh_proof_bound_to_a_nonce() {
         .await
         .unwrap();
     assert_eq!(anonymous.status(), 401);
-    assert!(anonymous.json::<Value>().await.unwrap().get("nonce").is_none());
+    assert!(
+        anonymous
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("nonce")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -659,11 +736,12 @@ async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
     let api = env.sessions(&hsat);
     assert!(api.list().await.is_ok());
     let id: Uuid = session.id.parse().unwrap();
-    assert!(env
-        .repo()
-        .consume_initial_allowance(id, "dev9", 9, unix_now() + 3600)
-        .await
-        .unwrap());
+    assert!(
+        env.repo()
+            .consume_initial_allowance(id, "dev9", 9, unix_now() + 3600)
+            .await
+            .unwrap()
+    );
     let auth = HsatAuthenticator::new(env.pool.clone(), Arc::clone(&env.state.auth));
     assert!(auth.authenticate(hsat.expose()).await.is_ok());
 
@@ -674,8 +752,14 @@ async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
         api.list().await,
         Err(LoginError::Server { status: 401, .. })
     ));
-    assert_eq!(auth.authenticate(hsat.expose()).await, Err(AuthError::Invalid));
+    assert_eq!(
+        auth.authenticate(hsat.expose()).await,
+        Err(AuthError::Invalid)
+    );
     let denied = env.login("after").await.unwrap_err();
-    assert!(matches!(&denied, LoginError::Denied(e) if e == "access_denied"), "{denied:?}");
+    assert!(
+        matches!(&denied, LoginError::Denied(e) if e == "access_denied"),
+        "{denied:?}"
+    );
     env.actors.deactivated.lock().unwrap().clear();
 }

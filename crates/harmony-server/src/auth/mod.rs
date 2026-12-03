@@ -23,8 +23,8 @@
 //!   issuance route calls it, and then [`announce_new_session`].
 
 mod extract;
-mod issuance;
 pub mod idtoken;
+mod issuance;
 pub mod oidc;
 pub mod redirect;
 
@@ -143,7 +143,10 @@ impl AuthRuntime {
     /// Installs the actor lookup, replacing the previous one. `AppState::new`
     /// installs [`ScimActorLookup`]; tests may substitute a fake.
     pub fn set_actor_lookup(&self, lookup: Arc<dyn ActorLookup>) {
-        *self.actors.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
+        *self
+            .actors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
     }
 
     /// Fixes the `IdP` settings instead of discovering them (tests, and
@@ -376,7 +379,10 @@ mod tests {
 
     #[test]
     fn external_id_for_bundled_pocket_id_is_the_bare_sub() {
-        assert_eq!(external_id("https://id.example.org", "abc-123", true), "abc-123");
+        assert_eq!(
+            external_id("https://id.example.org", "abc-123", true),
+            "abc-123"
+        );
     }
 
     #[test]

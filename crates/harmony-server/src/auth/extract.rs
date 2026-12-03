@@ -41,7 +41,8 @@ impl FromRequestParts<AppState> for AuthSession {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let unauthorized = || ApiError::new(ErrorCode::Unauthorized).detail("invalid session token");
+        let unauthorized =
+            || ApiError::new(ErrorCode::Unauthorized).detail("invalid session token");
         let token = bearer(&parts.headers).ok_or_else(unauthorized)?;
         let session = SessionRepo::new(state.pool.clone())
             .authenticate(&hash_secret(token))
@@ -154,9 +155,9 @@ impl SensitiveRejection {
     /// The same answer as an [`ApiError`], for callers that return one.
     pub(crate) fn into_api_error(self) -> ApiError {
         match self {
-            Self::Challenge(challenge) => ApiError::json_challenge(
-                serde_json::to_value(challenge).unwrap_or_default(),
-            ),
+            Self::Challenge(challenge) => {
+                ApiError::json_challenge(serde_json::to_value(challenge).unwrap_or_default())
+            }
             Self::Api(err) => err,
         }
     }

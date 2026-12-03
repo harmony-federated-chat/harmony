@@ -56,8 +56,8 @@ impl PendingLogin {
         }
         let verifier = pkce::verifier_from_random(&random_b64(32));
         let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_b64(24));
-        let mut url =
-            Url::parse(&format!("{base}{AUTHORIZE_PATH}")).map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
+        let mut url = Url::parse(&format!("{base}{AUTHORIZE_PATH}"))
+            .map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
         {
             let mut query = url.query_pairs_mut();
             query
@@ -174,7 +174,11 @@ mod tests {
     }
 
     fn query(url: &str) -> HashMap<String, String> {
-        Url::parse(url).unwrap().query_pairs().into_owned().collect()
+        Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
     }
 
     #[test]
@@ -209,7 +213,10 @@ mod tests {
             login.parse_callback("code=abc&state=other"),
             Err(LoginError::Callback(_))
         ));
-        assert!(matches!(login.parse_callback("code=abc"), Err(LoginError::Callback(_))));
+        assert!(matches!(
+            login.parse_callback("code=abc"),
+            Err(LoginError::Callback(_))
+        ));
         assert!(login.matches_state(&ok));
         assert!(!login.matches_state("state=other"));
     }
@@ -218,9 +225,14 @@ mod tests {
     fn callback_errors_are_reported_as_denied() {
         let login = pending();
         let err = format!("error=access_denied&state={}", login.state);
-        assert!(matches!(login.parse_callback(&err), Err(LoginError::Denied(e)) if e == "access_denied"));
+        assert!(
+            matches!(login.parse_callback(&err), Err(LoginError::Denied(e)) if e == "access_denied")
+        );
         let none = format!("state={}", login.state);
-        assert!(matches!(login.parse_callback(&none), Err(LoginError::Callback(_))));
+        assert!(matches!(
+            login.parse_callback(&none),
+            Err(LoginError::Callback(_))
+        ));
     }
 
     #[test]
@@ -229,6 +241,13 @@ mod tests {
         assert!(PendingLogin::new("not a url", "http://127.0.0.1:5000/callback", None).is_err());
         assert!(PendingLogin::new("https://x.test", "nope", None).is_err());
         let long = "x".repeat(129);
-        assert!(PendingLogin::new("https://x.test", "http://127.0.0.1:5000/callback", Some(&long)).is_err());
+        assert!(
+            PendingLogin::new(
+                "https://x.test",
+                "http://127.0.0.1:5000/callback",
+                Some(&long)
+            )
+            .is_err()
+        );
     }
 }

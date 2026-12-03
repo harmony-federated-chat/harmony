@@ -4,9 +4,7 @@
 //! Session records, codes and challenges against a real database. Runs only
 //! when `HARMONY_TEST_DATABASE_URL` points at a disposable Postgres.
 
-use harmony_server::repo::sessions::{
-    CodeOutcome, LoginAttempt, NewCode, NewSession, SessionRepo,
-};
+use harmony_server::repo::sessions::{CodeOutcome, LoginAttempt, NewCode, NewSession, SessionRepo};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -81,7 +79,10 @@ async fn login_attempt_is_single_use() {
     repo.create_login_attempt(&state, &attempt(), 600)
         .await
         .unwrap();
-    assert_eq!(repo.take_login_attempt(&state).await.unwrap(), Some(attempt()));
+    assert_eq!(
+        repo.take_login_attempt(&state).await.unwrap(),
+        Some(attempt())
+    );
     assert_eq!(repo.take_login_attempt(&state).await.unwrap(), None);
 }
 
@@ -129,7 +130,12 @@ async fn the_token_is_set_once_and_pending_sessions_have_no_cert() {
     assert_eq!(record.id_cert_serial, None);
     assert!(!record.initial_id_cert_issued);
     assert_eq!(record.client_hint.as_deref(), Some("Laptop"));
-    assert!(repo.set_token(id, &uniq().into_bytes()).await.unwrap().is_none());
+    assert!(
+        repo.set_token(id, &uniq().into_bytes())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let session = repo.authenticate(&first).await.unwrap().unwrap();
     assert_eq!(session.actor_fid, fid);
     assert_eq!(session.scopes, ["openid", "p2:core:fid:manage"]);
@@ -155,8 +161,17 @@ async fn initial_allowance_is_consumed_once_and_binds_the_cert() {
     let fid = format!("a{}@example.org", uniq());
     let (id, token) = active(&repo, &fid, "sub", None).await;
     let far = 4_000_000_000;
-    assert!(repo.consume_initial_allowance(id, "s1", 7, far).await.unwrap());
-    assert!(!repo.consume_initial_allowance(id, "s2", 8, far).await.unwrap());
+    assert!(
+        repo.consume_initial_allowance(id, "s1", 7, far)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .consume_initial_allowance(id, "s2", 8, far)
+            .await
+            .unwrap()
+    );
     let listed = repo.list(&fid, id).await.unwrap();
     assert_eq!(listed[0].session_id.as_deref(), Some("s1"));
     assert_eq!(listed[0].id_cert_serial, Some(7));
@@ -171,7 +186,11 @@ async fn an_expired_cert_ends_the_session() {
     let repo = SessionRepo::new(pool);
     let fid = format!("a{}@example.org", uniq());
     let (id, token) = active(&repo, &fid, "sub", None).await;
-    assert!(repo.consume_initial_allowance(id, "s1", 7, 1000).await.unwrap());
+    assert!(
+        repo.consume_initial_allowance(id, "s1", 7, 1000)
+            .await
+            .unwrap()
+    );
     assert!(repo.authenticate(&token).await.unwrap().is_none());
     assert_eq!(repo.list(&fid, id).await.unwrap().len(), 0);
 }
@@ -208,7 +227,10 @@ async fn revoking_is_scoped_to_the_actor_and_invalidates_the_token() {
     let (b1, tb) = active(&repo, &bob, "sb", None).await;
     assert!(repo.revoke(&bob, a1).await.unwrap().is_none(), "not Bob's");
     assert!(repo.revoke(&alice, a1).await.unwrap().is_some());
-    assert!(repo.revoke(&alice, a1).await.unwrap().is_none(), "already revoked");
+    assert!(
+        repo.revoke(&alice, a1).await.unwrap().is_none(),
+        "already revoked"
+    );
     assert!(repo.authenticate(&t1).await.unwrap().is_none());
     assert!(repo.authenticate(&t2).await.unwrap().is_some());
     let gone = repo.revoke_all(&alice, Some(a2)).await.unwrap();
@@ -275,7 +297,20 @@ async fn logout_token_ids_are_remembered() {
     let Some(pool) = pool().await else { return };
     let repo = SessionRepo::new(pool);
     let jti = uniq();
-    assert!(repo.remember_jti("https://idp.test", &jti, 300).await.unwrap());
-    assert!(!repo.remember_jti("https://idp.test", &jti, 300).await.unwrap());
-    assert!(repo.remember_jti("https://other.test", &jti, 300).await.unwrap());
+    assert!(
+        repo.remember_jti("https://idp.test", &jti, 300)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .remember_jti("https://idp.test", &jti, 300)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.remember_jti("https://other.test", &jti, 300)
+            .await
+            .unwrap()
+    );
 }

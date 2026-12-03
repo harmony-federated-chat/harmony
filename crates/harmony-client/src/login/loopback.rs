@@ -86,7 +86,12 @@ impl LoopbackLogin {
                 continue;
             };
             if !self.pending.matches_state(query) {
-                respond(&mut stream, "400 Bad Request", "This request does not belong to the login.").await;
+                respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "This request does not belong to the login.",
+                )
+                .await;
                 continue;
             }
             match self.pending.parse_callback(query) {
@@ -100,7 +105,12 @@ impl LoopbackLogin {
                     break code;
                 }
                 Err(err) => {
-                    respond(&mut stream, "200 OK", "Login was not completed. You can close this window.").await;
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        "Login was not completed. You can close this window.",
+                    )
+                    .await;
                     return Err(err);
                 }
             }
@@ -123,16 +133,16 @@ async fn read_target(stream: &mut TcpStream) -> Option<String> {
         }
         Some(())
     };
-    tokio::time::timeout(REQUEST_READ_TIMEOUT, read).await.ok()??;
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, read)
+        .await
+        .ok()??;
     let line = std::str::from_utf8(&buf).ok()?.lines().next()?;
     let mut parts = line.split(' ');
     (parts.next()? == "GET").then(|| parts.next().map(str::to_owned))?
 }
 
 async fn respond(stream: &mut TcpStream, status: &str, text: &str) {
-    let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Harmony</title><p>{text}</p>"
-    );
+    let body = format!("<!doctype html><meta charset=utf-8><title>Harmony</title><p>{text}</p>");
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -169,14 +179,23 @@ mod tests {
         let a = LoopbackLogin::start("https://x.test", None).await.unwrap();
         let b = LoopbackLogin::start("https://x.test", None).await.unwrap();
         let url = Url::parse(a.authorize_url()).unwrap();
-        let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1;
-        assert_eq!(redirect, format!("http://127.0.0.1:{}/callback", port_of(&a)));
+        let redirect = url
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1;
+        assert_eq!(
+            redirect,
+            format!("http://127.0.0.1:{}/callback", port_of(&a))
+        );
         assert_ne!(port_of(&a), port_of(&b));
     }
 
     #[tokio::test]
     async fn strays_are_ignored_and_the_right_callback_ends_the_wait() {
-        let login = LoopbackLogin::start("http://127.0.0.1:1", None).await.unwrap();
+        let login = LoopbackLogin::start("http://127.0.0.1:1", None)
+            .await
+            .unwrap();
         let port = port_of(&login);
         let state = login.pending.state.clone();
         let task = tokio::spawn(async move {
@@ -185,10 +204,20 @@ mod tests {
                 .await
         });
         assert!(hit("", "/other", port).await.contains("404"));
-        assert!(hit("", "/callback?code=x&state=wrong", port).await.contains("400"));
-        assert!(hit("", &format!("/callback?error=access_denied&state={state}"), port)
+        assert!(
+            hit("", "/callback?code=x&state=wrong", port)
+                .await
+                .contains("400")
+        );
+        assert!(
+            hit(
+                "",
+                &format!("/callback?error=access_denied&state={state}"),
+                port
+            )
             .await
-            .contains("200"));
+            .contains("200")
+        );
         let result = task.await.unwrap();
         assert!(matches!(result, Err(LoginError::Denied(e)) if e == "access_denied"));
     }

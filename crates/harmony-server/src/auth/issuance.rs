@@ -43,19 +43,24 @@ impl SessionIssuance {
     }
 
     async fn session(&self, headers: &HeaderMap) -> Result<AuthenticatedSession, ApiError> {
-        let token = bearer(headers)
-            .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized).detail("invalid session token"))?;
+        let token = bearer(headers).ok_or_else(|| {
+            ApiError::new(ErrorCode::Unauthorized).detail("invalid session token")
+        })?;
         let session = SessionRepo::new(self.pool.clone())
             .authenticate(&hash_secret(token))
             .await?
-            .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized).detail("invalid session token"))?;
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::Unauthorized).detail("invalid session token")
+            })?;
         self.auth.ensure_active(&session.actor_fid).await?;
         Ok(session)
     }
 }
 
 fn parse<T: std::str::FromStr>(value: &str) -> Result<T, ApiError> {
-    value.parse().map_err(|_| ApiError::new(ErrorCode::Internal))
+    value
+        .parse()
+        .map_err(|_| ApiError::new(ErrorCode::Internal))
 }
 
 impl IssuanceAuthorizer for SessionIssuance {
@@ -135,4 +140,3 @@ impl IssuanceAuthorizer for SessionIssuance {
         })
     }
 }
-

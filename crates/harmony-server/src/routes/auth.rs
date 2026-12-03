@@ -60,7 +60,8 @@ pub fn register(capabilities: &mut Capabilities) {
 
 /// Relative to the core base path.
 fn relative(full: &str) -> &str {
-    full.strip_prefix(CORE_BASE_PATH).expect("path is below core")
+    full.strip_prefix(CORE_BASE_PATH)
+        .expect("path is below core")
 }
 
 pub fn routes() -> Router<AppState> {
@@ -68,7 +69,10 @@ pub fn routes() -> Router<AppState> {
         .route(AUTHORIZE, get(authorize))
         .route(relative(OIDC_CALLBACK_PATH), get(callback))
         .route(TOKEN, post(token))
-        .route(relative(OIDC_BACKCHANNEL_LOGOUT_PATH), post(backchannel_logout))
+        .route(
+            relative(OIDC_BACKCHANNEL_LOGOUT_PATH),
+            post(backchannel_logout),
+        )
         .route(LOGOUT, post(logout))
         .route(SESSIONS, get(list_sessions).delete(revoke_all))
         .route("/sessions/{id}", delete(revoke_one))
@@ -138,9 +142,16 @@ async fn authorize(
         bad("code_challenge", "must be a 43 character S256 challenge");
     }
     if params.code_challenge_method.as_deref() != Some(pkce::METHOD_S256) {
-        bad("code_challenge_method", "must be `S256`; `plain` is not allowed");
+        bad(
+            "code_challenge_method",
+            "must be `S256`; `plain` is not allowed",
+        );
     }
-    if params.state.as_ref().is_some_and(|s| s.len() > MAX_CLIENT_STATE) {
+    if params
+        .state
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_CLIENT_STATE)
+    {
         bad("state", "too long");
     }
     if params
@@ -213,7 +224,8 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
     let invalid = || {
-        ApiError::new(ErrorCode::BadRequest).detail("this login is unknown or has expired, start again")
+        ApiError::new(ErrorCode::BadRequest)
+            .detail("this login is unknown or has expired, start again")
     };
     let idp_state = params.state.ok_or_else(invalid)?;
     let repo = SessionRepo::new(state.pool.clone());
@@ -260,11 +272,10 @@ async fn callback(
         return Ok(deny("temporarily_unavailable"));
     };
     let sub = login.claims.sub.as_deref().unwrap_or_default();
-    let bundled = state
-        .config
-        .pocket_id
-        .as_ref()
-        .is_some_and(|p| p.public_url.trim_end_matches('/') == oidc.issuer().trim_end_matches('/'));
+    let bundled =
+        state.config.pocket_id.as_ref().is_some_and(|p| {
+            p.public_url.trim_end_matches('/') == oidc.issuer().trim_end_matches('/')
+        });
     let external = external_id(&login.claims.iss, sub, bundled);
     let Some(fid) = actors.find_by_external_id(&external).await? else {
         tracing::info!("login of an identity without an actor");
@@ -357,7 +368,9 @@ async fn backchannel_logout(
     ApiForm(params): ApiForm<LogoutParams>,
 ) -> Result<Response, ApiError> {
     let bad = |why: &str| ApiError::new(ErrorCode::BadRequest).detail(why.to_owned());
-    let token = params.logout_token.ok_or_else(|| bad("logout_token is required"))?;
+    let token = params
+        .logout_token
+        .ok_or_else(|| bad("logout_token is required"))?;
     let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let claims = oidc
         .validator()

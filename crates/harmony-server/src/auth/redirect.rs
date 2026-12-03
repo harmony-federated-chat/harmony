@@ -68,7 +68,12 @@ pub fn validate(uri: &str, public_url: &str) -> Result<RedirectKind, RedirectErr
     // Comparing the text too keeps odd spellings (`127.1`, `0x7f.1`, default
     // ports, dot segments) out, because `url` normalises them.
     let canonical = url.as_str() == uri;
-    if url.scheme() == "http" && loopback_host && port_ok && url.path() == LOOPBACK_CALLBACK_PATH && canonical {
+    if url.scheme() == "http"
+        && loopback_host
+        && port_ok
+        && url.path() == LOOPBACK_CALLBACK_PATH
+        && canonical
+    {
         Ok(RedirectKind::Loopback)
     } else {
         Err(RedirectError::NotAllowed)
@@ -88,7 +93,10 @@ mod tests {
             Ok(RedirectKind::Web)
         );
         assert_eq!(
-            validate("https://chat.example.org/auth/callback", "https://chat.example.org/"),
+            validate(
+                "https://chat.example.org/auth/callback",
+                "https://chat.example.org/"
+            ),
             Ok(RedirectKind::Web)
         );
     }
@@ -140,7 +148,11 @@ mod tests {
             "https://user@chat.example.org/auth/callback",
             "http://u:p@127.0.0.1:5000/callback",
         ] {
-            assert_eq!(validate(uri, PUBLIC), Err(RedirectError::Forbidden), "{uri}");
+            assert_eq!(
+                validate(uri, PUBLIC),
+                Err(RedirectError::Forbidden),
+                "{uri}"
+            );
         }
         assert_eq!(validate("not a url", PUBLIC), Err(RedirectError::Invalid));
     }
