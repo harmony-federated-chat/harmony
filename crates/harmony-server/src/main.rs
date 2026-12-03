@@ -3,11 +3,16 @@
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
+use harmony_server::idp::pocket_id;
 use tokio::{net::TcpListener, signal};
 
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_WEB_DIR: &str = "/usr/share/harmony/web";
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for Pocket ID to come up.
+const IDP_TIMEOUT: Duration = Duration::from_secs(300);
+/// Harmony as the other containers of the compose stack reach it.
+const DEFAULT_INTERNAL_URL: &str = "http://harmony:8080";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -36,6 +41,8 @@ async fn run(listen: &str) -> Result<(), String> {
         .await
         .map_err(|err| format!("migrations: {err}"))?;
 
+    start_idp_bootstrap(&pool);
+
     let web_dir =
         PathBuf::from(env::var("HARMONY_WEB_DIR").unwrap_or_else(|_| DEFAULT_WEB_DIR.to_owned()));
     let web_dir = if web_dir.join("index.html").is_file() {
@@ -60,6 +67,57 @@ async fn run(listen: &str) -> Result<(), String> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|err| err.to_string())
+}
+
+/// Starts the Pocket ID setup in the background, so the server serves requests
+/// while the identity provider is still starting. Skipped without
+/// `HARMONY_POCKET_ID_URL`.
+fn start_idp_bootstrap(pool: &sqlx::PgPool) {
+    let Ok(internal_url) = env::var("HARMONY_POCKET_ID_URL") else {
+        eprintln!("HARMONY_POCKET_ID_URL is not set; skipping identity provider setup");
+        return;
+    };
+    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    let Some(api_key) = var("HARMONY_POCKET_ID_API_KEY") else {
+        eprintln!("error: HARMONY_POCKET_ID_API_KEY is not set; skipping identity provider setup");
+        return;
+    };
+    let harmony_url = var("HARMONY_PUBLIC_URL").unwrap_or_else(|| {
+        format!(
+            "http://{}",
+            var("HARMONY_DOMAIN").unwrap_or_else(|| "localhost".to_owned())
+        )
+    });
+    let config = pocket_id::Config {
+        public_url: var("HARMONY_POCKET_ID_PUBLIC_URL").unwrap_or_else(|| internal_url.clone()),
+        internal_url,
+        api_key,
+        harmony_url,
+        harmony_internal_url: var("HARMONY_INTERNAL_URL")
+            .unwrap_or_else(|| DEFAULT_INTERNAL_URL.to_owned()),
+        admin_email: var("ADMIN_EMAIL"),
+    };
+    let store = pocket_id::PgStore(pool.clone());
+    tokio::spawn(async move {
+        match pocket_id::bootstrap_with_retry(&config, &store, IDP_TIMEOUT).await {
+            Ok(report) => {
+                if let Some(link) = report.admin_link {
+                    eprintln!(
+                        "ADMIN SETUP: open {link} to register a passkey for the administrator (shown once)"
+                    );
+                }
+                eprintln!(
+                    "identity provider setup done ({})",
+                    if report.changed {
+                        "configured"
+                    } else {
+                        "already up to date"
+                    }
+                );
+            }
+            Err(err) => eprintln!("error: identity provider setup failed: {err}"),
+        }
+    });
 }
 
 /// Resolves on ctrl-c or SIGTERM.
