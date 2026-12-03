@@ -12,12 +12,10 @@
 
 ## Licensing
 
-Every source file starts with an SPDX header:
-
-```
-SPDX-FileCopyrightText: 2026 Harmony contributors
-SPDX-License-Identifier: <Apache-2.0 OR MIT, or AGPL-3.0-or-later for harmony-server>
-```
+Every source file starts with an SPDX copyright line (`2026 Harmony contributors`)
+and a licence identifier: `Apache-2.0 OR MIT` for the libraries and the web
+client, `AGPL-3.0-or-later` for `harmony-server`. Copy the header from a
+neighbouring file.
 
 Files that cannot carry a header are listed in `REUSE.toml`. Do not copy code
 from projects under an incompatible licence.
