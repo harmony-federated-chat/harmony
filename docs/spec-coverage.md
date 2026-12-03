@@ -36,6 +36,10 @@ Conformance status against polyproto core v1.0-beta.16.
 | §9.6 ID-Cert caching | Partial (verification side; cache/TTL/retry logic pending) | `crates/harmony-core/src/message/` |
 | §9.7.1 Cache validity | Implemented (server signs cache info) | `crates/harmony-core/src/message/` (unit tests) |
 | §9.7.2 Point-in-time cache validity | Implemented | `crates/harmony-server/tests/idcert.rs` |
+| §6.1 Witnessed authorization code flow | Implemented | `crates/harmony-server/tests/oidc_login.rs`, `scripts/smoke.sh` |
+| §6.4 Sessions and HSATs | Implemented (no opcode 4 on revocation) | `crates/harmony-server/tests/sessions_repo.rs`, `oidc_login.rs` |
+| §6.6 Sensitive actions | Partial (server side; client IdP step-up not built) | `crates/harmony-server/tests/oidc_login.rs` |
+| OIDC Back-Channel Logout | Implemented (fake IdP only) | `crates/harmony-server/tests/oidc_login.rs` |
 | §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was

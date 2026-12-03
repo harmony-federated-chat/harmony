@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: harmony-chat extension at `/.p2/harmony-chat/v0` (communities, channels, roles, members,
   invites, DMs, encrypted message storage, attachments, MLS delivery service, vault, reports) with
   `HARMONY_CHAT_*` and `HARMONY_ALLOW_INVITE_SIGNUPS` settings.
+- Server: witnessed OIDC login for public clients (PKCE S256, loopback and web redirects), HSATs
+  with hashed storage and session records, session listing and revocation, OIDC Back-Channel
+  Logout, sensitive-action challenges, session-based ID-Cert issuance, and HSAT authentication for
+  the gateway and chat. Deactivated actors cannot log in and lose their sessions.
+- Client: `harmony-client::login` with `LoopbackLogin`, `PendingLogin` and `SessionsClient`.
+- Smoke test: scripted login through Pocket ID.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
