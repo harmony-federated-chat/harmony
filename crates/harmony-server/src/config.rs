@@ -10,6 +10,8 @@ use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
+use crate::gateway::GatewayConfig;
+
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_DOMAIN: &str = "localhost";
 const DEFAULT_WEB_DIR: &str = "/usr/share/harmony/web";
@@ -74,6 +76,8 @@ pub struct Config {
     pub database_connect_timeout: Duration,
     /// Size of the database connection pool.
     pub database_max_connections: u32,
+    /// Gateway (WebSocket) behaviour.
+    pub gateway: GatewayConfig,
 }
 
 /// All problems found while loading the configuration.
@@ -105,6 +109,9 @@ struct FileConfig {
     request_timeout_secs: Option<u64>,
     database_connect_timeout_secs: Option<u64>,
     database_max_connections: Option<u32>,
+    gateway_heartbeat_interval_secs: Option<u64>,
+    gateway_resume_window_secs: Option<u64>,
+    gateway_replay_buffer_events: Option<u64>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -312,6 +319,29 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             u64::from(DEFAULT_DATABASE_MAX_CONNECTIONS),
         );
 
+        let defaults = GatewayConfig::default();
+        let heartbeat_secs = self.number(
+            "HARMONY_GATEWAY_HEARTBEAT_INTERVAL_SECS",
+            self.file.gateway_heartbeat_interval_secs,
+            defaults.heartbeat_interval.as_secs(),
+        );
+        let resume_secs = self.number(
+            "HARMONY_GATEWAY_RESUME_WINDOW_SECS",
+            self.file.gateway_resume_window_secs,
+            defaults.resume_window.as_secs(),
+        );
+        let replay_events = self.number(
+            "HARMONY_GATEWAY_REPLAY_BUFFER_EVENTS",
+            self.file.gateway_replay_buffer_events,
+            defaults.replay_buffer_events as u64,
+        );
+        let gateway = GatewayConfig {
+            heartbeat_interval: Duration::from_secs(heartbeat_secs),
+            resume_window: Duration::from_secs(resume_secs),
+            replay_buffer_events: usize::try_from(replay_events).unwrap_or(usize::MAX),
+            ..defaults
+        };
+
         Config {
             listen,
             domain,
@@ -325,6 +355,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             request_timeout: Duration::from_secs(request_timeout_secs),
             database_connect_timeout: Duration::from_secs(connect_timeout_secs),
             database_max_connections: u32::try_from(max_connections).unwrap_or(u32::MAX),
+            gateway,
         }
     }
 }

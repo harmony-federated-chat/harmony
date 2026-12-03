@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Extension points of the gateway: who a token belongs to, and which service
+//! channels a session may use.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+
+use harmony_core::fid::Fid;
+use harmony_core::gateway::ChannelAction;
+use harmony_core::session_id::SessionId;
+
+/// A boxed future, so the gateway traits stay usable as trait objects.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An authenticated session: the actor and the session of its ID-Cert
+/// (core §6.4, §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionKey {
+    /// The actor.
+    pub fid: Fid,
+    /// The session of the actor.
+    pub session: SessionId,
+}
+
+impl SessionKey {
+    /// A key for `fid` and `session`.
+    #[must_use]
+    pub const fn new(fid: Fid, session: SessionId) -> Self {
+        Self { fid, session }
+    }
+}
+
+/// Why a token was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    /// The token is unknown, expired, revoked or of the wrong kind.
+    Invalid,
+    /// The token could not be checked, for example because the database is down.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid token"),
+            Self::Unavailable(why) => write!(f, "authentication unavailable: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// Turns the token of an Identify or Resume payload into a session.
+///
+/// The real implementation validates home server and foreign server access
+/// tokens (core §6.4). Tests use a fake.
+pub trait SessionAuthenticator: Send + Sync + 'static {
+    /// Looks up the session a token identifies.
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>>;
+}
+
+/// Rejects every token, until a real authenticator is plugged in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RejectAll;
+
+impl SessionAuthenticator for RejectAll {
+    fn authenticate<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        Box::pin(async { Err(AuthError::Invalid) })
+    }
+}
+
+/// Decides whether a session may open a service channel (core §10.3).
+pub trait ServicePolicy: Send + Sync + 'static {
+    /// Checks `action` on `service` for `session`. The error text goes to the
+    /// client in the Service Channel ACK.
+    fn check<'a>(
+        &'a self,
+        session: &'a SessionKey,
+        service: &'a str,
+        action: ChannelAction,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Lets every session subscribe to a fixed set of services.
+#[derive(Debug, Clone, Default)]
+pub struct StaticServices(pub HashSet<String>);
+
+impl StaticServices {
+    /// A policy that allows the named services.
+    #[must_use]
+    pub fn new<I, S>(services: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self(services.into_iter().map(Into::into).collect())
+    }
+}
+
+impl ServicePolicy for StaticServices {
+    fn check<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+        service: &'a str,
+        action: ChannelAction,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let known = action == ChannelAction::Unsubscribe || self.0.contains(service);
+        Box::pin(async move {
+            if known { Ok(()) } else { Err("Service not found".to_owned()) }
+        })
+    }
+}

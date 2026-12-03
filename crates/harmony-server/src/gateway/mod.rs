@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The polyproto gateway: the WebSocket endpoint of core §5.3 and §10.
+//!
+//! [`gateway_router`] serves the endpoint. [`GatewayHub`] is how the rest of
+//! the server pushes events to service channels and to single sessions.
+//! Authentication ([`SessionAuthenticator`]) and service channel permissions
+//! ([`ServicePolicy`]) are traits, so the real token validation plugs in
+//! without changes here.
+//!
+//! Not implemented yet: continuity mode (core §10.7.10, §11) and the handling
+//! of client-sent actor certificate invalidations.
+
+mod auth;
+mod conn;
+mod hub;
+mod store;
+mod timing;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::{
+    Router,
+    extract::{State, WebSocketUpgrade},
+    response::Response,
+    routing::get,
+};
+
+use crate::capabilities::{CORE_BASE_PATH, Capabilities, Endpoint};
+
+pub use auth::{
+    AuthError, BoxFuture, RejectAll, ServicePolicy, SessionAuthenticator, SessionKey,
+    StaticServices,
+};
+pub use hub::{GatewayHub, service_event};
+pub use store::{InMemoryReplayStore, ReplayGap, ReplayStore};
+pub use timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
+
+/// Path of the gateway endpoint. The spec (core §5.3, §10) names no path, so it
+/// lives under the core base path (see docs/spec-notes.md).
+pub const GATEWAY_PATH: &str = "/.p2/core/v1/gateway";
+
+/// Tunable gateway behaviour.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    /// Interval clients are told to heartbeat at (core §10.2 recommends 30 to 60 s).
+    pub heartbeat_interval: Duration,
+    /// Extra time a heartbeat may take to arrive.
+    pub heartbeat_grace: Duration,
+    /// Time a client has to answer a heartbeat request.
+    pub heartbeat_request_timeout: Duration,
+    /// Time a new connection has to identify.
+    pub identify_timeout: Duration,
+    /// How long a disconnected session stays resumable (core §10.4: two minutes).
+    pub resume_window: Duration,
+    /// Unacknowledged events kept per session for replay.
+    pub replay_buffer_events: usize,
+    /// Messages a client may send per `rate_limit_window`.
+    pub rate_limit_messages: u32,
+    /// The window of the message rate limit.
+    pub rate_limit_window: Duration,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: Duration::from_secs(45),
+            heartbeat_grace: Duration::from_secs(10),
+            heartbeat_request_timeout: Duration::from_secs(10),
+            identify_timeout: Duration::from_secs(15),
+            resume_window: Duration::from_secs(120),
+            replay_buffer_events: 1024,
+            rate_limit_messages: 120,
+            rate_limit_window: Duration::from_secs(60),
+        }
+    }
+}
+
+struct StateInner {
+    config: GatewayConfig,
+    hub: GatewayHub,
+    authenticator: Arc<dyn SessionAuthenticator>,
+    policy: Arc<dyn ServicePolicy>,
+    sweeper_started: AtomicBool,
+}
+
+/// Everything the gateway endpoint needs. Cheap to clone.
+#[derive(Clone)]
+pub struct GatewayState {
+    inner: Arc<StateInner>,
+}
+
+impl std::fmt::Debug for GatewayState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayState").finish_non_exhaustive()
+    }
+}
+
+impl GatewayState {
+    /// A gateway with an in-memory replay store.
+    #[must_use]
+    pub fn new(
+        config: GatewayConfig,
+        authenticator: Arc<dyn SessionAuthenticator>,
+        policy: Arc<dyn ServicePolicy>,
+    ) -> Self {
+        let hub = GatewayHub::new(config.clone());
+        Self::with_hub(config, hub, authenticator, policy)
+    }
+
+    /// A gateway around an existing hub (for example with another replay store).
+    /// `config` must be the configuration the hub was built with.
+    #[must_use]
+    pub fn with_hub(
+        config: GatewayConfig,
+        hub: GatewayHub,
+        authenticator: Arc<dyn SessionAuthenticator>,
+        policy: Arc<dyn ServicePolicy>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(StateInner {
+                config,
+                hub,
+                authenticator,
+                policy,
+                sweeper_started: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A gateway that rejects every token and knows no services, until the
+    /// real authentication is plugged in with [`GatewayState::new`].
+    #[must_use]
+    pub fn unauthenticated(config: GatewayConfig) -> Self {
+        Self::new(config, Arc::new(RejectAll), Arc::new(StaticServices::default()))
+    }
+
+    /// The hub other features publish through.
+    #[must_use]
+    pub fn hub(&self) -> &GatewayHub {
+        &self.inner.hub
+    }
+
+    pub(crate) fn config(&self) -> &GatewayConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn authenticator(&self) -> &dyn SessionAuthenticator {
+        &*self.inner.authenticator
+    }
+
+    pub(crate) fn policy(&self) -> &dyn ServicePolicy {
+        &*self.inner.policy
+    }
+
+    /// Starts the task that removes expired sessions, once.
+    fn ensure_sweeper(&self) {
+        if self.inner.sweeper_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = self.inner.hub.clone();
+        let period = (self.inner.config.resume_window / 4).max(Duration::from_millis(50));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(period).await;
+                let removed = hub.sweep().await;
+                if removed > 0 {
+                    tracing::debug!(removed, "expired gateway sessions removed");
+                }
+            }
+        });
+    }
+}
+
+/// The router serving [`GATEWAY_PATH`].
+pub fn gateway_router<S>(state: GatewayState) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route(GATEWAY_PATH, get(upgrade))
+        .with_state(state)
+}
+
+async fn upgrade(State(state): State<GatewayState>, ws: WebSocketUpgrade) -> Response {
+    state.ensure_sweeper();
+    ws.on_upgrade(move |socket| conn::run(state, socket))
+}
+
+/// Lists the gateway in the capabilities registry.
+pub fn register(capabilities: &mut Capabilities) {
+    debug_assert!(GATEWAY_PATH.starts_with(CORE_BASE_PATH));
+    capabilities.register_endpoint(Endpoint::get(GATEWAY_PATH));
+}
