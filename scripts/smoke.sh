@@ -155,9 +155,8 @@ wait_sql "disabling the user deactivated the actor" "SELECT count(*) FROM actors
 echo "ok: SCIM requires the bearer token"
 
 # Witnessed login. Pocket ID needs a passkey, which a script cannot present, but a
-# one-time access token gives a session cookie, and its authorize API is what the
-# Pocket ID login page calls. So the script plays the browser: it follows the
-# redirects by hand and stands in for the page where the user would authenticate.
+# one-time access token gives a session cookie. So the script plays the browser and
+# follows the redirects by hand.
 login_id=$(pid_post POST users '{"username":"loginsmoke","email":"loginsmoke@example.org","emailVerified":true,"firstName":"Login","lastName":"Smoke","displayName":"Login Smoke","isAdmin":false}' | json "d['id']")
 pid_sync
 wait_sql "the SCIM sync created the login actor" \
@@ -173,15 +172,10 @@ redirect=http://127.0.0.1:59871/callback
 location() { curl -s --max-time 10 -o /dev/null -w '%{redirect_url}' "$@"; }
 idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=smoke&code_challenge=$challenge&code_challenge_method=S256&client_hint=smoke")
 case "$idp_url" in "http://localhost:$POCKET_ID_PORT/authorize?"*) ;; *) echo "authorize did not redirect to Pocket ID: $idp_url" >&2; exit 1 ;; esac
-authorize_body=$(IDP_URL="$idp_url" python3 - <<'PY'
-import json, os, urllib.parse
-q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(os.environ["IDP_URL"]).query))
-print(json.dumps({"clientId": q["client_id"], "scope": q["scope"], "callbackURL": q["redirect_uri"],
-    "nonce": q["nonce"], "codeChallenge": q["code_challenge"], "codeChallengeMethod": q["code_challenge_method"]}))
-PY
-)
-authorized=$(curl -fsS --max-time 10 -b "$jar" -X POST -H "Content-Type: application/json" -d "$authorize_body" "http://localhost:$POCKET_ID_PORT/api/oidc/authorize")
-callback=$(echo "$authorized" | json "d['callbackURL'] + ('&' if '?' in d['callbackURL'] else '?') + 'code=' + d['code'] + '&state=' + __import__('urllib.parse').parse.parse_qs(__import__('urllib.parse').parse.urlsplit('$idp_url').query)['state'][0]")
+# With the session cookie, Pocket ID's authorize endpoint redirects straight back to
+# Harmony's callback with a code (the client needs no consent).
+callback=$(location -b "$jar" "$idp_url")
+case "$callback" in "$base/.p2/core/v1/auth/oidc/callback?code="*) ;; *) echo "Pocket ID did not return a code: $callback" >&2; exit 1 ;; esac
 back=$(location "$callback")
 case "$back" in "$redirect?code="*"&state=smoke") ;; *) echo "callback did not return to the client: $back" >&2; exit 1 ;; esac
 echo "ok: the server completed the OIDC exchange with Pocket ID and redirected to the client"
