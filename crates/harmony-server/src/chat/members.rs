@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Members and bans (spec §5.4).
+
+use std::collections::BTreeSet;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, put},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    access::{self, CommunityAccess},
+    auth::{Caller, ChatJson, OptionalJson},
+    error::{ChatError, ChatResult},
+    ids::now_ms,
+    perms,
+    roles::check_below,
+    scope,
+    state::ChatState,
+    util::{self, Page, double_option},
+};
+
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new()
+        .route("/communities/{id}/members", get(list))
+        .route("/communities/{id}/members/@me", axum::routing::delete(leave))
+        .route(
+            "/communities/{id}/members/{fid}",
+            get(show).patch(update).delete(kick),
+        )
+        .route("/communities/{id}/bans", get(bans))
+        .route("/communities/{id}/bans/{fid}", put(ban).delete(unban))
+}
+
+async fn list(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(page): Query<Page>,
+) -> ChatResult<Json<Value>> {
+    access::community_access(&state, &caller.fid, &id).await?;
+    let limit = page.limit(50, 100)?;
+    let after = page.after.clone().unwrap_or_default();
+    let mut rows: Vec<_> = access::members(state.pool(), &id)
+        .await?
+        .into_iter()
+        .filter(|m| m.fid > after)
+        .take(usize::try_from(limit + 1).unwrap_or(101))
+        .collect();
+    let next = (i64::try_from(rows.len()).unwrap_or(0) > limit).then(|| {
+        rows.pop();
+        rows.last().map(|m| m.fid.clone())
+    });
+    Ok(Json(json!({
+        "items": rows.iter().map(|m| m.json(&id)).collect::<Vec<_>>(),
+        "next": next.flatten(),
+    })))
+}
+
+async fn show(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((id, fid)): Path<(String, String)>,
+) -> ChatResult<Json<Value>> {
+    access::community_access(&state, &caller.fid, &id).await?;
+    let member = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    Ok(Json(member.json(&id)))
+}
+
+#[derive(Deserialize)]
+struct UpdateBody {
+    #[serde(default, deserialize_with = "double_option")]
+    nick: Option<Option<String>>,
+    roles: Option<Vec<String>>,
+}
+
+/// Spec §2.3: members can only be touched by actors whose highest role is above the target's;
+/// the owner cannot be targeted.
+fn check_target(access: &CommunityAccess, target: &super::model::MemberRow) -> ChatResult<()> {
+    if target.fid == access.community.owner {
+        return Err(ChatError::hierarchy().with("reason", "the owner cannot be targeted"));
+    }
+    if access.is_owner() {
+        return Ok(());
+    }
+    if access::highest_position(&access.roles, target) >= access.position() {
+        return Err(ChatError::hierarchy());
+    }
+    Ok(())
+}
+
+async fn update(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((id, fid)): Path<(String, String)>,
+    ChatJson(body): ChatJson<UpdateBody>,
+) -> ChatResult<Json<Value>> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    let target = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let mut nick = target.nick.clone();
+    if let Some(new_nick) = &body.nick {
+        if fid == caller.fid {
+            access.require(perms::CHANGE_NICKNAME)?;
+        } else {
+            access.require(perms::MANAGE_NICKNAMES)?;
+            check_target(&access, &target)?;
+        }
+        nick = util::optional_text("nick", new_nick.as_deref(), 32)?;
+    }
+    let before = util::visibility(&state, &id).await?;
+    if let Some(new_roles) = &body.roles {
+        access.require(perms::MANAGE_ROLES)?;
+        let wanted: BTreeSet<&String> = new_roles.iter().collect();
+        let had: BTreeSet<&String> = target.roles.iter().collect();
+        for rid in wanted.symmetric_difference(&had) {
+            let role = access
+                .roles
+                .iter()
+                .find(|r| &r.id == *rid)
+                .ok_or_else(|| ChatError::validation("roles", "unknown role"))?;
+            if role.id == id {
+                return Err(ChatError::validation("roles", "@everyone is implicit"));
+            }
+            check_below(&access, role)?;
+        }
+        let mut tx = state.pool().begin().await?;
+        sqlx::query("DELETE FROM chat_member_roles WHERE community_id = $1 AND fid = $2")
+            .bind(&id)
+            .bind(&fid)
+            .execute(&mut *tx)
+            .await?;
+        for rid in &wanted {
+            sqlx::query("INSERT INTO chat_member_roles (community_id, fid, role_id) VALUES ($1, $2, $3)")
+                .bind(&id)
+                .bind(&fid)
+                .bind(rid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    }
+    sqlx::query("UPDATE chat_members SET nick = $3 WHERE community_id = $1 AND fid = $2")
+        .bind(&id)
+        .bind(&fid)
+        .bind(&nick)
+        .execute(state.pool())
+        .await?;
+    let member = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let members = access::member_fids(state.pool(), &id).await?;
+    state.publish(&members, "member.update", member.json(&id)).await;
+    util::emit_visibility_diff(&state, &id, &before, &BTreeSet::new()).await?;
+    scope::reconcile_community(&state, &id).await?;
+    Ok(Json(member.json(&id)))
+}
+
+/// Removes a member and tells everyone (spec §6.3.2).
+pub(crate) async fn remove_member(
+    state: &ChatState,
+    community_id: &str,
+    fid: &str,
+    reason: &str,
+) -> ChatResult<()> {
+    sqlx::query("DELETE FROM chat_members WHERE community_id = $1 AND fid = $2")
+        .bind(community_id)
+        .bind(fid)
+        .execute(state.pool())
+        .await?;
+    sqlx::query(
+        "DELETE FROM chat_read_states WHERE fid = $2 AND channel_id IN \
+         (SELECT id FROM chat_channels WHERE community_id = $1)",
+    )
+    .bind(community_id)
+    .bind(fid)
+    .execute(state.pool())
+    .await?;
+    let remaining = access::member_fids(state.pool(), community_id).await?;
+    state
+        .publish(
+            &remaining,
+            "member.remove",
+            json!({ "community_id": community_id, "fid": fid }),
+        )
+        .await;
+    state
+        .publish(
+            &[fid.to_owned()],
+            "community.remove",
+            json!({ "community_id": community_id, "reason": reason }),
+        )
+        .await;
+    scope::reconcile_community(state, community_id).await
+}
+
+async fn kick(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((id, fid)): Path<(String, String)>,
+) -> ChatResult<StatusCode> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    access.require(perms::KICK_MEMBERS)?;
+    let target = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    if target.fid == caller.fid {
+        return Err(ChatError::validation("fid", "use leave to remove yourself"));
+    }
+    check_target(&access, &target)?;
+    remove_member(&state, &id, &fid, "kicked").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn leave(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ChatResult<StatusCode> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    if access.is_owner() {
+        return Err(ChatError::validation(
+            "owner",
+            "the owner must transfer ownership before leaving",
+        ));
+    }
+    remove_member(&state, &id, &caller.fid, "left").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn bans(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(page): Query<Page>,
+) -> ChatResult<Json<Value>> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    access.require(perms::BAN_MEMBERS)?;
+    let limit = page.limit(50, 100)?;
+    let after = page.after.clone().unwrap_or_default();
+    let rows: Vec<(String, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT fid, reason, banned_by, created_at FROM chat_bans \
+         WHERE community_id = $1 AND fid > $2 ORDER BY fid LIMIT $3",
+    )
+    .bind(&id)
+    .bind(&after)
+    .bind(limit + 1)
+    .fetch_all(state.pool())
+    .await?;
+    let more = i64::try_from(rows.len()).unwrap_or(0) > limit;
+    let items: Vec<Value> = rows
+        .iter()
+        .take(usize::try_from(limit).unwrap_or(50))
+        .map(|(fid, reason, by, at)| {
+            json!({ "fid": fid, "reason": reason, "banned_by": by, "created_at": at })
+        })
+        .collect();
+    let next = if more { items.last().map(|i| i["fid"].clone()) } else { None };
+    Ok(Json(json!({ "items": items, "next": next })))
+}
+
+#[derive(Deserialize, Default)]
+struct BanBody {
+    reason: Option<String>,
+    delete_messages_seconds: Option<i64>,
+}
+
+async fn ban(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((id, fid)): Path<(String, String)>,
+    OptionalJson(body): OptionalJson<BanBody>,
+) -> ChatResult<Json<Value>> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    access.require(perms::BAN_MEMBERS)?;
+    let fid = util::fid("fid", &fid)?;
+    if fid == caller.fid {
+        return Err(ChatError::validation("fid", "you cannot ban yourself"));
+    }
+    if fid == access.community.owner {
+        return Err(ChatError::hierarchy().with("reason", "the owner cannot be targeted"));
+    }
+    let reason = util::optional_text("reason", body.reason.as_deref(), 512)?;
+    let delete_seconds = body.delete_messages_seconds.unwrap_or(0);
+    if !(0..=604_800).contains(&delete_seconds) {
+        return Err(ChatError::validation("delete_messages_seconds", "must be 0 to 604800"));
+    }
+    let target = access::member(state.pool(), &id, &fid).await?;
+    if let Some(target) = &target {
+        check_target(&access, target)?;
+    }
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO chat_bans (community_id, fid, reason, banned_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (community_id, fid) DO UPDATE SET reason = EXCLUDED.reason, banned_by = EXCLUDED.banned_by",
+    )
+    .bind(&id)
+    .bind(&fid)
+    .bind(&reason)
+    .bind(&caller.fid)
+    .bind(now)
+    .execute(state.pool())
+    .await?;
+    if delete_seconds > 0 {
+        super::messages::purge_author(&state, &id, &fid, now - delete_seconds * 1000).await?;
+    }
+    if target.is_some() {
+        remove_member(&state, &id, &fid, "banned").await?;
+    }
+    Ok(Json(json!({ "fid": fid, "reason": reason, "banned_by": caller.fid, "created_at": now })))
+}
+
+async fn unban(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((id, fid)): Path<(String, String)>,
+) -> ChatResult<StatusCode> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    access.require(perms::BAN_MEMBERS)?;
+    let removed = sqlx::query("DELETE FROM chat_bans WHERE community_id = $1 AND fid = $2")
+        .bind(&id)
+        .bind(&fid)
+        .execute(state.pool())
+        .await?
+        .rows_affected();
+    if removed == 0 {
+        return Err(ChatError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Gateway events (spec §6.3). The routes decide who gets an event; this module
+//! only delivers. [`GatewayChatEvents`] publishes through the gateway hub;
+//! [`RecordingEvents`] records for tests and [`NoEvents`] drops everything.
+
+use std::sync::Mutex;
+
+use harmony_core::{
+    fid::Fid,
+    gateway::{Envelope, GatewayNamespace},
+    namespace::Namespace,
+    session_id::SessionId,
+};
+use serde_json::{Value, json};
+
+use crate::gateway::{BoxFuture, GatewayHub, SessionKey};
+
+/// Gateway service name and namespace of the extension (spec §1.2, §6.1).
+pub const SERVICE: &str = "harmony-chat";
+/// Opcode of dispatch events (spec §6.2).
+pub const OP_DISPATCH: u16 = 0;
+
+/// One dispatch event: its name `t` and `data`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatEvent {
+    /// Event name such as `message.create`.
+    pub name: String,
+    /// Payload.
+    pub data: Value,
+}
+
+impl ChatEvent {
+    /// Creates an event.
+    #[must_use]
+    pub fn new(name: &str, data: Value) -> Self {
+        Self { name: name.to_owned(), data }
+    }
+
+    /// The gateway envelope: `{ n, op: 0, d: { t, data } }`.
+    #[must_use]
+    pub fn envelope(&self) -> Envelope {
+        let namespace: Namespace = SERVICE.parse().expect("the service name is a valid namespace");
+        Envelope::new(
+            GatewayNamespace::Extension(namespace),
+            OP_DISPATCH,
+            Some(json!({ "t": self.name, "data": self.data })),
+        )
+    }
+}
+
+/// Where the chat routes publish events. Implemented over the gateway hub for production.
+pub trait ChatEvents: Send + Sync + 'static {
+    /// Sends `event` to every connected device of each actor.
+    fn to_actors<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()>;
+
+    /// Sends `event` to one device. Returns whether the device is known to the gateway.
+    fn to_session<'a>(
+        &'a self,
+        fid: &'a str,
+        session: &'a str,
+        event: &'a ChatEvent,
+    ) -> BoxFuture<'a, bool>;
+}
+
+/// Publishes through the gateway hub.
+#[derive(Clone, Debug)]
+pub struct GatewayChatEvents(pub GatewayHub);
+
+impl ChatEvents for GatewayChatEvents {
+    fn to_actors<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let envelope = event.envelope();
+            for fid in fids {
+                if let Ok(fid) = fid.parse::<Fid>() {
+                    self.0.publish_to_actor(&fid, None, &envelope).await;
+                }
+            }
+        })
+    }
+
+    fn to_session<'a>(
+        &'a self,
+        fid: &'a str,
+        session: &'a str,
+        event: &'a ChatEvent,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let (Ok(fid), Ok(session)) = (fid.parse::<Fid>(), session.parse::<SessionId>()) else {
+                return false;
+            };
+            self.0
+                .publish_to_session(&SessionKey::new(fid, session), event.envelope())
+                .await
+        })
+    }
+}
+
+/// Drops every event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoEvents;
+
+impl ChatEvents for NoEvents {
+    fn to_actors<'a>(&'a self, _: &'a [String], _: &'a ChatEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn to_session<'a>(&'a self, _: &'a str, _: &'a str, _: &'a ChatEvent) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
+/// Where a recorded event went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// All devices of this actor.
+    Actor(String),
+    /// One device.
+    Session(String, String),
+}
+
+/// Records events instead of sending them, for tests.
+#[derive(Debug, Default)]
+pub struct RecordingEvents {
+    log: Mutex<Vec<(Target, ChatEvent)>>,
+}
+
+impl RecordingEvents {
+    /// Everything recorded so far.
+    #[must_use]
+    pub fn all(&self) -> Vec<(Target, ChatEvent)> {
+        self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The events named `name` that reached `fid` (directly or on one of its devices).
+    #[must_use]
+    pub fn for_actor(&self, fid: &str, name: &str) -> Vec<ChatEvent> {
+        self.all()
+            .into_iter()
+            .filter(|(t, e)| {
+                e.name == name
+                    && match t {
+                        Target::Actor(f) | Target::Session(f, _) => f == fid,
+                    }
+            })
+            .map(|(_, e)| e)
+            .collect()
+    }
+
+    /// Forgets everything recorded.
+    pub fn clear(&self) {
+        self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    fn push(&self, target: Target, event: &ChatEvent) {
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((target, event.clone()));
+    }
+}
+
+impl ChatEvents for RecordingEvents {
+    fn to_actors<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()> {
+        for fid in fids {
+            self.push(Target::Actor(fid.clone()), event);
+        }
+        Box::pin(async {})
+    }
+
+    fn to_session<'a>(
+        &'a self,
+        fid: &'a str,
+        session: &'a str,
+        event: &'a ChatEvent,
+    ) -> BoxFuture<'a, bool> {
+        self.push(Target::Session(fid.to_owned(), session.to_owned()), event);
+        Box::pin(async { true })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_envelope_has_the_spec_shape() {
+        let event = ChatEvent::new("message.create", json!({ "id": "x" }));
+        let value = serde_json::to_value(event.envelope()).unwrap();
+        assert_eq!(value["op"], 0);
+        assert_eq!(value["d"]["t"], "message.create");
+        assert_eq!(value["d"]["data"]["id"], "x");
+    }
+}

@@ -1,0 +1,466 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Scopes and desired group membership (spec §4.3): which channels share an MLS group, who
+//! should be in it, and the leases that ask one device to create a group or to commit changes.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    access,
+    auth::Caller,
+    error::ChatResult,
+    ids::{b64u, lease_id, now_ms},
+    model::ChannelRow,
+    perms::{self, Overwrite},
+    state::ChatState,
+};
+
+/// How long a lease is valid (spec §4.4.2, §4.3.4).
+pub const LEASE_MS: i64 = 30_000;
+/// At most this many adds and removes per lease (spec §4.4.2, §7).
+pub const MAX_ADDS: usize = 50;
+/// See [`MAX_ADDS`].
+pub const MAX_REMOVES: usize = 100;
+/// Epoch age after which the host asks for an update commit (spec §4.4.8).
+pub const ROTATE_AFTER_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// A device: `(fid, session_id)`.
+pub type Device = (String, String);
+
+/// The scope id of spec §4.3.2.
+#[must_use]
+pub fn scope_id(community_id: &str, overwrites: &[Overwrite]) -> String {
+    let mut view: Vec<(String, String, &str)> = Vec::new();
+    for o in overwrites {
+        if o.allow_bits() & perms::VIEW_CHANNEL != 0 {
+            view.push((o.kind.clone(), o.id.clone(), "allow"));
+        }
+        if o.deny_bits() & perms::VIEW_CHANNEL != 0 {
+            view.push((o.kind.clone(), o.id.clone(), "deny"));
+        }
+    }
+    view.sort();
+    let view: Vec<Value> = view
+        .into_iter()
+        .map(|(kind, id, effect)| json!({ "type": kind, "id": id, "effect": effect }))
+        .collect();
+    let object = json!({
+        "context": "harmony-chat.v0.scope",
+        "community_id": community_id,
+        "view": view,
+    });
+    let bytes = harmony_core::canonical_json::to_vec(&object).expect("JSON is canonicalizable");
+    b64u(&Sha256::digest(bytes))
+}
+
+/// Recomputes the scope of a text channel and points it at the active group of that scope, or
+/// asks a device to create one (spec §4.3.4, §4.3.6). `preferred` is the device that made the
+/// change.
+pub async fn refresh_channel(
+    state: &ChatState,
+    channel_id: &str,
+    preferred: Option<&Caller>,
+) -> ChatResult<()> {
+    let pool = state.pool();
+    let Some(channel) = access::channel(pool, channel_id).await? else {
+        return Ok(());
+    };
+    let Some(community_id) = channel.community_id.clone() else {
+        return Ok(());
+    };
+    if !matches!(channel.kind.as_str(), "text" | "announcement") {
+        return Ok(());
+    }
+    let overwrites = access::effective_overwrites(pool, &channel).await?;
+    let scope = scope_id(&community_id, &overwrites);
+    let group: Option<String> = sqlx::query_scalar(
+        "SELECT group_id FROM chat_groups \
+         WHERE kind = 'scope' AND community_id = $1 AND scope_id = $2 AND NOT archived \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(&community_id)
+    .bind(&scope)
+    .fetch_optional(pool)
+    .await?;
+    sqlx::query("UPDATE chat_channels SET scope_id = $2, group_id = $3 WHERE id = $1")
+        .bind(channel_id)
+        .bind(&scope)
+        .bind(&group)
+        .execute(pool)
+        .await?;
+    if group.is_none() {
+        request_group(state, &community_id, &scope, Some(channel_id), preferred).await?;
+    }
+    Ok(())
+}
+
+/// Refreshes every text channel of a community.
+pub async fn refresh_community(state: &ChatState, community_id: &str) -> ChatResult<()> {
+    for channel in access::channels(state.pool(), community_id).await? {
+        refresh_channel(state, &channel.id, None).await?;
+    }
+    archive_unused(state, community_id).await
+}
+
+/// Archives scope groups no channel uses any more (spec §4.3.6).
+async fn archive_unused(state: &ChatState, community_id: &str) -> ChatResult<()> {
+    sqlx::query(
+        "UPDATE chat_groups g SET archived = true WHERE g.kind = 'scope' AND g.community_id = $1 \
+         AND NOT g.archived AND NOT EXISTS \
+           (SELECT 1 FROM chat_channels c WHERE c.community_id = $1 AND c.scope_id = g.scope_id)",
+    )
+    .bind(community_id)
+    .execute(state.pool())
+    .await?;
+    Ok(())
+}
+
+/// Candidates for a lease: devices with the preferred one first, then the most recently seen.
+async fn candidates(
+    state: &ChatState,
+    fids: &[String],
+    preferred: Option<&Caller>,
+    roster_of: Option<&str>,
+) -> ChatResult<Vec<Device>> {
+    let rows: Vec<(String, String)> = if let Some(group) = roster_of {
+        sqlx::query_as(
+            "SELECT m.fid, m.session_id FROM chat_group_members m \
+             JOIN chat_devices d ON d.fid = m.fid AND d.session_id = m.session_id \
+             WHERE m.group_id = $1 AND NOT d.retired \
+             ORDER BY d.keeper DESC, d.last_seen DESC",
+        )
+        .bind(group)
+        .fetch_all(state.pool())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT fid, session_id FROM chat_devices \
+             WHERE fid = ANY($1) AND NOT retired ORDER BY keeper DESC, last_seen DESC",
+        )
+        .bind(fids)
+        .fetch_all(state.pool())
+        .await?
+    };
+    let mut out = rows;
+    if let Some(p) = preferred
+        && let Some(pos) = out.iter().position(|d| d.0 == p.fid && d.1 == p.session)
+    {
+        let d = out.remove(pos);
+        out.insert(0, d);
+    }
+    Ok(out)
+}
+
+/// Sends `mls.group_needed` to one device of the future group, unless a lease is pending.
+async fn request_group(
+    state: &ChatState,
+    community_id: &str,
+    scope: &str,
+    channel_id: Option<&str>,
+    preferred: Option<&Caller>,
+) -> ChatResult<()> {
+    let pool = state.pool();
+    let now = now_ms();
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_leases WHERE kind = 'group_needed' AND community_id = $1 \
+         AND scope_id = $2 AND NOT used AND expires_at > $3)",
+    )
+    .bind(community_id)
+    .bind(scope)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    if pending {
+        return Ok(());
+    }
+    let Some(channel_id) = channel_id else { return Ok(()) };
+    let Some(channel) = access::channel(pool, channel_id).await? else {
+        return Ok(());
+    };
+    let fids = access::channel_viewers(state, &channel).await?;
+    for (fid, session) in candidates(state, &fids, preferred, None).await? {
+        let id = lease_id();
+        let expires_at = now + LEASE_MS;
+        sqlx::query(
+            "INSERT INTO chat_leases (id, kind, group_kind, community_id, scope_id, channel_id, \
+             device_fid, device_session, expires_at) VALUES ($1, 'group_needed', 'scope', $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&id)
+        .bind(community_id)
+        .bind(scope)
+        .bind(channel_id)
+        .bind(&fid)
+        .bind(&session)
+        .bind(expires_at)
+        .execute(pool)
+        .await?;
+        let data = json!({
+            "lease_id": id, "kind": "scope", "community_id": community_id, "scope_id": scope,
+            "channel_id": null, "expires_at": expires_at,
+        });
+        if state.publish_session(&fid, &session, "mls.group_needed", data).await {
+            return Ok(());
+        }
+        sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A group row as the scope code needs it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct GroupRow {
+    pub group_id: String,
+    pub kind: String,
+    pub community_id: Option<String>,
+    pub scope_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub fid: Option<String>,
+    pub epoch: i64,
+    pub archived: bool,
+    pub created_at: i64,
+    pub last_commit_at: i64,
+}
+
+pub(crate) const GROUP_COLS: &str =
+    "group_id, kind, community_id, scope_id, channel_id, fid, epoch, archived, created_at, last_commit_at";
+
+pub(crate) async fn group(state: &ChatState, group_id: &str) -> ChatResult<Option<GroupRow>> {
+    Ok(
+        sqlx::query_as(&format!("SELECT {GROUP_COLS} FROM chat_groups WHERE group_id = $1"))
+            .bind(group_id)
+            .fetch_optional(state.pool())
+            .await?,
+    )
+}
+
+/// D(g): the devices that should be in the group (spec §4.3.3).
+pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<BTreeSet<Device>> {
+    if group.archived {
+        return Ok(BTreeSet::new());
+    }
+    let fids: Vec<String> = match group.kind.as_str() {
+        "scope" => {
+            let (Some(community), Some(scope)) = (&group.community_id, &group.scope_id) else {
+                return Ok(BTreeSet::new());
+            };
+            let Some(channel_id) = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM chat_channels WHERE community_id = $1 AND scope_id = $2 LIMIT 1",
+            )
+            .bind(community)
+            .bind(scope)
+            .fetch_optional(state.pool())
+            .await?
+            else {
+                return Ok(BTreeSet::new());
+            };
+            let Some(channel) = access::channel(state.pool(), &channel_id).await? else {
+                return Ok(BTreeSet::new());
+            };
+            access::channel_viewers(state, &channel).await?
+        }
+        "dm" => match &group.channel_id {
+            Some(id) => access::dm_recipients(state.pool(), id).await?,
+            None => Vec::new(),
+        },
+        _ => group.fid.iter().cloned().collect(),
+    };
+    devices_of(state, &fids).await
+}
+
+/// The active devices of some actors.
+pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired")
+            .bind(fids)
+            .fetch_all(state.pool())
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// R(g): the devices that are leaves.
+pub async fn roster(state: &ChatState, group_id: &str) -> ChatResult<BTreeSet<Device>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT fid, session_id FROM chat_group_members WHERE group_id = $1")
+            .bind(group_id)
+            .fetch_all(state.pool())
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Compares D(g) with R(g) and, if they differ, leases a roster device to commit the change
+/// (spec §4.4.2). Devices that are entitled but cannot be added by anyone are told to join
+/// by external commit (`mls.join_needed`).
+pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()> {
+    let Some(group) = group(state, group_id).await? else { return Ok(()) };
+    if group.archived {
+        return Ok(());
+    }
+    let pool = state.pool();
+    let now = now_ms();
+    let desired = desired_devices(state, &group).await?;
+    let current = roster(state, group_id).await?;
+    let adds: Vec<&Device> = desired.difference(&current).collect();
+    let removes: Vec<&Device> = current.difference(&desired).collect();
+    let rotate = adds.is_empty()
+        && removes.is_empty()
+        && now - group.last_commit_at > ROTATE_AFTER_MS
+        && has_content(state, &group).await?;
+    if adds.is_empty() && removes.is_empty() && !rotate {
+        return Ok(());
+    }
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
+         AND NOT used AND expires_at > $2)",
+    )
+    .bind(group_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    if pending {
+        return Ok(());
+    }
+    let add_json: Vec<Value> = adds
+        .iter()
+        .take(MAX_ADDS)
+        .map(|(f, s)| json!({ "fid": f, "session_id": s }))
+        .collect();
+    let remove_json: Vec<Value> = removes
+        .iter()
+        .take(MAX_REMOVES)
+        .map(|(f, s)| json!({ "fid": f, "session_id": s }))
+        .collect();
+    for (fid, session) in candidates(state, &[], None, Some(group_id)).await? {
+        let id = lease_id();
+        let expires_at = now + LEASE_MS;
+        sqlx::query(
+            "INSERT INTO chat_leases (id, kind, group_id, device_fid, device_session, epoch, adds, \
+             removes, rotate, expires_at) VALUES ($1, 'reconcile', $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&id)
+        .bind(group_id)
+        .bind(&fid)
+        .bind(&session)
+        .bind(group.epoch)
+        .bind(sqlx::types::Json(&add_json))
+        .bind(sqlx::types::Json(&remove_json))
+        .bind(rotate)
+        .bind(expires_at)
+        .execute(pool)
+        .await?;
+        let data = json!({
+            "lease_id": id, "group_id": group_id, "epoch": group.epoch, "expires_at": expires_at,
+            "add": add_json, "remove": remove_json, "rotate": rotate,
+        });
+        if state.publish_session(&fid, &session, "mls.reconcile", data).await {
+            return Ok(());
+        }
+        sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await?;
+    }
+    // Nobody in the roster can commit: entitled devices join by external commit.
+    for (fid, session) in adds.into_iter().take(MAX_ADDS) {
+        let data = json!({ "group_id": group_id, "epoch": group.epoch });
+        state.publish_session(fid, session, "mls.join_needed", data).await;
+    }
+    Ok(())
+}
+
+async fn has_content(state: &ChatState, group: &GroupRow) -> ChatResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_messages WHERE group_id = $1 AND created_at > $2)",
+    )
+    .bind(&group.group_id)
+    .bind(group.last_commit_at)
+    .fetch_one(state.pool())
+    .await?)
+}
+
+/// Reconciles every active group of a community.
+pub async fn reconcile_community(state: &ChatState, community_id: &str) -> ChatResult<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT group_id FROM chat_groups WHERE community_id = $1 AND NOT archived",
+    )
+    .bind(community_id)
+    .fetch_all(state.pool())
+    .await?;
+    for id in ids {
+        reconcile_group(state, &id).await?;
+    }
+    Ok(())
+}
+
+/// Reconciles every group that has devices of `fid` in it or should have.
+pub async fn reconcile_actor(state: &ChatState, fid: &str) -> ChatResult<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT g.group_id FROM chat_groups g WHERE NOT g.archived AND ( \
+           EXISTS (SELECT 1 FROM chat_group_members m WHERE m.group_id = g.group_id AND m.fid = $1) \
+           OR g.community_id IN (SELECT community_id FROM chat_members WHERE fid = $1) \
+           OR g.channel_id IN (SELECT channel_id FROM chat_dm_recipients WHERE fid = $1) \
+           OR g.fid = $1)",
+    )
+    .bind(fid)
+    .fetch_all(state.pool())
+    .await?;
+    for id in ids {
+        reconcile_group(state, &id).await?;
+    }
+    Ok(())
+}
+
+/// Convenience for handlers after a channel row changed.
+pub async fn after_channel_change(
+    state: &ChatState,
+    channel: &ChannelRow,
+    caller: &Caller,
+) -> ChatResult<()> {
+    refresh_channel(state, &channel.id, Some(caller)).await?;
+    if let Some(community) = &channel.community_id {
+        archive_unused(state, community).await?;
+        reconcile_community(state, community).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deny_view(kind: &str, id: &str) -> Overwrite {
+        Overwrite { kind: kind.into(), id: id.into(), allow: "0".into(), deny: "1".into() }
+    }
+
+    #[test]
+    fn public_channels_share_a_scope_and_view_overwrites_change_it() {
+        let a = scope_id("C1", &[]);
+        assert_eq!(a, scope_id("C1", &[]));
+        assert_ne!(a, scope_id("C2", &[]));
+        let b = scope_id("C1", &[deny_view("role", "C1")]);
+        assert_ne!(a, b);
+        // Overwrites that do not touch VIEW_CHANNEL do not change the scope.
+        let send_only = Overwrite { kind: "role".into(), id: "C1".into(), allow: "0".into(), deny: "2".into() };
+        assert_eq!(a, scope_id("C1", &[send_only]));
+    }
+
+    #[test]
+    fn scope_id_is_order_independent() {
+        let x = deny_view("role", "A");
+        let y = deny_view("member", "bob@example.org");
+        assert_eq!(scope_id("C", &[x.clone(), y.clone()]), scope_id("C", &[y, x]));
+    }
+
+    #[test]
+    fn scope_id_has_a_stable_golden_value() {
+        // JCS({"community_id":"C","context":"harmony-chat.v0.scope","view":[]}), SHA-256, b64u.
+        let bytes = br#"{"community_id":"C","context":"harmony-chat.v0.scope","view":[]}"#;
+        assert_eq!(scope_id("C", &[]), b64u(&Sha256::digest(bytes)));
+    }
+}

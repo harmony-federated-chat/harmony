@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Loading communities, members and channels together with what the caller may do
+//! (spec §2.5). Handlers call these first; they implement the visibility rule of §5.1:
+//! objects the caller cannot see are `NOT_FOUND`, objects they see but may not use are
+//! `MISSING_PERMISSION`.
+
+use sqlx::PgPool;
+
+use super::{
+    error::{ChatError, ChatResult},
+    model::{
+        CHANNEL_COLS, ChannelRow, CommunityRow, MEMBER_GROUP, MEMBER_SELECT, MemberRow, RoleRow,
+    },
+    perms::{self, Overwrite, Subject},
+    state::ChatState,
+};
+
+pub(crate) async fn community(pool: &PgPool, id: &str) -> ChatResult<Option<CommunityRow>> {
+    Ok(sqlx::query_as(
+        "SELECT id, name, description, icon, owner, created_at FROM chat_communities WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub(crate) async fn roles(pool: &PgPool, community_id: &str) -> ChatResult<Vec<RoleRow>> {
+    Ok(sqlx::query_as(
+        "SELECT id, community_id, name, color, position, permissions, hoist, mentionable \
+         FROM chat_roles WHERE community_id = $1 ORDER BY position, id",
+    )
+    .bind(community_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub(crate) async fn member(
+    pool: &PgPool,
+    community_id: &str,
+    fid: &str,
+) -> ChatResult<Option<MemberRow>> {
+    Ok(sqlx::query_as(&format!(
+        "{MEMBER_SELECT} WHERE m.community_id = $1 AND m.fid = $2 {MEMBER_GROUP}"
+    ))
+    .bind(community_id)
+    .bind(fid)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub(crate) async fn members(pool: &PgPool, community_id: &str) -> ChatResult<Vec<MemberRow>> {
+    Ok(sqlx::query_as(&format!(
+        "{MEMBER_SELECT} WHERE m.community_id = $1 {MEMBER_GROUP} ORDER BY m.fid"
+    ))
+    .bind(community_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub(crate) async fn member_count(pool: &PgPool, community_id: &str) -> ChatResult<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")
+        .bind(community_id)
+        .fetch_one(pool)
+        .await?)
+}
+
+pub(crate) async fn channel(pool: &PgPool, id: &str) -> ChatResult<Option<ChannelRow>> {
+    Ok(
+        sqlx::query_as(&format!("SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+pub(crate) async fn channels(pool: &PgPool, community_id: &str) -> ChatResult<Vec<ChannelRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY position, id"
+    ))
+    .bind(community_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub(crate) async fn dm_recipients(pool: &PgPool, channel_id: &str) -> ChatResult<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT fid FROM chat_dm_recipients WHERE channel_id = $1 ORDER BY fid")
+            .bind(channel_id)
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+/// What the effective overwrite list of `channel` is (spec §2.5.3): the category's if inherited.
+pub(crate) async fn effective_overwrites(
+    pool: &PgPool,
+    channel: &ChannelRow,
+) -> ChatResult<Vec<Overwrite>> {
+    if channel.inherit_overwrites
+        && let Some(parent) = &channel.parent_id
+        && let Some(parent) = self::channel(pool, parent).await?
+    {
+        return Ok(parent.overwrites.0);
+    }
+    Ok(channel.overwrites.0.clone())
+}
+
+/// A caller inside a community.
+#[derive(Clone, Debug)]
+pub struct CommunityAccess {
+    pub community: CommunityRow,
+    pub roles: Vec<RoleRow>,
+    pub member: MemberRow,
+    /// Base permissions (§2.5.2); `u64::MAX` for the owner and administrators.
+    pub base: u64,
+}
+
+impl CommunityAccess {
+    /// Whether the caller has the community-scope permission `bit`.
+    #[must_use]
+    pub fn has(&self, bit: u64) -> bool {
+        perms::is_all(self.base) || self.base & bit != 0
+    }
+
+    /// Requires a community-scope permission.
+    ///
+    /// # Errors
+    ///
+    /// `MISSING_PERMISSION`.
+    pub fn require(&self, bit: u64) -> ChatResult<()> {
+        if self.has(bit) {
+            Ok(())
+        } else {
+            Err(ChatError::missing_permission(perms::name(bit)))
+        }
+    }
+
+    /// Whether the caller owns the community.
+    #[must_use]
+    pub fn is_owner(&self) -> bool {
+        self.community.owner == self.member.fid
+    }
+
+    /// Position of the caller's highest role (the owner outranks everything).
+    #[must_use]
+    pub fn position(&self) -> i32 {
+        if self.is_owner() {
+            return i32::MAX;
+        }
+        highest_position(&self.roles, &self.member)
+    }
+
+    /// The `@everyone` role.
+    #[must_use]
+    pub fn everyone(&self) -> &RoleRow {
+        self.roles
+            .iter()
+            .find(|r| r.id == self.community.id)
+            .expect("every community has an @everyone role")
+    }
+}
+
+/// Position of the highest role of `member` (0 = only `@everyone`).
+#[must_use]
+pub fn highest_position(roles: &[RoleRow], member: &MemberRow) -> i32 {
+    roles
+        .iter()
+        .filter(|r| member.roles.contains(&r.id))
+        .map(|r| r.position)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Base permissions of `member` (spec §2.5.2).
+#[must_use]
+pub fn base_permissions(community: &CommunityRow, roles: &[RoleRow], member: &MemberRow) -> u64 {
+    let everyone = roles
+        .iter()
+        .find(|r| r.id == community.id)
+        .map_or(0, RoleRow::bits);
+    perms::base(
+        community.owner == member.fid,
+        everyone,
+        roles.iter().filter(|r| member.roles.contains(&r.id)).map(RoleRow::bits),
+    )
+}
+
+/// Resolved channel permissions of `member` given the effective overwrites.
+#[must_use]
+pub fn channel_permissions(
+    community: &CommunityRow,
+    base: u64,
+    member: &MemberRow,
+    overwrites: &[Overwrite],
+) -> u64 {
+    perms::resolve(
+        base,
+        &Subject {
+            fid: &member.fid,
+            owner: community.owner == member.fid,
+            everyone_role: &community.id,
+            roles: &member.roles,
+        },
+        overwrites,
+    )
+}
+
+/// Loads a community the caller belongs to.
+///
+/// # Errors
+///
+/// `NOT_FOUND` if it does not exist or the caller is not a member.
+pub async fn community_access(
+    state: &ChatState,
+    fid: &str,
+    community_id: &str,
+) -> ChatResult<CommunityAccess> {
+    let pool = state.pool();
+    let community = community(pool, community_id).await?.ok_or_else(ChatError::not_found)?;
+    let member = member(pool, community_id, fid).await?.ok_or_else(ChatError::not_found)?;
+    let roles = roles(pool, community_id).await?;
+    let base = base_permissions(&community, &roles, &member);
+    Ok(CommunityAccess { community, roles, member, base })
+}
+
+/// A caller looking at one channel.
+#[derive(Clone, Debug)]
+pub struct ChannelAccess {
+    pub channel: ChannelRow,
+    /// `None` for DMs.
+    pub community: Option<CommunityAccess>,
+    /// Resolved permissions in the channel.
+    pub perms: u64,
+    /// For DMs: all participants.
+    pub recipients: Vec<String>,
+}
+
+impl ChannelAccess {
+    /// Whether the caller has the channel permission `bit`.
+    #[must_use]
+    pub fn has(&self, bit: u64) -> bool {
+        perms::is_all(self.perms) || self.perms & bit != 0
+    }
+
+    /// Requires a permission in the channel.
+    ///
+    /// # Errors
+    ///
+    /// `MISSING_PERMISSION`.
+    pub fn require(&self, bit: u64) -> ChatResult<()> {
+        if self.has(bit) {
+            Ok(())
+        } else {
+            Err(ChatError::missing_permission(perms::name(bit)))
+        }
+    }
+
+    /// The point in time before which the caller must not be served content (spec §3.4).
+    #[must_use]
+    pub fn history_floor(&self) -> i64 {
+        match &self.community {
+            Some(c) if !self.has(perms::READ_MESSAGE_HISTORY) => c.member.joined_at,
+            _ => 0,
+        }
+    }
+}
+
+/// Loads a channel the caller can view.
+///
+/// # Errors
+///
+/// `NOT_FOUND` if it does not exist or the caller cannot view it.
+pub async fn channel_access(
+    state: &ChatState,
+    fid: &str,
+    channel_id: &str,
+) -> ChatResult<ChannelAccess> {
+    let pool = state.pool();
+    let channel = channel(pool, channel_id).await?.ok_or_else(ChatError::not_found)?;
+    if let Some(community_id) = channel.community_id.clone() {
+        let community = community_access(state, fid, &community_id).await?;
+        let overwrites = effective_overwrites(pool, &channel).await?;
+        let perms = channel_permissions(
+            &community.community,
+            community.base,
+            &community.member,
+            &overwrites,
+        );
+        let access = ChannelAccess {
+            channel,
+            community: Some(community),
+            perms,
+            recipients: Vec::new(),
+        };
+        if !access.has(perms::VIEW_CHANNEL) {
+            return Err(ChatError::not_found());
+        }
+        Ok(access)
+    } else {
+        let recipients = dm_recipients(pool, channel_id).await?;
+        if !recipients.iter().any(|r| r == fid) {
+            return Err(ChatError::not_found());
+        }
+        Ok(ChannelAccess {
+            channel,
+            community: None,
+            perms: perms::DM_PERMISSIONS,
+            recipients,
+        })
+    }
+}
+
+/// The FIDs that can view `channel` (members with `VIEW_CHANNEL`, or DM participants).
+pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatResult<Vec<String>> {
+    let pool = state.pool();
+    let Some(community_id) = &channel.community_id else {
+        return dm_recipients(pool, &channel.id).await;
+    };
+    let Some(community) = community(pool, community_id).await? else {
+        return Ok(Vec::new());
+    };
+    let roles = roles(pool, community_id).await?;
+    let overwrites = effective_overwrites(pool, channel).await?;
+    Ok(members(pool, community_id)
+        .await?
+        .iter()
+        .filter(|m| {
+            let base = base_permissions(&community, &roles, m);
+            perms::is_all(base)
+                || channel_permissions(&community, base, m, &overwrites) & perms::VIEW_CHANNEL != 0
+        })
+        .map(|m| m.fid.clone())
+        .collect())
+}
+
+/// All member FIDs of a community.
+pub async fn member_fids(pool: &PgPool, community_id: &str) -> ChatResult<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT fid FROM chat_members WHERE community_id = $1 ORDER BY fid")
+            .bind(community_id)
+            .fetch_all(pool)
+            .await?,
+    )
+}

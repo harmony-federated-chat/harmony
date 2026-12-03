@@ -82,6 +82,32 @@ pub struct Config {
     pub database_max_connections: u32,
     /// Gateway (WebSocket) behaviour.
     pub gateway: GatewayConfig,
+    /// The harmony-chat extension.
+    pub chat: ChatConfig,
+}
+
+/// Settings of the harmony-chat extension (spec §7: the limits marked configurable).
+#[derive(Clone, Debug)]
+pub struct ChatConfig {
+    /// Where encrypted attachment blobs are stored.
+    pub storage_dir: PathBuf,
+    /// Largest attachment (ciphertext) in bytes. Default 25 MiB.
+    pub max_attachment_bytes: u64,
+    /// Members per community. Default 10 000.
+    pub max_members: u32,
+    /// Whether only local actors may create communities (spec §5.3).
+    pub local_communities_only: bool,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            storage_dir: PathBuf::from("/var/lib/harmony/chat"),
+            max_attachment_bytes: 25 * 1024 * 1024,
+            max_members: 10_000,
+            local_communities_only: false,
+        }
+    }
 }
 
 /// How Harmony sets up and talks to its bundled Pocket ID. Present when
@@ -137,6 +163,10 @@ struct FileConfig {
     gateway_heartbeat_interval_secs: Option<u64>,
     gateway_resume_window_secs: Option<u64>,
     gateway_replay_buffer_events: Option<u64>,
+    chat_storage_dir: Option<String>,
+    chat_max_attachment_bytes: Option<u64>,
+    chat_max_members: Option<u32>,
+    chat_local_communities_only: Option<bool>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -369,6 +399,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             ..defaults
         };
 
+        let chat = self.chat();
+
         Config {
             listen,
             domain,
@@ -384,6 +416,46 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             database_connect_timeout: Duration::from_secs(connect_timeout_secs),
             database_max_connections: u32::try_from(max_connections).unwrap_or(u32::MAX),
             gateway,
+            chat,
+        }
+    }
+}
+
+impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    fn chat(&mut self) -> ChatConfig {
+        let defaults = ChatConfig::default();
+        let storage_dir = self
+            .text("HARMONY_CHAT_STORAGE_DIR", self.file.chat_storage_dir.as_ref())
+            .map_or(defaults.storage_dir, PathBuf::from);
+        let max_attachment_bytes = self.number(
+            "HARMONY_CHAT_MAX_ATTACHMENT_BYTES",
+            self.file.chat_max_attachment_bytes,
+            defaults.max_attachment_bytes,
+        );
+        let max_members = self.number(
+            "HARMONY_CHAT_MAX_MEMBERS",
+            self.file.chat_max_members.map(u64::from),
+            u64::from(defaults.max_members),
+        );
+        let local_communities_only = match self
+            .text("HARMONY_CHAT_LOCAL_COMMUNITIES_ONLY", None)
+            .as_deref()
+        {
+            None => self.file.chat_local_communities_only.unwrap_or(false),
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                self.problems.push(format!(
+                    "HARMONY_CHAT_LOCAL_COMMUNITIES_ONLY must be true or false, got {other:?}"
+                ));
+                false
+            }
+        };
+        ChatConfig {
+            storage_dir,
+            max_attachment_bytes,
+            max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
+            local_communities_only,
         }
     }
 }

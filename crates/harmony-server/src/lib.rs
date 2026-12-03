@@ -9,6 +9,7 @@ pub mod idp;
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
 
 pub mod capabilities;
+pub mod chat;
 pub mod config;
 mod error;
 pub mod gateway;
@@ -19,7 +20,7 @@ mod state;
 pub mod telemetry;
 
 pub use capabilities::{Capability, Endpoint, Extension};
-pub use config::{Config, ConfigError, LogFormat};
+pub use config::{ChatConfig, Config, ConfigError, LogFormat};
 pub use error::{ApiError, ApiJson, ErrorCode, FieldError};
 pub use routes::{builtin_extensions, router, router_with};
 pub use state::AppState;
