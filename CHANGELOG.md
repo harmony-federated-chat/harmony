@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `harmony-client`: `federation` module and `tls` helper.
 - Two-stack federation test setup (`make fed-up`, `make fed-down`, `make fed-smoke`) and
   `docs/federation-testing.md`.
+- `harmony-client`: chat SDK (`ChatClient`, event stream, end-to-end encryption handled invisibly,
+  file-backed key storage, multiple hosts with FSATs); gateway `send`; `wss://` trusts
+  `HARMONY_EXTRA_CA_FILE`.
+- Server: gateway service hooks; the chat extension wires subscriptions, commands and presence into
+  the gateway.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -72,6 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An accepted MLS commit voids the group's other pending reconcile leases, so a stale lease no
+  longer blocks the group for 30 seconds.
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
   update made in the same second as creation (disabled users now deactivate reliably).
 - Container image build with the harmony-desktop crate in the workspace.
