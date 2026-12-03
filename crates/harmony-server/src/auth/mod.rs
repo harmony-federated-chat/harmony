@@ -29,7 +29,7 @@ pub mod redirect;
 
 use std::{
     fmt::{self, Write as _},
-    sync::{Arc, OnceLock},
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -48,7 +48,10 @@ use crate::{
     error::{ApiError, ErrorCode},
     gateway::{AuthError, BoxFuture, SessionAuthenticator, SessionKey},
     idp::pocket_id::{self, OidcEndpoints},
-    repo::sessions::{RevokedSession, SessionRepo},
+    repo::{
+        ActorRepo,
+        sessions::{RevokedSession, SessionRepo},
+    },
 };
 
 /// Lifetime of a started login, between authorize and callback.
@@ -71,12 +74,44 @@ pub trait ActorLookup: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>>;
 }
 
+/// The SCIM-provisioned actors (core §6.2.1): an actor is found by the
+/// `externalId` its `IdP` identity maps to, and only while it is active.
+#[derive(Clone, Debug)]
+pub struct ScimActorLookup {
+    pool: PgPool,
+    domain: String,
+}
+
+impl ScimActorLookup {
+    /// Creates the lookup for a server with the given FID domain.
+    #[must_use]
+    pub const fn new(pool: PgPool, domain: String) -> Self {
+        Self { pool, domain }
+    }
+}
+
+impl ActorLookup for ScimActorLookup {
+    fn find_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>> {
+        Box::pin(async move {
+            let actor = ActorRepo::new(self.pool.clone())
+                .find_by_external_id(external_id)
+                .await?;
+            Ok(actor
+                .filter(|actor| actor.active)
+                .and_then(|actor| format!("{}@{}", actor.localpart, self.domain).parse().ok()))
+        })
+    }
+}
+
 /// Runtime pieces of the login that are not plain configuration: the lazily
 /// discovered `IdP` client and the actor lookup.
 #[derive(Default)]
 pub struct AuthRuntime {
     idp: OnceCell<Arc<OidcClient>>,
-    actors: OnceLock<Arc<dyn ActorLookup>>,
+    actors: RwLock<Option<Arc<dyn ActorLookup>>>,
 }
 
 impl fmt::Debug for AuthRuntime {
@@ -86,9 +121,10 @@ impl fmt::Debug for AuthRuntime {
 }
 
 impl AuthRuntime {
-    /// Installs the actor lookup. Returns `false` if one is set already.
-    pub fn set_actor_lookup(&self, lookup: Arc<dyn ActorLookup>) -> bool {
-        self.actors.set(lookup).is_ok()
+    /// Installs the actor lookup, replacing the previous one. `AppState::new`
+    /// installs [`ScimActorLookup`]; tests may substitute a fake.
+    pub fn set_actor_lookup(&self, lookup: Arc<dyn ActorLookup>) {
+        *self.actors.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
     }
 
     /// Fixes the `IdP` settings instead of discovering them (tests, and
@@ -98,8 +134,11 @@ impl AuthRuntime {
         self.idp.set(Arc::new(OidcClient::new(settings))).is_ok()
     }
 
-    pub(crate) fn actors(&self) -> Option<&Arc<dyn ActorLookup>> {
-        self.actors.get()
+    pub(crate) fn actors(&self) -> Option<Arc<dyn ActorLookup>> {
+        self.actors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The OIDC client: discovery and the client secret of `idp_config` are

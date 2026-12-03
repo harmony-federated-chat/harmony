@@ -52,6 +52,32 @@ code that writes SQL) and `state` (`AppState`: config and pool).
 Nothing is placed in front of Harmony's routes as an authentication proxy,
 because federation needs public discovery and certificate routes.
 
+## SCIM and actor accounts
+
+`crates/harmony-server/src/scim/` is the SCIM 2.0 service provider (core 6.2) at
+`/.p2/core/v1/scim/v2`. Every request needs the bearer token from `idp_config`
+(compared in constant time) and errors use the SCIM error document. It serves
+`ServiceProviderConfig`, `ResourceTypes`, `Schemas`, and `Users` and `Groups`
+(create, get, list with `filter`, `startIndex` and `count`, `PUT`, `PATCH`,
+`DELETE`). `ETag` and `If-Match` follow `meta.version`. Sorting, bulk and
+`.search` are not supported, and filters do not support `valuePath` brackets.
+
+Accounts live in the `actors` table behind `repo::ActorRepo`
+(`find_by_external_id` is what the OIDC login uses, `find_by_localpart`,
+`find_by_id`):
+
+- `userName` is the FID localpart: lowercased and checked with `harmony-core`'s
+  FID rules (so at most 160 characters of `a-z 0-9 . _ % + -`), unique
+  case-insensitively, `409 uniqueness` on a clash.
+- `externalId` is required and unique; it is the identity provider's subject.
+- A new actor has `status = pending` until its first ID-Cert is issued
+  (`ActorRepo::mark_active`, core 6.5).
+- `active: false` deactivates the account. `DELETE` tombstones it (`deleted_at`);
+  the row keeps its localpart and `externalId`, so an FID is never reused.
+- A `userName` change moves the localpart, unless the actor has the persisted
+  override (`localpart_persist`, scope `p2:core:fid:manage:persist`, core 6.3.1).
+  The localpart-only migration (core 12) is a `HOOK(localpart-migration)`.
+
 ## Identity provider setup
 
 After the migrations, the server runs `idp::pocket_id::bootstrap` in the
@@ -66,8 +92,8 @@ writes what differs, so it is a no-op on later starts. It makes sure that:
 - a SCIM service provider for that client points at
   `<HARMONY_INTERNAL_URL>/.p2/core/v1/scim/v2` with a random bearer token.
   Pocket ID sets SCIM `externalId` to the user ID, which is the OIDC `sub`
-  (core 6.2.1, with public subject identifiers). The SCIM server is part of
-  milestone M3; until then the sync fails, which is logged and tolerated;
+  (core 6.2.1, with public subject identifiers). Harmony's SCIM server
+  (below) receives the sync;
 - invite-based signups (`allowUserSignups = withToken`) and emailed login codes
   (`emailOneTimeAccessAsUnauthenticatedEnabled`) are enabled. Login codes need
   SMTP, which compose does not configure: set it in Pocket ID's settings

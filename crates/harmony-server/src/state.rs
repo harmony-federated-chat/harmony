@@ -9,9 +9,9 @@ use sqlx::PgPool;
 
 use crate::{
     Config,
-    auth::{AuthRuntime, HsatAuthenticator},
+    auth::{AuthRuntime, HsatAuthenticator, ScimActorLookup},
     gateway::{GatewayState, StaticServices},
-    repo::ServerMetaRepo,
+    repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
 /// State shared by all handlers. Cheap to clone.
@@ -38,11 +38,16 @@ impl AppState {
             Arc::new(HsatAuthenticator::new(pool.clone())),
             Arc::new(StaticServices::default()),
         );
+        let auth = AuthRuntime::default();
+        auth.set_actor_lookup(Arc::new(ScimActorLookup::new(
+            pool.clone(),
+            config.domain.clone(),
+        )));
         Self {
             config: Arc::new(config),
             pool,
             gateway,
-            auth: Arc::default(),
+            auth: Arc::new(auth),
         }
     }
 
@@ -57,5 +62,17 @@ impl AppState {
     #[must_use]
     pub fn server_meta(&self) -> ServerMetaRepo {
         ServerMetaRepo::new(self.pool.clone())
+    }
+
+    /// The actor account repository.
+    #[must_use]
+    pub fn actors(&self) -> ActorRepo {
+        ActorRepo::new(self.pool.clone())
+    }
+
+    /// The SCIM group repository.
+    #[must_use]
+    pub fn groups(&self) -> GroupRepo {
+        GroupRepo::new(self.pool.clone())
     }
 }

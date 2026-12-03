@@ -6,10 +6,13 @@
 pub mod auth;
 pub mod canonical_json;
 pub mod certs;
+pub mod challenge;
 pub mod dn;
+mod encoding;
 pub mod fid;
 pub mod gateway;
 pub mod keys;
+pub mod message;
 pub mod namespace;
 pub mod pkce;
 pub mod session_id;
