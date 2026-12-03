@@ -135,7 +135,11 @@ impl GatewayState {
     /// real authentication is plugged in with [`GatewayState::new`].
     #[must_use]
     pub fn unauthenticated(config: GatewayConfig) -> Self {
-        Self::new(config, Arc::new(RejectAll), Arc::new(StaticServices::default()))
+        Self::new(
+            config,
+            Arc::new(RejectAll),
+            Arc::new(StaticServices::default()),
+        )
     }
 
     /// The hub other features publish through.

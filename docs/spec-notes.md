@@ -131,3 +131,59 @@ The section is an unfinished TODO. Harmony implements its TL;DR: zstd is
 offered on the HTTP API, uncompressed stays available, and request bodies may
 be zstd compressed. Recommended zstd levels are only relevant for the gateway,
 which is not built yet; HTTP responses use the library default level.
+
+## §5.3 and §10 Gateway
+
+- **No endpoint path.** Neither §5.3 nor §10 says where the WebSocket is served.
+  Harmony serves it at `/.p2/core/v1/gateway`, under the core base path, and lists
+  it in the capabilities response. The reference OpenAPI also puts `/gateway`
+  under core.
+- **Encoding.** §5.3 names no encoding. Harmony uses one JSON envelope per
+  WebSocket text frame; binary frames are answered with close code 4002.
+- **Sequence numbers.** §10.7.1.3 says the counter "starts at 0 for the first
+  event sent by the server" and "increases by one for every gateway message",
+  and §10.1 says every connection has its own counter, yet resuming (§10.5)
+  needs numbers that continue across connections. Harmony reads it so: Hello
+  is always sent with `s: 0` and is not part of the session sequence. The
+  session's counter starts at 1 (Identify ACK) and continues across resumed
+  connections. Hello, Heartbeat ACK and Heartbeat Request are control messages:
+  they carry no `s` (Hello excepted), are never buffered or replayed, so
+  clients must not treat missing numbers on them as a gap.
+- **Heartbeat ACK and request examples.** The ACK example has `s: 1`, yet a
+  separate counter value per ACK would make the replay buffer contain
+  acknowledgements; Harmony omits `s`. The heartbeat request example uses
+  `op: 7` (the ACK opcode); opcode 11 from the table is used.
+- **Identify ACK echoes the token.** The example payload of opcode 12 is the
+  token. Harmony follows it, though the value tells the client nothing.
+- **Resumed payload.** The example JSON is malformed. Harmony sends opcode 10 with
+  `d` as an array of envelopes, each keeping its original `s`. Resumed has no
+  `s` itself. After it, new events continue with the next number.
+- **Close code for unresumable requests.** §10.5 says "ex.: 4010". Harmony uses
+  4010 for every refused resume: unknown session, expired window, events
+  evicted from the buffer, or a sequence number the server never sent.
+- **Heartbeat acknowledges events.** §10.2 and §10.4 say heartbeat sequence
+  numbers "form an application-layer acknowledgement". Harmony drops buffered
+  events up to the heartbeat's number. A number above the last sent or below a
+  number already acknowledged is invalid (4007).
+- **Identify timeout.** Not specified. A connection that has not identified
+  within `identify_timeout` is closed with 4009. Heartbeats are accepted
+  before identifying (§5.3 shows them first).
+- **Client heartbeat before any event.** `d` is `null`; with a number before
+  identifying the server answers 4007.
+- **Actor certificate invalidation (opcode 4).** The example quotes `serial` and
+  `invalidSince` as strings although the table says `uint64`. Harmony accepts
+  both and sends numbers. A client-sent invalidation is accepted but not
+  processed yet.
+- **Disconnected sessions.** The two-minute resume window (§10.4) starts when the
+  connection ends. A clean close by the client (1000) does not end the session:
+  it stays resumable until the window passes.
+- **New Session (§6.11).** The event is dispatched when a session is created
+  (`GatewayHub::announce_new_session`), not on connect. The spec also requires
+  that clients "re-establishing connections MUST be updated on any new
+  sessions generated during their absence": that works through the replay
+  buffer within the resume window. After a fresh identify, the client has to
+  learn about missed sessions from the sessions API, which does not exist yet.
+- **Namespaces `n`.** `core` is a bare string and not a URI, so it cannot be a
+  `Namespace` value (which would normalise it to `https://core`).
+  Extension messages sent by clients are not handled yet and close the
+  connection with 4001.

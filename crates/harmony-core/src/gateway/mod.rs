@@ -68,7 +68,9 @@ impl<'de> Deserialize<'de> for GatewayNamespace {
         if s == "core" {
             return Ok(Self::Core);
         }
-        s.parse().map(Self::Extension).map_err(serde::de::Error::custom)
+        s.parse()
+            .map(Self::Extension)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -85,7 +87,11 @@ pub struct Envelope {
     /// Opcode, defined by the namespace.
     pub op: u16,
     /// Event data. Absent for some events (heartbeat ACK).
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub d: Option<Value>,
     /// Sequence number, present on events sent by the server (never sent to it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,8 +278,8 @@ fn data<T: DeserializeOwned>(env: &Envelope) -> Result<T, DecodeError> {
     serde_json::from_value(d).map_err(|e| DecodeError::InvalidPayload(e.to_string()))
 }
 
-fn encode<T: Serialize>(payload: &T) -> Option<Value> {
-    Some(serde_json::to_value(payload).expect("payload is representable as JSON"))
+fn encode<T: Serialize>(payload: &T) -> Value {
+    serde_json::to_value(payload).expect("payload is representable as JSON")
 }
 
 /// Accepts a number or a decimal string. The spec example for opcode 4 quotes
@@ -467,13 +473,16 @@ impl ClientPayload {
     pub fn to_envelope(&self) -> Envelope {
         let core = |op: Opcode, d| Envelope::new(GatewayNamespace::Core, op.into(), d);
         match self {
-            Self::Heartbeat(seq) => core(Opcode::Heartbeat, Some(seq.map_or(Value::Null, Value::from))),
-            Self::Identify(p) => core(Opcode::Identify, encode(p)),
+            Self::Heartbeat(seq) => core(
+                Opcode::Heartbeat,
+                Some(seq.map_or(Value::Null, Value::from)),
+            ),
+            Self::Identify(p) => core(Opcode::Identify, Some(encode(p))),
             Self::ActorCertificateInvalidation(p) => {
-                core(Opcode::ActorCertificateInvalidation, encode(p))
+                core(Opcode::ActorCertificateInvalidation, Some(encode(p)))
             }
-            Self::Resume(p) => core(Opcode::Resume, encode(p)),
-            Self::ServiceChannel(p) => core(Opcode::ServiceChannel, encode(p)),
+            Self::Resume(p) => core(Opcode::Resume, Some(encode(p))),
+            Self::ServiceChannel(p) => core(Opcode::ServiceChannel, Some(encode(p))),
             Self::Extension(env) => env.clone(),
         }
     }
@@ -547,20 +556,28 @@ impl ServerPayload {
             s,
         };
         match self {
-            Self::Hello(p) => core(Opcode::Hello, encode(p)),
-            Self::NewSession(p) => core(Opcode::NewSession, encode(p)),
+            Self::Hello(p) => core(Opcode::Hello, Some(encode(p))),
+            Self::NewSession(p) => core(Opcode::NewSession, Some(encode(p))),
             Self::ActorCertificateInvalidation(p) => {
-                core(Opcode::ActorCertificateInvalidation, encode(p))
+                core(Opcode::ActorCertificateInvalidation, Some(encode(p)))
             }
-            Self::ServerCertificateChange(p) => core(Opcode::ServerCertificateChange, encode(p)),
+            Self::ServerCertificateChange(p) => {
+                core(Opcode::ServerCertificateChange, Some(encode(p)))
+            }
             Self::HeartbeatAck => core(Opcode::HeartbeatAck, None),
-            Self::ServiceChannel(p) => core(Opcode::ServiceChannel, encode(p)),
-            Self::ServiceChannelAck(p) => core(Opcode::ServiceChannelAck, encode(p)),
-            Self::Resumed(events) => core(Opcode::Resumed, encode(events)),
-            Self::HeartbeatRequest => core(Opcode::HeartbeatRequest, Some(Value::Object(serde_json::Map::new()))),
-            Self::IdentifyAck(p) => core(Opcode::IdentifyAck, encode(p)),
-            Self::ContinuityModeChange(p) => core(Opcode::ContinuityModeChange, encode(p)),
-            Self::Extension(env) => Envelope { s: s.or(env.s), ..env.clone() },
+            Self::ServiceChannel(p) => core(Opcode::ServiceChannel, Some(encode(p))),
+            Self::ServiceChannelAck(p) => core(Opcode::ServiceChannelAck, Some(encode(p))),
+            Self::Resumed(events) => core(Opcode::Resumed, Some(encode(events))),
+            Self::HeartbeatRequest => core(
+                Opcode::HeartbeatRequest,
+                Some(Value::Object(serde_json::Map::new())),
+            ),
+            Self::IdentifyAck(p) => core(Opcode::IdentifyAck, Some(encode(p))),
+            Self::ContinuityModeChange(p) => core(Opcode::ContinuityModeChange, Some(encode(p))),
+            Self::Extension(env) => Envelope {
+                s: s.or(env.s),
+                ..env.clone()
+            },
         }
     }
 }

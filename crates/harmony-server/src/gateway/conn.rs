@@ -11,10 +11,10 @@ use harmony_core::gateway::{
 };
 use tokio::time::{Instant, sleep_until};
 
+use super::GatewayState;
 use super::auth::{AuthError, SessionKey};
 use super::hub::{Attached, Command};
 use super::timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
-use super::GatewayState;
 
 /// How a connection ended.
 enum Outcome {
@@ -39,7 +39,10 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
     let interval_ms = u32::try_from(config.heartbeat_interval.as_millis()).unwrap_or(u32::MAX);
     // The Hello event is sent with s = 0 and is not part of the session's
     // sequence (see docs/spec-notes.md).
-    let hello = ServerPayload::Hello(Hello { heartbeat_interval: interval_ms }).to_envelope(Some(0));
+    let hello = ServerPayload::Hello(Hello {
+        heartbeat_interval: interval_ms,
+    })
+    .to_envelope(Some(0));
     if send(&mut socket, &hello).await.is_err() {
         return;
     }
@@ -57,18 +60,31 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
     };
     let outcome = conn.drive(&mut socket).await;
     if let Outcome::Close(code, reason) = outcome {
-        tracing::debug!(code = u16::from(code), reason, "gateway connection closed by server");
-        let frame = CloseFrame { code: code.into(), reason: reason.into() };
+        tracing::debug!(
+            code = u16::from(code),
+            reason,
+            "gateway connection closed by server"
+        );
+        let frame = CloseFrame {
+            code: code.into(),
+            reason: reason.into(),
+        };
         let _ = socket.send(Message::Close(Some(frame))).await;
     }
     if let Some(attached) = conn.attached {
-        conn.state.hub().detach(&attached.key, attached.attachment).await;
+        conn.state
+            .hub()
+            .detach(&attached.key, attached.attachment)
+            .await;
     }
 }
 
 async fn send(socket: &mut WebSocket, envelope: &Envelope) -> Result<(), ()> {
     let text = serde_json::to_string(envelope).map_err(|_| ())?;
-    socket.send(Message::Text(text.into())).await.map_err(|_| ())
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
 }
 
 async fn next_command(attached: &mut Option<Attached>) -> Option<Command> {
@@ -125,7 +141,10 @@ impl Connection {
         let text = match message {
             Message::Text(text) => text,
             Message::Binary(_) => {
-                return Some(Outcome::Close(CloseCode::InvalidPayload, "binary frames are not supported"));
+                return Some(Outcome::Close(
+                    CloseCode::InvalidPayload,
+                    "binary frames are not supported",
+                ));
             }
             Message::Ping(_) | Message::Pong(_) => return None,
             Message::Close(_) => return Some(Outcome::Gone),
@@ -143,7 +162,11 @@ impl Connection {
         self.on_payload(socket, payload).await
     }
 
-    async fn on_payload(&mut self, socket: &mut WebSocket, payload: ClientPayload) -> Option<Outcome> {
+    async fn on_payload(
+        &mut self,
+        socket: &mut WebSocket,
+        payload: ClientPayload,
+    ) -> Option<Outcome> {
         let hub = self.state.hub().clone();
         match payload {
             ClientPayload::Heartbeat(seq) => {
@@ -153,7 +176,10 @@ impl Connection {
                     (None, Some(_)) => false,
                 };
                 if !valid {
-                    return Some(Outcome::Close(CloseCode::InvalidSequenceNumber, "invalid sequence number"));
+                    return Some(Outcome::Close(
+                        CloseCode::InvalidSequenceNumber,
+                        "invalid sequence number",
+                    ));
                 }
                 self.heartbeat.beat(Instant::now());
                 let ack = ServerPayload::HeartbeatAck.to_envelope(None);
@@ -163,7 +189,10 @@ impl Connection {
             }
             ClientPayload::Identify(identify) => {
                 if self.attached.is_some() {
-                    return Some(Outcome::Close(CloseCode::AlreadyAuthenticated, "already authenticated"));
+                    return Some(Outcome::Close(
+                        CloseCode::AlreadyAuthenticated,
+                        "already authenticated",
+                    ));
                 }
                 let key = match self.authenticate(&identify.token).await {
                     Ok(key) => key,
@@ -172,12 +201,18 @@ impl Connection {
                 tracing::debug!(fid = %key.fid, session = %key.session, "gateway identify");
                 let attached = hub.attach_fresh(&key).await;
                 self.attached = Some(attached);
-                let ack = ServerPayload::IdentifyAck(IdentifyAck { token: identify.token }).to_envelope(None);
+                let ack = ServerPayload::IdentifyAck(IdentifyAck {
+                    token: identify.token,
+                })
+                .to_envelope(None);
                 hub.publish_to_session(&key, ack).await;
             }
             ClientPayload::Resume(resume) => {
                 if self.attached.is_some() {
-                    return Some(Outcome::Close(CloseCode::AlreadyAuthenticated, "already authenticated"));
+                    return Some(Outcome::Close(
+                        CloseCode::AlreadyAuthenticated,
+                        "already authenticated",
+                    ));
                 }
                 let key = match self.authenticate(&resume.token).await {
                     Ok(key) => key,
@@ -190,29 +225,44 @@ impl Connection {
                         self.heartbeat.beat(Instant::now());
                     }
                     Err(_) => {
-                        return Some(Outcome::Close(CloseCode::Unresumeable, "session cannot be resumed"));
+                        return Some(Outcome::Close(
+                            CloseCode::Unresumeable,
+                            "session cannot be resumed",
+                        ));
                     }
                 }
             }
             ClientPayload::ServiceChannel(request) => {
                 let Some(key) = self.attached.as_ref().map(|a| a.key.clone()) else {
-                    return Some(Outcome::Close(CloseCode::NotAuthenticated, "not authenticated"));
+                    return Some(Outcome::Close(
+                        CloseCode::NotAuthenticated,
+                        "not authenticated",
+                    ));
                 };
                 self.on_service_channel(&key, request).await;
             }
             ClientPayload::ActorCertificateInvalidation(_) => {
                 if self.attached.is_none() {
-                    return Some(Outcome::Close(CloseCode::NotAuthenticated, "not authenticated"));
+                    return Some(Outcome::Close(
+                        CloseCode::NotAuthenticated,
+                        "not authenticated",
+                    ));
                 }
                 // TODO(m3-certs): verify the signature, record the
                 // invalidation and fan it out to the actor's other sessions.
             }
             ClientPayload::Extension(_) => {
                 if self.attached.is_none() {
-                    return Some(Outcome::Close(CloseCode::NotAuthenticated, "not authenticated"));
+                    return Some(Outcome::Close(
+                        CloseCode::NotAuthenticated,
+                        "not authenticated",
+                    ));
                 }
                 // No extension handles client messages yet.
-                return Some(Outcome::Close(CloseCode::UnknownOpcode, "unknown namespace"));
+                return Some(Outcome::Close(
+                    CloseCode::UnknownOpcode,
+                    "unknown namespace",
+                ));
             }
             _ => return Some(Outcome::Close(CloseCode::UnknownOpcode, "unknown opcode")),
         }
@@ -222,12 +272,16 @@ impl Connection {
     async fn authenticate(&self, token: &str) -> Result<SessionKey, Outcome> {
         match self.state.authenticator().authenticate(token).await {
             Ok(key) => Ok(key),
-            Err(AuthError::Invalid) => {
-                Err(Outcome::Close(CloseCode::InvalidAuthentication, "invalid authentication"))
-            }
+            Err(AuthError::Invalid) => Err(Outcome::Close(
+                CloseCode::InvalidAuthentication,
+                "invalid authentication",
+            )),
             Err(AuthError::Unavailable(why)) => {
                 tracing::warn!(%why, "gateway authentication unavailable");
-                Err(Outcome::Close(CloseCode::UnknownError, "authentication unavailable"))
+                Err(Outcome::Close(
+                    CloseCode::UnknownError,
+                    "authentication unavailable",
+                ))
             }
         }
     }

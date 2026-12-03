@@ -140,3 +140,27 @@ fn secrets_never_appear_in_debug_or_error_output() {
     let err = load(None, &[("HARMONY_DATABASE_URL", "mysql://u:hunter2@db/x")]).unwrap_err();
     assert!(!err.contains("hunter2"), "{err}");
 }
+
+#[test]
+fn gateway_settings_have_defaults_and_can_be_overridden() {
+    let config = load(None, &[DB]).unwrap();
+    assert_eq!(config.gateway.heartbeat_interval, Duration::from_secs(45));
+    assert_eq!(config.gateway.resume_window, Duration::from_secs(120));
+    assert_eq!(config.gateway.replay_buffer_events, 1024);
+
+    let config = load(
+        Some("gateway_resume_window_secs = 60"),
+        &[
+            DB,
+            ("HARMONY_GATEWAY_HEARTBEAT_INTERVAL_SECS", "30"),
+            ("HARMONY_GATEWAY_REPLAY_BUFFER_EVENTS", "50"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.gateway.heartbeat_interval, Duration::from_secs(30));
+    assert_eq!(config.gateway.resume_window, Duration::from_secs(60));
+    assert_eq!(config.gateway.replay_buffer_events, 50);
+
+    let err = load(None, &[DB, ("HARMONY_GATEWAY_RESUME_WINDOW_SECS", "0")]).unwrap_err();
+    assert!(err.contains("HARMONY_GATEWAY_RESUME_WINDOW_SECS"), "{err}");
+}

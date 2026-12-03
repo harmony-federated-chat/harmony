@@ -100,7 +100,11 @@ impl ReplayStore for InMemoryReplayStore {
     fn acknowledge<'a>(&'a self, key: &'a SessionKey, through: u64) -> BoxFuture<'a, ()> {
         if let Some(buffer) = self.buffer(key) {
             let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-            while buffer.events.front().is_some_and(|e| e.s.unwrap_or(0) <= through) {
+            while buffer
+                .events
+                .front()
+                .is_some_and(|e| e.s.unwrap_or(0) <= through)
+            {
                 buffer.events.pop_front();
             }
             buffer.dropped_through = buffer.dropped_through.max(through);
@@ -177,13 +181,13 @@ mod tests {
         fill(&store, 5).await;
         let events = store.events_after(&key(), 2).await.unwrap();
         assert_eq!(seqs(&events), [3, 4, 5]);
-        assert!(store.events_after(&key(), 5).await.unwrap().is_empty());
+        assert_eq!(store.events_after(&key(), 5).await, Ok(Vec::new()));
     }
 
     #[tokio::test]
     async fn an_unknown_session_replays_nothing_from_zero() {
         let store = InMemoryReplayStore::new(10);
-        assert!(store.events_after(&key(), 0).await.unwrap().is_empty());
+        assert_eq!(store.events_after(&key(), 0).await, Ok(Vec::new()));
         assert_eq!(store.events_after(&key(), 3).await, Err(ReplayGap));
     }
 
@@ -201,7 +205,10 @@ mod tests {
     async fn eviction_makes_older_resumes_impossible() {
         let store = InMemoryReplayStore::new(3);
         fill(&store, 5).await; // keeps 3, 4, 5; evicted 1 and 2
-        assert_eq!(seqs(&store.events_after(&key(), 2).await.unwrap()), [3, 4, 5]);
+        assert_eq!(
+            seqs(&store.events_after(&key(), 2).await.unwrap()),
+            [3, 4, 5]
+        );
         assert_eq!(store.events_after(&key(), 1).await, Err(ReplayGap));
     }
 

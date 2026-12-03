@@ -109,7 +109,11 @@ impl ServicePolicy for StaticServices {
     ) -> BoxFuture<'a, Result<(), String>> {
         let known = action == ChannelAction::Unsubscribe || self.0.contains(service);
         Box::pin(async move {
-            if known { Ok(()) } else { Err("Service not found".to_owned()) }
+            if known {
+                Ok(())
+            } else {
+                Err("Service not found".to_owned())
+            }
         })
     }
 }

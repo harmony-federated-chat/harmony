@@ -35,7 +35,12 @@ pub struct HeartbeatTracker {
 impl HeartbeatTracker {
     /// Starts tracking at `now`, as when the connection opened.
     #[must_use]
-    pub const fn new(interval: Duration, grace: Duration, request_timeout: Duration, now: Instant) -> Self {
+    pub const fn new(
+        interval: Duration,
+        grace: Duration,
+        request_timeout: Duration,
+        now: Instant,
+    ) -> Self {
         Self {
             interval,
             grace,

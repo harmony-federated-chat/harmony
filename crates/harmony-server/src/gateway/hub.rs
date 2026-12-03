@@ -18,8 +18,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use harmony_core::fid::Fid;
 use harmony_core::gateway::{
-    CertPem, CloseCode, Envelope, GatewayNamespace, NewSession, ServerPayload, ServiceChannel,
-    ChannelAction,
+    CertPem, ChannelAction, CloseCode, Envelope, GatewayNamespace, NewSession, ServerPayload,
+    ServiceChannel,
 };
 use harmony_core::session_id::SessionId;
 use tokio::sync::{Mutex, mpsc};
@@ -169,8 +169,7 @@ impl GatewayHub {
     pub async fn publish_to_service(&self, service: &str, event: &Envelope) -> usize {
         let keys: Vec<SessionKey> = read(&self.inner.services)
             .get(service)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |set| set.iter().cloned().collect());
         let mut delivered = 0;
         for key in keys {
             if self.publish_to_session(&key, event.clone()).await {
@@ -203,7 +202,8 @@ impl GatewayHub {
     /// the actor (core §6.11). Returns how many sessions got it.
     pub async fn announce_new_session(&self, new: &SessionKey, cert: CertPem) -> usize {
         let event = ServerPayload::NewSession(NewSession { cert }).to_envelope(None);
-        self.publish_to_actor(&new.fid, Some(&new.session), &event).await
+        self.publish_to_actor(&new.fid, Some(&new.session), &event)
+            .await
     }
 
     /// Tells the subscribers of `service` that the channel was closed, and
@@ -214,7 +214,9 @@ impl GatewayHub {
             service: service.to_owned(),
         })
         .to_envelope(None);
-        let keys = write(&self.inner.services).remove(service).unwrap_or_default();
+        let keys = write(&self.inner.services)
+            .remove(service)
+            .unwrap_or_default();
         for key in keys {
             if let Some(entry) = self.entry(&key) {
                 entry.core.lock().await.subscriptions.remove(service);
@@ -246,7 +248,9 @@ impl GatewayHub {
             // The counter overflowed: the client must start a new session
             // (core §10.7.1.3).
             if let Some(attachment) = core.attached.take() {
-                let _ = attachment.tx.try_send(Command::Close(CloseCode::Unresumeable, "sequence overflow"));
+                let _ = attachment
+                    .tx
+                    .try_send(Command::Close(CloseCode::Unresumeable, "sequence overflow"));
             }
             drop(core);
             self.remove_entry(entry).await;
@@ -285,11 +289,17 @@ impl GatewayHub {
         let old = write(&self.inner.sessions).insert(key.clone(), Arc::clone(&entry));
         if let Some(old) = old {
             if let Some(attachment) = &old.core.lock().await.attached {
-                let _ = attachment.tx.try_send(Command::Close(CloseCode::UnknownError, "superseded"));
+                let _ = attachment
+                    .tx
+                    .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
             }
             self.retire(&old).await;
         }
-        Attached { key: key.clone(), attachment, rx }
+        Attached {
+            key: key.clone(),
+            attachment,
+            rx,
+        }
     }
 
     /// Re-attaches to a session after `after`, the last sequence number the
@@ -320,15 +330,22 @@ impl GatewayHub {
         self.inner.store.acknowledge(key, after).await;
         core.acked = core.acked.max(after);
         if let Some(old) = core.attached.take() {
-            let _ = old.tx.try_send(Command::Close(CloseCode::UnknownError, "superseded"));
+            let _ = old
+                .tx
+                .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
         }
         let (tx, rx) = mpsc::channel(self.inner.config.replay_buffer_events.max(16));
         let resumed = ServerPayload::Resumed(events).to_envelope(None);
-        tx.try_send(Command::Event(resumed)).map_err(|_| NotResumable)?;
+        tx.try_send(Command::Event(resumed))
+            .map_err(|_| NotResumable)?;
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
         core.attached = Some(Attachment { id: attachment, tx });
         core.detached_since = None;
-        Ok(Attached { key: key.clone(), attachment, rx })
+        Ok(Attached {
+            key: key.clone(),
+            attachment,
+            rx,
+        })
     }
 
     /// The connection ended. The session stays resumable for the resume window.
@@ -343,7 +360,11 @@ impl GatewayHub {
     }
 
     /// Records that the client received everything up to `seq` (heartbeat).
-    pub(crate) async fn acknowledge(&self, key: &SessionKey, seq: u64) -> Result<(), InvalidSequence> {
+    pub(crate) async fn acknowledge(
+        &self,
+        key: &SessionKey,
+        seq: u64,
+    ) -> Result<(), InvalidSequence> {
         let entry = self.entry(key).ok_or(InvalidSequence)?;
         let mut core = entry.core.lock().await;
         if seq >= core.next_seq || seq < core.acked {
@@ -410,7 +431,10 @@ impl GatewayHub {
     async fn remove_entry(&self, entry: &Arc<Entry>) {
         {
             let mut sessions = write(&self.inner.sessions);
-            if sessions.get(&entry.key).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            if sessions
+                .get(&entry.key)
+                .is_some_and(|e| Arc::ptr_eq(e, entry))
+            {
                 sessions.remove(&entry.key);
             }
         }
@@ -440,4 +464,229 @@ impl GatewayHub {
 #[must_use]
 pub fn service_event(namespace: GatewayNamespace, op: u16, d: serde_json::Value) -> Envelope {
     Envelope::new(namespace, op, Some(d))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn key(session: &str) -> SessionKey {
+        SessionKey::new("a@example.org".parse().unwrap(), session.parse().unwrap())
+    }
+
+    fn event(n: u64) -> Envelope {
+        Envelope::extension(
+            "https://example.org/test".parse().unwrap(),
+            1,
+            &json!({ "n": n }),
+        )
+    }
+
+    async fn next_event(attached: &mut Attached) -> Envelope {
+        match attached.rx.recv().await {
+            Some(Command::Event(event)) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    fn hub() -> GatewayHub {
+        GatewayHub::new(GatewayConfig::default())
+    }
+
+    #[tokio::test]
+    async fn events_get_consecutive_sequence_numbers_from_one() {
+        let hub = hub();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        for n in 0..3 {
+            assert!(hub.publish_to_session(&key("s1"), event(n)).await);
+        }
+        let seqs = [
+            next_event(&mut a).await.s,
+            next_event(&mut a).await.s,
+            next_event(&mut a).await.s,
+        ];
+        assert_eq!(seqs, [Some(1), Some(2), Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn publishing_to_an_unknown_session_does_nothing() {
+        assert!(!hub().publish_to_session(&key("nope"), event(0)).await);
+    }
+
+    #[tokio::test]
+    async fn resume_replays_missed_events_first() {
+        let hub = hub();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        for n in 0..4 {
+            hub.publish_to_session(&key("s1"), event(n)).await;
+        }
+        let _ = next_event(&mut a).await; // seq 1 received
+        hub.detach(&a.key, a.attachment).await;
+        hub.publish_to_session(&key("s1"), event(4)).await; // seq 5, while detached
+
+        let mut b = hub.attach_resume(&key("s1"), 1).await.unwrap();
+        let resumed = next_event(&mut b).await;
+        let Ok(ServerPayload::Resumed(replayed)) = ServerPayload::from_envelope(resumed) else {
+            panic!("first command must be Resumed");
+        };
+        let seqs: Vec<_> = replayed.iter().map(|e| e.s.unwrap()).collect();
+        assert_eq!(seqs, [2, 3, 4, 5]);
+        hub.publish_to_session(&key("s1"), event(5)).await;
+        assert_eq!(next_event(&mut b).await.s, Some(6));
+    }
+
+    #[tokio::test]
+    async fn resume_is_refused_for_unknown_future_or_acknowledged_sequences() {
+        let hub = hub();
+        let a = hub.attach_fresh(&key("s1")).await;
+        for n in 0..3 {
+            hub.publish_to_session(&key("s1"), event(n)).await;
+        }
+        hub.detach(&a.key, a.attachment).await;
+        assert!(hub.attach_resume(&key("unknown"), 0).await.is_err());
+        assert!(
+            hub.attach_resume(&key("s1"), 4).await.is_err(),
+            "ahead of the server"
+        );
+        hub.acknowledge(&key("s1"), 2).await.unwrap();
+        assert!(
+            hub.attach_resume(&key("s1"), 1).await.is_err(),
+            "below the acknowledged"
+        );
+        assert!(hub.attach_resume(&key("s1"), 2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_fails_after_the_window() {
+        let config = GatewayConfig {
+            resume_window: Duration::from_millis(30),
+            ..GatewayConfig::default()
+        };
+        let hub = GatewayHub::new(config);
+        let a = hub.attach_fresh(&key("s1")).await;
+        hub.detach(&a.key, a.attachment).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(hub.attach_resume(&key("s1"), 0).await.is_err());
+        assert!(!hub.has_session(&key("s1")), "expired sessions are removed");
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_only_expired_detached_sessions() {
+        let config = GatewayConfig {
+            resume_window: Duration::from_millis(30),
+            ..GatewayConfig::default()
+        };
+        let hub = GatewayHub::new(config);
+        let a = hub.attach_fresh(&key("gone")).await;
+        let _b = hub.attach_fresh(&key("live")).await;
+        hub.detach(&a.key, a.attachment).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(hub.sweep().await, 1);
+        assert!(hub.has_session(&key("live")));
+        assert!(!hub.has_session(&key("gone")));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_acknowledgements_must_be_plausible() {
+        let hub = hub();
+        let _a = hub.attach_fresh(&key("s1")).await;
+        for n in 0..3 {
+            hub.publish_to_session(&key("s1"), event(n)).await;
+        }
+        assert!(hub.acknowledge(&key("s1"), 2).await.is_ok());
+        assert!(
+            hub.acknowledge(&key("s1"), 2).await.is_ok(),
+            "repeating is fine"
+        );
+        assert_eq!(
+            hub.acknowledge(&key("s1"), 1).await,
+            Err(InvalidSequence),
+            "going back"
+        );
+        assert_eq!(
+            hub.acknowledge(&key("s1"), 9).await,
+            Err(InvalidSequence),
+            "from the future"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_events_reach_only_subscribers() {
+        let hub = hub();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        let mut b = hub.attach_fresh(&key("s2")).await;
+        hub.subscribe(&key("s1"), "chat").await;
+        assert_eq!(hub.publish_to_service("chat", &event(1)).await, 1);
+        assert_eq!(next_event(&mut a).await.s, Some(1));
+        hub.unsubscribe(&key("s1"), "chat").await;
+        assert_eq!(hub.publish_to_service("chat", &event(2)).await, 0);
+        assert!(b.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_attach_replaces_the_old_session() {
+        let hub = hub();
+        let mut old = hub.attach_fresh(&key("s1")).await;
+        hub.subscribe(&key("s1"), "chat").await;
+        hub.publish_to_session(&key("s1"), event(0)).await;
+        let mut new = hub.attach_fresh(&key("s1")).await;
+        assert!(
+            matches!(old.rx.recv().await, Some(Command::Event(_))),
+            "queued before the replacement"
+        );
+        assert!(matches!(
+            old.rx.recv().await,
+            Some(Command::Close(CloseCode::UnknownError, _))
+        ));
+        assert_eq!(
+            hub.publish_to_service("chat", &event(1)).await,
+            0,
+            "subscriptions are reset"
+        );
+        hub.publish_to_session(&key("s1"), event(2)).await;
+        assert_eq!(next_event(&mut new).await.s, Some(1), "sequence restarts");
+        assert_eq!(hub.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn new_session_goes_to_the_other_sessions_of_the_actor() {
+        let hub = hub();
+        let mut s1 = hub.attach_fresh(&key("s1")).await;
+        let mut s2 = hub.attach_fresh(&key("s2")).await;
+        let other = SessionKey::new("b@example.org".parse().unwrap(), "s1".parse().unwrap());
+        let mut stranger = hub.attach_fresh(&other).await;
+        let delivered = hub
+            .announce_new_session(&key("s2"), CertPem("pem".into()))
+            .await;
+        assert_eq!(delivered, 1);
+        let got = next_event(&mut s1).await;
+        assert_eq!(got.op, 3);
+        assert!(s2.rx.try_recv().is_err());
+        assert!(stranger.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_detaches_the_connection_but_keeps_the_events() {
+        let config = GatewayConfig {
+            replay_buffer_events: 16,
+            ..GatewayConfig::default()
+        };
+        let hub = GatewayHub::new(config);
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        for n in 0..40 {
+            hub.publish_to_session(&key("s1"), event(n)).await;
+        }
+        assert!(
+            !hub.is_connected(&key("s1")).await,
+            "slow consumer was detached"
+        );
+        drop(a.rx.try_recv());
+        // The buffer holds the last 16; the client had seen none.
+        assert!(hub.attach_resume(&key("s1"), 0).await.is_err());
+        assert!(hub.attach_resume(&key("s1"), 24).await.is_ok());
+    }
 }
