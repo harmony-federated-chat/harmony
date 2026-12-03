@@ -421,9 +421,10 @@ async fn send(
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
     }
-    rate_limit_send(&state, &caller, &cid)?;
     check_envelope(&state, &caller, &access, &req).await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
+    rate_limit_send(&state, &caller, &cid)?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let mentioned = match &req.mention_hints {
         Some(hints) => resolve_mentions(&state, &access, &caller.fid, hints, &viewers).await?,
@@ -465,9 +466,10 @@ async fn edit(
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
     }
-    rate_limit_send(&state, &caller, &cid)?;
     check_envelope(&state, &caller, &access, &req).await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
+    rate_limit_send(&state, &caller, &cid)?;
     let row = insert(&state, &cid, &req, &[]).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();
