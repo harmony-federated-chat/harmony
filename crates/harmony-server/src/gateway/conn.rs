@@ -165,6 +165,7 @@ impl Connection {
         self.on_payload(socket, payload).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn on_payload(
         &mut self,
         socket: &mut WebSocket,

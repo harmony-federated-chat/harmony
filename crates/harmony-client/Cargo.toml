@@ -39,4 +39,7 @@ harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 harmony-server = { path = "../harmony-server" }
 axum = "0.8"
 tempfile = "3"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+uuid = { version = "1", features = ["v4"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

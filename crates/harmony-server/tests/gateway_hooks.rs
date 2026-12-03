@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harmony_client::gateway::transport::{Connection, Connector, Frame};
 use harmony_client::gateway::TungsteniteConnector;
+use harmony_client::gateway::transport::{Connection, Connector, Frame};
 use harmony_core::gateway::{
     ChannelAction, ClientPayload, Envelope, GatewayNamespace, Identify, ServiceChannel,
 };
@@ -62,7 +62,11 @@ impl ServiceHooks for Recorder {
         if envelope.n.as_str() != "https://chat" {
             return Box::pin(async { Handled::No });
         }
-        self.push(format!("command {} {}", key.fid, envelope.d.clone().unwrap()));
+        self.push(format!(
+            "command {} {}",
+            key.fid,
+            envelope.d.clone().unwrap()
+        ));
         let reply = Envelope::new(
             envelope.n.clone(),
             2,
@@ -89,7 +93,10 @@ impl Raw {
         self.0.send_text(text).await.unwrap();
     }
     async fn recv(&mut self) -> Result<Envelope, Option<u16>> {
-        match tokio::time::timeout(WAIT, self.0.recv()).await.expect("timed out") {
+        match tokio::time::timeout(WAIT, self.0.recv())
+            .await
+            .expect("timed out")
+        {
             Frame::Text(text) => Ok(serde_json::from_str(&text).unwrap()),
             Frame::Closed { code, .. } => Err(code),
         }
@@ -117,7 +124,10 @@ async fn hooks_see_subscriptions_commands_and_disconnects() {
     let rec = Arc::new(Recorder::default());
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/.p2/core/v1/gateway", listener.local_addr().unwrap());
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -142,8 +152,17 @@ async fn hooks_see_subscriptions_commands_and_disconnects() {
     )))
     .await;
     let reply = raw.recv().await.unwrap();
-    assert_eq!((reply.op, reply.d.unwrap()["code"].clone()), (2, json!("UNSUPPORTED")));
-    assert_eq!(rec.lines().iter().filter(|l| l.starts_with("command")).count(), 1);
+    assert_eq!(
+        (reply.op, reply.d.unwrap()["code"].clone()),
+        (2, json!("UNSUPPORTED"))
+    );
+    assert_eq!(
+        rec.lines()
+            .iter()
+            .filter(|l| l.starts_with("command"))
+            .count(),
+        1
+    );
 
     // Nobody owns this namespace: the connection is closed with 4001.
     let other: harmony_core::namespace::Namespace = "https://other".parse().unwrap();
@@ -173,7 +192,10 @@ async fn unsubscribing_reaches_the_hook() {
     let rec = Arc::new(Recorder::default());
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/.p2/core/v1/gateway", listener.local_addr().unwrap());
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut raw = Raw::open(&url).await;

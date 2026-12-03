@@ -336,7 +336,7 @@ async fn accept(
 }
 
 /// Spec §10.1: a "joined" system entry in every text channel the new member can see. Clients
-/// render it from the \`system.joined\` event; it is not stored as a message (the host has no
+/// render it from the `system.joined` event; it is not stored as a message (the host has no
 /// content keys and cannot make an envelope).
 async fn announce_joined(
     state: &ChatState,

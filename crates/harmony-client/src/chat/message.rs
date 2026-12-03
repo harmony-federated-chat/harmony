@@ -138,22 +138,17 @@ impl Message {
 }
 
 /// Parses a decrypted message body (§2.9.2).
-pub(crate) fn body_from(
-    body: &Value,
-    verification: Verification,
-) -> MessageBody {
+pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody {
     MessageBody {
         text: body["text"].as_str().unwrap_or_default().to_owned(),
         format: body["format"].as_str().unwrap_or("markdown").to_owned(),
         reply_to: body["reply_to"].as_str().map(str::to_owned),
         attachments: body["attachments"]
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect(),
         mentions: serde_json::from_value(body["mentions"].clone()).unwrap_or_default(),
         silent: body["silent"].as_bool().unwrap_or(false),
         verification,

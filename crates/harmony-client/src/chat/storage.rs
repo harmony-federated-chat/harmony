@@ -48,7 +48,13 @@ mod file {
         pub fn path_for(dir: &Path, fid: &str, session_id: &str) -> PathBuf {
             let safe = |s: &str| {
                 s.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
                     .collect::<String>()
             };
             dir.join(format!("{}__{}.json", safe(fid), safe(session_id)))

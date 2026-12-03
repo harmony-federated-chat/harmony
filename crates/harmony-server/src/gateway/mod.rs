@@ -146,7 +146,12 @@ impl GatewayState {
                 hub: old.hub.clone(),
                 authenticator: Arc::clone(&old.authenticator),
                 policy: Arc::clone(&old.policy),
-                hooks: std::sync::RwLock::new(old.hooks.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
+                hooks: std::sync::RwLock::new(
+                    old.hooks
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ),
                 greeter,
                 sweeper_started: AtomicBool::new(old.sweeper_started.load(Ordering::Acquire)),
             }),

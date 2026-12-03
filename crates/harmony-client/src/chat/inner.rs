@@ -94,8 +94,11 @@ pub(crate) async fn top_up_key_packages<S: ClientStorage>(
     }
     let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
     Inner::<S>::save(engine);
-    api.post("/mls/key-packages", &serde_json::to_value(&upload).map_err(ChatError::crypto)?)
-        .await?;
+    api.post(
+        "/mls/key-packages",
+        &serde_json::to_value(&upload).map_err(ChatError::crypto)?,
+    )
+    .await?;
     Ok(())
 }
 
@@ -136,7 +139,10 @@ impl<S: ClientStorage> Inner<S> {
     async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
         let waiting = std::mem::take(
-            &mut *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for raw in waiting {
             match self.message_from(&raw).await {
@@ -151,8 +157,10 @@ impl<S: ClientStorage> Inner<S> {
                             tracing::debug!(%err, "history request failed");
                         }
                     }
-                    let mut pending =
-                        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut pending = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     pending.push(raw);
                 }
                 _ => {}
@@ -169,9 +177,12 @@ impl<S: ClientStorage> Inner<S> {
     // ---- channel cache ----------------------------------------------------
 
     pub(crate) fn remember(&self, channel: &Channel) {
-        let mut channels = self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut channel = channel.clone();
-        // An HTTP answer can overtake the \`channel.update\` that announced the group.
+        // An HTTP answer can overtake the `channel.update` that announced the group.
         if channel.group_id.is_none()
             && let Some(known) = channels.get(&channel.id)
         {
@@ -226,7 +237,12 @@ impl<S: ClientStorage> Inner<S> {
         for community in list.items {
             let view: CommunityView = self
                 .api
-                .typed(Method::GET, &format!("/communities/{}", community.id), &[], None)
+                .typed(
+                    Method::GET,
+                    &format!("/communities/{}", community.id),
+                    &[],
+                    None,
+                )
                 .await?;
             self.remember_view(&view);
         }
@@ -268,9 +284,13 @@ impl<S: ClientStorage> Inner<S> {
                 }
             }
             if Instant::now() >= deadline {
-                return Err(ChatError::Timeout("the channel has no encryption group yet".into()));
+                return Err(ChatError::Timeout(
+                    "the channel has no encryption group yet".into(),
+                ));
             }
-            if !refreshed_again && deadline.saturating_duration_since(Instant::now()) < GROUP_WAIT / 2 {
+            if !refreshed_again
+                && deadline.saturating_duration_since(Instant::now()) < GROUP_WAIT / 2
+            {
                 // An update may have been missed: look again.
                 refreshed_again = true;
                 self.refresh_channels().await?;
@@ -298,7 +318,9 @@ impl<S: ClientStorage> Inner<S> {
         while let Some(event) = gw.next_event().await {
             match event {
                 GatewayEvent::Connected { resumed } => self.emit(Event::Connected { resumed }),
-                GatewayEvent::Disconnected { reason, .. } => self.emit(Event::Disconnected { reason }),
+                GatewayEvent::Disconnected { reason, .. } => {
+                    self.emit(Event::Disconnected { reason });
+                }
                 GatewayEvent::Closed { reason, .. } => {
                     self.emit(Event::Closed { reason });
                     break;
@@ -306,7 +328,8 @@ impl<S: ClientStorage> Inner<S> {
                 GatewayEvent::Event(ServerPayload::Extension(env)) => self.on_extension(env).await,
                 GatewayEvent::Event(ServerPayload::Resumed(events)) => {
                     for env in events {
-                        if let Ok(ServerPayload::Extension(env)) = ServerPayload::from_envelope(env) {
+                        if let Ok(ServerPayload::Extension(env)) = ServerPayload::from_envelope(env)
+                        {
                             self.on_extension(env).await;
                         }
                     }
@@ -324,7 +347,11 @@ impl<S: ClientStorage> Inner<S> {
             return;
         }
         let d = env.d.unwrap_or(Value::Null);
-        let name = d.get("t").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let name = d
+            .get("t")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         match env.op {
             0 => {
                 let data = d.get("data").cloned().unwrap_or(Value::Null);
@@ -378,10 +405,12 @@ impl<S: ClientStorage> Inner<S> {
                     }
                     _ => {}
                 }
-                self.emit(translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
-                    name: name.to_owned(),
-                    data: data.clone(),
-                }));
+                self.emit(
+                    translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
+                        name: name.to_owned(),
+                        data: data.clone(),
+                    }),
+                );
                 Ok(())
             }
         }
@@ -426,7 +455,11 @@ impl<S: ClientStorage> Inner<S> {
         }
         let mut after = String::new();
         loop {
-            let query = if after.is_empty() { String::new() } else { format!("?after={after}") };
+            let query = if after.is_empty() {
+                String::new()
+            } else {
+                format!("?after={after}")
+            };
             let page = self.api.get(&format!("/mls/messages{query}")).await?;
             for item in page["items"].as_array().into_iter().flatten() {
                 if let Err(err) = self.on_app_message(item).await {
@@ -469,7 +502,10 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn post_create_group(&self, req: &CreateGroupRequest) -> ChatResult<()> {
         self.api
-            .post("/mls/groups", &serde_json::to_value(req).map_err(ChatError::crypto)?)
+            .post(
+                "/mls/groups",
+                &serde_json::to_value(req).map_err(ChatError::crypto)?,
+            )
             .await?;
         Ok(())
     }
@@ -478,7 +514,12 @@ impl<S: ClientStorage> Inner<S> {
         list.as_array()
             .into_iter()
             .flatten()
-            .filter_map(|d| Some(DeviceRef::new(d["fid"].as_str()?, d["session_id"].as_str()?)))
+            .filter_map(|d| {
+                Some(DeviceRef::new(
+                    d["fid"].as_str()?,
+                    d["session_id"].as_str()?,
+                ))
+            })
             .collect()
     }
 
@@ -524,7 +565,9 @@ impl<S: ClientStorage> Inner<S> {
     /// Commits what a lease asks for (§4.4.3).
     async fn on_reconcile(&self, data: &Value) -> ChatResult<()> {
         let gid = b64_of(&data["group_id"])?;
-        let epoch = data["epoch"].as_u64().ok_or_else(|| ChatError::protocol("lease epoch"))?;
+        let epoch = data["epoch"]
+            .as_u64()
+            .ok_or_else(|| ChatError::protocol("lease epoch"))?;
         let lease_id = data["lease_id"].as_str().unwrap_or_default().to_owned();
         let expires_at = data["expires_at"].as_u64().unwrap_or(0);
         if expires_at < super::now_ms() {
@@ -573,7 +616,9 @@ impl<S: ClientStorage> Inner<S> {
             return Ok(());
         };
         let added: Vec<&DeviceRef> = add.iter().filter(|d| !out.skipped.contains(d)).collect();
-        let posted = self.post_commit(&req, &added, &remove.iter().collect::<Vec<_>>()).await;
+        let posted = self
+            .post_commit(&req, &added, &remove.iter().collect::<Vec<_>>())
+            .await;
         match posted {
             Ok(()) => {
                 let outcome = engine.commit_accepted(&gid)?;
@@ -626,14 +671,18 @@ impl<S: ClientStorage> Inner<S> {
     /// Sends what a merged commit asks for and tells the application.
     async fn after_commit(&self, gid: &B64, outcome: CommitOutcome) -> bool {
         match outcome {
-            CommitOutcome::Applied { removed, outgoing, .. } => {
+            CommitOutcome::Applied {
+                removed, outgoing, ..
+            } => {
                 for m in &outgoing {
                     if let Err(err) = self.post_app(m).await {
                         tracing::warn!(%err, "sending a device sync failed");
                     }
                 }
                 if removed {
-                    self.emit(Event::GroupLeft { group_id: gid.to_b64u() });
+                    self.emit(Event::GroupLeft {
+                        group_id: gid.to_b64u(),
+                    });
                 } else {
                     self.keys_updated().await;
                 }
@@ -681,13 +730,14 @@ impl<S: ClientStorage> Inner<S> {
     /// Fetches commits the device missed (§4.4.1).
     pub(crate) async fn catch_up(&self, gid: &B64) -> ChatResult<()> {
         loop {
-            let have = match self.engine.lock().await.group_epoch(gid) {
-                Some(h) => h,
-                None => return Ok(()),
+            let Some(have) = self.engine.lock().await.group_epoch(gid) else {
+                return Ok(());
             };
             let page = match self
                 .api
-                .get(&format!("/mls/groups/{gid}/commits?after_epoch={have}&limit=100"))
+                .get(&format!(
+                    "/mls/groups/{gid}/commits?after_epoch={have}&limit=100"
+                ))
                 .await
             {
                 Ok(p) => p,
@@ -724,10 +774,18 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Joins a group by external commit (§4.4.5) or rejoins it after lost state (§4.4.7).
     async fn external_join(&self, gid: &B64, kind: CommitKind) -> ChatResult<()> {
-        let group: Group = self.api.typed(Method::GET, &format!("/mls/groups/{gid}"), &[], None).await?;
+        let group: Group = self
+            .api
+            .typed(Method::GET, &format!("/mls/groups/{gid}"), &[], None)
+            .await?;
         let info: GroupInfoResponse = self
             .api
-            .typed(Method::GET, &format!("/mls/groups/{gid}/group-info"), &[], None)
+            .typed(
+                Method::GET,
+                &format!("/mls/groups/{gid}/group-info"),
+                &[],
+                None,
+            )
             .await?;
         let mut engine = self.engine.lock().await;
         let req = engine.external_join(&self.host, &group, &info, kind, &*self.resolver)?;
@@ -750,7 +808,12 @@ impl<S: ClientStorage> Inner<S> {
         let item: WelcomeItem = parse(data, "welcome")?;
         let group: Group = self
             .api
-            .typed(Method::GET, &format!("/mls/groups/{}", item.group_id), &[], None)
+            .typed(
+                Method::GET,
+                &format!("/mls/groups/{}", item.group_id),
+                &[],
+                None,
+            )
             .await?;
         let joined = {
             let mut engine = self.engine.lock().await;
@@ -760,7 +823,12 @@ impl<S: ClientStorage> Inner<S> {
         };
         let _ = self
             .api
-            .call(Method::DELETE, &format!("/mls/welcomes/{}", item.id), &[], None)
+            .call(
+                Method::DELETE,
+                &format!("/mls/welcomes/{}", item.id),
+                &[],
+                None,
+            )
             .await;
         if !joined.already_member {
             self.catch_up(&item.group_id).await?;
@@ -781,11 +849,16 @@ impl<S: ClientStorage> Inner<S> {
             AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
                 self.keys_updated().await;
             }
-            _ => {}
+            AppMessageOutcome::Ignored => {}
         }
         let _ = self
             .api
-            .call(Method::DELETE, &format!("/mls/messages/{}", msg.id), &[], None)
+            .call(
+                Method::DELETE,
+                &format!("/mls/messages/{}", msg.id),
+                &[],
+                None,
+            )
             .await;
         Ok(())
     }
@@ -826,7 +899,11 @@ impl<S: ClientStorage> Inner<S> {
                 .history_asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !force && asked.get(channel_id).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            if !force
+                && asked
+                    .get(channel_id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            {
                 return Ok(());
             }
             asked.insert(channel_id.to_owned(), Instant::now());
@@ -834,10 +911,15 @@ impl<S: ClientStorage> Inner<S> {
         let mut epochs: Vec<KeyEpoch> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let query = cursor.as_ref().map(|c| vec![("after", c.clone())]).unwrap_or_default();
+            let query: Vec<(&str, String)> = cursor.iter().map(|c| ("after", c.clone())).collect();
             let page = self
                 .api
-                .call(Method::GET, &format!("/channels/{channel_id}/key-epochs"), &query, None)
+                .call(
+                    Method::GET,
+                    &format!("/channels/{channel_id}/key-epochs"),
+                    &query,
+                    None,
+                )
                 .await?;
             for item in page["items"].as_array().into_iter().flatten() {
                 if let Ok(e) = serde_json::from_value(item.clone()) {
@@ -849,10 +931,17 @@ impl<S: ClientStorage> Inner<S> {
                 _ => break,
             }
         }
-        let body = self.engine.lock().await.missing_history(channel_id, &epochs);
+        let body = self
+            .engine
+            .lock()
+            .await
+            .missing_history(channel_id, &epochs);
         if let Some(body) = body {
             self.api
-                .post("/history/requests", &serde_json::to_value(&body).map_err(ChatError::crypto)?)
+                .post(
+                    "/history/requests",
+                    &serde_json::to_value(&body).map_err(ChatError::crypto)?,
+                )
                 .await?;
         }
         Ok(())
@@ -891,7 +980,9 @@ impl<S: ClientStorage> Inner<S> {
                 && let Ok(sample_env) = serde_json::from_value::<Envelope>(sample.clone())
                 && let Decrypted::Ready(ready) = self.decrypt(&sample_env).await
             {
-                emoji = ready.payload.body["emoji"]["unicode"].as_str().map(str::to_owned);
+                emoji = ready.payload.body["emoji"]["unicode"]
+                    .as_str()
+                    .map(str::to_owned);
             }
             reactions.push(Reaction {
                 tag: r["tag"].as_str().unwrap_or_default().to_owned(),
@@ -936,7 +1027,10 @@ impl<S: ClientStorage> Inner<S> {
     async fn on_message_create(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let message = self.readable_message(data).await?;
         if matches!(message.content, MessageContent::Pending(_)) {
-            let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if pending.len() >= 500 {
                 pending.remove(0);
             }
@@ -961,14 +1055,20 @@ impl<S: ClientStorage> Inner<S> {
             }
             _ => None,
         };
-        self.emit(Event::MessageUpdated { channel_id, message_id, edit });
+        self.emit(Event::MessageUpdated {
+            channel_id,
+            message_id,
+            edit,
+        });
         Ok(())
     }
 
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let env: Envelope = parse(&data["envelope"], "reaction")?;
         let emoji = match self.decrypt(&env).await {
-            Decrypted::Ready(r) => r.payload.body["emoji"]["unicode"].as_str().map(str::to_owned),
+            Decrypted::Ready(r) => r.payload.body["emoji"]["unicode"]
+                .as_str()
+                .map(str::to_owned),
             _ => None,
         };
         self.emit(Event::ReactionAdded {

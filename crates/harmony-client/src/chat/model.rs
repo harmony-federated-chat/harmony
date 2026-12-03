@@ -207,9 +207,9 @@ pub struct InvitePreview {
     pub code: String,
     /// Host domain.
     pub host: String,
-    /// The community (id, name, description, icon, member_count).
+    /// The community (`id`, `name`, `description`, `icon`, `member_count`).
     pub community: Value,
-    /// The inviter (fid, display_name).
+    /// The inviter (`fid`, `display_name`).
     pub inviter: Value,
     /// Expiry (ms).
     #[serde(default)]

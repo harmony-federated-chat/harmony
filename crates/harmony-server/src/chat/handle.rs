@@ -10,7 +10,6 @@ use harmony_core::{
 };
 use serde_json::{Value, json};
 
-
 use super::{
     access,
     auth::Caller,
@@ -182,7 +181,9 @@ impl ServiceHooks for ChatHandle {
     fn subscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if service == super::SERVICE
-                && let Err(err) = self.subscribe(&key.fid.to_string(), &key.session.to_string()).await
+                && let Err(err) = self
+                    .subscribe(&key.fid.to_string(), key.session.as_ref())
+                    .await
             {
                 tracing::warn!(code = err.code().as_str(), "chat subscribe failed");
             }
@@ -193,7 +194,7 @@ impl ServiceHooks for ChatHandle {
         Box::pin(async move {
             if service == super::SERVICE {
                 let _ = self
-                    .unsubscribe(&key.fid.to_string(), &key.session.to_string())
+                    .unsubscribe(&key.fid.to_string(), key.session.as_ref())
                     .await;
             }
         })
@@ -214,7 +215,7 @@ impl ServiceHooks for ChatHandle {
             let name = d.get("t").and_then(Value::as_str).unwrap_or_default();
             let data = d.get("data").cloned().unwrap_or(Value::Null);
             let result = self
-                .command(&key.fid.to_string(), &key.session.to_string(), name, &data)
+                .command(&key.fid.to_string(), key.session.as_ref(), name, &data)
                 .await;
             Handled::Yes(result.err().map(|err| {
                 Envelope::new(
@@ -229,7 +230,7 @@ impl ServiceHooks for ChatHandle {
     fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _ = self
-                .unsubscribe(&key.fid.to_string(), &key.session.to_string())
+                .unsubscribe(&key.fid.to_string(), key.session.as_ref())
                 .await;
         })
     }
@@ -239,7 +240,7 @@ impl ServiceHooks for ChatHandle {
             if services.iter().any(|s| s == super::SERVICE) {
                 let _ = self
                     .state
-                    .connect(&key.fid.to_string(), &key.session.to_string())
+                    .connect(&key.fid.to_string(), key.session.as_ref())
                     .await;
             }
         })

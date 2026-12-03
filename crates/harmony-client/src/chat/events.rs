@@ -7,9 +7,7 @@
 use serde_json::Value;
 
 use super::message::Message;
-use super::model::{
-    Channel, Community, CommunityView, Member, Presence, ReadState, Ready, Role,
-};
+use super::model::{Channel, Community, CommunityView, Member, Presence, ReadState, Ready, Role};
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +87,7 @@ pub enum Event {
     },
     /// A new message, decrypted if possible.
     MessageCreated(Message),
-    /// A message announced as pending by [\`Event::MessageCreated\`] became readable.
+    /// A message announced as pending by [`Event::MessageCreated`] became readable.
     MessageDecrypted(Message),
     /// A message was edited. `edit` is the edit itself, decrypted, and verified to come from
     /// the message's author.
@@ -288,12 +286,25 @@ mod tests {
         );
         assert_eq!(
             e,
-            Some(Event::Typing { channel_id: "c".into(), fid: "a@x.org".into(), until: 5 })
+            Some(Event::Typing {
+                channel_id: "c".into(),
+                fid: "a@x.org".into(),
+                until: 5
+            })
         );
-        let e = translate_plain("member.add", &json!({ "community_id": "c", "fid": "b@x.org", "roles": [], "joined_at": 1 }));
+        let e = translate_plain(
+            "member.add",
+            &json!({ "community_id": "c", "fid": "b@x.org", "roles": [], "joined_at": 1 }),
+        );
         assert!(matches!(e, Some(Event::MemberJoined(m)) if m.fid == "b@x.org"));
         let e = translate_plain("channel.delete", &json!({ "id": "1", "community_id": "2" }));
-        assert_eq!(e, Some(Event::ChannelDeleted { id: "1".into(), community_id: "2".into() }));
+        assert_eq!(
+            e,
+            Some(Event::ChannelDeleted {
+                id: "1".into(),
+                community_id: "2".into()
+            })
+        );
     }
 
     #[test]

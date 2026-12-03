@@ -406,7 +406,14 @@ impl GatewayHub {
     /// The service channels `key` is subscribed to.
     pub async fn subscriptions_of(&self, key: &SessionKey) -> Vec<String> {
         match self.entry(key) {
-            Some(entry) => entry.core.lock().await.subscriptions.iter().cloned().collect(),
+            Some(entry) => entry
+                .core
+                .lock()
+                .await
+                .subscriptions
+                .iter()
+                .cloned()
+                .collect(),
             None => Vec::new(),
         }
     }

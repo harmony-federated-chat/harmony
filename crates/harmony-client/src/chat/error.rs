@@ -133,10 +133,10 @@ impl ChatError {
     pub fn from_response(status: u16, retry_after: Option<u64>, body: &[u8]) -> Self {
         let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let error = value.get("error").unwrap_or(&value);
-        let code = error
-            .get("code")
-            .and_then(Value::as_str)
-            .map_or_else(|| ChatErrorCode::Other(format!("HTTP_{status}")), ChatErrorCode::parse);
+        let code = error.get("code").and_then(Value::as_str).map_or_else(
+            || ChatErrorCode::Other(format!("HTTP_{status}")),
+            ChatErrorCode::parse,
+        );
         let message = error
             .get("message")
             .or_else(|| value.get("detail"))
@@ -192,7 +192,12 @@ mod tests {
         let body = br#"{"error":{"code":"MISSING_PERMISSION","message":"no","details":{"permission":"MANAGE_CHANNELS"}}}"#;
         let err = ChatError::from_response(403, None, body);
         assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
-        let ChatError::Api { details, status, .. } = err else { panic!() };
+        let ChatError::Api {
+            details, status, ..
+        } = err
+        else {
+            panic!()
+        };
         assert_eq!(status, 403);
         assert_eq!(details["permission"], "MANAGE_CHANNELS");
     }
@@ -201,14 +206,28 @@ mod tests {
     fn the_servers_problem_documents_parse_too() {
         let body = br#"{"code":"RATE_LIMITED","detail":"slow down","status":429}"#;
         let err = ChatError::from_response(429, Some(3), body);
-        let ChatError::Api { code, message, retry_after, .. } = err else { panic!() };
-        assert_eq!((code, message.as_str(), retry_after), (ChatErrorCode::RateLimited, "slow down", Some(3)));
+        let ChatError::Api {
+            code,
+            message,
+            retry_after,
+            ..
+        } = err
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (code, message.as_str(), retry_after),
+            (ChatErrorCode::RateLimited, "slow down", Some(3))
+        );
     }
 
     #[test]
     fn unknown_codes_and_bodies_are_kept() {
         let err = ChatError::from_response(502, None, b"<html>");
         assert_eq!(err.code(), Some(&ChatErrorCode::Other("HTTP_502".into())));
-        assert_eq!(ChatErrorCode::parse("NEW_THING"), ChatErrorCode::Other("NEW_THING".into()));
+        assert_eq!(
+            ChatErrorCode::parse("NEW_THING"),
+            ChatErrorCode::Other("NEW_THING".into())
+        );
     }
 }

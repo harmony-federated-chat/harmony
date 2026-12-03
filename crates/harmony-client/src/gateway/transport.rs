@@ -73,7 +73,9 @@ mod native {
         let mut rest = pem;
         while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
             let body = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
-            let Some(end) = body.find("-----END CERTIFICATE-----") else { break };
+            let Some(end) = body.find("-----END CERTIFICATE-----") else {
+                break;
+            };
             let b64: String = body[..end].split_whitespace().collect();
             if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
                 out.push(der);
@@ -109,8 +111,8 @@ mod native {
             let Some(path) = ca_file else {
                 return Ok(Self { config: None });
             };
-            let pem = std::fs::read(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let pem =
+                std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             let certs = pem_certificates(&String::from_utf8_lossy(&pem));
             if certs.is_empty() {
                 return Err(format!("{} holds no certificate", path.display()));
@@ -128,7 +130,9 @@ mod native {
                 .map_err(|e| e.to_string())?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            Ok(Self { config: Some(std::sync::Arc::new(config)) })
+            Ok(Self {
+                config: Some(std::sync::Arc::new(config)),
+            })
         }
 
         /// The connector the process should use: the roots of `HARMONY_EXTRA_CA_FILE` if it
@@ -151,11 +155,18 @@ mod native {
             url: &'a str,
         ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
             Box::pin(async move {
-                let tls = self.config.clone().map(tokio_tungstenite::Connector::Rustls);
-                let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(url, None, false, tls)
-                    .await
-                    .map_err(|e| TransportError(e.to_string()))?;
-                Ok(TungsteniteConnection { socket, closed: None })
+                let tls = self
+                    .config
+                    .clone()
+                    .map(tokio_tungstenite::Connector::Rustls);
+                let (socket, _) =
+                    tokio_tungstenite::connect_async_tls_with_config(url, None, false, tls)
+                        .await
+                        .map_err(|e| TransportError(e.to_string()))?;
+                Ok(TungsteniteConnection {
+                    socket,
+                    closed: None,
+                })
             })
         }
     }
@@ -259,7 +270,10 @@ mod pem_tests {
             &csr,
             &key,
             harmony_core::certs::Serial::try_from(1).unwrap(),
-            harmony_core::certs::ValidityPeriod { not_before: 0, not_after: 4_000_000_000 },
+            harmony_core::certs::ValidityPeriod {
+                not_before: 0,
+                not_after: 4_000_000_000,
+            },
         )
         .unwrap();
         let dir = std::env::temp_dir().join(format!("harmony-ws-{}", rand::random::<u64>()));

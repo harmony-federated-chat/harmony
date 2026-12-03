@@ -157,11 +157,7 @@ pub trait ServiceHooks: Send + Sync + 'static {
     }
 
     /// `key` resumed its session and is still subscribed to `services`.
-    fn resumed<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _services: &'a [String],
-    ) -> BoxFuture<'a, ()> {
+    fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 }

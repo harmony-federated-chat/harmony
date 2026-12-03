@@ -116,7 +116,8 @@ impl Api {
     }
 
     pub(crate) async fn put_bytes(&self, path: &str, bytes: Vec<u8>) -> ChatResult<()> {
-        self.send(Method::PUT, path, &[], Body::Bytes(bytes)).await?;
+        self.send(Method::PUT, path, &[], Body::Bytes(bytes))
+            .await?;
         Ok(())
     }
 

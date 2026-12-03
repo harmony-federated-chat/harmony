@@ -10,6 +10,12 @@
 //! chat operations and decrypted [`Message`]s. Everything that happens arrives on
 //! [`ChatEvents`] as an [`Event`].
 
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::similar_names
+)]
+
 mod auth;
 mod client;
 mod error;

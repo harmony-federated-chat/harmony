@@ -54,7 +54,14 @@ impl TokenSource for FsatSource {
                 .ok_or_else(|| ChatError::protocol("the certificate has no FID"))?;
             let session = self
                 .federation
-                .acquire_fsat(&self.server_url, &self.domain, fid, cert.serial(), &key, now)
+                .acquire_fsat(
+                    &self.server_url,
+                    &self.domain,
+                    fid,
+                    cert.serial(),
+                    &key,
+                    now,
+                )
                 .await
                 .map_err(|e| ChatError::Transport(format!("key trial at {}: {e}", self.domain)))?;
             let token = session.token.expose().to_owned();
@@ -183,7 +190,8 @@ impl<S: ClientStorage> Registry<S> {
     pub(crate) fn host<'a>(
         self: &'a Arc<Self>,
         domain: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ChatResult<Arc<Inner<S>>>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ChatResult<Arc<Inner<S>>>> + Send + 'a>>
+    {
         // Boxed: opening a host spawns the task that may open another one.
         Box::pin(self.open(domain))
     }
