@@ -24,9 +24,9 @@ async fn credentials_round_trip_through_the_database() {
         admin_setup_done: false,
     };
     store.save(&credentials).await.unwrap();
-    assert!(store.load().await.unwrap().unwrap() == credentials);
+    assert_eq!(store.load().await.unwrap().unwrap(), credentials);
 
     credentials.admin_setup_done = true;
     store.save(&credentials).await.unwrap();
-    assert!(store.load().await.unwrap().unwrap() == credentials);
+    assert_eq!(store.load().await.unwrap().unwrap(), credentials);
 }
