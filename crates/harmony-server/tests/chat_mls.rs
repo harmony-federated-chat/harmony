@@ -1,0 +1,570 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::assert_is_empty
+)]
+
+mod chat_support;
+
+use axum::http::StatusCode;
+use chat_support::{User, World, code};
+use harmony_server::chat::{Target, b64u};
+use serde_json::{Value, json};
+
+fn blob(tag: &str) -> String {
+    b64u(tag.as_bytes())
+}
+
+/// The newest `mls.reconcile` lease this device got.
+fn reconcile_lease(w: &World, u: &User) -> Option<Value> {
+    w.events.all().into_iter().rev().find_map(|(t, e)| match t {
+        Target::Session(f, s) if f == u.fid && s == u.session && e.name == "mls.reconcile" => {
+            Some(e.data)
+        }
+        _ => None,
+    })
+}
+
+async fn commit(w: &World, u: &User, gid: &str, body: Value) -> (StatusCode, Value) {
+    w.post(u, &format!("/mls/groups/{gid}/commits"), body).await
+}
+
+#[tokio::test]
+async fn key_packages_upload_count_claim_and_last_resort() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let (status, body) = w
+        .post(
+            &alice,
+            "/mls/key-packages",
+            json!({ "key_packages": [blob("kp1"), blob("kp2")], "last_resort": blob("last") }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 2);
+    let (_, count) = w.get(&alice, "/mls/key-packages/count").await;
+    assert_eq!(
+        (count["count"].as_i64(), count["last_resort"].as_bool()),
+        (Some(2), Some(true))
+    );
+    let (status, _) = w
+        .post(
+            &alice,
+            "/mls/key-packages",
+            json!({ "key_packages": ["!!"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let many: Vec<String> = (0..99).map(|i| blob(&format!("k{i}"))).collect();
+    let (status, body) = w
+        .post(&alice, "/mls/key-packages", json!({ "key_packages": many }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED")
+    );
+    // The first claims return regular packages, oldest first; then the last resort, repeatedly.
+    let claim = |s: &str| json!({ "fid": alice.fid, "session_ids": [s] });
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let (status, body) = w
+            .post(&bob, "/mls/key-packages/claim", claim(&alice.session))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        seen.push(body["items"][0]["key_package"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        seen,
+        vec![blob("kp1"), blob("kp2"), blob("last"), blob("last")]
+    );
+    assert!(
+        !w.events
+            .for_actor(&alice.fid, "mls.key_packages_low")
+            .is_empty()
+    );
+    // Claims are per device; unknown or foreign actors are not found.
+    let (_, none) = w
+        .post(&bob, "/mls/key-packages/claim", json!({ "fid": bob.fid }))
+        .await;
+    assert!(none["items"].as_array().unwrap().is_empty());
+    let (status, _) = w
+        .post(
+            &bob,
+            "/mls/key-packages/claim",
+            json!({ "fid": "x@other.example" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Rate limit: 20 per minute per target and claimer.
+    let mut last = StatusCode::OK;
+    for _ in 0..20 {
+        last = w
+            .post(&bob, "/mls/key-packages/claim", json!({ "fid": alice.fid }))
+            .await
+            .0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // Foreign actors cannot upload to this provider.
+    let remote = w.user_on("other.example");
+    let (status, _) = w
+        .post(
+            &remote,
+            "/mls/key-packages",
+            json!({ "key_packages": [blob("x")] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn devices_keeper_flag_and_retire() {
+    let w = world!();
+    let alice = w.user();
+    let phone = w.device_of(&alice);
+    w.get(&phone, "/mls/key-packages/count").await;
+    let (status, body) = w
+        .patch(
+            &alice,
+            &format!("/me/devices/{}", alice.session),
+            json!({ "keeper": true, "client_hint": "Desktop" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["keeper"], true);
+    let (_, list) = w.get(&phone, &format!("/mls/devices/{}", alice.fid)).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    let (status, _) = w
+        .post(
+            &alice,
+            &format!("/me/devices/{}/retire", phone.session),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = w.get(&phone, "/mls/key-packages/count").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "retired devices are cut off"
+    );
+    let (_, list) = w.get(&alice, &format!("/mls/devices/{}", alice.fid)).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let other = w.user();
+    let (status, _) = w
+        .post(
+            &other,
+            &format!("/me/devices/{}/retire", alice.session),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "only the actor's own sessions"
+    );
+}
+
+#[tokio::test]
+async fn groups_need_a_lease_and_only_one_per_scope() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let lease = w.group_lease(&alice).unwrap();
+    let group_id = b64u(&rand::random::<[u8; 16]>());
+    let body = json!({ "group_id": group_id, "lease_id": lease, "group_info": blob("gi") });
+    let (status, resp) = w.post(&bob, "/mls/groups", body.clone()).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED"),
+        "someone else's lease"
+    );
+    let (status, resp) = w
+        .post(
+            &alice,
+            "/mls/groups",
+            json!({ "group_id": "short", "lease_id": lease, "group_info": blob("gi") }),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
+    let (status, resp) = w.post(&alice, "/mls/groups", body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    assert_eq!(
+        (resp["epoch"].as_i64(), resp["kind"].as_str()),
+        (Some(0), Some("scope"))
+    );
+    let (status, resp) = w.post(&alice, "/mls/groups", body).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED"),
+        "a lease works once"
+    );
+    assert!(!w.events.for_actor(&alice.fid, "channel.update").is_empty());
+    let id = view["community"]["id"].as_str().unwrap();
+    let (_, groups) = w
+        .get(&alice, &format!("/mls/groups?community_id={id}"))
+        .await;
+    assert_eq!(groups["items"][0]["member"], true);
+    let gid = groups["items"][0]["group"]["group_id"].as_str().unwrap();
+    let (status, _) = w.get(&bob, &format!("/mls/groups/{gid}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "outsiders do not see groups");
+    let (status, _) = w.get(&bob, &format!("/mls/groups/{gid}/group-info")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A private channel (a new scope) asks for its own group.
+    let (_, ch) = w
+        .post(&alice, &format!("/communities/{id}/channels"), json!({ "type": "text", "name": "secret", "overwrites": [{ "type": "role", "id": id, "allow": "0", "deny": "1" }], "inherit_overwrites": false }))
+        .await;
+    assert!(ch["group_id"].is_null());
+    assert_ne!(w.group_lease(&alice).unwrap(), lease);
+    let second = w.make_group(&alice).await;
+    assert_ne!(second, gid);
+}
+
+#[tokio::test]
+async fn commits_are_ordered_leased_and_deliver_welcomes() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    // Bob's device is entitled but not in the group: alice is leased to add him.
+    let lease = reconcile_lease(&w, &alice).expect("a reconcile lease for alice");
+    assert_eq!(lease["add"][0]["fid"], bob.fid);
+    assert_eq!(lease["epoch"], 0);
+    let lease_id = lease["lease_id"].as_str().unwrap();
+    let add_bob = json!([{ "fid": bob.fid, "session_id": bob.session }]);
+    let body = |epoch: i64, extra: Value| {
+        let mut b = json!({ "epoch": epoch, "kind": "reconcile", "lease_id": lease_id, "commit": blob("c1"), "group_info": blob("gi1"), "welcome": blob("w1"), "added": add_bob });
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let (status, resp) = commit(&w, &bob, &gid, body(0, json!({}))).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED"),
+        "not the leased device"
+    );
+    let (status, resp) = commit(&w, &alice, &gid, body(5, json!({}))).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "COMMIT_CONFLICT")
+    );
+    assert_eq!(resp["details"]["current_epoch"], 0);
+    let (status, resp) = commit(
+        &w,
+        &alice,
+        &gid,
+        body(
+            0,
+            json!({ "added": [{ "fid": carol.fid, "session_id": carol.session }] }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::BAD_REQUEST, "INVALID_COMMIT"),
+        "carol is not in the lease"
+    );
+    let (status, resp) = commit(&w, &alice, &gid, body(0, json!({ "welcome": null }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "adds need a welcome");
+    let (status, resp2) = commit(&w, &alice, &gid, body(0, json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{resp2} {resp}");
+    assert_eq!(resp2["epoch"], 1);
+    let (status, resp) = commit(&w, &alice, &gid, body(0, json!({}))).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "COMMIT_CONFLICT"),
+        "one commit per epoch"
+    );
+    // Delivery: commit event to both, welcome to bob, HTTP catch-up.
+    assert!(!w.events.for_actor(&alice.fid, "mls.commit").is_empty());
+    let got: Vec<_> = w
+        .events
+        .all()
+        .into_iter()
+        .filter(|(t, e)| {
+            matches!(t, Target::Session(f, s) if *f == bob.fid && *s == bob.session)
+                && e.name == "mls.welcome"
+        })
+        .collect();
+    assert_eq!(got.len(), 1);
+    let (_, welcomes) = w.get(&bob, "/mls/welcomes").await;
+    assert_eq!(welcomes["items"][0]["epoch"], 1);
+    let wid = welcomes["items"][0]["id"].as_str().unwrap();
+    let (status, _) = w.delete(&bob, &format!("/mls/welcomes/{wid}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, commits) = w
+        .get(&bob, &format!("/mls/groups/{gid}/commits?after_epoch=0"))
+        .await;
+    assert_eq!(commits["items"][0]["epoch"], 1);
+    assert_eq!(commits["items"][0]["sender"]["fid"], alice.fid);
+    let (_, info) = w.get(&bob, &format!("/mls/groups/{gid}/group-info")).await;
+    assert_eq!(info["epoch"], 1);
+    // Sending now works for bob at epoch 1 only.
+    let general = World::general(&view);
+    let (status, _) = w
+        .send_envelope(&bob, &general, &w.envelope(&bob, &general, &gid, 0))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, body) = w
+        .send_envelope(&bob, &general, &w.envelope(&bob, &general, &gid, 1))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Kicking bob leases alice again, this time with a removal.
+    w.events.clear();
+    w.delete(&alice, &format!("/communities/{id}/members/{}", bob.fid))
+        .await;
+    let lease = reconcile_lease(&w, &alice).expect("lease for the removal");
+    assert_eq!(lease["remove"][0]["fid"], bob.fid);
+    let (status, _) = w
+        .send_envelope(&bob, &general, &w.envelope(&bob, &general, &gid, 1))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the host stops serving a removed member at once"
+    );
+    let rm = json!({ "epoch": 1, "kind": "reconcile", "lease_id": lease["lease_id"], "commit": blob("c2"), "group_info": blob("gi2"), "removed": [{ "fid": bob.fid, "session_id": bob.session }] });
+    let (status, resp) = commit(&w, &alice, &gid, rm).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, _) = w.get(&bob, &format!("/mls/groups/{gid}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Updates change nobody.
+    let upd =
+        json!({ "epoch": 2, "kind": "update", "commit": blob("c3"), "group_info": blob("gi3") });
+    let (status, resp) = commit(&w, &alice, &gid, upd).await;
+    assert_eq!((status, resp["epoch"].as_i64()), (StatusCode::OK, Some(3)));
+    let (status, resp) = commit(
+        &w,
+        &bob,
+        &gid,
+        json!({ "epoch": 3, "kind": "update", "commit": blob("x"), "group_info": blob("y") }),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED")
+    );
+}
+
+#[tokio::test]
+async fn external_joins_and_stale_leaf_reports() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    let join = |kind: &str| json!({ "epoch": 0, "kind": kind, "commit": blob("ext"), "group_info": blob("gi1"), "added": [{ "fid": bob.fid, "session_id": bob.session }] });
+    let (status, resp) = commit(&w, &bob, &gid, join("external_join")).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, resp) = commit(&w, &bob, &gid, json!({ "epoch": 1, "kind": "external_join", "commit": blob("e"), "group_info": blob("g"), "added": [{ "fid": bob.fid, "session_id": bob.session }] })).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::BAD_REQUEST, "INVALID_COMMIT"),
+        "members use resync"
+    );
+    let (status, resp) = commit(&w, &bob, &gid, json!({ "epoch": 1, "kind": "resync", "commit": blob("e"), "group_info": blob("g"), "added": [{ "fid": bob.fid, "session_id": bob.session }] })).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let outsider = w.user();
+    let (status, _) = commit(&w, &outsider, &gid, json!({ "epoch": 2, "kind": "external_join", "commit": blob("e"), "group_info": blob("g"), "added": [{ "fid": outsider.fid, "session_id": outsider.session }] })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = w
+        .post(
+            &bob,
+            &format!("/mls/groups/{gid}/stale-leaves"),
+            json!({ "leaf_indices": [1] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _) = w
+        .post(
+            &outsider,
+            &format!("/mls/groups/{gid}/stale-leaves"),
+            json!({ "leaf_indices": [1] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn application_messages_and_history_requests() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let general = World::general(&view);
+    let gid = w.make_group(&alice).await;
+    // Alice writes while bob is not yet a member.
+    for _ in 0..2 {
+        w.send_envelope(&alice, &general, &w.envelope(&alice, &general, &gid, 0))
+            .await;
+    }
+    w.join(&alice, id, &bob).await;
+    w.join_roster(&gid, &bob, 0).await;
+    // Bob asks for epoch 0 keys: READ_MESSAGE_HISTORY is in the defaults, so it is accepted;
+    // unknown groups are accepted too (there may be history there), a foreign channel is not found.
+    let entries = json!([{ "group_id": gid, "epoch": 0 }]);
+    let (status, req) = w
+        .post(
+            &bob,
+            "/history/requests",
+            json!({ "channel_id": general, "entries": entries }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{req}");
+    assert_eq!(req["accepted"].as_array().unwrap().len(), 1);
+    let request_id = req["request_id"].as_str().unwrap();
+    let asked: Vec<_> = w
+        .events
+        .all()
+        .into_iter()
+        .filter(|(t, e)| {
+            matches!(t, Target::Session(f, s) if *f == alice.fid && *s == alice.session)
+                && e.name == "history.request"
+        })
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1.data["requester"]["fid"], bob.fid);
+    // Alice answers with a targeted application message that fulfils the entry.
+    let share = json!({
+        "epoch": 0, "message": blob("history_share"),
+        "recipients": [{ "fid": bob.fid, "session_id": bob.session }],
+        "history_request_id": request_id,
+        "fulfills": [{ "channel_id": general, "group_id": gid, "epoch": 0 }],
+    });
+    let (status, sent) = w
+        .post(
+            &alice,
+            &format!("/mls/groups/{gid}/messages"),
+            share.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let update = w.events.for_actor(&bob.fid, "history.update");
+    assert_eq!(update[0].data["pending"], 0);
+    let (_, status_body) = w
+        .get(&bob, &format!("/history/requests/{request_id}"))
+        .await;
+    assert_eq!(status_body["fulfilled"].as_array().unwrap().len(), 1);
+    // Delivered only to the named device, available over HTTP until acknowledged.
+    let (_, pending) = w.get(&bob, "/mls/messages").await;
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["items"][0]["sender"]["fid"], alice.fid);
+    let (_, mine) = w.get(&alice, "/mls/messages").await;
+    assert!(mine["items"].as_array().unwrap().is_empty());
+    let mid = pending["items"][0]["id"].as_str().unwrap();
+    let (status, _) = w.delete(&bob, &format!("/mls/messages/{mid}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, pending) = w.get(&bob, "/mls/messages").await;
+    assert!(pending["items"].as_array().unwrap().is_empty());
+    // Broadcasts, non-members and stale epochs are refused.
+    let (status, _) = w
+        .post(
+            &alice,
+            &format!("/mls/groups/{gid}/messages"),
+            json!({ "epoch": 0, "message": blob("m"), "recipients": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = w.post(&alice, &format!("/mls/groups/{gid}/messages"), json!({ "epoch": 3, "message": blob("m"), "recipients": [{ "fid": bob.fid, "session_id": bob.session }] })).await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "STALE_EPOCH"));
+    // A request for keys the member may not have is denied.
+    sqlx::query("UPDATE chat_roles SET permissions = 17471 - 4 WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let carol = w.user();
+    w.join(&alice, id, &carol).await;
+    let (status, req) = w
+        .post(
+            &carol,
+            "/history/requests",
+            json!({ "channel_id": general, "entries": entries }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        req["denied"].as_array().unwrap().len(),
+        1,
+        "no READ_MESSAGE_HISTORY and no content since joining"
+    );
+    let (status, _) = w
+        .post(
+            &carol,
+            "/history/requests",
+            json!({ "channel_id": general, "entries": [] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn expired_group_leases_are_reissued_by_the_sweep() {
+    let w = world!();
+    let alice = w.user();
+    w.community(&alice, "Club").await;
+    let first = w.group_lease(&alice).unwrap();
+    sqlx::query("UPDATE chat_leases SET expires_at = 1 WHERE id = $1")
+        .bind(&first)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // No handle here: the sweep is reachable through the handle of the extension.
+    let state = harmony_server::AppState::new(
+        harmony_server::Config::from_sources(None, |n| match n {
+            "HARMONY_DATABASE_URL" => Some(std::env::var("HARMONY_TEST_DATABASE_URL").unwrap()),
+            "HARMONY_DOMAIN" => Some("example.org".into()),
+            _ => None,
+        })
+        .unwrap(),
+        w.pool.clone(),
+    );
+    let services = harmony_server::chat::ChatServices::new(&state)
+        .with_auth(w.tokens.clone())
+        .with_events(w.events.clone())
+        .with_certs(w.certs.clone());
+    let (_, handle) = harmony_server::chat::extension_with_handle(&state, services);
+    handle.sweep().await.unwrap();
+    assert_ne!(
+        w.group_lease(&alice).unwrap(),
+        first,
+        "another lease went out"
+    );
+}
+
+#[tokio::test]
+async fn dm_groups_are_created_then_reconciled_with_the_other_devices() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await; // bob's device becomes known
+    let (_, dm) = w
+        .post(&alice, "/dms", json!({ "recipients": [bob.fid] }))
+        .await;
+    let lease = w.events.all().into_iter().rev().find_map(|(t, e)| match t {
+        Target::Session(f, s)
+            if f == alice.fid && s == alice.session && e.name == "mls.group_needed" =>
+        {
+            Some(e.data)
+        }
+        _ => None,
+    });
+    assert_eq!(lease.as_ref().unwrap()["kind"], "dm");
+    assert_eq!(lease.unwrap()["channel_id"], dm["id"]);
+    let gid = w.make_group(&alice).await;
+    let reconcile = reconcile_lease(&w, &alice).expect("a reconcile lease that adds bob");
+    assert_eq!(reconcile["add"][0]["fid"], bob.fid);
+    let (_, shown) = w.get(&alice, "/dms").await;
+    assert_eq!(shown["items"][0]["group_id"], gid);
+}

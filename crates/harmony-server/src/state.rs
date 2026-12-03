@@ -38,7 +38,11 @@ impl AppState {
     pub fn new(config: Config, pool: PgPool) -> Self {
         // HOOK(m3-auth): replace with a gateway that validates HSATs and FSATs
         // (`AppState::with_gateway`). Until then every token is rejected.
-        let gateway = GatewayState::unauthenticated(config.gateway.clone());
+        let gateway = GatewayState::new(
+            config.gateway.clone(),
+            Arc::new(crate::gateway::RejectAll),
+            Arc::new(crate::gateway::StaticServices::new([crate::chat::SERVICE])),
+        );
         Self {
             config: Arc::new(config),
             pool,

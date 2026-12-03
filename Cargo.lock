@@ -1736,12 +1736,15 @@ name = "harmony-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "harmony-client",
  "harmony-core",
  "rand 0.8.8",
+ "rand_core 0.6.4",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",

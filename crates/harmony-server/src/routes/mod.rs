@@ -35,7 +35,14 @@ pub fn builtin_extensions() -> Vec<Extension> {
 
 /// Builds the HTTP router with the built-in extensions.
 pub fn router(state: AppState) -> Router {
-    router_with(state, builtin_extensions())
+    let mut extensions = builtin_extensions();
+    // HOOK(m3-auth): `ChatServices::new` rejects every token and every signed write until the
+    // real HSAT/FSAT authenticator and the certificate store are plugged in.
+    extensions.push(crate::chat::extension(
+        &state,
+        crate::chat::ChatServices::new(&state),
+    ));
+    router_with(state, extensions)
 }
 
 /// Builds the HTTP router with an explicit list of extensions.

@@ -100,6 +100,36 @@ pub struct Config {
     pub gateway: GatewayConfig,
     /// The home server's identity key and ID-Certs.
     pub identity: IdentityConfig,
+    /// The harmony-chat extension.
+    pub chat: ChatConfig,
+}
+
+/// Settings of the harmony-chat extension (spec §7: the limits marked configurable).
+#[derive(Clone, Debug)]
+pub struct ChatConfig {
+    /// Where encrypted attachment blobs are stored.
+    pub storage_dir: PathBuf,
+    /// Largest attachment (ciphertext) in bytes. Default 25 MiB.
+    pub max_attachment_bytes: u64,
+    /// Members per community. Default 10 000.
+    pub max_members: u32,
+    /// Whether only local actors may create communities (spec §5.3).
+    pub local_communities_only: bool,
+    /// Whether accepting an invite without an account may start signup on this host (spec
+    /// §10.1). The signup flow itself comes later. Default true.
+    pub allow_invite_signups: bool,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            storage_dir: PathBuf::from("/var/lib/harmony/chat"),
+            max_attachment_bytes: 25 * 1024 * 1024,
+            max_members: 10_000,
+            local_communities_only: false,
+            allow_invite_signups: true,
+        }
+    }
 }
 
 /// Where the home server's identity key lives and how long certificates last.
@@ -182,6 +212,11 @@ struct FileConfig {
     server_cert_renew_before_days: Option<u64>,
     actor_cert_lifetime_days: Option<u64>,
     cache_ttl_secs: Option<u64>,
+    chat_storage_dir: Option<String>,
+    chat_max_attachment_bytes: Option<u64>,
+    chat_max_members: Option<u32>,
+    chat_local_communities_only: Option<bool>,
+    allow_invite_signups: Option<bool>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -415,6 +450,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         };
 
         let identity = self.identity();
+        let chat = self.chat();
 
         Config {
             listen,
@@ -432,6 +468,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             database_max_connections: u32::try_from(max_connections).unwrap_or(u32::MAX),
             gateway,
             identity,
+            chat,
         }
     }
 
@@ -572,4 +609,57 @@ pub fn authority(public_url: &str) -> &str {
     public_url
         .split_once("://")
         .map_or(public_url, |(_, rest)| rest)
+}
+
+impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    fn chat(&mut self) -> ChatConfig {
+        let defaults = ChatConfig::default();
+        let storage_dir = self
+            .text(
+                "HARMONY_CHAT_STORAGE_DIR",
+                self.file.chat_storage_dir.as_ref(),
+            )
+            .map_or(defaults.storage_dir, PathBuf::from);
+        let max_attachment_bytes = self.number(
+            "HARMONY_CHAT_MAX_ATTACHMENT_BYTES",
+            self.file.chat_max_attachment_bytes,
+            defaults.max_attachment_bytes,
+        );
+        let max_members = self.number(
+            "HARMONY_CHAT_MAX_MEMBERS",
+            self.file.chat_max_members.map(u64::from),
+            u64::from(defaults.max_members),
+        );
+        let local_communities_only = self.flag(
+            "HARMONY_CHAT_LOCAL_COMMUNITIES_ONLY",
+            self.file.chat_local_communities_only,
+            false,
+        );
+        let allow_invite_signups = self.flag(
+            "HARMONY_ALLOW_INVITE_SIGNUPS",
+            self.file.allow_invite_signups,
+            true,
+        );
+        ChatConfig {
+            storage_dir,
+            max_attachment_bytes,
+            max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
+            local_communities_only,
+            allow_invite_signups,
+        }
+    }
+
+    /// A true/false setting.
+    fn flag(&mut self, env: &str, file: Option<bool>, default: bool) -> bool {
+        match self.text(env, None).as_deref() {
+            None => file.unwrap_or(default),
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                self.problems
+                    .push(format!("{env} must be true or false, got {other:?}"));
+                default
+            }
+        }
+    }
 }

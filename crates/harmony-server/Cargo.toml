@@ -16,6 +16,8 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["http2", "ws"] }
 harmony-core = { path = "../harmony-core" }
+base64 = "0.22"
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "json"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -31,6 +33,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 harmony-client = { path = "../harmony-client" }
 tempfile = "3"
 zstd = "0.13"

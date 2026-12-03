@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Certificate seam: which Ed25519 key made an envelope signature (core §9.5).
+//!
+//! The real implementation looks the ID-Cert up (own actors from the database, foreign actors
+//! through the certificate cache of core §9.6) and evaluates its status per §9.5.3. The chat
+//! routes only accept envelopes whose evaluation result is `currentVerified` (spec §4.8.1).
+
+use std::{collections::HashMap, sync::Mutex};
+
+use harmony_core::keys::VerifyingKey;
+
+use crate::gateway::BoxFuture;
+
+/// Result of looking up a signing certificate.
+#[derive(Clone, Debug)]
+pub enum CertLookup {
+    /// Valid now (`currentVerified`): the certificate's public key.
+    Verified(VerifyingKey),
+    /// Status cannot be established now (fetch failing, `degradedContinuity`, ...).
+    Unverifiable,
+    /// The certificate is unknown, revoked, expired or does not belong to the device.
+    Rejected,
+}
+
+/// Looks up the ID-Cert of a device by serial number.
+pub trait ChatCerts: Send + Sync + 'static {
+    /// The key of the certificate `serial` of `(fid, session_id)`.
+    fn lookup<'a>(
+        &'a self,
+        fid: &'a str,
+        session_id: &'a str,
+        serial: &'a str,
+    ) -> BoxFuture<'a, CertLookup>;
+}
+
+/// Never verifies anything; every write is answered `CERT_UNVERIFIABLE`. The default until the
+/// certificate store is wired in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnverifiableCerts;
+
+impl ChatCerts for UnverifiableCerts {
+    fn lookup<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> BoxFuture<'a, CertLookup> {
+        Box::pin(async { CertLookup::Unverifiable })
+    }
+}
+
+/// An in-memory certificate directory for tests.
+#[derive(Debug, Default)]
+pub struct StaticCerts {
+    keys: Mutex<HashMap<(String, String, String), CertLookup>>,
+}
+
+impl StaticCerts {
+    /// Registers the key of a certificate.
+    pub fn insert(&self, fid: &str, session: &str, serial: &str, result: CertLookup) {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                (fid.to_owned(), session.to_owned(), serial.to_owned()),
+                result,
+            );
+    }
+}
+
+impl ChatCerts for StaticCerts {
+    fn lookup<'a>(
+        &'a self,
+        fid: &'a str,
+        session_id: &'a str,
+        serial: &'a str,
+    ) -> BoxFuture<'a, CertLookup> {
+        let found = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(fid.to_owned(), session_id.to_owned(), serial.to_owned()))
+            .cloned()
+            .unwrap_or(CertLookup::Rejected);
+        Box::pin(async move { found })
+    }
+}

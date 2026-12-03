@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Presence, focus and typing (spec §2.10, §6.5). Presence is tracked per gateway connection
+//! of the actor to this host; the gateway glue calls [`ChatState`] through the public handle.
+
+use std::{collections::HashMap, sync::Mutex};
+
+use serde_json::json;
+
+use super::{access, error::ChatResult, state::ChatState};
+
+/// A connection's own setting (`invisible` is shown to others as `offline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+}
+
+impl Status {
+    /// Parses a `presence.set` status.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "online" => Self::Online,
+            "idle" => Self::Idle,
+            "dnd" => Self::Dnd,
+            "invisible" => Self::Invisible,
+            _ => return None,
+        })
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Online => 3,
+            Self::Dnd => 2,
+            Self::Idle => 1,
+            Self::Invisible => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Conn {
+    status: Status,
+    focus: Option<String>,
+}
+
+/// The live connections of actors to this server.
+#[derive(Debug, Default)]
+pub struct PresenceHub {
+    conns: Mutex<HashMap<(String, String), Conn>>,
+}
+
+impl PresenceHub {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Conn>> {
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What others see for `fid`: the most active status of its connections.
+    pub fn effective(&self, fid: &str) -> &'static str {
+        let best = self
+            .lock()
+            .iter()
+            .filter(|((f, _), _)| f == fid)
+            .map(|(_, c)| c.status)
+            .max_by_key(|s| s.rank());
+        match best {
+            Some(Status::Online) => "online",
+            Some(Status::Dnd) => "dnd",
+            Some(Status::Idle) => "idle",
+            Some(Status::Invisible) | None => "offline",
+        }
+    }
+
+    /// Sessions that focus `community_id`.
+    pub fn focused_on(&self, community_id: &str) -> Vec<(String, String)> {
+        self.lock()
+            .iter()
+            .filter(|(_, c)| c.focus.as_deref() == Some(community_id))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+}
+
+impl ChatState {
+    /// Registers a connection (called when a device subscribes to the service channel).
+    pub async fn connect(&self, fid: &str, session: &str) -> ChatResult<()> {
+        self.presence().lock().insert(
+            (fid.to_owned(), session.to_owned()),
+            Conn {
+                status: Status::Online,
+                focus: None,
+            },
+        );
+        self.broadcast_presence(fid).await
+    }
+
+    /// Removes a connection (the device unsubscribed or its session expired).
+    pub async fn disconnect(&self, fid: &str, session: &str) -> ChatResult<()> {
+        self.presence()
+            .lock()
+            .remove(&(fid.to_owned(), session.to_owned()));
+        self.broadcast_presence(fid).await
+    }
+
+    /// Handles the gateway commands of spec §6.5.
+    ///
+    /// # Errors
+    ///
+    /// `VALIDATION_FAILED` for malformed payloads and `UNSUPPORTED` for unknown commands.
+    pub async fn command(
+        &self,
+        fid: &str,
+        session: &str,
+        name: &str,
+        data: &serde_json::Value,
+    ) -> ChatResult<()> {
+        let key = (fid.to_owned(), session.to_owned());
+        match name {
+            "focus" => {
+                let focus = match data.get("community_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(id)) => {
+                        // Only members can focus a community.
+                        if access::member(self.pool(), id, fid).await?.is_none() {
+                            return Err(super::error::ChatError::not_found());
+                        }
+                        Some(id.clone())
+                    }
+                    Some(_) => {
+                        return Err(super::error::ChatError::validation(
+                            "community_id",
+                            "must be a ULID or null",
+                        ));
+                    }
+                };
+                if let Some(conn) = self.presence().lock().get_mut(&key) {
+                    conn.focus = focus;
+                }
+                Ok(())
+            }
+            "presence.set" => {
+                let status = data
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .and_then(Status::parse)
+                    .ok_or_else(|| {
+                        super::error::ChatError::validation("status", "unknown status")
+                    })?;
+                if let Some(conn) = self.presence().lock().get_mut(&key) {
+                    conn.status = status;
+                }
+                self.broadcast_presence(fid).await
+            }
+            other => Err(super::error::ChatError::unsupported(format!(
+                "unknown command {other}"
+            ))),
+        }
+    }
+
+    /// The actors that share a DM with `fid`.
+    async fn dm_partners(&self, fid: &str) -> ChatResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT r2.fid FROM chat_dm_recipients r1 \
+             JOIN chat_dm_recipients r2 ON r1.channel_id = r2.channel_id AND r2.fid <> r1.fid \
+             WHERE r1.fid = $1",
+        )
+        .bind(fid)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// Spec §6.3.4: `presence.update` goes to devices that share a focused community or a DM.
+    async fn broadcast_presence(&self, fid: &str) -> ChatResult<()> {
+        let data = json!({ "fid": fid, "status": self.presence().effective(fid) });
+        let communities: Vec<String> =
+            sqlx::query_scalar("SELECT community_id FROM chat_members WHERE fid = $1")
+                .bind(fid)
+                .fetch_all(self.pool())
+                .await?;
+        for community in communities {
+            for (f, s) in self.presence().focused_on(&community) {
+                if f != fid {
+                    self.publish_session(&f, &s, "presence.update", data.clone())
+                        .await;
+                }
+            }
+        }
+        let partners = self.dm_partners(fid).await?;
+        self.publish(&partners, "presence.update", data).await;
+        Ok(())
+    }
+
+    /// Sends `typing.start` to devices that focus the channel's community, or to the DM
+    /// participants (spec §6.3.3).
+    pub(crate) async fn publish_typing(
+        &self,
+        channel: &super::model::ChannelRow,
+        fid: &str,
+        until: i64,
+    ) -> ChatResult<()> {
+        let data = json!({ "channel_id": channel.id, "fid": fid, "until": until });
+        let viewers = access::channel_viewers(self, channel).await?;
+        match &channel.community_id {
+            None => {
+                let others: Vec<String> = viewers.into_iter().filter(|f| f != fid).collect();
+                self.publish(&others, "typing.start", data).await;
+            }
+            Some(community) => {
+                for (f, s) in self.presence().focused_on(community) {
+                    if f != fid && viewers.contains(&f) {
+                        self.publish_session(&f, &s, "typing.start", data.clone())
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_status_is_the_most_active_connection() {
+        let hub = PresenceHub::default();
+        assert_eq!(hub.effective("a@x.org"), "offline");
+        let put = |s: &str, status| {
+            hub.lock().insert(
+                ("a@x.org".into(), s.into()),
+                Conn {
+                    status,
+                    focus: None,
+                },
+            );
+        };
+        put("1", Status::Invisible);
+        assert_eq!(hub.effective("a@x.org"), "offline");
+        put("2", Status::Idle);
+        assert_eq!(hub.effective("a@x.org"), "idle");
+        put("3", Status::Dnd);
+        assert_eq!(hub.effective("a@x.org"), "dnd");
+        put("4", Status::Online);
+        assert_eq!(hub.effective("a@x.org"), "online");
+    }
+}
