@@ -118,7 +118,13 @@ fn nonce_rules() {
 
 #[test]
 fn requesting_server_must_be_a_domain() {
-    for bad in ["", "Example.org", "exa mple.org", "example.org:8080", "-a.org"] {
+    for bad in [
+        "",
+        "Example.org",
+        "exa mple.org",
+        "example.org:8080",
+        "-a.org",
+    ] {
         assert!(
             matches!(
                 ChallengeString::new(bad, NONCE, 1),
@@ -314,7 +320,10 @@ fn key_trial_json_rejects_malformed() {
     ] {
         let mut bad = good.clone();
         bad[k] = v;
-        assert!(serde_json::from_value::<KeyTrialRequest>(bad).is_err(), "{k}");
+        assert!(
+            serde_json::from_value::<KeyTrialRequest>(bad).is_err(),
+            "{k}"
+        );
     }
     let mut missing = good;
     missing.as_object_mut().unwrap().remove("cert_serial");

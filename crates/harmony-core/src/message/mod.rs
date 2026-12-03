@@ -220,82 +220,82 @@ pub fn verify_message(
     now: u64,
 ) -> Verification {
     let at = message.signing_time;
-        let home = evidence.home_server_cert;
-        let actor = evidence.actor_cert;
-        let reject = |reason| Verification {
-            state: VerificationState::Rejected,
+    let home = evidence.home_server_cert;
+    let actor = evidence.actor_cert;
+    let reject = |reason| Verification {
+        state: VerificationState::Rejected,
+        reason,
+    };
+
+    // What the message needs to be a message at all: certificates valid
+    // when it was signed, belonging to the sender, and a good signature.
+    if let Err(e) = home.verify_self_signed(at) {
+        return reject(Reason::HomeServerCert(e));
+    }
+    if let Err(e) = actor.verify(home, at) {
+        return reject(Reason::ActorCert(e));
+    }
+    if actor.fid() != Some(message.sender) || actor.serial() != message.cert_serial {
+        return reject(Reason::SenderMismatch);
+    }
+    if actor
+        .public_key()
+        .verify(message.content, message.signature)
+        .is_err()
+    {
+        return reject(Reason::BadSignature);
+    }
+
+    // What is lacking for the message to be current: a new action cannot
+    // go on, an old message is still shown as historical.
+    let lacking = |reason| match purpose {
+        Purpose::NewAction => reject(reason),
+        Purpose::ExistingMessage => Verification {
+            state: VerificationState::HistoricallyVerified,
             reason,
-        };
-
-        // What the message needs to be a message at all: certificates valid
-        // when it was signed, belonging to the sender, and a good signature.
-        if let Err(e) = home.verify_self_signed(at) {
-            return reject(Reason::HomeServerCert(e));
-        }
-        if let Err(e) = actor.verify(home, at) {
-            return reject(Reason::ActorCert(e));
-        }
-        if actor.fid() != Some(message.sender) || actor.serial() != message.cert_serial {
-            return reject(Reason::SenderMismatch);
-        }
-        if actor
-            .public_key()
-            .verify(message.content, message.signature)
-            .is_err()
-        {
-            return reject(Reason::BadSignature);
-        }
-
-        // What is lacking for the message to be current: a new action cannot
-        // go on, an old message is still shown as historical.
-        let lacking = |reason| match purpose {
-            Purpose::NewAction => reject(reason),
-            Purpose::ExistingMessage => Verification {
-                state: VerificationState::HistoricallyVerified,
-                reason,
-            },
-        };
-        let applicable = match purpose {
-            Purpose::NewAction => now,
-            Purpose::ExistingMessage => at,
-        };
-        let Some(cache) = evidence.cache else {
-            return lacking(Reason::NoCacheValidity);
-        };
-        if cache.verify(actor, home).is_err() {
-            return reject(Reason::CacheSignatureInvalid);
-        }
-        if let Some(t) = cache.invalidated_at {
-            if t <= applicable {
-                return Verification {
-                    state: VerificationState::Revoked,
-                    reason: Reason::InvalidatedAt(t),
-                };
-            }
-            if t <= now {
-                return lacking(Reason::InvalidatedLater(t));
-            }
-        }
-        let still_valid = home
-            .verify_self_signed(now)
-            .map_err(Reason::HomeServerCert)
-            .and_then(|()| actor.verify(home, now).map_err(Reason::ActorCert));
-        if let Err(reason) = still_valid {
-            return match (purpose, reason) {
-                (Purpose::NewAction, reason) => reject(reason),
-                (Purpose::ExistingMessage, Reason::HomeServerCert(e) | Reason::ActorCert(e)) => {
-                    lacking(Reason::CertNoLongerValid(e))
-                }
-                (Purpose::ExistingMessage, reason) => lacking(reason),
+        },
+    };
+    let applicable = match purpose {
+        Purpose::NewAction => now,
+        Purpose::ExistingMessage => at,
+    };
+    let Some(cache) = evidence.cache else {
+        return lacking(Reason::NoCacheValidity);
+    };
+    if cache.verify(actor, home).is_err() {
+        return reject(Reason::CacheSignatureInvalid);
+    }
+    if let Some(t) = cache.invalidated_at {
+        if t <= applicable {
+            return Verification {
+                state: VerificationState::Revoked,
+                reason: Reason::InvalidatedAt(t),
             };
         }
-        if !cache.covers(applicable) {
-            return lacking(Reason::CacheDoesNotCover);
+        if t <= now {
+            return lacking(Reason::InvalidatedLater(t));
         }
-        Verification {
-            state: VerificationState::CurrentVerified,
-            reason: Reason::Verified,
-        }
+    }
+    let still_valid = home
+        .verify_self_signed(now)
+        .map_err(Reason::HomeServerCert)
+        .and_then(|()| actor.verify(home, now).map_err(Reason::ActorCert));
+    if let Err(reason) = still_valid {
+        return match (purpose, reason) {
+            (Purpose::NewAction, reason) => reject(reason),
+            (Purpose::ExistingMessage, Reason::HomeServerCert(e) | Reason::ActorCert(e)) => {
+                lacking(Reason::CertNoLongerValid(e))
+            }
+            (Purpose::ExistingMessage, reason) => lacking(reason),
+        };
+    }
+    if !cache.covers(applicable) {
+        return lacking(Reason::CacheDoesNotCover);
+    }
+    Verification {
+        state: VerificationState::CurrentVerified,
+        reason: Reason::Verified,
+    }
 }
 
 /// The evidence a [`CertSource`] has for one actor certificate.
@@ -346,17 +346,17 @@ pub fn verify_message_with(
     now: u64,
 ) -> Result<Verification, MissingEvidence> {
     let actor = source
-            .actor_evidence(message.sender, message.cert_serial)
-            .ok_or(MissingEvidence::ActorCert)?;
-        let home = source
-            .home_server_cert(message.sender.domain(), message.signing_time)
-            .ok_or(MissingEvidence::HomeServerCert)?;
-        let evidence = Evidence {
-            actor_cert: &actor.cert,
-            home_server_cert: &home,
-            cache: actor.cache.as_ref(),
-        };
-        Ok(verify_message(message, &evidence, purpose, now))
+        .actor_evidence(message.sender, message.cert_serial)
+        .ok_or(MissingEvidence::ActorCert)?;
+    let home = source
+        .home_server_cert(message.sender.domain(), message.signing_time)
+        .ok_or(MissingEvidence::HomeServerCert)?;
+    let evidence = Evidence {
+        actor_cert: &actor.cert,
+        home_server_cert: &home,
+        cache: actor.cache.as_ref(),
+    };
+    Ok(verify_message(message, &evidence, purpose, now))
 }
 
 /// An in-memory [`CertSource`], for caches and tests.
@@ -431,13 +431,13 @@ pub fn mark_external(
     message: &mut serde_json::Value,
 ) -> Result<(), ExternalError> {
     if !extension_allows_external {
-            return Err(ExternalError::NotAllowed);
-        }
-        message
-            .as_object_mut()
-            .ok_or(ExternalError::NotAnObject)?
-            .insert("external".to_owned(), serde_json::Value::Bool(true));
-        Ok(())
+        return Err(ExternalError::NotAllowed);
+    }
+    message
+        .as_object_mut()
+        .ok_or(ExternalError::NotAnObject)?
+        .insert("external".to_owned(), serde_json::Value::Bool(true));
+    Ok(())
 }
 
 /// Whether a message object carries `"external": true`. Clients show such

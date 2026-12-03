@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::keys::Algorithm;
-use crate::test_utils::{self, Actor, HomeServer, ACTOR_LIFETIME, NOW};
+use crate::test_utils::{self, ACTOR_LIFETIME, Actor, HomeServer, NOW};
 
 const SIGNED_AT: u64 = NOW + 1000;
 const LATER: u64 = NOW + 5000;
@@ -109,7 +109,10 @@ fn json_is_signed_canonically() {
     );
     assert_eq!(signing_bytes(&a).unwrap(), signing_bytes(&b).unwrap());
     let sig = sign_json(&w.alice.key, &a).unwrap();
-    assert_eq!(sig.to_bytes(), sign_json(&w.alice.key, &b).unwrap().to_bytes());
+    assert_eq!(
+        sig.to_bytes(),
+        sign_json(&w.alice.key, &b).unwrap().to_bytes()
+    );
     w.alice
         .cert
         .public_key()
@@ -141,7 +144,10 @@ fn state_names_and_effects() {
     ] {
         assert_eq!(s.as_str(), name);
         assert_eq!(serde_json::to_value(s).unwrap(), json!(name));
-        assert_eq!(serde_json::from_value::<VerificationState>(json!(name)).unwrap(), s);
+        assert_eq!(
+            serde_json::from_value::<VerificationState>(json!(name)).unwrap(),
+            s
+        );
         // Only currentVerified authorizes anything new.
         assert_eq!(s.authorizes_new_actions(), s == CurrentVerified);
     }
@@ -169,10 +175,27 @@ fn bad_signature_is_rejected() {
     let w = world();
     let cache = w.good_cache();
     let sig = sign_message(&w.alice.key, b"hello");
-    let v = w.verify(b"hellp", &sig, Some(&cache), Purpose::NewAction, SIGNED_AT, LATER);
-    assert_eq!((v.state, v.reason), (VerificationState::Rejected, Reason::BadSignature));
+    let v = w.verify(
+        b"hellp",
+        &sig,
+        Some(&cache),
+        Purpose::NewAction,
+        SIGNED_AT,
+        LATER,
+    );
+    assert_eq!(
+        (v.state, v.reason),
+        (VerificationState::Rejected, Reason::BadSignature)
+    );
     let other = sign_message(&SigningKey::from_ed25519_seed([9; 32]), b"hello");
-    let v = w.verify(b"hello", &other, Some(&cache), Purpose::ExistingMessage, SIGNED_AT, LATER);
+    let v = w.verify(
+        b"hello",
+        &other,
+        Some(&cache),
+        Purpose::ExistingMessage,
+        SIGNED_AT,
+        LATER,
+    );
     assert_eq!(v.reason, Reason::BadSignature);
     assert_eq!(v.state, VerificationState::Rejected);
 }
@@ -197,7 +220,14 @@ fn malleable_signature_is_rejected() {
     }
     assert_eq!(carry, 0);
     let malleated = Signature::from_bytes(Algorithm::Ed25519, &bytes).unwrap();
-    let v = w.verify(b"hello", &malleated, Some(&cache), Purpose::NewAction, SIGNED_AT, LATER);
+    let v = w.verify(
+        b"hello",
+        &malleated,
+        Some(&cache),
+        Purpose::NewAction,
+        SIGNED_AT,
+        LATER,
+    );
     assert_eq!(v.state, VerificationState::Rejected);
     assert_eq!(v.reason, Reason::BadSignature);
 }
@@ -215,10 +245,7 @@ fn sender_and_serial_must_match_certificate() {
         home_server_cert: &w.hs.cert,
         cache: Some(&cache),
     };
-    for (sender, serial) in [
-        (&bob, w.alice.cert.serial()),
-        (&w.fid, &wrong_serial),
-    ] {
+    for (sender, serial) in [(&bob, w.alice.cert.serial()), (&w.fid, &wrong_serial)] {
         let msg = SignedMessage {
             content: b"hello",
             signature: &sig,
@@ -249,7 +276,10 @@ fn sender_and_serial_must_match_certificate() {
         home_server_cert: &w.hs.cert,
         cache: Some(&cache),
     };
-    assert_eq!(verify_message(&msg, &ev, Purpose::NewAction, LATER).reason, Reason::SenderMismatch);
+    assert_eq!(
+        verify_message(&msg, &ev, Purpose::NewAction, LATER).reason,
+        Reason::SenderMismatch
+    );
 }
 
 // §9.5.1: both certificates are checked as of the signing time.
@@ -259,7 +289,10 @@ fn certificates_must_be_valid_at_signing_time() {
     let cache = w.cache(0, u64::MAX, None);
     let before = w.verify_ok_sig(Some(&cache), Purpose::ExistingMessage, NOW - 1, LATER);
     assert_eq!(state(&before), VerificationState::Rejected);
-    assert_eq!(before.reason, Reason::HomeServerCert(CertError::NotYetValid));
+    assert_eq!(
+        before.reason,
+        Reason::HomeServerCert(CertError::NotYetValid)
+    );
     let after = NOW + ACTOR_LIFETIME + 1;
     let v = w.verify_ok_sig(Some(&cache), Purpose::ExistingMessage, after, after);
     assert_eq!(v.state, VerificationState::Rejected);
@@ -325,7 +358,13 @@ fn forged_cache_validity_is_rejected() {
         assert_eq!(v.reason, Reason::CacheSignatureInvalid);
     }
     // Information for another certificate does not apply.
-    let other = CacheValidity::sign(&Serial::try_from(99).unwrap(), NOW, NOW + 3600, None, &w.hs.key);
+    let other = CacheValidity::sign(
+        &Serial::try_from(99).unwrap(),
+        NOW,
+        NOW + 3600,
+        None,
+        &w.hs.key,
+    );
     let v = w.verify_ok_sig(Some(&other), Purpose::NewAction, SIGNED_AT, LATER);
     assert_eq!(v.reason, Reason::CacheSignatureInvalid);
     // A middleman widening the window breaks the signature.
@@ -449,7 +488,14 @@ fn chat_style_envelope_signature() {
     });
     let sig = sign_json(&w.alice.key, &envelope).unwrap();
     let bytes = signing_bytes(&envelope).unwrap();
-    let v = w.verify(&bytes, &sig, Some(&cache), Purpose::NewAction, SIGNED_AT, SIGNED_AT);
+    let v = w.verify(
+        &bytes,
+        &sig,
+        Some(&cache),
+        Purpose::NewAction,
+        SIGNED_AT,
+        SIGNED_AT,
+    );
     assert_eq!(v.state, VerificationState::CurrentVerified);
     let mut tampered = envelope.clone();
     tampered["epoch"] = json!(18);
@@ -521,7 +567,8 @@ fn cache_validity_json_shape() {
 
 #[test]
 fn cache_validity_json_rejects_malformed() {
-    let good = json!({"cacheNotValidBefore": "1", "cacheNotValidAfter": "2", "cacheSignature": "00"});
+    let good =
+        json!({"cacheNotValidBefore": "1", "cacheNotValidAfter": "2", "cacheSignature": "00"});
     assert!(serde_json::from_value::<CacheValidity>(good.clone()).is_ok());
     for (k, v) in [
         ("cacheNotValidBefore", json!(1)),
@@ -626,7 +673,10 @@ fn external_messages() {
     mark_external(true, &mut m).unwrap();
     assert!(is_external(&m));
     for mut bad in [json!("text"), json!(null), json!([1])] {
-        assert_eq!(mark_external(true, &mut bad), Err(ExternalError::NotAnObject));
+        assert_eq!(
+            mark_external(true, &mut bad),
+            Err(ExternalError::NotAnObject)
+        );
     }
     assert!(!is_external(&json!({"external": "true"})));
     assert!(!is_external(&json!("external")));

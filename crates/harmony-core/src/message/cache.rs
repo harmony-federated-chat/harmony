@@ -59,8 +59,14 @@ impl CacheValidity {
         invalidated_at: Option<u64>,
     ) -> String {
         match invalidated_at {
-            Some(t) => format!("{} {not_valid_before} {not_valid_after} {t}", serial_to_decimal(serial)),
-            None => format!("{} {not_valid_before} {not_valid_after}", serial_to_decimal(serial)),
+            Some(t) => format!(
+                "{} {not_valid_before} {not_valid_after} {t}",
+                serial_to_decimal(serial)
+            ),
+            None => format!(
+                "{} {not_valid_before} {not_valid_after}",
+                serial_to_decimal(serial)
+            ),
         }
     }
 

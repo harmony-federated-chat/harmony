@@ -192,8 +192,8 @@ impl ChallengeString {
     /// [`ChallengeError::WrongContext`] for another scheme.
     pub fn parse(json: &[u8]) -> Result<Self, ChallengeError> {
         crate::canonical_json::verify(json)?;
-        let raw: Raw = serde_json::from_slice(json)
-            .map_err(|e| ChallengeError::Malformed(e.to_string()))?;
+        let raw: Raw =
+            serde_json::from_slice(json).map_err(|e| ChallengeError::Malformed(e.to_string()))?;
         raw.try_into()
     }
 
@@ -232,6 +232,10 @@ impl ChallengeString {
     }
 
     /// The canonical JSON bytes: what is signed.
+    ///
+    /// # Panics
+    ///
+    /// Never: the members are strings and a timestamp.
     #[must_use]
     pub fn to_canonical_vec(&self) -> Vec<u8> {
         crate::canonical_json::to_vec(self).expect("challenge strings are valid I-JSON")
@@ -331,7 +335,8 @@ impl KeyTrialRequest {
         {
             return Err(ChallengeError::CertMismatch);
         }
-        let signature = Signature::from_bytes(actor_cert.public_key().algorithm(), &self.signature)?;
+        let signature =
+            Signature::from_bytes(actor_cert.public_key().algorithm(), &self.signature)?;
         challenge.verify(&signature, actor_cert, now)
     }
 }
