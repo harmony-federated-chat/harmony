@@ -5,6 +5,7 @@
 
 pub mod dn;
 pub mod fid;
+pub mod namespace;
 pub mod session_id;
 
 /// The crate version, as set in `Cargo.toml`.
