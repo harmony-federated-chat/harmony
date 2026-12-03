@@ -173,7 +173,7 @@ async fn an_expired_cert_ends_the_session() {
     let (id, token) = active(&repo, &fid, "sub", None).await;
     assert!(repo.consume_initial_allowance(id, "s1", 7, 1000).await.unwrap());
     assert!(repo.authenticate(&token).await.unwrap().is_none());
-    assert!(repo.list(&fid, id).await.unwrap().is_empty());
+    assert_eq!(repo.list(&fid, id).await.unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -212,7 +212,7 @@ async fn revoking_is_scoped_to_the_actor_and_invalidates_the_token() {
     assert!(repo.authenticate(&t1).await.unwrap().is_none());
     assert!(repo.authenticate(&t2).await.unwrap().is_some());
     let gone = repo.revoke_all(&alice, Some(a2)).await.unwrap();
-    assert!(gone.is_empty());
+    assert_eq!(gone.len(), 0);
     let gone = repo.revoke_all(&alice, None).await.unwrap();
     assert_eq!(gone.len(), 1);
     assert!(repo.authenticate(&t2).await.unwrap().is_none());
@@ -245,7 +245,7 @@ async fn backchannel_logout_revokes_by_sid_or_by_subject() {
         .revoke_by_oidc("https://other.test", Some(&sub), None)
         .await
         .unwrap();
-    assert!(none.is_empty());
+    assert_eq!(none.len(), 0);
 }
 
 #[tokio::test]

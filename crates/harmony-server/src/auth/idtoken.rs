@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Validation of the IdP's JWTs: ID tokens (OIDC Core §3.1.3.7, core §6.6.3)
+//! Validation of the `IdP`'s JWTs: ID tokens (OIDC Core §3.1.3.7, core §6.6.3)
 //! and back-channel logout tokens (OIDC Back-Channel Logout 1.0 §2.6). The
-//! signing keys come from the IdP's JWKS, cached and refetched when a token
+//! signing keys come from the `IdP`'s JWKS, cached and refetched when a token
 //! names an unknown `kid`.
 
 use std::{
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-/// Signature algorithms accepted from the IdP. Never `none` or HMAC.
+/// Signature algorithms accepted from the `IdP`. Never `none` or HMAC.
 const ALLOWED: [Algorithm; 9] = [
     Algorithm::RS256,
     Algorithm::RS384,
@@ -70,7 +70,7 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
-/// A cache of the IdP's signing keys.
+/// A cache of the `IdP`'s signing keys.
 pub struct JwksCache {
     url: String,
     http: reqwest::Client,
@@ -83,6 +83,7 @@ struct CacheState {
     fetched_at: Option<Instant>,
 }
 
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for JwksCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JwksCache").field("url", &self.url).finish()
@@ -92,7 +93,7 @@ impl fmt::Debug for JwksCache {
 impl JwksCache {
     /// A cache for the JWKS at `url`. After a fetch, an unknown `kid` only
     /// triggers another fetch once `min_refetch` has passed, so a flood of
-    /// forged tokens cannot turn into a flood of requests to the IdP.
+    /// forged tokens cannot turn into a flood of requests to the `IdP`.
     #[must_use]
     pub fn new(url: impl Into<String>, http: reqwest::Client, min_refetch: Duration) -> Self {
         Self {
@@ -170,7 +171,7 @@ pub struct Claims {
     pub nonce: Option<String>,
     /// Time of the authentication event.
     pub auth_time: Option<u64>,
-    /// IdP session ID.
+    /// `IdP` session ID.
     pub sid: Option<String>,
     /// Token ID (logout tokens).
     pub jti: Option<String>,
@@ -187,7 +188,7 @@ pub struct Expect<'a> {
     pub max_auth_age: Option<u64>,
 }
 
-/// Validates tokens of one IdP for one client.
+/// Validates tokens of one `IdP` for one client.
 #[derive(Debug)]
 pub struct IdTokenValidator {
     issuer: String,
@@ -344,6 +345,10 @@ impl IdTokenValidator {
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/idp_keys.rs"]
+mod test_keys;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{
         Arc, Mutex as StdMutex,
@@ -355,8 +360,7 @@ mod tests {
 
     use super::*;
 
-    #[path = "../../tests/fixtures/idp_keys.rs"]
-    mod keys;
+    use super::test_keys as keys;
 
     const ISS: &str = "https://idp.test";
     const CLIENT: &str = "harmony";

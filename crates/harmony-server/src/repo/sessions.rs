@@ -9,12 +9,12 @@ use harmony_core::auth::SessionRecord;
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
-/// A login started by a client, waiting for the IdP callback.
+/// A login started by a client, waiting for the `IdP` callback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginAttempt {
-    /// Nonce sent to the IdP; the ID token must echo it.
+    /// Nonce sent to the `IdP`; the ID token must echo it.
     pub nonce: String,
-    /// The PKCE verifier of the upstream (home server to IdP) exchange.
+    /// The PKCE verifier of the upstream (home server to `IdP`) exchange.
     pub idp_code_verifier: String,
     /// The validated redirect URI of the public client.
     pub redirect_uri: String,
@@ -35,9 +35,9 @@ pub struct NewSession<'a> {
     pub iss: &'a str,
     /// OIDC subject.
     pub sub: &'a str,
-    /// OIDC session ID (`sid`), if the IdP sent one.
+    /// OIDC session ID (`sid`), if the `IdP` sent one.
     pub sid: Option<&'a str>,
-    /// Scopes granted by the IdP.
+    /// Scopes granted by the `IdP`.
     pub scopes: &'a str,
     /// Label of the client.
     pub client_hint: Option<&'a str>,
@@ -93,7 +93,7 @@ pub struct AuthenticatedSession {
     pub oidc_iss: String,
     /// OIDC subject of the login.
     pub oidc_sub: String,
-    /// Scopes the IdP granted at login.
+    /// Scopes the `IdP` granted at login.
     pub scopes: Vec<String>,
 }
 
@@ -169,7 +169,7 @@ impl SessionRepo {
         sqlx::query(
             "INSERT INTO login_attempts (state_hash, nonce, idp_code_verifier, redirect_uri, \
              client_state, code_challenge, client_hint, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, now() + $8 * interval '1 second')",
         )
         .bind(state_hash)
         .bind(&attempt.nonce)
@@ -178,7 +178,7 @@ impl SessionRepo {
         .bind(&attempt.client_state)
         .bind(&attempt.code_challenge)
         .bind(&attempt.client_hint)
-        .bind(ttl_secs as f64)
+        .bind(ttl_secs)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -244,13 +244,13 @@ impl SessionRepo {
         .await?;
         sqlx::query(
             "INSERT INTO auth_codes (code_hash, session_id, redirect_uri, code_challenge, \
-             expires_at) VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+             expires_at) VALUES ($1, $2, $3, $4, now() + $5 * interval '1 second')",
         )
         .bind(code.code_hash)
         .bind(id)
         .bind(code.redirect_uri)
         .bind(code.code_challenge)
-        .bind(code.ttl_secs as f64)
+        .bind(code.ttl_secs)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -475,13 +475,13 @@ impl SessionRepo {
     ) -> Result<bool, sqlx::Error> {
         let result = sqlx::query(
             "UPDATE sessions SET initial_id_cert_issued = true, session_id = $2, \
-             id_cert_serial = $3, id_cert_expires_at = to_timestamp($4) \
+             id_cert_serial = $3, id_cert_expires_at = to_timestamp($4::double precision) \
              WHERE id = $1 AND NOT initial_id_cert_issued AND revoked_at IS NULL",
         )
         .bind(session)
         .bind(session_id)
         .bind(i64::try_from(serial).unwrap_or(i64::MAX))
-        .bind(cert_not_after_unix as f64)
+        .bind(i64::try_from(cert_not_after_unix).unwrap_or(i64::MAX))
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -500,11 +500,11 @@ impl SessionRepo {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO sensitive_challenges (nonce, session_id, expires_at) \
-             VALUES ($1, $2, now() + make_interval(secs => $3))",
+             VALUES ($1, $2, now() + $3 * interval '1 second')",
         )
         .bind(nonce)
         .bind(session)
-        .bind(ttl_secs as f64)
+        .bind(ttl_secs)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -544,11 +544,11 @@ impl SessionRepo {
             .await?;
         let result = sqlx::query(
             "INSERT INTO backchannel_jtis (iss, jti, expires_at) \
-             VALUES ($1, $2, now() + make_interval(secs => $3)) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, now() + $3 * interval '1 second') ON CONFLICT DO NOTHING",
         )
         .bind(iss)
         .bind(jti)
-        .bind(ttl_secs as f64)
+        .bind(ttl_secs)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)

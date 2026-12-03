@@ -23,7 +23,7 @@ pub struct AppState {
     pub pool: PgPool,
     /// The gateway: its hub is how features push events to clients.
     pub gateway: GatewayState,
-    /// Runtime parts of the OIDC login: IdP client and actor lookup.
+    /// Runtime parts of the OIDC login: `IdP` client and actor lookup.
     pub auth: Arc<AuthRuntime>,
 }
 

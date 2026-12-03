@@ -51,7 +51,7 @@ impl FromRequestParts<AppState> for AuthSession {
     }
 }
 
-/// An HSAT whose holder also proved a fresh interactive login at the IdP
+/// An HSAT whose holder also proved a fresh interactive login at the `IdP`
 /// (core §6.6). Use it as an extractor on a sensitive route. Without the
 /// `X-P2-Sensitive-Solution` header the route answers 401 with a challenge
 /// nonce; with an invalid one, 403.

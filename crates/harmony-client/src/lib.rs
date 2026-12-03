@@ -4,6 +4,7 @@
 //! Client library for polyproto home servers.
 
 pub mod gateway;
+pub mod login;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]

@@ -11,6 +11,7 @@
 //!
 //! `/.p2/` and `/.well-known/` never fall back to the web client.
 
+mod auth;
 mod core;
 mod discovery;
 mod health;

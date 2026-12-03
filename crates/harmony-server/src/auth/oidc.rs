@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The home server as a confidential OIDC client of the IdP (core §6.1):
+//! The home server as a confidential OIDC client of the `IdP` (core §6.1):
 //! building the authorization request and exchanging the code.
 
 use std::{fmt, time::Duration};
@@ -13,8 +13,8 @@ use url::{Url, form_urlencoded};
 use super::idtoken::{Claims, Expect, IdTokenValidator, JwksCache, TokenError};
 use crate::idp::pocket_id::OidcEndpoints;
 
-/// Scopes requested at the IdP. The p2 scopes of core §6.3 are not requested;
-/// the scopes the IdP grants anyway are stored with the session.
+/// Scopes requested at the `IdP`. The p2 scopes of core §6.3 are not requested;
+/// the scopes the `IdP` grants anyway are stored with the session.
 pub const REQUEST_SCOPE: &str = "openid";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum time between JWKS refetches triggered by unknown key IDs.
 const JWKS_MIN_REFETCH: Duration = Duration::from_secs(10);
 
-/// How to reach the IdP and who the server is there.
+/// How to reach the `IdP` and who the server is there.
 #[derive(Clone)]
 pub struct IdpSettings {
     /// Endpoints, with the issuer/internal-URL split already applied.
@@ -48,7 +48,7 @@ impl fmt::Debug for IdpSettings {
 pub struct AuthorizationRequest<'a> {
     /// The server's callback URL.
     pub redirect_uri: &'a str,
-    /// Opaque state, echoed by the IdP.
+    /// Opaque state, echoed by the `IdP`.
     pub state: &'a str,
     /// Nonce the ID token must carry.
     pub nonce: &'a str,
@@ -59,9 +59,9 @@ pub struct AuthorizationRequest<'a> {
 /// Why the code exchange failed.
 #[derive(Debug)]
 pub enum OidcError {
-    /// The IdP could not be reached or answered garbage.
+    /// The `IdP` could not be reached or answered garbage.
     Unavailable(String),
-    /// The IdP refused the code.
+    /// The `IdP` refused the code.
     Rejected(String),
     /// The ID token is not acceptable.
     Token(TokenError),
@@ -79,13 +79,13 @@ impl fmt::Display for OidcError {
 
 impl std::error::Error for OidcError {}
 
-/// A successful login at the IdP. The IdP's tokens are dropped after
+/// A successful login at the `IdP`. The `IdP`'s tokens are dropped after
 /// validation; only what the session record needs survives.
 #[derive(Clone, Debug)]
 pub struct IdpLogin {
     /// The validated ID token claims.
     pub claims: Claims,
-    /// The scopes the IdP granted, space separated.
+    /// The scopes the `IdP` granted, space separated.
     pub scopes: String,
 }
 

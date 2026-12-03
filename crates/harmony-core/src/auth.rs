@@ -19,6 +19,19 @@ pub const MAX_AUTH_AGE_SECS: u64 = 120;
 /// Maximum length of `client_hint` in characters (core §6.4.1).
 pub const CLIENT_HINT_MAX_CHARS: usize = 128;
 
+/// Path of the authorization endpoint (public clients start the login here).
+pub const AUTHORIZE_PATH: &str = "/.p2/core/v1/auth/authorize";
+
+/// Path of the token endpoint.
+pub const TOKEN_PATH: &str = "/.p2/core/v1/auth/token";
+
+/// Path of the logout route (revokes the calling session).
+pub const LOGOUT_PATH: &str = "/.p2/core/v1/auth/logout";
+
+/// Path of the session collection: `GET` lists, `DELETE` revokes all,
+/// `DELETE /{id}` revokes one.
+pub const SESSIONS_PATH: &str = "/.p2/core/v1/sessions";
+
 /// The `token_type` of an HSAT.
 pub const TOKEN_TYPE: &str = "Bearer";
 
@@ -47,8 +60,22 @@ pub struct SessionRecord {
     pub current: bool,
 }
 
+/// The answer of `GET` on [`SESSIONS_PATH`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionList {
+    /// The caller's active sessions.
+    pub sessions: Vec<SessionRecord>,
+}
+
+/// The answer of `DELETE` on [`SESSIONS_PATH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedCount {
+    /// How many sessions were revoked.
+    pub revoked: usize,
+}
+
 /// The answer of the token endpoint: the HSAT and its session record. The
-/// client never sees IdP tokens (core §6.1).
+/// client never sees `IdP` tokens (core §6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenResponse {
     /// The HSAT.
@@ -65,7 +92,7 @@ pub struct SensitiveChallenge {
     /// Always [`SENSITIVE_ACTION_REQUIRED`].
     #[serde(rename = "type")]
     pub kind: String,
-    /// The challenge nonce to put in the IdP request.
+    /// The challenge nonce to put in the `IdP` request.
     pub nonce: String,
     /// Maximum acceptable age of `auth_time`, in seconds.
     pub max_auth_age: u64,

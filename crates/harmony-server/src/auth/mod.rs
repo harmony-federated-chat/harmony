@@ -5,15 +5,15 @@
 //! sensitive actions (§6.6) and the new-session hook (§6.11).
 //!
 //! The home server is the authorization server toward public clients and a
-//! confidential client toward the IdP. A public client starts a login at
-//! `GET /.p2/core/v1/auth/authorize`, the server sends the browser to the IdP,
-//! handles the IdP callback itself, commits a pending session record and hands
+//! confidential client toward the `IdP`. A public client starts a login at
+//! `GET /.p2/core/v1/auth/authorize`, the server sends the browser to the `IdP`,
+//! handles the `IdP` callback itself, commits a pending session record and hands
 //! the client its own authorization code, which the client redeems with its
 //! PKCE verifier at `POST /.p2/core/v1/auth/token` for an HSAT. The client
-//! never sees an IdP token.
+//! never sees an `IdP` token.
 //!
 //! Seams for other features:
-//! - [`ActorLookup`]: maps an IdP identity to an actor (SCIM, core §6.2.1);
+//! - [`ActorLookup`]: maps an `IdP` identity to an actor (SCIM, core §6.2.1);
 //!   set with [`AuthRuntime::set_actor_lookup`].
 //! - [`HsatAuthenticator`]: the gateway's `SessionAuthenticator` for HSATs;
 //!   `AppState::new` already installs it.
@@ -28,7 +28,7 @@ pub mod oidc;
 pub mod redirect;
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -60,7 +60,7 @@ pub const CHALLENGE_TTL_SECS: i64 = 300;
 /// Prefix that makes an HSAT recognisable in logs and secret scanners.
 pub const HSAT_PREFIX: &str = "hsat_";
 
-/// Maps an IdP identity to an actor (core §6.2.1). The SCIM-provisioned actor
+/// Maps an `IdP` identity to an actor (core §6.2.1). The SCIM-provisioned actor
 /// table implements it.
 pub trait ActorLookup: Send + Sync + 'static {
     /// The FID of the actor with this SCIM `externalId`; `None` if there is no
@@ -72,7 +72,7 @@ pub trait ActorLookup: Send + Sync + 'static {
 }
 
 /// Runtime pieces of the login that are not plain configuration: the lazily
-/// discovered IdP client and the actor lookup.
+/// discovered `IdP` client and the actor lookup.
 #[derive(Default)]
 pub struct AuthRuntime {
     idp: OnceCell<Arc<OidcClient>>,
@@ -91,8 +91,8 @@ impl AuthRuntime {
         self.actors.set(lookup).is_ok()
     }
 
-    /// Fixes the IdP settings instead of discovering them (tests, and
-    /// deployments that configure the IdP elsewhere). Returns `false` if the
+    /// Fixes the `IdP` settings instead of discovering them (tests, and
+    /// deployments that configure the `IdP` elsewhere). Returns `false` if the
     /// client exists already.
     pub fn set_idp(&self, settings: IdpSettings) -> bool {
         self.idp.set(Arc::new(OidcClient::new(settings))).is_ok()
@@ -164,14 +164,14 @@ fn percent_encode(input: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
 }
 
 /// The SCIM `externalId` for an OIDC identity (core §6.2.1). The bundled
-/// Pocket ID provisions its user ID, which is the bare `sub`; any other IdP
+/// Pocket ID provisions its user ID, which is the bare `sub`; any other `IdP`
 /// uses the recommended `percent(iss)|percent(sub)`.
 #[must_use]
 pub fn external_id(iss: &str, sub: &str, bundled_pocket_id: bool) -> String {

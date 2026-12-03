@@ -20,11 +20,13 @@ use crate::{
 pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_capability(Capability::new(CORE_NAMESPACE, [CORE_VERSION]));
     capabilities.register_endpoint(Endpoint::get(format!("{CORE_BASE_PATH}/capabilities")));
+    super::auth::register(capabilities);
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/capabilities", get(capabilities))
+        .merge(super::auth::routes())
         // HOOK(server-identity): replace this stub with the server's ID-Cert
         // once server identity keys exist. §5.2 point 5 requires it for
         // discovery through a different domain. Not listed in capabilities

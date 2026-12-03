@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+use harmony_core::auth::{LOGOUT_PATH, RevokedCount, SESSIONS_PATH, SessionList, SessionRecord};
+
+use super::{Hsat, LoginError, base, check};
+
+/// Session calls of a logged-in client (core §6.4.1).
+#[derive(Clone, Debug)]
+pub struct SessionsClient {
+    http: reqwest::Client,
+    base: String,
+    hsat: Hsat,
+}
+
+impl SessionsClient {
+    /// Creates a client for the home server at `server_url`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `server_url` is not an http(s) URL.
+    pub fn new(http: reqwest::Client, server_url: &str, hsat: Hsat) -> Result<Self, LoginError> {
+        Ok(Self {
+            http,
+            base: base(server_url)?,
+            hsat,
+        })
+    }
+
+    fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request.bearer_auth(self.hsat.expose())
+    }
+
+    /// Lists the actor's own sessions. The calling one has `current` set.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server refuses the token or is unreachable.
+    pub async fn list(&self) -> Result<Vec<SessionRecord>, LoginError> {
+        let response = self
+            .auth(self.http.get(format!("{}{SESSIONS_PATH}", self.base)))
+            .send()
+            .await?;
+        let list: SessionList = check(response)
+            .await?
+            .json()
+            .await
+            .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
+        Ok(list.sessions)
+    }
+
+    /// Revokes one session by its record `id`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the session is not the actor's or the server is unreachable.
+    pub async fn revoke(&self, id: &str) -> Result<(), LoginError> {
+        let url = format!("{}{SESSIONS_PATH}/{}", self.base, id);
+        check(self.auth(self.http.delete(url)).send().await?).await?;
+        Ok(())
+    }
+
+    /// Revokes all sessions, optionally keeping the calling one. Returns how
+    /// many were revoked.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server is unreachable or refuses the token.
+    pub async fn revoke_all(&self, keep_current: bool) -> Result<usize, LoginError> {
+        let url = format!("{}{SESSIONS_PATH}?keep_current={keep_current}", self.base);
+        let count: RevokedCount = check(self.auth(self.http.delete(url)).send().await?)
+            .await?
+            .json()
+            .await
+            .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
+        Ok(count.revoked)
+    }
+
+    /// Logs out: revokes the calling session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server is unreachable or refuses the token.
+    pub async fn logout(&self) -> Result<(), LoginError> {
+        let url = format!("{}{LOGOUT_PATH}", self.base);
+        check(self.auth(self.http.post(url)).send().await?).await?;
+        Ok(())
+    }
+}
