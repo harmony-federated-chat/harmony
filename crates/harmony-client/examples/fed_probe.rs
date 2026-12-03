@@ -102,7 +102,9 @@ fn load(dir: &Path) -> Result<(SigningKey, Value), String> {
 }
 
 async fn enroll(args: &Args) -> Result<Value, String> {
-    let fid: Fid = option(args, "fid")?.parse().map_err(|e| format!("--fid: {e}"))?;
+    let fid: Fid = option(args, "fid")?
+        .parse()
+        .map_err(|e| format!("--fid: {e}"))?;
     let dir = PathBuf::from(option(args, "dir")?);
     let server = option(args, "server")?.trim_end_matches('/');
     let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
@@ -122,8 +124,8 @@ async fn enroll(args: &Args) -> Result<Value, String> {
     if !status.is_success() {
         return Err(format!("generate answered {status}: {body}"));
     }
-    let cert = IdCert::from_pem(body["idCert"].as_str().ok_or("no idCert")?)
-        .map_err(|e| e.to_string())?;
+    let cert =
+        IdCert::from_pem(body["idCert"].as_str().ok_or("no idCert")?).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let pem = key.to_pkcs8_pem().map_err(|e| e.to_string())?;
     std::fs::write(dir.join("key.pem"), pem.as_bytes()).map_err(|e| e.to_string())?;
@@ -138,7 +140,11 @@ async fn enroll(args: &Args) -> Result<Value, String> {
 
 async fn fsat(args: &Args) -> Result<Value, String> {
     let (key, meta) = load(Path::new(option(args, "dir")?))?;
-    let fid: Fid = meta["fid"].as_str().ok_or("meta")?.parse().map_err(|e| format!("{e}"))?;
+    let fid: Fid = meta["fid"]
+        .as_str()
+        .ok_or("meta")?
+        .parse()
+        .map_err(|e| format!("{e}"))?;
     let serial = harmony_core::certs::Serial::from_decimal(meta["serial"].as_str().ok_or("meta")?)
         .ok_or("bad serial")?;
     let session = FederationClient::new(http(args)?)
@@ -161,8 +167,16 @@ async fn fsat(args: &Args) -> Result<Value, String> {
 
 async fn invalidate(args: &Args) -> Result<Value, String> {
     let (key, meta) = load(Path::new(option(args, "dir")?))?;
-    let fid: Fid = meta["fid"].as_str().ok_or("meta")?.parse().map_err(|e| format!("{e}"))?;
-    let serial: u64 = meta["serial"].as_str().ok_or("meta")?.parse().map_err(|_| "bad serial")?;
+    let fid: Fid = meta["fid"]
+        .as_str()
+        .ok_or("meta")?
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    let serial: u64 = meta["serial"]
+        .as_str()
+        .ok_or("meta")?
+        .parse()
+        .map_err(|_| "bad serial")?;
     FederationClient::new(http(args)?)
         .notify_invalidation(option(args, "server")?, &fid, serial, now(), &key)
         .await

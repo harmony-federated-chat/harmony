@@ -36,19 +36,38 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
     let client = FederationClient::new(reqwest::Client::new());
 
     let session = client
-        .acquire_fsat(&url, "b.test", &alice.fid, alice.cert.serial(), &alice.key, now_secs())
+        .acquire_fsat(
+            &url,
+            "b.test",
+            &alice.fid,
+            alice.cert.serial(),
+            &alice.key,
+            now_secs(),
+        )
         .await
         .unwrap();
     assert_eq!(session.session_id, alice.session_id);
     assert!(format!("{:?}", session.token).contains("redacted"));
     let (status, _) = b
-        .call("GET", "/.p2/harmony-chat/v0/communities", Some(session.token.expose()), None)
+        .call(
+            "GET",
+            "/.p2/harmony-chat/v0/communities",
+            Some(session.token.expose()),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
 
     // The client refuses a challenge string meant for another server.
     let err = client
-        .acquire_fsat(&url, "c.test", &alice.fid, alice.cert.serial(), &alice.key, now_secs())
+        .acquire_fsat(
+            &url,
+            "c.test",
+            &alice.fid,
+            alice.cert.serial(),
+            &alice.key,
+            now_secs(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, FederationError::Challenge(_)), "{err}");
@@ -64,13 +83,28 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
         .await
         .unwrap();
     let (status, _) = b
-        .call("GET", "/.p2/harmony-chat/v0/communities", Some(session.token.expose()), None)
+        .call(
+            "GET",
+            "/.p2/harmony-chat/v0/communities",
+            Some(session.token.expose()),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // And the host no longer gives it a new one.
     let err = client
-        .acquire_fsat(&url, "b.test", &alice.fid, alice.cert.serial(), &alice.key, now_secs())
+        .acquire_fsat(
+            &url,
+            "b.test",
+            &alice.fid,
+            alice.cert.serial(),
+            &alice.key,
+            now_secs(),
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err, FederationError::Server { status: 401, .. }), "{err}");
+    assert!(
+        matches!(err, FederationError::Server { status: 401, .. }),
+        "{err}"
+    );
 }

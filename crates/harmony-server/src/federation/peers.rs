@@ -240,10 +240,10 @@ impl Peers for HttpPeers {
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
             let base = self.api_base(fid.domain()).await?;
-            let mut url = format!("{base}/idcert/actor/{fid}");
-            if let Some(at) = at {
-                url.push_str(&format!("?timestamp={at}"));
-            }
+            let url = match at {
+                Some(at) => format!("{base}/idcert/actor/{fid}?timestamp={at}"),
+                None => format!("{base}/idcert/actor/{fid}"),
+            };
             let value = self.get_json(&url).await?;
             value["certs"]
                 .as_array()

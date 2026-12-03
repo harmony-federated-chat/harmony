@@ -255,13 +255,10 @@ fn certificate_lifetimes_are_checked() {
 #[test]
 fn federation_defaults_to_open() {
     let config = load(None, &[DB]).unwrap();
-    assert!(config.federation.allow.is_empty());
-    assert!(config.federation.block.is_empty());
+    assert_eq!(config.federation.allow, Vec::<String>::new());
+    assert_eq!(config.federation.block, Vec::<String>::new());
     assert_eq!(config.federation.ca_file, None);
-    assert_eq!(
-        config.federation.recheck_interval,
-        Duration::from_secs(6 * 3600)
-    );
+    assert_eq!(config.federation.recheck_interval, Duration::from_hours(6));
 }
 
 #[test]

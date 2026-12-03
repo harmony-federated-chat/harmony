@@ -114,10 +114,10 @@ impl Peers for Mesh {
         at: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
-            let mut path = format!("/idcert/actor/{fid}");
-            if let Some(at) = at {
-                path.push_str(&format!("?timestamp={at}"));
-            }
+            let path = match at {
+                Some(at) => format!("/idcert/actor/{fid}?timestamp={at}"),
+                None => format!("/idcert/actor/{fid}"),
+            };
             let value = self.get(fid.domain(), &path).await?;
             value["certs"]
                 .as_array()

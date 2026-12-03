@@ -167,8 +167,8 @@ impl FederationClient {
         let text = check(response).await?.bytes().await?;
         let challenge = ChallengeString::parse_for_actor(&text, host_domain, now)?;
         let trial = KeyTrialRequest::new(&challenge, key, fid.clone(), cert_serial.clone());
-        let mut body = serde_json::to_value(&trial)
-            .map_err(|e| FederationError::Protocol(e.to_string()))?;
+        let mut body =
+            serde_json::to_value(&trial).map_err(|e| FederationError::Protocol(e.to_string()))?;
         body["challenge"] = json!(String::from_utf8_lossy(&challenge.to_canonical_vec()));
         let response = self
             .http

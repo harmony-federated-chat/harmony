@@ -71,7 +71,7 @@ async fn run() -> Result<(), String> {
     );
     let state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
     identity.spawn_renewal(pool, state.gateway.hub().clone());
-    harmony_server::federation::lifecycle::spawn_recheck(&state);
+    let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     axum::serve(listener, harmony_server::router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await

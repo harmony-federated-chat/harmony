@@ -87,11 +87,9 @@ async fn the_identity_is_created_once_and_renewed_before_it_expires() {
             .is_ok()
     );
     assert!(newest.old_invalid_since >= now - 5);
-    assert!(
-        repo.changes_since(newest.changed_at + 1)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        repo.changes_since(newest.changed_at + 1).await.unwrap(),
+        Vec::new()
     );
 
     // A new key (here from the environment) gets a new certificate, too.

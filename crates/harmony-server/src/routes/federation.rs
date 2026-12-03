@@ -33,7 +33,7 @@ use crate::{
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     federation::{
-        CertStatus,
+        CertStatus, Resolved,
         fsat::{FSAT_MAX_LIFETIME_SECS, NewForeignSession, new_fsat},
         lifecycle,
     },
@@ -138,36 +138,7 @@ async fn key_trial(
             .detail("this server does not federate with the actor's server"));
     }
     let now = now_secs();
-    // Single use, whatever the outcome.
-    if !federation
-        .sessions
-        .consume_challenge(challenge.nonce(), now)
-        .await?
-    {
-        return Err(trial_failed(
-            "the challenge string is unknown, expired or used",
-        ));
-    }
-    // Ask the home server now, not the cache: this is where a revocation must show.
-    let resolved = match federation
-        .resolver
-        .actor_status(&fid, &trial.cert_serial, true)
-        .await
-    {
-        CertStatus::Current(resolved) => resolved,
-        CertStatus::Revoked => return Err(trial_failed("the ID-Cert was invalidated")),
-        CertStatus::Rejected => return Err(trial_failed("the ID-Cert is not valid")),
-        CertStatus::Unavailable => {
-            return Err(ApiError::new(ErrorCode::Unavailable)
-                .detail("the actor's home server cannot be reached"));
-        }
-    };
-    trial
-        .verify(&challenge, &resolved.cert, &resolved.home, now)
-        .map_err(|err| match err {
-            ChallengeError::Key(_) => trial_failed("the signature does not verify"),
-            other => trial_failed(&other.to_string()),
-        })?;
+    let resolved = check_trial(&state, &challenge, &trial, now).await?;
     let session_id = resolved
         .cert
         .session_id()
@@ -217,6 +188,49 @@ async fn key_trial(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+/// Everything a key trial must pass before a token is issued: the challenge string is unused,
+/// the actor's home server vouches for the certificate right now, and the signature is the
+/// certificate's.
+async fn check_trial(
+    state: &AppState,
+    challenge: &ChallengeString,
+    trial: &KeyTrialRequest,
+    now: u64,
+) -> Result<Resolved, ApiError> {
+    let federation = &state.federation;
+    // Single use, whatever the outcome.
+    if !federation
+        .sessions
+        .consume_challenge(challenge.nonce(), now)
+        .await?
+    {
+        return Err(trial_failed(
+            "the challenge string is unknown, expired or used",
+        ));
+    }
+    // Ask the home server now, not the cache: this is where a revocation must show.
+    let resolved = match federation
+        .resolver
+        .actor_status(&trial.federation_id, &trial.cert_serial, true)
+        .await
+    {
+        CertStatus::Current(resolved) => *resolved,
+        CertStatus::Revoked => return Err(trial_failed("the ID-Cert was invalidated")),
+        CertStatus::Rejected => return Err(trial_failed("the ID-Cert is not valid")),
+        CertStatus::Unavailable => {
+            return Err(ApiError::new(ErrorCode::Unavailable)
+                .detail("the actor's home server cannot be reached"));
+        }
+    };
+    trial
+        .verify(challenge, &resolved.cert, &resolved.home, now)
+        .map_err(|err| match err {
+            ChallengeError::Key(_) => trial_failed("the signature does not verify"),
+            other => trial_failed(&other.to_string()),
+        })?;
+    Ok(resolved)
 }
 
 /// The body of an invalidation notice: the members of the gateway event of

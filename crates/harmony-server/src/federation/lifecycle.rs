@@ -113,16 +113,15 @@ pub async fn recheck_due(state: &AppState) -> usize {
                 },
             }
         };
-        if let Some(reason) = fate {
-            if federation
+        if let Some(reason) = fate
+            && federation
                 .sessions
                 .revoke(session.id, reason, now)
                 .await
                 .is_ok()
-            {
-                tracing::info!(fid = %session.fid, reason, "foreign session ended");
-                ended.push(session);
-            }
+        {
+            tracing::info!(fid = %session.fid, reason, "foreign session ended");
+            ended.push(session);
         }
     }
     end_foreign_sessions(state, &ended).await;
@@ -130,6 +129,7 @@ pub async fn recheck_due(state: &AppState) -> usize {
 }
 
 /// Starts the task that re-checks foreign devices for the life of the process.
+#[must_use]
 pub fn spawn_recheck(state: &AppState) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {

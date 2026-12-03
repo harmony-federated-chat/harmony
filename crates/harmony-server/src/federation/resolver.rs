@@ -41,7 +41,7 @@ const SERVERS_PER_DOMAIN: usize = 4;
 pub enum CertStatus {
     /// `currentVerified`: the certificate and the home server's certificate
     /// that vouches for it.
-    Current(Resolved),
+    Current(Box<Resolved>),
     /// Invalidated at the home server (§9.2).
     Revoked,
     /// Unknown, expired, not vouched for, or from a server that is not
@@ -183,7 +183,7 @@ impl CertResolver {
     ) -> Result<ActorEntry, PeerError> {
         let homes = self.home_certs(fid.domain(), now).await?;
         let peers = self.peers();
-        let find = |bundles: Vec<CertBundle>| {
+        let pick = |bundles: Vec<CertBundle>| {
             bundles.into_iter().find(|b| {
                 b.cert.serial() == serial
                     && b.cert.fid() == Some(fid)
@@ -192,9 +192,9 @@ impl CertResolver {
         };
         // The active ones first; if the certificate is not among them it may
         // have been invalidated, which only a point-in-time query shows.
-        let found = match find(peers.actor_certs(fid, None).await?) {
+        let found = match pick(peers.actor_certs(fid, None).await?) {
             Some(bundle) => bundle,
-            None => find(
+            None => pick(
                 peers
                     .actor_certs(fid, Some(now.saturating_sub(SKEW_SECS)))
                     .await?,
@@ -255,10 +255,10 @@ fn judge(entry: &ActorEntry, now: u64) -> CertStatus {
         now,
     );
     match verdict.state {
-        VerificationState::CurrentVerified => CertStatus::Current(Resolved {
+        VerificationState::CurrentVerified => CertStatus::Current(Box::new(Resolved {
             cert: entry.bundle.cert.clone(),
             home: entry.home.clone(),
-        }),
+        })),
         VerificationState::Revoked => CertStatus::Revoked,
         _ => CertStatus::Rejected,
     }
