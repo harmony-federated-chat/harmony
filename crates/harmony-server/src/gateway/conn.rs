@@ -206,6 +206,7 @@ impl Connection {
                 })
                 .to_envelope(None);
                 hub.publish_to_session(&key, ack).await;
+                self.greet(&key).await;
             }
             ClientPayload::Resume(resume) => {
                 if self.attached.is_some() {
@@ -267,6 +268,14 @@ impl Connection {
             _ => return Some(Outcome::Close(CloseCode::UnknownOpcode, "unknown opcode")),
         }
         None
+    }
+
+    /// Sends the events a newly identified session missed while it was away.
+    async fn greet(&self, key: &SessionKey) {
+        let hub = self.state.hub();
+        for event in self.state.greeter().greet(key).await {
+            hub.publish_to_session(key, event).await;
+        }
     }
 
     async fn authenticate(&self, token: &str) -> Result<SessionKey, Outcome> {

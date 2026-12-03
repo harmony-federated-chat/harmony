@@ -180,6 +180,20 @@ impl Serial {
     pub fn as_be_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// The decimal text of the number, as JSON carries serial numbers
+    /// (core §9.7.1).
+    #[must_use]
+    pub fn to_decimal(&self) -> String {
+        crate::encoding::serial_to_decimal(self)
+    }
+
+    /// Parses decimal text (no sign, no leading zeros). `None` if it is not a
+    /// valid serial number.
+    #[must_use]
+    pub fn from_decimal(text: &str) -> Option<Self> {
+        crate::encoding::serial_from_decimal(text)
+    }
 }
 
 impl TryFrom<u64> for Serial {

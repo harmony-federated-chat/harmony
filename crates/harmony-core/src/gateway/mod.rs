@@ -17,7 +17,11 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::namespace::Namespace;
+use crate::{
+    certs::{IdCert, Serial},
+    keys::{Signature, SigningKey},
+    namespace::Namespace,
+};
 
 /// The ASCII-PEM encoding of an ID-Cert, as carried by gateway events.
 ///
@@ -371,6 +375,64 @@ pub struct ActorCertificateInvalidation {
     /// Signature over `invalidSince` followed by `serial`, made with the key of
     /// the revoked certificate. Clients MUST verify it.
     pub signature: String,
+}
+
+impl ActorCertificateInvalidation {
+    /// The text the revoked key signs: `invalidSince` followed by `serial`, as
+    /// decimal numbers with nothing in between (core §10.7.6 says "a string
+    /// concatenation ... in that order").
+    #[must_use]
+    pub fn signing_string(invalid_since: u64, serial: u64) -> String {
+        format!("{invalid_since}{serial}")
+    }
+
+    /// The event for the certificate `serial`, signed with its own key.
+    #[must_use]
+    pub fn sign(key: &SigningKey, serial: u64, invalid_since: u64) -> Self {
+        let text = Self::signing_string(invalid_since, serial);
+        Self {
+            serial,
+            invalid_since,
+            signature: crate::encoding::hex_encode(&key.sign(text.as_bytes()).to_bytes()),
+        }
+    }
+
+    /// Checks that the signature was made by the key of `cert`, and that the
+    /// event names `cert`'s serial number (clients MUST verify this).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidationError`] if the serial or the signature does not match.
+    pub fn verify(&self, cert: &IdCert) -> Result<(), InvalidationError> {
+        let serial = Serial::try_from(self.serial).map_err(|_| InvalidationError::Serial)?;
+        if cert.serial() != &serial {
+            return Err(InvalidationError::Serial);
+        }
+        let bytes = crate::encoding::hex_decode(&self.signature)
+            .ok_or(InvalidationError::SignatureEncoding)?;
+        let key = cert.public_key();
+        let signature = Signature::from_bytes(key.algorithm(), &bytes)
+            .map_err(|_| InvalidationError::Signature)?;
+        key.verify(
+            Self::signing_string(self.invalid_since, self.serial).as_bytes(),
+            &signature,
+        )
+        .map_err(|_| InvalidationError::Signature)
+    }
+}
+
+/// Why an [`ActorCertificateInvalidation`] was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidationError {
+    /// The serial number is not the certificate's.
+    #[error("the serial number is not the certificate's")]
+    Serial,
+    /// The signature is not hexadecimal.
+    #[error("the signature is not hexadecimal")]
+    SignatureEncoding,
+    /// The signature was not made by the certificate's key.
+    #[error("the signature does not verify with the certificate's key")]
+    Signature,
 }
 
 /// "Resume" (core §10.7.7).

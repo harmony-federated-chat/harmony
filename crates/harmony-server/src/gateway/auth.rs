@@ -117,3 +117,27 @@ impl ServicePolicy for StaticServices {
         })
     }
 }
+
+/// Events a session is sent right after it identified (not when it resumes),
+/// for things it may have missed while it was away, such as a server
+/// certificate change (core §9.3).
+pub trait Greeter: Send + Sync + 'static {
+    /// The events for a session that just identified, oldest first.
+    fn greet<'a>(
+        &'a self,
+        session: &'a SessionKey,
+    ) -> BoxFuture<'a, Vec<harmony_core::gateway::Envelope>>;
+}
+
+/// Says nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Silent;
+
+impl Greeter for Silent {
+    fn greet<'a>(
+        &'a self,
+        _: &'a SessionKey,
+    ) -> BoxFuture<'a, Vec<harmony_core::gateway::Envelope>> {
+        Box::pin(async { Vec::new() })
+    }
+}

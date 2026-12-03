@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     access,
-    auth::{Caller, OptionalJson},
+    auth::{Caller, MaybeCaller, OptionalJson},
     communities::{MAX_COMMUNITIES_PER_ACTOR, full_view},
     error::{ChatCode, ChatError, ChatResult},
     ids::{invite_code, now_ms},
@@ -197,12 +197,18 @@ async fn find(state: &ChatState, code: &str) -> ChatResult<InviteRow> {
 
 async fn preview(
     State(state): State<ChatState>,
+    MaybeCaller(caller): MaybeCaller,
     Path(code): Path<String>,
 ) -> ChatResult<Json<Value>> {
     let invite = find(&state, &code).await?;
     let community = access::community(state.pool(), &invite.community_id)
         .await?
         .ok_or_else(invalid)?;
+    // Anonymous previews cannot be told from anyone else; a caller known to be from an
+    // excluded server is refused (spec §10.1).
+    if let Some(caller) = &caller {
+        access::federation_allows(&state, &community, &caller.fid)?;
+    }
     let count = access::member_count(state.pool(), &community.id).await?;
     let display_name: Option<String> =
         sqlx::query_scalar("SELECT display_name FROM chat_profiles WHERE fid = $1")
@@ -239,6 +245,11 @@ async fn accept(
     .await?;
     let invite = row.ok_or_else(invalid)?;
     let community_id = invite.community_id.clone();
+    if !caller.local
+        && let Some(community) = access::community(pool, &community_id).await?
+    {
+        access::federation_allows(&state, &community, &caller.fid)?;
+    }
     // Idempotent for members, before the validity check: they just get their view again.
     if let Some(member) = access::member(pool, &community_id, &caller.fid).await? {
         let access = access::community_access(&state, &caller.fid, &community_id).await?;

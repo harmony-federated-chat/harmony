@@ -13,6 +13,7 @@ pub mod capabilities;
 pub mod chat;
 pub mod config;
 mod error;
+pub mod federation;
 pub mod gateway;
 mod http;
 pub mod identity;
@@ -23,7 +24,7 @@ mod state;
 pub mod telemetry;
 
 pub use capabilities::{Capability, Endpoint, Extension};
-pub use config::{ChatConfig, Config, ConfigError, LogFormat};
+pub use config::{ChatConfig, Config, ConfigError, FederationConfig, LogFormat};
 pub use error::{ApiError, ApiJson, ErrorCode, FieldError};
 pub use routes::{builtin_extensions, router, router_with};
 pub use state::AppState;

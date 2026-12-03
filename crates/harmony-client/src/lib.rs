@@ -3,8 +3,11 @@
 
 //! Client library for polyproto home servers.
 
+pub mod federation;
 pub mod gateway;
 pub mod login;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tls;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
