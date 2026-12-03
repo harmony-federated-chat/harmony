@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["http2", "ws"] }
 harmony-core = { path = "../harmony-core" }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +28,10 @@ tower-http = { version = "0.6", features = ["fs", "compression-zstd", "decompres
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
+jsonwebtoken = "9"
+sha2 = "0.10"
+base64 = "0.22"
+url = "2"
 
 [dev-dependencies]
 harmony-client = { path = "../harmony-client" }
