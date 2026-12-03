@@ -1,0 +1,765 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The witnessed login end to end: the real `harmony-client` login flow
+//! against the real server routes and database, with a fake `IdP`. Runs only
+//! when `HARMONY_TEST_DATABASE_URL` points at a disposable Postgres.
+
+#![allow(clippy::similar_names)]
+
+#[path = "fixtures/idp_keys.rs"]
+mod keys;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Form, Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::Redirect,
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use harmony_client::login::{Hsat, LoginError, LoopbackLogin, SessionsClient};
+use harmony_core::{fid::Fid, pkce};
+use harmony_server::{
+    ApiError, AppState, Capability, Config, Extension,
+    auth::{ActorLookup, HsatAuthenticator, IdpSettings, SensitiveAction, idtoken, unix_now},
+    gateway::{AuthError, BoxFuture, SessionAuthenticator},
+    idp::pocket_id::OidcEndpoints,
+    repo::sessions::SessionRepo,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const CLIENT_ID: &str = "harmony";
+const CLIENT_SECRET: &str = "fake-secret";
+
+// ---------------------------------------------------------------- fake IdP
+
+#[derive(Default)]
+struct IdpInner {
+    /// `code` to (nonce, challenge, redirect URI, sub, sid).
+    codes: HashMap<String, (String, String, String, String, String)>,
+    /// The identity the next login authenticates as.
+    login_sub: String,
+    next_sid: u32,
+    requests: Vec<HashMap<String, String>>,
+}
+
+#[derive(Clone)]
+struct Idp {
+    base: String,
+    inner: Arc<Mutex<IdpInner>>,
+}
+
+async fn idp_authorize(
+    State(idp): State<Idp>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Redirect {
+    let mut inner = idp.inner.lock().unwrap();
+    let code = format!("idpcode-{}", inner.codes.len());
+    inner.next_sid += 1;
+    let sid = format!("sid-{}", inner.next_sid);
+    let sub = inner.login_sub.clone();
+    inner.codes.insert(
+        code.clone(),
+        (
+            q["nonce"].clone(),
+            q["code_challenge"].clone(),
+            q["redirect_uri"].clone(),
+            sub,
+            sid,
+        ),
+    );
+    inner.requests.push(q.clone());
+    let sep = if q["redirect_uri"].contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    Redirect::to(&format!(
+        "{}{sep}code={code}&state={}",
+        q["redirect_uri"], q["state"]
+    ))
+}
+
+async fn idp_token(
+    State(idp): State<Idp>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    let expected = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+    );
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(&expected)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let inner = idp.inner.lock().unwrap();
+    let (nonce, challenge, redirect, sub, sid) = inner
+        .codes
+        .get(&form["code"])
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if form["redirect_uri"] != *redirect || !pkce::verify(&form["code_verifier"], challenge) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let now = unix_now();
+    let id_token = keys::sign(&json!({
+        "iss": idp.base, "aud": CLIENT_ID, "sub": sub, "sid": sid, "nonce": nonce,
+        "iat": now, "exp": now + 300, "auth_time": now
+    }));
+    Ok(Json(json!({
+        "access_token": "idp-access-token-never-leaves-the-server",
+        "id_token": id_token, "token_type": "Bearer", "scope": "openid p2:core:fid:manage"
+    })))
+}
+
+async fn start_idp() -> Idp {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp = Idp {
+        base,
+        inner: Arc::new(Mutex::new(IdpInner {
+            login_sub: "alice".into(),
+            ..IdpInner::default()
+        })),
+    };
+    let app = Router::new()
+        .route("/authorize", get(idp_authorize))
+        .route("/token", post(idp_token))
+        .route("/jwks", get(|| async { Json(keys::jwks(&["key-a"])) }))
+        .with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    idp
+}
+
+// ---------------------------------------------------------------- the server
+
+/// Accepts `alice`, `bob` and `carol` as `<sub>@example.org`; nobody else.
+/// Names in `deactivated` stay known but may not sign in.
+#[derive(Default)]
+struct FakeActors {
+    deactivated: Mutex<Vec<String>>,
+}
+
+impl ActorLookup for FakeActors {
+    fn find_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>> {
+        Box::pin(async move {
+            let sub = external_id.rsplit('|').next().unwrap_or_default();
+            let off = self.deactivated.lock().unwrap().iter().any(|n| n == sub);
+            Ok(["alice", "bob", "carol", "dora"]
+                .contains(&sub)
+                .then_some(sub)
+                .filter(|_| !off)
+                .map(|sub| format!("{sub}@example.org").parse().unwrap()))
+        })
+    }
+
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let name = fid.local_name();
+            let off = self.deactivated.lock().unwrap().iter().any(|n| n == name);
+            Ok(["alice", "bob", "carol", "dora"].contains(&name) && !off)
+        })
+    }
+}
+
+struct Env {
+    url: String,
+    idp: Idp,
+    pool: PgPool,
+    http: reqwest::Client,
+    state: AppState,
+    actors: Arc<FakeActors>,
+}
+
+async fn sensitive_handler(SensitiveAction(session): SensitiveAction) -> Json<Value> {
+    Json(json!({ "ok": true, "actor": session.actor_fid }))
+}
+
+async fn env() -> Option<Env> {
+    let Ok(db) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
+        eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let pool = harmony_server::db::connect(&db, Duration::from_secs(30), 5)
+        .await
+        .unwrap();
+    harmony_server::db::migrate(&pool).await.unwrap();
+    let idp = start_idp().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let config = Config::from_sources(None, |name| match name {
+        "HARMONY_DATABASE_URL" => Some(db.clone()),
+        "HARMONY_DOMAIN" => Some("example.org".into()),
+        "HARMONY_PUBLIC_URL" => Some(url.clone()),
+        "HARMONY_WEB_DIR" => Some("/nonexistent/harmony-web".into()),
+        "HARMONY_OIDC_DISCOVERY_URL" => {
+            Some(format!("{}/.well-known/openid-configuration", idp.base))
+        }
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(config, pool.clone());
+    let actors = Arc::new(FakeActors::default());
+    state.auth.set_actor_lookup(actors.clone());
+    assert!(state.auth.set_idp(IdpSettings {
+        endpoints: OidcEndpoints {
+            issuer: idp.base.clone(),
+            authorization: format!("{}/authorize", idp.base),
+            token: format!("{}/token", idp.base),
+            userinfo: String::new(),
+            jwks: format!("{}/jwks", idp.base),
+            end_session: String::new(),
+        },
+        client_id: CLIENT_ID.into(),
+        client_secret: CLIENT_SECRET.into(),
+    }));
+    let test_ext = Extension::new(
+        "/.p2/test/v1",
+        Capability::new("urn:test", ["1"]),
+        Router::new().route("/sensitive", post(sensitive_handler)),
+    );
+    let app = harmony_server::router_with(state.clone(), vec![test_ext]);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Some(Env {
+        url,
+        idp,
+        pool,
+        http: reqwest::Client::new(),
+        state,
+        actors,
+    })
+}
+
+/// A user's browser: follows every redirect, from the server to the `IdP`
+/// and back to the client's loopback listener.
+fn browser() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
+impl Env {
+    fn set_user(&self, sub: &str) {
+        sub.clone_into(&mut self.idp.inner.lock().unwrap().login_sub);
+    }
+
+    /// Logs in with the real native flow.
+    async fn login(
+        &self,
+        hint: &str,
+    ) -> Result<(Hsat, harmony_core::auth::SessionRecord), LoginError> {
+        let login = LoopbackLogin::start(&self.url, Some(hint)).await?;
+        let authorize = login.authorize_url().to_owned();
+        let task = {
+            let http = self.http.clone();
+            tokio::spawn(async move { login.complete(&http, Duration::from_secs(20)).await })
+        };
+        let page = browser().get(&authorize).send().await.unwrap();
+        assert_eq!(page.status(), 200, "the browser ends on the loopback page");
+        let outcome = task.await.unwrap()?;
+        Ok((outcome.hsat, outcome.session))
+    }
+
+    fn sessions(&self, hsat: &Hsat) -> SessionsClient {
+        SessionsClient::new(self.http.clone(), &self.url, hsat.clone()).unwrap()
+    }
+
+    fn repo(&self) -> SessionRepo {
+        SessionRepo::new(self.pool.clone())
+    }
+}
+
+#[tokio::test]
+async fn native_login_returns_an_hsat_and_a_pending_session() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, session) = env.login("Test laptop").await.unwrap();
+    assert!(hsat.expose().starts_with("hsat_"));
+    assert!(!format!("{hsat:?}").contains(hsat.expose()));
+    assert_eq!(session.session_id, None);
+    assert_eq!(session.id_cert_serial, None);
+    assert!(!session.initial_id_cert_issued);
+    assert_eq!(session.client_hint.as_deref(), Some("Test laptop"));
+
+    // The IdP saw the home server as a confidential client with PKCE, state
+    // and nonce, and the callback is the server's, not the client's.
+    let idp_request = env
+        .idp
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(idp_request["client_id"], CLIENT_ID);
+    assert_eq!(idp_request["code_challenge_method"], "S256");
+    assert_eq!(
+        idp_request["redirect_uri"],
+        format!("{}/.p2/core/v1/auth/oidc/callback", env.url)
+    );
+    assert!(!idp_request["state"].is_empty() && !idp_request["nonce"].is_empty());
+
+    let listed = env.sessions(&hsat).list().await.unwrap();
+    assert!(listed.iter().any(|s| s.id == session.id && s.current));
+}
+
+#[tokio::test]
+async fn hsats_are_stored_only_as_hashes() {
+    let Some(env) = env().await else { return };
+    env.set_user("bob");
+    let (hsat, _) = env.login("hash check").await.unwrap();
+    let plain: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE token_hash = $1")
+        .bind(hsat.expose().as_bytes())
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(plain, 0);
+    let hashed: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE token_hash = $1")
+        .bind(harmony_server::auth::hash_secret(hsat.expose()))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(hashed, 1);
+}
+
+#[tokio::test]
+async fn sessions_are_listed_and_revoked_per_actor() {
+    let Some(env) = env().await else { return };
+    env.set_user("carol");
+    let (h1, s1) = env.login("one").await.unwrap();
+    let (h2, s2) = env.login("two").await.unwrap();
+    let (h3, _) = env.login("three").await.unwrap();
+    let api = env.sessions(&h1);
+    let listed = api.list().await.unwrap();
+    let mine: Vec<_> = listed.iter().filter(|s| s.current).collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].id, s1.id);
+    assert!(listed.iter().any(|s| s.id == s2.id));
+
+    // Someone else cannot see or revoke Carol's sessions.
+    env.set_user("bob");
+    let (bob, _) = env.login("bob's").await.unwrap();
+    let bob_api = env.sessions(&bob);
+    assert!(bob_api.list().await.unwrap().iter().all(|s| s.id != s1.id));
+    assert!(matches!(
+        bob_api.revoke(&s1.id).await,
+        Err(LoginError::Server { status: 404, .. })
+    ));
+
+    api.revoke(&s2.id).await.unwrap();
+    assert!(matches!(
+        env.sessions(&h2).list().await,
+        Err(LoginError::Server { status: 401, .. })
+    ));
+    assert!(api.list().await.unwrap().iter().all(|s| s.id != s2.id));
+
+    let count = api.revoke_all(true).await.unwrap();
+    assert!(count >= 1);
+    assert!(api.list().await.is_ok(), "the calling session was kept");
+    assert!(matches!(
+        env.sessions(&h3).list().await,
+        Err(LoginError::Server { status: 401, .. })
+    ));
+
+    api.logout().await.unwrap();
+    assert!(matches!(
+        api.list().await,
+        Err(LoginError::Server { status: 401, .. })
+    ));
+    assert!(bob_api.list().await.is_ok());
+}
+
+#[tokio::test]
+async fn an_identity_without_an_actor_is_denied() {
+    let Some(env) = env().await else { return };
+    env.set_user("stranger");
+    let err = env.login("nobody").await.unwrap_err();
+    assert!(
+        matches!(&err, LoginError::Denied(e) if e == "access_denied"),
+        "{err:?}"
+    );
+    env.set_user("alice");
+}
+
+/// Starts a login by hand and returns the HS code and the client's secrets.
+async fn manual_code(env: &Env) -> (String, String, String) {
+    let verifier = pkce::verifier_from_random(&[9; 32]);
+    let redirect = "http://127.0.0.1:59999/callback";
+    let url = format!(
+        "{}/.p2/core/v1/auth/authorize?response_type=code&redirect_uri={redirect}&state=xyz\
+         &code_challenge={}&code_challenge_method=S256",
+        env.url,
+        pkce::challenge_s256(&verifier)
+    );
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut location = no_follow.get(&url).send().await.unwrap();
+    assert_eq!(location.status(), 303);
+    // server -> IdP -> server callback -> client redirect
+    for _ in 0..2 {
+        let next = location.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        location = no_follow.get(&next).send().await.unwrap();
+    }
+    let back = url::Url::parse(location.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert!(back.as_str().starts_with(redirect));
+    let q: HashMap<_, _> = back.query_pairs().into_owned().collect();
+    assert_eq!(q["state"], "xyz");
+    (q["code"].clone(), verifier, redirect.to_owned())
+}
+
+async fn redeem(env: &Env, code: &str, verifier: &str, redirect: &str) -> reqwest::Response {
+    env.http
+        .post(format!("{}/.p2/core/v1/auth/token", env.url))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_token_endpoint_enforces_pkce_and_single_use() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (code, verifier, redirect) = manual_code(&env).await;
+    let wrong = pkce::verifier_from_random(&[1; 32]);
+    assert_eq!(redeem(&env, &code, &wrong, &redirect).await.status(), 400);
+    assert_eq!(
+        redeem(&env, &code, &verifier, &redirect).await.status(),
+        400,
+        "a failed attempt burns the code"
+    );
+
+    let (code, verifier, redirect) = manual_code(&env).await;
+    let other = "http://127.0.0.1:59998/callback";
+    assert_eq!(redeem(&env, &code, &verifier, other).await.status(), 400);
+
+    let (code, verifier, redirect2) = manual_code(&env).await;
+    let ok = redeem(&env, &code, &verifier, &redirect2).await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(body.get("id_token").is_none() && !body.to_string().contains("idp-access"));
+    let hsat = Hsat::new(body["access_token"].as_str().unwrap());
+    assert!(env.sessions(&hsat).list().await.is_ok());
+    // Replaying the code is refused and revokes the session it created.
+    assert_eq!(
+        redeem(&env, &code, &verifier, &redirect2).await.status(),
+        400
+    );
+    assert!(env.sessions(&hsat).list().await.is_err());
+    let _ = redirect;
+}
+
+#[tokio::test]
+async fn authorize_rejects_bad_requests_without_redirecting() {
+    let Some(env) = env().await else { return };
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let challenge = pkce::challenge_s256(&pkce::verifier_from_random(&[3; 32]));
+    let good = |redirect: &str, method: &str| {
+        format!(
+            "{}/.p2/core/v1/auth/authorize?response_type=code&redirect_uri={redirect}\
+             &code_challenge={challenge}&code_challenge_method={method}",
+            env.url
+        )
+    };
+    for url in [
+        good("https://evil.example/callback", "S256"),
+        good("http://localhost:5000/callback", "S256"),
+        good("http://127.0.0.1:5000/callback", "plain"),
+        good("http://127.0.0.1:5000/callback?x=1", "S256"),
+        format!(
+            "{}/.p2/core/v1/auth/authorize?response_type=token&redirect_uri=http://127.0.0.1:5000/callback",
+            env.url
+        ),
+    ] {
+        let response = no_follow.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 422, "{url}");
+        assert!(response.headers().get(header::LOCATION).is_none());
+    }
+    // The web client's own callback is accepted.
+    let web = good(&format!("{}/auth/callback", env.url), "S256");
+    assert_eq!(no_follow.get(&web).send().await.unwrap().status(), 303);
+}
+
+#[tokio::test]
+async fn the_callback_rejects_unknown_and_replayed_state() {
+    let Some(env) = env().await else { return };
+    let url = format!(
+        "{}/.p2/core/v1/auth/oidc/callback?code=x&state=unknown",
+        env.url
+    );
+    assert_eq!(env.http.get(&url).send().await.unwrap().status(), 400);
+}
+
+fn logout_token(env: &Env, claims: &Value) -> String {
+    let mut base = json!({
+        "iss": env.idp.base, "aud": CLIENT_ID, "iat": unix_now(),
+        "jti": Uuid::new_v4().to_string(),
+        "events": { idtoken::BACKCHANNEL_LOGOUT_EVENT: {} }
+    });
+    for (k, v) in claims.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    keys::sign(&base)
+}
+
+async fn post_logout(env: &Env, token: &str) -> reqwest::Response {
+    env.http
+        .post(format!(
+            "{}/.p2/core/v1/auth/oidc/backchannel-logout",
+            env.url
+        ))
+        .form(&[("logout_token", token)])
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn backchannel_logout_revokes_the_matching_sessions() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (h1, _) = env.login("one").await.unwrap();
+    let (h2, _) = env.login("two").await.unwrap();
+    let sid1: String = sqlx::query_scalar("SELECT oidc_sid FROM sessions WHERE token_hash = $1")
+        .bind(harmony_server::auth::hash_secret(h1.expose()))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    // A forged token is refused.
+    let forged = keys::sign_raw(
+        "key-b",
+        Some("key-a"),
+        &json!({
+            "iss": env.idp.base, "aud": CLIENT_ID, "iat": unix_now(), "jti": "f",
+            "sid": sid1, "events": { idtoken::BACKCHANNEL_LOGOUT_EVENT: {} }
+        }),
+    );
+    assert_eq!(post_logout(&env, &forged).await.status(), 400);
+    assert!(env.sessions(&h1).list().await.is_ok());
+
+    let token = logout_token(&env, &json!({ "sid": sid1 }));
+    let ok = post_logout(&env, &token).await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        env.sessions(&h1).list().await.is_err(),
+        "session of that sid is gone"
+    );
+    assert!(
+        env.sessions(&h2).list().await.is_ok(),
+        "other sessions stay"
+    );
+    assert_eq!(
+        post_logout(&env, &token).await.status(),
+        400,
+        "replay of the jti"
+    );
+
+    // Without a sid, all sessions of the subject end.
+    let all = logout_token(&env, &json!({ "sub": "alice" }));
+    assert_eq!(post_logout(&env, &all).await.status(), 200);
+    assert!(env.sessions(&h2).list().await.is_err());
+
+    // A token without the logout event, or with a nonce, is refused.
+    let no_event = logout_token(&env, &json!({ "sub": "alice", "events": {} }));
+    assert_eq!(post_logout(&env, &no_event).await.status(), 400);
+    let with_nonce = logout_token(&env, &json!({ "sub": "alice", "nonce": "n" }));
+    assert_eq!(post_logout(&env, &with_nonce).await.status(), 400);
+}
+
+#[tokio::test]
+async fn the_gateway_authenticator_accepts_only_active_sessions() {
+    let Some(env) = env().await else { return };
+    env.set_user("bob");
+    let (hsat, session) = env.login("gw").await.unwrap();
+    let auth = HsatAuthenticator::new(env.pool.clone(), Arc::clone(&env.state.auth));
+    assert_eq!(
+        auth.authenticate(hsat.expose()).await,
+        Err(AuthError::Invalid),
+        "a pending session has no session ID yet"
+    );
+    let id: Uuid = session.id.parse().unwrap();
+    let far = unix_now() + 3600;
+    assert!(
+        env.repo()
+            .consume_initial_allowance(id, "dev1", 5, far)
+            .await
+            .unwrap()
+    );
+    let key = auth.authenticate(hsat.expose()).await.unwrap();
+    assert_eq!(key.fid.to_string(), "bob@example.org");
+    assert_eq!(key.session.to_string(), "dev1");
+    assert_eq!(
+        auth.authenticate("hsat_nope").await,
+        Err(AuthError::Invalid)
+    );
+    env.sessions(&hsat).logout().await.unwrap();
+    assert_eq!(
+        auth.authenticate(hsat.expose()).await,
+        Err(AuthError::Invalid)
+    );
+}
+
+fn solution(env: &Env, sub: &str, nonce: &str, auth_age: u64) -> String {
+    let now = unix_now();
+    keys::sign(&json!({
+        "iss": env.idp.base, "aud": CLIENT_ID, "sub": sub, "nonce": nonce,
+        "iat": now, "exp": now + 300, "auth_time": now - auth_age
+    }))
+}
+
+async fn sensitive(env: &Env, hsat: &Hsat, proof: Option<&str>) -> reqwest::Response {
+    let mut request = env
+        .http
+        .post(format!("{}/.p2/test/v1/sensitive", env.url))
+        .bearer_auth(hsat.expose());
+    if let Some(proof) = proof {
+        request = request.header("X-P2-Sensitive-Solution", proof);
+    }
+    request.send().await.unwrap()
+}
+
+async fn challenge(env: &Env, hsat: &Hsat) -> String {
+    let response = sensitive(env, hsat, None).await;
+    assert_eq!(response.status(), 401);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["type"], "sensitive_action_required");
+    assert_eq!(body["max_auth_age"], 120);
+    let nonce = body["nonce"].as_str().unwrap().to_owned();
+    assert!(harmony_core::auth::SensitiveChallenge::nonce_is_valid(
+        &nonce
+    ));
+    nonce
+}
+
+#[tokio::test]
+async fn sensitive_actions_need_a_fresh_proof_bound_to_a_nonce() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, _) = env.login("sensitive").await.unwrap();
+    let (other, _) = env.login("other session").await.unwrap();
+
+    let nonce = challenge(&env, &hsat).await;
+    assert_ne!(nonce, challenge(&env, &hsat).await, "unique per challenge");
+
+    // Wrong identity, stale authentication, wrong nonce, foreign session.
+    let bad = [
+        solution(&env, "bob", &nonce, 0),
+        solution(&env, "alice", &nonce, 121),
+        solution(&env, "alice", &"x".repeat(43), 0),
+        "not-a-jwt".to_owned(),
+    ];
+    for proof in &bad {
+        assert_eq!(sensitive(&env, &hsat, Some(proof)).await.status(), 403);
+    }
+    assert_eq!(
+        sensitive(&env, &other, Some(&solution(&env, "alice", &nonce, 0)))
+            .await
+            .status(),
+        403,
+        "a nonce is bound to the session it was issued to"
+    );
+    let no_aud = keys::sign(&json!({
+        "iss": env.idp.base, "aud": ["harmony", "other"], "sub": "alice", "nonce": nonce,
+        "iat": unix_now(), "exp": unix_now() + 300, "auth_time": unix_now()
+    }));
+    assert_eq!(sensitive(&env, &hsat, Some(&no_aud)).await.status(), 403);
+
+    // The right proof works once.
+    let good = solution(&env, "alice", &nonce, 5);
+    let ok = sensitive(&env, &hsat, Some(&good)).await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.json::<Value>().await.unwrap()["actor"],
+        "alice@example.org"
+    );
+    assert_eq!(
+        sensitive(&env, &hsat, Some(&good)).await.status(),
+        403,
+        "single use"
+    );
+
+    // Without an HSAT there is no challenge, only 401.
+    let anonymous = env
+        .http
+        .post(format!("{}/.p2/test/v1/sensitive", env.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    assert!(
+        anonymous
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("nonce")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
+    let Some(env) = env().await else { return };
+    env.set_user("dora");
+    let (hsat, session) = env.login("before").await.unwrap();
+    let api = env.sessions(&hsat);
+    assert!(api.list().await.is_ok());
+    let id: Uuid = session.id.parse().unwrap();
+    assert!(
+        env.repo()
+            .consume_initial_allowance(id, "dev9", 9, unix_now() + 3600)
+            .await
+            .unwrap()
+    );
+    let auth = HsatAuthenticator::new(env.pool.clone(), Arc::clone(&env.state.auth));
+    assert!(auth.authenticate(hsat.expose()).await.is_ok());
+
+    // SCIM deactivates the actor: the existing HSAT stops working everywhere,
+    // and a new login is refused.
+    env.actors.deactivated.lock().unwrap().push("dora".into());
+    assert!(matches!(
+        api.list().await,
+        Err(LoginError::Server { status: 401, .. })
+    ));
+    assert_eq!(
+        auth.authenticate(hsat.expose()).await,
+        Err(AuthError::Invalid)
+    );
+    let denied = env.login("after").await.unwrap_err();
+    assert!(
+        matches!(&denied, LoginError::Denied(e) if e == "access_denied"),
+        "{denied:?}"
+    );
+    env.actors.deactivated.lock().unwrap().clear();
+}

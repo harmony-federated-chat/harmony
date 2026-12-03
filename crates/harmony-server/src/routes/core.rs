@@ -22,6 +22,7 @@ use crate::{
 pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_capability(Capability::new(CORE_NAMESPACE, [CORE_VERSION]));
     capabilities.register_endpoint(Endpoint::get(format!("{CORE_BASE_PATH}/capabilities")));
+    super::auth::register(capabilities);
     idcert::register(capabilities);
     scim::register(capabilities);
 }
@@ -35,6 +36,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             scim::routes(state),
         )
         .route("/capabilities", get(capabilities))
+        .merge(super::auth::routes())
         // The server's ID-Cert is what §5.2 point 5 checks for discovery
         // through a different domain; see `idcert`.
         .merge(idcert::routes())

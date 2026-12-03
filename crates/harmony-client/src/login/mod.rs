@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Witnessed login (core §6.1, §6.7) and session management (§6.4.1) from the
+//! client's side.
+//!
+//! The client is a public client. It never talks to the `IdP` during login: it
+//! sends the user's browser to the home server's authorize endpoint with a
+//! PKCE challenge, receives the home server's own authorization code on its
+//! redirect URI and redeems it with the PKCE verifier for an HSAT.
+//!
+//! - [`PendingLogin`] is the transport-free core: it builds the URL, checks
+//!   the callback and runs the token exchange over `reqwest`, which also
+//!   works in WASM. A web client uses it with its own redirect URI.
+//! - [`LoopbackLogin`] (native only) adds RFC 8252's loopback redirect: it
+//!   listens on `127.0.0.1:<random port>` and finishes the login by itself.
+//! - [`SessionsClient`] lists and revokes sessions with an HSAT.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod loopback;
+mod pending;
+mod sessions;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use loopback::LoopbackLogin;
+pub use pending::{LoginOutcome, PendingLogin};
+pub use sessions::SessionsClient;
+
+use std::fmt;
+
+/// A home server access token. Debug output hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hsat(String);
+
+impl Hsat {
+    /// Wraps a token string, for example one loaded from the OS keychain.
+    #[must_use]
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// The token, for an `Authorization: Bearer` header.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Hsat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Hsat(<redacted>)")
+    }
+}
+
+/// Why a login or a session call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    /// The server URL or redirect URI is unusable.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    /// The server could not be reached.
+    #[error("cannot reach the server: {0}")]
+    Http(String),
+    /// The server answered with an error.
+    #[error("the server answered {status}: {detail}")]
+    Server {
+        /// HTTP status.
+        status: u16,
+        /// The problem document's `detail`, if any.
+        detail: String,
+    },
+    /// The login was refused (cancelled, unknown user, `IdP` error).
+    #[error("login refused: {0}")]
+    Denied(String),
+    /// The callback is malformed or does not belong to this login.
+    #[error("invalid callback: {0}")]
+    Callback(String),
+    /// Nobody completed the login in time.
+    #[error("the login timed out")]
+    Timeout,
+    /// The loopback listener failed.
+    #[error("loopback listener: {0}")]
+    Listener(String),
+    /// The server's answer was not what the protocol defines.
+    #[error("unexpected answer: {0}")]
+    Protocol(String),
+}
+
+impl From<reqwest::Error> for LoginError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url().to_string())
+    }
+}
+
+/// Turns a non-success response into [`LoginError::Server`].
+pub(crate) async fn check(response: reqwest::Response) -> Result<reqwest::Response, LoginError> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status().as_u16();
+    let detail = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v["detail"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    Err(LoginError::Server { status, detail })
+}
+
+/// `server_url` without a trailing slash, checked to be http(s).
+pub(crate) fn base(server_url: &str) -> Result<String, LoginError> {
+    let url = url::Url::parse(server_url).map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err(LoginError::InvalidUrl(server_url.to_owned()));
+    }
+    Ok(server_url.trim_end_matches('/').to_owned())
+}

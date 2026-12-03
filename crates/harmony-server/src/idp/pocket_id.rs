@@ -198,7 +198,7 @@ impl std::error::Error for Error {}
 /// URL, while Harmony reaches it at an internal one, so the endpoints Harmony
 /// calls itself are rewritten to the internal URL, and the issuer stays the
 /// public one (it is part of the signed tokens).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OidcEndpoints {
     /// Issuer, the public URL. Matches the `iss` claim of tokens.
     pub issuer: String,

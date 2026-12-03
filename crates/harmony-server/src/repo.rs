@@ -6,6 +6,8 @@
 //! `ApiError` with `?`. A new feature adds a repository struct here (or a
 //! submodule when it grows) and a getter on `AppState`.
 
+pub mod sessions;
+
 use sqlx::PgPool;
 
 mod actors;

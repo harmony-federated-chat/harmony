@@ -11,6 +11,7 @@
 //!
 //! `/.p2/` and `/.well-known/` never fall back to the web client.
 
+mod auth;
 mod core;
 mod discovery;
 mod health;
@@ -36,11 +37,16 @@ pub fn builtin_extensions() -> Vec<Extension> {
 /// Builds the HTTP router with the built-in extensions.
 pub fn router(state: AppState) -> Router {
     let mut extensions = builtin_extensions();
-    // HOOK(m3-auth): `ChatServices::new` rejects every token and every signed write until the
-    // real HSAT/FSAT authenticator and the certificate store are plugged in.
+    // HSATs authenticate chat requests; they never match a BSAT. HOOK(m3-fsat): FSATs of
+    // foreign actors join the authenticator with their milestone. The signed-write
+    // certificate store is wired separately by the chat server.
+    let hsat = std::sync::Arc::new(crate::auth::HsatAuthenticator::new(
+        state.pool.clone(),
+        std::sync::Arc::clone(&state.auth),
+    ));
     extensions.push(crate::chat::extension(
         &state,
-        crate::chat::ChatServices::new(&state),
+        crate::chat::ChatServices::new(&state).with_auth(hsat),
     ));
     router_with(state, extensions)
 }

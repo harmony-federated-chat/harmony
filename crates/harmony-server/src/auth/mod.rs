@@ -1,0 +1,412 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The witnessed OIDC login (core §6.1), HSATs and session records (§6.4),
+//! sensitive actions (§6.6) and the new-session hook (§6.11).
+//!
+//! The home server is the authorization server toward public clients and a
+//! confidential client toward the `IdP`. A public client starts a login at
+//! `GET /.p2/core/v1/auth/authorize`, the server sends the browser to the `IdP`,
+//! handles the `IdP` callback itself, commits a pending session record and hands
+//! the client its own authorization code, which the client redeems with its
+//! PKCE verifier at `POST /.p2/core/v1/auth/token` for an HSAT. The client
+//! never sees an `IdP` token.
+//!
+//! Seams for other features:
+//! - [`ActorLookup`]: maps an `IdP` identity to an actor (SCIM, core §6.2.1);
+//!   set with [`AuthRuntime::set_actor_lookup`].
+//! - [`HsatAuthenticator`]: the gateway's `SessionAuthenticator` for HSATs;
+//!   `AppState::new` already installs it.
+//! - [`AuthSession`] and [`SensitiveAction`]: extractors for routes that need
+//!   an HSAT, or an HSAT plus a fresh ID token.
+//! - [`repo::sessions::SessionRepo::consume_initial_allowance`]: the ID-Cert
+//!   issuance route calls it, and then [`announce_new_session`].
+
+mod extract;
+pub mod idtoken;
+mod issuance;
+pub mod oidc;
+pub mod redirect;
+
+use std::{
+    fmt::{self, Write as _},
+    sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use harmony_core::{fid::Fid, gateway::CertPem, session_id::SessionId};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tokio::sync::OnceCell;
+
+pub use extract::{AuthSession, SensitiveAction, SensitiveRejection};
+pub use issuance::SessionIssuance;
+pub use oidc::{IdpSettings, OidcClient};
+
+use crate::{
+    AppState,
+    error::{ApiError, ErrorCode},
+    gateway::{AuthError, BoxFuture, SessionAuthenticator, SessionKey},
+    idp::pocket_id::{self, OidcEndpoints},
+    repo::{
+        ActorRepo,
+        sessions::{RevokedSession, SessionRepo},
+    },
+};
+
+/// Lifetime of a started login, between authorize and callback.
+pub const LOGIN_TTL_SECS: i64 = 600;
+/// Lifetime of an authorization code handed to a client.
+pub const CODE_TTL_SECS: i64 = 60;
+/// Lifetime of a sensitive action challenge nonce.
+pub const CHALLENGE_TTL_SECS: i64 = 300;
+/// Prefix that makes an HSAT recognisable in logs and secret scanners.
+pub const HSAT_PREFIX: &str = "hsat_";
+
+/// Maps an `IdP` identity to an actor (core §6.2.1). The SCIM-provisioned actor
+/// table implements it.
+pub trait ActorLookup: Send + Sync + 'static {
+    /// The FID of the actor with this SCIM `externalId`; `None` if there is no
+    /// such actor, or it is deactivated.
+    fn find_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>>;
+
+    /// Whether the actor exists and may sign in. Checked on every use of a
+    /// session token, so deactivating or deleting an actor at the `IdP` (SCIM)
+    /// ends its sessions even if the `IdP`'s own logout never arrives.
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>>;
+}
+
+/// The SCIM-provisioned actors (core §6.2.1): an actor is found by the
+/// `externalId` its `IdP` identity maps to, and only while it is active.
+#[derive(Clone, Debug)]
+pub struct ScimActorLookup {
+    pool: PgPool,
+    domain: String,
+}
+
+impl ScimActorLookup {
+    /// Creates the lookup for a server with the given FID domain.
+    #[must_use]
+    pub const fn new(pool: PgPool, domain: String) -> Self {
+        Self { pool, domain }
+    }
+}
+
+impl ActorLookup for ScimActorLookup {
+    fn find_by_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>> {
+        Box::pin(async move {
+            let actor = ActorRepo::new(self.pool.clone())
+                .find_by_external_id(external_id)
+                .await?;
+            Ok(actor
+                .filter(|actor| actor.active)
+                .and_then(|actor| format!("{}@{}", actor.localpart, self.domain).parse().ok()))
+        })
+    }
+
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            if fid.domain() != self.domain {
+                return Ok(false);
+            }
+            let actor = ActorRepo::new(self.pool.clone())
+                .find_by_localpart(fid.local_name())
+                .await?;
+            Ok(actor.is_some_and(|actor| actor.active))
+        })
+    }
+}
+
+/// Runtime pieces of the login that are not plain configuration: the lazily
+/// discovered `IdP` client and the actor lookup.
+#[derive(Default)]
+pub struct AuthRuntime {
+    idp: OnceCell<Arc<OidcClient>>,
+    actors: RwLock<Option<Arc<dyn ActorLookup>>>,
+}
+
+impl fmt::Debug for AuthRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthRuntime").finish_non_exhaustive()
+    }
+}
+
+impl AuthRuntime {
+    /// Installs the actor lookup, replacing the previous one. `AppState::new`
+    /// installs [`ScimActorLookup`]; tests may substitute a fake.
+    pub fn set_actor_lookup(&self, lookup: Arc<dyn ActorLookup>) {
+        *self
+            .actors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
+    }
+
+    /// Fixes the `IdP` settings instead of discovering them (tests, and
+    /// deployments that configure the `IdP` elsewhere). Returns `false` if the
+    /// client exists already.
+    pub fn set_idp(&self, settings: IdpSettings) -> bool {
+        self.idp.set(Arc::new(OidcClient::new(settings))).is_ok()
+    }
+
+    /// Fails with 401 unless the actor behind a session may still sign in.
+    pub(crate) async fn ensure_active(&self, actor_fid: &str) -> Result<(), ApiError> {
+        let Some(lookup) = self.actors() else {
+            return Ok(());
+        };
+        let fid: Fid = actor_fid
+            .parse()
+            .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+        if lookup.is_active(&fid).await? {
+            Ok(())
+        } else {
+            Err(ApiError::new(ErrorCode::Unauthorized).detail("this account is not active"))
+        }
+    }
+
+    pub(crate) fn actors(&self) -> Option<Arc<dyn ActorLookup>> {
+        self.actors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The OIDC client: discovery and the client secret of `idp_config` are
+    /// read on first use, and a failure is retried on the next call.
+    pub(crate) async fn oidc(
+        &self,
+        config: &crate::Config,
+        pool: &PgPool,
+    ) -> Result<Arc<OidcClient>, ApiError> {
+        self.idp
+            .get_or_try_init(|| async {
+                let not_ready = |why: &str| {
+                    ApiError::new(ErrorCode::Unavailable)
+                        .detail(format!("the identity provider is not ready: {why}"))
+                };
+                let credentials = pocket_id::PgStore(pool.clone());
+                let credentials = pocket_id::Store::load(&credentials)
+                    .await
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "cannot read the IdP credentials");
+                        not_ready("credentials unavailable")
+                    })?
+                    .ok_or_else(|| not_ready("not set up yet"))?;
+                let endpoints = discover(config).await.map_err(|err| {
+                    tracing::warn!(error = %err, "OIDC discovery failed");
+                    not_ready("discovery failed")
+                })?;
+                Ok(Arc::new(OidcClient::new(IdpSettings {
+                    endpoints,
+                    client_id: credentials.client_id,
+                    client_secret: credentials.client_secret,
+                })))
+            })
+            .await
+            .cloned()
+    }
+}
+
+async fn discover(config: &crate::Config) -> Result<OidcEndpoints, String> {
+    if let Some(pocket) = &config.pocket_id {
+        return OidcEndpoints::discover(&pocket.public_url, &pocket.url)
+            .await
+            .map_err(|err| err.to_string());
+    }
+    let url = config
+        .oidc_discovery_url
+        .as_deref()
+        .ok_or("no OIDC discovery URL is configured")?;
+    let document: serde_json::Value = reqwest::get(url)
+        .await
+        .map_err(|err| err.without_url().to_string())?
+        .json()
+        .await
+        .map_err(|err| err.without_url().to_string())?;
+    let issuer = document["issuer"]
+        .as_str()
+        .ok_or("the discovery document has no issuer")?
+        .to_owned();
+    OidcEndpoints::from_discovery(&document, &issuer, &issuer)
+}
+
+/// Percent-encodes per RFC 3986, keeping only unreserved characters.
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// The SCIM `externalId` for an OIDC identity (core §6.2.1). The bundled
+/// Pocket ID provisions its user ID, which is the bare `sub`; any other `IdP`
+/// uses the recommended `percent(iss)|percent(sub)`.
+#[must_use]
+pub fn external_id(iss: &str, sub: &str, bundled_pocket_id: bool) -> String {
+    if bundled_pocket_id {
+        sub.to_owned()
+    } else {
+        format!("{}|{}", percent_encode(iss), percent_encode(sub))
+    }
+}
+
+/// Current UNIX time in seconds.
+#[must_use]
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `len` random bytes, base64url without padding.
+#[must_use]
+pub fn random_string(len: usize) -> String {
+    let mut bytes = vec![0u8; len];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// SHA-256 of a secret, for storage.
+#[must_use]
+pub fn hash_secret(secret: &str) -> Vec<u8> {
+    Sha256::digest(secret.as_bytes()).to_vec()
+}
+
+/// A fresh HSAT and its storage hash. The token is returned to the client
+/// once; only the hash is stored.
+#[must_use]
+pub fn new_hsat() -> (String, Vec<u8>) {
+    let token = format!("{HSAT_PREFIX}{}", random_string(32));
+    let hash = hash_secret(&token);
+    (token, hash)
+}
+
+/// The gateway's authenticator for HSATs (core §6.4). Only active sessions,
+/// whose ID-Cert is bound, can open a gateway connection.
+#[derive(Clone, Debug)]
+pub struct HsatAuthenticator {
+    repo: SessionRepo,
+    auth: Arc<AuthRuntime>,
+}
+
+impl HsatAuthenticator {
+    /// Creates the authenticator.
+    #[must_use]
+    pub fn new(pool: PgPool, auth: Arc<AuthRuntime>) -> Self {
+        Self {
+            repo: SessionRepo::new(pool),
+            auth,
+        }
+    }
+}
+
+impl SessionAuthenticator for HsatAuthenticator {
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        Box::pin(async move {
+            let session = self
+                .repo
+                .authenticate(&hash_secret(token))
+                .await
+                .map_err(|err| AuthError::Unavailable(err.to_string()))?
+                .ok_or(AuthError::Invalid)?;
+            self.auth
+                .ensure_active(&session.actor_fid)
+                .await
+                .map_err(|err| match err.code() {
+                    ErrorCode::Unauthorized => AuthError::Invalid,
+                    _ => AuthError::Unavailable("actor lookup failed".into()),
+                })?;
+            let session_id = session.session_id.ok_or(AuthError::Invalid)?;
+            let fid: Fid = session.actor_fid.parse().map_err(|_| AuthError::Invalid)?;
+            let session_id: SessionId = session_id.parse().map_err(|_| AuthError::Invalid)?;
+            Ok(SessionKey::new(fid, session_id))
+        })
+    }
+}
+
+/// Core §6.11: tells the actor's other sessions about a new session. The
+/// ID-Cert issuance route calls it right after
+/// `consume_initial_allowance` succeeded, because the event carries the new
+/// ID-Cert.
+pub async fn announce_new_session(
+    state: &AppState,
+    fid: &Fid,
+    session_id: &SessionId,
+    cert: CertPem,
+) -> usize {
+    let key = SessionKey::new(fid.clone(), session_id.clone());
+    state.gateway.hub().announce_new_session(&key, cert).await
+}
+
+/// Closes the gateway connections of revoked sessions, so their tokens stop
+/// working there too.
+pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[RevokedSession]) {
+    use harmony_core::gateway::CloseCode;
+    for session in revoked {
+        let (Some(session_id), Ok(fid)) = (&session.session_id, session.actor_fid.parse::<Fid>())
+        else {
+            continue;
+        };
+        if let Ok(session_id) = session_id.parse::<SessionId>() {
+            state
+                .gateway
+                .hub()
+                .terminate_session(
+                    &SessionKey::new(fid, session_id),
+                    CloseCode::NotAuthenticated,
+                    "session revoked",
+                )
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_id_for_bundled_pocket_id_is_the_bare_sub() {
+        assert_eq!(
+            external_id("https://id.example.org", "abc-123", true),
+            "abc-123"
+        );
+    }
+
+    #[test]
+    fn external_id_for_other_idps_is_percent_encoded_iss_bar_sub() {
+        assert_eq!(
+            external_id("https://idp.example.com/realm", "user|1 é", false),
+            "https%3A%2F%2Fidp.example.com%2Frealm|user%7C1%20%C3%A9"
+        );
+    }
+
+    #[test]
+    fn hsats_are_random_prefixed_and_stored_hashed() {
+        let (a, hash_a) = new_hsat();
+        let (b, _) = new_hsat();
+        assert_ne!(a, b);
+        assert!(a.starts_with(HSAT_PREFIX));
+        assert_eq!(hash_a, hash_secret(&a));
+        assert_ne!(hash_a, a.as_bytes());
+        assert_eq!(hash_a.len(), 32);
+    }
+
+    #[test]
+    fn random_strings_have_the_requested_entropy() {
+        assert_eq!(random_string(32).len(), 43);
+        assert_ne!(random_string(32), random_string(32));
+    }
+}

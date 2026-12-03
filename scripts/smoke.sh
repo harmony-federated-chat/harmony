@@ -38,8 +38,12 @@ cleanup() {
         echo "smoke test failed; container logs follow" >&2
         compose logs --tail 40 >&2 || true
     fi
-    compose down -v --remove-orphans >/dev/null 2>&1 || true
-    rm -rf "$workdir"
+    if [ -z "${SMOKE_KEEP:-}" ]; then
+        compose down -v --remove-orphans >/dev/null 2>&1 || true
+        rm -rf "$workdir"
+    else
+        echo "SMOKE_KEEP set: stack $PROJECT left running, env file $envfile" >&2
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -167,6 +171,45 @@ wait_sql "disabling the user deactivated the actor" "SELECT count(*) FROM actors
 # Harmony rejects SCIM requests without the token.
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/.p2/core/v1/scim/v2/Users")" = 401 ]
 echo "ok: SCIM requires the bearer token"
+
+# Witnessed login. Pocket ID needs a passkey, which a script cannot present, but a
+# one-time access token gives a session cookie. So the script plays the browser and
+# follows the redirects by hand.
+login_id=$(pid_post POST users '{"username":"loginsmoke","email":"loginsmoke@example.org","emailVerified":true,"firstName":"Login","lastName":"Smoke","displayName":"Login Smoke","isAdmin":false}' | json "d['id']")
+pid_sync
+wait_sql "the SCIM sync created the login actor" \
+    "SELECT count(*) FROM actors WHERE external_id = '$login_id' AND active" 1
+jar=$workdir/cookies
+otp=$(pid_post POST "users/$login_id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
+curl -fsS --max-time 10 -c "$jar" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
+echo "ok: a one-time access token gave a Pocket ID browser session"
+
+verifier=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+challenge=$(python3 -c "import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).rstrip(b'=').decode())" "$verifier")
+redirect=http://127.0.0.1:59871/callback
+location() { curl -s --max-time 10 -o /dev/null -w '%{redirect_url}' "$@"; }
+idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=smoke&code_challenge=$challenge&code_challenge_method=S256&client_hint=smoke")
+case "$idp_url" in "http://localhost:$POCKET_ID_PORT/authorize?"*) ;; *) echo "authorize did not redirect to Pocket ID: $idp_url" >&2; exit 1 ;; esac
+# With the session cookie, Pocket ID's authorize endpoint redirects straight back to
+# Harmony's callback with a code (the client needs no consent).
+callback=$(location -b "$jar" "$idp_url")
+case "$callback" in "$base/.p2/core/v1/auth/oidc/callback?code="*) ;; *) echo "Pocket ID did not return a code: $callback" >&2; exit 1 ;; esac
+back=$(location "$callback")
+case "$back" in "$redirect?code="*"&state=smoke") ;; *) echo "callback did not return to the client: $back" >&2; exit 1 ;; esac
+echo "ok: the server completed the OIDC exchange with Pocket ID and redirected to the client"
+hs_code=$(python3 -c "import sys,urllib.parse; print(urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[1]).query)['code'][0])" "$back")
+token_response=$(curl -fsS --max-time 10 -X POST "$base/.p2/core/v1/auth/token" \
+    --data-urlencode grant_type=authorization_code --data-urlencode "code=$hs_code" \
+    --data-urlencode "redirect_uri=$redirect" --data-urlencode "code_verifier=$verifier")
+hsat=$(echo "$token_response" | json "d['access_token']")
+case "$hsat" in hsat_*) ;; *) echo "no HSAT in the token response" >&2; exit 1 ;; esac
+[ "$(echo "$token_response" | json "d['session']['client_hint']")" = smoke ]
+sessions=$(curl -fsS --max-time 10 -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/sessions")
+[ "$(echo "$sessions" | json "len(d['sessions'])")" = 1 ]
+echo "ok: PKCE token exchange returned an HSAT and the session is listed"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/auth/logout")" = 204 ]
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/sessions")" = 401 ]
+echo "ok: logout revokes the HSAT"
 
 compose restart harmony >/dev/null
 wait_log "harmony restarted and re-checked Pocket ID" "identity provider setup done (already up to date)" 1

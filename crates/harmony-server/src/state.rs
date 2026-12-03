@@ -9,8 +9,9 @@ use sqlx::PgPool;
 
 use crate::{
     Config,
-    gateway::GatewayState,
-    identity::{ActorCertRepo, RejectAll, ServerIdentity, SharedAuthorizer},
+    auth::{AuthRuntime, HsatAuthenticator, ScimActorLookup, SessionIssuance},
+    gateway::{GatewayState, StaticServices},
+    identity::{ActorCertRepo, ServerIdentity, SharedAuthorizer},
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
@@ -23,12 +24,12 @@ pub struct AppState {
     pub pool: PgPool,
     /// The gateway: its hub is how features push events to clients.
     pub gateway: GatewayState,
+    /// Runtime parts of the OIDC login: `IdP` client and actor lookup.
+    pub auth: Arc<AuthRuntime>,
     /// The home server's key and certificate. `None` until it is loaded with
     /// [`AppState::with_identity`]; the ID-Cert routes answer 503 meanwhile.
     pub identity: Option<Arc<ServerIdentity>>,
     /// Decides who may be issued an ID-Cert (core §6.7).
-    // HOOK(m3-auth): replace with the authorizer that checks HSATs and session
-    // records (`AppState::with_issuance_authorizer`).
     pub issuance: SharedAuthorizer,
 }
 
@@ -36,19 +37,29 @@ impl AppState {
     /// Creates the state.
     #[must_use]
     pub fn new(config: Config, pool: PgPool) -> Self {
-        // HOOK(m3-auth): replace with a gateway that validates HSATs and FSATs
-        // (`AppState::with_gateway`). Until then every token is rejected.
+        // HSATs authenticate gateway connections. HOOK(m3-fsat): FSATs and
+        // BSATs of foreign actors join this authenticator with their milestone.
+        let auth = AuthRuntime::default();
+        auth.set_actor_lookup(Arc::new(ScimActorLookup::new(
+            pool.clone(),
+            config.domain.clone(),
+        )));
+        let auth = Arc::new(auth);
         let gateway = GatewayState::new(
             config.gateway.clone(),
-            Arc::new(crate::gateway::RejectAll),
-            Arc::new(crate::gateway::StaticServices::new([crate::chat::SERVICE])),
+            Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
+            Arc::new(StaticServices::new([crate::chat::SERVICE])),
         );
+        let config = Arc::new(config);
+        // HSATs and session records decide who may be issued an ID-Cert.
+        let issuance = SessionIssuance::new(Arc::clone(&config), pool.clone(), Arc::clone(&auth));
         Self {
-            config: Arc::new(config),
+            config,
             pool,
             gateway,
+            auth,
             identity: None,
-            issuance: Arc::new(RejectAll),
+            issuance: Arc::new(issuance),
         }
     }
 

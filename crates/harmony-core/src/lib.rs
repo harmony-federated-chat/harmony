@@ -3,6 +3,7 @@
 
 //! Protocol types for polyproto (core v1.0-beta.16), without any I/O.
 
+pub mod auth;
 pub mod canonical_json;
 pub mod certs;
 pub mod challenge;
@@ -13,6 +14,7 @@ pub mod gateway;
 pub mod keys;
 pub mod message;
 pub mod namespace;
+pub mod pkce;
 pub mod session_id;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
