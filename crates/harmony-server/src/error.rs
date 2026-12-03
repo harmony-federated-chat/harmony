@@ -165,6 +165,9 @@ pub struct ApiError {
     code: ErrorCode,
     detail: Option<String>,
     errors: Vec<FieldError>,
+    /// A fixed JSON body that replaces the problem document, for the few
+    /// answers whose shape the spec defines (the sensitive action challenge).
+    body: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -188,6 +191,7 @@ impl ApiError {
             code,
             detail: None,
             errors: Vec::new(),
+            body: None,
         }
     }
 
@@ -198,6 +202,7 @@ impl ApiError {
             code: ErrorCode::ValidationFailed,
             detail: None,
             errors,
+            body: None,
         }
     }
 
@@ -207,6 +212,15 @@ impl ApiError {
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
+    }
+
+    /// A 401 with a fixed JSON body instead of a problem document: the
+    /// sensitive action challenge of core §6.6.1.
+    #[must_use]
+    pub fn json_challenge(body: serde_json::Value) -> Self {
+        let mut error = Self::new(ErrorCode::Unauthorized);
+        error.body = Some(body);
+        error
     }
 
     /// The error code.
@@ -246,6 +260,9 @@ impl From<sqlx::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.code.status();
+        if let Some(body) = &self.body {
+            return (status, Json(body)).into_response();
+        }
         let problem = Problem {
             kind: format!("urn:harmony:error:{}", self.code.as_str()),
             title: self.code.title(),

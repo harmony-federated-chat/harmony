@@ -23,6 +23,7 @@
 //!   issuance route calls it, and then [`announce_new_session`].
 
 mod extract;
+mod issuance;
 pub mod idtoken;
 pub mod oidc;
 pub mod redirect;
@@ -41,6 +42,7 @@ use sqlx::PgPool;
 use tokio::sync::OnceCell;
 
 pub use extract::{AuthSession, SensitiveAction, SensitiveRejection};
+pub use issuance::SessionIssuance;
 pub use oidc::{IdpSettings, OidcClient};
 
 use crate::{
@@ -72,6 +74,11 @@ pub trait ActorLookup: Send + Sync + 'static {
         &'a self,
         external_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>>;
+
+    /// Whether the actor exists and may sign in. Checked on every use of a
+    /// session token, so deactivating or deleting an actor at the `IdP` (SCIM)
+    /// ends its sessions even if the `IdP`'s own logout never arrives.
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>>;
 }
 
 /// The SCIM-provisioned actors (core §6.2.1): an actor is found by the
@@ -104,6 +111,18 @@ impl ActorLookup for ScimActorLookup {
                 .and_then(|actor| format!("{}@{}", actor.localpart, self.domain).parse().ok()))
         })
     }
+
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            if fid.domain() != self.domain {
+                return Ok(false);
+            }
+            let actor = ActorRepo::new(self.pool.clone())
+                .find_by_localpart(fid.local_name())
+                .await?;
+            Ok(actor.is_some_and(|actor| actor.active))
+        })
+    }
 }
 
 /// Runtime pieces of the login that are not plain configuration: the lazily
@@ -134,6 +153,21 @@ impl AuthRuntime {
         self.idp.set(Arc::new(OidcClient::new(settings))).is_ok()
     }
 
+    /// Fails with 401 unless the actor behind a session may still sign in.
+    pub(crate) async fn ensure_active(&self, actor_fid: &str) -> Result<(), ApiError> {
+        let Some(lookup) = self.actors() else {
+            return Ok(());
+        };
+        let fid: Fid = actor_fid
+            .parse()
+            .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+        if lookup.is_active(&fid).await? {
+            Ok(())
+        } else {
+            Err(ApiError::new(ErrorCode::Unauthorized).detail("this account is not active"))
+        }
+    }
+
     pub(crate) fn actors(&self) -> Option<Arc<dyn ActorLookup>> {
         self.actors
             .read()
@@ -143,14 +177,18 @@ impl AuthRuntime {
 
     /// The OIDC client: discovery and the client secret of `idp_config` are
     /// read on first use, and a failure is retried on the next call.
-    pub(crate) async fn oidc(&self, state: &AppState) -> Result<Arc<OidcClient>, ApiError> {
+    pub(crate) async fn oidc(
+        &self,
+        config: &crate::Config,
+        pool: &PgPool,
+    ) -> Result<Arc<OidcClient>, ApiError> {
         self.idp
             .get_or_try_init(|| async {
                 let not_ready = |why: &str| {
                     ApiError::new(ErrorCode::Unavailable)
                         .detail(format!("the identity provider is not ready: {why}"))
                 };
-                let credentials = pocket_id::PgStore(state.pool.clone());
+                let credentials = pocket_id::PgStore(pool.clone());
                 let credentials = pocket_id::Store::load(&credentials)
                     .await
                     .map_err(|err| {
@@ -158,7 +196,7 @@ impl AuthRuntime {
                         not_ready("credentials unavailable")
                     })?
                     .ok_or_else(|| not_ready("not set up yet"))?;
-                let endpoints = discover(&state.config).await.map_err(|err| {
+                let endpoints = discover(config).await.map_err(|err| {
                     tracing::warn!(error = %err, "OIDC discovery failed");
                     not_ready("discovery failed")
                 })?;
@@ -257,14 +295,16 @@ pub fn new_hsat() -> (String, Vec<u8>) {
 #[derive(Clone, Debug)]
 pub struct HsatAuthenticator {
     repo: SessionRepo,
+    auth: Arc<AuthRuntime>,
 }
 
 impl HsatAuthenticator {
     /// Creates the authenticator.
     #[must_use]
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool, auth: Arc<AuthRuntime>) -> Self {
         Self {
             repo: SessionRepo::new(pool),
+            auth,
         }
     }
 }
@@ -278,6 +318,13 @@ impl SessionAuthenticator for HsatAuthenticator {
                 .await
                 .map_err(|err| AuthError::Unavailable(err.to_string()))?
                 .ok_or(AuthError::Invalid)?;
+            self.auth
+                .ensure_active(&session.actor_fid)
+                .await
+                .map_err(|err| match err.code() {
+                    ErrorCode::Unauthorized => AuthError::Invalid,
+                    _ => AuthError::Unavailable("actor lookup failed".into()),
+                })?;
             let session_id = session.session_id.ok_or(AuthError::Invalid)?;
             let fid: Fid = session.actor_fid.parse().map_err(|_| AuthError::Invalid)?;
             let session_id: SessionId = session_id.parse().map_err(|_| AuthError::Invalid)?;

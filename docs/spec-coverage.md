@@ -14,7 +14,7 @@ Conformance status against polyproto core v1.0-beta.16.
 | §4.3 ID-CSR and ID-Cert structure | Implemented (unique serials and session IDs are server state) | `crates/harmony-core/src/certs/` (unit tests) |
 | §4.4 X.509 extensions and constraints | Implemented | `crates/harmony-core/src/certs/` (unit tests) |
 | §4.5 JSON and canonicalization | Implemented (RFC 8785 JCS, I-JSON checks, canonical-form verification) | `crates/harmony-core/src/canonical_json.rs` (unit tests, RFC 8785 vectors) |
-| §5.2 Well-known discovery | Partial (server ID-Cert route returns 501 until server keys exist) | `crates/harmony-server/tests/` |
+| §5.2 Well-known discovery | Implemented | `crates/harmony-server/tests/` |
 | §5.4 HTTP | Implemented (HTTP/1.1 and h2c) | `crates/harmony-server/tests/` |
 | §5.5 IP | Implemented (IPv4 and IPv6 listen addresses) | `crates/harmony-server/src/config.rs` (unit tests) |
 | §5.6 Compression | Partial (zstd on HTTP; the section is unfinished in the spec) | `crates/harmony-server/tests/` |
@@ -24,17 +24,25 @@ Conformance status against polyproto core v1.0-beta.16.
 | §6.2 SCIM provisioning | Implemented (externalId stored as plain `sub`, see spec-notes) | `crates/harmony-server/tests/scim.rs`, `scripts/smoke.sh` |
 | §6.3.1 Localpart mutability | Partial (SCIM side via `localpart_persist`) | `crates/harmony-server/tests/scim.rs` |
 | §6.5 Account creation | Partial (pending status; activation on first ID-Cert pending) | `crates/harmony-server/tests/scim.rs` |
-| §9.1 Key rotation | Partial (`IdCert::renews` and issuance rules; no HTTP flow yet) | `crates/harmony-core/src/certs/` (unit tests) |
+| §9.1 Key rotation | Partial (same-key renewal route and timestamp lookup; rotation does not invalidate old certs yet) | `crates/harmony-core/src/certs/` (unit tests) |
 | §5.3 WebSocket transport | Implemented (server and client) | `crates/harmony-server/tests/gateway.rs` |
-| §6.11 New session visibility | Partial (hub API done; trigger on issuance pending) | `crates/harmony-server/tests/gateway.rs` |
+| §6.7 ID-Cert issuance | Implemented (server cert; actor issuance pending the real HSAT authorizer) | `crates/harmony-server/tests/idcert.rs` |
+| §6.11 New session visibility | Implemented (NEW_SESSION on initial issuance) | `crates/harmony-server/tests/gateway.rs` |
 | §10.1–10.6 Gateway operation | Implemented | `crates/harmony-server/tests/gateway.rs`, `crates/harmony-core/src/gateway/` |
 | §10.7.1–10.7.9 Gateway payloads | Implemented (see spec-notes) | `crates/harmony-core/src/gateway/` (unit tests) |
 | §10.7.10 Continuity mode change | Payload type only | |
 | §9.4 Message signing | Implemented | `crates/harmony-core/src/message/` (unit tests) |
 | §9.5 Message verification and states | Implemented (degradedContinuity represented only) | `crates/harmony-core/src/message/` (unit tests) |
 | §9.6 ID-Cert caching | Partial (verification side; cache/TTL/retry logic pending) | `crates/harmony-core/src/message/` |
-| §9.7.1 Cache validity | Implemented | `crates/harmony-core/src/message/` (unit tests) |
+| §9.7.1 Cache validity | Implemented (server signs cache info) | `crates/harmony-core/src/message/` (unit tests) |
+| §9.7.2 Point-in-time cache validity | Implemented | `crates/harmony-server/tests/idcert.rs` |
 | §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was
 implemented are listed in [spec-notes.md](spec-notes.md).
+
+## Harmony chat extension (docs/spec/harmony-chat.md)
+
+| Section | Status | Tests |
+|---|---|---|
+| §4.2–§4.11, §4.14 Client E2EE (MLS groups, history, device sync, envelopes, attachments, vault) | Implemented in `harmony-e2ee` (recovery code behind the `recovery-code` feature); host-side commit validation (§4.4.4) pending | `crates/harmony-e2ee/tests/sim.rs` |

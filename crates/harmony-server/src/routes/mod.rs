@@ -15,6 +15,7 @@ mod auth;
 mod core;
 mod discovery;
 mod health;
+mod idcert;
 mod web;
 
 use std::sync::Arc;

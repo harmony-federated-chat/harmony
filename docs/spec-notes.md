@@ -244,6 +244,58 @@ which is not built yet; HTTP responses use the library default level.
   Extension messages sent by clients are not handled yet and close the
   connection with 4001.
 
+## ID-Cert routes (§5.2, §6.7, §9.1, §9.6, §9.7)
+
+The spec names these operations but defines the routes in the API
+documentation, which is not part of the pinned text (only
+`POST /.p2/core/v1/idcert/generate` is named, in the §6.7 diagram). Harmony
+defines the following, all below `/.p2/core/v1/idcert/`. Certificates are PEM
+text in JSON, and every certificate comes with the cache validity information of
+§9.7.1 (field names as in the spec's table, timestamps as decimal strings, the
+signature in hex), flattened into the same object:
+
+```json
+{
+  "idCert": "-----BEGIN CERTIFICATE-----...",
+  "cacheNotValidBefore": "1796256000",
+  "cacheNotValidAfter": "1796259600",
+  "cacheSignature": "9f...",
+  "invalidatedAt": "1796257000"
+}
+```
+
+| Route | Meaning |
+|---|---|
+| `GET /server` | The home server's self-signed ID-Cert. §9.7.1 requires cache validity information on it. Public, CORS-open. |
+| `GET /actor/{fid}[?timestamp=T]` | `{ "certs": [...] }`: the actor's certificates valid now (not invalidated), or, with `timestamp`, all valid at `T` including invalidated ones (§9.1: "for a given timestamp"). 404 if there are none or the FID belongs to another domain. |
+| `GET /actor/{fid}/{session_id}[?timestamp=T]` | The newest certificate of one session, same rules. |
+| `POST /generate` | Body `{ "idCsr": "<PEM>" }`. Authenticated by the HSAT. 201 with the certificate. |
+| `POST /renew` | Same body. Same-key renewal (§9.1) for the session of the HSAT. 201. |
+
+- **Cache window.** The spec does not say how long a window is: Harmony signs
+  `[now, now + TTL]` (TTL: `HARMONY_CACHE_TTL_SECS`, default 1 hour, §9.6
+  recommends 1 to 12 hours), cut off at the certificate's `notAfter`. For a
+  point-in-time request (§9.7.2) the window is `[T, T + TTL]`, which covers `T`
+  by construction ("MAY issue a window retroactively"). `T` in the future is
+  rejected with 422. `cacheSignature` signs the string of §9.7.1 with the serial
+  in decimal.
+- **Renewal in one step.** §9.1 describes renewal as "inform the server, then
+  request a certificate". Harmony does both in one request to `/renew`: the CSR
+  must have the HSAT's session ID and the same key as the session's current
+  certificate; the old certificate stays valid until it expires. A different key
+  is a rotation and goes through `/generate` after a sensitive action.
+- **`/generate` after the initial allowance.** Per §6.7 any further request with
+  the HSAT uses the sensitive action flow, and §9.1 says only the HSAT's own
+  session can get certificates, so `/generate` then issues a certificate with a
+  new key for the same session ID (key rotation). The session's older
+  certificates are not invalidated by this (early revocation is §9.2).
+- **Uniqueness.** Serial numbers come from one database sequence for all
+  certificates of the server. The initial certificate of a session is unique per
+  `(fid, session_id)` by a unique index, so concurrent requests cannot create
+  two sessions with one ID.
+- **`NEW_SESSION`.** Issuing an initial certificate dispatches the event to the
+  actor's other sessions (§6.11). Renewals and rotations do not.
+
 ## §4.6 Challenge strings and key trials
 
 - **Nonce characters.** "32 to 256 ASCII printable characters, excluding the

@@ -34,6 +34,7 @@ base64 = "0.22"
 url = "2"
 
 [dev-dependencies]
+harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 harmony-client = { path = "../harmony-client" }
 tempfile = "3"
 zstd = "0.13"

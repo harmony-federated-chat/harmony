@@ -48,7 +48,7 @@ const CLIENT_SECRET: &str = "fake-secret";
 
 #[derive(Default)]
 struct IdpInner {
-    /// code -> (nonce, code_challenge, redirect_uri, sub, sid)
+    /// `code` to (nonce, challenge, redirect URI, sub, sid).
     codes: HashMap<String, (String, String, String, String, String)>,
     /// The identity the next login authenticates as.
     login_sub: String,
@@ -139,7 +139,11 @@ async fn start_idp() -> Idp {
 // ---------------------------------------------------------------- the server
 
 /// Accepts `alice`, `bob` and `carol` as `<sub>@example.org`; nobody else.
-struct FakeActors;
+/// Names in `deactivated` stay known but may not sign in.
+#[derive(Default)]
+struct FakeActors {
+    deactivated: Mutex<Vec<String>>,
+}
 
 impl ActorLookup for FakeActors {
     fn find_by_external_id<'a>(
@@ -148,9 +152,20 @@ impl ActorLookup for FakeActors {
     ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>> {
         Box::pin(async move {
             let sub = external_id.rsplit('|').next().unwrap_or_default();
-            Ok(["alice", "bob", "carol"]
+            let off = self.deactivated.lock().unwrap().iter().any(|n| n == sub);
+            Ok(["alice", "bob", "carol", "dora"]
                 .contains(&sub)
-                .then(|| format!("{sub}@example.org").parse().unwrap()))
+                .then_some(sub)
+                .filter(|_| !off)
+                .map(|sub| format!("{sub}@example.org").parse().unwrap()))
+        })
+    }
+
+    fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let name = fid.local_name();
+            let off = self.deactivated.lock().unwrap().iter().any(|n| n == name);
+            Ok(["alice", "bob", "carol", "dora"].contains(&name) && !off)
         })
     }
 }
@@ -160,6 +175,8 @@ struct Env {
     idp: Idp,
     pool: PgPool,
     http: reqwest::Client,
+    state: AppState,
+    actors: Arc<FakeActors>,
 }
 
 async fn sensitive_handler(SensitiveAction(session): SensitiveAction) -> Json<Value> {
@@ -188,7 +205,8 @@ async fn env() -> Option<Env> {
     })
     .unwrap();
     let state = AppState::new(config, pool.clone());
-    state.auth.set_actor_lookup(Arc::new(FakeActors));
+    let actors = Arc::new(FakeActors::default());
+    state.auth.set_actor_lookup(actors.clone());
     assert!(state.auth.set_idp(IdpSettings {
         endpoints: OidcEndpoints {
             issuer: idp.base.clone(),
@@ -206,13 +224,15 @@ async fn env() -> Option<Env> {
         Capability::new("urn:test", ["1"]),
         Router::new().route("/sensitive", post(sensitive_handler)),
     );
-    let app = harmony_server::router_with(state, vec![test_ext]);
+    let app = harmony_server::router_with(state.clone(), vec![test_ext]);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Some(Env {
         url,
         idp,
         pool,
         http: reqwest::Client::new(),
+        state,
+        actors,
     })
 }
 
@@ -224,7 +244,7 @@ fn browser() -> reqwest::Client {
 
 impl Env {
     fn set_user(&self, sub: &str) {
-        self.idp.inner.lock().unwrap().login_sub = sub.to_owned();
+        sub.clone_into(&mut self.idp.inner.lock().unwrap().login_sub);
     }
 
     /// Logs in with the real native flow.
@@ -533,7 +553,7 @@ async fn the_gateway_authenticator_accepts_only_active_sessions() {
     let Some(env) = env().await else { return };
     env.set_user("bob");
     let (hsat, session) = env.login("gw").await.unwrap();
-    let auth = HsatAuthenticator::new(env.pool.clone());
+    let auth = HsatAuthenticator::new(env.pool.clone(), Arc::clone(&env.state.auth));
     assert_eq!(
         auth.authenticate(hsat.expose()).await,
         Err(AuthError::Invalid),
@@ -629,4 +649,33 @@ async fn sensitive_actions_need_a_fresh_proof_bound_to_a_nonce() {
         .unwrap();
     assert_eq!(anonymous.status(), 401);
     assert!(anonymous.json::<Value>().await.unwrap().get("nonce").is_none());
+}
+
+#[tokio::test]
+async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
+    let Some(env) = env().await else { return };
+    env.set_user("dora");
+    let (hsat, session) = env.login("before").await.unwrap();
+    let api = env.sessions(&hsat);
+    assert!(api.list().await.is_ok());
+    let id: Uuid = session.id.parse().unwrap();
+    assert!(env
+        .repo()
+        .consume_initial_allowance(id, "dev9", 9, unix_now() + 3600)
+        .await
+        .unwrap());
+    let auth = HsatAuthenticator::new(env.pool.clone(), Arc::clone(&env.state.auth));
+    assert!(auth.authenticate(hsat.expose()).await.is_ok());
+
+    // SCIM deactivates the actor: the existing HSAT stops working everywhere,
+    // and a new login is refused.
+    env.actors.deactivated.lock().unwrap().push("dora".into());
+    assert!(matches!(
+        api.list().await,
+        Err(LoginError::Server { status: 401, .. })
+    ));
+    assert_eq!(auth.authenticate(hsat.expose()).await, Err(AuthError::Invalid));
+    let denied = env.login("after").await.unwrap_err();
+    assert!(matches!(&denied, LoginError::Denied(e) if e == "access_denied"), "{denied:?}");
+    env.actors.deactivated.lock().unwrap().clear();
 }

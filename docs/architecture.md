@@ -48,6 +48,13 @@ Code layout in `crates/harmony-server/src/`: `config` (typed settings),
 layers: compression, limits, timeout), `routes/` (router and handlers),
 `capabilities` (registry that features add entries to), `repo` (the only
 code that writes SQL) and `state` (`AppState`: config and pool).
+`identity/` holds the home server's own key and self-signed ID-Cert (the key
+in the `harmony-data` volume, the certificate in the database), the signed
+cache validity information, and ID-Cert issuance. Issuance asks an
+`IssuanceAuthorizer` whether a request may have a certificate; the session
+machinery (HSATs, the one-time initial allowance, sensitive actions) implements
+that trait and is plugged in with `AppState::with_issuance_authorizer`. Until
+then every issuance request is answered 401.
 
 Nothing is placed in front of Harmony's routes as an authentication proxy,
 because federation needs public discovery and certificate routes.

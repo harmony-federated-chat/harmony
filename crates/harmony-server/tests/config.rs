@@ -200,3 +200,52 @@ fn pocket_id_url_without_api_key_is_rejected() {
     .unwrap_err();
     assert!(err.contains("HARMONY_POCKET_ID_API_KEY"), "{err}");
 }
+
+#[test]
+fn identity_defaults_keep_the_key_in_the_data_dir() {
+    let identity = load(None, &[DB]).unwrap().identity;
+    assert_eq!(identity.data_dir.to_str(), Some("/var/lib/harmony"));
+    assert_eq!(
+        identity.key_file.to_str(),
+        Some("/var/lib/harmony/server-key.pem")
+    );
+    assert!(identity.key.is_none());
+    assert_eq!(identity.actor_cert_lifetime, Duration::from_hours(720));
+    assert_eq!(identity.cache_ttl, Duration::from_secs(3600));
+    assert!(identity.server_cert_renew_before < identity.server_cert_lifetime);
+
+    let moved = load(None, &[DB, ("HARMONY_DATA_DIR", "/data")])
+        .unwrap()
+        .identity;
+    assert_eq!(moved.key_file.to_str(), Some("/data/server-key.pem"));
+    let explicit = load(None, &[DB, ("HARMONY_SERVER_KEY_FILE", "/run/secrets/key")])
+        .unwrap()
+        .identity;
+    assert_eq!(explicit.key_file.to_str(), Some("/run/secrets/key"));
+}
+
+#[test]
+fn the_server_key_is_a_secret_and_never_printed() {
+    let config = load(None, &[DB, ("HARMONY_SERVER_KEY", "super-secret-pem")]).unwrap();
+    assert_eq!(
+        config.identity.key.as_ref().unwrap().expose(),
+        "super-secret-pem"
+    );
+    assert!(!format!("{config:?}").contains("super-secret-pem"));
+}
+
+#[test]
+fn certificate_lifetimes_are_checked() {
+    let err = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_SERVER_CERT_LIFETIME_DAYS", "30"),
+            ("HARMONY_SERVER_CERT_RENEW_BEFORE_DAYS", "30"),
+            ("HARMONY_CACHE_TTL_SECS", "86400"),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("RENEW_BEFORE_DAYS"), "{err}");
+    assert!(err.contains("HARMONY_CACHE_TTL_SECS"), "{err}");
+}

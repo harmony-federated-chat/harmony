@@ -154,7 +154,7 @@ async fn authorize(
         return Err(ApiError::validation(errors));
     }
 
-    let oidc = state.auth.oidc(&state).await?;
+    let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let (idp_state, nonce) = (random_string(32), random_string(32));
     let verifier = pkce::verifier_from_random(&random_bytes());
     let attempt = LoginAttempt {
@@ -234,7 +234,7 @@ async fn callback(
     let Some(code) = params.code else {
         return Ok(deny("access_denied"));
     };
-    let oidc = state.auth.oidc(&state).await?;
+    let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let login = match oidc
         .exchange_code(
             &code,
@@ -358,7 +358,7 @@ async fn backchannel_logout(
 ) -> Result<Response, ApiError> {
     let bad = |why: &str| ApiError::new(ErrorCode::BadRequest).detail(why.to_owned());
     let token = params.logout_token.ok_or_else(|| bad("logout_token is required"))?;
-    let oidc = state.auth.oidc(&state).await?;
+    let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let claims = oidc
         .validator()
         .validate_logout_token(&token, unix_now())
