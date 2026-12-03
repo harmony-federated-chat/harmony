@@ -329,3 +329,106 @@ async fn the_periodic_recheck_ends_sessions_whose_cert_was_revoked() {
     assert_eq!(active, 1);
     assert_eq!(chat_ok(&b, &bob_token).await, StatusCode::OK);
 }
+
+/// Serves a node over HTTP on an ephemeral port and returns the gateway URL.
+async fn next(
+    events: &mut harmony_client::gateway::GatewayEvents,
+) -> harmony_client::gateway::GatewayEvent {
+    tokio::time::timeout(Duration::from_secs(5), events.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn serve_gateway(node: &Node) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = node.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("ws://{addr}/.p2/core/v1/gateway")
+}
+
+#[tokio::test]
+async fn an_fsat_opens_a_gateway_connection_that_the_invalidation_closes() {
+    use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    let url = serve_gateway(&b).await;
+    let (_client, mut events) =
+        GatewayClient::connect_native(GatewayClientConfig::new(&url, &token));
+    assert_eq!(
+        next(&mut events).await,
+        GatewayEvent::Connected { resumed: false }
+    );
+    assert!(
+        b.state
+            .gateway
+            .hub()
+            .has_session(&harmony_server::gateway::SessionKey::new(
+                alice.fid.clone(),
+                alice.session_id.clone()
+            ))
+    );
+
+    let now = harmony_server::identity::now_secs();
+    let (status, _) = b
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(alice.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    loop {
+        if matches!(next(&mut events).await, GatewayEvent::Closed { .. }) {
+            break;
+        }
+    }
+    assert!(
+        !b.state
+            .gateway
+            .hub()
+            .has_session(&harmony_server::gateway::SessionKey::new(
+                alice.fid.clone(),
+                alice.session_id.clone()
+            ))
+    );
+}
+
+#[tokio::test]
+async fn the_home_server_tells_the_actors_other_sessions_of_an_invalidation() {
+    use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};
+    use harmony_core::gateway::ServerPayload;
+    two!(a, b, mesh);
+    let laptop = a.actor("alice").await;
+    let phone = a.actor("alice").await;
+    let url = serve_gateway(&a).await;
+    let (_client, mut events) =
+        GatewayClient::connect_native(GatewayClientConfig::new(&url, &phone.hsat));
+    assert_eq!(
+        next(&mut events).await,
+        GatewayEvent::Connected { resumed: false }
+    );
+
+    let now = harmony_server::identity::now_secs();
+    let (status, _) = a
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(laptop.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let GatewayEvent::Event(ServerPayload::ActorCertificateInvalidation(event)) =
+        next(&mut events).await
+    else {
+        panic!("expected an Actor Certificate Invalidation");
+    };
+    // Clients verify it against the certificate's own key (§10.7.6).
+    event.verify(&laptop.cert).unwrap();
+    assert_eq!(event.invalid_since, now);
+    drop(b);
+}
