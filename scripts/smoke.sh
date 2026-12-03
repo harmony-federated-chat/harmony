@@ -12,9 +12,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 COMPOSE=${COMPOSE:-${PODMAN:-podman} compose}
 TIMEOUT=${SMOKE_TIMEOUT:-240}
-HARMONY_PORT=${SMOKE_HARMONY_PORT:-19080}
-POCKET_ID_PORT=${SMOKE_POCKET_ID_PORT:-19011}
-PROJECT=${SMOKE_PROJECT:-harmony-smoke-pocketid-bootstrap}
+HARMONY_PORT=${SMOKE_HARMONY_PORT:-19500}
+POCKET_ID_PORT=${SMOKE_POCKET_ID_PORT:-19501}
+PROJECT=${SMOKE_PROJECT:-harmony-smoke-m3a-scim}
 ADMIN_EMAIL=admin@example.org
 
 workdir=$(mktemp -d)
@@ -127,6 +127,46 @@ cert_json | json "d['cacheSignature']" | grep -Eq '^[0-9a-f]{128}$'
 echo "ok: /idcert/server returns a self-signed ID-Cert that openssl verifies, with a cache signature"
 
 serial_before=$(cert_serial)
+
+# SCIM: Pocket ID pushes a user and a group to Harmony, which creates the actor.
+pid_post() { # method, path, json
+    curl -fsS --max-time 10 -X "$1" -H "Content-Type: application/json" \
+        -H "X-API-KEY: $(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")" \
+        -d "$3" "http://localhost:$POCKET_ID_PORT/api/$2"
+}
+psql_harmony() { compose exec -T postgres psql -U harmony -d harmony -tA -c "$1"; }
+wait_sql() { # description, query, expected
+    local deadline=$((SECONDS + TIMEOUT))
+    until [ "$(psql_harmony "$2" | tr -d '[:space:]')" = "$3" ]; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "timed out waiting for $1" >&2
+            return 1
+        fi
+        sleep 2
+    done
+    echo "ok: $1"
+}
+provider=$(pid_api oidc/clients/harmony/scim-service-provider | json "d['id']")
+pid_sync() { curl -fsS --max-time 60 -X POST -H "X-API-KEY: $(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")" \
+    "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null; }
+
+user_id=$(pid_post POST users '{"username":"scimsmoke","email":"scimsmoke@example.org","emailVerified":true,"firstName":"Scim","lastName":"Smoke","displayName":"Scim Smoke","isAdmin":false}' | json "d['id']")
+group_id=$(pid_post POST user-groups '{"name":"scim-smoke","friendlyName":"Scim smoke"}' | json "d['id']")
+pid_post PUT "user-groups/$group_id/users" "{\"userIds\":[\"$user_id\"]}" >/dev/null
+pid_sync
+wait_sql "the SCIM sync created the actor" \
+    "SELECT count(*) FROM actors WHERE external_id = '$user_id' AND localpart = 'scimsmoke' AND user_name = 'scimsmoke' AND active AND status = 'pending'" 1
+wait_sql "the SCIM sync created the group with its member" \
+    "SELECT count(*) FROM group_members m JOIN groups g ON g.id = m.group_id JOIN actors a ON a.id = m.actor_id WHERE g.display_name = 'Scim smoke' AND a.external_id = '$user_id'" 1
+
+# Deactivating the user at the identity provider deactivates the actor.
+pid_post PUT "users/$user_id" '{"username":"scimsmoke","email":"scimsmoke@example.org","emailVerified":true,"firstName":"Scim","lastName":"Smoke","displayName":"Scim Smoke","isAdmin":false,"disabled":true}' >/dev/null
+pid_sync
+wait_sql "disabling the user deactivated the actor" "SELECT count(*) FROM actors WHERE external_id = '$user_id' AND NOT active" 1
+
+# Harmony rejects SCIM requests without the token.
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/.p2/core/v1/scim/v2/Users")" = 401 ]
+echo "ok: SCIM requires the bearer token"
 
 compose restart harmony >/dev/null
 wait_log "harmony restarted and re-checked Pocket ID" "identity provider setup done (already up to date)" 1

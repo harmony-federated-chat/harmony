@@ -11,7 +11,7 @@ use crate::{
     Config,
     gateway::GatewayState,
     identity::{ActorCertRepo, RejectAll, ServerIdentity, SharedAuthorizer},
-    repo::ServerMetaRepo,
+    repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
 /// State shared by all handlers. Cheap to clone.
@@ -79,6 +79,18 @@ impl AppState {
     #[must_use]
     pub fn server_meta(&self) -> ServerMetaRepo {
         ServerMetaRepo::new(self.pool.clone())
+    }
+
+    /// The actor account repository.
+    #[must_use]
+    pub fn actors(&self) -> ActorRepo {
+        ActorRepo::new(self.pool.clone())
+    }
+
+    /// The SCIM group repository.
+    #[must_use]
+    pub fn groups(&self) -> GroupRepo {
+        GroupRepo::new(self.pool.clone())
     }
 }
 
