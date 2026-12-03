@@ -136,7 +136,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// New keys arrived: tell the application and retry the messages announced as pending.
-    async fn keys_updated(&self) {
+    pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
         let waiting = std::mem::take(
             &mut *self
