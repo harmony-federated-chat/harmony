@@ -3,6 +3,7 @@
 
 //! Protocol types for polyproto (core v1.0-beta.16), without any I/O.
 
+pub mod dn;
 pub mod fid;
 pub mod session_id;
 
