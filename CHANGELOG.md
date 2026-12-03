@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   renewed automatically; `/.p2/core/v1/idcert/{server, actor/{fid}[/{session_id}], generate, renew}`
   with signed cache validity information (§9.7.1) and point-in-time lookup (§9.7.2);
   `IssuanceAuthorizer` seam; `NEW_SESSION` on initial issuance.
+- `harmony-e2ee`: client-side MLS end-to-end encryption engine for the chat spec §4 (openmls 0.9):
+  scope/DM/personal groups, history keys and shares, device sync, encrypted envelopes and
+  attachments, vault with passkey-PRF wrapper; multi-device simulations and a 1k-member benchmark.
+  `make build` also builds it for wasm32.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
