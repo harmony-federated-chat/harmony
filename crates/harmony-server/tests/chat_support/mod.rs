@@ -5,7 +5,14 @@
 //! chat extension with fake authentication, a recording event sink and a certificate directory.
 //! Tests use random FIDs, so they can share one database.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    clippy::unused_self,
+    clippy::format_collect,
+    clippy::doc_markdown
+)]
 
 use std::sync::Arc;
 

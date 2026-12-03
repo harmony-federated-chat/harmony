@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::assert_is_empty
+)]
+
 mod chat_support;
 
 use axum::http::StatusCode;
