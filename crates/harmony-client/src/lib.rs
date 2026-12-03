@@ -3,6 +3,7 @@
 
 //! Client library for polyproto home servers.
 
+pub mod federation;
 pub mod gateway;
 pub mod login;
 
