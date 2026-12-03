@@ -67,10 +67,7 @@ async fn health_routes_win_over_static_files() {
 
 #[tokio::test]
 async fn missing_web_dir_serves_api_only() {
-    let router = harmony_server::router(
-        common::dead_pool(),
-        Some(std::path::Path::new("/nonexistent/harmony-web")),
-    );
+    let router = common::with_web(std::path::Path::new("/nonexistent/harmony-web"));
     let response = router
         .oneshot(Request::get("/").body(Body::empty()).unwrap())
         .await

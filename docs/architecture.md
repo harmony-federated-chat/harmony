@@ -30,19 +30,24 @@ provider, so users sign in with passkeys. The two required settings are the
 database password and the Pocket ID encryption key (see `.env.example`).
 Wiring the server to Pocket ID is not done yet.
 
-The server reads its configuration from environment variables:
+The server is configured with `HARMONY_*` environment variables and an
+optional TOML file; see [configuration.md](configuration.md) for every option.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `HARMONY_DATABASE_URL` | required | PostgreSQL connection URL. Connection is retried for about 60 s, then embedded migrations run. |
-| `HARMONY_LISTEN` | `0.0.0.0:8080` | Listen address. |
-| `HARMONY_WEB_DIR` | `/usr/share/harmony/web` | Built web client. If absent, only the API is served. |
+Routes: `/healthz` (liveness), `/readyz` (200 when the database answers),
+`/.well-known/polyproto-core` (discovery), `/.p2/core/v1/` (core routes,
+starting with `capabilities`), further `/.p2/<extension>/` base paths mounted
+from `routes::builtin_extensions`, and the web client for everything else,
+with a single-page-app fallback to `index.html`. `/.p2/` and `/.well-known/`
+never fall back, so unknown protocol routes return a 404 problem document.
+Errors on protocol paths are `application/problem+json` (see
+[spec-notes.md](spec-notes.md)). `harmony-server healthcheck` probes `/healthz`
+and is used as the container health check.
 
-Routes: `/healthz` (liveness), `/readyz` (200 when the database answers), and
-the web client for everything else, with a single-page-app fallback to
-`index.html`. `/.p2/` and `/.well-known/` never fall back, so protocol routes
-return a real 404. `harmony-server healthcheck` probes `/healthz` and is used
-as the container health check.
+Code layout in `crates/harmony-server/src/`: `config` (typed settings),
+`telemetry` (logging, request IDs), `error` (`ApiError`), `http` (shared
+layers: compression, limits, timeout), `routes/` (router and handlers),
+`capabilities` (registry that features add entries to), `repo` (the only
+code that writes SQL) and `state` (`AppState`: config and pool).
 
 Nothing is placed in front of Harmony's routes as an authentication proxy,
 because federation needs public discovery and certificate routes.
