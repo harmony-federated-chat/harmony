@@ -356,3 +356,10 @@ signature in hex), flattened into the same object:
   immediately and unconditionally, unless the persisted override is set (§6.3.1).
   No migration is started yet.
 
+- **Pocket ID disable propagation.** Pocket ID (v2) sends a disabled user as `active: false`
+  through an ordinary SCIM update; it neither deletes nor skips the user. It decides
+  whether to send the update by comparing its own whole-second `updatedAt` with the
+  provider's `meta.lastModified` and skips the update if the provider's value is later.
+  Harmony therefore reports `lastModified` truncated to whole seconds, so a change made in
+  the second a resource was created is not lost. Pocket ID also refuses to issue tokens to
+  a disabled user, so a disabled user cannot complete an OIDC login at all.

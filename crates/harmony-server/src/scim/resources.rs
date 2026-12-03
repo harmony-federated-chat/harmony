@@ -21,11 +21,21 @@ pub fn etag(version: i64) -> String {
     format!("W/\"{version}\"")
 }
 
+/// Drops the fraction of a `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamp. Pocket ID stores whole seconds and
+/// skips an update whose own timestamp is before the provider's `lastModified`, so a millisecond
+/// value would hide a change made in the same second the resource was created.
+fn whole_seconds(timestamp: &str) -> String {
+    match timestamp.split_once('.') {
+        Some((seconds, _)) => format!("{seconds}Z"),
+        None => timestamp.to_owned(),
+    }
+}
+
 fn meta(kind: &str, base: &str, id: Uuid, created: &str, modified: &str, version: i64) -> Value {
     json!({
         "resourceType": kind,
         "created": created,
-        "lastModified": modified,
+        "lastModified": whole_seconds(modified),
         "location": format!("{base}/{kind}s/{id}"),
         "version": etag(version),
     })
