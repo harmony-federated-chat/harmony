@@ -49,7 +49,7 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
             "/.well-known/polyproto-core",
             get(discovery::polyproto_core),
         )
-        .nest(CORE_BASE_PATH, core::routes());
+        .nest(CORE_BASE_PATH, core::routes(&state));
     for extension in extensions {
         capabilities.register_capability(extension.capability);
         for endpoint in extension.endpoints {

@@ -13,6 +13,8 @@ use crate::{
         CORE_BASE_PATH, CORE_NAMESPACE, CORE_VERSION, Capabilities, Capability, Endpoint,
     },
     error::{ApiError, ErrorCode},
+    idp::SCIM_BASE_PATH,
+    scim,
 };
 
 /// Registers core's own capability and endpoints. Other features do the same
@@ -20,10 +22,17 @@ use crate::{
 pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_capability(Capability::new(CORE_NAMESPACE, [CORE_VERSION]));
     capabilities.register_endpoint(Endpoint::get(format!("{CORE_BASE_PATH}/capabilities")));
+    scim::register(capabilities);
 }
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
+        .nest(
+            SCIM_BASE_PATH
+                .strip_prefix(CORE_BASE_PATH)
+                .expect("SCIM lives below core"),
+            scim::routes(state),
+        )
         .route("/capabilities", get(capabilities))
         // HOOK(server-identity): replace this stub with the server's ID-Cert
         // once server identity keys exist. §5.2 point 5 requires it for

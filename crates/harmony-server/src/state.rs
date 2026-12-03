@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-use crate::{Config, repo::ServerMetaRepo};
+use crate::{
+    Config,
+    repo::{ActorRepo, GroupRepo, ServerMetaRepo},
+};
 
 /// State shared by all handlers. Cheap to clone.
 #[derive(Clone, Debug)]
@@ -32,5 +35,17 @@ impl AppState {
     #[must_use]
     pub fn server_meta(&self) -> ServerMetaRepo {
         ServerMetaRepo::new(self.pool.clone())
+    }
+
+    /// The actor account repository.
+    #[must_use]
+    pub fn actors(&self) -> ActorRepo {
+        ActorRepo::new(self.pool.clone())
+    }
+
+    /// The SCIM group repository.
+    #[must_use]
+    pub fn groups(&self) -> GroupRepo {
+        GroupRepo::new(self.pool.clone())
     }
 }

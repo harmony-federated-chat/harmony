@@ -58,7 +58,10 @@ async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
     let is_problem = response
         .headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v == HeaderValue::from_static("application/problem+json"));
+        .is_some_and(|v| {
+            v == HeaderValue::from_static("application/problem+json")
+                || v == HeaderValue::from_static("application/scim+json")
+        });
     let Some(code) = ErrorCode::from_status(response.status()).filter(|_| !is_problem) else {
         return response;
     };
