@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Harmony server image: the home server binary plus the built web client.
+# Build with `podman build --format docker .` so that HEALTHCHECK is kept.
+
+FROM docker.io/library/node:26-bookworm-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM docker.io/library/rust:1.100.1-bookworm AS server
+WORKDIR /src
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates/harmony-core/Cargo.toml crates/harmony-core/
+COPY crates/harmony-client/Cargo.toml crates/harmony-client/
+COPY crates/harmony-wasm/Cargo.toml crates/harmony-wasm/
+COPY crates/harmony-server/Cargo.toml crates/harmony-server/
+# Build the dependencies first, against empty crates, so this layer is cached
+# until a manifest changes.
+RUN for c in core client wasm; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
+    && mkdir -p crates/harmony-server/src \
+    && touch crates/harmony-server/src/lib.rs \
+    && echo 'fn main() {}' > crates/harmony-server/src/main.rs \
+    && cargo build --release --locked -p harmony-server
+COPY crates/ crates/
+RUN touch crates/*/src/*.rs && cargo build --release --locked -p harmony-server
+
+FROM docker.io/library/debian:bookworm-slim
+LABEL org.opencontainers.image.title="Harmony server" \
+      org.opencontainers.image.description="Harmony polyproto home server with the bundled web client" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.source=""
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin harmony
+COPY --from=server /src/target/release/harmony-server /usr/local/bin/harmony-server
+COPY --from=web /web/build /usr/share/harmony/web
+USER harmony
+ENV HARMONY_LISTEN=0.0.0.0:8080 \
+    HARMONY_WEB_DIR=/usr/share/harmony/web
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["harmony-server", "healthcheck"]
+ENTRYPOINT ["harmony-server"]
