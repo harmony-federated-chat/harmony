@@ -15,6 +15,7 @@ pub mod gateway;
 mod http;
 pub mod repo;
 mod routes;
+pub mod scim;
 mod state;
 pub mod telemetry;
 

@@ -284,3 +284,23 @@ which is not built yet; HTTP responses use the library default level.
 - **Cache validity wire format.** Timestamps are decimal strings, as the table
   says ("String", unsigned 64-bit integer); the signature is hexadecimal. The
   signed string uses the decimal serial number (`41 1761088523 1824160523`).
+
+## §6.2 SCIM and §6.5 Account creation
+
+- **Delete vs deactivate.** Core only says the SCIM server manages the lifecycle.
+  Harmony treats `active: false` as a deactivation (the account stays, may not
+  sign in) and `DELETE` as a tombstone: the actor disappears from SCIM, but its
+  localpart and `externalId` stay reserved, so a later user cannot take over an
+  FID that other servers may still know. The cost: re-creating a deleted user name
+  gives `409 uniqueness`.
+- **`externalId` format.** §6.2.1 recommends `percent-encoded iss | percent-encoded sub`.
+  Pocket ID sends the plain user ID (the `sub`) and cannot be configured otherwise,
+  so Harmony stores `externalId` verbatim and the login flow must derive the same
+  string from the token. Pocket ID has a single issuer, so this stays unambiguous.
+- **`externalId` is required** on User creation (§6.5: it MUST be set); RFC 7643 makes it optional.
+- **`userName` and `@`.** `userName` must be a bare localpart, so a value with `@` is
+  rejected, although Pocket ID may allow such user names.
+- **Name changes** (the §6.5 TODO): a `userName` change applies to the localpart
+  immediately and unconditionally, unless the persisted override is set (§6.3.1).
+  No migration is started yet.
+

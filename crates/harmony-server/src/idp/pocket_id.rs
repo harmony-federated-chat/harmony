@@ -570,8 +570,8 @@ async fn ensure_scim(api: &Api, config: &Config, token: &str) -> Result<bool, Er
             id
         }
     };
-    // Harmony's SCIM server arrives with milestone M3; until then the sync
-    // fails. That is expected, and Pocket ID syncs again by itself later.
+    // Harmony's own SCIM server receives this sync. If it is not reachable yet,
+    // Pocket ID syncs again by itself later.
     match api
         .call(
             Method::POST,

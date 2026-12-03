@@ -50,7 +50,7 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
             "/.well-known/polyproto-core",
             get(discovery::polyproto_core),
         )
-        .nest(CORE_BASE_PATH, core::routes())
+        .nest(CORE_BASE_PATH, core::routes(&state))
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
     for extension in extensions {
