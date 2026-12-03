@@ -12,7 +12,7 @@ use crate::{
     auth::{AuthRuntime, HsatAuthenticator, ScimActorLookup, SessionIssuance},
     federation::{Federation, Peers, TokenAuthenticator},
     gateway::{GatewayState, StaticServices},
-    identity::{ActorCertRepo, ServerIdentity, SharedAuthorizer},
+    identity::{ActorCertRepo, CertChangeGreeter, ServerIdentity, SharedAuthorizer},
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
@@ -59,7 +59,8 @@ impl AppState {
             config.gateway.clone(),
             tokens.clone(),
             Arc::new(StaticServices::new([crate::chat::SERVICE])),
-        );
+        )
+        .with_greeter(Arc::new(CertChangeGreeter::new(pool.clone())));
         let config = Arc::new(config);
         // HSATs and session records decide who may be issued an ID-Cert.
         let issuance = SessionIssuance::new(Arc::clone(&config), pool.clone(), Arc::clone(&auth));

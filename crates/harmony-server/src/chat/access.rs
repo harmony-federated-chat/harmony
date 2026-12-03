@@ -223,9 +223,7 @@ pub(crate) fn federation_allows(
         return Ok(());
     }
     let community_policy = CommunityPolicy::from_json(&community.federation_policy.0);
-    if state.federation().policy.permits(domain)
-        && community_policy.permits(state.host(), domain)
-    {
+    if state.federation().policy.permits(domain) && community_policy.permits(state.host(), domain) {
         Ok(())
     } else {
         Err(ChatError::missing_permission("FEDERATION"))

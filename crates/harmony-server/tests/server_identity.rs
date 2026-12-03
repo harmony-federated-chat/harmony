@@ -75,6 +75,25 @@ async fn the_identity_is_created_once_and_renewed_before_it_expires() {
     assert!(moved.cert().subject().to_string().contains("net"));
     assert_eq!(moved.verifying_key(), first.verifying_key());
 
+    // Every replacement of the certificate is recorded, so a client that was
+    // offline can be told of it when it connects (§9.3).
+    let changes = repo.changes_since(0).await.unwrap();
+    assert!(changes.len() >= 3, "{} changes", changes.len());
+    let newest = changes.last().unwrap();
+    assert!(
+        harmony_core::certs::IdCert::from_pem(&newest.cert_pem)
+            .unwrap()
+            .verify_self_signed(now)
+            .is_ok()
+    );
+    assert!(newest.old_invalid_since >= now - 5);
+    assert!(
+        repo.changes_since(newest.changed_at + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // A new key (here from the environment) gets a new certificate, too.
     let key = harmony_core::keys::SigningKey::from_ed25519_seed([5; 32]);
     let pem = key.to_pkcs8_pem().unwrap();

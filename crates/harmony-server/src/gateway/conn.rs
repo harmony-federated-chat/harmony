@@ -206,6 +206,9 @@ impl Connection {
                 })
                 .to_envelope(None);
                 hub.publish_to_session(&key, ack).await;
+                for event in self.state.greeter().greet(&key).await {
+                    hub.publish_to_session(&key, event).await;
+                }
             }
             ClientPayload::Resume(resume) => {
                 if self.attached.is_some() {

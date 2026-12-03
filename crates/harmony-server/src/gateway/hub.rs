@@ -18,8 +18,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use harmony_core::fid::Fid;
 use harmony_core::gateway::{
-    CertPem, ChannelAction, CloseCode, Envelope, GatewayNamespace, NewSession, ServerPayload,
-    ServiceChannel,
+    CertPem, ChannelAction, CloseCode, Envelope, GatewayNamespace, NewSession,
+    ServerCertificateChange, ServerPayload, ServiceChannel,
 };
 use harmony_core::session_id::SessionId;
 use tokio::sync::{Mutex, mpsc};
@@ -204,6 +204,32 @@ impl GatewayHub {
         let event = ServerPayload::NewSession(NewSession { cert }).to_envelope(None);
         self.publish_to_actor(&new.fid, Some(&new.session), &event)
             .await
+    }
+
+    /// Sends `event` to every session. Returns how many it was queued for.
+    pub async fn broadcast(&self, event: &Envelope) -> usize {
+        let entries: Vec<Arc<Entry>> = read(&self.inner.sessions).values().cloned().collect();
+        let count = entries.len();
+        for entry in entries {
+            self.push(&entry, event.clone()).await;
+        }
+        count
+    }
+
+    /// Dispatches the `SERVER_KEY_CHANGE` event (core §9.3, §10.7.8) to every
+    /// session: `cert` is the new server ID-Cert, `old_invalid_since` the time
+    /// the old one stopped being valid.
+    pub async fn announce_server_cert_change(
+        &self,
+        cert: CertPem,
+        old_invalid_since: u64,
+    ) -> usize {
+        let event = ServerPayload::ServerCertificateChange(ServerCertificateChange {
+            cert,
+            old_invalid_since,
+        })
+        .to_envelope(None);
+        self.broadcast(&event).await
     }
 
     /// Tells the subscribers of `service` that the channel was closed, and

@@ -602,10 +602,20 @@ async fn key_rotation_invalidates_the_old_cert_but_renewal_does_not() {
     let all = body_json(get(&router, &format!("{list}?timestamp={at}")).await).await;
     let certs = all["certs"].as_array().unwrap();
     assert_eq!(certs.len(), 3);
-    let invalidated: Vec<_> = certs.iter().filter(|c| c.get("invalidatedAt").is_some()).collect();
+    let invalidated: Vec<_> = certs
+        .iter()
+        .filter(|c| c.get("invalidatedAt").is_some())
+        .collect();
     assert_eq!(invalidated.len(), 2);
-    assert!(invalidated.iter().all(|c| c["invalidatedAt"].as_str().unwrap().parse::<u64>().unwrap() <= at));
+    assert!(
+        invalidated
+            .iter()
+            .all(|c| c["invalidatedAt"].as_str().unwrap().parse::<u64>().unwrap() <= at)
+    );
     // The session route returns the newest certificate.
     let newest = body_json(get(&router, &path).await).await;
-    assert_eq!(check_cert(&newest, &identity.cert()).serial(), rotated.serial());
+    assert_eq!(
+        check_cert(&newest, &identity.cert()).serial(),
+        rotated.serial()
+    );
 }

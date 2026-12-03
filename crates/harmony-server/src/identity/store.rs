@@ -13,6 +13,17 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 
 use super::IdentityError;
 
+/// A replacement of the home server's certificate (core §9.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertChange {
+    /// The new certificate, PEM encoded.
+    pub cert_pem: String,
+    /// When the old certificate stopped being valid.
+    pub old_invalid_since: u64,
+    /// When the change happened.
+    pub changed_at: u64,
+}
+
 /// The home server's certificate (single row).
 #[derive(Clone, Debug)]
 pub struct ServerCertRepo {
@@ -41,12 +52,51 @@ impl ServerCertRepo {
             .transpose()
     }
 
-    /// Stores `cert` as the current one, replacing the old.
+    /// The replacements of the certificate since `since` (UNIX seconds), oldest
+    /// first, at most the last ten.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn changes_since(&self, since: u64) -> Result<Vec<CertChange>, IdentityError> {
+        let rows = sqlx::query(
+            "SELECT cert_pem, old_invalid_since, changed_at FROM \
+             (SELECT * FROM server_cert_changes WHERE changed_at >= $1 ORDER BY id DESC LIMIT 10) c \
+             ORDER BY id",
+        )
+        .bind(secs(since)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let time = |column: &str| -> Result<u64, IdentityError> {
+                    Ok(u64::try_from(row.try_get::<i64, _>(column)?).unwrap_or(0))
+                };
+                Ok(CertChange {
+                    cert_pem: row.try_get("cert_pem")?,
+                    old_invalid_since: time("old_invalid_since")?,
+                    changed_at: time("changed_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Stores `cert` as the current one, replacing the old. A replacement is
+    /// also recorded as a [`CertChange`].
     ///
     /// # Errors
     ///
     /// The database error.
     pub async fn replace(&self, cert: &IdCert) -> Result<(), IdentityError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO server_cert_changes (cert_pem, old_invalid_since, changed_at) \
+             SELECT $1, extract(epoch FROM now())::bigint, extract(epoch FROM now())::bigint \
+             WHERE EXISTS (SELECT 1 FROM server_identity WHERE id = 1)",
+        )
+        .bind(cert.to_pem())
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO server_identity (id, serial, cert_der, not_before, not_after) \
              VALUES (1, $1, $2, $3, $4) \
@@ -58,8 +108,9 @@ impl ServerCertRepo {
         .bind(cert.as_der())
         .bind(secs(cert.validity().not_before)?)
         .bind(secs(cert.validity().not_after)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 

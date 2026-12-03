@@ -23,6 +23,7 @@ use std::{
 
 use harmony_core::{
     certs::{CertError, IdCert, IdCsr, Serial, ValidityPeriod},
+    gateway::{CertPem, Envelope, ServerCertificateChange, ServerPayload},
     keys::{SigningKey, VerifyingKey},
 };
 use sqlx::PgPool;
@@ -30,6 +31,7 @@ use sqlx::PgPool;
 use crate::{
     config::{Config, IdentityConfig},
     error::{ApiError, ErrorCode},
+    gateway::{BoxFuture, GatewayHub, Greeter, SessionKey},
 };
 
 pub use authorizer::{
@@ -38,7 +40,7 @@ pub use authorizer::{
 };
 pub use cache::{CacheInfo, CacheInfoJson, decimal, signing_string};
 pub use key::{KeyOrigin, KeySource, load_or_create as load_or_create_key};
-pub use store::{ActorCertRepo, ServerCertRepo, StoredCert};
+pub use store::{ActorCertRepo, CertChange, ServerCertRepo, StoredCert};
 
 /// How often the background task checks whether the server certificate is due
 /// for renewal.
@@ -236,16 +238,31 @@ impl ServerIdentity {
     }
 
     /// Starts the background task that renews the certificate before it
-    /// expires.
-    pub fn spawn_renewal(self: &Arc<Self>, pool: PgPool) -> tokio::task::JoinHandle<()> {
+    /// expires and tells every connected client about the new one (§9.3).
+    pub fn spawn_renewal(
+        self: &Arc<Self>,
+        pool: PgPool,
+        hub: GatewayHub,
+    ) -> tokio::task::JoinHandle<()> {
         let identity = Arc::clone(self);
         let repo = ServerCertRepo::new(pool);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(RENEWAL_CHECK_INTERVAL);
             loop {
                 ticker.tick().await;
-                if let Err(err) = identity.renew_if_due(&repo, now_secs()).await {
-                    tracing::error!(error = %err, "renewing the home server ID-Cert failed; will retry");
+                let now = now_secs();
+                match identity.renew_if_due(&repo, now).await {
+                    Ok(true) => {
+                        let told = hub
+                            .announce_server_cert_change(CertPem(identity.cert().to_pem()), now)
+                            .await;
+                        tracing::info!(told, "announced the new home server ID-Cert");
+                    }
+                    Ok(false) => {}
+                    Err(err) => tracing::error!(
+                        error = %err,
+                        "renewing the home server ID-Cert failed; will retry"
+                    ),
                 }
             }
         })
@@ -375,4 +392,49 @@ fn why_replace(
 
 fn is_due(cert: &IdCert, settings: &IdentityConfig, now: u64) -> bool {
     now.saturating_add(settings.server_cert_renew_before.as_secs()) >= cert.validity().not_after
+}
+
+/// How long a server certificate change is told to clients that connect later.
+const CHANGE_RETENTION_SECS: u64 = 30 * 24 * 3600;
+
+/// Tells sessions that identify what happened to the server certificate while
+/// they were away (§9.3: a client that was offline MUST be informed upon
+/// reconnection). A client that already knows the certificate ignores it.
+#[derive(Clone, Debug)]
+pub struct CertChangeGreeter {
+    repo: ServerCertRepo,
+}
+
+impl CertChangeGreeter {
+    /// A greeter that reads the recorded changes from the database.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self {
+            repo: ServerCertRepo::new(pool),
+        }
+    }
+}
+
+impl Greeter for CertChangeGreeter {
+    fn greet<'a>(&'a self, _: &'a SessionKey) -> BoxFuture<'a, Vec<Envelope>> {
+        Box::pin(async move {
+            let since = now_secs().saturating_sub(CHANGE_RETENTION_SECS);
+            match self.repo.changes_since(since).await {
+                Ok(changes) => changes
+                    .into_iter()
+                    .map(|c| {
+                        ServerPayload::ServerCertificateChange(ServerCertificateChange {
+                            cert: CertPem(c.cert_pem),
+                            old_invalid_since: c.old_invalid_since,
+                        })
+                        .to_envelope(None)
+                    })
+                    .collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "cannot read the server certificate changes");
+                    Vec::new()
+                }
+            }
+        })
+    }
 }

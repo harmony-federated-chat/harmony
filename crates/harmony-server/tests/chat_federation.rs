@@ -12,7 +12,9 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use fed_support::{Actor, Mesh, Node, fsat};
 use harmony_server::chat::{
-    b64u, envelope::{EnvelopeRequest, outer_tbs}, now_ms,
+    b64u,
+    envelope::{EnvelopeRequest, outer_tbs},
+    now_ms,
 };
 use serde_json::{Value, json};
 
@@ -31,9 +33,18 @@ macro_rules! two {
 }
 
 /// A community on `host` owned by `owner` (an actor of the host), with an invite.
-async fn community_with_invite(host: &Node, owner: &Actor, policy: Option<Value>) -> (Value, String) {
+async fn community_with_invite(
+    host: &Node,
+    owner: &Actor,
+    policy: Option<Value>,
+) -> (Value, String) {
     let (status, view) = host
-        .call("POST", &format!("{CHAT}/communities"), Some(&owner.hsat), Some(json!({ "name": "Club" })))
+        .call(
+            "POST",
+            &format!("{CHAT}/communities"),
+            Some(&owner.hsat),
+            Some(json!({ "name": "Club" })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     let id = view["community"]["id"].as_str().unwrap().to_owned();
@@ -49,7 +60,12 @@ async fn community_with_invite(host: &Node, owner: &Actor, policy: Option<Value>
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     let (status, invite) = host
-        .call("POST", &format!("{CHAT}/communities/{id}/invites"), Some(&owner.hsat), Some(json!({})))
+        .call(
+            "POST",
+            &format!("{CHAT}/communities/{id}/invites"),
+            Some(&owner.hsat),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{invite}");
     (view, invite["code"].as_str().unwrap().to_owned())
@@ -68,19 +84,34 @@ async fn a_foreign_actor_previews_and_accepts_an_invite_on_an_open_community() {
     let token = fsat(&b, &alice).await;
 
     let (status, preview) = b
-        .call("GET", &format!("{CHAT}/invites/{invite}"), Some(&token), None)
+        .call(
+            "GET",
+            &format!("{CHAT}/invites/{invite}"),
+            Some(&token),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["community"]["name"], "Club");
 
     let (status, joined) = b
-        .call("POST", &format!("{CHAT}/invites/{invite}/accept"), Some(&token), Some(json!({})))
+        .call(
+            "POST",
+            &format!("{CHAT}/invites/{invite}/accept"),
+            Some(&token),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{joined}");
     assert_eq!(joined["member"]["fid"], alice.fid.to_string());
     let id = view["community"]["id"].as_str().unwrap();
     let (status, members) = b
-        .call("GET", &format!("{CHAT}/communities/{id}/members"), Some(&token), None)
+        .call(
+            "GET",
+            &format!("{CHAT}/communities/{id}/members"),
+            Some(&token),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{members}");
     assert_eq!(members["items"].as_array().unwrap().len(), 2);
@@ -100,16 +131,36 @@ async fn a_community_policy_limits_which_servers_may_preview_accept_and_act() {
     ] {
         let (_, invite) = community_with_invite(&b, &bob, Some(policy.clone())).await;
         let (status, body) = b
-            .call("GET", &format!("{CHAT}/invites/{invite}"), Some(&token), None)
+            .call(
+                "GET",
+                &format!("{CHAT}/invites/{invite}"),
+                Some(&token),
+                None,
+            )
             .await;
-        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"), "{policy}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::FORBIDDEN, "MISSING_PERMISSION"),
+            "{policy}"
+        );
         let (status, body) = b
-            .call("POST", &format!("{CHAT}/invites/{invite}/accept"), Some(&token), Some(json!({})))
+            .call(
+                "POST",
+                &format!("{CHAT}/invites/{invite}/accept"),
+                Some(&token),
+                Some(json!({})),
+            )
             .await;
-        assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"), "{policy}");
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::FORBIDDEN, "MISSING_PERMISSION"),
+            "{policy}"
+        );
         // Anonymous previews stay possible: the host does not know who is looking.
         assert_eq!(
-            b.call("GET", &format!("{CHAT}/invites/{invite}"), None, None).await.0,
+            b.call("GET", &format!("{CHAT}/invites/{invite}"), None, None)
+                .await
+                .0,
             StatusCode::OK
         );
     }
@@ -120,7 +171,12 @@ async fn a_community_policy_limits_which_servers_may_preview_accept_and_act() {
     ] {
         let (_, invite) = community_with_invite(&b, &bob, Some(policy.clone())).await;
         let (status, body) = b
-            .call("POST", &format!("{CHAT}/invites/{invite}/accept"), Some(&token), Some(json!({})))
+            .call(
+                "POST",
+                &format!("{CHAT}/invites/{invite}/accept"),
+                Some(&token),
+                Some(json!({})),
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{policy}: {body}");
     }
@@ -134,10 +190,22 @@ async fn tightening_the_policy_shuts_out_members_who_are_already_in() {
     let token = fsat(&b, &alice).await;
     let (view, invite) = community_with_invite(&b, &bob, None).await;
     let id = view["community"]["id"].as_str().unwrap().to_owned();
-    b.call("POST", &format!("{CHAT}/invites/{invite}/accept"), Some(&token), Some(json!({})))
-        .await;
+    b.call(
+        "POST",
+        &format!("{CHAT}/invites/{invite}/accept"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(
-        b.call("GET", &format!("{CHAT}/communities/{id}"), Some(&token), None).await.0,
+        b.call(
+            "GET",
+            &format!("{CHAT}/communities/{id}"),
+            Some(&token),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
     let (status, body) = b
@@ -150,17 +218,37 @@ async fn tightening_the_policy_shuts_out_members_who_are_already_in() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = b
-        .call("GET", &format!("{CHAT}/communities/{id}"), Some(&token), None)
+        .call(
+            "GET",
+            &format!("{CHAT}/communities/{id}"),
+            Some(&token),
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "MISSING_PERMISSION")
+    );
     // Local members are never affected.
     assert_eq!(
-        b.call("GET", &format!("{CHAT}/communities/{id}"), Some(&bob.hsat), None).await.0,
+        b.call(
+            "GET",
+            &format!("{CHAT}/communities/{id}"),
+            Some(&bob.hsat),
+            None
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 }
 
-fn envelope(actor: &Actor, channel: &str, group: &str, signer: &harmony_core::keys::SigningKey) -> EnvelopeRequest {
+fn envelope(
+    actor: &Actor,
+    channel: &str,
+    group: &str,
+    signer: &harmony_core::keys::SigningKey,
+) -> EnvelopeRequest {
     let mut req = EnvelopeRequest {
         channel_id: Some(channel.to_owned()),
         kind: "message".into(),
@@ -222,8 +310,13 @@ async fn signed_writes_work_for_local_and_foreign_actors_with_real_certificates(
     let alice = a.actor("alice").await;
     let token = fsat(&b, &alice).await;
     let (view, invite) = community_with_invite(&b, &bob, None).await;
-    b.call("POST", &format!("{CHAT}/invites/{invite}/accept"), Some(&token), Some(json!({})))
-        .await;
+    b.call(
+        "POST",
+        &format!("{CHAT}/invites/{invite}/accept"),
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
     let general = view["channels"]
         .as_array()
         .unwrap()
@@ -251,22 +344,36 @@ async fn signed_writes_work_for_local_and_foreign_actors_with_real_certificates(
     // The local actor and the foreign one write.
     let (status, body) = send(bob.hsat.clone(), envelope(&bob, &general, &group, &bob.key)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (status, body) = send(token.clone(), envelope(&alice, &general, &group, &alice.key)).await;
+    let (status, body) = send(
+        token.clone(),
+        envelope(&alice, &general, &group, &alice.key),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // A signature by another key does not verify.
     let other = harmony_core::keys::SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
     let (status, body) = send(token.clone(), envelope(&alice, &general, &group, &other)).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID")
+    );
 
     // A certificate B has never seen is not accepted.
     let mut unknown = envelope(&alice, &general, &group, &alice.key);
     unknown.cert_serial = "424242".into();
     unknown.signature = b64u(&alice.key.sign(&outer_tbs(&unknown, &general)).to_bytes());
     let (status, body) = send(token.clone(), unknown).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID")
+    );
 
     // A second write is answered from the cache.
-    let (status, _) = send(token.clone(), envelope(&alice, &general, &group, &alice.key)).await;
+    let (status, _) = send(
+        token.clone(),
+        envelope(&alice, &general, &group, &alice.key),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
 }
