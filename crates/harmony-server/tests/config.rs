@@ -249,3 +249,69 @@ fn certificate_lifetimes_are_checked() {
     assert!(err.contains("RENEW_BEFORE_DAYS"), "{err}");
     assert!(err.contains("HARMONY_CACHE_TTL_SECS"), "{err}");
 }
+
+// ---- federation ----
+
+#[test]
+fn federation_defaults_to_open() {
+    let config = load(None, &[DB]).unwrap();
+    assert!(config.federation.allow.is_empty());
+    assert!(config.federation.block.is_empty());
+    assert_eq!(config.federation.ca_file, None);
+    assert_eq!(
+        config.federation.recheck_interval,
+        Duration::from_secs(6 * 3600)
+    );
+}
+
+#[test]
+fn federation_lists_are_comma_separated_lowercase_domains() {
+    let config = load(
+        None,
+        &[
+            DB,
+            (
+                "HARMONY_FEDERATION_ALLOW",
+                " A.Example.org, b.example.org ,",
+            ),
+            ("HARMONY_FEDERATION_BLOCK", "evil.example"),
+            ("HARMONY_FEDERATION_CA_FILE", "/etc/harmony/ca.pem"),
+            ("HARMONY_FEDERATION_RECHECK_SECS", "600"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.federation.allow, ["a.example.org", "b.example.org"]);
+    assert_eq!(config.federation.block, ["evil.example"]);
+    assert_eq!(
+        config
+            .federation
+            .ca_file
+            .as_deref()
+            .and_then(|p| p.to_str()),
+        Some("/etc/harmony/ca.pem")
+    );
+    assert_eq!(config.federation.recheck_interval, Duration::from_secs(600));
+}
+
+#[test]
+fn federation_lists_can_come_from_the_file() {
+    let file = "federation_allow = [\"x.example\"]\nfederation_block = [\"y.example\"]\n";
+    let config = load(Some(file), &[DB]).unwrap();
+    assert_eq!(config.federation.allow, ["x.example"]);
+    assert_eq!(config.federation.block, ["y.example"]);
+}
+
+#[test]
+fn federation_rejects_bad_domains_and_a_recheck_beyond_24_hours() {
+    let err = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_FEDERATION_BLOCK", "not a domain"),
+            ("HARMONY_FEDERATION_RECHECK_SECS", "90000"),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("HARMONY_FEDERATION_BLOCK"), "{err}");
+    assert!(err.contains("HARMONY_FEDERATION_RECHECK_SECS"), "{err}");
+}

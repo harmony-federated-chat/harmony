@@ -203,6 +203,68 @@ impl ActorCertRepo {
         row.as_ref().map(stored).transpose()
     }
 
+    /// The certificate with this serial number, with its owner.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn by_serial(
+        &self,
+        serial: &Serial,
+    ) -> Result<Option<(Fid, SessionId, StoredCert)>, IdentityError> {
+        let Ok(number) = serial_to_i64(serial) else {
+            return Ok(None);
+        };
+        let row = sqlx::query(
+            "SELECT fid, session_id, cert_der, initial, invalidated_at FROM id_certs \
+             WHERE serial = $1",
+        )
+        .bind(number)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let fid: String = row.try_get("fid")?;
+        let session: String = row.try_get("session_id")?;
+        let bad = || IdentityError::Cert("stored owner is invalid".into());
+        Ok(Some((
+            fid.parse().map_err(|_| bad())?,
+            session.parse().map_err(|_| bad())?,
+            stored(&row)?,
+        )))
+    }
+
+    /// Invalidates (core §9.2) every certificate of the session that is not
+    /// invalidated yet, with `at` as the time, except `keep`. Returns the
+    /// serial numbers it invalidated.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn invalidate_session(
+        &self,
+        fid: &Fid,
+        session: &SessionId,
+        at: u64,
+        keep: Option<&Serial>,
+    ) -> Result<Vec<u64>, IdentityError> {
+        let keep = keep.map(serial_to_i64).transpose()?;
+        let serials: Vec<i64> = sqlx::query_scalar(
+            "UPDATE id_certs SET invalidated_at = $3 \
+             WHERE fid = $1 AND session_id = $2 AND invalidated_at IS NULL \
+             AND ($4::bigint IS NULL OR serial <> $4) RETURNING serial",
+        )
+        .bind(fid.to_string())
+        .bind(session.as_str())
+        .bind(secs(at)?)
+        .bind(keep)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(serials
+            .into_iter()
+            .filter_map(|s| u64::try_from(s).ok())
+            .collect())
+    }
+
     /// Whether any certificate exists for the session.
     ///
     /// # Errors

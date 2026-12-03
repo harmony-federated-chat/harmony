@@ -10,6 +10,7 @@ use sqlx::PgPool;
 use crate::{
     Config,
     auth::{AuthRuntime, HsatAuthenticator, ScimActorLookup, SessionIssuance},
+    federation::{Federation, Peers, TokenAuthenticator},
     gateway::{GatewayState, StaticServices},
     identity::{ActorCertRepo, ServerIdentity, SharedAuthorizer},
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
@@ -31,23 +32,32 @@ pub struct AppState {
     pub identity: Option<Arc<ServerIdentity>>,
     /// Decides who may be issued an ID-Cert (core §6.7).
     pub issuance: SharedAuthorizer,
+    /// Foreign sessions, the certificate cache and the federation policy.
+    pub federation: Arc<Federation>,
+    /// The authenticator for HSATs and FSATs: what the gateway and the chat
+    /// routes use.
+    pub tokens: Arc<TokenAuthenticator>,
 }
 
 impl AppState {
     /// Creates the state.
     #[must_use]
     pub fn new(config: Config, pool: PgPool) -> Self {
-        // HSATs authenticate gateway connections. HOOK(m3-fsat): FSATs and
-        // BSATs of foreign actors join this authenticator with their milestone.
+        // HSATs and FSATs authenticate gateway connections. BSATs are not issued.
         let auth = AuthRuntime::default();
         auth.set_actor_lookup(Arc::new(ScimActorLookup::new(
             pool.clone(),
             config.domain.clone(),
         )));
         let auth = Arc::new(auth);
+        let federation = Arc::new(Federation::new(&config.federation, pool.clone()));
+        let tokens = Arc::new(TokenAuthenticator::new(
+            Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
+            federation.fsat.clone(),
+        ));
         let gateway = GatewayState::new(
             config.gateway.clone(),
-            Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
+            tokens.clone(),
             Arc::new(StaticServices::new([crate::chat::SERVICE])),
         );
         let config = Arc::new(config);
@@ -60,7 +70,17 @@ impl AppState {
             auth,
             identity: None,
             issuance: Arc::new(issuance),
+            federation,
+            tokens,
         }
+    }
+
+    /// Replaces how other servers are reached, for example with in-process
+    /// servers in tests.
+    #[must_use]
+    pub fn with_peers(self, peers: Arc<dyn Peers>) -> Self {
+        self.federation.set_peers(peers);
+        self
     }
 
     /// Sets the home server identity.

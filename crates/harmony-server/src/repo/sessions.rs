@@ -431,6 +431,29 @@ impl SessionRepo {
         rows.iter().map(revoked).collect()
     }
 
+    /// Revokes the session of an actor that uses the session ID of an ID-Cert,
+    /// for the invalidation of that certificate (core §9.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn revoke_by_session_id(
+        &self,
+        actor_fid: &str,
+        session_id: &str,
+    ) -> Result<Vec<RevokedSession>, sqlx::Error> {
+        let rows = sqlx::query(
+            "UPDATE sessions SET revoked_at = now() \
+             WHERE actor_fid = $1 AND session_id = $2 AND revoked_at IS NULL \
+             RETURNING id, actor_fid, session_id",
+        )
+        .bind(actor_fid)
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(revoked).collect()
+    }
+
     /// Revokes the sessions a back-channel logout names: those with this
     /// `sid`, or, without a `sid`, all of the subject's.
     ///

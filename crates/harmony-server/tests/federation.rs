@@ -1,0 +1,331 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Federation between two servers in one process (core §6.8, §9.2, §9.6,
+//! §9.7): key trials, FSATs, the certificate cache and revocation. Needs
+//! `HARMONY_TEST_DATABASE_URL`; each server gets its own schema.
+
+mod fed_support;
+
+use std::{sync::Arc, time::Duration};
+
+use axum::http::StatusCode;
+use fed_support::{BASE, Mesh, Node, fsat};
+use harmony_core::keys::SigningKey;
+use harmony_server::federation::lifecycle;
+use serde_json::json;
+
+const CHAT: &str = "/.p2/harmony-chat/v0";
+
+macro_rules! two {
+    ($a:ident, $b:ident, $mesh:ident) => {
+        two!($a, $b, $mesh, &[], &[]);
+    };
+    ($a:ident, $b:ident, $mesh:ident, $ea:expr, $eb:expr) => {
+        let $mesh = Arc::new(Mesh::default());
+        let Some($a) = Node::new("a.test", &$mesh, $ea).await else {
+            return;
+        };
+        let Some($b) = Node::new("b.test", &$mesh, $eb).await else {
+            return;
+        };
+    };
+}
+
+/// A request only an authenticated chat device can make.
+async fn chat_ok(host: &Node, token: &str) -> StatusCode {
+    host.call("GET", &format!("{CHAT}/communities"), Some(token), None)
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn a_key_trial_gives_a_foreign_actor_an_fsat_that_chat_accepts() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let (status, body) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["access_token"].as_str().unwrap();
+    assert!(token.starts_with("fsat_"));
+    assert_eq!(body["federation_id"], alice.fid.to_string());
+    assert_eq!(body["session_id"], alice.session_id.to_string());
+    assert_eq!(chat_ok(&b, token).await, StatusCode::OK);
+    // Only the hash is stored.
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM foreign_sessions")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_ne!(stored, token.as_bytes());
+    // The HSAT of A means nothing on B, and neither does a made-up FSAT.
+    assert_eq!(chat_ok(&b, &alice.hsat).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(chat_ok(&b, "fsat_nope").await, StatusCode::UNAUTHORIZED);
+    // A second key trial replaces the first token.
+    let second = fsat(&b, &alice).await;
+    assert_eq!(chat_ok(&b, &second).await, StatusCode::OK);
+    assert_eq!(chat_ok(&b, token).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_cache_spares_the_home_server_until_its_window_ends() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    let before = mesh.fetches();
+    for _ in 0..3 {
+        assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+    }
+    assert_eq!(
+        mesh.fetches(),
+        before,
+        "requests were served from the cache"
+    );
+}
+
+#[tokio::test]
+async fn bad_key_trials_are_refused() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let local = b.actor("bob").await;
+
+    // Signed with another key.
+    let (_, challenge) = b.challenge().await;
+    let mut forged = fed_support::Actor {
+        key: SigningKey::generate_ed25519(&mut rand::rngs::OsRng),
+        ..a.actor("mallory").await
+    };
+    forged.fid = alice.fid.clone();
+    forged.cert = alice.cert.clone();
+    let (status, _) = b.answer(&forged, &challenge).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A challenge can be used once.
+    let (_, challenge) = b.challenge().await;
+    assert_eq!(b.answer(&alice, &challenge).await.0, StatusCode::CREATED);
+    assert_eq!(
+        b.answer(&alice, &challenge).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A challenge of another server is not accepted.
+    let (_, other) = a.challenge().await;
+    let trial = harmony_core::challenge::KeyTrialRequest::new(
+        &harmony_core::challenge::ChallengeString::parse(other.as_bytes()).unwrap(),
+        &alice.key,
+        alice.fid.clone(),
+        alice.cert.serial().clone(),
+    );
+    assert_eq!(
+        b.post_trial(&other, &trial).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Not a challenge string at all, or not in canonical form.
+    assert_eq!(
+        b.post_trial("{}", &trial).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // An actor of this very server uses its HSAT.
+    let (status, _) = b.key_trial(&local).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A certificate nobody issued.
+    let (_, challenge) = b.challenge().await;
+    let parsed = harmony_core::challenge::ChallengeString::parse(challenge.as_bytes()).unwrap();
+    let trial = harmony_core::challenge::KeyTrialRequest::new(
+        &parsed,
+        &alice.key,
+        alice.fid.clone(),
+        harmony_core::certs::Serial::try_from(999_999).unwrap(),
+    );
+    assert_eq!(
+        b.post_trial(&challenge, &trial).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_home_server_that_is_down_means_service_unavailable_not_a_session() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    mesh.set_down("a.test", true);
+    let (status, _) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn server_wide_lists_decide_before_any_community_does() {
+    two!(a, b, mesh, &[], &[("HARMONY_FEDERATION_BLOCK", "a.test")]);
+    let alice = a.actor("alice").await;
+    let (status, body) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    two!(
+        a2,
+        b2,
+        mesh2,
+        &[],
+        &[("HARMONY_FEDERATION_ALLOW", "c.test")]
+    );
+    let alice = a2.actor("alice").await;
+    assert_eq!(b2.key_trial(&alice).await.0, StatusCode::FORBIDDEN);
+
+    two!(
+        a3,
+        b3,
+        mesh3,
+        &[],
+        &[("HARMONY_FEDERATION_ALLOW", "a.test")]
+    );
+    let alice = a3.actor("alice").await;
+    assert_eq!(b3.key_trial(&alice).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_signed_invalidation_at_the_foreign_server_ends_the_session_at_once() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+
+    let now = harmony_server::identity::now_secs();
+    // Not signed by the certificate's key: refused, and nothing changes.
+    let mut forged = alice.invalidation(now);
+    forged["signature"] = json!("00".repeat(64));
+    let (status, _) = b
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(forged),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+
+    let (status, body) = b
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(alice.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::UNAUTHORIZED);
+    // The device is gone from chat, and a new key trial with the cert fails.
+    let retired: bool = sqlx::query_scalar("SELECT retired FROM chat_devices WHERE fid = $1")
+        .bind(alice.fid.to_string())
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert!(retired);
+    assert_eq!(b.key_trial(&alice).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_signed_invalidation_at_the_home_server_revokes_the_session_and_the_cert() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    assert_eq!(
+        a.call("GET", &format!("{BASE}/sessions"), Some(&alice.hsat), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let now = harmony_server::identity::now_secs();
+    let (status, body) = a
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(alice.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // The session is revoked (§9.2) ...
+    assert_eq!(
+        a.call("GET", &format!("{BASE}/sessions"), Some(&alice.hsat), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    // ... the certificate is listed with its invalidation time ...
+    let (status, body) = a
+        .call(
+            "GET",
+            &format!(
+                "{BASE}/idcert/actor/{}/{}?timestamp={now}",
+                alice.fid, alice.session_id
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["invalidatedAt"], now.to_string());
+    // ... and other servers refuse it from their next look.
+    assert_eq!(b.key_trial(&alice).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn revoking_the_session_at_the_home_server_ends_foreign_access_when_the_cache_runs_out() {
+    // Home cache information is good for one second here.
+    two!(a, b, mesh, &[("HARMONY_CACHE_TTL_SECS", "1")], &[]);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+
+    let (status, _) = a
+        .call(
+            "DELETE",
+            &format!("{BASE}/sessions/{}", alice.record),
+            Some(&alice.hsat),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // B has not been told and still has valid cache information.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.key_trial(&alice).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unreachable_home_server_pauses_a_session_once_its_cache_window_is_over() {
+    two!(a, b, mesh, &[("HARMONY_CACHE_TTL_SECS", "1")], &[]);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    mesh.set_down("a.test", true);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::SERVICE_UNAVAILABLE);
+    mesh.set_down("a.test", false);
+    assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_periodic_recheck_ends_sessions_whose_cert_was_revoked() {
+    two!(a, b, mesh, &[], &[("HARMONY_FEDERATION_RECHECK_SECS", "1")]);
+    let alice = a.actor("alice").await;
+    let bob = a.actor("bob").await;
+    let _ = fsat(&b, &alice).await;
+    let bob_token = fsat(&b, &bob).await;
+    // Nothing is due yet.
+    assert_eq!(lifecycle::recheck_due(&b.state).await, 0);
+    a.call(
+        "DELETE",
+        &format!("{BASE}/sessions/{}", alice.record),
+        Some(&alice.hsat),
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(lifecycle::recheck_due(&b.state).await, 1);
+    let active: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM foreign_sessions WHERE revoked_at IS NULL")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+    assert_eq!(active, 1);
+    assert_eq!(chat_ok(&b, &bob_token).await, StatusCode::OK);
+}
