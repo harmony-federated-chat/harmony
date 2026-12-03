@@ -681,3 +681,70 @@ fn external_messages() {
     assert!(!is_external(&json!({"external": "true"})));
     assert!(!is_external(&json!("external")));
 }
+
+// ---- certificate_status: the signature-less core of a new action ----
+
+#[test]
+fn status_current_when_everything_holds() {
+    let w = world();
+    let cache = w.good_cache();
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&cache), SIGNED_AT);
+    assert_eq!(v.state, VerificationState::CurrentVerified);
+}
+
+#[test]
+fn status_without_cache_information_is_rejected() {
+    let w = world();
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, None, SIGNED_AT);
+    assert_eq!(
+        (v.state, v.reason),
+        (VerificationState::Rejected, Reason::NoCacheValidity)
+    );
+}
+
+#[test]
+fn status_with_a_forged_cache_signature_is_rejected() {
+    let w = world();
+    let forged = CacheValidity::sign(
+        w.alice.cert.serial(),
+        NOW,
+        NOW + 3600,
+        None,
+        &SigningKey::from_ed25519_seed([9; 32]),
+    );
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&forged), SIGNED_AT);
+    assert_eq!(
+        (v.state, v.reason),
+        (VerificationState::Rejected, Reason::CacheSignatureInvalid)
+    );
+}
+
+#[test]
+fn status_outside_the_cache_window_is_rejected() {
+    let w = world();
+    let cache = w.cache(NOW, NOW + 100, None);
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&cache), NOW + 101);
+    assert_eq!(
+        (v.state, v.reason),
+        (VerificationState::Rejected, Reason::CacheDoesNotCover)
+    );
+}
+
+#[test]
+fn status_after_invalidation_is_revoked() {
+    let w = world();
+    let cache = w.cache(NOW, NOW + 3600, Some(NOW + 500));
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&cache), NOW + 600);
+    assert_eq!(v.state, VerificationState::Revoked);
+    assert_eq!(v.reason, Reason::InvalidatedAt(NOW + 500));
+}
+
+#[test]
+fn status_of_an_expired_cert_is_rejected() {
+    let w = world();
+    let late = NOW + ACTOR_LIFETIME + 10;
+    let cache = w.cache(NOW, late + 3600, None);
+    let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&cache), late);
+    assert_eq!(v.state, VerificationState::Rejected);
+    assert!(matches!(v.reason, Reason::ActorCert(_)));
+}

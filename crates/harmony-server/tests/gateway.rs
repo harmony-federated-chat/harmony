@@ -659,3 +659,57 @@ async fn the_default_router_accepts_no_token_without_a_database() {
         GatewayEvent::Disconnected { code: Some(_), .. }
     ));
 }
+
+// Core §9.3, §10.7.8: a new server certificate is announced to every connected
+// session, and to sessions that connect afterwards.
+#[tokio::test]
+async fn a_server_certificate_change_reaches_every_session() {
+    let (url, state) = serve_gateway(fast_config()).await;
+    let (_c1, mut laptop) = GatewayClient::connect_native(client_config(&url, "a1"));
+    let (_c2, mut bob) = GatewayClient::connect_native(client_config(&url, "b1"));
+    connected(&mut laptop).await;
+    connected(&mut bob).await;
+
+    let delivered = state
+        .hub()
+        .announce_server_cert_change(CertPem("-----BEGIN CERTIFICATE-----".into()), 1234)
+        .await;
+    assert_eq!(delivered, 2);
+    for events in [&mut laptop, &mut bob] {
+        let GatewayEvent::Event(ServerPayload::ServerCertificateChange(change)) =
+            next(events).await
+        else {
+            panic!("expected a server certificate change");
+        };
+        assert_eq!(change.cert, CertPem("-----BEGIN CERTIFICATE-----".into()));
+        assert_eq!(change.old_invalid_since, 1234);
+    }
+}
+
+struct Greeting(Vec<Envelope>);
+
+impl harmony_server::gateway::Greeter for Greeting {
+    fn greet<'a>(&'a self, _: &'a SessionKey) -> BoxFuture<'a, Vec<Envelope>> {
+        Box::pin(async move { self.0.clone() })
+    }
+}
+
+#[tokio::test]
+async fn a_greeter_tells_a_newly_identified_session_what_it_missed() {
+    let change =
+        ServerPayload::ServerCertificateChange(harmony_core::gateway::ServerCertificateChange {
+            cert: CertPem("-----BEGIN CERTIFICATE-----".into()),
+            old_invalid_since: 7,
+        })
+        .to_envelope(None);
+    let state = gateway_state(fast_config()).with_greeter(Arc::new(Greeting(vec![change])));
+    let url = serve(gateway_router(state)).await;
+    let (_c, mut events) = GatewayClient::connect_native(client_config(&url, "a1"));
+    connected(&mut events).await;
+    let GatewayEvent::Event(ServerPayload::ServerCertificateChange(change)) =
+        next(&mut events).await
+    else {
+        panic!("expected the missed server certificate change");
+    };
+    assert_eq!(change.old_invalid_since, 7);
+}

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::{env, process::ExitCode};
+use std::{env, process::ExitCode, sync::Arc};
 
 use harmony_server::{AppState, Config, identity, idp::pocket_id};
 use tokio::{net::TcpListener, signal};
@@ -31,6 +31,9 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config = Config::load().map_err(|err| err.to_string())?;
     harmony_server::telemetry::init(&config);
+    if let Err(err) = harmony_server::federation::HttpPeers::new(&config.federation) {
+        return Err(format!("federation: {err}"));
+    }
 
     let pool = harmony_server::db::connect(
         config.database_url.expose(),
@@ -47,7 +50,6 @@ async fn run() -> Result<(), String> {
         harmony_server::identity::ServerIdentity::load(&config, &pool, identity::now_secs())
             .await
             .map_err(|err| err.to_string())?;
-    identity.spawn_renewal(pool.clone());
 
     start_idp_bootstrap(&config, &pool);
 
@@ -67,13 +69,13 @@ async fn run() -> Result<(), String> {
         public_url = %config.public_url,
         "harmony-server listening"
     );
-    axum::serve(
-        listener,
-        harmony_server::router(AppState::new(config, pool).with_identity(identity)),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|err| err.to_string())
+    let state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
+    identity.spawn_renewal(pool, state.gateway.hub().clone());
+    let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
+    axum::serve(listener, harmony_server::router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// Starts the Pocket ID setup in the background, so the server serves requests

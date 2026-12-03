@@ -32,8 +32,8 @@ use axum::{
 use crate::capabilities::{CORE_BASE_PATH, Capabilities, Endpoint};
 
 pub use auth::{
-    AuthError, BoxFuture, Handled, RejectAll, ServiceHooks, ServicePolicy, SessionAuthenticator, SessionKey,
-    StaticServices,
+    AuthError, BoxFuture, Greeter, Handled, RejectAll, ServiceHooks, ServicePolicy,
+    SessionAuthenticator, SessionKey, Silent, StaticServices,
 };
 pub use hub::{GatewayHub, service_event};
 pub use store::{InMemoryReplayStore, ReplayGap, ReplayStore};
@@ -85,6 +85,7 @@ struct StateInner {
     authenticator: Arc<dyn SessionAuthenticator>,
     policy: Arc<dyn ServicePolicy>,
     hooks: std::sync::RwLock<Option<Arc<dyn ServiceHooks>>>,
+    greeter: Arc<dyn Greeter>,
     sweeper_started: AtomicBool,
 }
 
@@ -128,7 +129,26 @@ impl GatewayState {
                 authenticator,
                 policy,
                 hooks: std::sync::RwLock::new(None),
+                greeter: Arc::new(Silent),
                 sweeper_started: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The same gateway, greeting each session that identifies with the
+    /// events `greeter` has for it. Call it right after construction.
+    #[must_use]
+    pub fn with_greeter(self, greeter: Arc<dyn Greeter>) -> Self {
+        let old = &self.inner;
+        Self {
+            inner: Arc::new(StateInner {
+                config: old.config.clone(),
+                hub: old.hub.clone(),
+                authenticator: Arc::clone(&old.authenticator),
+                policy: Arc::clone(&old.policy),
+                hooks: std::sync::RwLock::new(old.hooks.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
+                greeter,
+                sweeper_started: AtomicBool::new(old.sweeper_started.load(Ordering::Acquire)),
             }),
         }
     }
@@ -178,6 +198,10 @@ impl GatewayState {
 
     pub(crate) fn policy(&self) -> &dyn ServicePolicy {
         &*self.inner.policy
+    }
+
+    pub(crate) fn greeter(&self) -> &dyn Greeter {
+        &*self.inner.greeter
     }
 
     /// Starts the task that removes expired sessions, once.

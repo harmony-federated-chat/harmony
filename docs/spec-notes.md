@@ -287,8 +287,9 @@ signature in hex), flattened into the same object:
 - **`/generate` after the initial allowance.** Per §6.7 any further request with
   the HSAT uses the sensitive action flow, and §9.1 says only the HSAT's own
   session can get certificates, so `/generate` then issues a certificate with a
-  new key for the same session ID (key rotation). The session's older
-  certificates are not invalidated by this (early revocation is §9.2).
+  new key for the same session ID (key rotation). §9.1 says a key rotation
+  replaces the old key, so the session's older certificates are invalidated at
+  that moment (`invalidatedAt`, §9.2); a same-key renewal leaves them valid.
 - **Uniqueness.** Serial numbers come from one database sequence for all
   certificates of the server. The initial certificate of a session is unique per
   `(fid, session_id)` by a unique index, so concurrent requests cannot create
@@ -421,3 +422,95 @@ challenge body. Harmony's choices, all below `/.p2/core/v1/`:
 - **New session visibility (§6.11).** `NEW_SESSION` carries the new ID-Cert, so it cannot
   be sent when the HSAT is issued. `auth::announce_new_session` is called by the ID-Cert
   issuance route right after it consumes the initial allowance.
+
+## §6.8 Foreign server authentication
+
+- **Routes.** The spec names `GET /.p2/core/v1/session/auth` for the challenge
+  (the diagram of §6.8); the key trial is `POST` to the same path. The challenge
+  answer is the canonical JSON text of the challenge string, which is what the
+  actor signs. The key trial body is the three members of §6.8 plus
+  `challenge`: the challenge string text that was signed. The answer is 201 with
+  `{ access_token, token_type, federation_id, session_id, expires_at }`. A
+  challenge string is single use, whatever the outcome.
+- **What the host checks.** It asks the actor's home server now, not its cache
+  (§6.8 steps 8 to 10): the certificate with `serial` must be listed by
+  `GET /idcert/actor/{fid}` (the active ones), or, if it is not, by the same
+  request with a point-in-time `timestamp` a few seconds in the past, which
+  also lists invalidated ones. It must verify against a server certificate of
+  the home domain (itself fetched from `/idcert/server`, valid, and for
+  exactly that domain, §5.2 point 5) and the cache validity information must
+  carry the home server's signature and cover now. Then `KeyTrialRequest::verify`.
+- **Tokens.** An FSAT is `fsat_` and 32 random bytes, stored as SHA-256. One per
+  ID-Cert: a new key trial with the same certificate replaces the old token
+  (§6.4: one active token per session). It lives until the certificate expires,
+  at most 30 days. Every request re-evaluates the certificate from the cache,
+  so a revocation ends the session within one cache window. A BSAT is never
+  issued (§11.2 is not part of the first build), and the HSAT and FSAT
+  authenticators dispatch on the `fsat_` prefix.
+- **Unreachable home servers.** If the home server cannot be asked when the
+  cache information has run out, requests get 503 and the session is kept, and
+  signed writes get `CERT_UNVERIFIABLE`; only a definite answer (revoked, not
+  valid, unknown) ends a session.
+- **Clock skew.** The home server's cache window may start a few seconds in the
+  host's future; it is judged at its start in that case (at most 5 s).
+
+## §9.2 Early revocation
+
+- **`POST /idcert/invalidate`** takes `{ federation_id, serial, invalidSince,
+  signature }` (decimal text for the numbers, as in the examples of §10.7.6; the
+  serial must fit 64 bits, which holds for every serial Harmony issues). The
+  signature is by the revoked certificate's own key over `invalidSince`
+  followed by `serial`, written one after the other without a separator (§10.7.6:
+  "a string concatenation ... in that order"), hex encoded. Because that proves
+  the actor's will, no token is needed. At the actor's home server the
+  certificate and the whole session are invalidated and the actor's other
+  sessions get the Actor Certificate Invalidation event (op 4). At any other
+  server the foreign sessions using the certificate end and the certificate is
+  treated as revoked.
+- **Revoking a session** (logout, `DELETE /sessions/{id}`, back-channel logout)
+  invalidates all ID-Certs of the session at that moment (§9.2: "the server MUST
+  revoke the session associated with the revoked ID-Cert", and the reverse).
+  Without the actor's signature the home server cannot send op 4 (clients MUST
+  verify it against the certificate's key); other servers learn from the
+  invalidation in the cache validity information, or from the actor's notice.
+- **Rate limiting** of the unauthenticated notice route is left to the reverse
+  proxy for now.
+
+## §9.3 Server certificate changes
+
+Every replacement of the server certificate (renewal with the same key included)
+is recorded and sent as `SERVER_KEY_CHANGE` (opcode 6) to all connected sessions.
+"Informed upon reconnection" is implemented by sending the changes of the last 30
+days to each session that identifies (not when it resumes), so a client that was
+away learns of them; a client that already has the certificate ignores the
+event. `oldInvalidSince` is the time of the replacement.
+
+## §9.6, §9.7 Certificate cache
+
+- A foreign actor certificate is cached with the cache validity information of
+  its home server until `cacheNotValidAfter`; after that it is fetched again.
+  Revoked certificates stay revoked in the cache. Server certificates are kept
+  per domain (up to four, newest first) and fetched again when the information
+  of the newest has run out; a new key for a domain is accepted if the
+  certificate verifies and names the domain (trust comes from TLS and DNS, as
+  for the rest of §5.2).
+- The state is the pure function `harmony_core::message::certificate_status`,
+  the signature-less core of `verify_message` for a new action.
+- The cache is in memory. After a restart the next use fetches again.
+
+## harmony-chat §3.2 and §10.1 on the host
+
+- A foreign actor's device is mapped from the FSAT to `(fid, session_id)` of
+  the certificate. Signed writes use the real certificate store: local actors
+  from the database (stored, not invalidated, unexpired, issued by this
+  server's certificate), foreign actors from the cache.
+- A foreign session whose certificate is revoked, invalid, or whose token expired
+  is ended: the token is revoked, the gateway connection closed and the chat
+  device retired, which takes it out of MLS groups at the next reconcile.
+  The check runs on every request, when an invalidation notice arrives, and in a
+  background task for every foreign device at least every
+  `HARMONY_FEDERATION_RECHECK_SECS`.
+- **Federation policy** violations answer `MISSING_PERMISSION` (403, name
+  `FEDERATION`): the chat API has no code of its own for it. The invite preview
+  stays available without a token, because the host cannot tell who is looking;
+  with a token of an excluded server it is refused.

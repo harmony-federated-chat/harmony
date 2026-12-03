@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Talking to other servers: fetching their ID-Certs with the cache validity
+//! information their home server signed (core §9.6, §9.7.1).
+//!
+//! [`Peers`] is the seam. [`HttpPeers`] is the real thing: it finds a server by
+//! the domain of a FID (the `.well-known` document of §5.2, or the domain
+//! itself) and speaks HTTPS to its `/.p2/core/v1/idcert/` routes. Tests
+//! substitute an in-process directory.
+
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use harmony_core::{certs::IdCert, fid::Fid, message::CacheValidity};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{config::FederationConfig, gateway::BoxFuture};
+
+/// How long a discovered API base is reused.
+const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+/// Longest wait for another server.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest accepted answer.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// An ID-Cert with the cache validity information that came with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertBundle {
+    /// The certificate.
+    pub cert: IdCert,
+    /// What its home server signed about it (§9.7.1).
+    pub cache: CacheValidity,
+}
+
+/// Why another server's certificate could not be fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerError {
+    /// The server cannot be reached or answered with an error status. The
+    /// question is open: try again later.
+    Unreachable(String),
+    /// The server answered that it has no such certificate.
+    NotFound,
+    /// The answer is not what the protocol defines.
+    Invalid(String),
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(why) => write!(f, "server unreachable: {why}"),
+            Self::NotFound => f.write_str("no such certificate"),
+            Self::Invalid(why) => write!(f, "invalid answer: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for PeerError {}
+
+/// Where other servers' certificates come from.
+pub trait Peers: Send + Sync + 'static {
+    /// The server ID-Cert of `domain` (`GET /idcert/server`).
+    fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>>;
+
+    /// The ID-Certs of `fid` at its home server (`GET /idcert/actor/{fid}`):
+    /// the currently active ones, or, with `at`, those valid then including
+    /// invalidated ones (§9.7.2).
+    fn actor_certs<'a>(
+        &'a self,
+        fid: &'a Fid,
+        at: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>>;
+}
+
+/// Reaches nobody. Used when the HTTP client cannot be built.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPeers;
+
+impl Peers for NoPeers {
+    fn server_cert<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
+        Box::pin(async { Err(PeerError::Unreachable("federation is not available".into())) })
+    }
+
+    fn actor_certs<'a>(
+        &'a self,
+        _: &'a Fid,
+        _: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
+        Box::pin(async { Err(PeerError::Unreachable("federation is not available".into())) })
+    }
+}
+
+#[derive(Deserialize)]
+struct WellKnown {
+    api: String,
+}
+
+/// HTTPS access to other servers.
+#[derive(Debug)]
+pub struct HttpPeers {
+    client: reqwest::Client,
+    discovered: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+impl HttpPeers {
+    /// A client that trusts the system roots and, if configured, the
+    /// certificates in `HARMONY_FEDERATION_CA_FILE`.
+    ///
+    /// # Errors
+    ///
+    /// A description of the problem if the CA file cannot be read or parsed,
+    /// or the client cannot be built.
+    pub fn new(config: &FederationConfig) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("harmony-server/", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = &config.ca_file {
+            let pem = std::fs::read(path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
+                format!("{} is not a PEM certificate bundle: {err}", path.display())
+            })?;
+            if certs.is_empty() {
+                return Err(format!("{} holds no certificate", path.display()));
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build().map_err(|err| err.to_string())?;
+        Ok(Self {
+            client,
+            discovered: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The `https://.../.p2/core/v1` base of the server serving `domain`
+    /// (core §5.2): what its `.well-known` document says, else the domain itself.
+    async fn api_base(&self, domain: &str) -> Result<String, PeerError> {
+        if let Some((base, at)) = self
+            .discovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(domain)
+            && at.elapsed() < DISCOVERY_TTL
+        {
+            return Ok(base.clone());
+        }
+        let well_known = format!("https://{domain}/.well-known/polyproto-core");
+        let base = match self.get_json(&well_known).await {
+            Ok(value) => {
+                let doc: WellKnown = serde_json::from_value(value)
+                    .map_err(|err| PeerError::Invalid(format!("well-known: {err}")))?;
+                let api = doc.api.trim_end_matches('/');
+                if api.is_empty() || api.contains(['?', '#', ' ']) || api.contains("://") {
+                    return Err(PeerError::Invalid("well-known: bad api value".into()));
+                }
+                format!("https://{api}/v1")
+            }
+            Err(PeerError::NotFound) => format!("https://{domain}/.p2/core/v1"),
+            Err(other) => return Err(other),
+        };
+        self.discovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(domain.to_owned(), (base.clone(), Instant::now()));
+        Ok(base)
+    }
+
+    async fn get_json(&self, url: &str) -> Result<Value, PeerError> {
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| PeerError::Unreachable(err.without_url().to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(PeerError::NotFound);
+        }
+        if !status.is_success() {
+            return Err(PeerError::Unreachable(format!("answered {status}")));
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(PeerError::Invalid("answer too large".into()));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| PeerError::Unreachable(err.without_url().to_string()))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(PeerError::Invalid("answer too large".into()));
+        }
+        serde_json::from_slice(&bytes).map_err(|err| PeerError::Invalid(err.to_string()))
+    }
+}
+
+/// Parses one `{ "idCert": ..., "cacheNotValidBefore": ... }` object.
+///
+/// # Errors
+///
+/// [`PeerError::Invalid`] if the certificate or the information is malformed.
+pub fn parse_bundle(value: &Value) -> Result<CertBundle, PeerError> {
+    let invalid = |why: String| PeerError::Invalid(why);
+    let mut object = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| invalid("not an object".into()))?;
+    let pem = object
+        .remove("idCert")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid("no idCert".into()))?;
+    let cert = IdCert::from_pem(&pem).map_err(|err| invalid(format!("idCert: {err}")))?;
+    let cache: CacheValidity = serde_json::from_value(Value::Object(object))
+        .map_err(|err| invalid(format!("cache information: {err}")))?;
+    Ok(CertBundle { cert, cache })
+}
+
+impl Peers for HttpPeers {
+    fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
+        Box::pin(async move {
+            let base = self.api_base(domain).await?;
+            let value = self.get_json(&format!("{base}/idcert/server")).await?;
+            parse_bundle(&value)
+        })
+    }
+
+    fn actor_certs<'a>(
+        &'a self,
+        fid: &'a Fid,
+        at: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
+        Box::pin(async move {
+            let base = self.api_base(fid.domain()).await?;
+            let url = match at {
+                Some(at) => format!("{base}/idcert/actor/{fid}?timestamp={at}"),
+                None => format!("{base}/idcert/actor/{fid}"),
+            };
+            let value = self.get_json(&url).await?;
+            value["certs"]
+                .as_array()
+                .ok_or_else(|| PeerError::Invalid("no certs array".into()))?
+                .iter()
+                .map(parse_bundle)
+                .collect()
+        })
+    }
+}

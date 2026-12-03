@@ -350,8 +350,11 @@ pub async fn announce_new_session(
     state.gateway.hub().announce_new_session(&key, cert).await
 }
 
-/// Closes the gateway connections of revoked sessions, so their tokens stop
-/// working there too.
+/// What follows when sessions are revoked: their ID-Certs are invalidated
+/// (core §9.2: revoking a session and invalidating its certificate go
+/// together, so other servers learn of it through the cache validity
+/// information) and their gateway connections are closed, so their tokens
+/// stop working there too.
 pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[RevokedSession]) {
     use harmony_core::gateway::CloseCode;
     for session in revoked {
@@ -360,6 +363,13 @@ pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[Revo
             continue;
         };
         if let Ok(session_id) = session_id.parse::<SessionId>() {
+            if let Err(err) = state
+                .actor_certs()
+                .invalidate_session(&fid, &session_id, unix_now(), None)
+                .await
+            {
+                tracing::error!(error = %err, "could not invalidate the ID-Certs of a revoked session");
+            }
             state
                 .gateway
                 .hub()

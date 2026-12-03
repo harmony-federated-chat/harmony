@@ -85,6 +85,25 @@ impl FromRequestParts<ChatState> for Caller {
     }
 }
 
+/// A caller who may or may not have sent a token: `None` without an `Authorization` header, a
+/// rejection for an invalid one. For routes that are public but treat known callers
+/// differently, such as the invite preview.
+#[derive(Clone, Debug)]
+pub struct MaybeCaller(pub Option<Caller>);
+
+impl FromRequestParts<ChatState> for MaybeCaller {
+    type Rejection = ChatError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &ChatState) -> Result<Self, ChatError> {
+        if parts.headers.get(header::AUTHORIZATION).is_none() {
+            return Ok(Self(None));
+        }
+        Caller::from_request_parts(parts, state)
+            .await
+            .map(|caller| Self(Some(caller)))
+    }
+}
+
 impl Caller {
     /// Requires an actor of this server (auth class **Own**, spec §5.1).
     ///

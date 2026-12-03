@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Federation (core §6.8, §9.1 to §9.3, §9.6, §9.7; harmony-chat §3, §10.1).
+//!
+//! Harmony has no server-to-server chat protocol: clients talk to each host
+//! directly. What servers do ask each other is the status of ID-Certs, and this
+//! module is that and what hangs off it:
+//!
+//! - [`peers`]: fetching other servers' certificates over HTTPS, by the domain
+//!   of a FID.
+//! - [`resolver`]: the certificate cache and the freshness rules (§9.6, §9.7).
+//! - [`fsat`]: foreign-server sessions. A foreign actor passes a key trial
+//!   (`routes::session`) and gets an FSAT, which the gateway and the chat
+//!   routes accept like an HSAT.
+//! - [`certs`]: the real `ChatCerts` that makes signed chat writes work.
+//! - [`policy`]: the server-wide and per-community allow/blocklists.
+//! - [`lifecycle`]: what happens when a certificate is invalidated, and the
+//!   periodic re-check of every foreign device.
+
+pub mod certs;
+pub mod fsat;
+pub mod lifecycle;
+pub mod peers;
+pub mod policy;
+pub mod resolver;
+
+use std::sync::Arc;
+
+use sqlx::PgPool;
+
+pub use certs::FederatedCerts;
+pub use fsat::{FSAT_PREFIX, FsatAuthenticator, FsatRepo, TokenAuthenticator};
+pub use peers::{CertBundle, HttpPeers, NoPeers, PeerError, Peers};
+pub use policy::{CommunityPolicy, ServerPolicy};
+pub use resolver::{CertResolver, CertStatus, Resolved};
+
+use crate::config::FederationConfig;
+
+/// Everything federation needs at runtime. Cheap to share.
+#[derive(Debug)]
+pub struct Federation {
+    /// The settings.
+    pub config: FederationConfig,
+    /// The server-wide allow and blocklist.
+    pub policy: ServerPolicy,
+    /// The certificate cache.
+    pub resolver: Arc<CertResolver>,
+    /// Foreign sessions and key trial challenges.
+    pub sessions: FsatRepo,
+    /// The FSAT authenticator.
+    pub fsat: Arc<FsatAuthenticator>,
+}
+
+impl Federation {
+    /// Federation for a server with `config`, reaching other servers over
+    /// HTTPS. If the HTTP client cannot be built (for example the CA file is
+    /// unreadable), other servers stay unreachable and the error is logged;
+    /// `main` checks this at startup and refuses to start.
+    #[must_use]
+    pub fn new(config: &FederationConfig, pool: PgPool) -> Self {
+        let peers: Arc<dyn Peers> = match HttpPeers::new(config) {
+            Ok(peers) => Arc::new(peers),
+            Err(err) => {
+                tracing::error!("federation is disabled: {err}");
+                Arc::new(NoPeers)
+            }
+        };
+        let policy = ServerPolicy::from_config(config);
+        let resolver = Arc::new(CertResolver::new(peers, policy.clone()));
+        let sessions = FsatRepo::new(pool);
+        let fsat = Arc::new(FsatAuthenticator::new(
+            sessions.clone(),
+            Arc::clone(&resolver),
+            policy.clone(),
+        ));
+        Self {
+            config: config.clone(),
+            policy,
+            resolver,
+            sessions,
+            fsat,
+        }
+    }
+
+    /// Replaces how other servers are reached (tests).
+    pub fn set_peers(&self, peers: Arc<dyn Peers>) {
+        self.resolver.set_peers(peers);
+    }
+}

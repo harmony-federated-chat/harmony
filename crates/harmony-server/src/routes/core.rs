@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::{Extension, Json, Router, routing::get};
 
-use super::idcert;
+use super::{federation, idcert};
 use crate::{
     AppState,
     capabilities::{
@@ -24,6 +24,7 @@ pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_endpoint(Endpoint::get(format!("{CORE_BASE_PATH}/capabilities")));
     super::auth::register(capabilities);
     idcert::register(capabilities);
+    federation::register(capabilities);
     scim::register(capabilities);
 }
 
@@ -40,6 +41,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         // The server's ID-Cert is what §5.2 point 5 checks for discovery
         // through a different domain; see `idcert`.
         .merge(idcert::routes())
+        .merge(federation::routes())
 }
 
 async fn capabilities(

@@ -544,3 +544,78 @@ async fn the_actors_other_sessions_are_told_of_a_new_session() {
         tokio::time::timeout(std::time::Duration::from_millis(300), events.next_event()).await;
     assert!(quiet.is_err(), "unexpected event: {quiet:?}");
 }
+
+// Core §9.1: a new key for a session invalidates the old certificate, so
+// other servers stop accepting it. A same-key renewal does not.
+#[tokio::test]
+async fn key_rotation_invalidates_the_old_cert_but_renewal_does_not() {
+    let authorizer = Arc::new(FakeAuthorizer::default());
+    let Some((router, identity)) = pool_and_app(&authorizer).await else {
+        return;
+    };
+    let fid = unique_fid();
+    authorizer.pending("t1", &fid);
+    let key = new_key();
+    let body = json!({ "idCsr": csr_pem(&fid, "laptop", &key) });
+    let first = check_cert(
+        &body_json(post(&router, GENERATE, Some("t1"), None, &body).await).await,
+        &identity.cert(),
+    );
+    let renewed = check_cert(
+        &body_json(post(&router, RENEW, Some("t1"), None, &body).await).await,
+        &identity.cert(),
+    );
+    let active = |list: &Value| -> Vec<String> {
+        list["certs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| decimal(check_cert(c, &identity.cert()).serial()))
+            .collect()
+    };
+    let path = format!("/.p2/core/v1/idcert/actor/{fid}/laptop");
+    let list = format!("/.p2/core/v1/idcert/actor/{fid}");
+    assert_eq!(
+        active(&body_json(get(&router, &list).await).await),
+        [decimal(first.serial()), decimal(renewed.serial())],
+        "a renewal leaves the old certificate valid"
+    );
+
+    let rotated_csr = json!({ "idCsr": csr_pem(&fid, "laptop", &new_key()) });
+    let response = post(
+        &router,
+        GENERATE,
+        Some("t1"),
+        Some(("x-sensitive-action", "done")),
+        &rotated_csr,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let rotated = check_cert(&body_json(response).await, &identity.cert());
+    assert_eq!(
+        active(&body_json(get(&router, &list).await).await),
+        [decimal(rotated.serial())],
+        "only the new certificate is current"
+    );
+    // At a point in time the old ones are still there, marked invalidated.
+    let at = now_secs();
+    let all = body_json(get(&router, &format!("{list}?timestamp={at}")).await).await;
+    let certs = all["certs"].as_array().unwrap();
+    assert_eq!(certs.len(), 3);
+    let invalidated: Vec<_> = certs
+        .iter()
+        .filter(|c| c.get("invalidatedAt").is_some())
+        .collect();
+    assert_eq!(invalidated.len(), 2);
+    assert!(
+        invalidated
+            .iter()
+            .all(|c| c["invalidatedAt"].as_str().unwrap().parse::<u64>().unwrap() <= at)
+    );
+    // The session route returns the newest certificate.
+    let newest = body_json(get(&router, &path).await).await;
+    assert_eq!(
+        check_cert(&newest, &identity.cert()).serial(),
+        rotated.serial()
+    );
+}

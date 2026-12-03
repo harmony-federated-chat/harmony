@@ -8,6 +8,8 @@
 
 use sqlx::PgPool;
 
+use crate::federation::CommunityPolicy;
+
 use super::{
     error::{ChatError, ChatResult},
     model::{
@@ -203,6 +205,31 @@ pub fn channel_permissions(
     )
 }
 
+/// Whether the federation policies let `fid` take part in `community` on this host (spec §10.1):
+/// the server-wide lists first, then the community's own. Actors of this server always may.
+///
+/// # Errors
+///
+/// `MISSING_PERMISSION` for an actor of a server the policies exclude.
+pub(crate) fn federation_allows(
+    state: &ChatState,
+    community: &CommunityRow,
+    fid: &str,
+) -> ChatResult<()> {
+    let Some((_, domain)) = fid.rsplit_once('@') else {
+        return Err(ChatError::unauthorized());
+    };
+    if domain.eq_ignore_ascii_case(state.host()) {
+        return Ok(());
+    }
+    let community_policy = CommunityPolicy::from_json(&community.federation_policy.0);
+    if state.federation().policy.permits(domain) && community_policy.permits(state.host(), domain) {
+        Ok(())
+    } else {
+        Err(ChatError::missing_permission("FEDERATION"))
+    }
+}
+
 /// Loads a community the caller belongs to.
 ///
 /// # Errors
@@ -220,6 +247,7 @@ pub async fn community_access(
     let member = member(pool, community_id, fid)
         .await?
         .ok_or_else(ChatError::not_found)?;
+    federation_allows(state, &community, fid)?;
     let roles = roles(pool, community_id).await?;
     let base = base_permissions(&community, &roles, &member);
     Ok(CommunityAccess {

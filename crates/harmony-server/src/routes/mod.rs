@@ -14,6 +14,7 @@
 mod auth;
 mod core;
 mod discovery;
+mod federation;
 mod health;
 mod idcert;
 mod web;
@@ -37,16 +38,19 @@ pub fn builtin_extensions() -> Vec<Extension> {
 /// Builds the HTTP router with the built-in extensions.
 pub fn router(state: AppState) -> Router {
     let mut extensions = builtin_extensions();
-    // HSATs authenticate chat requests; they never match a BSAT. HOOK(m3-fsat): FSATs of
-    // foreign actors join the authenticator with their milestone. The signed-write
-    // certificate store is wired separately by the chat server.
-    let hsat = std::sync::Arc::new(crate::auth::HsatAuthenticator::new(
+    // HSATs and FSATs authenticate chat requests; they never match a BSAT. Signed writes are
+    // checked against the ID-Certs of local actors (database) and foreign actors (cache).
+    let certs = std::sync::Arc::new(crate::federation::FederatedCerts::new(
         state.pool.clone(),
-        std::sync::Arc::clone(&state.auth),
+        state.config.domain.clone(),
+        state.identity.clone(),
+        std::sync::Arc::clone(&state.federation.resolver),
     ));
     let (chat, handle) = crate::chat::extension_with_handle(
         &state,
-        crate::chat::ChatServices::new(&state).with_auth(hsat),
+        crate::chat::ChatServices::new(&state)
+            .with_auth(state.tokens.clone())
+            .with_certs(certs),
     );
     handle.install(&state.gateway);
     extensions.push(chat);

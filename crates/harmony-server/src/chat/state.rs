@@ -43,7 +43,7 @@ impl ChatServices {
         }
     }
 
-    /// Replaces the token authentication (HOOK: wire the HSAT/FSAT authenticator here).
+    /// Replaces the token authentication (`router()` wires the HSAT and FSAT authenticator).
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<dyn ChatAuth>) -> Self {
         self.auth = auth;
@@ -57,7 +57,7 @@ impl ChatServices {
         self
     }
 
-    /// Replaces the certificate lookup (HOOK: wire the ID-Cert store here).
+    /// Replaces the certificate lookup (`router()` wires the ID-Cert store and the certificate cache).
     #[must_use]
     pub fn with_certs(mut self, certs: Arc<dyn ChatCerts>) -> Self {
         self.certs = certs;
@@ -120,6 +120,7 @@ struct Inner {
     settings: ChatConfig,
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
+    federation: Arc<crate::federation::Federation>,
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -146,6 +147,7 @@ impl ChatState {
                 settings: services.settings,
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
+                federation: Arc::clone(&state.federation),
             }),
         }
     }
@@ -168,6 +170,10 @@ impl ChatState {
 
     pub(crate) fn certs(&self) -> &dyn ChatCerts {
         &*self.inner.certs
+    }
+
+    pub(crate) fn federation(&self) -> &crate::federation::Federation {
+        &self.inner.federation
     }
 
     pub(crate) fn presence(&self) -> &super::presence::PresenceHub {

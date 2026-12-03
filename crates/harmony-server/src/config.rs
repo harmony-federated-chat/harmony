@@ -29,6 +29,9 @@ const DEFAULT_ACTOR_CERT_LIFETIME_DAYS: u64 = 30;
 const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
 /// Core §9.6 recommends a cache TTL of one to twelve hours.
 const MAX_CACHE_TTL_SECS: u64 = 12 * 3600;
+const DEFAULT_FEDERATION_RECHECK_SECS: u64 = 6 * 3600;
+/// harmony-chat §3.2: member devices are re-checked at least every 24 hours.
+const MAX_FEDERATION_RECHECK_SECS: u64 = 24 * 3600;
 const DAY: Duration = Duration::from_hours(24);
 
 /// A value that must never be printed, such as a database URL with a password.
@@ -102,6 +105,37 @@ pub struct Config {
     pub identity: IdentityConfig,
     /// The harmony-chat extension.
     pub chat: ChatConfig,
+    /// Federation controls and outbound certificate fetching.
+    pub federation: FederationConfig,
+}
+
+/// Federation settings: which servers may federate with this one, and how
+/// this server reaches others.
+#[derive(Clone, Debug)]
+pub struct FederationConfig {
+    /// Server-wide allowlist of foreign server domains. Empty means no
+    /// allowlist: every server is allowed unless blocked.
+    pub allow: Vec<String>,
+    /// Server-wide blocklist of foreign server domains. Wins over `allow` and
+    /// over every community's own policy.
+    pub block: Vec<String>,
+    /// Extra trusted root certificate(s), PEM, for outbound HTTPS to other
+    /// servers (a private test CA).
+    pub ca_file: Option<PathBuf>,
+    /// How often the status of foreign devices' ID-Certs is re-checked in the
+    /// background (spec §3.2 asks for at most 24 hours).
+    pub recheck_interval: Duration,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            block: Vec::new(),
+            ca_file: None,
+            recheck_interval: Duration::from_secs(DEFAULT_FEDERATION_RECHECK_SECS),
+        }
+    }
 }
 
 /// Settings of the harmony-chat extension (spec §7: the limits marked configurable).
@@ -217,6 +251,10 @@ struct FileConfig {
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
+    federation_allow: Option<Vec<String>>,
+    federation_block: Option<Vec<String>>,
+    federation_ca_file: Option<String>,
+    federation_recheck_secs: Option<u64>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -451,6 +489,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 
         let identity = self.identity();
         let chat = self.chat();
+        let federation = self.federation();
 
         Config {
             listen,
@@ -469,6 +508,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             gateway,
             identity,
             chat,
+            federation,
         }
     }
 
@@ -661,5 +701,62 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
                 default
             }
         }
+    }
+}
+
+impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    fn federation(&mut self) -> FederationConfig {
+        let allow = self.domain_list(
+            "HARMONY_FEDERATION_ALLOW",
+            self.file.federation_allow.clone(),
+        );
+        let block = self.domain_list(
+            "HARMONY_FEDERATION_BLOCK",
+            self.file.federation_block.clone(),
+        );
+        let ca_file = self
+            .text(
+                "HARMONY_FEDERATION_CA_FILE",
+                self.file.federation_ca_file.as_ref(),
+            )
+            .map(PathBuf::from);
+        let recheck = self.number(
+            "HARMONY_FEDERATION_RECHECK_SECS",
+            self.file.federation_recheck_secs,
+            DEFAULT_FEDERATION_RECHECK_SECS,
+        );
+        if recheck > MAX_FEDERATION_RECHECK_SECS {
+            self.problems.push(format!(
+                "HARMONY_FEDERATION_RECHECK_SECS must be at most {MAX_FEDERATION_RECHECK_SECS} (24 hours)"
+            ));
+        }
+        FederationConfig {
+            allow,
+            block,
+            ca_file,
+            recheck_interval: Duration::from_secs(recheck),
+        }
+    }
+
+    /// A comma-separated list of domain names (env) or an array (file), lowercased.
+    fn domain_list(&mut self, env: &str, file: Option<Vec<String>>) -> Vec<String> {
+        let raw: Vec<String> = match (self.lookup)(env).filter(|v| !v.is_empty()) {
+            Some(text) => text.split(',').map(str::to_owned).collect(),
+            None => file.unwrap_or_default(),
+        };
+        let mut out = Vec::new();
+        for item in raw {
+            let domain = item.trim().to_ascii_lowercase();
+            if domain.is_empty() {
+                continue;
+            }
+            if valid_domain(&domain) {
+                out.push(domain);
+            } else {
+                self.problems
+                    .push(format!("{env} has an invalid domain name: {item:?}"));
+            }
+        }
+        out
     }
 }

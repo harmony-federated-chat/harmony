@@ -24,7 +24,7 @@ Conformance status against polyproto core v1.0-beta.16.
 | §6.2 SCIM provisioning | Implemented (externalId stored as plain `sub`, see spec-notes) | `crates/harmony-server/tests/scim.rs`, `scripts/smoke.sh` |
 | §6.3.1 Localpart mutability | Partial (SCIM side via `localpart_persist`) | `crates/harmony-server/tests/scim.rs` |
 | §6.5 Account creation | Partial (pending status; activation on first ID-Cert pending) | `crates/harmony-server/tests/scim.rs` |
-| §9.1 Key rotation | Partial (same-key renewal route and timestamp lookup; rotation does not invalidate old certs yet) | `crates/harmony-core/src/certs/` (unit tests) |
+| §9.1 Key rotation | Implemented (rotation invalidates old certs) | `crates/harmony-server/tests/idcert.rs` |
 | §5.3 WebSocket transport | Implemented (server and client) | `crates/harmony-server/tests/gateway.rs` |
 | §6.7 ID-Cert issuance | Implemented (server cert; actor issuance pending the real HSAT authorizer) | `crates/harmony-server/tests/idcert.rs` |
 | §6.11 New session visibility | Implemented (NEW_SESSION on initial issuance) | `crates/harmony-server/tests/gateway.rs` |
@@ -33,13 +33,17 @@ Conformance status against polyproto core v1.0-beta.16.
 | §10.7.10 Continuity mode change | Payload type only | |
 | §9.4 Message signing | Implemented | `crates/harmony-core/src/message/` (unit tests) |
 | §9.5 Message verification and states | Implemented (degradedContinuity represented only) | `crates/harmony-core/src/message/` (unit tests) |
-| §9.6 ID-Cert caching | Partial (verification side; cache/TTL/retry logic pending) | `crates/harmony-core/src/message/` |
+| §9.6 ID-Cert caching | Implemented (in-memory cache) | `crates/harmony-server/tests/federation.rs` |
 | §9.7.1 Cache validity | Implemented (server signs cache info) | `crates/harmony-core/src/message/` (unit tests) |
 | §9.7.2 Point-in-time cache validity | Implemented | `crates/harmony-server/tests/idcert.rs` |
 | §6.1 Witnessed authorization code flow | Implemented | `crates/harmony-server/tests/oidc_login.rs`, `scripts/smoke.sh` |
-| §6.4 Sessions and HSATs | Implemented (no opcode 4 on revocation) | `crates/harmony-server/tests/sessions_repo.rs`, `oidc_login.rs` |
+| §6.4 Sessions, HSATs and FSATs | Implemented | `crates/harmony-server/tests/sessions_repo.rs`, `oidc_login.rs` |
 | §6.6 Sensitive actions | Partial (server side; client IdP step-up not built) | `crates/harmony-server/tests/oidc_login.rs` |
 | OIDC Back-Channel Logout | Implemented (fake IdP only) | `crates/harmony-server/tests/oidc_login.rs` |
+| §6.8 Foreign server authentication | Implemented | `crates/harmony-server/tests/federation.rs`, `scripts/fed-smoke.sh` |
+| §9.2 Early revocation | Implemented (op 4 only on an actor-signed notice) | `crates/harmony-server/tests/federation.rs` |
+| §9.3 Server certificate changes | Implemented | `crates/harmony-server/tests/gateway.rs`, `server_identity.rs` |
+| §9.7 Freshness | Implemented | `crates/harmony-server/tests/federation.rs` |
 | §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was
@@ -55,3 +59,4 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | §6 Gateway events and commands | Implemented (events); commands via `ChatHandle`, gateway glue pending | |
 | §7 Limits | Implemented | |
 | §8 Migration routes | Not implemented | |
+| §3.2, §10.1 Members from other servers, federation controls | Implemented (host side) | `crates/harmony-server/tests/chat_federation.rs` |

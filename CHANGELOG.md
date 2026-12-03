@@ -55,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the gateway and chat. Deactivated actors cannot log in and lose their sessions.
 - Client: `harmony-client::login` with `LoopbackLogin`, `PendingLogin` and `SessionsClient`.
 - Smoke test: scripted login through Pocket ID.
+- Server: federation: key trials and FSATs, HTTPS certificate fetching and caching, signed ID-Cert
+  invalidation, server-wide (`HARMONY_FEDERATION_ALLOW`/`_BLOCK`) and per-community federation
+  lists, periodic foreign-device re-checks; real ID-Cert store behind chat writes; key rotation and
+  session revocation invalidate ID-Certs; `SERVER_KEY_CHANGE` broadcast and greeting on identify.
+- `harmony-core`: `certificate_status`, signed Actor Certificate Invalidation, decimal serials.
+- `harmony-client`: `federation` module and `tls` helper.
+- Two-stack federation test setup (`make fed-up`, `make fed-down`, `make fed-smoke`) and
+  `docs/federation-testing.md`.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
