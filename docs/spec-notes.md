@@ -1,0 +1,133 @@
+<!--
+SPDX-FileCopyrightText: 2026 Harmony contributors
+SPDX-License-Identifier: Apache-2.0 OR MIT
+-->
+
+# Specification notes
+
+Ambiguities or inconsistencies in polyproto core v1.0-beta.16, and how Harmony
+reads them. Where the text allows several readings, the stricter one is used.
+
+## §3.1 Federation IDs
+
+- **Regular expression is a hint.** The spec says it "can be used to validate"
+  FIDs and that matching "does not guarantee that the ID is valid". The regex is
+  also not anchored at the start (`\b`). Harmony matches the whole string and
+  additionally enforces DNS label rules: labels of 1 to 63 characters that do not
+  start or end with `-`, a domain of at most 253 characters, and a port of 1 to
+  65535 (the regex admits `:99999` and `:0`).
+- **Case-insensitive.** Input may use upper case; it is normalised to lowercase
+  on parsing so that equality and the text form are canonical.
+
+## §3.2 Session IDs
+
+- The sentence "Session IDs are 1-32 characters long and." is cut off. Harmony
+  reads it as 1 to 32 characters, each any `IA5String` character (U+0000 to
+  U+007F, control characters included).
+
+## §3.3 polyproto Distinguished Names
+
+- **Contradiction on `dc`.** A pDN "MUST have at least one `dc`", but if a server
+  has no domain names "the `dc` field SHOULD be omitted". Harmony requires at
+  least one `dc` always.
+- **`dc` and the FID.** The spec says `dc` carries the domain under which the
+  home server can be reached and that `UID` is the full FID, but does not say the
+  two must agree. Harmony requires, for actor pDNs, that the `dc` labels equal the
+  labels of the `UID`'s domain (port excluded), in the same order as written in
+  the DN string.
+- **Order of RDNs.** Not specified. Harmony writes `cn`, `UID`,
+  `uniqueIdentifier`, other attributes, then `dc`, most specific domain label
+  first (RFC 4514 order), and accepts any order when parsing.
+- **OIDs.** A commented-out passage claims `UID` and `uniqueIdentifier` share one
+  OID. Harmony identifies the attributes by name (`cn`, `UID`,
+  `uniqueIdentifier`, `dc`, case-insensitive) in the string form; the OID mapping
+  is a certificate-level concern for a later milestone.
+- **Partial actor attributes.** A pDN with some but not all of `cn`, `UID` and
+  `uniqueIdentifier` is rejected: it is neither a valid actor nor a valid home
+  server pDN.
+- The text form uses RFC 4514 syntax. Multi-valued RDNs, quoted values and
+  `#`-hex values are rejected; unescaped leading and trailing spaces too.
+
+## §3.5 Extension Namespaces
+
+- **Scheme detection.** "When no scheme is given, HTTPS MUST be assumed" does not
+  say how to tell `example.com:8443/x` (host and port) from `scheme:rest`.
+  Harmony treats `prefix:` followed only by digits (and then end, `/`, `?` or
+  `#`) as host and port. A genuine URI such as `tel:5551234` is therefore read as
+  host `tel`, port 5551234 and rejected as an invalid port; write
+  `tel:+5551234`.
+- Scheme and host are lowercased (RFC 3986 §6.2.2.1); the rest is kept as given.
+  `http` and `https` URIs must have an authority.
+
+## §4.5 JSON and Canonicalization
+
+- RFC 8785 requires I-JSON input (§3.1: no duplicate member names). Harmony
+  rejects duplicates and integers beyond ±2^53, instead of letting a parser
+  silently pick one value or round.
+- "If the serialization of a received JSON payload does not match its JCS-canonical
+  form byte-for-byte" is implemented as `canonical_json::verify`, which parses
+  the payload strictly, canonicalizes it and compares bytes.
+
+## HTTP error format (§5)
+
+Core defines no error body for HTTP responses (the gateway has close codes and
+an `error` string, §10, but HTTP does not). The API documentation is the only
+place it could live. Harmony uses RFC 9457 `application/problem+json` for every
+error on `/.p2/` and `/.well-known/`:
+
+```json
+{
+  "type": "urn:harmony:error:not_found",
+  "title": "Not Found",
+  "status": 404,
+  "code": "not_found",
+  "detail": "no such route",
+  "errors": [{ "field": "name", "message": "must not be empty" }]
+}
+```
+
+`code` is the machine-readable error code (a snake case enum, see
+`ErrorCode`), `detail` and `errors` are optional. Internals such as SQL errors
+are logged and never sent. If the API documentation later defines a format,
+`ApiError` is the one place to change.
+
+## Capabilities (§5.7)
+
+The spec defers the payload to the API documentation and the route is not in
+core.md. Harmony serves `GET /.p2/core/v1/capabilities` with
+
+```json
+{
+  "capabilities": [{ "namespace": "urn:oid:1.3.6.1.4.1.61536.1.1", "versions": ["1.0-beta.16"] }],
+  "endpoints": [{ "method": "GET", "path": "/.p2/core/v1/capabilities" }]
+}
+```
+
+The two lists correspond to the two bullets in §5.7 (capabilities formatted per
+§3.5, supported API endpoints). Versions use the spec's number without the
+leading `v`.
+
+## `.well-known` (§5.2)
+
+- The example gives `"api": "[actual domain name]/.p2/core/"` without a scheme
+  and without `v1`, while the base path in the header table is `/.p2/core/v1/`
+  and §3.5 says HTTPS is assumed when a scheme is missing. Harmony writes the
+  value as in the example: `host[:port]/.p2/core/`, taken from
+  `HARMONY_PUBLIC_URL`. A plain-HTTP development server therefore cannot be
+  described, because the scheme is lost.
+- The server certificate is fetched from `[actual domain name]/.p2/core/idcert/server`
+  in §5.2 point 5, but the other routes sit under `/.p2/core/v1/`. Harmony
+  mounts the stub at `/.p2/core/v1/idcert/server` and answers 501 until server
+  keys exist.
+- `oidc_discovery` is REQUIRED but the spec does not say what a server without
+  an identity provider does. Harmony answers 503 `not_configured` rather than
+  inventing a value.
+- The document is served with `Access-Control-Allow-Origin: *`, because
+  browser clients read it cross-origin. The spec does not mention CORS.
+
+## Compression (§5.6)
+
+The section is an unfinished TODO. Harmony implements its TL;DR: zstd is
+offered on the HTTP API, uncompressed stays available, and request bodies may
+be zstd compressed. Recommended zstd levels are only relevant for the gateway,
+which is not built yet; HTTP responses use the library default level.

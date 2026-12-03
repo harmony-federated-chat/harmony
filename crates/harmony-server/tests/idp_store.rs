@@ -10,7 +10,7 @@ async fn credentials_round_trip_through_the_database() {
         eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
         return;
     };
-    let pool = harmony_server::db::connect(&url, std::time::Duration::from_secs(30))
+    let pool = harmony_server::db::connect(&url, std::time::Duration::from_secs(30), 5)
         .await
         .unwrap();
     harmony_server::db::migrate(&pool).await.unwrap();

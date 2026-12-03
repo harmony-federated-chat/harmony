@@ -30,25 +30,24 @@ provider, so users sign in with passkeys. The two required settings are the
 database password, the Pocket ID encryption key and the Pocket ID API key
 (see `.env.example`); `scripts/smoke.sh` generates all of them.
 
-The server reads its configuration from environment variables:
+The server is configured with `HARMONY_*` environment variables and an
+optional TOML file; see [configuration.md](configuration.md) for every option.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `HARMONY_DATABASE_URL` | required | PostgreSQL connection URL. Connection is retried for about 60 s, then embedded migrations run. |
-| `HARMONY_LISTEN` | `0.0.0.0:8080` | Listen address. |
-| `HARMONY_WEB_DIR` | `/usr/share/harmony/web` | Built web client. If absent, only the API is served. |
-| `HARMONY_POCKET_ID_URL` | unset | Pocket ID as reached by the server, `http://pocket-id:1411` in compose. Without it the identity provider setup is skipped. |
-| `HARMONY_POCKET_ID_API_KEY` | required with the URL | Pocket ID's `STATIC_API_KEY`. |
-| `HARMONY_POCKET_ID_PUBLIC_URL` | the internal URL | Pocket ID's `APP_URL`, the URL browsers use and the OIDC issuer. |
-| `HARMONY_PUBLIC_URL` | `http://$HARMONY_DOMAIN` | The URL browsers reach Harmony at; the OIDC redirect URI is built from it. |
-| `HARMONY_INTERNAL_URL` | `http://harmony:8080` | Harmony as reached by Pocket ID (SCIM endpoint, back-channel logout). |
-| `ADMIN_EMAIL` | unset | Email of the first administrator, created in Pocket ID on the first run. |
+Routes: `/healthz` (liveness), `/readyz` (200 when the database answers),
+`/.well-known/polyproto-core` (discovery), `/.p2/core/v1/` (core routes,
+starting with `capabilities`), further `/.p2/<extension>/` base paths mounted
+from `routes::builtin_extensions`, and the web client for everything else,
+with a single-page-app fallback to `index.html`. `/.p2/` and `/.well-known/`
+never fall back, so unknown protocol routes return a 404 problem document.
+Errors on protocol paths are `application/problem+json` (see
+[spec-notes.md](spec-notes.md)). `harmony-server healthcheck` probes `/healthz`
+and is used as the container health check.
 
-Routes: `/healthz` (liveness), `/readyz` (200 when the database answers), and
-the web client for everything else, with a single-page-app fallback to
-`index.html`. `/.p2/` and `/.well-known/` never fall back, so protocol routes
-return a real 404. `harmony-server healthcheck` probes `/healthz` and is used
-as the container health check.
+Code layout in `crates/harmony-server/src/`: `config` (typed settings),
+`telemetry` (logging, request IDs), `error` (`ApiError`), `http` (shared
+layers: compression, limits, timeout), `routes/` (router and handlers),
+`capabilities` (registry that features add entries to), `repo` (the only
+code that writes SQL) and `state` (`AppState`: config and pool).
 
 Nothing is placed in front of Harmony's routes as an authentication proxy,
 because federation needs public discovery and certificate routes.
@@ -61,7 +60,7 @@ the Pocket ID admin API, authenticated with the `STATIC_API_KEY`, and only
 writes what differs, so it is a no-op on later starts. It makes sure that:
 
 - a confidential OIDC client with the fixed ID `harmony` exists, with PKCE,
-  no consent screen, the redirect URI `<HARMONY_PUBLIC_URL>/.p2/core/v1/auth/oidc/callback`
+  no consent screen, the redirect URI `<public URL>/.p2/core/v1/auth/oidc/callback`
   and the back-channel logout URL
   `<HARMONY_INTERNAL_URL>/.p2/core/v1/auth/oidc/backchannel-logout`;
 - a SCIM service provider for that client points at

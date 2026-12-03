@@ -4,3 +4,18 @@ Conformance status against polyproto core v1.0-beta.16.
 
 | Spec section | Status | Tests |
 |---|---|---|
+| §3.1 Federation IDs | Implemented | `crates/harmony-core/src/fid.rs` (unit tests) |
+| §3.2 Session IDs | Implemented (uniqueness/reuse rules are server state, not enforced by the type) | `crates/harmony-core/src/session_id.rs` (unit tests) |
+| §3.3 polyproto Distinguished Names | Implemented | `crates/harmony-core/src/dn/tests.rs` |
+| §3.4 Persona identifiers | Not started | |
+| §3.5 Extension namespaces | Implemented (collision with endorsed extensions is a registry concern, not checked) | `crates/harmony-core/src/namespace/tests.rs` |
+| §4.5 JSON and canonicalization | Implemented (RFC 8785 JCS, I-JSON checks, canonical-form verification) | `crates/harmony-core/src/canonical_json.rs` (unit tests, RFC 8785 vectors) |
+| §5.2 Well-known discovery | Partial (server ID-Cert route returns 501 until server keys exist) | `crates/harmony-server/tests/` |
+| §5.4 HTTP | Implemented (HTTP/1.1 and h2c) | `crates/harmony-server/tests/` |
+| §5.5 IP | Implemented (IPv4 and IPv6 listen addresses) | `crates/harmony-server/src/config.rs` (unit tests) |
+| §5.6 Compression | Partial (zstd on HTTP; the section is unfinished in the spec) | `crates/harmony-server/tests/` |
+| §5.7 Capabilities | Partial (route and payload shape are Harmony's own, see spec-notes) | `crates/harmony-server/tests/` |
+| §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
+
+Places where the specification is ambiguous and the stricter reading was
+implemented are listed in [spec-notes.md](spec-notes.md).

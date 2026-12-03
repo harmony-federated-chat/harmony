@@ -1,112 +1,101 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, process::ExitCode};
 
-use harmony_server::idp::pocket_id;
+use harmony_server::{AppState, Config, idp::pocket_id};
 use tokio::{net::TcpListener, signal};
 
-const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
-const DEFAULT_WEB_DIR: &str = "/usr/share/harmony/web";
-const DATABASE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for Pocket ID to come up.
-const IDP_TIMEOUT: Duration = Duration::from_secs(300);
-/// Harmony as the other containers of the compose stack reach it.
-const DEFAULT_INTERNAL_URL: &str = "http://harmony:8080";
-
+const IDP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 #[tokio::main]
 async fn main() -> ExitCode {
-    let listen = env::var("HARMONY_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_owned());
     let result = match env::args().nth(1).as_deref() {
-        None => run(&listen).await,
-        Some("healthcheck") => harmony_server::healthcheck(&listen).await,
+        None => run().await,
+        // The health check needs only the listen address, not a full config.
+        Some("healthcheck") => {
+            harmony_server::healthcheck(&harmony_server::config::listen_from_env()).await
+        }
         Some(other) => Err(format!("unknown command {other:?} (expected: healthcheck)")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            // Logging may not be initialised yet (e.g. a configuration error).
             eprintln!("harmony-server: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(listen: &str) -> Result<(), String> {
-    let database_url = env::var("HARMONY_DATABASE_URL")
-        .map_err(|_| "HARMONY_DATABASE_URL is not set".to_owned())?;
-    let pool = harmony_server::db::connect(&database_url, DATABASE_TIMEOUT)
-        .await
-        .map_err(|err| format!("database: {err}"))?;
+async fn run() -> Result<(), String> {
+    let config = Config::load().map_err(|err| err.to_string())?;
+    harmony_server::telemetry::init(&config);
+
+    let pool = harmony_server::db::connect(
+        config.database_url.expose(),
+        config.database_connect_timeout,
+        config.database_max_connections,
+    )
+    .await
+    .map_err(|err| format!("database: {err}"))?;
     harmony_server::db::migrate(&pool)
         .await
         .map_err(|err| format!("migrations: {err}"))?;
 
-    start_idp_bootstrap(&pool);
+    start_idp_bootstrap(&config, &pool);
 
-    let web_dir =
-        PathBuf::from(env::var("HARMONY_WEB_DIR").unwrap_or_else(|_| DEFAULT_WEB_DIR.to_owned()));
-    let web_dir = if web_dir.join("index.html").is_file() {
-        Some(web_dir)
-    } else {
-        eprintln!(
-            "warning: no web client in {}; serving the API only",
-            web_dir.display()
+    if config.oidc_discovery_url.is_none() {
+        tracing::warn!(
+            "HARMONY_OIDC_DISCOVERY_URL is not set; /.well-known/polyproto-core answers 503"
         );
-        None
-    };
+    }
 
-    let listener = TcpListener::bind(listen)
+    let listener = TcpListener::bind(config.listen)
         .await
-        .map_err(|err| format!("bind {listen}: {err}"))?;
-    eprintln!(
-        "harmony-server {} listening on {}",
-        harmony_server::version(),
-        listener.local_addr().map_err(|err| err.to_string())?
+        .map_err(|err| format!("bind {}: {err}", config.listen))?;
+    tracing::info!(
+        version = harmony_server::version(),
+        listen = %listener.local_addr().map_err(|err| err.to_string())?,
+        domain = %config.domain,
+        public_url = %config.public_url,
+        "harmony-server listening"
     );
-    axum::serve(listener, harmony_server::router(pool, web_dir.as_deref()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|err| err.to_string())
+    axum::serve(
+        listener,
+        harmony_server::router(AppState::new(config, pool)),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// Starts the Pocket ID setup in the background, so the server serves requests
 /// while the identity provider is still starting. Skipped without
 /// `HARMONY_POCKET_ID_URL`.
-fn start_idp_bootstrap(pool: &sqlx::PgPool) {
-    let Ok(internal_url) = env::var("HARMONY_POCKET_ID_URL") else {
-        eprintln!("HARMONY_POCKET_ID_URL is not set; skipping identity provider setup");
+fn start_idp_bootstrap(config: &Config, pool: &sqlx::PgPool) {
+    let Some(pid) = &config.pocket_id else {
+        tracing::info!("HARMONY_POCKET_ID_URL is not set; skipping identity provider setup");
         return;
     };
-    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
-    let Some(api_key) = var("HARMONY_POCKET_ID_API_KEY") else {
-        eprintln!("error: HARMONY_POCKET_ID_API_KEY is not set; skipping identity provider setup");
-        return;
-    };
-    let harmony_url = var("HARMONY_PUBLIC_URL").unwrap_or_else(|| {
-        format!(
-            "http://{}",
-            var("HARMONY_DOMAIN").unwrap_or_else(|| "localhost".to_owned())
-        )
-    });
-    let config = pocket_id::Config {
-        public_url: var("HARMONY_POCKET_ID_PUBLIC_URL").unwrap_or_else(|| internal_url.clone()),
-        internal_url,
-        api_key,
-        harmony_url,
-        harmony_internal_url: var("HARMONY_INTERNAL_URL")
-            .unwrap_or_else(|| DEFAULT_INTERNAL_URL.to_owned()),
-        admin_email: var("ADMIN_EMAIL"),
+    let setup = pocket_id::Config {
+        internal_url: pid.url.clone(),
+        public_url: pid.public_url.clone(),
+        api_key: pid.api_key.expose().to_owned(),
+        harmony_url: config.public_url.clone(),
+        harmony_internal_url: pid.harmony_internal_url.clone(),
+        admin_email: pid.admin_email.clone(),
     };
     let store = pocket_id::PgStore(pool.clone());
     tokio::spawn(async move {
-        match pocket_id::bootstrap_with_retry(&config, &store, IDP_TIMEOUT).await {
+        match pocket_id::bootstrap_with_retry(&setup, &store, IDP_TIMEOUT).await {
             Ok(report) => {
                 if let Some(link) = report.admin_link {
-                    eprintln!(
+                    tracing::warn!(
                         "ADMIN SETUP: open {link} to register a passkey for the administrator (shown once)"
                     );
                 }
-                eprintln!(
+                tracing::info!(
                     "identity provider setup done ({})",
                     if report.changed {
                         "configured"
@@ -115,7 +104,7 @@ fn start_idp_bootstrap(pool: &sqlx::PgPool) {
                     }
                 );
             }
-            Err(err) => eprintln!("error: identity provider setup failed: {err}"),
+            Err(err) => tracing::error!("identity provider setup failed: {err}"),
         }
     });
 }

@@ -3,7 +3,11 @@
 
 //! Protocol types for polyproto (core v1.0-beta.16), without any I/O.
 
+pub mod canonical_json;
+pub mod dn;
 pub mod fid;
+pub mod namespace;
+pub mod session_id;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]

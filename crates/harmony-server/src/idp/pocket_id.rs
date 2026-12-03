@@ -581,7 +581,7 @@ async fn ensure_scim(api: &Api, config: &Config, token: &str) -> Result<bool, Er
         .await
     {
         Ok(_) => {}
-        Err(err) => eprintln!("warning: SCIM sync not accepted yet ({err}); Pocket ID will retry"),
+        Err(err) => tracing::warn!("SCIM sync not accepted yet ({err}); Pocket ID will retry"),
     }
     Ok(true)
 }
@@ -653,7 +653,7 @@ pub async fn bootstrap_with_retry<S: Store>(
     loop {
         match bootstrap(config, store).await {
             Err(Error::Unavailable(why)) if start.elapsed() + delay < deadline => {
-                eprintln!("Pocket ID not ready ({why}); retrying in {delay:?}");
+                tracing::info!("Pocket ID not ready ({why}); retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_DELAY);
             }
