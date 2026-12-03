@@ -298,6 +298,53 @@ pub fn verify_message(
     }
 }
 
+/// The §9.5.3 state of an actor certificate right now, without a message: what
+/// a host asks before it lets a device act (a key trial, a signed write). It is
+/// [`verify_message`] for a new action minus the signature, so the checks
+/// and their order are the same: the cache validity information must be
+/// signed by the home server, must not record an invalidation at or before
+/// `now`, must cover `now`, and both certificates must verify at `now`.
+/// Anything short of that is `rejected`, and an invalidation is `revoked`.
+#[must_use]
+pub fn certificate_status(
+    actor_cert: &IdCert,
+    home_server_cert: &IdCert,
+    cache: Option<&CacheValidity>,
+    now: u64,
+) -> Verification {
+    let reject = |reason| Verification {
+        state: VerificationState::Rejected,
+        reason,
+    };
+    let Some(cache) = cache else {
+        return reject(Reason::NoCacheValidity);
+    };
+    if cache.verify(actor_cert, home_server_cert).is_err() {
+        return reject(Reason::CacheSignatureInvalid);
+    }
+    if let Some(t) = cache.invalidated_at
+        && t <= now
+    {
+        return Verification {
+            state: VerificationState::Revoked,
+            reason: Reason::InvalidatedAt(t),
+        };
+    }
+    if let Err(e) = home_server_cert.verify_self_signed(now) {
+        return reject(Reason::HomeServerCert(e));
+    }
+    if let Err(e) = actor_cert.verify(home_server_cert, now) {
+        return reject(Reason::ActorCert(e));
+    }
+    if !cache.covers(now) {
+        return reject(Reason::CacheDoesNotCover);
+    }
+    Verification {
+        state: VerificationState::CurrentVerified,
+        reason: Reason::Verified,
+    }
+}
+
 /// The evidence a [`CertSource`] has for one actor certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorEvidence {
