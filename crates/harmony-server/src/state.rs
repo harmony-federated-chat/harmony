@@ -7,7 +7,12 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-use crate::{Config, gateway::GatewayState, repo::ServerMetaRepo};
+use crate::{
+    Config,
+    auth::{AuthRuntime, HsatAuthenticator},
+    gateway::{GatewayState, StaticServices},
+    repo::ServerMetaRepo,
+};
 
 /// State shared by all handlers. Cheap to clone.
 #[derive(Clone, Debug)]
@@ -18,19 +23,26 @@ pub struct AppState {
     pub pool: PgPool,
     /// The gateway: its hub is how features push events to clients.
     pub gateway: GatewayState,
+    /// Runtime parts of the OIDC login: IdP client and actor lookup.
+    pub auth: Arc<AuthRuntime>,
 }
 
 impl AppState {
     /// Creates the state.
     #[must_use]
     pub fn new(config: Config, pool: PgPool) -> Self {
-        // HOOK(m3-auth): replace with a gateway that validates HSATs and FSATs
-        // (`AppState::with_gateway`). Until then every token is rejected.
-        let gateway = GatewayState::unauthenticated(config.gateway.clone());
+        // HSATs authenticate gateway connections. HOOK(m3-fsat): FSATs and
+        // BSATs of foreign actors join this authenticator with their milestone.
+        let gateway = GatewayState::new(
+            config.gateway.clone(),
+            Arc::new(HsatAuthenticator::new(pool.clone())),
+            Arc::new(StaticServices::default()),
+        );
         Self {
             config: Arc::new(config),
             pool,
             gateway,
+            auth: Arc::default(),
         }
     }
 
