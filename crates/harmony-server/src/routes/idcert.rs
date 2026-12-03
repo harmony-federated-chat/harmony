@@ -319,7 +319,17 @@ async fn generate(
             let cert = identity
                 .issue_actor(&csr, serial, now)
                 .map_err(|err| cert_error(&err))?;
+            let rotates = repo
+                .latest(&fid, &session)
+                .await?
+                .is_some_and(|old| old.cert.public_key() != cert.public_key());
             repo.insert(&cert, &fid, &session, false, now).await?;
+            if rotates {
+                // §9.1: a new key replaces the old one. The old certificate is
+                // invalidated now, so other servers stop accepting it.
+                repo.invalidate_session(&fid, &session, now, Some(cert.serial()))
+                    .await?;
+            }
             Ok(created(identity, cert, now))
         }
     }
