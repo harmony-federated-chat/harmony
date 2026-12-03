@@ -5,11 +5,16 @@
 
 pub mod auth;
 pub mod canonical_json;
+pub mod certs;
 pub mod dn;
 pub mod fid;
+pub mod gateway;
+pub mod keys;
 pub mod namespace;
 pub mod pkce;
 pub mod session_id;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
