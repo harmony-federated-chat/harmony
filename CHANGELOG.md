@@ -52,3 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Compose: new required `POCKET_ID_API_KEY`; harmony waits for a healthy Pocket ID;
   `HARMONY_OIDC_DISCOVERY_URL` is wired. New options `HARMONY_POCKET_ID_URL`,
   `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.
+
+### Fixed
+
+- SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
+  update made in the same second as creation (disabled users now deactivate reliably).
+- Container image build with the harmony-desktop crate in the workspace.
