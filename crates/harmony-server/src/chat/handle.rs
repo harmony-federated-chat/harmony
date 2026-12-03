@@ -85,6 +85,24 @@ impl ChatHandle {
         Ok(())
     }
 
+    /// Runs [`ChatHandle::sweep`] every `period` on a background task until the returned
+    /// handle is aborted or the runtime ends. A failed sweep is logged and tried again.
+    /// Must run inside a Tokio runtime.
+    pub fn spawn_sweeper(&self, period: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // the first tick is immediate
+            loop {
+                ticker.tick().await;
+                if let Err(err) = this.sweep().await {
+                    tracing::warn!(code = err.code().as_str(), "chat housekeeping failed");
+                }
+            }
+        })
+    }
+
     fn caller(&self, fid: &str, session: &str) -> Caller {
         Caller {
             fid: fid.to_owned(),
