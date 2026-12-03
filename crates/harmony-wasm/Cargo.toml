@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-wasm"
+description = "WebAssembly build of the Harmony client library"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
