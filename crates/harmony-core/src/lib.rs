@@ -4,6 +4,7 @@
 //! Protocol types for polyproto (core v1.0-beta.16), without any I/O.
 
 pub mod fid;
+pub mod session_id;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
