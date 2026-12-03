@@ -61,6 +61,9 @@ async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
         .is_some_and(|v| {
             v == HeaderValue::from_static("application/problem+json")
                 || v == HeaderValue::from_static("application/scim+json")
+                // The sensitive action challenge (core 6.6.1) has a body shape
+                // the spec fixes, so it is sent as plain JSON.
+                || v == HeaderValue::from_static("application/json")
         });
     let Some(code) = ErrorCode::from_status(response.status()).filter(|_| !is_problem) else {
         return response;

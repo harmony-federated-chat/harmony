@@ -304,3 +304,61 @@ which is not built yet; HTTP responses use the library default level.
   immediately and unconditionally, unless the persisted override is set (§6.3.1).
   No migration is started yet.
 
+
+## §6.1, §6.3, §6.4, §6.6 Witnessed login, sessions, sensitive actions
+
+The spec fixes no paths or payloads for these routes except the sensitive action
+challenge body. Harmony's choices, all below `/.p2/core/v1/`:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /auth/authorize` | Public client starts the login: `response_type=code`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, optional `client_hint`. Answers `303` to the IdP. |
+| `GET /auth/oidc/callback` | The IdP's redirect to the server (the confidential client). Answers `303` to the client's redirect URI with `code` and `state`, or `error=access_denied`. |
+| `POST /auth/token` | Form `grant_type=authorization_code`, `code`, `redirect_uri`, `code_verifier`. Returns `{access_token, token_type: "Bearer", session}`. |
+| `POST /auth/oidc/backchannel-logout` | OIDC Back-Channel Logout 1.0 receiver (form `logout_token`). |
+| `POST /auth/logout` | Revokes the calling session. |
+| `GET /sessions` | The caller's active sessions, `{sessions: [...]}`. |
+| `DELETE /sessions/{id}` | Revokes one session by its record handle. |
+| `DELETE /sessions[?keep_current=true]` | Revokes all sessions of the actor, `{revoked: n}`. |
+
+- **No client registration.** Public clients are anonymous. Security rests on PKCE
+  S256 (`plain` is refused) and on strict redirect URIs: exactly
+  `<public URL>/auth/callback` (the web client), or `http://127.0.0.1:<port>/callback`
+  and `http://[::1]:<port>/callback` with a port of 1024 or more (RFC 8252 §7.3, for
+  native apps, which have no client secret). `localhost`, queries, fragments and
+  credentials are refused. An invalid request is answered with `422`, never redirected.
+- **Session handle.** The record's `session_id` is `null` while pending, so the
+  response adds an `id` (UUID) that clients use to revoke, and a `current` flag.
+- **Active sessions in the listing.** Sessions with an expired ID-Cert, revoked
+  sessions and sessions without a delivered token are omitted. A pending session
+  (no ID-Cert yet) is listed and usable for one day; the gateway only accepts
+  sessions that have a bound ID-Cert (it needs the session ID).
+- **Revocation does not need a sensitive action.** §6.6 lists ID-Cert revocation, not
+  session revocation. Revoking a session closes its gateway connection. The
+  Actor Certificate Invalidation event (opcode 4) carries a signature made with the
+  revoked certificate's key, which a server cannot produce, so the session-revocation
+  route does not send it; the ID-Cert revocation route (§9.2) does.
+- **IdP scopes (§6.3).** The server requests only `openid` and stores the scopes the
+  IdP grants with the session record. `p2:core:fid:manage` and `...:persist` are not
+  requested yet; the FID change route will read them from the session.
+- **Mapping to the actor.** Bundled Pocket ID: SCIM `externalId` is the bare `sub`;
+  other issuers: `percent(iss)|percent(sub)` (§6.2.1). A missing or deactivated actor
+  ends the login with `error=access_denied`.
+- **Code reuse.** A second use of an authorization code, and a wrong PKCE verifier or
+  redirect URI, revoke the session the code created (RFC 6749 §4.1.2).
+- **ID token checks.** Signature (JWKS, refetched at most every 10 seconds when a `kid` is
+  unknown; HMAC and `none` refused), `iss`, `aud` (exactly the client ID, §6.6.3 also for
+  login), `exp`, `iat` (30 seconds leeway) and `nonce`.
+- **Sensitive action challenge (§6.6.1).** The 401 body is sent as `application/json`
+  (not a problem document) because its shape is fixed. Nonces are 43 characters of
+  base64url, valid for 5 minutes, bound to the session they were issued to, and kept
+  forever after use. A nonce is consumed only after signature, `iss`, `aud`, `sub`,
+  `exp` and `auth_time` (at most 120 seconds old) pass, so a failed proof does not
+  burn it. The client leg (talking to the IdP with `prompt=login&max_age=0`) is left
+  to the client application; `harmony-client` only provides the pieces for login.
+- **Back-channel logout.** Revokes sessions matching `sid` (when present, and `sub` if
+  also present), otherwise all of the subject's. `jti` is remembered for one hour.
+  Answers `200` with `Cache-Control: no-store`, or `400`.
+- **New session visibility (§6.11).** `NEW_SESSION` carries the new ID-Cert, so it cannot
+  be sent when the HSAT is issued. `auth::announce_new_session` is called by the ID-Cert
+  issuance route right after it consumes the initial allowance.
