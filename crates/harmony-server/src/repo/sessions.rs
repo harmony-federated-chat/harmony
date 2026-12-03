@@ -117,7 +117,7 @@ pub struct SessionRepo {
 const RECORD_COLUMNS: &str = "id, session_id, id_cert_serial, \
     EXTRACT(EPOCH FROM issued_at)::bigint AS issued_at, \
     EXTRACT(EPOCH FROM last_seen_at)::bigint AS last_seen_at, \
-    client_hint, initial_id_cert_issued";
+    client_hint, initial_id_cert_issued, actor_fid";
 
 /// Sessions that may authenticate: not revoked, token delivered, and either
 /// active (ID-Cert not expired) or still pending and younger than a day.
@@ -137,6 +137,7 @@ fn record(row: &PgRow, current: Option<Uuid>) -> Result<SessionRecord, sqlx::Err
         client_hint: row.try_get("client_hint")?,
         initial_id_cert_issued: row.try_get("initial_id_cert_issued")?,
         current: current == Some(id),
+        fid: row.try_get("actor_fid")?,
     })
 }
 

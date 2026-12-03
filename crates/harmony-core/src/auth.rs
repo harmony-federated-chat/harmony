@@ -58,6 +58,10 @@ pub struct SessionRecord {
     /// Whether this is the session that made the request.
     #[serde(default)]
     pub current: bool,
+    /// The actor's federation ID. Clients need it to build their ID-CSR; an addition of
+    /// this server, older servers leave it out.
+    #[serde(default)]
+    pub fid: Option<String>,
 }
 
 /// The answer of `GET` on [`SESSIONS_PATH`].

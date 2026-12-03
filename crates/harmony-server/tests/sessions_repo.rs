@@ -129,6 +129,7 @@ async fn the_token_is_set_once_and_pending_sessions_have_no_cert() {
     assert_eq!(record.session_id, None);
     assert_eq!(record.id_cert_serial, None);
     assert!(!record.initial_id_cert_issued);
+    assert_eq!(record.fid.as_deref(), Some(fid.as_str()));
     assert_eq!(record.client_hint.as_deref(), Some("Laptop"));
     assert!(
         repo.set_token(id, &uniq().into_bytes())
