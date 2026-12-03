@@ -166,6 +166,7 @@ impl<C: Connector> Driver<C> {
                     }
                     Some(Command::Subscribe(s)) => { self.desired.insert(s); }
                     Some(Command::Unsubscribe(s)) => { self.desired.remove(&s); }
+                    Some(Command::Send(_)) => {}
                 },
             }
         }
@@ -227,6 +228,13 @@ impl<C: Connector> Driver<C> {
                     Some(Command::Subscribe(s)) => {
                         self.desired.insert(s.clone());
                         if self.established && send_channel(&mut conn, ChannelAction::Subscribe, s).await.is_err() {
+                            return lost("send failed".into());
+                        }
+                    }
+                    Some(Command::Send(envelope)) => {
+                        if self.established
+                            && conn.send_text(serde_json::to_string(&envelope).expect("envelopes are JSON")).await.is_err()
+                        {
                             return lost("send failed".into());
                         }
                     }

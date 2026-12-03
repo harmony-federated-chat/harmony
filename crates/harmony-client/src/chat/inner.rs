@@ -1,0 +1,895 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The shared core of a chat client: the engine, the HTTP API, the channel cache and the
+//! handling of every gateway event, including all of the MLS housekeeping.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace, ServerPayload};
+use harmony_core::namespace::Namespace;
+use harmony_e2ee::content::Envelope;
+use harmony_e2ee::wire::{
+    AppMessage, AppMessageRequest, ClaimedKeyPackage, CommitEvent, CommitKind, CommitRequest,
+    CreateGroupRequest, DeviceRef, Group, GroupInfoResponse, GroupNeeded, HistoryRequestEvent,
+    KeyEpoch, ReconcileLease, RemoveEntry, WelcomeItem,
+};
+use harmony_e2ee::{
+    AppMessageOutcome, B64, CertResolver, CommitOutcome, Decrypted, E2eeEngine, E2eeError,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, Notify, mpsc};
+
+use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::events::{Event, translate_plain};
+use super::http::Api;
+use super::message::{Message, MessageContent, Pending, Reaction, body_from, content_from};
+use super::model::{Channel, CommunityView, Paged, Ready};
+use super::storage::Persist;
+use crate::gateway::{GatewayClient, GatewayEvent};
+
+/// What the engine's storage must be.
+pub trait ClientStorage: harmony_e2ee::Storage + Persist + Send + Sync + 'static {}
+impl<T: harmony_e2ee::Storage + Persist + Send + Sync + 'static> ClientStorage for T {}
+
+/// How many unused key packages a device keeps on the server.
+const KEY_PACKAGE_TARGET: usize = 30;
+/// Below this the device tops up.
+const KEY_PACKAGE_LOW: usize = 20;
+/// How long a channel without a group is waited for.
+const GROUP_WAIT: Duration = Duration::from_secs(20);
+
+pub(crate) struct Inner<S: ClientStorage> {
+    pub(crate) api: Api,
+    pub(crate) host: String,
+    pub(crate) engine: Mutex<E2eeEngine<S>>,
+    pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
+    pub(crate) me: DeviceRef,
+    pub(crate) events: mpsc::UnboundedSender<Event>,
+    pub(crate) gateway: GatewayClient,
+    channels: StdMutex<HashMap<String, Channel>>,
+    group_changed: Notify,
+    history_asked: StdMutex<HashMap<String, Instant>>,
+}
+
+fn b64_of(value: &Value) -> ChatResult<B64> {
+    value
+        .as_str()
+        .and_then(B64::decode)
+        .map(B64)
+        .ok_or_else(|| ChatError::protocol("expected a b64u string"))
+}
+
+fn parse<T: serde::de::DeserializeOwned>(data: &Value, what: &str) -> ChatResult<T> {
+    serde_json::from_value(data.clone()).map_err(|e| ChatError::protocol(format!("{what}: {e}")))
+}
+
+pub(crate) fn chat_namespace() -> Namespace {
+    super::SERVICE
+        .parse()
+        .expect("the service name is a valid namespace")
+}
+
+impl<S: ClientStorage> Inner<S> {
+    pub(crate) fn new(
+        api: Api,
+        host: String,
+        engine: E2eeEngine<S>,
+        resolver: Arc<dyn CertResolver + Send + Sync>,
+        events: mpsc::UnboundedSender<Event>,
+        gateway: GatewayClient,
+    ) -> Self {
+        let me = engine.device();
+        Self {
+            api,
+            host,
+            engine: Mutex::new(engine),
+            resolver,
+            me,
+            events,
+            gateway,
+            channels: StdMutex::default(),
+            group_changed: Notify::new(),
+            history_asked: StdMutex::default(),
+        }
+    }
+
+    pub(crate) fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn save(engine: &E2eeEngine<S>) {
+        if let Err(err) = engine.storage().persist() {
+            tracing::error!(%err, "cannot persist the key storage");
+        }
+    }
+
+    // ---- channel cache ----------------------------------------------------
+
+    pub(crate) fn remember(&self, channel: &Channel) {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel.id.clone(), channel.clone());
+        self.group_changed.notify_waiters();
+    }
+
+    pub(crate) fn remember_view(&self, view: &CommunityView) {
+        for c in &view.channels {
+            self.remember(c);
+        }
+    }
+
+    fn forget(&self, channel_id: &str) {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(channel_id);
+    }
+
+    fn cached(&self, channel_id: &str) -> Option<Channel> {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .cloned()
+    }
+
+    pub(crate) async fn refresh_channels(&self) -> ChatResult<()> {
+        let list: Paged<super::model::Community> = self
+            .api
+            .typed(Method::GET, "/communities", &[], None)
+            .await?;
+        for community in list.items {
+            let view: CommunityView = self
+                .api
+                .typed(Method::GET, &format!("/communities/{}", community.id), &[], None)
+                .await?;
+            self.remember_view(&view);
+        }
+        let dms: Paged<Channel> = self.api.typed(Method::GET, "/dms", &[], None).await?;
+        for c in dms.items {
+            self.remember(&c);
+        }
+        Ok(())
+    }
+
+    /// The channel's current MLS group; waits while the group is being created (§4.3.4).
+    pub(crate) async fn channel_group(&self, channel_id: &str) -> ChatResult<B64> {
+        let deadline = Instant::now() + GROUP_WAIT;
+        let mut refreshed = false;
+        loop {
+            let changed = self.group_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.cached(channel_id) {
+                Some(c) => {
+                    if let Some(g) = c.group_id.as_deref().and_then(B64::decode) {
+                        return Ok(B64(g));
+                    }
+                }
+                None if !refreshed => {
+                    refreshed = true;
+                    self.refresh_channels().await?;
+                    continue;
+                }
+                None => {
+                    return Err(ChatError::Api {
+                        status: 404,
+                        code: ChatErrorCode::NotFound,
+                        message: "unknown channel".into(),
+                        details: Value::Null,
+                        retry_after: None,
+                    });
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ChatError::Timeout("the channel has no encryption group yet".into()));
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), changed).await;
+        }
+    }
+
+    pub(crate) fn set_group(&self, channel_id: &str, group_id: &str) {
+        if let Some(c) = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(channel_id)
+        {
+            c.group_id = Some(group_id.to_owned());
+        }
+        self.group_changed.notify_waiters();
+    }
+
+    // ---- gateway ------------------------------------------------------------
+
+    pub(crate) async fn run(self: Arc<Self>, mut gw: crate::gateway::GatewayEvents) {
+        while let Some(event) = gw.next_event().await {
+            match event {
+                GatewayEvent::Connected { resumed } => self.emit(Event::Connected { resumed }),
+                GatewayEvent::Disconnected { reason, .. } => self.emit(Event::Disconnected { reason }),
+                GatewayEvent::Closed { reason, .. } => {
+                    self.emit(Event::Closed { reason });
+                    break;
+                }
+                GatewayEvent::Event(ServerPayload::Extension(env)) => self.on_extension(env).await,
+                GatewayEvent::Event(ServerPayload::Resumed(events)) => {
+                    for env in events {
+                        if let Ok(ServerPayload::Extension(env)) = ServerPayload::from_envelope(env) {
+                            self.on_extension(env).await;
+                        }
+                    }
+                }
+                GatewayEvent::Event(ServerPayload::ServiceChannelAck(ack)) if !ack.success => {
+                    tracing::warn!(service = %ack.service, error = ?ack.error, "service channel refused");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn on_extension(self: &Arc<Self>, env: GwEnvelope) {
+        if env.n != GatewayNamespace::Extension(chat_namespace()) {
+            return;
+        }
+        let d = env.d.unwrap_or(Value::Null);
+        let name = d.get("t").and_then(Value::as_str).unwrap_or_default().to_owned();
+        match env.op {
+            0 => {
+                let data = d.get("data").cloned().unwrap_or(Value::Null);
+                if let Err(err) = self.dispatch(&name, &data).await {
+                    tracing::warn!(event = %name, %err, "event handling failed");
+                }
+            }
+            2 => self.emit(Event::CommandError {
+                command: name,
+                code: d["code"].as_str().unwrap_or_default().to_owned(),
+                message: d["message"].as_str().unwrap_or_default().to_owned(),
+            }),
+            _ => {}
+        }
+    }
+
+    async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
+        match name {
+            "ready" => self.on_ready(data).await,
+            "message.create" => self.on_message_create(data).await,
+            "message.update" => self.on_message_update(data).await,
+            "reaction.add" => self.on_reaction_add(data).await,
+            "mls.group_needed" => self.on_group_needed(data).await,
+            "mls.reconcile" => self.on_reconcile(data).await,
+            "mls.commit" => self.on_commit(data).await,
+            "mls.welcome" => self.on_welcome(data).await,
+            "mls.app_message" => self.on_app_message(data).await,
+            "mls.join_needed" => {
+                let gid = b64_of(&data["group_id"])?;
+                self.external_join(&gid, CommitKind::ExternalJoin).await
+            }
+            "mls.key_packages_low" => self.ensure_key_packages().await,
+            "history.request" => self.on_history_request(data).await,
+            "history.update" => Ok(()),
+            _ => {
+                match name {
+                    "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
+                        if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
+                            self.remember(&c);
+                        }
+                    }
+                    "channel.delete" => {
+                        if let Some(id) = data["id"].as_str() {
+                            self.forget(id);
+                        }
+                    }
+                    "community.create" => {
+                        if let Ok(v) = serde_json::from_value::<CommunityView>(data.clone()) {
+                            self.remember_view(&v);
+                        }
+                    }
+                    _ => {}
+                }
+                self.emit(translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
+                    name: name.to_owned(),
+                    data: data.clone(),
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    // ---- ready and resynchronisation (§6.4) -----------------------------------
+
+    async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let ready: Ready = parse(data, "ready")?;
+        for view in &ready.communities {
+            self.remember_view(view);
+        }
+        for dm in &ready.dms {
+            self.remember(dm);
+        }
+        let groups: Vec<B64> = data["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["member"].as_bool() == Some(true))
+            .filter_map(|g| b64_of(&g["group"]["group_id"]).ok())
+            .collect();
+        if let Err(err) = self.sync_mls(&groups).await {
+            tracing::warn!(%err, "resynchronising the encryption state failed");
+        }
+        self.emit(Event::Ready(Box::new(ready)));
+        Ok(())
+    }
+
+    async fn sync_mls(&self, groups: &[B64]) -> ChatResult<()> {
+        self.ensure_key_packages().await?;
+        let welcomes: Value = self.api.get("/mls/welcomes").await?;
+        for item in welcomes["items"].as_array().into_iter().flatten() {
+            if let Err(err) = self.on_welcome(item).await {
+                tracing::warn!(%err, "welcome failed");
+            }
+        }
+        for gid in groups {
+            self.catch_up(gid).await?;
+        }
+        let mut after = String::new();
+        loop {
+            let query = if after.is_empty() { String::new() } else { format!("?after={after}") };
+            let page = self.api.get(&format!("/mls/messages{query}")).await?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                if let Err(err) = self.on_app_message(item).await {
+                    tracing::warn!(%err, "application message failed");
+                }
+            }
+            match page["next"].as_str() {
+                Some(next) => after = next.to_owned(),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    // ---- key packages (§4.2.5) ----------------------------------------------
+
+    pub(crate) async fn ensure_key_packages(&self) -> ChatResult<()> {
+        let count = self.api.get("/mls/key-packages/count").await?;
+        let have = usize::try_from(count["count"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let last_resort = count["last_resort"].as_bool().unwrap_or(false);
+        if have >= KEY_PACKAGE_LOW && last_resort {
+            return Ok(());
+        }
+        let upload = {
+            let mut engine = self.engine.lock().await;
+            let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
+            Self::save(&engine);
+            upload
+        };
+        self.api
+            .post("/mls/key-packages", &serde_json::to_value(&upload).map_err(ChatError::crypto)?)
+            .await?;
+        Ok(())
+    }
+
+    // ---- groups and leases (§4.3, §4.4) ---------------------------------------
+
+    async fn on_group_needed(&self, data: &Value) -> ChatResult<()> {
+        let lease: GroupNeeded = parse(data, "mls.group_needed")?;
+        let req = {
+            let mut engine = self.engine.lock().await;
+            let req = engine.create_group(&self.host, &lease)?;
+            Self::save(&engine);
+            req
+        };
+        if let Err(err) = self.post_create_group(&req).await {
+            let mut engine = self.engine.lock().await;
+            let _ = engine.forget_group(&req.group_id);
+            Self::save(&engine);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn post_create_group(&self, req: &CreateGroupRequest) -> ChatResult<()> {
+        self.api
+            .post("/mls/groups", &serde_json::to_value(req).map_err(ChatError::crypto)?)
+            .await?;
+        Ok(())
+    }
+
+    fn devices(list: &Value) -> Vec<DeviceRef> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some(DeviceRef::new(d["fid"].as_str()?, d["session_id"].as_str()?)))
+            .collect()
+    }
+
+    async fn claim(&self, add: &[DeviceRef]) -> ChatResult<Vec<ClaimedKeyPackage>> {
+        let mut by_fid: Vec<(String, Vec<String>)> = Vec::new();
+        for d in add {
+            match by_fid.iter_mut().find(|(f, _)| *f == d.fid) {
+                Some((_, s)) => s.push(d.session_id.clone()),
+                None => by_fid.push((d.fid.clone(), vec![d.session_id.clone()])),
+            }
+        }
+        let mut out = Vec::new();
+        for (fid, sessions) in by_fid {
+            let answer = self
+                .api
+                .post(
+                    "/mls/key-packages/claim",
+                    &json!({ "fid": fid, "session_ids": sessions }),
+                )
+                .await?;
+            for item in answer["items"].as_array().into_iter().flatten() {
+                if let (Some(session_id), Ok(key_package)) =
+                    (item["session_id"].as_str(), b64_of(&item["key_package"]))
+                {
+                    out.push(ClaimedKeyPackage {
+                        fid: fid.clone(),
+                        session_id: session_id.to_owned(),
+                        key_package,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Commits what a lease asks for (§4.4.3).
+    async fn on_reconcile(&self, data: &Value) -> ChatResult<()> {
+        let gid = b64_of(&data["group_id"])?;
+        let epoch = data["epoch"].as_u64().ok_or_else(|| ChatError::protocol("lease epoch"))?;
+        let lease_id = data["lease_id"].as_str().unwrap_or_default().to_owned();
+        let expires_at = data["expires_at"].as_u64().unwrap_or(0);
+        if expires_at < super::now_ms() {
+            return Ok(());
+        }
+        let add = Self::devices(&data["add"]);
+        let remove = Self::devices(&data["remove"]);
+        let rotate = data["rotate"].as_bool().unwrap_or(false);
+        let key_packages = self.claim(&add).await?;
+
+        let mut engine = self.engine.lock().await;
+        if engine.group_epoch(&gid) != Some(epoch) {
+            drop(engine);
+            self.catch_up(&gid).await?;
+            engine = self.engine.lock().await;
+            if engine.group_epoch(&gid) != Some(epoch) {
+                return Ok(()); // the lease is outdated; the host issues a new one
+            }
+        }
+        // The lease names devices; the leaves are ours to find (a device may hold several
+        // after a resync, all of them go).
+        let mut removes = Vec::new();
+        for m in engine.group_members(&gid)? {
+            if let Some(d) = &m.device
+                && remove.contains(d)
+            {
+                removes.push(RemoveEntry {
+                    leaf_index: m.leaf_index,
+                    fid: d.fid.clone(),
+                    session_id: d.session_id.clone(),
+                });
+            }
+        }
+        let lease = ReconcileLease {
+            lease_id,
+            group_id: gid.clone(),
+            epoch,
+            expires_at,
+            add: add.clone(),
+            remove: removes,
+            rotate,
+        };
+        let out = engine.reconcile(&lease, &key_packages, &*self.resolver)?;
+        let Some(req) = out.commit else {
+            Self::save(&engine);
+            return Ok(());
+        };
+        let added: Vec<&DeviceRef> = add.iter().filter(|d| !out.skipped.contains(d)).collect();
+        let posted = self.post_commit(&req, &added, &remove.iter().collect::<Vec<_>>()).await;
+        match posted {
+            Ok(()) => {
+                let outcome = engine.commit_accepted(&gid)?;
+                Self::save(&engine);
+                drop(engine);
+                self.after_commit(&gid, outcome).await;
+                Ok(())
+            }
+            Err(err) => {
+                engine.commit_rejected(&gid)?;
+                Self::save(&engine);
+                drop(engine);
+                if matches!(err.code(), Some(ChatErrorCode::CommitConflict)) {
+                    self.catch_up(&gid).await?;
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// `POST /mls/groups/{gid}/commits`. The host learns who joins and leaves from the
+    /// request, because it never parses the commit.
+    async fn post_commit(
+        &self,
+        req: &CommitRequest,
+        added: &[&DeviceRef],
+        removed: &[&DeviceRef],
+    ) -> ChatResult<()> {
+        let mut body = serde_json::to_value(req).map_err(ChatError::crypto)?;
+        body["added"] = serde_json::to_value(added).map_err(ChatError::crypto)?;
+        body["removed"] = serde_json::to_value(removed).map_err(ChatError::crypto)?;
+        self.api
+            .post(&format!("/mls/groups/{}/commits", req.group_id), &body)
+            .await?;
+        Ok(())
+    }
+
+    async fn post_app(&self, m: &AppMessageRequest) -> ChatResult<()> {
+        self.api
+            .post(
+                &format!("/mls/groups/{}/messages", m.group_id),
+                &serde_json::to_value(m).map_err(ChatError::crypto)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sends what a merged commit asks for and tells the application.
+    async fn after_commit(&self, gid: &B64, outcome: CommitOutcome) -> bool {
+        match outcome {
+            CommitOutcome::Applied { removed, outgoing, .. } => {
+                for m in &outgoing {
+                    if let Err(err) = self.post_app(m).await {
+                        tracing::warn!(%err, "sending a device sync failed");
+                    }
+                }
+                if removed {
+                    self.emit(Event::GroupLeft { group_id: gid.to_b64u() });
+                } else {
+                    self.emit(Event::KeysUpdated);
+                }
+                false
+            }
+            CommitOutcome::PendingEpoch { .. } => true,
+            _ => false,
+        }
+    }
+
+    async fn on_commit(&self, data: &Value) -> ChatResult<()> {
+        let ev: CommitEvent = parse(data, "mls.commit")?;
+        self.apply_commit(&ev).await
+    }
+
+    async fn apply_commit(&self, ev: &CommitEvent) -> ChatResult<()> {
+        let mut attempt = 0;
+        loop {
+            let result = {
+                let mut engine = self.engine.lock().await;
+                let r = engine.process_commit(ev, &*self.resolver);
+                Self::save(&engine);
+                r
+            };
+            match result {
+                Ok(outcome) => {
+                    if self.after_commit(&ev.group_id, outcome).await {
+                        self.catch_up(&ev.group_id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(E2eeError::CertPending) if attempt < 10 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(err) => {
+                    // Lost or corrupted state: rejoin with a fresh key (§4.4.7).
+                    tracing::warn!(%err, "invalid commit; resyncing the group");
+                    return self.external_join(&ev.group_id, CommitKind::Resync).await;
+                }
+            }
+        }
+    }
+
+    /// Fetches commits the device missed (§4.4.1).
+    pub(crate) async fn catch_up(&self, gid: &B64) -> ChatResult<()> {
+        loop {
+            let have = match self.engine.lock().await.group_epoch(gid) {
+                Some(h) => h,
+                None => return Ok(()),
+            };
+            let page = match self
+                .api
+                .get(&format!("/mls/groups/{gid}/commits?after_epoch={have}&limit=100"))
+                .await
+            {
+                Ok(p) => p,
+                Err(e) if matches!(e.code(), Some(ChatErrorCode::NotFound)) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                return Ok(());
+            }
+            for item in &items {
+                let ev = CommitEvent {
+                    group_id: gid.clone(),
+                    epoch: item["epoch"].as_u64().unwrap_or(0),
+                    commit: b64_of(&item["commit"])?,
+                    sender: serde_json::from_value(item["sender"].clone()).ok(),
+                    kind: None,
+                };
+                let outcome = {
+                    let mut engine = self.engine.lock().await;
+                    let r = engine.process_commit(&ev, &*self.resolver);
+                    Self::save(&engine);
+                    r?
+                };
+                if self.after_commit(gid, outcome).await {
+                    break;
+                }
+            }
+            if page["next"].is_null() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Joins a group by external commit (§4.4.5) or rejoins it after lost state (§4.4.7).
+    async fn external_join(&self, gid: &B64, kind: CommitKind) -> ChatResult<()> {
+        let group: Group = self.api.typed(Method::GET, &format!("/mls/groups/{gid}"), &[], None).await?;
+        let info: GroupInfoResponse = self
+            .api
+            .typed(Method::GET, &format!("/mls/groups/{gid}/group-info"), &[], None)
+            .await?;
+        let mut engine = self.engine.lock().await;
+        let req = engine.external_join(&self.host, &group, &info, kind, &*self.resolver)?;
+        Self::save(&engine);
+        match self.post_commit(&req, &[&self.me], &[]).await {
+            Ok(()) => {
+                drop(engine);
+                self.emit(Event::KeysUpdated);
+                Ok(())
+            }
+            Err(err) => {
+                engine.external_join_rejected(gid)?;
+                Self::save(&engine);
+                Err(err)
+            }
+        }
+    }
+
+    async fn on_welcome(&self, data: &Value) -> ChatResult<()> {
+        let item: WelcomeItem = parse(data, "welcome")?;
+        let group: Group = self
+            .api
+            .typed(Method::GET, &format!("/mls/groups/{}", item.group_id), &[], None)
+            .await?;
+        let joined = {
+            let mut engine = self.engine.lock().await;
+            let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
+            Self::save(&engine);
+            r?
+        };
+        let _ = self
+            .api
+            .call(Method::DELETE, &format!("/mls/welcomes/{}", item.id), &[], None)
+            .await;
+        if !joined.already_member {
+            self.catch_up(&item.group_id).await?;
+            self.emit(Event::KeysUpdated);
+        }
+        Ok(())
+    }
+
+    async fn on_app_message(&self, data: &Value) -> ChatResult<()> {
+        let msg: AppMessage = parse(data, "mls.app_message")?;
+        let mut outcome = self.process_app(&msg).await?;
+        if outcome == AppMessageOutcome::PendingEpoch {
+            self.catch_up(&msg.group_id).await?;
+            outcome = self.process_app(&msg).await?;
+        }
+        match outcome {
+            AppMessageOutcome::PendingEpoch => return Ok(()), // stays queued on the host
+            AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
+                self.emit(Event::KeysUpdated);
+            }
+            _ => {}
+        }
+        let _ = self
+            .api
+            .call(Method::DELETE, &format!("/mls/messages/{}", msg.id), &[], None)
+            .await;
+        Ok(())
+    }
+
+    async fn process_app(&self, msg: &AppMessage) -> ChatResult<AppMessageOutcome> {
+        let mut engine = self.engine.lock().await;
+        let r = engine.process_app_message(msg, &*self.resolver);
+        Self::save(&engine);
+        Ok(r?)
+    }
+
+    async fn on_history_request(&self, data: &Value) -> ChatResult<()> {
+        let ev: HistoryRequestEvent = parse(data, "history.request")?;
+        let answers = {
+            let mut engine = self.engine.lock().await;
+            let r = engine.answer_history_request(&ev);
+            Self::save(&engine);
+            r
+        };
+        match answers {
+            Ok(messages) => {
+                for m in &messages {
+                    self.post_app(m).await?;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                tracing::debug!(%err, "cannot answer the history request");
+                Ok(())
+            }
+        }
+    }
+
+    /// Asks other devices for the history keys of a channel this device lacks (§4.6.4).
+    pub(crate) async fn ensure_history(&self, channel_id: &str) -> ChatResult<()> {
+        {
+            let mut asked = self
+                .history_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if asked.get(channel_id).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                return Ok(());
+            }
+            asked.insert(channel_id.to_owned(), Instant::now());
+        }
+        let mut epochs: Vec<KeyEpoch> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.as_ref().map(|c| vec![("after", c.clone())]).unwrap_or_default();
+            let page = self
+                .api
+                .call(Method::GET, &format!("/channels/{channel_id}/key-epochs"), &query, None)
+                .await?;
+            for item in page["items"].as_array().into_iter().flatten() {
+                if let Ok(e) = serde_json::from_value(item.clone()) {
+                    epochs.push(e);
+                }
+            }
+            match page["next"] {
+                Value::String(ref next) => cursor = Some(next.clone()),
+                _ => break,
+            }
+        }
+        let body = self.engine.lock().await.missing_history(channel_id, &epochs);
+        if let Some(body) = body {
+            self.api
+                .post("/history/requests", &serde_json::to_value(&body).map_err(ChatError::crypto)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // ---- messages ------------------------------------------------------------
+
+    pub(crate) async fn decrypt(&self, env: &Envelope) -> Decrypted {
+        let mut engine = self.engine.lock().await;
+        let d = engine.decrypt(env, &*self.resolver);
+        Self::save(&engine);
+        d
+    }
+
+    /// Builds a [`Message`] from a stored envelope with `latest_edit` and `reactions`.
+    pub(crate) async fn message_from(&self, raw: &Value) -> ChatResult<Message> {
+        let env: Envelope = parse(raw, "envelope")?;
+        let decrypted = self.decrypt(&env).await;
+        let mut content = content_from(&decrypted);
+        let mut edited = false;
+        if let Some(edit_raw) = raw.get("latest_edit").filter(|v| !v.is_null())
+            && let Ok(edit_env) = serde_json::from_value::<Envelope>(edit_raw.clone())
+            && let MessageContent::Ready(body) = &mut content
+            && let Decrypted::Ready(r) = self.decrypt(&edit_env).await
+            && r.payload.author == env.author
+        {
+            let edit = body_from(&r.payload.body, r.verification);
+            body.text = edit.text;
+            body.mentions = edit.mentions;
+            edited = true;
+        }
+        let mut reactions = Vec::new();
+        for r in raw["reactions"].as_array().into_iter().flatten() {
+            let mut emoji = None;
+            if let Some(sample) = r.get("sample").filter(|v| !v.is_null())
+                && let Ok(sample_env) = serde_json::from_value::<Envelope>(sample.clone())
+                && let Decrypted::Ready(ready) = self.decrypt(&sample_env).await
+            {
+                emoji = ready.payload.body["emoji"]["unicode"].as_str().map(str::to_owned);
+            }
+            reactions.push(Reaction {
+                tag: r["tag"].as_str().unwrap_or_default().to_owned(),
+                emoji,
+                count: r["count"].as_u64().unwrap_or(0),
+                me: r["me"].as_bool().unwrap_or(false),
+            });
+        }
+        Ok(Message {
+            id: env.id.clone().unwrap_or_default(),
+            channel_id: env.channel_id.clone(),
+            author: env.author.clone(),
+            session_id: env.session_id.clone(),
+            created_at: env.created_at.unwrap_or(0),
+            content,
+            edited,
+            reactions,
+            envelope: env,
+        })
+    }
+
+    /// Like [`Inner::message_from`], and gets the message readable if it can: catches up on
+    /// commits for a pending epoch and asks for missing history keys.
+    pub(crate) async fn readable_message(self: &Arc<Self>, raw: &Value) -> ChatResult<Message> {
+        let mut message = self.message_from(raw).await?;
+        if message.content == MessageContent::Pending(Pending::Epoch) {
+            self.catch_up(&message.envelope.group_id).await?;
+            message = self.message_from(raw).await?;
+        }
+        if message.content == MessageContent::Pending(Pending::Key) {
+            let this = Arc::clone(self);
+            let channel = message.channel_id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = this.ensure_history(&channel).await {
+                    tracing::debug!(%err, "history request failed");
+                }
+            });
+        }
+        Ok(message)
+    }
+
+    async fn on_message_create(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let message = self.readable_message(data).await?;
+        self.emit(Event::MessageCreated(message));
+        Ok(())
+    }
+
+    async fn on_message_update(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let channel_id = data["channel_id"].as_str().unwrap_or_default().to_owned();
+        let message_id = data["message_id"].as_str().unwrap_or_default().to_owned();
+        let env: Envelope = parse(&data["edit"], "edit")?;
+        // An edit counts only if its author wrote the message (§2.9.3).
+        let original = self
+            .api
+            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .await?;
+        let edit = match self.decrypt(&env).await {
+            Decrypted::Ready(r) if original["author"] == r.payload.author.as_str() => {
+                Some(body_from(&r.payload.body, r.verification))
+            }
+            _ => None,
+        };
+        self.emit(Event::MessageUpdated { channel_id, message_id, edit });
+        Ok(())
+    }
+
+    async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let env: Envelope = parse(&data["envelope"], "reaction")?;
+        let emoji = match self.decrypt(&env).await {
+            Decrypted::Ready(r) => r.payload.body["emoji"]["unicode"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        self.emit(Event::ReactionAdded {
+            channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+            message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
+            tag: data["tag"].as_str().unwrap_or_default().to_owned(),
+            emoji,
+            fid: data["fid"].as_str().unwrap_or_default().to_owned(),
+            count: data["count"].as_u64().unwrap_or(0),
+        });
+        Ok(())
+    }
+}

@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The plain objects of the HTTP API (spec §2) as typed values.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A community (§2.2).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Community {
+    /// ID.
+    pub id: String,
+    /// Host domain.
+    #[serde(default)]
+    pub host: String,
+    /// Name.
+    pub name: String,
+    /// Description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Icon image ID.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Owner.
+    pub owner: String,
+    /// Number of members.
+    #[serde(default)]
+    pub member_count: u64,
+    /// Creation time (ms).
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// A role (§2.3).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Role {
+    /// ID.
+    pub id: String,
+    /// Community.
+    pub community_id: String,
+    /// Name.
+    pub name: String,
+    /// Colour.
+    #[serde(default)]
+    pub color: Option<u32>,
+    /// Position.
+    #[serde(default)]
+    pub position: i32,
+    /// Permission bits as a decimal string.
+    pub permissions: String,
+    /// Shown separately.
+    #[serde(default)]
+    pub hoist: bool,
+    /// Mentionable.
+    #[serde(default)]
+    pub mentionable: bool,
+}
+
+/// A permission overwrite (§2.5.3).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Overwrite {
+    /// `role` or `member`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Role ID or FID.
+    pub id: String,
+    /// Allowed bits.
+    pub allow: String,
+    /// Denied bits.
+    pub deny: String,
+}
+
+/// A channel, category or DM (§2.4).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Channel {
+    /// ID.
+    pub id: String,
+    /// Community, `None` for DMs.
+    #[serde(default)]
+    pub community_id: Option<String>,
+    /// Host domain.
+    #[serde(default)]
+    pub host: String,
+    /// `category`, `text`, `announcement`, `voice`, `dm`, `group_dm`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Topic.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Parent category.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Position.
+    #[serde(default)]
+    pub position: i32,
+    /// Overwrites.
+    #[serde(default)]
+    pub overwrites: Vec<Overwrite>,
+    /// Whether the category's overwrites apply.
+    #[serde(default)]
+    pub inherit_overwrites: bool,
+    /// Current MLS group (b64u); `None` while it is being created.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// Newest message.
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+    /// DM participants.
+    #[serde(default)]
+    pub recipients: Option<Vec<String>>,
+    /// Owner of a group DM.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Icon.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Creation time (ms).
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// A member (§2.6).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Member {
+    /// Community.
+    pub community_id: String,
+    /// FID.
+    pub fid: String,
+    /// Nickname.
+    #[serde(default)]
+    pub nick: Option<String>,
+    /// Role IDs.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Join time (ms).
+    #[serde(default)]
+    pub joined_at: u64,
+}
+
+/// A ban (§2.6).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Ban {
+    /// Banned actor.
+    pub fid: String,
+    /// Reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Who banned.
+    #[serde(default)]
+    pub banned_by: Option<String>,
+    /// Time (ms).
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// A community with its channels and roles (§5.3).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CommunityView {
+    /// The community.
+    pub community: Community,
+    /// Its channels the caller can view.
+    #[serde(default)]
+    pub channels: Vec<Channel>,
+    /// Its roles.
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    /// The caller's membership.
+    #[serde(default)]
+    pub me: Option<Member>,
+}
+
+/// An invite (§2.7).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Invite {
+    /// The code.
+    pub code: String,
+    /// Community.
+    pub community_id: String,
+    /// Channel opened after joining.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Inviter.
+    #[serde(default)]
+    pub inviter: String,
+    /// Creation time (ms).
+    #[serde(default)]
+    pub created_at: u64,
+    /// Expiry (ms).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// Use limit.
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+    /// Uses so far.
+    #[serde(default)]
+    pub uses: u64,
+}
+
+/// What an invite shows before joining (§5.7).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct InvitePreview {
+    /// The code.
+    pub code: String,
+    /// Host domain.
+    pub host: String,
+    /// The community (id, name, description, icon, member_count).
+    pub community: Value,
+    /// The inviter (fid, display_name).
+    pub inviter: Value,
+    /// Expiry (ms).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+/// The answer to accepting an invite (§5.7).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct JoinedCommunity {
+    /// The community.
+    pub community: Community,
+    /// The new membership.
+    pub member: Member,
+    /// The channel to open.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+}
+
+/// Read state of a channel (§2.10).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ReadState {
+    /// Channel.
+    pub channel_id: String,
+    /// Last read message.
+    #[serde(default)]
+    pub last_read_id: Option<String>,
+    /// Unread mentions.
+    #[serde(default)]
+    pub mention_count: u64,
+}
+
+/// A profile (§2.8).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Profile {
+    /// FID.
+    pub fid: String,
+    /// Display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Avatar image ID.
+    #[serde(default)]
+    pub avatar: Option<String>,
+    /// Automated actor.
+    #[serde(default)]
+    pub bot: bool,
+}
+
+/// A space-list entry (§5.2).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Space {
+    /// `<host>/<id>`.
+    pub key: String,
+    /// Host domain.
+    pub host: String,
+    /// `community` or `dm`.
+    pub kind: String,
+    /// ID.
+    pub id: String,
+    /// Sort position.
+    #[serde(default)]
+    pub position: i64,
+}
+
+/// A presence value (§2.10).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Presence {
+    /// The actor.
+    pub fid: String,
+    /// `online`, `idle`, `dnd` or `offline`.
+    pub status: String,
+}
+
+/// A page of a cursor-paginated list (§5.1).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Paged<T> {
+    /// The items.
+    pub items: Vec<T>,
+    /// The cursor of the next page.
+    #[serde(default)]
+    pub next: Option<Value>,
+}
+
+/// The `ready` dispatch (§6.3.1).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Ready {
+    /// This device's actor.
+    pub fid: String,
+    /// This device's session.
+    pub session_id: String,
+    /// Communities with channels and roles.
+    #[serde(default)]
+    pub communities: Vec<CommunityView>,
+    /// DMs.
+    #[serde(default)]
+    pub dms: Vec<Channel>,
+    /// Read states.
+    #[serde(default)]
+    pub read_states: Vec<ReadState>,
+    /// Online presences.
+    #[serde(default)]
+    pub presences: Vec<Presence>,
+    /// Own profile (provider only).
+    #[serde(default)]
+    pub profile: Option<Profile>,
+}
+
+/// Settings of a new channel.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NewChannel {
+    /// `text` or `category`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Name.
+    pub name: String,
+    /// Topic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+/// Settings of a new role.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NewRole {
+    /// Name.
+    pub name: String,
+    /// Permission bits as a decimal string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
+    /// Colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Show separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hoist: Option<bool>,
+    /// Mentionable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mentionable: Option<bool>,
+}
+
+/// Settings of a new invite.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NewInvite {
+    /// Channel opened after joining.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// Lifetime; `None` keeps the server default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<u64>,
+    /// Use limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u64>,
+}

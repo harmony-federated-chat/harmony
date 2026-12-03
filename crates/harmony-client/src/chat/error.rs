@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Errors of the chat client. API errors carry the code of spec §5.1.
+
+use serde_json::Value;
+
+/// The `code` of an error body (spec §5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChatErrorCode {
+    /// `VALIDATION_FAILED`.
+    ValidationFailed,
+    /// `SIGNATURE_INVALID`.
+    SignatureInvalid,
+    /// `INVALID_COMMIT`.
+    InvalidCommit,
+    /// `LIMIT_REACHED`.
+    LimitReached,
+    /// `UNAUTHORIZED`.
+    Unauthorized,
+    /// `MISSING_PERMISSION`; the bit is in `details.permission`.
+    MissingPermission,
+    /// `BANNED`.
+    Banned,
+    /// `ROLE_HIERARCHY`.
+    RoleHierarchy,
+    /// `NOT_FOUND`.
+    NotFound,
+    /// `STALE_EPOCH`.
+    StaleEpoch,
+    /// `GROUP_PENDING`.
+    GroupPending,
+    /// `COMMIT_CONFLICT`.
+    CommitConflict,
+    /// `NOT_ENTITLED`.
+    NotEntitled,
+    /// `ALREADY_EXISTS`.
+    AlreadyExists,
+    /// `INVITE_INVALID`.
+    InviteInvalid,
+    /// `PAYLOAD_TOO_LARGE`.
+    PayloadTooLarge,
+    /// `CERT_UNVERIFIABLE`.
+    CertUnverifiable,
+    /// `RATE_LIMITED`.
+    RateLimited,
+    /// `UNSUPPORTED`.
+    Unsupported,
+    /// A code this client does not know.
+    Other(String),
+}
+
+impl ChatErrorCode {
+    /// Parses the wire name.
+    #[must_use]
+    pub fn parse(code: &str) -> Self {
+        match code {
+            "VALIDATION_FAILED" => Self::ValidationFailed,
+            "SIGNATURE_INVALID" => Self::SignatureInvalid,
+            "INVALID_COMMIT" => Self::InvalidCommit,
+            "LIMIT_REACHED" => Self::LimitReached,
+            "UNAUTHORIZED" => Self::Unauthorized,
+            "MISSING_PERMISSION" => Self::MissingPermission,
+            "BANNED" => Self::Banned,
+            "ROLE_HIERARCHY" => Self::RoleHierarchy,
+            "NOT_FOUND" => Self::NotFound,
+            "STALE_EPOCH" => Self::StaleEpoch,
+            "GROUP_PENDING" => Self::GroupPending,
+            "COMMIT_CONFLICT" => Self::CommitConflict,
+            "NOT_ENTITLED" => Self::NotEntitled,
+            "ALREADY_EXISTS" => Self::AlreadyExists,
+            "INVITE_INVALID" => Self::InviteInvalid,
+            "PAYLOAD_TOO_LARGE" => Self::PayloadTooLarge,
+            "CERT_UNVERIFIABLE" => Self::CertUnverifiable,
+            "RATE_LIMITED" => Self::RateLimited,
+            "UNSUPPORTED" => Self::Unsupported,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Why a chat operation failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChatError {
+    /// The server answered with an error body (spec §5.1).
+    #[error("{code:?} ({status}): {message}")]
+    Api {
+        /// HTTP status.
+        status: u16,
+        /// The error code.
+        code: ChatErrorCode,
+        /// The human-readable message.
+        message: String,
+        /// The `details` object.
+        details: Value,
+        /// `Retry-After` in seconds, if the server sent it.
+        retry_after: Option<u64>,
+    },
+    /// The server could not be reached.
+    #[error("cannot reach the server: {0}")]
+    Transport(String),
+    /// The server's answer was not what the protocol defines.
+    #[error("unexpected answer: {0}")]
+    Protocol(String),
+    /// The end-to-end encryption engine refused something.
+    #[error("encryption: {0}")]
+    Crypto(String),
+    /// The local key storage failed.
+    #[error("storage: {0}")]
+    Storage(String),
+    /// Something the caller waited for did not happen in time.
+    #[error("timed out: {0}")]
+    Timeout(String),
+    /// The client was closed.
+    #[error("the client is closed")]
+    Closed,
+}
+
+impl ChatError {
+    /// The API error code, if this is an API error.
+    #[must_use]
+    pub fn code(&self) -> Option<&ChatErrorCode> {
+        match self {
+            Self::Api { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Builds an API error from a response status and body.
+    #[must_use]
+    pub fn from_response(status: u16, retry_after: Option<u64>, body: &[u8]) -> Self {
+        let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let error = value.get("error").unwrap_or(&value);
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .map_or_else(|| ChatErrorCode::Other(format!("HTTP_{status}")), ChatErrorCode::parse);
+        let message = error
+            .get("message")
+            .or_else(|| value.get("detail"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let details = error.get("details").cloned().unwrap_or(Value::Null);
+        Self::Api {
+            status,
+            code,
+            message,
+            details,
+            retry_after,
+        }
+    }
+
+    pub(crate) fn crypto(err: impl std::fmt::Display) -> Self {
+        Self::Crypto(err.to_string())
+    }
+
+    pub(crate) fn protocol(what: impl Into<String>) -> Self {
+        Self::Protocol(what.into())
+    }
+}
+
+impl From<reqwest::Error> for ChatError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Transport(err.without_url().to_string())
+    }
+}
+
+impl From<harmony_e2ee::E2eeError> for ChatError {
+    fn from(err: harmony_e2ee::E2eeError) -> Self {
+        Self::Crypto(err.to_string())
+    }
+}
+
+impl From<harmony_e2ee::StorageError> for ChatError {
+    fn from(err: harmony_e2ee::StorageError) -> Self {
+        Self::Storage(err.0)
+    }
+}
+
+/// The result type of the chat client.
+pub type ChatResult<T> = Result<T, ChatError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_error_bodies_become_typed_errors() {
+        let body = br#"{"error":{"code":"MISSING_PERMISSION","message":"no","details":{"permission":"MANAGE_CHANNELS"}}}"#;
+        let err = ChatError::from_response(403, None, body);
+        assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+        let ChatError::Api { details, status, .. } = err else { panic!() };
+        assert_eq!(status, 403);
+        assert_eq!(details["permission"], "MANAGE_CHANNELS");
+    }
+
+    #[test]
+    fn the_servers_problem_documents_parse_too() {
+        let body = br#"{"code":"RATE_LIMITED","detail":"slow down","status":429}"#;
+        let err = ChatError::from_response(429, Some(3), body);
+        let ChatError::Api { code, message, retry_after, .. } = err else { panic!() };
+        assert_eq!((code, message.as_str(), retry_after), (ChatErrorCode::RateLimited, "slow down", Some(3)));
+    }
+
+    #[test]
+    fn unknown_codes_and_bodies_are_kept() {
+        let err = ChatError::from_response(502, None, b"<html>");
+        assert_eq!(err.code(), Some(&ChatErrorCode::Other("HTTP_502".into())));
+        assert_eq!(ChatErrorCode::parse("NEW_THING"), ChatErrorCode::Other("NEW_THING".into()));
+    }
+}

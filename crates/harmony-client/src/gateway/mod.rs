@@ -112,6 +112,7 @@ impl Stream for GatewayEvents {
 pub(crate) enum Command {
     Subscribe(String),
     Unsubscribe(String),
+    Send(harmony_core::gateway::Envelope),
     Close,
 }
 
@@ -150,6 +151,13 @@ impl GatewayClient {
     /// Unsubscribes from a service channel.
     pub fn unsubscribe(&self, service: impl Into<String>) {
         let _ = self.commands.send(Command::Unsubscribe(service.into()));
+    }
+
+    /// Sends a message of an extension namespace (for example a command of a service) on the
+    /// established session. Dropped silently while the client is not connected: send state such
+    /// as presence again after [\`GatewayEvent::Connected\`].
+    pub fn send(&self, envelope: harmony_core::gateway::Envelope) {
+        let _ = self.commands.send(Command::Send(envelope));
     }
 
     /// Closes the connection and stops the client.
