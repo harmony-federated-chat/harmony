@@ -143,7 +143,7 @@ async fn a_bad_csr_is_rejected_before_anything_is_consumed() {
 
     let other_domain: harmony_core::fid::Fid = "alice@other.example".parse().unwrap();
     let mut tampered = csr_pem(&fid, "s1", &new_key());
-    tampered.insert_str(80, "A");
+    tampered.insert(80, 'A');
     for csr in [
         "not a csr".to_owned(),
         tampered,

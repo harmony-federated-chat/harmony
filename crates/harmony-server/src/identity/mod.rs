@@ -164,7 +164,7 @@ impl ServerIdentity {
                 "loaded the home server identity key"
             ),
             KeyOrigin::Env => {
-                tracing::info!("using the home server identity key from HARMONY_SERVER_KEY")
+                tracing::info!("using the home server identity key from HARMONY_SERVER_KEY");
             }
         }
         let repo = ServerCertRepo::new(pool.clone());

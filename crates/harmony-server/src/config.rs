@@ -29,7 +29,7 @@ const DEFAULT_ACTOR_CERT_LIFETIME_DAYS: u64 = 30;
 const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
 /// Core §9.6 recommends a cache TTL of one to twelve hours.
 const MAX_CACHE_TTL_SECS: u64 = 12 * 3600;
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const DAY: Duration = Duration::from_hours(24);
 
 /// A value that must never be printed, such as a database URL with a password.
 #[derive(Clone)]

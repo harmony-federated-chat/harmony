@@ -210,10 +210,7 @@ fn identity_defaults_keep_the_key_in_the_data_dir() {
         Some("/var/lib/harmony/server-key.pem")
     );
     assert!(identity.key.is_none());
-    assert_eq!(
-        identity.actor_cert_lifetime,
-        Duration::from_secs(30 * 86_400)
-    );
+    assert_eq!(identity.actor_cert_lifetime, Duration::from_hours(720));
     assert_eq!(identity.cache_ttl, Duration::from_secs(3600));
     assert!(identity.server_cert_renew_before < identity.server_cert_lifetime);
 
