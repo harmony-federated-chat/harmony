@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 use crate::{
     Config,
+    gateway::GatewayState,
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
@@ -19,16 +20,29 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// The database pool. Handlers reach the database through repositories.
     pub pool: PgPool,
+    /// The gateway: its hub is how features push events to clients.
+    pub gateway: GatewayState,
 }
 
 impl AppState {
     /// Creates the state.
     #[must_use]
     pub fn new(config: Config, pool: PgPool) -> Self {
+        // HOOK(m3-auth): replace with a gateway that validates HSATs and FSATs
+        // (`AppState::with_gateway`). Until then every token is rejected.
+        let gateway = GatewayState::unauthenticated(config.gateway.clone());
         Self {
             config: Arc::new(config),
             pool,
+            gateway,
         }
+    }
+
+    /// Replaces the gateway, for example with one that has a real authenticator.
+    #[must_use]
+    pub fn with_gateway(mut self, gateway: GatewayState) -> Self {
+        self.gateway = gateway;
+        self
     }
 
     /// The `server_meta` repository.

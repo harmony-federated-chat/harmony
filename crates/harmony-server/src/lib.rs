@@ -11,6 +11,7 @@ use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
 pub mod capabilities;
 pub mod config;
 mod error;
+pub mod gateway;
 mod http;
 pub mod repo;
 mod routes;
