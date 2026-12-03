@@ -13,8 +13,24 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fixtures (home-server and actor certificate chains) for tests in other crates.
+test-utils = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 serde_json_canonicalizer = "0.3"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize", "pkcs8", "pem"] }
+rand_core = "0.6"
+x509-cert = { version = "0.2", default-features = false, features = ["std", "pem"] }
+der = { version = "0.7", features = ["std", "alloc", "oid", "pem"] }
+spki = { version = "0.7", features = ["std", "alloc", "pem"] }
+const-oid = { version = "0.9", features = ["db"] }
+sha2 = { version = "0.10", default-features = false }
+zeroize = "1"
+pkcs8 = { version = "0.10", features = ["std", "alloc"] }
+
+[dev-dependencies]
+rand_chacha = "0.3"
