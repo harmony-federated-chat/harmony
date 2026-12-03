@@ -20,13 +20,20 @@ Conformance status against polyproto core v1.0-beta.16.
 | §5.6 Compression | Partial (zstd on HTTP; the section is unfinished in the spec) | `crates/harmony-server/tests/` |
 | §5.7 Capabilities | Partial (route and payload shape are Harmony's own, see spec-notes) | `crates/harmony-server/tests/` |
 | §6.1 OpenID Connect | Partial (IdP client set up automatically: confidential, PKCE; server-side flow not built yet) | `crates/harmony-server/src/idp/` (unit tests), `scripts/smoke.sh` |
-| §6.2 SCIM provisioning | Partial (Pocket ID SCIM provider configured, externalId = sub; SCIM server endpoints not built yet) | `crates/harmony-server/src/idp/` (unit tests) |
+| §4.6 Challenge strings and key trials | Implemented | `crates/harmony-core/src/challenge.rs` (unit tests) |
+| §6.2 SCIM provisioning | Implemented (externalId stored as plain `sub`, see spec-notes) | `crates/harmony-server/tests/scim.rs`, `scripts/smoke.sh` |
+| §6.3.1 Localpart mutability | Partial (SCIM side via `localpart_persist`) | `crates/harmony-server/tests/scim.rs` |
+| §6.5 Account creation | Partial (pending status; activation on first ID-Cert pending) | `crates/harmony-server/tests/scim.rs` |
 | §9.1 Key rotation | Partial (`IdCert::renews` and issuance rules; no HTTP flow yet) | `crates/harmony-core/src/certs/` (unit tests) |
 | §5.3 WebSocket transport | Implemented (server and client) | `crates/harmony-server/tests/gateway.rs` |
 | §6.11 New session visibility | Partial (hub API done; trigger on issuance pending) | `crates/harmony-server/tests/gateway.rs` |
 | §10.1–10.6 Gateway operation | Implemented | `crates/harmony-server/tests/gateway.rs`, `crates/harmony-core/src/gateway/` |
 | §10.7.1–10.7.9 Gateway payloads | Implemented (see spec-notes) | `crates/harmony-core/src/gateway/` (unit tests) |
 | §10.7.10 Continuity mode change | Payload type only | |
+| §9.4 Message signing | Implemented | `crates/harmony-core/src/message/` (unit tests) |
+| §9.5 Message verification and states | Implemented (degradedContinuity represented only) | `crates/harmony-core/src/message/` (unit tests) |
+| §9.6 ID-Cert caching | Partial (verification side; cache/TTL/retry logic pending) | `crates/harmony-core/src/message/` |
+| §9.7.1 Cache validity | Implemented | `crates/harmony-core/src/message/` (unit tests) |
 | §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was

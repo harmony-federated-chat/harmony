@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `harmony-desktop`: iced desktop client shell on mock data behind a `Backend` trait; `make desktop`.
 - Web: chat client shell (communities, channels, DMs, timeline, composer, members, settings,
   invites) on a mock backend; single-page-app mode; dark and light themes.
+- `harmony-core`: challenge strings and key trials (§4.6); message signing, verification and
+  verification states, and cache validity information (§9.4, §9.5, §9.7.1).
+- Server: SCIM 2.0 service provider (Users, Groups, discovery, filters, PATCH, ETag) and the
+  `actors` account model; end-to-end smoke check of the Pocket ID → Harmony SCIM sync.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
