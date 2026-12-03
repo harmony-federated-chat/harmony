@@ -29,6 +29,7 @@ POCKET_ID_PORT=$POCKET_ID_PORT
 POCKET_ID_APP_URL=http://localhost:$POCKET_ID_PORT
 EOT
 
+PODMAN=${PODMAN:-podman}
 compose() { $COMPOSE -p "$PROJECT" --env-file "$envfile" "$@"; }
 
 cleanup() {
@@ -69,6 +70,7 @@ fetch "$base/" | grep -q Harmony
 echo "ok: / serves the web client"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/.well-known/nope")" = 404 ]
 echo "ok: /.well-known/ does not fall back to the web client"
+
 wait_for "pocket-id discovery" "http://localhost:$POCKET_ID_PORT/.well-known/openid-configuration"
 
 # Pocket ID is configured through its API. Harmony does that in the background
@@ -109,6 +111,22 @@ check_pocket_id
 echo "ok: Pocket ID has the Harmony OIDC client, the SCIM provider and the signup settings"
 [ "$(count_log "ADMIN SETUP: open http://localhost:$POCKET_ID_PORT/lc/")" = 1 ]
 echo "ok: the admin setup link was logged"
+
+# The home server's identity: /idcert/server returns a self-signed ID-Cert
+# that parses and verifies, with signed cache validity information (§9.7.1).
+# The postgres image already used by the stack has the openssl tool.
+openssl_in_container() { $PODMAN run --rm -i --entrypoint sh docker.io/library/postgres:17 -ec "$1"; }
+cert_json() { fetch "$base/.p2/core/v1/idcert/server"; }
+cert_serial() { cert_json | json "d['idCert']" | openssl_in_container 'openssl x509 -noout -serial'; }
+cert_json | json "d['idCert']" | openssl_in_container \
+    'cat > /tmp/c.pem; openssl verify -CAfile /tmp/c.pem /tmp/c.pem; openssl x509 -in /tmp/c.pem -noout -subject -issuer -ext keyUsage' \
+    > "$workdir/idcert.out" 2>&1 || { cat "$workdir/idcert.out" >&2; exit 1; }
+grep -q ': OK' "$workdir/idcert.out"
+grep -qi 'dc *= *localhost' "$workdir/idcert.out"
+cert_json | json "d['cacheSignature']" | grep -Eq '^[0-9a-f]{128}$'
+echo "ok: /idcert/server returns a self-signed ID-Cert that openssl verifies, with a cache signature"
+
+serial_before=$(cert_serial)
 
 # SCIM: Pocket ID pushes a user and a group to Harmony, which creates the actor.
 pid_post() { # method, path, json
@@ -156,5 +174,7 @@ wait_for "harmony /readyz after restart" "$base/readyz"
 check_pocket_id
 [ "$(count_log "ADMIN SETUP")" = 1 ]
 echo "ok: a restart changes nothing (one client, one secret, one admin, no second link)"
+[ "$(cert_serial)" = "$serial_before" ]
+echo "ok: the server ID-Cert survives a restart unchanged"
 
 echo "smoke test passed"

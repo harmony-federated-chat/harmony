@@ -17,10 +17,13 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/harmony-core/Cargo.toml crates/harmony-core/
 COPY crates/harmony-client/Cargo.toml crates/harmony-client/
 COPY crates/harmony-wasm/Cargo.toml crates/harmony-wasm/
+COPY crates/harmony-desktop/Cargo.toml crates/harmony-desktop/
 COPY crates/harmony-server/Cargo.toml crates/harmony-server/
 # Build the dependencies first, against empty crates, so this layer is cached
 # until a manifest changes.
 RUN for c in core client wasm; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
+    && mkdir -p crates/harmony-desktop/src \
+    && echo 'fn main() {}' > crates/harmony-desktop/src/main.rs \
     && mkdir -p crates/harmony-server/src \
     && touch crates/harmony-server/src/lib.rs \
     && echo 'fn main() {}' > crates/harmony-server/src/main.rs \
@@ -36,9 +39,14 @@ LABEL org.opencontainers.image.title="Harmony server" \
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin harmony
 COPY --from=server /src/target/release/harmony-server /usr/local/bin/harmony-server
 COPY --from=web /web/build /usr/share/harmony/web
+# State that must survive restarts, such as the home server identity key. Mount
+# a volume here; a new named volume inherits this ownership.
+RUN mkdir -p /var/lib/harmony && chown harmony:harmony /var/lib/harmony && chmod 700 /var/lib/harmony
+VOLUME /var/lib/harmony
 USER harmony
 ENV HARMONY_LISTEN=0.0.0.0:8080 \
-    HARMONY_WEB_DIR=/usr/share/harmony/web
+    HARMONY_WEB_DIR=/usr/share/harmony/web \
+    HARMONY_DATA_DIR=/var/lib/harmony
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD ["harmony-server", "healthcheck"]

@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   verification states, and cache validity information (§9.4, §9.5, §9.7.1).
 - Server: SCIM 2.0 service provider (Users, Groups, discovery, filters, PATCH, ETag) and the
   `actors` account model; end-to-end smoke check of the Pocket ID → Harmony SCIM sync.
+- Server: home-server identity key (file in a data volume, or from env) and self-signed ID-Cert,
+  renewed automatically; `/.p2/core/v1/idcert/{server, actor/{fid}[/{session_id}], generate, renew}`
+  with signed cache validity information (§9.7.1) and point-in-time lookup (§9.7.2);
+  `IssuanceAuthorizer` seam; `NEW_SESSION` on initial issuance.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

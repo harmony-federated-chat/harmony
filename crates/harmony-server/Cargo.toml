@@ -30,6 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 harmony-client = { path = "../harmony-client" }
 tempfile = "3"
 zstd = "0.13"

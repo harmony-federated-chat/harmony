@@ -36,11 +36,16 @@ async fn lists_core_and_its_endpoints() {
             .iter()
             .any(|e| e["method"] == "GET" && e["path"] == "/.p2/core/v1/capabilities")
     );
-    // Stubs (501) and discovery are not capabilities.
+    assert!(
+        endpoints
+            .iter()
+            .any(|e| e["method"] == "GET" && e["path"] == "/.p2/core/v1/idcert/server")
+    );
+    // Discovery is not an API endpoint.
     assert!(
         !endpoints
             .iter()
-            .any(|e| e["path"] == "/.p2/core/v1/idcert/server")
+            .any(|e| e["path"].as_str().unwrap().contains("well-known"))
     );
 }
 
