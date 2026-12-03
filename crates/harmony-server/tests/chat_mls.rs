@@ -95,7 +95,8 @@ async fn groups_need_a_lease_and_only_one_per_scope() {
     let (alice, bob) = (w.user(), w.user());
     let view = w.community(&alice, "Club").await;
     let lease = w.group_lease(&alice).unwrap();
-    let body = json!({ "group_id": b64u(&[3u8; 16]), "lease_id": lease, "group_info": blob("gi") });
+    let group_id = b64u(&rand::random::<[u8; 16]>());
+    let body = json!({ "group_id": group_id, "lease_id": lease, "group_info": blob("gi") });
     let (status, resp) = w.post(&bob, "/mls/groups", body.clone()).await;
     assert_eq!((status, code(&resp)), (StatusCode::CONFLICT, "NOT_ENTITLED"), "someone else's lease");
     let (status, resp) = w.post(&alice, "/mls/groups", json!({ "group_id": "short", "lease_id": lease, "group_info": blob("gi") })).await;

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
     routing::{get, post},
@@ -35,7 +35,7 @@ const UNATTACHED_MS: i64 = 24 * 3_600_000;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/channels/{cid}/attachments", post(create))
-        .route("/attachments/{id}/content", get(download).put(upload))
+        .route("/attachments/{id}/content", get(download).put(upload).layer(DefaultBodyLimit::disable()))
 }
 
 fn file_path(state: &ChatState, id: &str) -> PathBuf {

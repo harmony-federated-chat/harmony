@@ -343,3 +343,16 @@ async fn attachments_upload_download_and_limits() {
     assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"));
     let _: Value = body;
 }
+
+#[tokio::test]
+async fn large_attachments_pass_the_global_body_limit() {
+    let w = world!(|c| c.max_attachment_bytes = 3 * 1024 * 1024);
+    let alice = w.user();
+    let (_, general, _) = setup(&w, &alice).await;
+    let blob = vec![5u8; 2 * 1024 * 1024];
+    let hash = b64u(&Sha256::digest(&blob));
+    let (_, slot) = w.post(&alice, &format!("/channels/{general}/attachments"), json!({ "size": blob.len(), "sha256": hash })).await;
+    let url = format!("/attachments/{}/content", slot["id"].as_str().unwrap());
+    let (status, _, _) = w.raw(Some(&alice), "PUT", &url, Some("application/octet-stream"), blob, &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the default limit is 1 MiB");
+}

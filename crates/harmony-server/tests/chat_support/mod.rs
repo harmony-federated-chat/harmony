@@ -309,6 +309,11 @@ impl World {
         req.signature = harmony_server::chat::b64u(&u.key.sign(&tbs).to_bytes());
     }
 
+    pub fn sign_with(&self, key: &SigningKey, channel_id: &str, req: &mut EnvelopeRequest) {
+        let tbs = outer_tbs(req, channel_id);
+        req.signature = harmony_server::chat::b64u(&key.sign(&tbs).to_bytes());
+    }
+
     pub async fn send_envelope(&self, u: &User, channel_id: &str, req: &EnvelopeRequest) -> (StatusCode, Value) {
         self.post(u, &format!("/channels/{channel_id}/messages"), serde_json::to_value(req).unwrap()).await
     }
