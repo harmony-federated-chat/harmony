@@ -124,6 +124,12 @@ impl ChatError {
         self.code
     }
 
+    /// The client-visible message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     /// Adds a `details` entry.
     #[must_use]
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
@@ -186,6 +192,12 @@ impl ChatError {
     #[must_use]
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(ChatCode::Unsupported, message)
+    }
+}
+
+impl std::fmt::Display for ChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
 }
 

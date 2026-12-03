@@ -32,7 +32,7 @@ use axum::{
 use crate::capabilities::{CORE_BASE_PATH, Capabilities, Endpoint};
 
 pub use auth::{
-    AuthError, BoxFuture, RejectAll, ServicePolicy, SessionAuthenticator, SessionKey,
+    AuthError, BoxFuture, Handled, RejectAll, ServiceHooks, ServicePolicy, SessionAuthenticator, SessionKey,
     StaticServices,
 };
 pub use hub::{GatewayHub, service_event};
@@ -84,6 +84,7 @@ struct StateInner {
     hub: GatewayHub,
     authenticator: Arc<dyn SessionAuthenticator>,
     policy: Arc<dyn ServicePolicy>,
+    hooks: std::sync::RwLock<Option<Arc<dyn ServiceHooks>>>,
     sweeper_started: AtomicBool,
 }
 
@@ -126,6 +127,7 @@ impl GatewayState {
                 hub,
                 authenticator,
                 policy,
+                hooks: std::sync::RwLock::new(None),
                 sweeper_started: AtomicBool::new(false),
             }),
         }
@@ -146,6 +148,24 @@ impl GatewayState {
     #[must_use]
     pub fn hub(&self) -> &GatewayHub {
         &self.inner.hub
+    }
+
+    /// Installs the hooks of the extension that owns the service channel. A later call
+    /// replaces the earlier hooks.
+    pub fn set_hooks(&self, hooks: Arc<dyn ServiceHooks>) {
+        *self
+            .inner
+            .hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hooks);
+    }
+
+    pub(crate) fn hooks(&self) -> Option<Arc<dyn ServiceHooks>> {
+        self.inner
+            .hooks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn config(&self) -> &GatewayConfig {

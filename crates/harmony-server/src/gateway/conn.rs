@@ -12,7 +12,7 @@ use harmony_core::gateway::{
 use tokio::time::{Instant, sleep_until};
 
 use super::GatewayState;
-use super::auth::{AuthError, SessionKey};
+use super::auth::{AuthError, Handled, SessionKey};
 use super::hub::{Attached, Command};
 use super::timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
 
@@ -76,6 +76,9 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
             .hub()
             .detach(&attached.key, attached.attachment)
             .await;
+        if let Some(hooks) = conn.state.hooks() {
+            hooks.disconnected(&attached.key).await;
+        }
     }
 }
 
@@ -223,6 +226,10 @@ impl Connection {
                         tracing::debug!(fid = %key.fid, session = %key.session, after = resume.s, "gateway resume");
                         self.attached = Some(attached);
                         self.heartbeat.beat(Instant::now());
+                        if let Some(hooks) = self.state.hooks() {
+                            let services = hub.subscriptions_of(&key).await;
+                            hooks.resumed(&key, &services).await;
+                        }
                     }
                     Err(_) => {
                         return Some(Outcome::Close(
@@ -251,14 +258,21 @@ impl Connection {
                 // TODO(m3-certs): verify the signature, record the
                 // invalidation and fan it out to the actor's other sessions.
             }
-            ClientPayload::Extension(_) => {
-                if self.attached.is_none() {
+            ClientPayload::Extension(envelope) => {
+                let Some(key) = self.attached.as_ref().map(|a| a.key.clone()) else {
                     return Some(Outcome::Close(
                         CloseCode::NotAuthenticated,
                         "not authenticated",
                     ));
+                };
+                if let Some(hooks) = self.state.hooks()
+                    && let Handled::Yes(reply) = hooks.command(&key, &envelope).await
+                {
+                    if let Some(reply) = reply {
+                        hub.publish_to_session(&key, reply).await;
+                    }
+                    return None;
                 }
-                // No extension handles client messages yet.
                 return Some(Outcome::Close(
                     CloseCode::UnknownOpcode,
                     "unknown namespace",
@@ -299,6 +313,8 @@ impl Connection {
                 ChannelAction::Unsubscribe => hub.unsubscribe(key, &request.service).await,
             }
         }
+        let accepted = verdict.is_ok();
+        let (action, service) = (request.action, request.service.clone());
         let ack = ServerPayload::ServiceChannelAck(ServiceChannelAck {
             action: request.action,
             service: request.service,
@@ -307,5 +323,11 @@ impl Connection {
         })
         .to_envelope(None);
         hub.publish_to_session(key, ack).await;
+        if accepted && let Some(hooks) = self.state.hooks() {
+            match action {
+                ChannelAction::Subscribe => hooks.subscribed(key, &service).await,
+                ChannelAction::Unsubscribe => hooks.unsubscribed(key, &service).await,
+            }
+        }
     }
 }

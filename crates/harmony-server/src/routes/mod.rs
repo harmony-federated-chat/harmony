@@ -44,10 +44,12 @@ pub fn router(state: AppState) -> Router {
         state.pool.clone(),
         std::sync::Arc::clone(&state.auth),
     ));
-    extensions.push(crate::chat::extension(
+    let (chat, handle) = crate::chat::extension_with_handle(
         &state,
         crate::chat::ChatServices::new(&state).with_auth(hsat),
-    ));
+    );
+    handle.install(&state.gateway);
+    extensions.push(chat);
     router_with(state, extensions)
 }
 
