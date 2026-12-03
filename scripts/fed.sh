@@ -60,9 +60,12 @@ make_ca() {
     chmod 644 "$FED_DIR"/*.pem
 }
 
+# Secrets are made once. The settings are written on every run into the env file the compose
+# command reads: with `distrobox-host-exec` the environment of this script does not reach it.
 make_env() {
-    [ -f "$FED_DIR/env" ] && return
-    cat > "$FED_DIR/env" <<EOT
+    mkdir -p "$FED_DIR"
+    if [ ! -f "$FED_DIR/secrets.env" ]; then
+        cat > "$FED_DIR/secrets.env" <<EOT
 POSTGRES_PASSWORD_A=$(openssl rand -hex 24)
 POSTGRES_PASSWORD_B=$(openssl rand -hex 24)
 POCKET_ID_ENCRYPTION_KEY_A=$(openssl rand -base64 32)
@@ -71,6 +74,15 @@ POCKET_ID_API_KEY_A=$(openssl rand -hex 32)
 POCKET_ID_API_KEY_B=$(openssl rand -hex 32)
 ADMIN_EMAIL=${ADMIN_EMAIL:-admin@example.org}
 EOT
+        chmod 600 "$FED_DIR/secrets.env"
+    fi
+    {
+        cat "$FED_DIR/secrets.env"
+        for v in FED_DIR FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS \
+            FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B; do
+            echo "$v=${!v}"
+        done
+    } > "$FED_DIR/env"
     chmod 600 "$FED_DIR/env"
 }
 
@@ -88,18 +100,24 @@ Setup links for the administrators:  scripts/fed.sh logs | grep 'ADMIN SETUP'
 EOT
         ;;
     down)
-        [ -f "$FED_DIR/env" ] || { echo "nothing to stop ($FED_DIR/env missing)"; exit 0; }
+        [ -f "$FED_DIR/secrets.env" ] || { echo "nothing to stop ($FED_DIR/secrets.env missing)"; exit 0; }
+        make_env
         compose down --remove-orphans
         ;;
     destroy)
-        [ -f "$FED_DIR/env" ] && compose down -v --remove-orphans || true
+        if [ -f "$FED_DIR/secrets.env" ]; then
+            make_env
+            compose down -v --remove-orphans || true
+        fi
         rm -rf "$FED_DIR"
         ;;
     status)
+        make_env
         compose ps
         ;;
     logs)
         shift
+        make_env
         compose logs "$@"
         ;;
     env)
@@ -109,6 +127,7 @@ EOT
         ;;
     compose)
         shift
+        make_env
         compose "$@"
         ;;
     *)
