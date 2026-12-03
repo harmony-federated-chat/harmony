@@ -4,74 +4,30 @@
 //! Harmony home server.
 
 pub mod db;
+pub mod idp;
 
-use std::path::Path;
-
-use axum::{
-    Router,
-    body::Body,
-    extract::{Request, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use sqlx::PgPool;
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
-use tower::ServiceExt;
-use tower_http::services::{ServeDir, ServeFile};
 
-/// Paths owned by the protocol. They never fall back to the web client, so an
-/// unknown protocol route is a real 404 and not an HTML page.
-const RESERVED_PREFIXES: [&str; 2] = ["/.p2/", "/.well-known/"];
+pub mod capabilities;
+pub mod config;
+mod error;
+pub mod gateway;
+mod http;
+pub mod repo;
+mod routes;
+mod state;
+pub mod telemetry;
+
+pub use capabilities::{Capability, Endpoint, Extension};
+pub use config::{Config, ConfigError, LogFormat};
+pub use error::{ApiError, ApiJson, ErrorCode, FieldError};
+pub use routes::{builtin_extensions, router, router_with};
+pub use state::AppState;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-/// Builds the HTTP router. When `web_dir` is given, the static web client in
-/// it is served for every path no other route handles, with a single-page-app
-/// fallback to `index.html`.
-pub fn router(pool: PgPool, web_dir: Option<&Path>) -> Router {
-    let router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .with_state(pool);
-    match web_dir {
-        Some(dir) => {
-            let serve = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
-            router.fallback(move |request: Request| web_fallback(serve, request))
-        }
-        None => router,
-    }
-}
-
-async fn web_fallback(serve: ServeDir<ServeFile>, request: Request) -> Response {
-    let path = request.uri().path();
-    if RESERVED_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    match serve.oneshot(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(never) => match never {},
-    }
-}
-
-/// Liveness: the process is up and serving.
-async fn healthz() -> &'static str {
-    "ok"
-}
-
-/// Readiness: the database answers.
-async fn readyz(State(pool): State<PgPool>) -> Response {
-    match sqlx::query("SELECT 1").execute(&pool).await {
-        Ok(_) => "ready".into_response(),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response(),
-    }
 }
 
 /// Performs a plain HTTP `GET /healthz` against the local server listening on

@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Route layout.
+//!
+//! - `/healthz`, `/readyz`: operations.
+//! - `/.well-known/`: discovery (§5.2), see [`discovery`].
+//! - `/.p2/core/v1/`: core routes, see [`core`].
+//! - `/.p2/<extension>/...`: extensions, mounted from [`builtin_extensions`].
+//! - everything else: the static web client, see [`web`].
+//!
+//! `/.p2/` and `/.well-known/` never fall back to the web client.
+
+mod core;
+mod discovery;
+mod health;
+mod web;
+
+use std::sync::Arc;
+
+use axum::{Extension as AxumExtension, Router, routing::get};
+
+use crate::{
+    AppState,
+    capabilities::{CORE_BASE_PATH, Capabilities, Extension},
+    gateway, http,
+};
+
+/// The extensions this server ships. Later milestones add theirs here.
+#[must_use]
+pub fn builtin_extensions() -> Vec<Extension> {
+    Vec::new()
+}
+
+/// Builds the HTTP router with the built-in extensions.
+pub fn router(state: AppState) -> Router {
+    router_with(state, builtin_extensions())
+}
+
+/// Builds the HTTP router with an explicit list of extensions.
+pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
+    let mut capabilities = Capabilities::default();
+    core::register(&mut capabilities);
+    gateway::register(&mut capabilities);
+
+    let mut app = Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route(
+            "/.well-known/polyproto-core",
+            get(discovery::polyproto_core),
+        )
+        .nest(CORE_BASE_PATH, core::routes())
+        // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
+        .merge(gateway::gateway_router(state.gateway.clone()));
+    for extension in extensions {
+        capabilities.register_capability(extension.capability);
+        for endpoint in extension.endpoints {
+            capabilities.register_endpoint(endpoint);
+        }
+        app = app.nest(&extension.base_path, extension.router);
+    }
+
+    let config = Arc::clone(&state.config);
+    let web = web::service(&config.web_dir);
+    let app = app
+        .fallback(move |request| web::fallback(web.clone(), request))
+        .layer(AxumExtension(Arc::new(capabilities)))
+        .with_state(state);
+    http::apply(app, &config)
+}

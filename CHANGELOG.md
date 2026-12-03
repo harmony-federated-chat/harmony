@@ -17,3 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   serving with single-page-app fallback, and a `healthcheck` subcommand.
 - Server `Containerfile`, `compose.yaml` (server, PostgreSQL, Pocket ID),
   `.env.example` and an end-to-end `make smoke` test.
+- `harmony-core`: federation IDs (`fid`, §3.1), session IDs (`session_id`, §3.2),
+  polyproto Distinguished Names (`dn`, §3.3), extension namespaces (`namespace`,
+  §3.5) and RFC 8785 JSON canonicalization with verification (`canonical_json`, §4.5).
+- `docs/spec-notes.md`: ambiguities in the specification and how they are read.
+- Server: typed configuration (env and TOML), structured logging with request IDs,
+  problem+json error model, extension route layout, `/.well-known/polyproto-core`,
+  capabilities registry and endpoint, zstd compression, body limit and timeout.
+- `harmony-core`: Ed25519 identity keys (`keys`: generation from a caller RNG, PKCS#8/SPKI,
+  strict verification), ID-CSR and ID-Cert (`certs`: issue, strict decode, chain verification,
+  §4.1–4.4), `test-utils` fixtures and golden DER/PEM vectors.
+- Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
+- Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
+  invite-only signups, email login codes, first-admin setup link).
+- Compose: new required `POCKET_ID_API_KEY`; harmony waits for a healthy Pocket ID;
+  `HARMONY_OIDC_DISCOVERY_URL` is wired. New options `HARMONY_POCKET_ID_URL`,
+  `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.

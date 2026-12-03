@@ -4,3 +4,25 @@ Conformance status against polyproto core v1.0-beta.16.
 
 | Spec section | Status | Tests |
 |---|---|---|
+| §3.1 Federation IDs | Implemented | `crates/harmony-core/src/fid.rs` (unit tests) |
+| §3.2 Session IDs | Implemented (uniqueness/reuse rules are server state, not enforced by the type) | `crates/harmony-core/src/session_id.rs` (unit tests) |
+| §3.3 polyproto Distinguished Names | Implemented | `crates/harmony-core/src/dn/tests.rs` |
+| §3.4 Persona identifiers | Not started | |
+| §3.5 Extension namespaces | Implemented (collision with endorsed extensions is a registry concern, not checked) | `crates/harmony-core/src/namespace/tests.rs` |
+| §4.1 ID-Certs and ID-CSRs | Implemented | `crates/harmony-core/src/certs/` (unit tests), `tests/fixtures/` |
+| §4.2 Cryptographic specification | Implemented (Ed25519 only) | `crates/harmony-core/src/keys.rs` (unit tests) |
+| §4.3 ID-CSR and ID-Cert structure | Implemented (unique serials and session IDs are server state) | `crates/harmony-core/src/certs/` (unit tests) |
+| §4.4 X.509 extensions and constraints | Implemented | `crates/harmony-core/src/certs/` (unit tests) |
+| §4.5 JSON and canonicalization | Implemented (RFC 8785 JCS, I-JSON checks, canonical-form verification) | `crates/harmony-core/src/canonical_json.rs` (unit tests, RFC 8785 vectors) |
+| §5.2 Well-known discovery | Partial (server ID-Cert route returns 501 until server keys exist) | `crates/harmony-server/tests/` |
+| §5.4 HTTP | Implemented (HTTP/1.1 and h2c) | `crates/harmony-server/tests/` |
+| §5.5 IP | Implemented (IPv4 and IPv6 listen addresses) | `crates/harmony-server/src/config.rs` (unit tests) |
+| §5.6 Compression | Partial (zstd on HTTP; the section is unfinished in the spec) | `crates/harmony-server/tests/` |
+| §5.7 Capabilities | Partial (route and payload shape are Harmony's own, see spec-notes) | `crates/harmony-server/tests/` |
+| §6.1 OpenID Connect | Partial (IdP client set up automatically: confidential, PKCE; server-side flow not built yet) | `crates/harmony-server/src/idp/` (unit tests), `scripts/smoke.sh` |
+| §6.2 SCIM provisioning | Partial (Pocket ID SCIM provider configured, externalId = sub; SCIM server endpoints not built yet) | `crates/harmony-server/src/idp/` (unit tests) |
+| §9.1 Key rotation | Partial (`IdCert::renews` and issuance rules; no HTTP flow yet) | `crates/harmony-core/src/certs/` (unit tests) |
+| §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
+
+Places where the specification is ambiguous and the stricter reading was
+implemented are listed in [spec-notes.md](spec-notes.md).

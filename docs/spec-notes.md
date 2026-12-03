@@ -1,0 +1,245 @@
+<!--
+SPDX-FileCopyrightText: 2026 Harmony contributors
+SPDX-License-Identifier: Apache-2.0 OR MIT
+-->
+
+# Specification notes
+
+Ambiguities or inconsistencies in polyproto core v1.0-beta.16, and how Harmony
+reads them. Where the text allows several readings, the stricter one is used.
+
+## §3.1 Federation IDs
+
+- **Regular expression is a hint.** The spec says it "can be used to validate"
+  FIDs and that matching "does not guarantee that the ID is valid". The regex is
+  also not anchored at the start (`\b`). Harmony matches the whole string and
+  additionally enforces DNS label rules: labels of 1 to 63 characters that do not
+  start or end with `-`, a domain of at most 253 characters, and a port of 1 to
+  65535 (the regex admits `:99999` and `:0`).
+- **Case-insensitive.** Input may use upper case; it is normalised to lowercase
+  on parsing so that equality and the text form are canonical.
+
+## §3.2 Session IDs
+
+- The sentence "Session IDs are 1-32 characters long and." is cut off. Harmony
+  reads it as 1 to 32 characters, each any `IA5String` character (U+0000 to
+  U+007F, control characters included).
+
+## §3.3 polyproto Distinguished Names
+
+- **Contradiction on `dc`.** A pDN "MUST have at least one `dc`", but if a server
+  has no domain names "the `dc` field SHOULD be omitted". Harmony requires at
+  least one `dc` always.
+- **`dc` and the FID.** The spec says `dc` carries the domain under which the
+  home server can be reached and that `UID` is the full FID, but does not say the
+  two must agree. Harmony requires, for actor pDNs, that the `dc` labels equal the
+  labels of the `UID`'s domain (port excluded), in the same order as written in
+  the DN string.
+- **Order of RDNs.** Not specified. Harmony writes `cn`, `UID`,
+  `uniqueIdentifier`, other attributes, then `dc`, most specific domain label
+  first (RFC 4514 order), and accepts any order when parsing.
+- **OIDs.** A commented-out passage claims `UID` and `uniqueIdentifier` share one
+  OID. Harmony identifies the attributes by name (`cn`, `UID`,
+  `uniqueIdentifier`, `dc`, case-insensitive) in the string form; the OID mapping
+  is a certificate-level concern for a later milestone.
+- **Partial actor attributes.** A pDN with some but not all of `cn`, `UID` and
+  `uniqueIdentifier` is rejected: it is neither a valid actor nor a valid home
+  server pDN.
+- The text form uses RFC 4514 syntax. Multi-valued RDNs, quoted values and
+  `#`-hex values are rejected; unescaped leading and trailing spaces too.
+
+## §3.5 Extension Namespaces
+
+- **Scheme detection.** "When no scheme is given, HTTPS MUST be assumed" does not
+  say how to tell `example.com:8443/x` (host and port) from `scheme:rest`.
+  Harmony treats `prefix:` followed only by digits (and then end, `/`, `?` or
+  `#`) as host and port. A genuine URI such as `tel:5551234` is therefore read as
+  host `tel`, port 5551234 and rejected as an invalid port; write
+  `tel:+5551234`.
+- Scheme and host are lowercased (RFC 3986 §6.2.2.1); the rest is kept as given.
+  `http` and `https` URIs must have an authority.
+
+## §4.5 JSON and Canonicalization
+
+- RFC 8785 requires I-JSON input (§3.1: no duplicate member names). Harmony
+  rejects duplicates and integers beyond ±2^53, instead of letting a parser
+  silently pick one value or round.
+- "If the serialization of a received JSON payload does not match its JCS-canonical
+  form byte-for-byte" is implemented as `canonical_json::verify`, which parses
+  the payload strictly, canonicalizes it and compares bytes.
+
+## §4.1 to §4.4 ID-CSRs and ID-Certs
+
+- **Issuer of an actor certificate.** §4.3 says the issuer Name "MUST be an actor
+  `pDN` if the ID-Cert is for an actor". An actor cannot sign certificates, and
+  the next paragraph requires issuer and subject `dc` to be equal, which only
+  makes sense for a home server issuer. Harmony reads it as: the issuer is the
+  pDN of the home server (the subject of its certificate), and must be a home
+  server pDN. Home server certificates are self-signed (§9 `cert` field "is
+  self-signed"), so their issuer equals their subject.
+- **"Subject Unique Identifier".** §4.3 maps the session ID to the X.509 "Subject
+  Unique Identifier", a BIT STRING field that RFC 5280 §4.1.2.8 tells CAs not to
+  generate. Harmony carries the session ID as the `uniqueIdentifier` attribute
+  (OID 0.9.2342.19200300.100.1.44, `IA5String`) of the subject DN, as §3.3 says,
+  and rejects certificates that use the X.509 unique ID fields. `UID` is
+  0.9.2342.19200300.100.1.1 (`UTF8String`), `dc` 0.9.2342.19200300.100.1.25
+  (`IA5String`), `cn` 2.5.4.3 (`UTF8String`). DER lists the RDNs most
+  significant first (`dc=com`, `dc=example`, ..., `uniqueIdentifier`, `UID`,
+  `cn`), one attribute per RDN; multi-valued RDNs and repeated attributes are
+  rejected.
+- **Additional pDN attributes** ("MAY have other attributes", and elsewhere "MUST
+  be non-critical X.509 extensions", which contradicts attributes living in the
+  DN). Harmony accepts extra DN attributes with a numeric OID or one of `c`, `l`,
+  `st`, `o`, `ou`, encoded as `UTF8String`, and ignores unknown non-critical
+  extensions. Unknown critical extensions are rejected (RFC 5280 §4.2).
+- **ID-CSR layout.** "A list of X.509 capabilities which the entity requests":
+  Harmony puts `basicConstraints` and `keyUsage` (critical) into a PKCS #9
+  `extensionRequest` attribute. The CSR version is PKCS #10 v1 (0), since "X.509
+  version v3" cannot apply to a PKCS #10 request. Other request attributes are
+  rejected. §14.1 mentions an expiry date "if set" in a CSR, but PKCS #10 has no
+  such field; Harmony takes validity from the issuing server and checks it is
+  inside the issuer's period (§4.3, §14.1).
+- **§4.4 keyUsage required.** Actors "MUST have the `digitalSignature` OR
+  `contentCommitment` flag" and home servers "MUST have `keyCertSign`", so
+  `keyUsage` is required in both. For actors `basicConstraints` may be omitted
+  ("`CA` false or omitted"); if present with `cA` false it must have no path
+  length. Home servers also get `digitalSignature` in issued certificates (they
+  sign key-trial and other objects); only `keyCertSign` is required on receipt.
+  Harmony requires the home server path length to be exactly 0, present.
+- **Extra extensions.** Issued certificates carry `subjectKeyIdentifier` and (for
+  actors) `authorityKeyIdentifier`, non-critical, key id = leftmost 160 bits of
+  SHA-256 of the key (RFC 7093). Receivers require them to match when both are
+  present, and do not require them.
+- **Validity.** The home server certificate defines the window: an actor
+  certificate may not start before nor end after it (§4.3), checked at issuance
+  and on `verify`. The 60 day lifetime in §9.1 is a SHOULD and not enforced.
+  Times before 2050 are `UTCTime`, later ones `GeneralizedTime` (RFC 5280
+  §4.1.2.5); other encodings are rejected.
+- **Serial numbers** "MUST be unique across all certificates issued by a home
+  server" is server state; `Serial` only enforces RFC 5280 (positive, DER INTEGER
+  of at most 20 octets). §9.1 same-key renewal requires the same session ID and
+  key; `IdCert::renews` also requires a different serial.
+- **Strict encoding.** CSRs and certificates must be canonical DER (re-encoding
+  must reproduce the input), PEM must hold exactly one object, and Ed25519
+  algorithm identifiers must have absent parameters (RFC 8410 §3). Signatures are
+  verified with Ed25519 strict verification.
+
+## HTTP error format (§5)
+
+Core defines no error body for HTTP responses (the gateway has close codes and
+an `error` string, §10, but HTTP does not). The API documentation is the only
+place it could live. Harmony uses RFC 9457 `application/problem+json` for every
+error on `/.p2/` and `/.well-known/`:
+
+```json
+{
+  "type": "urn:harmony:error:not_found",
+  "title": "Not Found",
+  "status": 404,
+  "code": "not_found",
+  "detail": "no such route",
+  "errors": [{ "field": "name", "message": "must not be empty" }]
+}
+```
+
+`code` is the machine-readable error code (a snake case enum, see
+`ErrorCode`), `detail` and `errors` are optional. Internals such as SQL errors
+are logged and never sent. If the API documentation later defines a format,
+`ApiError` is the one place to change.
+
+## Capabilities (§5.7)
+
+The spec defers the payload to the API documentation and the route is not in
+core.md. Harmony serves `GET /.p2/core/v1/capabilities` with
+
+```json
+{
+  "capabilities": [{ "namespace": "urn:oid:1.3.6.1.4.1.61536.1.1", "versions": ["1.0-beta.16"] }],
+  "endpoints": [{ "method": "GET", "path": "/.p2/core/v1/capabilities" }]
+}
+```
+
+The two lists correspond to the two bullets in §5.7 (capabilities formatted per
+§3.5, supported API endpoints). Versions use the spec's number without the
+leading `v`.
+
+## `.well-known` (§5.2)
+
+- The example gives `"api": "[actual domain name]/.p2/core/"` without a scheme
+  and without `v1`, while the base path in the header table is `/.p2/core/v1/`
+  and §3.5 says HTTPS is assumed when a scheme is missing. Harmony writes the
+  value as in the example: `host[:port]/.p2/core/`, taken from
+  `HARMONY_PUBLIC_URL`. A plain-HTTP development server therefore cannot be
+  described, because the scheme is lost.
+- The server certificate is fetched from `[actual domain name]/.p2/core/idcert/server`
+  in §5.2 point 5, but the other routes sit under `/.p2/core/v1/`. Harmony
+  mounts the stub at `/.p2/core/v1/idcert/server` and answers 501 until server
+  keys exist.
+- `oidc_discovery` is REQUIRED but the spec does not say what a server without
+  an identity provider does. Harmony answers 503 `not_configured` rather than
+  inventing a value.
+- The document is served with `Access-Control-Allow-Origin: *`, because
+  browser clients read it cross-origin. The spec does not mention CORS.
+
+## Compression (§5.6)
+
+The section is an unfinished TODO. Harmony implements its TL;DR: zstd is
+offered on the HTTP API, uncompressed stays available, and request bodies may
+be zstd compressed. Recommended zstd levels are only relevant for the gateway,
+which is not built yet; HTTP responses use the library default level.
+
+## §5.3 and §10 Gateway
+
+- **No endpoint path.** Neither §5.3 nor §10 says where the WebSocket is served.
+  Harmony serves it at `/.p2/core/v1/gateway`, under the core base path, and lists
+  it in the capabilities response. The reference OpenAPI also puts `/gateway`
+  under core.
+- **Encoding.** §5.3 names no encoding. Harmony uses one JSON envelope per
+  WebSocket text frame; binary frames are answered with close code 4002.
+- **Sequence numbers.** §10.7.1.3 says the counter "starts at 0 for the first
+  event sent by the server" and "increases by one for every gateway message",
+  and §10.1 says every connection has its own counter, yet resuming (§10.5)
+  needs numbers that continue across connections. Harmony reads it so: Hello
+  is always sent with `s: 0` and is not part of the session sequence. The
+  session's counter starts at 1 (Identify ACK) and continues across resumed
+  connections. Hello, Heartbeat ACK and Heartbeat Request are control messages:
+  they carry no `s` (Hello excepted), are never buffered or replayed, so
+  clients must not treat missing numbers on them as a gap.
+- **Heartbeat ACK and request examples.** The ACK example has `s: 1`, yet a
+  separate counter value per ACK would make the replay buffer contain
+  acknowledgements; Harmony omits `s`. The heartbeat request example uses
+  `op: 7` (the ACK opcode); opcode 11 from the table is used.
+- **Identify ACK echoes the token.** The example payload of opcode 12 is the
+  token. Harmony follows it, though the value tells the client nothing.
+- **Resumed payload.** The example JSON is malformed. Harmony sends opcode 10 with
+  `d` as an array of envelopes, each keeping its original `s`. Resumed has no
+  `s` itself. After it, new events continue with the next number.
+- **Close code for unresumable requests.** §10.5 says "ex.: 4010". Harmony uses
+  4010 for every refused resume: unknown session, expired window, events
+  evicted from the buffer, or a sequence number the server never sent.
+- **Heartbeat acknowledges events.** §10.2 and §10.4 say heartbeat sequence
+  numbers "form an application-layer acknowledgement". Harmony drops buffered
+  events up to the heartbeat's number. A number above the last sent or below a
+  number already acknowledged is invalid (4007).
+- **Identify timeout.** Not specified. A connection that has not identified
+  within `identify_timeout` is closed with 4009. Heartbeats are accepted
+  before identifying (§5.3 shows them first).
+- **Client heartbeat before any event.** `d` is `null`; with a number before
+  identifying the server answers 4007.
+- **Actor certificate invalidation (opcode 4).** The example quotes `serial` and
+  `invalidSince` as strings although the table says `uint64`. Harmony accepts
+  both and sends numbers. A client-sent invalidation is accepted but not
+  processed yet.
+- **Disconnected sessions.** The two-minute resume window (§10.4) starts when the
+  connection ends. A clean close by the client (1000) does not end the session:
+  it stays resumable until the window passes.
+- **New Session (§6.11).** The event is dispatched when a session is created
+  (`GatewayHub::announce_new_session`), not on connect. The spec also requires
+  that clients "re-establishing connections MUST be updated on any new
+  sessions generated during their absence": that works through the replay
+  buffer within the resume window. After a fresh identify, the client has to
+  learn about missed sessions from the sessions API, which does not exist yet.
+- **Namespaces `n`.** `core` is a bare string and not a URI, so it cannot be a
+  `Namespace` value (which would normalise it to `https://core`).
+  Extension messages sent by clients are not handled yet and close the
+  connection with 4001.
