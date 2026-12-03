@@ -161,14 +161,13 @@ fn normalise_authority(authority: &str) -> Result<String, NamespaceError> {
     if !host.starts_with('[') && host.contains(['[', ']', ':', '@']) {
         return Err(NamespaceError::InvalidHost);
     }
-    if let Some(p) = port {
-        if p.is_empty()
+    if let Some(p) = port
+        && (p.is_empty()
             || p.len() > 5
             || !p.bytes().all(|b| b.is_ascii_digit())
-            || p.parse::<u16>().is_err()
-        {
-            return Err(NamespaceError::InvalidPort);
-        }
+            || p.parse::<u16>().is_err())
+    {
+        return Err(NamespaceError::InvalidPort);
     }
     let mut out = String::new();
     if let Some(u) = userinfo {

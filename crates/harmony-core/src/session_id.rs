@@ -4,7 +4,7 @@
 //! Session IDs (core §3.2).
 //!
 //! A session ID is an ASN.1 `IA5String` of 1 to 32 characters, chosen by the
-//! actor requesting an ID-Cert. IA5String is the 7-bit ASCII repertoire
+//! actor requesting an ID-Cert. `IA5String` is the 7-bit ASCII repertoire
 //! (U+0000 to U+007F), including control characters.
 //!
 //! The uniqueness rules of §3.2 (one ID per certificate, no silent override,
