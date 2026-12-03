@@ -243,3 +243,44 @@ which is not built yet; HTTP responses use the library default level.
   `Namespace` value (which would normalise it to `https://core`).
   Extension messages sent by clients are not handled yet and close the
   connection with 4001.
+
+## §4.6 Challenge strings and key trials
+
+- **Nonce characters.** "32 to 256 ASCII printable characters, excluding the
+  space character" is read as U+0021 to U+007E. Length is checked after the
+  characters, so a non-ASCII nonce is blamed on its character.
+- **`requesting_server`** is a lowercase domain name without port (the spec
+  says FQDN). The actor compares it to the server it asked, exactly.
+- **Lifetime.** The challenge "fails" when the time "surpasses" `expires`: a
+  check at `expires` itself still passes. The spec sets no maximum lifetime,
+  so none is enforced here.
+- **Canonical form.** The challenge string is "JCS-encoded", and the actor
+  signs "the entire string": Harmony signs the canonical bytes and refuses to
+  parse, and so to sign, anything else.
+- **Key trial request.** §6.8 names the body members (`signature`,
+  `federation_id`, `cert_serial`) but not their encodings. Harmony uses
+  hexadecimal text for the signature (like `cacheSignature`) and decimal text
+  for the serial (like the §9.7.1 signature string).
+
+## §9.4-§9.5 Message signing and verification
+
+- **No message format.** The spec leaves it to extensions, so `sign_message`
+  signs bytes; `signing_bytes` gives the JCS encoding of a JSON message
+  (§4.5), which is what Harmony's chat extension signs.
+- **Signing time.** Verification takes the signing time from the caller. The
+  spec says certificates are checked "at the signing time" but not where that
+  time comes from, and a sender-supplied time can be false. Hosts accepting
+  new messages should pass a time they observed themselves.
+- **Evidence by purpose.** §9.5.3 requires cache validity to cover "the
+  evaluation time for new actions, or the signing time for existing messages".
+  Harmony models this as `Purpose::NewAction` and `Purpose::ExistingMessage`.
+  Without fresh evidence a new action is `rejected` (§9.6) and an existing
+  message is `historicallyVerified`.
+- **Revocation.** An invalidation at or before the applicable time (now, or
+  the signing time) is `revoked`. One between the signing time and now leaves
+  an existing message `historicallyVerified` and revokes new actions.
+- **`degradedContinuity`.** Represented but never produced by verification: the
+  spec assigns it only to the accepting foreign server at acceptance (§11.4).
+- **Cache validity wire format.** Timestamps are decimal strings, as the table
+  says ("String", unsigned 64-bit integer); the signature is hexadecimal. The
+  signed string uses the decimal serial number (`41 1761088523 1824160523`).
