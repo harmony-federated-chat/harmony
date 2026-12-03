@@ -163,7 +163,9 @@ fn gateway_settings_have_defaults_and_can_be_overridden() {
 
     let err = load(None, &[DB, ("HARMONY_GATEWAY_RESUME_WINDOW_SECS", "0")]).unwrap_err();
     assert!(err.contains("HARMONY_GATEWAY_RESUME_WINDOW_SECS"), "{err}");
+}
 
+#[test]
 fn pocket_id_is_optional() {
     assert!(load(None, &[DB]).unwrap().pocket_id.is_none());
 }
