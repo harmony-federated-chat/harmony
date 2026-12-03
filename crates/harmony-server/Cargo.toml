@@ -14,11 +14,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["http2"] }
+serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "time"] }
+toml = "0.9"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.6", features = ["fs", "compression-zstd", "decompression-zstd", "limit", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
+zstd = "0.13"

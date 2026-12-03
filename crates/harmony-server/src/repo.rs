@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Repositories: the only code that writes SQL. Each owns a pool handle, takes
+//! plain values and returns `sqlx::Error`, which handlers convert into an
+//! `ApiError` with `?`. A new feature adds a repository struct here (or a
+//! submodule when it grows) and a getter on `AppState`.
+
+use sqlx::PgPool;
+
+/// Access to the `server_meta` key-value table.
+#[derive(Clone, Debug)]
+pub struct ServerMetaRepo {
+    pool: PgPool,
+}
+
+impl ServerMetaRepo {
+    /// Creates the repository.
+    #[must_use]
+    pub const fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Reads a value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn get(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT value FROM server_meta WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Inserts or replaces a value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn set(&self, key: &str, value: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO server_meta (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

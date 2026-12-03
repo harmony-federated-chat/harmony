@@ -16,12 +16,16 @@ const MAX_DELAY: Duration = Duration::from_secs(5);
 /// # Errors
 ///
 /// Returns the last connection error once `timeout` is exceeded.
-pub async fn connect(url: &str, timeout: Duration) -> Result<PgPool, sqlx::Error> {
+pub async fn connect(
+    url: &str,
+    timeout: Duration,
+    max_connections: u32,
+) -> Result<PgPool, sqlx::Error> {
     let start = Instant::now();
     let mut delay = FIRST_DELAY;
     loop {
         match PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(5))
             .connect(url)
             .await
@@ -29,7 +33,7 @@ pub async fn connect(url: &str, timeout: Duration) -> Result<PgPool, sqlx::Error
             Ok(pool) => return Ok(pool),
             Err(err) if start.elapsed() + delay >= timeout => return Err(err),
             Err(err) => {
-                eprintln!("database not ready ({err}); retrying in {delay:?}");
+                tracing::warn!(error = %err, ?delay, "database not ready; retrying");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_DELAY);
             }
