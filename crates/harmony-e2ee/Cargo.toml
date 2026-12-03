@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-e2ee"
+description = "End-to-end encryption engine for harmony-chat (MLS, history keys, vault; no I/O)"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The recovery-code vault wrapper (§4.9.2), deferred in profile v0.1 (§9.2).
+recovery-code = []
+
+[dependencies]
+harmony-core = { path = "../harmony-core" }
+openmls = "0.9.2"
+openmls_rust_crypto = "0.6"
+openmls_traits = "0.6"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+thiserror = "2"
+zeroize = "1"
+rand_core = "0.6"
+
+# Randomness and time from the browser on wasm32 (openmls `js`, getrandom 0.2 for rand_core 0.6).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+openmls = { version = "0.9.2", features = ["js"] }
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+harmony-core = { path = "../harmony-core", features = ["test-utils"] }
+rand_chacha = "0.3"
