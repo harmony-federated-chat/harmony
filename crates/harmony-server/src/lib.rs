@@ -13,6 +13,7 @@ pub mod config;
 mod error;
 pub mod gateway;
 mod http;
+pub mod identity;
 pub mod repo;
 mod routes;
 mod state;

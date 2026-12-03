@@ -22,6 +22,14 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 10;
+const DEFAULT_DATA_DIR: &str = "/var/lib/harmony";
+const DEFAULT_SERVER_CERT_LIFETIME_DAYS: u64 = 5 * 365;
+const DEFAULT_SERVER_CERT_RENEW_BEFORE_DAYS: u64 = 90;
+const DEFAULT_ACTOR_CERT_LIFETIME_DAYS: u64 = 30;
+const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
+/// Core §9.6 recommends a cache TTL of one to twelve hours.
+const MAX_CACHE_TTL_SECS: u64 = 12 * 3600;
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// A value that must never be printed, such as a database URL with a password.
 #[derive(Clone)]
@@ -32,6 +40,14 @@ impl Secret {
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Secret {
+    /// Wraps a value.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
     }
 }
 
@@ -82,6 +98,28 @@ pub struct Config {
     pub database_max_connections: u32,
     /// Gateway (WebSocket) behaviour.
     pub gateway: GatewayConfig,
+    /// The home server's identity key and ID-Certs.
+    pub identity: IdentityConfig,
+}
+
+/// Where the home server's identity key lives and how long certificates last.
+#[derive(Clone, Debug)]
+pub struct IdentityConfig {
+    /// Directory for state that must survive restarts, such as the key file.
+    pub data_dir: PathBuf,
+    /// The identity key as PKCS #8 PEM, from `HARMONY_SERVER_KEY`. Wins over
+    /// the file and is never written anywhere.
+    pub key: Option<Secret>,
+    /// The key file. A new key is generated and written here on the first start.
+    pub key_file: PathBuf,
+    /// Lifetime of the home server's own ID-Cert (§9.3 suggests 3 to 15 years).
+    pub server_cert_lifetime: Duration,
+    /// The server certificate is renewed this long before it expires.
+    pub server_cert_renew_before: Duration,
+    /// Lifetime of actor ID-Certs (§9.1 recommends at most 60 days).
+    pub actor_cert_lifetime: Duration,
+    /// Time to live of the cache validity information (§9.6: 1 to 12 hours).
+    pub cache_ttl: Duration,
 }
 
 /// How Harmony sets up and talks to its bundled Pocket ID. Present when
@@ -137,6 +175,13 @@ struct FileConfig {
     gateway_heartbeat_interval_secs: Option<u64>,
     gateway_resume_window_secs: Option<u64>,
     gateway_replay_buffer_events: Option<u64>,
+    data_dir: Option<String>,
+    server_key: Option<String>,
+    server_key_file: Option<String>,
+    server_cert_lifetime_days: Option<u64>,
+    server_cert_renew_before_days: Option<u64>,
+    actor_cert_lifetime_days: Option<u64>,
+    cache_ttl_secs: Option<u64>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -369,6 +414,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             ..defaults
         };
 
+        let identity = self.identity();
+
         Config {
             listen,
             domain,
@@ -384,6 +431,61 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             database_connect_timeout: Duration::from_secs(connect_timeout_secs),
             database_max_connections: u32::try_from(max_connections).unwrap_or(u32::MAX),
             gateway,
+            identity,
+        }
+    }
+
+    fn identity(&mut self) -> IdentityConfig {
+        let data_dir = PathBuf::from(
+            self.text("HARMONY_DATA_DIR", self.file.data_dir.as_ref())
+                .unwrap_or_else(|| DEFAULT_DATA_DIR.to_owned()),
+        );
+        let key_file = self
+            .text(
+                "HARMONY_SERVER_KEY_FILE",
+                self.file.server_key_file.as_ref(),
+            )
+            .map_or_else(|| data_dir.join("server-key.pem"), PathBuf::from);
+        let key = self.text("HARMONY_SERVER_KEY", self.file.server_key.as_ref());
+        let lifetime = self.number(
+            "HARMONY_SERVER_CERT_LIFETIME_DAYS",
+            self.file.server_cert_lifetime_days,
+            DEFAULT_SERVER_CERT_LIFETIME_DAYS,
+        );
+        let renew_before = self.number(
+            "HARMONY_SERVER_CERT_RENEW_BEFORE_DAYS",
+            self.file.server_cert_renew_before_days,
+            DEFAULT_SERVER_CERT_RENEW_BEFORE_DAYS,
+        );
+        if renew_before >= lifetime {
+            self.problems.push(
+                "HARMONY_SERVER_CERT_RENEW_BEFORE_DAYS must be less than HARMONY_SERVER_CERT_LIFETIME_DAYS"
+                    .to_owned(),
+            );
+        }
+        let actor_lifetime = self.number(
+            "HARMONY_ACTOR_CERT_LIFETIME_DAYS",
+            self.file.actor_cert_lifetime_days,
+            DEFAULT_ACTOR_CERT_LIFETIME_DAYS,
+        );
+        let cache_ttl = self.number(
+            "HARMONY_CACHE_TTL_SECS",
+            self.file.cache_ttl_secs,
+            DEFAULT_CACHE_TTL_SECS,
+        );
+        if cache_ttl > MAX_CACHE_TTL_SECS {
+            self.problems.push(format!(
+                "HARMONY_CACHE_TTL_SECS must be at most {MAX_CACHE_TTL_SECS} (12 hours, core §9.6)"
+            ));
+        }
+        IdentityConfig {
+            data_dir,
+            key: key.map(Secret),
+            key_file,
+            server_cert_lifetime: DAY * u32::try_from(lifetime).unwrap_or(u32::MAX),
+            server_cert_renew_before: DAY * u32::try_from(renew_before).unwrap_or(u32::MAX),
+            actor_cert_lifetime: DAY * u32::try_from(actor_lifetime).unwrap_or(u32::MAX),
+            cache_ttl: Duration::from_secs(cache_ttl),
         }
     }
 }

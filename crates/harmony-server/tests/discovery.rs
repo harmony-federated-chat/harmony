@@ -83,17 +83,3 @@ async fn other_well_known_paths_are_404_problem_json() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(common::body_json(response).await["code"], "not_found");
 }
-
-#[tokio::test]
-async fn server_idcert_is_a_marked_501_until_server_keys_exist() {
-    let response = common::api_only()
-        .oneshot(
-            Request::get("/.p2/core/v1/idcert/server")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(common::body_json(response).await["code"], "not_implemented");
-}
