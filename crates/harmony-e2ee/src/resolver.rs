@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! What the engine needs from outside: certificates and the time.
+
+use harmony_core::certs::IdCert;
+use harmony_core::fid::Fid;
+use harmony_core::session_id::SessionId;
+
+/// The result of a lookup that may need network I/O first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup<T> {
+    /// The value is known.
+    Found(T),
+    /// Not known yet; the network layer is fetching it. Retry later
+    /// (core §9.6).
+    Pending,
+    /// Definitely does not exist.
+    NotFound,
+}
+
+/// Everything known about one session's certificates (core §9.6, §9.7).
+#[derive(Debug, Clone)]
+pub struct SessionCerts {
+    /// The home server certificate of the session's FID, the trust anchor
+    /// (core §9.5.1).
+    pub home_server: IdCert,
+    /// All actor ID-Certs issued for this session (renewals included).
+    pub certs: Vec<IdCert>,
+    /// When the session was revoked (ms), if it was (core §9.2).
+    pub revoked_at: Option<u64>,
+}
+
+impl SessionCerts {
+    /// The certificate with the given serial (`uint64s`), if known.
+    #[must_use]
+    pub fn by_serial(&self, serial: &str) -> Option<&IdCert> {
+        self.certs
+            .iter()
+            .find(|c| crate::signing::serial_to_uint64s(c.serial()).is_ok_and(|s| s == serial))
+    }
+}
+
+/// Resolves FID + session to certificates. Implemented by the network layer
+/// on top of its certificate cache (core §9.6).
+pub trait CertResolver {
+    /// The certificates of `(fid, session_id)`.
+    fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts>;
+}
+
+/// The current time, injected so the engine never reads a clock itself.
+pub trait Clock {
+    /// UNIX time in milliseconds.
+    fn now_ms(&self) -> u64;
+}
+
+impl<F: Fn() -> u64> Clock for F {
+    fn now_ms(&self) -> u64 {
+        self()
+    }
+}

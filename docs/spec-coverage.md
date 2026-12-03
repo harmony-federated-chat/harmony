@@ -40,3 +40,9 @@ Conformance status against polyproto core v1.0-beta.16.
 
 Places where the specification is ambiguous and the stricter reading was
 implemented are listed in [spec-notes.md](spec-notes.md).
+
+## Harmony chat extension (docs/spec/harmony-chat.md)
+
+| Section | Status | Tests |
+|---|---|---|
+| §4.2–§4.11, §4.14 Client E2EE (MLS groups, history, device sync, envelopes, attachments, vault) | Implemented in `harmony-e2ee` (recovery code behind the `recovery-code` feature); host-side commit validation (§4.4.4) pending | `crates/harmony-e2ee/tests/sim.rs` |
