@@ -119,3 +119,31 @@ them) and rewrites the token, userinfo and JWKS endpoints to the internal URL
 (calls made by the server). The `idp` module documents the fixed paths: the
 OIDC callback `/.p2/core/v1/auth/oidc/callback` and the SCIM base
 `/.p2/core/v1/scim/v2`.
+
+## Login and sessions
+
+Login is the witnessed authorization code flow (core 6.1, 6.7). The server is
+the authorization server toward public clients and a confidential client toward
+the identity provider; clients never see an IdP token.
+
+1. The client opens `GET /.p2/core/v1/auth/authorize` in the user's browser with
+   a PKCE S256 challenge and a redirect URI. Native apps use RFC 8252's loopback
+   address (`http://127.0.0.1:<random port>/callback`, so no client secret is
+   needed); the web client uses `<public URL>/auth/callback`. Anything else is
+   refused (`auth::redirect`).
+2. The server stores the attempt and redirects to the IdP with its own state,
+   nonce and PKCE (the two PKCE pairs are independent).
+3. The IdP returns to `/.p2/core/v1/auth/oidc/callback`. The server exchanges
+   the code with its client secret, validates the ID token (`auth::idtoken`,
+   JWKS cached, refetched on an unknown `kid`), maps the identity to a
+   SCIM-provisioned actor (`auth::ActorLookup`) and commits a pending session
+   record, then redirects the client with the server's own code.
+4. The client redeems that code with its PKCE verifier at `POST .../auth/token`
+   and receives the HSAT. Only its SHA-256 hash is stored. Sessions are listed
+   and revoked under `.../sessions`; the IdP's back-channel logout revokes
+   sessions too. `auth::AuthSession` extracts a session from a bearer token,
+   and `auth::SensitiveAction` adds the step-up proof of core 6.6.
+
+`harmony-client::login` has the client side: `LoopbackLogin` (native),
+`PendingLogin` (for a web redirect) and `SessionsClient`. Routes and payload
+choices are in [spec-notes.md](spec-notes.md).
