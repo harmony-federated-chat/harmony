@@ -1,0 +1,1460 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The public chat client.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_util::Stream;
+use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace};
+use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor};
+use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind, MentionHints};
+use harmony_e2ee::{B64, CertResolver, DeviceIdentity, E2eeEngine, E2eeError, EnvelopeDraft};
+use reqwest::Method;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::auth::TokenSource;
+use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::events::Event;
+use super::hosts::Registry;
+use super::http::Api;
+use super::inner::{ClientStorage, Inner, chat_namespace};
+use super::message::{Message, MessageContent, MessageDraft};
+use super::model::{
+    Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
+    NewChannel, NewInvite, NewRole, Paged, Profile, ReadState, Role, Space,
+};
+use crate::gateway::{GatewayClient, GatewayClientConfig};
+
+/// Settings of a [`ChatClient`].
+#[derive(Debug, Clone)]
+pub struct ChatClientConfig {
+    /// The server's base URL, for example `https://chat.example.org`.
+    pub server_url: String,
+    /// The server's domain name: the `host` of its communities (spec §2.2). Normally the
+    /// host part of `server_url`.
+    pub host: String,
+    /// The gateway URL; derived from `server_url` when `None`.
+    pub gateway_url: Option<String>,
+    /// Server URLs of other hosts by domain, for those that are not `https://<domain>`.
+    pub server_urls: std::collections::HashMap<String, String>,
+}
+
+impl ChatClientConfig {
+    /// A configuration for `server_url` with the host taken from it.
+    ///
+    /// # Errors
+    ///
+    /// If the URL does not parse.
+    pub fn new(server_url: &str) -> ChatResult<Self> {
+        let url = reqwest::Url::parse(server_url)
+            .map_err(|e| ChatError::protocol(format!("server URL: {e}")))?;
+        Ok(Self {
+            server_url: server_url.trim_end_matches('/').to_owned(),
+            host: url.host_str().unwrap_or_default().to_owned(),
+            gateway_url: None,
+            server_urls: std::collections::HashMap::new(),
+        })
+    }
+
+    fn gateway(&self) -> String {
+        self.gateway_url
+            .clone()
+            .unwrap_or_else(|| gateway_url(&self.server_url))
+    }
+}
+
+/// The gateway URL of a server.
+pub(crate) fn gateway_url(server_url: &str) -> String {
+    let base = server_url.trim_end_matches('/').replacen("http", "ws", 1);
+    format!("{base}/.p2/core/v1/gateway")
+}
+
+/// The stream of [`Event`]s of a [`ChatClient`].
+#[derive(Debug)]
+pub struct ChatEvents {
+    rx: mpsc::UnboundedReceiver<Event>,
+}
+
+impl ChatEvents {
+    /// The next event, or `None` after the client ended.
+    pub async fn next_event(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+}
+
+impl Stream for ChatEvents {
+    type Item = Event;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Which messages to list (§5.9.1). At most one of `before`, `after`, `around`.
+#[derive(Debug, Clone, Default)]
+pub struct MessageQuery {
+    /// Messages before this ID.
+    pub before: Option<String>,
+    /// Messages after this ID.
+    pub after: Option<String>,
+    /// Messages around this ID.
+    pub around: Option<String>,
+    /// 1 to 100, default 50.
+    pub limit: Option<u32>,
+}
+
+/// A page of messages, ascending by ID.
+#[derive(Debug, Clone)]
+pub struct MessagePage {
+    /// The messages, decrypted where possible.
+    pub items: Vec<Message>,
+    /// Whether older messages exist.
+    pub has_more_before: bool,
+    /// Whether newer messages exist.
+    pub has_more_after: bool,
+}
+
+/// The chat client of one device on one server. Cheap to clone.
+pub struct ChatClient<S: ClientStorage> {
+    /// The connection to the home server (the provider).
+    inner: Arc<Inner<S>>,
+    registry: Arc<Registry<S>>,
+}
+
+impl<S: ClientStorage> Clone for ChatClient<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            registry: Arc::clone(&self.registry),
+        }
+    }
+}
+
+impl<S: ClientStorage> std::fmt::Debug for ChatClient<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatClient")
+            .field("device", &self.inner.me)
+            .finish_non_exhaustive()
+    }
+}
+
+fn json_of<T: Serialize>(v: &T) -> ChatResult<Value> {
+    serde_json::to_value(v).map_err(|e| ChatError::protocol(e.to_string()))
+}
+
+impl<S: ClientStorage> ChatClient<S> {
+    /// Starts a client: loads or creates the device's encryption state in `storage`, connects
+    /// the gateway and subscribes to the chat service. Must run inside a Tokio runtime.
+    ///
+    /// `resolver` answers the engine's questions about other sessions' certificates
+    /// (core §9.6); it should return `Lookup::Pending` while it fetches.
+    ///
+    /// # Errors
+    ///
+    /// If the server URL, the credentials or the storage are unusable.
+    pub async fn start(
+        config: ChatClientConfig,
+        tokens: Arc<dyn TokenSource>,
+        storage: S,
+        resolver: Arc<dyn CertResolver + Send + Sync>,
+    ) -> ChatResult<(Self, ChatEvents)> {
+        let (key, cert) = tokens.identity()?;
+        let clock = || super::now_ms();
+        let engine = if storage.get("device")?.is_some() {
+            let mut engine = E2eeEngine::load(storage, Box::new(clock))?;
+            let same_session = cert.fid().map(ToString::to_string).as_deref()
+                == Some(engine.device().fid.as_str())
+                && cert.session_id().map(ToString::to_string).as_deref()
+                    == Some(engine.device().session_id.as_str());
+            if !same_session {
+                return Err(ChatError::Storage(
+                    "the key storage belongs to another session".into(),
+                ));
+            }
+            engine.update_cert(cert)?;
+            engine
+        } else {
+            E2eeEngine::create(
+                storage,
+                DeviceIdentity {
+                    identity_key: key,
+                    cert,
+                },
+                Box::new(clock),
+            )?
+        };
+        engine.storage().persist()?;
+        let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
+        let mut engine = engine;
+        super::inner::top_up_key_packages(&api, &mut engine).await?;
+        let me = engine.device();
+        let token = tokens.token().await?;
+        let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
+        gateway_config.services = vec![super::SERVICE.to_owned()];
+        let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        let registry = Registry::new(
+            config.host,
+            tokens,
+            config.server_urls,
+            Arc::new(tokio::sync::Mutex::new(engine)),
+            me,
+            resolver,
+            tx,
+            http,
+        );
+        let inner = registry.add_home(api, gateway, gateway_events);
+        Ok((Self { inner, registry }, ChatEvents { rx }))
+    }
+
+    /// Connects to another host: opens a gateway connection and, for a host that is not the
+    /// home server, obtains an FSAT by key trial (core §6.8). Communities and DMs of that
+    /// host are used with their IDs as before; the client routes by ID. Called automatically
+    /// by [`ChatClient::accept_invite_on`].
+    ///
+    /// # Errors
+    ///
+    /// If the key trial fails or the server is unreachable.
+    pub async fn connect_host(&self, domain: &str) -> ChatResult<()> {
+        self.registry.host(domain).await?;
+        Ok(())
+    }
+
+    /// The connection that serves object `id` (community, channel, DM): the host it was
+    /// seen on, else the home server.
+    fn on(&self, id: &str) -> Arc<Inner<S>> {
+        self.registry
+            .for_id(id)
+            .unwrap_or_else(|| Arc::clone(&self.inner))
+    }
+
+    /// Disconnects and stops the client; the event stream ends.
+    pub fn close(&self) {
+        for host in self.registry.all() {
+            host.gateway.close();
+        }
+    }
+
+    /// This device: actor and session.
+    #[must_use]
+    pub fn device(&self) -> harmony_e2ee::wire::DeviceRef {
+        self.inner.me.clone()
+    }
+
+    /// Whether this device is a keeper (§4.6.6) and tells the server.
+    ///
+    /// # Errors
+    ///
+    /// On failure of the request or the storage.
+    pub async fn set_keeper(&self, keeper: bool) -> ChatResult<()> {
+        {
+            let mut engine = self.inner.engine.lock().await;
+            engine.set_keeper(keeper)?;
+            engine.storage().persist()?;
+        }
+        let path = format!("/me/devices/{}", self.inner.me.session_id);
+        self.inner
+            .api
+            .call(
+                Method::PATCH,
+                &path,
+                &[],
+                Some(&json!({ "keeper": keeper })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Replaces the session's ID-Cert after renewal (core §9.1).
+    ///
+    /// # Errors
+    ///
+    /// If the token source has no certificate or it is for another session.
+    pub async fn refresh_identity(&self, tokens: &dyn TokenSource) -> ChatResult<()> {
+        let (_, cert) = tokens.identity()?;
+        let mut engine = self.inner.engine.lock().await;
+        engine.update_cert(cert)?;
+        engine.storage().persist()?;
+        Ok(())
+    }
+
+    // ---- communities ----------------------------------------------------------
+
+    /// Creates a community with its default roles and channels (§5.3).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_community(&self, name: &str) -> ChatResult<CommunityView> {
+        let view: CommunityView = self
+            .inner
+            .api
+            .typed(
+                Method::POST,
+                "/communities",
+                &[],
+                Some(&json!({ "name": name })),
+            )
+            .await?;
+        self.inner.remember_view(&view);
+        Ok(view)
+    }
+
+    /// The communities this actor is a member of.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_communities(&self) -> ChatResult<Vec<Community>> {
+        let page: Paged<Community> = self
+            .inner
+            .api
+            .typed(Method::GET, "/communities", &[], None)
+            .await?;
+        Ok(page.items)
+    }
+
+    /// A community with the channels the caller can view.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn get_community(&self, id: &str) -> ChatResult<CommunityView> {
+        let host = self.on(id);
+        let view: CommunityView = host
+            .api
+            .typed(Method::GET, &format!("/communities/{id}"), &[], None)
+            .await?;
+        host.remember_view(&view);
+        Ok(view)
+    }
+
+    /// Changes name, description or icon. Fields that are `None` stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn update_community(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> ChatResult<Community> {
+        let host = self.on(id);
+        let mut body = json!({});
+        if let Some(n) = name {
+            body["name"] = json!(n);
+        }
+        if let Some(d) = description {
+            body["description"] = json!(d);
+        }
+        host.api
+            .typed(
+                Method::PATCH,
+                &format!("/communities/{id}"),
+                &[],
+                Some(&body),
+            )
+            .await
+    }
+
+    /// Deletes a community (owner only).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_community(&self, id: &str) -> ChatResult<()> {
+        let host = self.on(id);
+        host.api
+            .call(Method::DELETE, &format!("/communities/{id}"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    /// Hands the community to another member (owner only).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn transfer_ownership(&self, id: &str, fid: &str) -> ChatResult<Community> {
+        let host = self.on(id);
+        host.api
+            .typed(
+                Method::POST,
+                &format!("/communities/{id}/owner"),
+                &[],
+                Some(&json!({ "fid": fid })),
+            )
+            .await
+    }
+
+    // ---- members -------------------------------------------------------------
+
+    /// A page of members sorted by FID.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_members(
+        &self,
+        community_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> ChatResult<Paged<Member>> {
+        let host = self.on(community_id);
+        let mut query = Vec::new();
+        if let Some(a) = after {
+            query.push(("after", a.to_owned()));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        host.api
+            .typed(
+                Method::GET,
+                &format!("/communities/{community_id}/members"),
+                &query,
+                None,
+            )
+            .await
+    }
+
+    /// One member.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn get_member(&self, community_id: &str, fid: &str) -> ChatResult<Member> {
+        let host = self.on(community_id);
+        host.api
+            .typed(
+                Method::GET,
+                &format!("/communities/{community_id}/members/{fid}"),
+                &[],
+                None,
+            )
+            .await
+    }
+
+    /// Changes a member's roles and/or nickname (`Some(None)` clears the nickname).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn update_member(
+        &self,
+        community_id: &str,
+        fid: &str,
+        nick: Option<Option<&str>>,
+        roles: Option<&[String]>,
+    ) -> ChatResult<Member> {
+        let host = self.on(community_id);
+        let mut body = json!({});
+        if let Some(n) = nick {
+            body["nick"] = json!(n);
+        }
+        if let Some(r) = roles {
+            body["roles"] = json!(r);
+        }
+        host.api
+            .typed(
+                Method::PATCH,
+                &format!("/communities/{community_id}/members/{fid}"),
+                &[],
+                Some(&body),
+            )
+            .await
+    }
+
+    /// Kicks a member.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn kick_member(&self, community_id: &str, fid: &str) -> ChatResult<()> {
+        let host = self.on(community_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/communities/{community_id}/members/{fid}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Leaves a community.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn leave_community(&self, community_id: &str) -> ChatResult<()> {
+        let host = self.on(community_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/communities/{community_id}/members/@me"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The bans of a community.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_bans(&self, community_id: &str) -> ChatResult<Vec<Ban>> {
+        let host = self.on(community_id);
+        let page: Paged<Ban> = host
+            .api
+            .typed(
+                Method::GET,
+                &format!("/communities/{community_id}/bans"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Bans an actor.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn ban_member(
+        &self,
+        community_id: &str,
+        fid: &str,
+        reason: Option<&str>,
+    ) -> ChatResult<Ban> {
+        let host = self.on(community_id);
+        host.api
+            .typed(
+                Method::PUT,
+                &format!("/communities/{community_id}/bans/{fid}"),
+                &[],
+                Some(&json!({ "reason": reason })),
+            )
+            .await
+    }
+
+    /// Lifts a ban.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn unban_member(&self, community_id: &str, fid: &str) -> ChatResult<()> {
+        let host = self.on(community_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/communities/{community_id}/bans/{fid}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    // ---- channels and roles ------------------------------------------------------
+
+    /// Creates a channel or category.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_channel(
+        &self,
+        community_id: &str,
+        channel: &NewChannel,
+    ) -> ChatResult<Channel> {
+        let host = self.on(community_id);
+        let c: Channel = host
+            .api
+            .typed(
+                Method::POST,
+                &format!("/communities/{community_id}/channels"),
+                &[],
+                Some(&json_of(channel)?),
+            )
+            .await?;
+        host.remember(&c);
+        Ok(c)
+    }
+
+    /// Changes a channel; `patch` holds any of `name`, `topic`, `parent_id`, `overwrites`,
+    /// `inherit_overwrites`.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn update_channel(&self, channel_id: &str, patch: &Value) -> ChatResult<Channel> {
+        let host = self.on(channel_id);
+        let c: Channel = host
+            .api
+            .typed(
+                Method::PATCH,
+                &format!("/channels/{channel_id}"),
+                &[],
+                Some(patch),
+            )
+            .await?;
+        host.remember(&c);
+        Ok(c)
+    }
+
+    /// Deletes a channel.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_channel(&self, channel_id: &str) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/channels/{channel_id}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The roles of a community.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_roles(&self, community_id: &str) -> ChatResult<Vec<Role>> {
+        let host = self.on(community_id);
+        let page: Paged<Role> = host
+            .api
+            .typed(
+                Method::GET,
+                &format!("/communities/{community_id}/roles"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Creates a role.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_role(&self, community_id: &str, role: &NewRole) -> ChatResult<Role> {
+        let host = self.on(community_id);
+        host.api
+            .typed(
+                Method::POST,
+                &format!("/communities/{community_id}/roles"),
+                &[],
+                Some(&json_of(role)?),
+            )
+            .await
+    }
+
+    /// Changes a role (any Role field except `id` and `position`).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn update_role(&self, role_id: &str, patch: &Value) -> ChatResult<Role> {
+        let host = self.on(role_id);
+        host.api
+            .typed(
+                Method::PATCH,
+                &format!("/roles/{role_id}"),
+                &[],
+                Some(patch),
+            )
+            .await
+    }
+
+    /// Deletes a role.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_role(&self, role_id: &str) -> ChatResult<()> {
+        let host = self.on(role_id);
+        host.api
+            .call(Method::DELETE, &format!("/roles/{role_id}"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    // ---- invites ---------------------------------------------------------------
+
+    /// Creates an invite.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_invite(
+        &self,
+        community_id: &str,
+        invite: &NewInvite,
+    ) -> ChatResult<Invite> {
+        let host = self.on(community_id);
+        host.api
+            .typed(
+                Method::POST,
+                &format!("/communities/{community_id}/invites"),
+                &[],
+                Some(&json_of(invite)?),
+            )
+            .await
+    }
+
+    /// The invites of a community.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_invites(&self, community_id: &str) -> ChatResult<Vec<Invite>> {
+        let host = self.on(community_id);
+        let page: Paged<Invite> = host
+            .api
+            .typed(
+                Method::GET,
+                &format!("/communities/{community_id}/invites"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(page.items)
+    }
+
+    /// What an invite shows before joining.
+    ///
+    /// # Errors
+    ///
+    /// `INVITE_INVALID` or `NOT_FOUND`.
+    pub async fn preview_invite(&self, code: &str) -> ChatResult<InvitePreview> {
+        self.inner
+            .api
+            .typed(Method::GET, &format!("/invites/{code}"), &[], None)
+            .await
+    }
+
+    /// Joins a community with an invite. The encryption groups follow by themselves: another
+    /// member's device adds this one and the welcome arrives through the gateway.
+    ///
+    /// # Errors
+    ///
+    /// `INVITE_INVALID`, `BANNED` or any API error.
+    pub async fn accept_invite(&self, code: &str) -> ChatResult<JoinedCommunity> {
+        let joined: JoinedCommunity = self
+            .inner
+            .api
+            .typed(
+                Method::POST,
+                &format!("/invites/{code}/accept"),
+                &[],
+                Some(&json!({})),
+            )
+            .await?;
+        self.get_community(&joined.community.id).await?;
+        Ok(joined)
+    }
+
+    /// What an invite of another host shows before joining.
+    ///
+    /// # Errors
+    ///
+    /// If the host cannot be reached, `INVITE_INVALID` or `NOT_FOUND`.
+    pub async fn preview_invite_on(&self, domain: &str, code: &str) -> ChatResult<InvitePreview> {
+        self.registry
+            .host(domain)
+            .await?
+            .api
+            .typed(Method::GET, &format!("/invites/{code}"), &[], None)
+            .await
+    }
+
+    /// Joins a community of another host with an invite, connecting to the host first. The
+    /// actor holds an FSAT there; the host adds this device to the encryption groups through
+    /// the usual leases.
+    ///
+    /// # Errors
+    ///
+    /// If the host cannot be reached or refuses the invite.
+    pub async fn accept_invite_on(&self, domain: &str, code: &str) -> ChatResult<JoinedCommunity> {
+        let host = self.registry.host(domain).await?;
+        let joined: JoinedCommunity = host
+            .api
+            .typed(
+                Method::POST,
+                &format!("/invites/{code}/accept"),
+                &[],
+                Some(&json!({})),
+            )
+            .await?;
+        let view: CommunityView = host
+            .api
+            .typed(
+                Method::GET,
+                &format!("/communities/{}", joined.community.id),
+                &[],
+                None,
+            )
+            .await?;
+        host.remember_view(&view);
+        Ok(joined)
+    }
+
+    /// Revokes an invite.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn revoke_invite(&self, code: &str) -> ChatResult<()> {
+        self.inner
+            .api
+            .call(Method::DELETE, &format!("/invites/{code}"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    // ---- DMs -------------------------------------------------------------------
+
+    /// Starts a DM (one recipient) or group DM (several). Returns the existing DM if there is
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_dm(&self, recipients: &[&str], name: Option<&str>) -> ChatResult<Channel> {
+        let mut body = json!({ "recipients": recipients });
+        if let Some(n) = name {
+            body["name"] = json!(n);
+        }
+        let c: Channel = self
+            .inner
+            .api
+            .typed(Method::POST, "/dms", &[], Some(&body))
+            .await?;
+        self.inner.remember(&c);
+        Ok(c)
+    }
+
+    /// The DMs that include this actor, optionally only those with `with`.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_dms(&self, with: Option<&str>) -> ChatResult<Vec<Channel>> {
+        let query: Vec<(&str, String)> = with.map(|w| ("with", w.to_owned())).into_iter().collect();
+        let page: Paged<Channel> = self
+            .inner
+            .api
+            .typed(Method::GET, "/dms", &query, None)
+            .await?;
+        for c in &page.items {
+            self.inner.remember(c);
+        }
+        Ok(page.items)
+    }
+
+    /// Adds a participant to a group DM.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn add_dm_recipient(&self, channel_id: &str, fid: &str) -> ChatResult<Channel> {
+        let host = self.on(channel_id);
+        host.api
+            .typed(
+                Method::PUT,
+                &format!("/dms/{channel_id}/recipients/{fid}"),
+                &[],
+                None,
+            )
+            .await
+    }
+
+    /// Removes a participant from a group DM, or leaves it (own FID).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn remove_dm_recipient(&self, channel_id: &str, fid: &str) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/dms/{channel_id}/recipients/{fid}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The actors this actor blocked (provider).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_blocks(&self) -> ChatResult<Vec<String>> {
+        let v = self.inner.api.get("/me/blocks").await?;
+        Ok(v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                i.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| i["fid"].as_str().map(str::to_owned))
+            })
+            .collect())
+    }
+
+    /// Blocks an actor.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn block(&self, fid: &str) -> ChatResult<()> {
+        self.inner
+            .api
+            .call(Method::PUT, &format!("/me/blocks/{fid}"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    /// Unblocks an actor.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn unblock(&self, fid: &str) -> ChatResult<()> {
+        self.inner
+            .api
+            .call(Method::DELETE, &format!("/me/blocks/{fid}"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    // ---- messages ----------------------------------------------------------------
+
+    /// Lists messages, decrypted. Messages whose keys are still missing come back as
+    /// `Pending`; the client asks other devices for the keys, and [`Event::KeysUpdated`]
+    /// says when to list again.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_messages(
+        &self,
+        channel_id: &str,
+        query: &MessageQuery,
+    ) -> ChatResult<MessagePage> {
+        let host = self.on(channel_id);
+        let mut q = Vec::new();
+        for (k, v) in [
+            ("before", &query.before),
+            ("after", &query.after),
+            ("around", &query.around),
+        ] {
+            if let Some(v) = v {
+                q.push((k, v.clone()));
+            }
+        }
+        if let Some(l) = query.limit {
+            q.push(("limit", l.to_string()));
+        }
+        let page = host
+            .api
+            .call(
+                Method::GET,
+                &format!("/channels/{channel_id}/messages"),
+                &q,
+                None,
+            )
+            .await?;
+        let mut items = Vec::new();
+        for raw in page["items"].as_array().into_iter().flatten() {
+            items.push(host.readable_message(raw).await?);
+        }
+        Ok(MessagePage {
+            items,
+            has_more_before: page["has_more_before"].as_bool().unwrap_or(false),
+            has_more_after: page["has_more_after"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// One message, decrypted.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn get_message(&self, channel_id: &str, message_id: &str) -> ChatResult<Message> {
+        let host = self.on(channel_id);
+        let raw = host
+            .api
+            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .await?;
+        host.readable_message(&raw).await
+    }
+
+    /// Decrypts a raw envelope with this device's keys.
+    pub async fn decrypt_envelope(&self, envelope: &Envelope) -> MessageContent {
+        super::message::content_from(&self.inner.decrypt(envelope).await)
+    }
+
+    /// Posts `build`'s envelope, catching up and retrying while the group or epoch is not
+    /// current (§4.10).
+    async fn post_signed(
+        &self,
+        channel_id: &str,
+        method: Method,
+        path: &str,
+        mut build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
+    ) -> ChatResult<Value> {
+        let host = self.on(channel_id);
+        let mut client_ref: Option<B64> = None;
+        for _ in 0..12 {
+            let gid = host.channel_group(channel_id).await?;
+            let built = {
+                let mut engine = host.engine.lock().await;
+                let r = build(&mut engine, &gid, client_ref.as_ref());
+                let _ = engine.storage().persist();
+                r
+            };
+            let envelope = match built {
+                Ok(e) => e,
+                Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
+                    // Not in the group yet: the welcome is on its way.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            client_ref = Some(envelope.client_ref.clone());
+            let body =
+                serde_json::to_value(&envelope).map_err(|e| ChatError::protocol(e.to_string()))?;
+            match host.api.call(method.clone(), path, &[], Some(&body)).await {
+                Ok(v) => return Ok(v),
+                Err(ChatError::Api {
+                    code:
+                        ChatErrorCode::StaleEpoch
+                        | ChatErrorCode::GroupPending
+                        | ChatErrorCode::NotEntitled
+                        | ChatErrorCode::CertUnverifiable,
+                    details,
+                    ..
+                }) => {
+                    if let Some(g) = details["group_id"].as_str() {
+                        host.set_group(channel_id, g);
+                    }
+                    host.catch_up(&envelope.group_id).await?;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ChatError::Timeout(
+            "the message could not be sent in the current epoch".into(),
+        ))
+    }
+
+    /// Sends a message: encrypts and signs it and posts it, retrying across epoch changes.
+    ///
+    /// # Errors
+    ///
+    /// On API or encryption errors.
+    pub async fn send_message(
+        &self,
+        channel_id: &str,
+        draft: &MessageDraft,
+    ) -> ChatResult<Message> {
+        let host = self.on(channel_id);
+        let body = json!({
+            "text": draft.text, "format": "markdown", "reply_to": draft.reply_to,
+            "attachments": draft.attachments, "embeds": [], "silent": draft.silent,
+            "mentions": draft.mentions,
+        });
+        let hints = (!draft.silent).then(|| MentionHints {
+            users: draft.mentions.users.clone(),
+            roles: draft.mentions.roles.clone(),
+            everyone: draft.mentions.everyone,
+        });
+        let ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
+        let raw = self
+            .post_signed(
+                channel_id,
+                Method::POST,
+                &format!("/channels/{channel_id}/messages"),
+                |engine, gid, cref| {
+                    let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
+                    d.mention_hints.clone_from(&hints);
+                    d.attachment_ids.clone_from(&ids);
+                    d.client_ref = cref.cloned();
+                    engine.encrypt(d)
+                },
+            )
+            .await?;
+        host.message_from(&raw).await
+    }
+
+    /// Sends a plain text message.
+    ///
+    /// # Errors
+    ///
+    /// As [`ChatClient::send_message`].
+    pub async fn send_text(&self, channel_id: &str, text: &str) -> ChatResult<Message> {
+        self.send_message(channel_id, &MessageDraft::text(text))
+            .await
+    }
+
+    /// Edits one of this actor's messages.
+    ///
+    /// # Errors
+    ///
+    /// On API or encryption errors.
+    pub async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> ChatResult<()> {
+        let body = json!({ "text": text, "embeds": [], "mentions": { "users": [], "roles": [], "everyone": false }, "kept_attachments": [] });
+        self.post_signed(
+            channel_id,
+            Method::POST,
+            &format!("/channels/{channel_id}/messages/{message_id}/edits"),
+            |engine, gid, cref| {
+                engine.encrypt(EnvelopeDraft {
+                    channel_id: channel_id.to_owned(),
+                    group_id: gid.clone(),
+                    kind: EnvelopeKind::Edit,
+                    target_id: Some(message_id.to_owned()),
+                    body: body.clone(),
+                    attachment_ids: Vec::new(),
+                    mention_hints: None,
+                    reaction_tag: None,
+                    client_ref: cref.cloned(),
+                })
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Deletes a message (own, or any with `MANAGE_MESSAGES`).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        host.api
+            .call(
+                Method::DELETE,
+                &format!("/channels/{channel_id}/messages/{message_id}"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Reacts to a message with an emoji.
+    ///
+    /// # Errors
+    ///
+    /// On API or encryption errors, e.g. when the message's key is missing.
+    pub async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        let raw = host
+            .api
+            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .await?;
+        let target: Envelope =
+            serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
+        self.post_signed(
+            channel_id,
+            Method::PUT,
+            &format!("/channels/{channel_id}/messages/{message_id}/reactions"),
+            |engine, gid, _| engine.react(gid, &target, emoji),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Removes this actor's reaction.
+    ///
+    /// # Errors
+    ///
+    /// On API or encryption errors.
+    pub async fn remove_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        let raw = host
+            .api
+            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .await?;
+        let target: Envelope =
+            serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
+        let tag = host.engine.lock().await.reaction_tag(
+            &target,
+            &Emoji {
+                unicode: emoji.to_owned(),
+            },
+        )?;
+        host.api
+            .call(
+                Method::DELETE,
+                &format!(
+                    "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                    B64::encode(&tag)
+                ),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    // ---- attachments ---------------------------------------------------------------
+
+    /// Encrypts and uploads a file; put the result into a [`MessageDraft`].
+    ///
+    /// # Errors
+    ///
+    /// On API or encryption errors.
+    pub async fn upload_attachment(
+        &self,
+        channel_id: &str,
+        name: &str,
+        mime: &str,
+        data: &[u8],
+    ) -> ChatResult<AttachmentRef> {
+        let host = self.on(channel_id);
+        let (file, blob) = host.engine.lock().await.encrypt_attachment(data)?;
+        let slot = host
+            .api
+            .post(
+                &format!("/channels/{channel_id}/attachments"),
+                &json!({ "size": blob.len(), "sha256": file.sha256 }),
+            )
+            .await?;
+        let id = slot["id"]
+            .as_str()
+            .ok_or_else(|| ChatError::protocol("attachment id"))?
+            .to_owned();
+        host.api
+            .put_bytes(&format!("/attachments/{id}/content"), blob)
+            .await?;
+        Ok(AttachmentRef {
+            id,
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: data.len() as u64,
+            file,
+            width: None,
+            height: None,
+            duration_ms: None,
+            spoiler: false,
+            thumbnail: None,
+        })
+    }
+
+    /// Downloads and decrypts an attachment of a message.
+    ///
+    /// # Errors
+    ///
+    /// On API errors, or if the blob does not match its digest.
+    pub async fn download_attachment(&self, attachment: &AttachmentRef) -> ChatResult<Vec<u8>> {
+        let blob = self
+            .inner
+            .api
+            .get_bytes(&format!("/attachments/{}/content", attachment.id))
+            .await?;
+        let mut dec = FileDecryptor::new(&attachment.file)?;
+        let mut out = dec.update(&blob)?;
+        out.extend(dec.finish()?);
+        Ok(out)
+    }
+
+    // ---- typing, presence, read state --------------------------------------------
+
+    /// Tells the channel this actor is typing.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn typing(&self, channel_id: &str) -> ChatResult<()> {
+        let host = self.on(channel_id);
+        host.api
+            .call(
+                Method::POST,
+                &format!("/channels/{channel_id}/typing"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn command(&self, name: &str, data: &Value) {
+        for host in self.registry.all() {
+            host.gateway.send(GwEnvelope::new(
+                GatewayNamespace::Extension(chat_namespace()),
+                1,
+                Some(json!({ "t": name, "data": data })),
+            ));
+        }
+    }
+
+    /// Sets this connection's status: `online`, `idle`, `dnd` or `invisible`. Send it again
+    /// after [`Event::Connected`] if it is not `online`.
+    pub fn set_presence(&self, status: &str) {
+        self.command("presence.set", &json!({ "status": status }));
+    }
+
+    /// Focuses a community to receive its typing and presence events (`None` = none).
+    pub fn focus(&self, community_id: Option<&str>) {
+        self.command("focus", &json!({ "community_id": community_id }));
+    }
+
+    /// The read states of all channels.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_read_states(&self) -> ChatResult<Vec<ReadState>> {
+        let mut all = Vec::new();
+        for host in self.registry.all() {
+            let page: Paged<ReadState> = host
+                .api
+                .typed(Method::GET, "/me/read-states", &[], None)
+                .await?;
+            all.extend(page.items);
+        }
+        Ok(all)
+    }
+
+    /// Marks a channel read up to a message.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn mark_read(&self, channel_id: &str, message_id: &str) -> ChatResult<ReadState> {
+        let host = self.on(channel_id);
+        host.api
+            .typed(
+                Method::PUT,
+                &format!("/channels/{channel_id}/read"),
+                &[],
+                Some(&json!({ "message_id": message_id })),
+            )
+            .await
+    }
+
+    // ---- profile and spaces ----------------------------------------------------------
+
+    /// A profile; `fid` must be provided by the server.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` for unknown actors.
+    pub async fn get_profile(&self, fid: &str) -> ChatResult<Profile> {
+        self.inner
+            .api
+            .typed(Method::GET, &format!("/actors/{fid}/profile"), &[], None)
+            .await
+    }
+
+    /// Changes this actor's display name (`Some(None)` clears it).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn update_profile(&self, display_name: Option<Option<&str>>) -> ChatResult<Profile> {
+        let mut body = json!({});
+        if let Some(n) = display_name {
+            body["display_name"] = json!(n);
+        }
+        self.inner
+            .api
+            .typed(Method::PATCH, "/me/profile", &[], Some(&body))
+            .await
+    }
+
+    /// The space list (§5.2).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_spaces(&self) -> ChatResult<Vec<Space>> {
+        let page: Paged<Space> = self
+            .inner
+            .api
+            .typed(Method::GET, "/me/spaces", &[], None)
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Adds or replaces a space.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn put_space(&self, space: &Space) -> ChatResult<Space> {
+        let key = space.key.replace('/', "%2F");
+        self.inner
+            .api
+            .typed(
+                Method::PUT,
+                &format!("/me/spaces/{key}"),
+                &[],
+                Some(&json_of(space)?),
+            )
+            .await
+    }
+
+    /// Retires one of this actor's devices on this server (§5.10.6).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn retire_device(&self, session_id: &str) -> ChatResult<()> {
+        self.inner
+            .api
+            .call(
+                Method::POST,
+                &format!("/me/devices/{session_id}/retire"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+}

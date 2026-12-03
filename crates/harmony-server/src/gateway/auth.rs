@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use harmony_core::fid::Fid;
-use harmony_core::gateway::ChannelAction;
+use harmony_core::gateway::{ChannelAction, Envelope};
 use harmony_core::session_id::SessionId;
 
 /// A boxed future, so the gateway traits stay usable as trait objects.
@@ -115,6 +115,50 @@ impl ServicePolicy for StaticServices {
                 Err("Service not found".to_owned())
             }
         })
+    }
+}
+
+/// What a [`ServiceHooks::command`] call did with a client message.
+#[derive(Debug)]
+pub enum Handled {
+    /// The namespace belongs to no extension that registered hooks.
+    No,
+    /// The extension handled it, optionally answering with an event for the session (such as
+    /// a command error).
+    Yes(Option<Envelope>),
+}
+
+/// Lets an extension take part in the lifetime of its service channel: it hears about
+/// subscriptions and connection ends, and receives the messages its namespace sends (core
+/// §10.7.1.1). Every method has a no-op default.
+pub trait ServiceHooks: Send + Sync + 'static {
+    /// `key` subscribed to `service`; the Service Channel ACK was queued before this call.
+    fn subscribed<'a>(&'a self, _key: &'a SessionKey, _service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// `key` left `service`.
+    fn unsubscribed<'a>(&'a self, _key: &'a SessionKey, _service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// A client message of an extension namespace.
+    fn command<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _envelope: &'a Envelope,
+    ) -> BoxFuture<'a, Handled> {
+        Box::pin(async { Handled::No })
+    }
+
+    /// The connection of `key` ended (the session may still be resumed).
+    fn disconnected<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// `key` resumed its session and is still subscribed to `services`.
+    fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 }
 

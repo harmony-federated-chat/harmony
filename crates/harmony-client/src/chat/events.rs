@@ -1,0 +1,316 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! High-level events of the chat client. MLS housekeeping (welcomes, commits, leases, history
+//! requests) is consumed by the client and never shows up here.
+
+use serde_json::Value;
+
+use super::message::Message;
+use super::model::{Channel, Community, CommunityView, Member, Presence, ReadState, Ready, Role};
+
+/// Something that happened.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The gateway connected (`resumed` after a short outage, no state was lost).
+    Connected {
+        /// Whether the earlier session was resumed.
+        resumed: bool,
+    },
+    /// The connection was lost; the client reconnects on its own.
+    Disconnected {
+        /// The close reason.
+        reason: String,
+    },
+    /// The client stopped for good (refused token or closed).
+    Closed {
+        /// The close reason.
+        reason: String,
+    },
+    /// The initial state after (re)subscribing. Rebuild everything from it.
+    Ready(Box<Ready>),
+    /// A community was created or joined.
+    CommunityCreated(CommunityView),
+    /// A community changed.
+    CommunityUpdated(Community),
+    /// This actor left or lost a community.
+    CommunityRemoved {
+        /// Community.
+        community_id: String,
+        /// `left`, `kicked`, `banned` or `deleted`.
+        reason: String,
+    },
+    /// A channel appeared.
+    ChannelCreated(Channel),
+    /// A channel changed.
+    ChannelUpdated(Channel),
+    /// A channel went away.
+    ChannelDeleted {
+        /// Channel.
+        id: String,
+        /// Community.
+        community_id: String,
+    },
+    /// A role appeared.
+    RoleCreated(Role),
+    /// A role changed.
+    RoleUpdated(Role),
+    /// A role went away.
+    RoleDeleted {
+        /// Role.
+        id: String,
+        /// Community.
+        community_id: String,
+    },
+    /// Someone joined a community.
+    MemberJoined(Member),
+    /// A membership changed.
+    MemberUpdated(Member),
+    /// Someone left a community.
+    MemberRemoved {
+        /// Community.
+        community_id: String,
+        /// Actor.
+        fid: String,
+    },
+    /// A DM was created.
+    DmCreated(Channel),
+    /// A DM changed.
+    DmUpdated(Channel),
+    /// This actor was removed from a DM.
+    DmRemoved {
+        /// Channel.
+        id: String,
+        /// `left` or `removed`.
+        reason: String,
+    },
+    /// A new message, decrypted if possible.
+    MessageCreated(Message),
+    /// A message announced as pending by [`Event::MessageCreated`] became readable.
+    MessageDecrypted(Message),
+    /// A message was edited. `edit` is the edit itself, decrypted, and verified to come from
+    /// the message's author.
+    MessageUpdated {
+        /// Channel.
+        channel_id: String,
+        /// The edited message.
+        message_id: String,
+        /// The new text and mentions, if readable.
+        edit: Option<super::message::MessageBody>,
+    },
+    /// A message was deleted.
+    MessageDeleted {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        id: String,
+    },
+    /// Someone reacted.
+    ReactionAdded {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        message_id: String,
+        /// Opaque tag.
+        tag: String,
+        /// The emoji, if readable.
+        emoji: Option<String>,
+        /// Who.
+        fid: String,
+        /// Count after the change.
+        count: u64,
+    },
+    /// Someone removed a reaction.
+    ReactionRemoved {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        message_id: String,
+        /// Opaque tag.
+        tag: String,
+        /// Who.
+        fid: String,
+        /// Count after the change.
+        count: u64,
+    },
+    /// Someone is typing.
+    Typing {
+        /// Channel.
+        channel_id: String,
+        /// Who.
+        fid: String,
+        /// Until when (ms).
+        until: u64,
+    },
+    /// Someone's presence changed.
+    Presence(Presence),
+    /// A read state changed on another device.
+    ReadStateUpdated(ReadState),
+    /// This actor was mentioned.
+    Mention {
+        /// Channel.
+        channel_id: String,
+        /// Community, `None` in DMs.
+        community_id: Option<String>,
+        /// Message.
+        message_id: String,
+    },
+    /// New keys arrived (a welcome, a history share or a device sync): messages shown as
+    /// pending may be readable now, so list them again.
+    KeysUpdated,
+    /// This device was removed from an encrypted group (kicked, banned, left).
+    GroupLeft {
+        /// The group (b64u).
+        group_id: String,
+    },
+    /// A device of this actor appeared on the provider.
+    DeviceAdded {
+        /// Its session.
+        session_id: String,
+    },
+    /// A device of this actor was removed.
+    DeviceRemoved {
+        /// Its session.
+        session_id: String,
+    },
+    /// A command of this client was refused.
+    CommandError {
+        /// The command.
+        command: String,
+        /// The error code.
+        code: String,
+        /// The message.
+        message: String,
+    },
+    /// An event this client version does not know.
+    Unknown {
+        /// Its name.
+        name: String,
+        /// Its data.
+        data: Value,
+    },
+}
+
+fn de<T: serde::de::DeserializeOwned>(data: &Value) -> Option<T> {
+    serde_json::from_value(data.clone()).ok()
+}
+
+fn s(data: &Value, key: &str) -> Option<String> {
+    data.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn n(data: &Value, key: &str) -> u64 {
+    data.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Translates a dispatch that needs no decryption and no MLS handling. `None` for events the
+/// client handles itself (messages, MLS) and for malformed data.
+#[must_use]
+pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
+    Some(match name {
+        "community.create" => Event::CommunityCreated(de(data)?),
+        "community.update" => Event::CommunityUpdated(de(data)?),
+        "community.remove" => Event::CommunityRemoved {
+            community_id: s(data, "community_id")?,
+            reason: s(data, "reason").unwrap_or_default(),
+        },
+        "channel.create" => Event::ChannelCreated(de(data)?),
+        "channel.update" => Event::ChannelUpdated(de(data)?),
+        "channel.delete" => Event::ChannelDeleted {
+            id: s(data, "id")?,
+            community_id: s(data, "community_id")?,
+        },
+        "role.create" => Event::RoleCreated(de(data)?),
+        "role.update" => Event::RoleUpdated(de(data)?),
+        "role.delete" => Event::RoleDeleted {
+            id: s(data, "id")?,
+            community_id: s(data, "community_id")?,
+        },
+        "member.add" => Event::MemberJoined(de(data)?),
+        "member.update" => Event::MemberUpdated(de(data)?),
+        "member.remove" => Event::MemberRemoved {
+            community_id: s(data, "community_id")?,
+            fid: s(data, "fid")?,
+        },
+        "dm.create" => Event::DmCreated(de(data)?),
+        "dm.update" => Event::DmUpdated(de(data)?),
+        "dm.remove" => Event::DmRemoved {
+            id: s(data, "id")?,
+            reason: s(data, "reason").unwrap_or_default(),
+        },
+        "message.delete" => Event::MessageDeleted {
+            channel_id: s(data, "channel_id")?,
+            id: s(data, "id")?,
+        },
+        "reaction.remove" => Event::ReactionRemoved {
+            channel_id: s(data, "channel_id")?,
+            message_id: s(data, "message_id")?,
+            tag: s(data, "tag")?,
+            fid: s(data, "fid")?,
+            count: n(data, "count"),
+        },
+        "typing.start" => Event::Typing {
+            channel_id: s(data, "channel_id")?,
+            fid: s(data, "fid")?,
+            until: n(data, "until"),
+        },
+        "presence.update" => Event::Presence(de(data)?),
+        "read_state.update" => Event::ReadStateUpdated(de(data)?),
+        "mention" => Event::Mention {
+            channel_id: s(data, "channel_id")?,
+            community_id: s(data, "community_id"),
+            message_id: s(data, "message_id")?,
+        },
+        "device.add" => Event::DeviceAdded {
+            session_id: s(data, "session_id")?,
+        },
+        "device.remove" => Event::DeviceRemoved {
+            session_id: s(data, "session_id")?,
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn plain_events_become_typed_events() {
+        let e = translate_plain(
+            "typing.start",
+            &json!({ "channel_id": "c", "fid": "a@x.org", "until": 5 }),
+        );
+        assert_eq!(
+            e,
+            Some(Event::Typing {
+                channel_id: "c".into(),
+                fid: "a@x.org".into(),
+                until: 5
+            })
+        );
+        let e = translate_plain(
+            "member.add",
+            &json!({ "community_id": "c", "fid": "b@x.org", "roles": [], "joined_at": 1 }),
+        );
+        assert!(matches!(e, Some(Event::MemberJoined(m)) if m.fid == "b@x.org"));
+        let e = translate_plain("channel.delete", &json!({ "id": "1", "community_id": "2" }));
+        assert_eq!(
+            e,
+            Some(Event::ChannelDeleted {
+                id: "1".into(),
+                community_id: "2".into()
+            })
+        );
+    }
+
+    #[test]
+    fn messages_and_mls_are_not_plain_and_garbage_is_dropped() {
+        assert_eq!(translate_plain("message.create", &json!({})), None);
+        assert_eq!(translate_plain("mls.commit", &json!({})), None);
+        assert_eq!(translate_plain("typing.start", &json!({ "x": 1 })), None);
+    }
+}

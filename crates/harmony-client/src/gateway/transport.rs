@@ -50,7 +50,7 @@ pub trait Connector: Send + Sync + 'static {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{TungsteniteConnection, TungsteniteConnector};
+pub use native::{RootedConnector, TungsteniteConnection, TungsteniteConnector};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -65,6 +65,111 @@ mod native {
     /// Connects with `tokio-tungstenite`; `wss://` URLs use rustls.
     #[derive(Debug, Clone, Copy, Default)]
     pub struct TungsteniteConnector;
+
+    /// The DER bytes of every `CERTIFICATE` block of a PEM bundle.
+    fn pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+        use base64::Engine as _;
+        let mut out = Vec::new();
+        let mut rest = pem;
+        while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+            let body = &rest[start + "-----BEGIN CERTIFICATE-----".len()..];
+            let Some(end) = body.find("-----END CERTIFICATE-----") else {
+                break;
+            };
+            let b64: String = body[..end].split_whitespace().collect();
+            if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                out.push(der);
+            }
+            rest = &body[end..];
+        }
+        out
+    }
+
+    /// Connects like [`TungsteniteConnector`] and also trusts the root certificates of the PEM
+    /// file named by `HARMONY_EXTRA_CA_FILE` (see [`crate::tls`]), for `wss://` servers behind
+    /// a private certificate authority.
+    #[derive(Clone)]
+    pub struct RootedConnector {
+        config: Option<std::sync::Arc<rustls::ClientConfig>>,
+    }
+
+    impl std::fmt::Debug for RootedConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RootedConnector")
+                .field("extra_roots", &self.config.is_some())
+                .finish()
+        }
+    }
+
+    impl RootedConnector {
+        /// Trusts the built-in roots and the certificates in `ca_file`, if given.
+        ///
+        /// # Errors
+        ///
+        /// A description of the problem if the file cannot be read or holds no certificate.
+        pub fn new(ca_file: Option<&std::path::Path>) -> Result<Self, String> {
+            let Some(path) = ca_file else {
+                return Ok(Self { config: None });
+            };
+            let pem =
+                std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let certs = pem_certificates(&String::from_utf8_lossy(&pem));
+            if certs.is_empty() {
+                return Err(format!("{} holds no certificate", path.display()));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            for der in certs {
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Self {
+                config: Some(std::sync::Arc::new(config)),
+            })
+        }
+
+        /// The connector the process should use: the roots of `HARMONY_EXTRA_CA_FILE` if it
+        /// is set.
+        ///
+        /// # Errors
+        ///
+        /// As [`RootedConnector::new`].
+        pub fn from_env() -> Result<Self, String> {
+            let file = std::env::var_os(crate::tls::EXTRA_CA_ENV).filter(|v| !v.is_empty());
+            Self::new(file.as_deref().map(std::path::Path::new))
+        }
+    }
+
+    impl Connector for RootedConnector {
+        type Conn = TungsteniteConnection;
+
+        fn connect<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
+            Box::pin(async move {
+                let tls = self
+                    .config
+                    .clone()
+                    .map(tokio_tungstenite::Connector::Rustls);
+                let (socket, _) =
+                    tokio_tungstenite::connect_async_tls_with_config(url, None, false, tls)
+                        .await
+                        .map_err(|e| TransportError(e.to_string()))?;
+                Ok(TungsteniteConnection {
+                    socket,
+                    closed: None,
+                })
+            })
+        }
+    }
 
     /// A native WebSocket connection.
     pub struct TungsteniteConnection {
@@ -140,5 +245,42 @@ mod native {
                 let _ = self.socket.close(Some(frame)).await;
             })
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pem_tests {
+    #[test]
+    fn a_missing_or_empty_ca_file_is_reported() {
+        let dir = std::env::temp_dir().join(format!("harmony-ws-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = super::RootedConnector::new(Some(&dir.join("nope.pem"))).unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        std::fs::write(dir.join("e.pem"), "nothing").unwrap();
+        let err = super::RootedConnector::new(Some(&dir.join("e.pem"))).unwrap_err();
+        assert!(err.contains("no certificate"), "{err}");
+        assert!(super::RootedConnector::new(None).is_ok());
+    }
+
+    #[test]
+    fn a_certificate_bundle_is_accepted() {
+        let key = harmony_core::keys::SigningKey::from_ed25519_seed([3; 32]);
+        let csr = harmony_core::certs::IdCsr::home_server("example.org", &key).unwrap();
+        let cert = harmony_core::certs::IdCert::self_sign(
+            &csr,
+            &key,
+            harmony_core::certs::Serial::try_from(1).unwrap(),
+            harmony_core::certs::ValidityPeriod {
+                not_before: 0,
+                not_after: 4_000_000_000,
+            },
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("harmony-ws-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ca.pem"), cert.to_pem()).unwrap();
+        // An Ed25519 root may be unusable for TLS verification, but the bundle itself parses.
+        let r = super::RootedConnector::new(Some(&dir.join("ca.pem")));
+        assert!(r.is_ok(), "{r:?}");
     }
 }

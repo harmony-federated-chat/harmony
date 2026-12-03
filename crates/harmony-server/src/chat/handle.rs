@@ -4,6 +4,10 @@
 //! What the gateway glue calls: subscribing a device to the service channel (spec §6.1),
 //! commands (§6.5), sweeping and the `ready` payload (§6.3.1).
 
+use harmony_core::{
+    gateway::{Envelope, GatewayNamespace},
+    namespace::Namespace,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -14,6 +18,7 @@ use super::{
     mls, profile, readstate, scope,
     state::ChatState,
 };
+use crate::gateway::{BoxFuture, GatewayState, Handled, ServiceHooks, SessionKey};
 
 /// A handle on the chat extension for the rest of the server. Cheap to clone.
 #[derive(Clone, Debug)]
@@ -150,5 +155,94 @@ impl ChatHandle {
             );
         }
         Ok(ready)
+    }
+}
+
+/// Opcode of command errors (spec §6.2).
+const OP_COMMAND_ERROR: u16 = 2;
+/// Opcode of commands (spec §6.2).
+const OP_COMMAND: u16 = 1;
+
+impl ChatHandle {
+    /// Wires the extension into the gateway: subscribing to the service channel sends `ready`,
+    /// commands are handled and connection ends update presence (spec §6).
+    pub fn install(&self, gateway: &GatewayState) {
+        gateway.set_hooks(std::sync::Arc::new(self.clone()));
+    }
+
+    fn namespace() -> Namespace {
+        super::SERVICE
+            .parse()
+            .expect("the service name is a valid namespace")
+    }
+}
+
+impl ServiceHooks for ChatHandle {
+    fn subscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if service == super::SERVICE
+                && let Err(err) = self
+                    .subscribe(&key.fid.to_string(), key.session.as_ref())
+                    .await
+            {
+                tracing::warn!(code = err.code().as_str(), "chat subscribe failed");
+            }
+        })
+    }
+
+    fn unsubscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if service == super::SERVICE {
+                let _ = self
+                    .unsubscribe(&key.fid.to_string(), key.session.as_ref())
+                    .await;
+            }
+        })
+    }
+
+    fn command<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        envelope: &'a Envelope,
+    ) -> BoxFuture<'a, Handled> {
+        Box::pin(async move {
+            if envelope.n != GatewayNamespace::Extension(Self::namespace())
+                || envelope.op != OP_COMMAND
+            {
+                return Handled::No;
+            }
+            let d = envelope.d.clone().unwrap_or(Value::Null);
+            let name = d.get("t").and_then(Value::as_str).unwrap_or_default();
+            let data = d.get("data").cloned().unwrap_or(Value::Null);
+            let result = self
+                .command(&key.fid.to_string(), key.session.as_ref(), name, &data)
+                .await;
+            Handled::Yes(result.err().map(|err| {
+                Envelope::new(
+                    envelope.n.clone(),
+                    OP_COMMAND_ERROR,
+                    Some(json!({ "t": name, "code": err.code().as_str(), "message": err.to_string() })),
+                )
+            }))
+        })
+    }
+
+    fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self
+                .unsubscribe(&key.fid.to_string(), key.session.as_ref())
+                .await;
+        })
+    }
+
+    fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if services.iter().any(|s| s == super::SERVICE) {
+                let _ = self
+                    .state
+                    .connect(&key.fid.to_string(), key.session.as_ref())
+                    .await;
+            }
+        })
     }
 }

@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 pub use transport::{Connection, Connector, Frame, TransportError};
 #[cfg(not(target_arch = "wasm32"))]
-pub use transport::{TungsteniteConnection, TungsteniteConnector};
+pub use transport::{RootedConnector, TungsteniteConnection, TungsteniteConnector};
 
 /// Settings of a [`GatewayClient`].
 #[derive(Debug, Clone)]
@@ -112,6 +112,7 @@ impl Stream for GatewayEvents {
 pub(crate) enum Command {
     Subscribe(String),
     Unsubscribe(String),
+    Send(harmony_core::gateway::Envelope),
     Close,
 }
 
@@ -137,7 +138,12 @@ impl GatewayClient {
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn connect_native(config: GatewayClientConfig) -> (Self, GatewayEvents) {
-        Self::connect(TungsteniteConnector, config)
+        // `wss://` trusts the roots of `HARMONY_EXTRA_CA_FILE` as the HTTP client does; an
+        // unusable file is reported by the HTTP client first, so fall back to the defaults.
+        match RootedConnector::from_env() {
+            Ok(connector) => Self::connect(connector, config),
+            Err(_) => Self::connect(TungsteniteConnector, config),
+        }
     }
 
     /// Subscribes to a service channel (core §10.3). The server's answer
@@ -150,6 +156,13 @@ impl GatewayClient {
     /// Unsubscribes from a service channel.
     pub fn unsubscribe(&self, service: impl Into<String>) {
         let _ = self.commands.send(Command::Unsubscribe(service.into()));
+    }
+
+    /// Sends a message of an extension namespace (for example a command of a service) on the
+    /// established session. Dropped silently while the client is not connected: send state such
+    /// as presence again after [`GatewayEvent::Connected`].
+    pub fn send(&self, envelope: harmony_core::gateway::Envelope) {
+        let _ = self.commands.send(Command::Send(envelope));
     }
 
     /// Closes the connection and stops the client.

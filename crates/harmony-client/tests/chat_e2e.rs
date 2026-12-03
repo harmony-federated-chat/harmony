@@ -1,0 +1,616 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The chat SDK against the real harmony-server router, in-process, with a real database
+//! (`HARMONY_TEST_DATABASE_URL`; the tests skip without it). Everything is driven through
+//! `ChatClient` and its event stream: no test code touches MLS or envelopes, except to check
+//! that a removed member cannot read.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::unused_self,
+    clippy::format_collect,
+    clippy::assigning_clones
+)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use harmony_client::chat::{
+    ChatClient, ChatClientConfig, ChatEvents, Event, FileStore, Message, MessageContent,
+    MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
+};
+use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
+use harmony_core::fid::Fid;
+use harmony_core::keys::SigningKey;
+use harmony_core::session_id::SessionId;
+use harmony_e2ee::signing::serial_to_uint64s;
+use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
+use harmony_server::chat::{CertLookup, ChatServices, StaticCerts, testing::StaticTokens};
+use harmony_server::gateway::{GatewayState, StaticServices};
+use harmony_server::{AppState, Config};
+
+const DOMAIN: &str = "example.org";
+const WAIT: Duration = Duration::from_secs(30);
+
+// ---- certificates -------------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct Directory(Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+
+impl CertResolver for Directory {
+    fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
+        match self
+            .0
+            .read()
+            .unwrap()
+            .get(&(fid.to_string(), session_id.to_string()))
+        {
+            Some(c) => Lookup::Found(c.clone()),
+            None => Lookup::NotFound,
+        }
+    }
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+struct HomeServer {
+    key: SigningKey,
+    cert: IdCert,
+    next_serial: u64,
+}
+
+impl HomeServer {
+    fn new(domain: &str) -> Self {
+        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let csr = IdCsr::home_server(domain, &key).unwrap();
+        let validity = ValidityPeriod {
+            not_before: now_s() - 7200,
+            not_after: now_s() + 365 * 86400,
+        };
+        let cert = IdCert::self_sign(&csr, &key, Serial::try_from(1).unwrap(), validity).unwrap();
+        Self {
+            key,
+            cert,
+            next_serial: 1000,
+        }
+    }
+
+    fn issue(&mut self, fid: &str, session: &str) -> (SigningKey, IdCert) {
+        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let csr = IdCsr::actor(
+            &fid.parse::<Fid>().unwrap(),
+            session.parse::<SessionId>().unwrap(),
+            &key,
+        )
+        .unwrap();
+        let validity = ValidityPeriod {
+            not_before: now_s() - 3600,
+            not_after: now_s() + 30 * 86400,
+        };
+        let cert = IdCert::issue(
+            &csr,
+            &self.cert,
+            &self.key,
+            Serial::try_from(self.next_serial).unwrap(),
+            validity,
+            now_s(),
+        )
+        .unwrap();
+        self.next_serial += 1;
+        (key, cert)
+    }
+}
+
+// ---- the world --------------------------------------------------------------------
+
+struct World {
+    url: String,
+    home: HomeServer,
+    tokens: Arc<StaticTokens>,
+    certs: Arc<StaticCerts>,
+    directory: Directory,
+    data: tempfile::TempDir,
+    _attachments: tempfile::TempDir,
+}
+
+fn hex(n: usize) -> String {
+    (0..n)
+        .map(|_| format!("{:x}", rand::random::<u8>() % 16))
+        .collect()
+}
+
+impl World {
+    async fn new() -> Option<Self> {
+        let Ok(db) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let pool = harmony_server::db::connect(&db, Duration::from_secs(30), 10)
+            .await
+            .unwrap();
+        harmony_server::db::migrate(&pool).await.unwrap();
+        let attachments = tempfile::tempdir().unwrap();
+        let vars = [
+            ("HARMONY_DATABASE_URL", db.as_str()),
+            ("HARMONY_DOMAIN", DOMAIN),
+            ("HARMONY_WEB_DIR", "/nonexistent/harmony-web"),
+        ];
+        let config = Config::from_sources(None, |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+        .unwrap();
+        let tokens = Arc::new(StaticTokens::default());
+        let certs = Arc::new(StaticCerts::default());
+        let gateway = GatewayState::new(
+            config.gateway.clone(),
+            tokens.clone(),
+            Arc::new(StaticServices::new([harmony_server::chat::SERVICE])),
+        );
+        let state = AppState::new(config, pool).with_gateway(gateway);
+        let mut settings = state.config.chat.clone();
+        settings.storage_dir = attachments.path().to_path_buf();
+        let services = ChatServices::new(&state)
+            .with_auth(tokens.clone())
+            .with_certs(certs.clone())
+            .with_settings(settings);
+        let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
+        handle.install(&state.gateway);
+        let app = harmony_server::router_with(state, vec![extension]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Some(Self {
+            url,
+            home: HomeServer::new(DOMAIN),
+            tokens,
+            certs,
+            directory: Directory::default(),
+            data: tempfile::tempdir().unwrap(),
+            _attachments: attachments,
+        })
+    }
+
+    fn actor(&self) -> String {
+        format!("u{}@{DOMAIN}", hex(12))
+    }
+
+    /// A new device of `fid`: certificate, token, and a running chat client with file storage.
+    async fn device(&mut self, fid: &str) -> Dev {
+        let session = format!("s{}", hex(6));
+        let (key, cert) = self.home.issue(fid, &session);
+        let token = format!("tok-{}", hex(16));
+        self.tokens.insert(&token, fid, &session);
+        self.certs.insert(
+            fid,
+            &session,
+            &serial_to_uint64s(cert.serial()).unwrap(),
+            CertLookup::Verified(key.verifying_key()),
+        );
+        self.directory
+            .0
+            .write()
+            .unwrap()
+            .entry((fid.to_owned(), session.clone()))
+            .or_insert_with(|| SessionCerts {
+                home_server: self.home.cert.clone(),
+                certs: Vec::new(),
+                revoked_at: None,
+            })
+            .certs
+            .push(cert.clone());
+        let source = Arc::new(StaticTokenSource::new(token, key, cert));
+        let mut dev = Dev {
+            fid: fid.to_owned(),
+            session,
+            source,
+            client: None,
+            events: None,
+            dir: self.data.path().to_path_buf(),
+        };
+        dev.boot(self).await;
+        dev
+    }
+}
+
+struct Dev {
+    fid: String,
+    session: String,
+    source: Arc<StaticTokenSource>,
+    client: Option<ChatClient<FileStore>>,
+    events: Option<ChatEvents>,
+    dir: PathBuf,
+}
+
+impl Dev {
+    /// (Re)starts the client from whatever is in the device's storage file.
+    async fn boot(&mut self, world: &World) {
+        let store = FileStore::open_device(&self.dir, &self.fid, &self.session).unwrap();
+        let mut config = ChatClientConfig::new(&world.url).unwrap();
+        config.host = DOMAIN.to_owned();
+        let (client, mut events) = ChatClient::start(
+            config,
+            self.source.clone(),
+            store,
+            Arc::new(world.directory.clone()),
+        )
+        .await
+        .unwrap();
+        // The first thing a device gets is its state.
+        wait_event(&mut events, |e| matches!(e, Event::Ready(_)).then_some(())).await;
+        self.client = Some(client);
+        self.events = Some(events);
+    }
+
+    fn c(&self) -> &ChatClient<FileStore> {
+        self.client.as_ref().unwrap()
+    }
+
+    fn stop(&mut self) {
+        self.c().close();
+        self.client = None;
+        self.events = None;
+    }
+
+    /// Waits for an event `f` accepts, skipping all others.
+    async fn expect<T>(&mut self, f: impl Fn(&Event) -> Option<T>) -> T {
+        wait_event(self.events.as_mut().unwrap(), f).await
+    }
+
+    async fn expect_text(&mut self, channel: &str, text: &str) -> Message {
+        let (channel, text) = (channel.to_owned(), text.to_owned());
+        self.expect(move |e| match e {
+            Event::MessageCreated(m) | Event::MessageDecrypted(m)
+                if m.channel_id == channel && m.text() == Some(text.as_str()) =>
+            {
+                Some(m.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Lists the latest messages until every one is readable.
+    async fn texts(&self, channel: &str) -> Vec<String> {
+        let mut last = Vec::new();
+        let channel = channel.to_owned();
+        let c = self.c().clone();
+        let result = tokio::time::timeout(WAIT, async {
+            loop {
+                let page = c
+                    .list_messages(&channel, &MessageQuery::default())
+                    .await
+                    .unwrap();
+                if page
+                    .items
+                    .iter()
+                    .all(|m| matches!(m.content, MessageContent::Ready(_)))
+                {
+                    return page
+                        .items
+                        .iter()
+                        .map(|m| m.text().unwrap().to_owned())
+                        .collect::<Vec<_>>();
+                }
+                last = page
+                    .items
+                    .iter()
+                    .map(|m| format!("{:?}", m.content))
+                    .collect();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await;
+        result.unwrap_or_else(|_| panic!("{} cannot read {channel}: {last:?}", self.fid))
+    }
+}
+
+async fn wait_event<T>(events: &mut ChatEvents, f: impl Fn(&Event) -> Option<T>) -> T {
+    let mut seen = Vec::new();
+    let result = tokio::time::timeout(WAIT, async {
+        while let Some(e) = events.next_event().await {
+            if let Some(v) = f(&e) {
+                return Some(v);
+            }
+            seen.push(format!("{e:?}").chars().take(160).collect::<String>());
+        }
+        None
+    })
+    .await;
+    match result {
+        Ok(Some(v)) => v,
+        other => panic!(
+            "waiting for an event failed ({}); skipped events: {seen:#?}",
+            other.is_ok()
+        ),
+    }
+}
+
+async fn eventually<F: Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
+    let ok = tokio::time::timeout(WAIT, async {
+        while !f().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "timed out: {what}");
+}
+
+/// Alice creates a community; returns its id and the id of `general`.
+async fn community(alice: &Dev) -> (String, String) {
+    let view = alice.c().create_community("Rustaceans").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    (view.community.id, general)
+}
+
+async fn join(owner: &Dev, community: &str, who: &Dev) {
+    let invite = owner
+        .c()
+        .create_invite(community, &NewInvite::default())
+        .await
+        .unwrap();
+    let preview = who.c().preview_invite(&invite.code).await.unwrap();
+    assert_eq!(preview.host, DOMAIN);
+    who.c().accept_invite(&invite.code).await.unwrap();
+}
+
+// ---- tests ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn community_chat_history_devices_and_removal() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+
+    // Alice invites Bob; both talk, and see each other's plaintext in the event stream.
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello bob").await.unwrap();
+    let m = bob.expect_text(&general, "hello bob").await;
+    assert_eq!(m.author, alice_fid);
+    bob.c().send_text(&general, "hi alice").await.unwrap();
+    alice.expect_text(&general, "hi alice").await;
+
+    // The gateway told the others about the member.
+    let members = alice
+        .c()
+        .list_members(&community_id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(members.items.len(), 2);
+
+    // Edit, react, delete.
+    let first = alice.c().send_text(&general, "typo").await.unwrap();
+    bob.expect_text(&general, "typo").await;
+    alice
+        .c()
+        .edit_message(&general, &first.id, "fixed")
+        .await
+        .unwrap();
+    let edit = bob
+        .expect(|e| match e {
+            Event::MessageUpdated { edit: Some(b), .. } => Some(b.text.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(edit, "fixed");
+    bob.c()
+        .add_reaction(&general, &first.id, "🦀")
+        .await
+        .unwrap();
+    let emoji = alice
+        .expect(|e| match e {
+            Event::ReactionAdded { emoji, .. } => Some(emoji.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(emoji.as_deref(), Some("🦀"));
+    let listed = alice.c().get_message(&general, &first.id).await.unwrap();
+    assert!(listed.edited);
+    assert_eq!(listed.text(), Some("fixed"));
+    assert_eq!(listed.reactions[0].emoji.as_deref(), Some("🦀"));
+    alice.c().delete_message(&general, &first.id).await.unwrap();
+    bob.expect(|e| matches!(e, Event::MessageDeleted { .. }).then_some(()))
+        .await;
+
+    // Typing and read state.
+    alice.c().focus(Some(&community_id));
+    bob.c().focus(Some(&community_id));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bob.c().typing(&general).await.unwrap();
+    alice
+        .expect(|e| matches!(e, Event::Typing { fid, .. } if *fid == bob_fid).then_some(()))
+        .await;
+    let latest = alice
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    let last_id = latest.items.last().unwrap().id.clone();
+    alice.c().mark_read(&general, &last_id).await.unwrap();
+
+    // Bob's second device appears and gets the history by device sync or a history share.
+    let mut bob2 = w.device(&bob_fid).await;
+    let seen = bob2.texts(&general).await;
+    assert_eq!(seen, ["hello bob", "hi alice"]);
+    bob2.c().send_text(&general, "from my phone").await.unwrap();
+    alice.expect_text(&general, "from my phone").await;
+    bob.expect_text(&general, "from my phone").await;
+
+    // Carol joins later and reads what was said before (READ_MESSAGE_HISTORY).
+    let mut carol = w.device(&carol_fid).await;
+    join(&alice, &community_id, &carol).await;
+    assert_eq!(
+        carol.texts(&general).await,
+        ["hello bob", "hi alice", "from my phone"]
+    );
+    carol.c().send_text(&general, "hi all").await.unwrap();
+    bob.expect_text(&general, "hi all").await;
+    bob2.expect_text(&general, "hi all").await;
+
+    // Alice removes Bob. He is told, and he cannot read what is said afterwards.
+    alice
+        .c()
+        .kick_member(&community_id, &bob_fid)
+        .await
+        .unwrap();
+    bob.expect(|e| matches!(e, Event::CommunityRemoved { .. }).then_some(()))
+        .await;
+    bob.expect(|e| matches!(e, Event::GroupLeft { .. }).then_some(()))
+        .await;
+    // Alice's device rekeys the group; wait until she can send in the new epoch.
+    let secret = alice
+        .c()
+        .send_text(&general, "bob must not see this")
+        .await
+        .unwrap();
+    carol.expect_text(&general, "bob must not see this").await;
+    assert!(
+        bob.c()
+            .list_messages(&general, &MessageQuery::default())
+            .await
+            .is_err()
+    );
+    assert!(!matches!(
+        bob.c().decrypt_envelope(&secret.envelope).await,
+        MessageContent::Ready(_)
+    ));
+    assert!(!matches!(
+        bob2.c().decrypt_envelope(&secret.envelope).await,
+        MessageContent::Ready(_)
+    ));
+    alice.stop();
+    carol.stop();
+    bob.stop();
+    bob2.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_messages_between_two_actors() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
+    carol
+        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
+        .await;
+    alice.c().send_text(&dm.id, "psst").await.unwrap();
+    carol.expect_text(&dm.id, "psst").await;
+    carol.c().send_text(&dm.id, "yes?").await.unwrap();
+    alice.expect_text(&dm.id, "yes?").await;
+    assert_eq!(carol.texts(&dm.id).await, ["psst", "yes?"]);
+    assert_eq!(alice.c().list_dms(Some(&carol_fid)).await.unwrap().len(), 1);
+    alice.stop();
+    carol.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_are_encrypted_and_round_trip() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+
+    let file: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let att = alice
+        .c()
+        .upload_attachment(&general, "data.bin", "application/octet-stream", &file)
+        .await
+        .unwrap();
+    let draft = MessageDraft {
+        text: "see file".into(),
+        attachments: vec![att],
+        ..MessageDraft::default()
+    };
+    alice.c().send_message(&general, &draft).await.unwrap();
+    let got = bob.expect_text(&general, "see file").await;
+    let MessageContent::Ready(body) = &got.content else {
+        panic!()
+    };
+    assert_eq!(body.attachments[0].name, "data.bin");
+    assert_eq!(
+        bob.c()
+            .download_attachment(&body.attachments[0])
+            .await
+            .unwrap(),
+        file
+    );
+    alice.stop();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_client_still_decrypts() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice
+        .c()
+        .send_text(&general, "before the restart")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "before the restart").await;
+
+    // Bob's app closes. Alice keeps talking, in a new epoch too.
+    bob.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let carol_fid = w.actor();
+    let carol = w.device(&carol_fid).await;
+    join(&alice, &community_id, &carol).await;
+    alice
+        .c()
+        .send_text(&general, "while bob was away")
+        .await
+        .unwrap();
+
+    // Bob starts again from the file: same keys, same session.
+    bob.boot(&w).await;
+    assert_eq!(
+        bob.texts(&general).await,
+        ["before the restart", "while bob was away"]
+    );
+    alice
+        .c()
+        .send_text(&general, "after the restart")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "after the restart").await;
+    eventually("bob listed", || async {
+        bob.texts(&general).await.len() == 3
+    })
+    .await;
+    alice.stop();
+    bob.stop();
+    carol.c().close();
+}

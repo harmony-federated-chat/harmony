@@ -568,3 +568,24 @@ async fn dm_groups_are_created_then_reconciled_with_the_other_devices() {
     let (_, shown) = w.get(&alice, "/dms").await;
     assert_eq!(shown["items"][0]["group_id"], gid);
 }
+
+#[tokio::test]
+async fn a_commit_voids_the_pending_leases_of_its_group() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    let stale = reconcile_lease(&w, &alice).expect("a lease for epoch 0");
+    assert_eq!(stale["epoch"], 0);
+    // Another commit wins the epoch (here an update), so the lease can never be used. It
+    // must not keep the host from leasing the next change.
+    let upd =
+        json!({ "epoch": 0, "kind": "update", "commit": blob("c1"), "group_info": blob("gi1") });
+    let (status, _) = commit(&w, &alice, &gid, upd).await;
+    assert_eq!(status, StatusCode::OK);
+    let fresh = reconcile_lease(&w, &alice).expect("a new lease");
+    assert_eq!(fresh["epoch"], 1, "the lease of epoch 0 was voided");
+    assert_ne!(fresh["lease_id"], stale["lease_id"]);
+}

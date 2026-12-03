@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Decrypted messages: what the application sees instead of envelopes.
+
+use harmony_e2ee::attachment::AttachmentRef;
+use harmony_e2ee::content::Envelope;
+use harmony_e2ee::{Decrypted, Verification};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Who a message mentions (§2.9.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Mentions {
+    /// Actors.
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// Role IDs.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// `@everyone`.
+    #[serde(default)]
+    pub everyone: bool,
+}
+
+/// What to send.
+#[derive(Debug, Clone, Default)]
+pub struct MessageDraft {
+    /// The text (Markdown).
+    pub text: String,
+    /// The message this replies to.
+    pub reply_to: Option<String>,
+    /// Attachments from [`crate::chat::ChatClient::upload_attachment`].
+    pub attachments: Vec<AttachmentRef>,
+    /// Mentions.
+    pub mentions: Mentions,
+    /// Send without notifying mentioned members.
+    pub silent: bool,
+}
+
+impl MessageDraft {
+    /// A plain text message.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Why a message cannot be shown yet (§4.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    /// This device has not reached the message's epoch yet.
+    Epoch,
+    /// The history key is missing; the client asks other devices for it.
+    Key,
+    /// The author's certificate is not available yet.
+    Verify,
+}
+
+/// The decrypted content of a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageBody {
+    /// The text.
+    pub text: String,
+    /// The text format, normally `markdown`.
+    pub format: String,
+    /// Replied-to message.
+    pub reply_to: Option<String>,
+    /// Attachments with their keys.
+    pub attachments: Vec<AttachmentRef>,
+    /// Mentions.
+    pub mentions: Mentions,
+    /// Whether the author asked not to notify.
+    pub silent: bool,
+    /// How the signatures were judged.
+    pub verification: Verification,
+}
+
+/// The state of a message on this device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MessageContent {
+    /// Decrypted and verified.
+    Ready(MessageBody),
+    /// Not readable yet; try again after [`crate::chat::Event::KeysUpdated`].
+    Pending(Pending),
+    /// Invalid; never show.
+    Rejected(String),
+}
+
+/// A reaction summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reaction {
+    /// The opaque tag (§4.7.4).
+    pub tag: String,
+    /// The emoji, if the sample envelope could be decrypted.
+    pub emoji: Option<String>,
+    /// How many actors reacted.
+    pub count: u64,
+    /// Whether this actor did.
+    pub me: bool,
+}
+
+/// A message as the application sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    /// ID.
+    pub id: String,
+    /// Channel.
+    pub channel_id: String,
+    /// Author.
+    pub author: String,
+    /// Author's session.
+    pub session_id: String,
+    /// Host time of acceptance (ms).
+    pub created_at: u64,
+    /// The content.
+    pub content: MessageContent,
+    /// Whether an edit was applied.
+    pub edited: bool,
+    /// Reactions.
+    pub reactions: Vec<Reaction>,
+    /// The stored envelope, for reports and retries.
+    pub envelope: Envelope,
+}
+
+impl Message {
+    /// The text, if the message is readable.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match &self.content {
+            MessageContent::Ready(b) => Some(&b.text),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a decrypted message body (§2.9.2).
+pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody {
+    MessageBody {
+        text: body["text"].as_str().unwrap_or_default().to_owned(),
+        format: body["format"].as_str().unwrap_or("markdown").to_owned(),
+        reply_to: body["reply_to"].as_str().map(str::to_owned),
+        attachments: body["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect(),
+        mentions: serde_json::from_value(body["mentions"].clone()).unwrap_or_default(),
+        silent: body["silent"].as_bool().unwrap_or(false),
+        verification,
+    }
+}
+
+/// The content state of an engine result.
+pub(crate) fn content_from(decrypted: &Decrypted) -> MessageContent {
+    match decrypted {
+        Decrypted::Ready(r) => MessageContent::Ready(body_from(&r.payload.body, r.verification)),
+        Decrypted::PendingEpoch => MessageContent::Pending(Pending::Epoch),
+        Decrypted::PendingKey => MessageContent::Pending(Pending::Key),
+        Decrypted::PendingVerify => MessageContent::Pending(Pending::Verify),
+        Decrypted::Rejected(why) => MessageContent::Rejected(why.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_parse_with_defaults() {
+        let body = body_from(
+            &serde_json::json!({ "text": "hi", "mentions": { "users": ["b@x.org"] } }),
+            Verification::CurrentVerified,
+        );
+        assert_eq!(body.text, "hi");
+        assert_eq!(body.format, "markdown");
+        assert_eq!(body.mentions.users, ["b@x.org"]);
+        assert!(!body.silent && body.attachments.is_empty());
+    }
+
+    #[test]
+    fn engine_states_map_to_content_states() {
+        assert_eq!(
+            content_from(&Decrypted::PendingKey),
+            MessageContent::Pending(Pending::Key)
+        );
+        assert_eq!(
+            content_from(&Decrypted::Rejected("x".into())),
+            MessageContent::Rejected("x".into())
+        );
+    }
+}
