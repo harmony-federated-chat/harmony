@@ -26,10 +26,7 @@ use super::{
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/communities", post(create).get(list))
-        .route(
-            "/communities/{id}",
-            get(show).patch(update).delete(delete),
-        )
+        .route("/communities/{id}", get(show).patch(update).delete(delete))
         .route("/communities/{id}/owner", post(transfer))
 }
 
@@ -50,17 +47,18 @@ pub(crate) async fn full_view(state: &ChatState, access: &CommunityAccess) -> Ch
     Ok(json!({
         "community": access.community.json(host, count),
         "channels": channels.iter().map(|c| c.json(host, None)).collect::<Vec<_>>(),
-        "roles": access.roles.iter().map(|r| r.json()).collect::<Vec<_>>(),
+        "roles": access.roles.iter().map(super::model::RoleRow::json).collect::<Vec<_>>(),
         "me": access.member.json(&access.community.id),
     }))
 }
 
 async fn check_icon(state: &ChatState, icon: Option<&str>) -> ChatResult<()> {
     if let Some(icon) = icon {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-            .bind(icon)
-            .fetch_one(state.pool())
-            .await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+                .bind(icon)
+                .fetch_one(state.pool())
+                .await?;
         if !exists {
             return Err(ChatError::validation("icon", "unknown image"));
         }
@@ -138,7 +136,11 @@ async fn create(
     let access = access::community_access(&state, &caller.fid, &id).await?;
     let view = full_view(&state, &access).await?;
     state
-        .publish(std::slice::from_ref(&caller.fid), "community.create", view.clone())
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "community.create",
+            view.clone(),
+        )
         .await;
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -207,11 +209,21 @@ async fn update(
         community.icon.clone_from(icon);
     }
     if let Some(policy) = &body.federation_policy {
-        if !matches!(policy.mode.as_str(), "open" | "blocklist" | "allowlist") || policy.domains.len() > 1000 {
-            return Err(ChatError::validation("federation_policy", "mode must be open, blocklist or allowlist"));
+        if !matches!(policy.mode.as_str(), "open" | "blocklist" | "allowlist")
+            || policy.domains.len() > 1000
+        {
+            return Err(ChatError::validation(
+                "federation_policy",
+                "mode must be open, blocklist or allowlist",
+            ));
         }
-        let domains: Vec<String> = policy.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
-        community.federation_policy = sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
+        let domains: Vec<String> = policy
+            .domains
+            .iter()
+            .map(|d| d.to_ascii_lowercase())
+            .collect();
+        community.federation_policy =
+            sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
     }
     sqlx::query(
         "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5 WHERE id = $1",
@@ -226,7 +238,9 @@ async fn update(
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
     let members = access::member_fids(state.pool(), &id).await?;
-    state.publish(&members, "community.update", json.clone()).await;
+    state
+        .publish(&members, "community.update", json.clone())
+        .await;
     Ok(Json(json))
 }
 
@@ -244,7 +258,12 @@ async fn delete(
         .with("permission", "OWNER"));
     }
     let members = access::member_fids(state.pool(), &id).await?;
-    super::attachments::remove_files_where(&state, "channel_id IN (SELECT id FROM chat_channels WHERE community_id = $1)", &id).await?;
+    super::attachments::remove_files_where(
+        &state,
+        "channel_id IN (SELECT id FROM chat_channels WHERE community_id = $1)",
+        &id,
+    )
+    .await?;
     sqlx::query("DELETE FROM chat_groups WHERE community_id = $1")
         .bind(&id)
         .execute(state.pool())
@@ -287,8 +306,14 @@ async fn transfer(
         return Err(ChatError::missing_permission("OWNER"));
     }
     let new_owner = util::fid("fid", &body.fid)?;
-    if access::member(state.pool(), &id, &new_owner).await?.is_none() {
-        return Err(ChatError::validation("fid", "the new owner must be a member"));
+    if access::member(state.pool(), &id, &new_owner)
+        .await?
+        .is_none()
+    {
+        return Err(ChatError::validation(
+            "fid",
+            "the new owner must be a member",
+        ));
     }
     sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
         .bind(&id)
@@ -300,6 +325,8 @@ async fn transfer(
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
     let members = access::member_fids(state.pool(), &id).await?;
-    state.publish(&members, "community.update", json.clone()).await;
+    state
+        .publish(&members, "community.update", json.clone())
+        .await;
     Ok(Json(json))
 }

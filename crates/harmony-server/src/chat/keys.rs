@@ -70,8 +70,16 @@ async fn upload(
     ChatJson(body): ChatJson<UploadBody>,
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
-    if body.key_packages.iter().chain(body.last_resort.iter()).any(|k| !valid_blob(k)) {
-        return Err(ChatError::validation("key_packages", "every key package must be base64url bytes"));
+    if body
+        .key_packages
+        .iter()
+        .chain(body.last_resort.iter())
+        .any(|k| !valid_blob(k))
+    {
+        return Err(ChatError::validation(
+            "key_packages",
+            "every key package must be base64url bytes",
+        ));
     }
     let have = unused(&state, &caller.fid, &caller.session).await?;
     if have + i64::try_from(body.key_packages.len()).unwrap_or(i64::MAX) > MAX_KEY_PACKAGES {
@@ -91,11 +99,13 @@ async fn upload(
         .await?;
     }
     if let Some(last) = &body.last_resort {
-        sqlx::query("DELETE FROM chat_key_packages WHERE fid = $1 AND session_id = $2 AND last_resort")
-            .bind(&caller.fid)
-            .bind(&caller.session)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM chat_key_packages WHERE fid = $1 AND session_id = $2 AND last_resort",
+        )
+        .bind(&caller.fid)
+        .bind(&caller.session)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO chat_key_packages (fid, session_id, key_package, last_resort, created_at) \
              VALUES ($1, $2, $3, true, $4)",
@@ -110,7 +120,9 @@ async fn upload(
     tx.commit().await?;
     ensure_personal_group(&state, &caller).await?;
     scope::reconcile_actor(&state, &caller.fid).await?;
-    Ok(Json(json!({ "count": unused(&state, &caller.fid, &caller.session).await? })))
+    Ok(Json(
+        json!({ "count": unused(&state, &caller.fid, &caller.session).await? }),
+    ))
 }
 
 /// Asks the first device of an actor to create the personal group (spec §4.3.7).
@@ -203,7 +215,10 @@ async fn claim(
     .await?;
     let wanted: Option<BTreeSet<&String>> = body.session_ids.as_ref().map(|s| s.iter().collect());
     let mut items = Vec::new();
-    for session in devices.iter().filter(|s| wanted.as_ref().is_none_or(|w| w.contains(s))) {
+    for session in devices
+        .iter()
+        .filter(|s| wanted.as_ref().is_none_or(|w| w.contains(s)))
+    {
         // Oldest regular package first; the last-resort package is only handed out when none
         // is left, and is never deleted (spec §4.2.5).
         let taken: Option<(i64, String)> = sqlx::query_as(
@@ -232,7 +247,12 @@ async fn claim(
         let left = unused(&state, &target, session).await?;
         if left < LOW_WATER {
             state
-                .publish_session(&target, session, "mls.key_packages_low", json!({ "count": left }))
+                .publish_session(
+                    &target,
+                    session,
+                    "mls.key_packages_low",
+                    json!({ "count": left }),
+                )
                 .await;
         }
     }
@@ -272,7 +292,11 @@ async fn update_device(
     ChatJson(body): ChatJson<DeviceBody>,
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
-    let hint = body.client_hint.as_deref().map(|h| util::text("client_hint", h, 1, 100)).transpose()?;
+    let hint = body
+        .client_hint
+        .as_deref()
+        .map(|h| util::text("client_hint", h, 1, 100))
+        .transpose()?;
     let row: Option<(Option<String>, bool, Option<String>)> = sqlx::query_as(
         "UPDATE chat_devices SET keeper = COALESCE($3, keeper), client_hint = COALESCE($4, client_hint) \
          WHERE fid = $1 AND session_id = $2 AND NOT retired RETURNING client_hint, keeper, session_id",
@@ -296,14 +320,13 @@ async fn retire(
     caller: Caller,
     Path(session): Path<String>,
 ) -> ChatResult<StatusCode> {
-    let updated = sqlx::query(
-        "UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = $2",
-    )
-    .bind(&caller.fid)
-    .bind(&session)
-    .execute(state.pool())
-    .await?
-    .rows_affected();
+    let updated =
+        sqlx::query("UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = $2")
+            .bind(&caller.fid)
+            .bind(&session)
+            .execute(state.pool())
+            .await?
+            .rows_affected();
     if updated == 0 {
         return Err(ChatError::not_found());
     }

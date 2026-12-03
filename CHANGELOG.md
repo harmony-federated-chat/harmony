@@ -27,6 +27,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `harmony-core`: Ed25519 identity keys (`keys`: generation from a caller RNG, PKCS#8/SPKI,
   strict verification), ID-CSR and ID-Cert (`certs`: issue, strict decode, chain verification,
   §4.1–4.4), `test-utils` fixtures and golden DER/PEM vectors.
+- `harmony-core` gateway payload types, opcodes and close codes (§10.6, §10.7); server WebSocket
+  gateway at `/.p2/core/v1/gateway` with heartbeats, service channels, guaranteed delivery, resume
+  and new-session events (`HARMONY_GATEWAY_*` settings); `harmony-client` `GatewayClient` with
+  automatic heartbeat, resume and exponential backoff.
+- `harmony-desktop`: iced desktop client shell on mock data behind a `Backend` trait; `make desktop`.
+- Web: chat client shell (communities, channels, DMs, timeline, composer, members, settings,
+  invites) on a mock backend; single-page-app mode; dark and light themes.
+- `harmony-core`: challenge strings and key trials (§4.6); message signing, verification and
+  verification states, and cache validity information (§9.4, §9.5, §9.7.1).
+- Server: SCIM 2.0 service provider (Users, Groups, discovery, filters, PATCH, ETag) and the
+  `actors` account model; end-to-end smoke check of the Pocket ID → Harmony SCIM sync.
+- Server: home-server identity key (file in a data volume, or from env) and self-signed ID-Cert,
+  renewed automatically; `/.p2/core/v1/idcert/{server, actor/{fid}[/{session_id}], generate, renew}`
+  with signed cache validity information (§9.7.1) and point-in-time lookup (§9.7.2);
+  `IssuanceAuthorizer` seam; `NEW_SESSION` on initial issuance.
+- `harmony-e2ee`: client-side MLS end-to-end encryption engine for the chat spec §4 (openmls 0.9):
+  scope/DM/personal groups, history keys and shares, device sync, encrypted envelopes and
+  attachments, vault with passkey-PRF wrapper; multi-device simulations and a 1k-member benchmark.
+  `make build` also builds it for wasm32.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

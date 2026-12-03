@@ -18,8 +18,7 @@ use super::{
     communities::{MAX_COMMUNITIES_PER_ACTOR, full_view},
     error::{ChatCode, ChatError, ChatResult},
     ids::{invite_code, now_ms},
-    perms,
-    scope,
+    perms, scope,
     state::ChatState,
     util::{self, Page, double_option},
 };
@@ -47,7 +46,8 @@ struct InviteRow {
     uses: i32,
 }
 
-const INVITE_COLS: &str = "code, community_id, channel_id, inviter, created_at, expires_at, max_uses, uses";
+const INVITE_COLS: &str =
+    "code, community_id, channel_id, inviter, created_at, expires_at, max_uses, uses";
 
 impl InviteRow {
     fn json(&self) -> Value {
@@ -82,7 +82,10 @@ async fn create(
         Some(cid) => {
             let channel = access::channel_access(&state, &caller.fid, cid).await?;
             if channel.channel.community_id.as_deref() != Some(id.as_str()) {
-                return Err(ChatError::validation("channel_id", "not a channel of this community"));
+                return Err(ChatError::validation(
+                    "channel_id",
+                    "not a channel of this community",
+                ));
             }
             channel.require(perms::CREATE_INVITE)?;
         }
@@ -92,7 +95,12 @@ async fn create(
         None => Some(DEFAULT_EXPIRY_SECONDS),
         Some(None) => None,
         Some(Some(s)) if s > 0 => Some(s),
-        Some(Some(_)) => return Err(ChatError::validation("expires_in_seconds", "must be positive")),
+        Some(Some(_)) => {
+            return Err(ChatError::validation(
+                "expires_in_seconds",
+                "must be positive",
+            ));
+        }
     };
     if body.max_uses.is_some_and(|m| m < 1) {
         return Err(ChatError::validation("max_uses", "must be at least 1"));
@@ -124,11 +132,12 @@ async fn create(
     .bind(body.max_uses)
     .execute(state.pool())
     .await?;
-    let row: InviteRow =
-        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"))
-            .bind(&code)
-            .fetch_one(state.pool())
-            .await?;
+    let row: InviteRow = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"
+    ))
+    .bind(&code)
+    .fetch_one(state.pool())
+    .await?;
     Ok((StatusCode::CREATED, Json(row.json())))
 }
 
@@ -156,25 +165,40 @@ async fn list(
         .take(usize::try_from(limit).unwrap_or(50))
         .map(InviteRow::json)
         .collect();
-    let next = if more { items.last().map(|i| i["code"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["code"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
 fn invalid() -> ChatError {
-    ChatError::new(ChatCode::InviteInvalid, "the invite is expired, used up or revoked")
+    ChatError::new(
+        ChatCode::InviteInvalid,
+        "the invite is expired, used up or revoked",
+    )
 }
 
 async fn find(state: &ChatState, code: &str) -> ChatResult<InviteRow> {
-    let row: Option<InviteRow> =
-        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"))
-            .bind(code)
-            .fetch_optional(state.pool())
-            .await?;
+    let row: Option<InviteRow> = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"
+    ))
+    .bind(code)
+    .fetch_optional(state.pool())
+    .await?;
     let row = row.ok_or_else(invalid)?;
-    if row.usable(now_ms()) { Ok(row) } else { Err(invalid()) }
+    if row.usable(now_ms()) {
+        Ok(row)
+    } else {
+        Err(invalid())
+    }
 }
 
-async fn preview(State(state): State<ChatState>, Path(code): Path<String>) -> ChatResult<Json<Value>> {
+async fn preview(
+    State(state): State<ChatState>,
+    Path(code): Path<String>,
+) -> ChatResult<Json<Value>> {
     let invite = find(&state, &code).await?;
     let community = access::community(state.pool(), &invite.community_id)
         .await?
@@ -207,11 +231,12 @@ async fn accept(
 ) -> ChatResult<Json<Value>> {
     let pool = state.pool();
     let now = now_ms();
-    let row: Option<InviteRow> =
-        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"))
-            .bind(&code)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<InviteRow> = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"
+    ))
+    .bind(&code)
+    .fetch_optional(pool)
+    .await?;
     let invite = row.ok_or_else(invalid)?;
     let community_id = invite.community_id.clone();
     // Idempotent for members, before the validity check: they just get their view again.
@@ -231,7 +256,10 @@ async fn accept(
     .fetch_one(pool)
     .await?;
     if banned {
-        return Err(ChatError::new(ChatCode::Banned, "you are banned from this community"));
+        return Err(ChatError::new(
+            ChatCode::Banned,
+            "you are banned from this community",
+        ));
     }
     if !invite.usable(now) {
         return Err(invalid());
@@ -280,7 +308,13 @@ async fn accept(
     scope::reconcile_community(&state, &community_id).await?;
     announce_joined(&state, &access).await?;
     let channel_id = match &invite.channel_id {
-        Some(cid) if access::channel_access(&state, &caller.fid, cid).await.is_ok() => Some(cid.clone()),
+        Some(cid)
+            if access::channel_access(&state, &caller.fid, cid)
+                .await
+                .is_ok() =>
+        {
+            Some(cid.clone())
+        }
         _ => None,
     };
     let count = access::member_count(pool, &community_id).await?;
@@ -293,7 +327,10 @@ async fn accept(
 /// Spec §10.1: a "joined" system entry in every text channel the new member can see. Clients
 /// render it from the \`system.joined\` event; it is not stored as a message (the host has no
 /// content keys and cannot make an envelope).
-async fn announce_joined(state: &ChatState, access: &super::access::CommunityAccess) -> ChatResult<()> {
+async fn announce_joined(
+    state: &ChatState,
+    access: &super::access::CommunityAccess,
+) -> ChatResult<()> {
     let at = now_ms();
     for channel in util::visible_channels(state, access).await? {
         if !channel.is_text() {
@@ -319,11 +356,12 @@ async fn revoke(
     caller: Caller,
     Path(code): Path<String>,
 ) -> ChatResult<StatusCode> {
-    let row: Option<InviteRow> =
-        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"))
-            .bind(&code)
-            .fetch_optional(state.pool())
-            .await?;
+    let row: Option<InviteRow> = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"
+    ))
+    .bind(&code)
+    .fetch_optional(state.pool())
+    .await?;
     let invite = row.ok_or_else(ChatError::not_found)?;
     let access = access::community_access(&state, &caller.fid, &invite.community_id).await?;
     if invite.inviter != caller.fid {

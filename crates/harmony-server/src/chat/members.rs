@@ -29,7 +29,10 @@ use super::{
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/communities/{id}/members", get(list))
-        .route("/communities/{id}/members/@me", axum::routing::delete(leave))
+        .route(
+            "/communities/{id}/members/@me",
+            axum::routing::delete(leave),
+        )
         .route(
             "/communities/{id}/members/{fid}",
             get(show).patch(update).delete(kick),
@@ -69,7 +72,9 @@ async fn show(
     Path((id, fid)): Path<(String, String)>,
 ) -> ChatResult<Json<Value>> {
     access::community_access(&state, &caller.fid, &id).await?;
-    let member = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let member = access::member(state.pool(), &id, &fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     Ok(Json(member.json(&id)))
 }
 
@@ -102,7 +107,9 @@ async fn update(
     ChatJson(body): ChatJson<UpdateBody>,
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
-    let target = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let target = access::member(state.pool(), &id, &fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     let mut nick = target.nick.clone();
     if let Some(new_nick) = &body.nick {
         if fid == caller.fid {
@@ -136,12 +143,14 @@ async fn update(
             .execute(&mut *tx)
             .await?;
         for rid in &wanted {
-            sqlx::query("INSERT INTO chat_member_roles (community_id, fid, role_id) VALUES ($1, $2, $3)")
-                .bind(&id)
-                .bind(&fid)
-                .bind(rid)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO chat_member_roles (community_id, fid, role_id) VALUES ($1, $2, $3)",
+            )
+            .bind(&id)
+            .bind(&fid)
+            .bind(rid)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
     }
@@ -151,9 +160,13 @@ async fn update(
         .bind(&nick)
         .execute(state.pool())
         .await?;
-    let member = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let member = access::member(state.pool(), &id, &fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     let members = access::member_fids(state.pool(), &id).await?;
-    state.publish(&members, "member.update", member.json(&id)).await;
+    state
+        .publish(&members, "member.update", member.json(&id))
+        .await;
     util::emit_visibility_diff(&state, &id, &before, &BTreeSet::new()).await?;
     scope::reconcile_community(&state, &id).await?;
     Ok(Json(member.json(&id)))
@@ -204,7 +217,9 @@ async fn kick(
 ) -> ChatResult<StatusCode> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::KICK_MEMBERS)?;
-    let target = access::member(state.pool(), &id, &fid).await?.ok_or_else(ChatError::not_found)?;
+    let target = access::member(state.pool(), &id, &fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     if target.fid == caller.fid {
         return Err(ChatError::validation("fid", "use leave to remove yourself"));
     }
@@ -256,7 +271,11 @@ async fn bans(
             json!({ "fid": fid, "reason": reason, "banned_by": by, "created_at": at })
         })
         .collect();
-    let next = if more { items.last().map(|i| i["fid"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["fid"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -284,7 +303,10 @@ async fn ban(
     let reason = util::optional_text("reason", body.reason.as_deref(), 512)?;
     let delete_seconds = body.delete_messages_seconds.unwrap_or(0);
     if !(0..=604_800).contains(&delete_seconds) {
-        return Err(ChatError::validation("delete_messages_seconds", "must be 0 to 604800"));
+        return Err(ChatError::validation(
+            "delete_messages_seconds",
+            "must be 0 to 604800",
+        ));
     }
     let target = access::member(state.pool(), &id, &fid).await?;
     if let Some(target) = &target {
@@ -309,7 +331,9 @@ async fn ban(
     if target.is_some() {
         remove_member(&state, &id, &fid, "banned").await?;
     }
-    Ok(Json(json!({ "fid": fid, "reason": reason, "banned_by": caller.fid, "created_at": now })))
+    Ok(Json(
+        json!({ "fid": fid, "reason": reason, "banned_by": caller.fid, "created_at": now }),
+    ))
 }
 
 async fn unban(

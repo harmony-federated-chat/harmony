@@ -243,3 +243,116 @@ which is not built yet; HTTP responses use the library default level.
   `Namespace` value (which would normalise it to `https://core`).
   Extension messages sent by clients are not handled yet and close the
   connection with 4001.
+
+## ID-Cert routes (§5.2, §6.7, §9.1, §9.6, §9.7)
+
+The spec names these operations but defines the routes in the API
+documentation, which is not part of the pinned text (only
+`POST /.p2/core/v1/idcert/generate` is named, in the §6.7 diagram). Harmony
+defines the following, all below `/.p2/core/v1/idcert/`. Certificates are PEM
+text in JSON, and every certificate comes with the cache validity information of
+§9.7.1 (field names as in the spec's table, timestamps as decimal strings, the
+signature in hex), flattened into the same object:
+
+```json
+{
+  "idCert": "-----BEGIN CERTIFICATE-----...",
+  "cacheNotValidBefore": "1796256000",
+  "cacheNotValidAfter": "1796259600",
+  "cacheSignature": "9f...",
+  "invalidatedAt": "1796257000"
+}
+```
+
+| Route | Meaning |
+|---|---|
+| `GET /server` | The home server's self-signed ID-Cert. §9.7.1 requires cache validity information on it. Public, CORS-open. |
+| `GET /actor/{fid}[?timestamp=T]` | `{ "certs": [...] }`: the actor's certificates valid now (not invalidated), or, with `timestamp`, all valid at `T` including invalidated ones (§9.1: "for a given timestamp"). 404 if there are none or the FID belongs to another domain. |
+| `GET /actor/{fid}/{session_id}[?timestamp=T]` | The newest certificate of one session, same rules. |
+| `POST /generate` | Body `{ "idCsr": "<PEM>" }`. Authenticated by the HSAT. 201 with the certificate. |
+| `POST /renew` | Same body. Same-key renewal (§9.1) for the session of the HSAT. 201. |
+
+- **Cache window.** The spec does not say how long a window is: Harmony signs
+  `[now, now + TTL]` (TTL: `HARMONY_CACHE_TTL_SECS`, default 1 hour, §9.6
+  recommends 1 to 12 hours), cut off at the certificate's `notAfter`. For a
+  point-in-time request (§9.7.2) the window is `[T, T + TTL]`, which covers `T`
+  by construction ("MAY issue a window retroactively"). `T` in the future is
+  rejected with 422. `cacheSignature` signs the string of §9.7.1 with the serial
+  in decimal.
+- **Renewal in one step.** §9.1 describes renewal as "inform the server, then
+  request a certificate". Harmony does both in one request to `/renew`: the CSR
+  must have the HSAT's session ID and the same key as the session's current
+  certificate; the old certificate stays valid until it expires. A different key
+  is a rotation and goes through `/generate` after a sensitive action.
+- **`/generate` after the initial allowance.** Per §6.7 any further request with
+  the HSAT uses the sensitive action flow, and §9.1 says only the HSAT's own
+  session can get certificates, so `/generate` then issues a certificate with a
+  new key for the same session ID (key rotation). The session's older
+  certificates are not invalidated by this (early revocation is §9.2).
+- **Uniqueness.** Serial numbers come from one database sequence for all
+  certificates of the server. The initial certificate of a session is unique per
+  `(fid, session_id)` by a unique index, so concurrent requests cannot create
+  two sessions with one ID.
+- **`NEW_SESSION`.** Issuing an initial certificate dispatches the event to the
+  actor's other sessions (§6.11). Renewals and rotations do not.
+
+## §4.6 Challenge strings and key trials
+
+- **Nonce characters.** "32 to 256 ASCII printable characters, excluding the
+  space character" is read as U+0021 to U+007E. Length is checked after the
+  characters, so a non-ASCII nonce is blamed on its character.
+- **`requesting_server`** is a lowercase domain name without port (the spec
+  says FQDN). The actor compares it to the server it asked, exactly.
+- **Lifetime.** The challenge "fails" when the time "surpasses" `expires`: a
+  check at `expires` itself still passes. The spec sets no maximum lifetime,
+  so none is enforced here.
+- **Canonical form.** The challenge string is "JCS-encoded", and the actor
+  signs "the entire string": Harmony signs the canonical bytes and refuses to
+  parse, and so to sign, anything else.
+- **Key trial request.** §6.8 names the body members (`signature`,
+  `federation_id`, `cert_serial`) but not their encodings. Harmony uses
+  hexadecimal text for the signature (like `cacheSignature`) and decimal text
+  for the serial (like the §9.7.1 signature string).
+
+## §9.4-§9.5 Message signing and verification
+
+- **No message format.** The spec leaves it to extensions, so `sign_message`
+  signs bytes; `signing_bytes` gives the JCS encoding of a JSON message
+  (§4.5), which is what Harmony's chat extension signs.
+- **Signing time.** Verification takes the signing time from the caller. The
+  spec says certificates are checked "at the signing time" but not where that
+  time comes from, and a sender-supplied time can be false. Hosts accepting
+  new messages should pass a time they observed themselves.
+- **Evidence by purpose.** §9.5.3 requires cache validity to cover "the
+  evaluation time for new actions, or the signing time for existing messages".
+  Harmony models this as `Purpose::NewAction` and `Purpose::ExistingMessage`.
+  Without fresh evidence a new action is `rejected` (§9.6) and an existing
+  message is `historicallyVerified`.
+- **Revocation.** An invalidation at or before the applicable time (now, or
+  the signing time) is `revoked`. One between the signing time and now leaves
+  an existing message `historicallyVerified` and revokes new actions.
+- **`degradedContinuity`.** Represented but never produced by verification: the
+  spec assigns it only to the accepting foreign server at acceptance (§11.4).
+- **Cache validity wire format.** Timestamps are decimal strings, as the table
+  says ("String", unsigned 64-bit integer); the signature is hexadecimal. The
+  signed string uses the decimal serial number (`41 1761088523 1824160523`).
+
+## §6.2 SCIM and §6.5 Account creation
+
+- **Delete vs deactivate.** Core only says the SCIM server manages the lifecycle.
+  Harmony treats `active: false` as a deactivation (the account stays, may not
+  sign in) and `DELETE` as a tombstone: the actor disappears from SCIM, but its
+  localpart and `externalId` stay reserved, so a later user cannot take over an
+  FID that other servers may still know. The cost: re-creating a deleted user name
+  gives `409 uniqueness`.
+- **`externalId` format.** §6.2.1 recommends `percent-encoded iss | percent-encoded sub`.
+  Pocket ID sends the plain user ID (the `sub`) and cannot be configured otherwise,
+  so Harmony stores `externalId` verbatim and the login flow must derive the same
+  string from the token. Pocket ID has a single issuer, so this stays unambiguous.
+- **`externalId` is required** on User creation (§6.5: it MUST be set); RFC 7643 makes it optional.
+- **`userName` and `@`.** `userName` must be a bare localpart, so a value with `@` is
+  rejected, although Pocket ID may allow such user names.
+- **Name changes** (the §6.5 TODO): a `userName` change applies to the localpart
+  immediately and unconditionally, unless the persisted override is set (§6.3.1).
+  No migration is started yet.
+

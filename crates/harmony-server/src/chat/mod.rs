@@ -13,6 +13,15 @@
 //! - [`ChatCerts\] says which key a device's certificate carries (core §9.5).
 //! - [`ChatHandle\] is for the gateway glue: subscribe, commands, presence and sweeping.
 
+#![allow(
+    clippy::option_option,
+    clippy::too_many_lines,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::doc_markdown,
+    clippy::type_complexity
+)]
+
 mod access;
 mod attachments;
 mod auth;
@@ -120,8 +129,14 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/channels/{cid}/messages/{mid}/edits"),
     ("GET", "/channels/{cid}/messages/{mid}/reactions/{tag}"),
     ("PUT", "/channels/{cid}/messages/{mid}/reactions"),
-    ("DELETE", "/channels/{cid}/messages/{mid}/reactions/{tag}/@me"),
-    ("DELETE", "/channels/{cid}/messages/{mid}/reactions/{tag}/{fid}"),
+    (
+        "DELETE",
+        "/channels/{cid}/messages/{mid}/reactions/{tag}/@me",
+    ),
+    (
+        "DELETE",
+        "/channels/{cid}/messages/{mid}/reactions/{tag}/{fid}",
+    ),
     ("GET", "/channels/{cid}/key-epochs"),
     ("POST", "/reports"),
     ("GET", "/communities/{id}/reports"),

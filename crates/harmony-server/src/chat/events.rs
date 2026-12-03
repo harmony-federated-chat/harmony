@@ -35,13 +35,18 @@ impl ChatEvent {
     /// Creates an event.
     #[must_use]
     pub fn new(name: &str, data: Value) -> Self {
-        Self { name: name.to_owned(), data }
+        Self {
+            name: name.to_owned(),
+            data,
+        }
     }
 
     /// The gateway envelope: `{ n, op: 0, d: { t, data } }`.
     #[must_use]
     pub fn envelope(&self) -> Envelope {
-        let namespace: Namespace = SERVICE.parse().expect("the service name is a valid namespace");
+        let namespace: Namespace = SERVICE
+            .parse()
+            .expect("the service name is a valid namespace");
         Envelope::new(
             GatewayNamespace::Extension(namespace),
             OP_DISPATCH,
@@ -130,7 +135,10 @@ impl RecordingEvents {
     /// Everything recorded so far.
     #[must_use]
     pub fn all(&self) -> Vec<(Target, ChatEvent)> {
-        self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The events named `name` that reached `fid` (directly or on one of its devices).
@@ -150,7 +158,10 @@ impl RecordingEvents {
 
     /// Forgets everything recorded.
     pub fn clear(&self) {
-        self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn push(&self, target: Target, event: &ChatEvent) {

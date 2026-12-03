@@ -32,10 +32,7 @@ pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/dms", get(list).post(create))
         .route("/dms/{cid}", patch(update))
-        .route(
-            "/dms/{cid}/recipients/{fid}",
-            put(add).delete(remove),
-        )
+        .route("/dms/{cid}/recipients/{fid}", put(add).delete(remove))
 }
 
 #[derive(Deserialize)]
@@ -92,7 +89,10 @@ async fn create(
         }
     }
     if others.is_empty() {
-        return Err(ChatError::validation("recipients", "at least one other recipient is required"));
+        return Err(ChatError::validation(
+            "recipients",
+            "at least one other recipient is required",
+        ));
     }
     if others.len() + 1 > MAX_GROUP_DM {
         return Err(ChatError::limit("group DM participants"));
@@ -111,7 +111,9 @@ async fn create(
         .fetch_optional(state.pool())
         .await?;
         if let Some(id) = existing {
-            let channel = access::channel(state.pool(), &id).await?.ok_or_else(ChatError::not_found)?;
+            let channel = access::channel(state.pool(), &id)
+                .await?
+                .ok_or_else(ChatError::not_found)?;
             return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
         }
     }
@@ -124,7 +126,11 @@ async fn create(
     .bind(&id)
     .bind(kind)
     .bind(if kind == "dm" { None } else { name })
-    .bind(if kind == "dm" { None } else { Some(&caller.fid) })
+    .bind(if kind == "dm" {
+        None
+    } else {
+        Some(&caller.fid)
+    })
     .bind(now_ms())
     .execute(&mut *tx)
     .await?;
@@ -136,7 +142,9 @@ async fn create(
             .await?;
     }
     tx.commit().await?;
-    let channel = access::channel(state.pool(), &id).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &id)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     let (json, recipients) = dm_json(&state, &channel).await?;
     state.publish(&recipients, "dm.create", json.clone()).await;
     request_dm_group(&state, &id, &caller).await?;
@@ -153,7 +161,11 @@ async fn list(
     caller: Caller,
     Query(q): Query<ListQuery>,
 ) -> ChatResult<Json<Value>> {
-    let with = q.with.as_deref().map(|w| util::fid("with", w)).transpose()?;
+    let with = q
+        .with
+        .as_deref()
+        .map(|w| util::fid("with", w))
+        .transpose()?;
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id",
     )
@@ -162,7 +174,9 @@ async fn list(
     .await?;
     let mut items = Vec::new();
     for id in ids {
-        let Some(channel) = access::channel(state.pool(), &id).await? else { continue };
+        let Some(channel) = access::channel(state.pool(), &id).await? else {
+            continue;
+        };
         let (json, recipients) = dm_json(&state, &channel).await?;
         if with.as_ref().is_none_or(|w| recipients.contains(w)) {
             items.push(json);
@@ -183,7 +197,10 @@ struct UpdateBody {
 async fn group_dm(state: &ChatState, caller: &Caller, cid: &str) -> ChatResult<ChannelRow> {
     let access = access::channel_access(state, &caller.fid, cid).await?;
     if access.channel.kind != "group_dm" {
-        return Err(ChatError::validation("channel", "only group DMs can be changed"));
+        return Err(ChatError::validation(
+            "channel",
+            "only group DMs can be changed",
+        ));
     }
     Ok(access.channel)
 }
@@ -205,10 +222,11 @@ async fn update(
     }
     if let Some(i) = &body.icon {
         if let Some(id) = i {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                .bind(id)
-                .fetch_one(state.pool())
-                .await?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(state.pool())
+                    .await?;
             if !exists {
                 return Err(ChatError::validation("icon", "unknown image"));
             }
@@ -221,7 +239,9 @@ async fn update(
         .bind(&icon)
         .execute(state.pool())
         .await?;
-    let channel = access::channel(state.pool(), &cid).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     let (json, recipients) = dm_json(&state, &channel).await?;
     state.publish(&recipients, "dm.update", json.clone()).await;
     Ok(Json(json))
@@ -245,14 +265,18 @@ async fn add(
             .execute(state.pool())
             .await?;
         let (json, all) = dm_json(&state, &channel).await?;
-        state.publish(&[fid.clone()], "dm.create", json.clone()).await;
+        state
+            .publish(std::slice::from_ref(&fid), "dm.create", json.clone())
+            .await;
         let others: Vec<String> = all.into_iter().filter(|f| f != &fid).collect();
         state.publish(&others, "dm.update", json).await;
         if let Some(group) = &channel.group_id {
             scope::reconcile_group(&state, group).await?;
         }
     }
-    let channel = access::channel(state.pool(), &cid).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     Ok(Json(dm_json(&state, &channel).await?.0))
 }
 
@@ -263,7 +287,10 @@ async fn remove(
 ) -> ChatResult<StatusCode> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     if access.channel.kind == "dm" {
-        return Err(ChatError::validation("channel", "a DM cannot be left, only hidden by the client"));
+        return Err(ChatError::validation(
+            "channel",
+            "a DM cannot be left, only hidden by the client",
+        ));
     }
     let owner = access.channel.owner.clone();
     let is_self = fid == caller.fid;
@@ -281,7 +308,7 @@ async fn remove(
     let remaining = access::dm_recipients(state.pool(), &cid).await?;
     state
         .publish(
-            &[fid.clone()],
+            std::slice::from_ref(&fid),
             "dm.remove",
             json!({ "id": cid, "reason": if is_self { "left" } else { "removed" } }),
         )
@@ -300,10 +327,12 @@ async fn remove(
             .execute(state.pool())
             .await?;
     }
-    let channel: ChannelRow = sqlx::query_as(&format!("SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"))
-        .bind(&cid)
-        .fetch_one(state.pool())
-        .await?;
+    let channel: ChannelRow = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"
+    ))
+    .bind(&cid)
+    .fetch_one(state.pool())
+    .await?;
     let (json, all) = dm_json(&state, &channel).await?;
     state.publish(&all, "dm.update", json).await;
     if let Some(group) = &channel.group_id {

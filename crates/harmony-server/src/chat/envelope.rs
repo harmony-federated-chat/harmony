@@ -92,10 +92,16 @@ pub fn outer_tbs(req: &EnvelopeRequest, channel_id: &str) -> Vec<u8> {
 /// Checks the shape of an envelope request: sizes, encodings and the clock (spec §5.9.2 step 1).
 pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) -> ChatResult<()> {
     if req.channel_id.as_deref().is_some_and(|c| c != channel_id) {
-        return Err(ChatError::validation("channel_id", "does not match the path"));
+        return Err(ChatError::validation(
+            "channel_id",
+            "does not match the path",
+        ));
     }
     if req.kind != expected_kind {
-        return Err(ChatError::validation("kind", format!("must be {expected_kind}")));
+        return Err(ChatError::validation(
+            "kind",
+            format!("must be {expected_kind}"),
+        ));
     }
     match (expected_kind, &req.target_id) {
         ("message", Some(_)) => return Err(ChatError::validation("target_id", "must be null")),
@@ -105,12 +111,22 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
         _ => {}
     }
     if expected_kind == "reaction" {
-        let tag_ok = req.reaction_tag.as_deref().and_then(unb64u).is_some_and(|t| t.len() == 16);
+        let tag_ok = req
+            .reaction_tag
+            .as_deref()
+            .and_then(unb64u)
+            .is_some_and(|t| t.len() == 16);
         if !tag_ok {
-            return Err(ChatError::validation("reaction_tag", "must be 16 bytes (b64u)"));
+            return Err(ChatError::validation(
+                "reaction_tag",
+                "must be 16 bytes (b64u)",
+            ));
         }
         if req.mention_hints.is_some() {
-            return Err(ChatError::validation("mention_hints", "must be null for reactions"));
+            return Err(ChatError::validation(
+                "mention_hints",
+                "must be null for reactions",
+            ));
         }
     } else if req.reaction_tag.is_some() {
         return Err(ChatError::validation("reaction_tag", "must be null"));
@@ -120,15 +136,24 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
         return Err(ChatError::validation("nonce", "must be 24 bytes (b64u)"));
     }
     if length(&req.client_ref) != Some(16) {
-        return Err(ChatError::validation("client_ref", "must be 16 bytes (b64u)"));
+        return Err(ChatError::validation(
+            "client_ref",
+            "must be 16 bytes (b64u)",
+        ));
     }
     if length(&req.signature) != Some(64) {
-        return Err(ChatError::validation("signature", "must be 64 bytes (b64u)"));
+        return Err(ChatError::validation(
+            "signature",
+            "must be 64 bytes (b64u)",
+        ));
     }
     match length(&req.ciphertext) {
         None | Some(0) => return Err(ChatError::validation("ciphertext", "must be b64u bytes")),
         Some(n) if n > MAX_CIPHERTEXT_BYTES => {
-            return Err(ChatError::new(ChatCode::PayloadTooLarge, "ciphertext too large"));
+            return Err(ChatError::new(
+                ChatCode::PayloadTooLarge,
+                "ciphertext too large",
+            ));
         }
         Some(_) => {}
     }
@@ -136,19 +161,29 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
         return Err(ChatError::validation("epoch", "out of range"));
     }
     if (req.client_ts - now_ms()).abs() > MAX_CLOCK_SKEW_MS {
-        return Err(ChatError::validation("client_ts", "more than 5 minutes off the server clock"));
+        return Err(ChatError::validation(
+            "client_ts",
+            "more than 5 minutes off the server clock",
+        ));
     }
     if req.attachment_ids.len() > MAX_ATTACHMENT_IDS {
         return Err(ChatError::limit("attachments per message"));
     }
     if req.cert_serial.parse::<u64>().is_err() {
-        return Err(ChatError::validation("cert_serial", "must be a decimal uint64 string"));
+        return Err(ChatError::validation(
+            "cert_serial",
+            "must be a decimal uint64 string",
+        ));
     }
     Ok(())
 }
 
 /// Verifies the outer signature against the author's ID-Cert (spec §4.8.1, core §9.5.1).
-pub async fn verify_outer(state: &ChatState, req: &EnvelopeRequest, channel_id: &str) -> ChatResult<()> {
+pub async fn verify_outer(
+    state: &ChatState,
+    req: &EnvelopeRequest,
+    channel_id: &str,
+) -> ChatResult<()> {
     let key = match state
         .certs()
         .lookup(&req.author, &req.session_id, &req.cert_serial)
@@ -162,7 +197,10 @@ pub async fn verify_outer(state: &ChatState, req: &EnvelopeRequest, channel_id: 
             ));
         }
         CertLookup::Rejected => {
-            return Err(ChatError::new(ChatCode::SignatureInvalid, "unknown or revoked certificate"));
+            return Err(ChatError::new(
+                ChatCode::SignatureInvalid,
+                "unknown or revoked certificate",
+            ));
         }
     };
     let signature = unb64u(&req.signature)

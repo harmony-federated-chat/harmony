@@ -22,8 +22,7 @@ use super::{
     envelope::{EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, validate, verify_outer},
     error::{ChatCode, ChatError, ChatResult},
     ids::{now_ms, ulid},
-    perms,
-    scope,
+    perms, scope,
     state::ChatState,
     util::Page,
 };
@@ -37,18 +36,25 @@ pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route(
             "/channels/{cid}/messages",
-            get(list).post(send).layer(DefaultBodyLimit::max(ENVELOPE_BODY_LIMIT)),
+            get(list)
+                .post(send)
+                .layer(DefaultBodyLimit::max(ENVELOPE_BODY_LIMIT)),
         )
         .route("/channels/{cid}/messages/{mid}", get(show).delete(remove))
         .route(
             "/channels/{cid}/messages/{mid}/edits",
-            post(edit).layer(DefaultBodyLimit::max(ENVELOPE_BODY_LIMIT)).get(edits),
+            post(edit)
+                .layer(DefaultBodyLimit::max(ENVELOPE_BODY_LIMIT))
+                .get(edits),
         )
         .route(
             "/channels/{cid}/messages/{mid}/reactions",
             put(react).layer(DefaultBodyLimit::max(ENVELOPE_BODY_LIMIT)),
         )
-        .route("/channels/{cid}/messages/{mid}/reactions/{tag}", get(reactors))
+        .route(
+            "/channels/{cid}/messages/{mid}/reactions/{tag}",
+            get(reactors),
+        )
         .route(
             "/channels/{cid}/messages/{mid}/reactions/{tag}/@me",
             delete(unreact_me),
@@ -99,7 +105,8 @@ async fn decorate(state: &ChatState, rows: &[MessageRow], me: &str) -> ChatResul
     .bind(&sample_ids)
     .fetch_all(state.pool())
     .await?;
-    let sample_by_id: BTreeMap<&str, &MessageRow> = samples.iter().map(|s| (s.id.as_str(), s)).collect();
+    let sample_by_id: BTreeMap<&str, &MessageRow> =
+        samples.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut reactions: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for (target, tag, count, mine, sample) in &summaries {
         reactions.entry(target.as_str()).or_default().push(json!({
@@ -136,9 +143,21 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ChatResult<Json<Value>> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
-    let limit = Page { limit: q.limit, after: None }.limit(50, 100)?;
-    if [&q.before, &q.after, &q.around].iter().filter(|o| o.is_some()).count() > 1 {
-        return Err(ChatError::validation("before", "use only one of before, after, around"));
+    let limit = Page {
+        limit: q.limit,
+        after: None,
+    }
+    .limit(50, 100)?;
+    if [&q.before, &q.after, &q.around]
+        .iter()
+        .filter(|o| o.is_some())
+        .count()
+        > 1
+    {
+        return Err(ChatError::validation(
+            "before",
+            "use only one of before, after, around",
+        ));
     }
     let floor = access.history_floor();
     let pool = state.pool();
@@ -146,25 +165,52 @@ async fn list(
         "SELECT {MESSAGE_COLS} FROM chat_messages WHERE channel_id = $1 AND kind = 'message' AND created_at >= $2"
     );
     let mut rows: Vec<MessageRow> = if let Some(before) = &q.before {
-        let mut r: Vec<MessageRow> = sqlx::query_as(&format!("{select} AND id < $3 ORDER BY id DESC LIMIT $4"))
-            .bind(&cid).bind(floor).bind(before).bind(limit).fetch_all(pool).await?;
+        let mut r: Vec<MessageRow> =
+            sqlx::query_as(&format!("{select} AND id < $3 ORDER BY id DESC LIMIT $4"))
+                .bind(&cid)
+                .bind(floor)
+                .bind(before)
+                .bind(limit)
+                .fetch_all(pool)
+                .await?;
         r.reverse();
         r
     } else if let Some(after) = &q.after {
         sqlx::query_as(&format!("{select} AND id > $3 ORDER BY id LIMIT $4"))
-            .bind(&cid).bind(floor).bind(after).bind(limit).fetch_all(pool).await?
+            .bind(&cid)
+            .bind(floor)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
     } else if let Some(around) = &q.around {
         let half = limit / 2;
-        let mut r: Vec<MessageRow> = sqlx::query_as(&format!("{select} AND id < $3 ORDER BY id DESC LIMIT $4"))
-            .bind(&cid).bind(floor).bind(around).bind(half).fetch_all(pool).await?;
+        let mut r: Vec<MessageRow> =
+            sqlx::query_as(&format!("{select} AND id < $3 ORDER BY id DESC LIMIT $4"))
+                .bind(&cid)
+                .bind(floor)
+                .bind(around)
+                .bind(half)
+                .fetch_all(pool)
+                .await?;
         r.reverse();
-        let rest: Vec<MessageRow> = sqlx::query_as(&format!("{select} AND id >= $3 ORDER BY id LIMIT $4"))
-            .bind(&cid).bind(floor).bind(around).bind(limit - half).fetch_all(pool).await?;
+        let rest: Vec<MessageRow> =
+            sqlx::query_as(&format!("{select} AND id >= $3 ORDER BY id LIMIT $4"))
+                .bind(&cid)
+                .bind(floor)
+                .bind(around)
+                .bind(limit - half)
+                .fetch_all(pool)
+                .await?;
         r.extend(rest);
         r
     } else {
         let mut r: Vec<MessageRow> = sqlx::query_as(&format!("{select} ORDER BY id DESC LIMIT $3"))
-            .bind(&cid).bind(floor).bind(limit).fetch_all(pool).await?;
+            .bind(&cid)
+            .bind(floor)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
         r.reverse();
         r
     };
@@ -173,7 +219,9 @@ async fn list(
         let state = state.clone();
         let cid = cid.clone();
         async move {
-            let Some(id) = id else { return Ok::<bool, ChatError>(false) };
+            let Some(id) = id else {
+                return Ok::<bool, ChatError>(false);
+            };
             Ok(sqlx::query_scalar(&format!(
                 "SELECT EXISTS (SELECT 1 FROM chat_messages WHERE channel_id = $1 AND kind = 'message' \
                  AND created_at >= $2 AND id {op} $3)"
@@ -218,7 +266,9 @@ async fn edits(
     .bind(&mid)
     .fetch_all(state.pool())
     .await?;
-    Ok(Json(json!({ "items": rows.iter().map(MessageRow::json).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": rows.iter().map(MessageRow::json).collect::<Vec<_>>() }),
+    ))
 }
 
 /// Spec §5.9.2 steps 2 and 3: group, epoch, roster and the outer signature.
@@ -230,7 +280,10 @@ async fn check_envelope(
 ) -> ChatResult<()> {
     let channel = &access.channel;
     if !channel.is_text() {
-        return Err(ChatError::validation("channel", "this channel holds no messages"));
+        return Err(ChatError::validation(
+            "channel",
+            "this channel holds no messages",
+        ));
     }
     if req.author != caller.fid || req.session_id != caller.session {
         return Err(ChatError::new(
@@ -239,19 +292,27 @@ async fn check_envelope(
         ));
     }
     let Some(group_id) = &channel.group_id else {
-        return Err(ChatError::new(ChatCode::GroupPending, "the channel has no MLS group yet"));
+        return Err(ChatError::new(
+            ChatCode::GroupPending,
+            "the channel has no MLS group yet",
+        ));
     };
     if &req.group_id != group_id {
-        return Err(ChatError::new(ChatCode::StaleEpoch, "the channel uses another group")
-            .with("group_id", group_id.clone()));
+        return Err(
+            ChatError::new(ChatCode::StaleEpoch, "the channel uses another group")
+                .with("group_id", group_id.clone()),
+        );
     }
     let group = scope::group(state, group_id).await?.ok_or_else(|| {
         ChatError::new(ChatCode::GroupPending, "the channel has no MLS group yet")
     })?;
     if group.archived || req.epoch != group.epoch {
-        return Err(ChatError::new(ChatCode::StaleEpoch, "the envelope is not for the current epoch")
-            .with("current_epoch", group.epoch)
-            .with("group_id", group_id.clone()));
+        return Err(ChatError::new(
+            ChatCode::StaleEpoch,
+            "the envelope is not for the current epoch",
+        )
+        .with("current_epoch", group.epoch)
+        .with("group_id", group_id.clone()));
     }
     let member: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM chat_group_members WHERE group_id = $1 AND fid = $2 AND session_id = $3)",
@@ -262,7 +323,10 @@ async fn check_envelope(
     .fetch_one(state.pool())
     .await?;
     if !member {
-        return Err(ChatError::new(ChatCode::NotEntitled, "this device is not in the group"));
+        return Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "this device is not in the group",
+        ));
     }
     verify_outer(state, req, &channel.id).await
 }
@@ -273,12 +337,18 @@ fn rate_limit_send(state: &ChatState, caller: &Caller, cid: &str) -> ChatResult<
         5,
         Duration::from_secs(5),
     )?;
-    state
-        .limiter()
-        .check(&format!("send-host:{}", caller.fid), 50, Duration::from_secs(10))
+    state.limiter().check(
+        &format!("send-host:{}", caller.fid),
+        50,
+        Duration::from_secs(10),
+    )
 }
 
-async fn existing(state: &ChatState, cid: &str, req: &EnvelopeRequest) -> ChatResult<Option<MessageRow>> {
+async fn existing(
+    state: &ChatState,
+    cid: &str,
+    req: &EnvelopeRequest,
+) -> ChatResult<Option<MessageRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {MESSAGE_COLS} FROM chat_messages WHERE author = $1 AND channel_id = $2 AND client_ref = $3"
     ))
@@ -310,7 +380,9 @@ async fn check_attachments(
     .fetch_one(state.pool())
     .await?;
     let distinct: std::collections::BTreeSet<_> = req.attachment_ids.iter().collect();
-    if ok != i64::try_from(req.attachment_ids.len()).unwrap_or(-1) || distinct.len() != req.attachment_ids.len() {
+    if ok != i64::try_from(req.attachment_ids.len()).unwrap_or(-1)
+        || distinct.len() != req.attachment_ids.len()
+    {
         return Err(ChatError::validation(
             "attachment_ids",
             "every attachment must be an uploaded, unattached blob of yours in this channel",
@@ -370,10 +442,12 @@ async fn insert(
             .await?;
     }
     tx.commit().await?;
-    Ok(sqlx::query_as(&format!("SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = $1"))
-        .bind(&id)
-        .fetch_one(state.pool())
-        .await?)
+    Ok(sqlx::query_as(&format!(
+        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_one(state.pool())
+    .await?)
 }
 
 /// Who a message notifies (spec §2.10): mentioned users, role members and `everyone`, limited
@@ -392,7 +466,11 @@ async fn resolve_mentions(
         out.extend(viewers.iter().cloned());
     }
     if let Some(community) = &access.community {
-        for role in community.roles.iter().filter(|r| hints.roles.contains(&r.id)) {
+        for role in community
+            .roles
+            .iter()
+            .filter(|r| hints.roles.contains(&r.id))
+        {
             if role.mentionable || can_everyone {
                 let members: Vec<String> = sqlx::query_scalar(
                     "SELECT fid FROM chat_member_roles WHERE community_id = $1 AND role_id = $2",
@@ -432,7 +510,9 @@ async fn send(
     };
     let row = insert(&state, &cid, &req, &mentioned).await?;
     let json = row.json();
-    state.publish(&viewers, "message.create", json.clone()).await;
+    state
+        .publish(&viewers, "message.create", json.clone())
+        .await;
     let community_id = access.channel.community_id.clone();
     state
         .publish(
@@ -461,7 +541,10 @@ async fn edit(
     }
     validate(&req, &cid, "edit")?;
     if req.target_id.as_deref() != Some(mid.as_str()) {
-        return Err(ChatError::validation("target_id", "does not match the path"));
+        return Err(ChatError::validation(
+            "target_id",
+            "does not match the path",
+        ));
     }
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
@@ -506,7 +589,10 @@ async fn react(
     }
     validate(&req, &cid, "reaction")?;
     if req.target_id.as_deref() != Some(mid.as_str()) {
-        return Err(ChatError::validation("target_id", "does not match the path"));
+        return Err(ChatError::validation(
+            "target_id",
+            "does not match the path",
+        ));
     }
     let tag = req.reaction_tag.clone().unwrap_or_default();
     let mine: Option<MessageRow> = sqlx::query_as(&format!(
@@ -641,7 +727,11 @@ async fn reactors(
         .take(usize::try_from(limit).unwrap_or(50))
         .map(|f| json!({ "fid": f }))
         .collect();
-    let next = if more { items.last().map(|i| i["fid"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["fid"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -678,7 +768,11 @@ pub(crate) async fn delete_messages(
     let viewers = access::channel_viewers(state, channel).await?;
     for id in ids {
         state
-            .publish(&viewers, "message.delete", json!({ "channel_id": channel.id, "id": id }))
+            .publish(
+                &viewers,
+                "message.delete",
+                json!({ "channel_id": channel.id, "id": id }),
+            )
             .await;
     }
     Ok(())
@@ -739,7 +833,11 @@ async fn key_epochs(
     Query(q): Query<EpochQuery>,
 ) -> ChatResult<Json<Value>> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
-    let limit = Page { limit: q.limit, after: None }.limit(1000, 1000)?;
+    let limit = Page {
+        limit: q.limit,
+        after: None,
+    }
+    .limit(1000, 1000)?;
     let rows: Vec<(String, i64, String, String, i64)> = sqlx::query_as(
         "SELECT group_id, epoch, min(id), max(id), count(*) FROM chat_messages \
          WHERE channel_id = $1 AND created_at >= $2 \
@@ -760,6 +858,10 @@ async fn key_epochs(
             json!({ "group_id": g, "epoch": e, "first_message_id": first, "last_message_id": last, "count": count })
         })
         .collect();
-    let next = if more { items.last().map(|i| i["last_message_id"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["last_message_id"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }

@@ -8,6 +8,14 @@
 
 use sqlx::PgPool;
 
+mod actors;
+mod groups;
+
+pub use actors::{
+    Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
+};
+pub use groups::{Group, GroupData, GroupRepo};
+
 /// Access to the `server_meta` key-value table.
 #[derive(Clone, Debug)]
 pub struct ServerMetaRepo {

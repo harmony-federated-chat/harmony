@@ -61,17 +61,24 @@ impl FromRequestParts<ChatState> for Caller {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .ok_or_else(ChatError::unauthorized)?;
-        let key = state.auth().authenticate(token).await.map_err(|err| match err {
-            AuthError::Invalid => ChatError::unauthorized(),
-            AuthError::Unavailable(_) => ChatError::new(
-                ChatCode::Unavailable,
-                "authentication is temporarily unavailable",
-            ),
-        })?;
+        let key = state
+            .auth()
+            .authenticate(token)
+            .await
+            .map_err(|err| match err {
+                AuthError::Invalid => ChatError::unauthorized(),
+                AuthError::Unavailable(_) => ChatError::new(
+                    ChatCode::Unavailable,
+                    "authentication is temporarily unavailable",
+                ),
+            })?;
         let caller = Self {
             fid: key.fid.to_string(),
             session: key.session.to_string(),
-            local: key.fid.domain().eq_ignore_ascii_case(&state.config().domain),
+            local: key
+                .fid
+                .domain()
+                .eq_ignore_ascii_case(&state.config().domain),
         };
         state.touch_device(&caller).await?;
         Ok(caller)
@@ -124,7 +131,9 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for OptionalJ
     async fn from_request(request: Request, state: &S) -> Result<Self, ChatError> {
         let bytes = axum::body::Bytes::from_request(request, state)
             .await
-            .map_err(|_| ChatError::new(ChatCode::PayloadTooLarge, "the request body is too large"))?;
+            .map_err(|_| {
+                ChatError::new(ChatCode::PayloadTooLarge, "the request body is too large")
+            })?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Self(T::default()));
         }

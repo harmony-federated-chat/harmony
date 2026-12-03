@@ -86,18 +86,24 @@ impl RateLimiter {
     /// `RATE_LIMITED` with the seconds until the oldest hit leaves the window.
     pub fn check(&self, key: &str, max: usize, window: Duration) -> ChatResult<()> {
         let now = Instant::now();
-        let mut map = self.hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self
+            .hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.len() > 50_000 {
             map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
         }
         let queue = map.entry(key.to_owned()).or_default();
-        while queue.front().is_some_and(|t| now.duration_since(*t) >= window) {
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
             queue.pop_front();
         }
         if queue.len() >= max {
-            let wait = queue
-                .front()
-                .map_or(1, |t| (window.saturating_sub(now.duration_since(*t))).as_secs() + 1);
+            let wait = queue.front().map_or(1, |t| {
+                (window.saturating_sub(now.duration_since(*t))).as_secs() + 1
+            });
             return Err(ChatError::rate_limited(wait));
         }
         queue.push_back(now);
@@ -182,11 +188,20 @@ impl ChatState {
         if fids.is_empty() {
             return;
         }
-        self.inner.events.to_actors(fids, &ChatEvent::new(name, data)).await;
+        self.inner
+            .events
+            .to_actors(fids, &ChatEvent::new(name, data))
+            .await;
     }
 
     /// Delivers an event to one device; false if the gateway does not know it.
-    pub(crate) async fn publish_session(&self, fid: &str, session: &str, name: &str, data: Value) -> bool {
+    pub(crate) async fn publish_session(
+        &self,
+        fid: &str,
+        session: &str,
+        name: &str,
+        data: Value,
+    ) -> bool {
         self.inner
             .events
             .to_session(fid, session, &ChatEvent::new(name, data))

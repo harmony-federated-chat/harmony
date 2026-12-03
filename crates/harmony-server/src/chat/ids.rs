@@ -29,14 +29,20 @@ static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
 #[must_use]
 pub fn ulid() -> String {
     let now = u64::try_from(now_ms()).unwrap_or(0);
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (ts, rand) = if now > last.0 {
         let r: u128 = rand::thread_rng().r#gen::<u128>() & ((1u128 << 80) - 1);
         // Keep headroom so a burst within one millisecond can still increment.
         (now, r >> 8)
     } else {
         let next = last.1 + 1;
-        if next >= (1u128 << 80) { (last.0 + 1, 0) } else { (last.0, next) }
+        if next >= (1u128 << 80) {
+            (last.0 + 1, 0)
+        } else {
+            (last.0, next)
+        }
     };
     *last = (ts, rand);
     let value = (u128::from(ts) << 80) | rand;
@@ -51,7 +57,9 @@ pub fn ulid() -> String {
 /// Whether `s` looks like a ULID (26 Crockford characters).
 #[must_use]
 pub fn is_ulid(s: &str) -> bool {
-    s.len() == 26 && s.bytes().all(|b| CROCKFORD.contains(&b.to_ascii_uppercase()))
+    s.len() == 26
+        && s.bytes()
+            .all(|b| CROCKFORD.contains(&b.to_ascii_uppercase()))
 }
 
 /// Base64url without padding.

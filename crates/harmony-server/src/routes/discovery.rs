@@ -18,9 +18,9 @@ use crate::{
 };
 
 /// The document §5.2 point 4 mandates. Both fields are REQUIRED.
-// HOOK(server-identity): the spec has no certificate field here. The server
-// ID-Cert is served at the idcert route (see `routes::core`), which clients
-// check against the visible domain (§5.2 point 5).
+// The spec has no certificate field here. The server ID-Cert is served at
+// `/.p2/core/v1/idcert/server` (see `routes::idcert`), which clients check
+// against the visible domain (§5.2 point 5).
 #[derive(Serialize)]
 struct PolyprotoCore {
     /// `[actual domain name]/.p2/core/`, written as in the spec's example.

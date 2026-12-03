@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! End-to-end encryption engine for harmony-chat (spec §4).
+//!
+//! The crate is a pure state machine: it performs no I/O, reads no clock and
+//! never talks to the network. The network layer (the desktop app, later the
+//! WASM web client) moves bytes between the host and [`E2eeEngine`]; inputs
+//! and outputs are the plain serde types of [`wire`], which mirror the HTTP
+//! API (§5) and gateway payloads (§6).
+//!
+//! - MLS (RFC 9420) via `openmls` with the `RustCrypto` provider, profile §4.2.
+//!   Randomness comes from the provider; time from an injected [`Clock`].
+//! - Credentials bound to ID-Certs (§4.2.4), checked through an injected
+//!   [`CertResolver`].
+//! - History keys (§4.6), content encryption and signatures (§4.7, §4.8),
+//!   attachments, reaction tags, and the vault (§4.9).
+//! - All state lives behind the [`Storage`] trait; [`MemoryStore`] is an
+//!   in-memory implementation that can be exported and imported as bytes.
+
+pub mod app_message;
+pub mod attachment;
+mod b64;
+pub mod content;
+pub mod credential;
+mod engine;
+mod error;
+pub mod group_ext;
+pub mod history;
+mod provider;
+pub mod resolver;
+pub mod signing;
+pub mod storage;
+pub mod ulid;
+pub mod vault;
+pub mod wire;
+
+pub use b64::B64;
+pub use engine::{
+    AppMessageOutcome, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine, EnvelopeDraft,
+    GroupMember, Joined, ReadyContent, ReconcileOutcome, Verification,
+};
+pub use error::E2eeError;
+/// The openmls version this crate is built on.
+pub use openmls;
+pub use resolver::{CertResolver, Clock, Lookup, SessionCerts};
+pub use storage::{MemoryStore, Storage, StorageError};
+
+/// MLS ciphersuite of every group (§4.2.1).
+pub const CIPHERSUITE: openmls::prelude::Ciphersuite =
+    openmls::prelude::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// Group context extension type `harmony_group` (§4.2.3).
+pub const GROUP_EXTENSION_TYPE: u16 = 0xF4A1;
+/// Credential type `harmony_idcert` (§4.2.4).
+pub const CREDENTIAL_TYPE: u16 = 0xF4A2;
+
+/// Labels and contexts of §4.14.
+pub mod labels {
+    /// MLS exporter label of the scope history secret (§4.6.1).
+    pub const EXPORTER_HISTORY: &str = "harmony-chat.v0 history";
+    /// HKDF info prefix of a channel history key (§4.6.1).
+    pub const CHANNEL_KEY: &[u8] = b"harmony-chat.v0 channel";
+    /// HKDF info of the reaction tag key (§4.7.4).
+    pub const REACTION: &[u8] = b"harmony-chat.v0 reaction";
+    /// HKDF info of the identity backup key (§4.9.1).
+    pub const IDENTITY_BACKUP: &[u8] = b"harmony-chat.v0 identity backup";
+    /// HKDF salt of vault wrapping keys (§4.9.2).
+    pub const VAULT_SALT: &[u8] = b"harmony-chat.v0 vault";
+    /// Input to the PRF salt (§4.9.2).
+    pub const VAULT_PRF: &[u8] = b"harmony-chat.v0 vault prf";
+    /// `context` of the outer signature (§4.8.1).
+    pub const CTX_ENVELOPE: &str = "harmony-chat.v0.envelope";
+    /// `context` of the inner payload (§4.8.2).
+    pub const CTX_CONTENT: &str = "harmony-chat.v0.content";
+    /// `context` of a credential (§4.2.4).
+    pub const CTX_CREDENTIAL: &str = "harmony-chat.v0.credential";
+    /// `context` of the group extension (§4.2.3).
+    pub const CTX_GROUP: &str = "harmony-chat.v0.group";
+    /// `context` of the envelope AAD (§4.7.1).
+    pub const CTX_AAD: &str = "harmony-chat.v0.aad";
+    /// `context` of MLS application messages (§4.6.5).
+    pub const CTX_APP: &str = "harmony-chat.v0.app";
+    /// `context` of a vault record (§4.9.1).
+    pub const CTX_VAULT_RECORD: &str = "harmony-chat.v0.vault-record";
+    /// The channel name used for keys of the personal group (§4.6.1).
+    pub const PERSONAL_CHANNEL: &str = "personal";
+}

@@ -55,49 +55,95 @@ struct CreateBody {
 
 /// Fields of the envelope that must equal the stored one (spec §4.11 step 2).
 const ENVELOPE_FIELDS: [&str; 13] = [
-    "id", "channel_id", "kind", "author", "session_id", "cert_serial", "group_id", "epoch",
-    "nonce", "ciphertext", "client_ref", "client_ts", "signature",
+    "id",
+    "channel_id",
+    "kind",
+    "author",
+    "session_id",
+    "cert_serial",
+    "group_id",
+    "epoch",
+    "nonce",
+    "ciphertext",
+    "client_ref",
+    "client_ts",
+    "signature",
 ];
 
 /// Checks one piece of evidence and returns the channel it is from.
 async fn verify_evidence(state: &ChatState, e: &Evidence) -> ChatResult<(String, MessageRow)> {
     let bad = |why: &str| ChatError::validation("evidence", why.to_owned());
-    let id = e.envelope["id"].as_str().ok_or_else(|| bad("envelope without id"))?;
-    let stored: MessageRow = sqlx::query_as(&format!("SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(state.pool())
-        .await?
-        .ok_or_else(ChatError::not_found)?;
+    let id = e.envelope["id"]
+        .as_str()
+        .ok_or_else(|| bad("envelope without id"))?;
+    let stored: MessageRow = sqlx::query_as(&format!(
+        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(state.pool())
+    .await?
+    .ok_or_else(ChatError::not_found)?;
     let stored_json = stored.json();
-    if ENVELOPE_FIELDS.iter().any(|f| e.envelope.get(*f) != Some(&stored_json[*f])) {
+    if ENVELOPE_FIELDS
+        .iter()
+        .any(|f| e.envelope.get(*f) != Some(&stored_json[*f]))
+    {
         return Err(bad("the envelope differs from the stored one"));
     }
     let plaintext = unb64u(&e.plaintext).ok_or_else(|| bad("plaintext is not base64url"))?;
-    let signed: Value = serde_json::from_slice(&plaintext).map_err(|_| bad("plaintext is not JSON"))?;
-    let payload = signed.get("payload").ok_or_else(|| bad("plaintext has no payload"))?;
+    let signed: Value =
+        serde_json::from_slice(&plaintext).map_err(|_| bad("plaintext is not JSON"))?;
+    let payload = signed
+        .get("payload")
+        .ok_or_else(|| bad("plaintext has no payload"))?;
     if payload["context"] != "harmony-chat.v0.content" {
         return Err(bad("wrong payload context"));
     }
-    for f in ["channel_id", "kind", "target_id", "author", "session_id", "cert_serial", "client_ref", "client_ts"] {
+    for f in [
+        "channel_id",
+        "kind",
+        "target_id",
+        "author",
+        "session_id",
+        "cert_serial",
+        "client_ref",
+        "client_ts",
+    ] {
         if payload.get(f) != Some(&stored_json[f]) {
             return Err(bad("the payload does not match the envelope"));
         }
     }
     let cert = IdCert::from_pem(&e.cert).map_err(|_| bad("the certificate is not valid PEM"))?;
-    let serial = cert.serial().as_be_bytes().iter().fold(0u128, |acc, b| (acc << 8) | u128::from(*b));
+    let serial = cert
+        .serial()
+        .as_be_bytes()
+        .iter()
+        .fold(0u128, |acc, b| (acc << 8) | u128::from(*b));
     let matches_author = cert.fid().is_some_and(|f| f.to_string() == stored.author)
-        && cert.session_id().is_some_and(|s| s.to_string() == stored.session_id)
+        && cert
+            .session_id()
+            .is_some_and(|s| s.to_string() == stored.session_id)
         && serial.to_string() == stored.cert_serial;
     if !matches_author {
         return Err(bad("the certificate is not the author's"));
     }
-    match state.certs().lookup(&stored.author, &stored.session_id, &stored.cert_serial).await {
+    match state
+        .certs()
+        .lookup(&stored.author, &stored.session_id, &stored.cert_serial)
+        .await
+    {
         CertLookup::Verified(key) if key.as_bytes() == cert.public_key().as_bytes() => {}
         CertLookup::Verified(_) | CertLookup::Rejected => {
-            return Err(ChatError::new(ChatCode::SignatureInvalid, "the certificate is not accepted"));
+            return Err(ChatError::new(
+                ChatCode::SignatureInvalid,
+                "the certificate is not accepted",
+            ));
         }
         CertLookup::Unverifiable => {
-            return Err(ChatError::new(ChatCode::CertUnverifiable, "the certificate cannot be verified now"));
+            return Err(ChatError::new(
+                ChatCode::CertUnverifiable,
+                "the certificate cannot be verified now",
+            ));
         }
     }
     let signature = signed
@@ -106,14 +152,31 @@ async fn verify_evidence(state: &ChatState, e: &Evidence) -> ChatResult<(String,
         .and_then(unb64u)
         .and_then(|b| Signature::from_bytes(Algorithm::Ed25519, &b).ok())
         .ok_or_else(|| bad("missing inner signature"))?;
-    let tbs = harmony_core::canonical_json::to_vec(payload).map_err(|_| bad("payload is not canonicalizable"))?;
-    cert.public_key()
-        .verify(&tbs, &signature)
-        .map_err(|_| ChatError::new(ChatCode::SignatureInvalid, "the inner signature does not verify"))?;
+    let tbs = harmony_core::canonical_json::to_vec(payload)
+        .map_err(|_| bad("payload is not canonicalizable"))?;
+    cert.public_key().verify(&tbs, &signature).map_err(|_| {
+        ChatError::new(
+            ChatCode::SignatureInvalid,
+            "the inner signature does not verify",
+        )
+    })?;
     Ok((stored.channel_id.clone(), stored))
 }
 
-async fn report_json(row: &(String, Option<String>, String, String, String, String, Option<String>, Option<String>, SqlJson<Value>, i64)) -> Value {
+fn report_json(
+    row: &(
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        SqlJson<Value>,
+        i64,
+    ),
+) -> Value {
     let (id, community, channel, reporter, reason, status, comment, note, evidence, at) = row;
     json!({
         "id": id, "community_id": community, "channel_id": channel, "reporter": reporter,
@@ -122,8 +185,20 @@ async fn report_json(row: &(String, Option<String>, String, String, String, Stri
     })
 }
 
-const REPORT_COLS: &str = "id, community_id, channel_id, reporter, reason, status, comment, note, evidence, created_at";
-type ReportRow = (String, Option<String>, String, String, String, String, Option<String>, Option<String>, SqlJson<Value>, i64);
+const REPORT_COLS: &str =
+    "id, community_id, channel_id, reporter, reason, status, comment, note, evidence, created_at";
+type ReportRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    SqlJson<Value>,
+    i64,
+);
 
 async fn create(
     State(state): State<ChatState>,
@@ -135,20 +210,29 @@ async fn create(
     }
     let comment = util::optional_text("comment", body.comment.as_deref(), 1000)?;
     if body.evidence.is_empty() || body.evidence.len() > MAX_EVIDENCE {
-        return Err(ChatError::validation("evidence", "1 to 6 pieces of evidence are required"));
+        return Err(ChatError::validation(
+            "evidence",
+            "1 to 6 pieces of evidence are required",
+        ));
     }
     let mut channel_id = None;
     let mut checked = Vec::new();
     for e in &body.evidence {
         let (channel, row) = verify_evidence(&state, e).await?;
         if channel_id.get_or_insert_with(|| channel.clone()) != &channel {
-            return Err(ChatError::validation("evidence", "all evidence must be from one channel"));
+            return Err(ChatError::validation(
+                "evidence",
+                "all evidence must be from one channel",
+            ));
         }
         checked.push(row);
     }
     let channel_id = channel_id.unwrap_or_default();
     let access = access::channel_access(&state, &caller.fid, &channel_id).await?;
-    if checked.iter().any(|m| m.created_at < access.history_floor()) {
+    if checked
+        .iter()
+        .any(|m| m.created_at < access.history_floor())
+    {
         return Err(ChatError::not_found());
     }
     let community_id = access.channel.community_id.clone();
@@ -170,14 +254,18 @@ async fn create(
     .bind(now)
     .execute(state.pool())
     .await?;
-    let row: ReportRow = sqlx::query_as(&format!("SELECT {REPORT_COLS} FROM chat_reports WHERE id = $1"))
-        .bind(&id)
-        .fetch_one(state.pool())
-        .await?;
-    let json = report_json(&row).await;
+    let row: ReportRow = sqlx::query_as(&format!(
+        "SELECT {REPORT_COLS} FROM chat_reports WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_one(state.pool())
+    .await?;
+    let json = report_json(&row);
     if let Some(community) = &community_id {
         let moderators = moderators(&state, community).await?;
-        state.publish(&moderators, "report.create", json.clone()).await;
+        state
+            .publish(&moderators, "report.create", json.clone())
+            .await;
     }
     Ok((axum::http::StatusCode::CREATED, Json(json)))
 }
@@ -228,9 +316,13 @@ async fn list(
     let more = i64::try_from(rows.len()).unwrap_or(0) > limit;
     let mut items = Vec::new();
     for row in rows.iter().take(usize::try_from(limit).unwrap_or(50)) {
-        items.push(report_json(row).await);
+        items.push(report_json(row));
     }
-    let next = if more { items.last().map(|i| i["id"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["id"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -255,7 +347,10 @@ async fn update(
     let access = access::community_access(&state, &caller.fid, &community).await?;
     access.require(perms::MODERATE_REPORTS)?;
     if !matches!(body.status.as_str(), "resolved" | "dismissed") {
-        return Err(ChatError::validation("status", "must be resolved or dismissed"));
+        return Err(ChatError::validation(
+            "status",
+            "must be resolved or dismissed",
+        ));
     }
     let note = util::optional_text("note", body.note.as_deref(), 1000)?;
     sqlx::query("UPDATE chat_reports SET status = $2, note = $3 WHERE id = $1")
@@ -264,12 +359,16 @@ async fn update(
         .bind(&note)
         .execute(state.pool())
         .await?;
-    let row: ReportRow = sqlx::query_as(&format!("SELECT {REPORT_COLS} FROM chat_reports WHERE id = $1"))
-        .bind(&rid)
-        .fetch_one(state.pool())
-        .await?;
-    let json = report_json(&row).await;
+    let row: ReportRow = sqlx::query_as(&format!(
+        "SELECT {REPORT_COLS} FROM chat_reports WHERE id = $1"
+    ))
+    .bind(&rid)
+    .fetch_one(state.pool())
+    .await?;
+    let json = report_json(&row);
     let moderators = moderators(&state, &community).await?;
-    state.publish(&moderators, "report.update", json.clone()).await;
+    state
+        .publish(&moderators, "report.update", json.clone())
+        .await;
     Ok(Json(json))
 }

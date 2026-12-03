@@ -37,18 +37,20 @@ pub fn apply(router: Router, config: &Config) -> Router {
             .unwrap_or(usize::MAX)
             .saturating_add(1024),
     );
-    router.layer(DefaultBodyLimit::max(config.max_body_bytes)).layer(
-        ServiceBuilder::new()
-            .layer(middleware::from_fn(telemetry::request_context))
-            .layer(CompressionLayer::new())
-            .layer(middleware::from_fn(problem_for_protocol_errors))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                config.request_timeout,
-            ))
-            .layer(RequestDecompressionLayer::new())
-            .layer(RequestBodyLimitLayer::new(hard_limit)),
-    )
+    router
+        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(
+            ServiceBuilder::new()
+                .layer(middleware::from_fn(telemetry::request_context))
+                .layer(CompressionLayer::new())
+                .layer(middleware::from_fn(problem_for_protocol_errors))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    config.request_timeout,
+                ))
+                .layer(RequestDecompressionLayer::new())
+                .layer(RequestBodyLimitLayer::new(hard_limit)),
+        )
 }
 
 /// Turns the bare error responses of axum and the tower layers (404, 405, 408,
@@ -66,7 +68,10 @@ async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
     let is_problem = response
         .headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v == HeaderValue::from_static("application/problem+json"));
+        .is_some_and(|v| {
+            v == HeaderValue::from_static("application/problem+json")
+                || v == HeaderValue::from_static("application/scim+json")
+        });
     let Some(code) = ErrorCode::from_status(response.status()).filter(|_| !is_problem) else {
         return response;
     };

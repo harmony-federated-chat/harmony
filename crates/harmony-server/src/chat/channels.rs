@@ -58,10 +58,14 @@ async fn check_parent(
 ) -> ChatResult<()> {
     if let Some(parent) = parent {
         let channel = access::channel(state.pool(), parent).await?;
-        let ok = channel
-            .is_some_and(|c| c.kind == "category" && c.community_id.as_deref() == Some(community_id));
+        let ok = channel.is_some_and(|c| {
+            c.kind == "category" && c.community_id.as_deref() == Some(community_id)
+        });
         if !ok {
-            return Err(ChatError::validation("parent_id", "must be a category of this community"));
+            return Err(ChatError::validation(
+                "parent_id",
+                "must be a category of this community",
+            ));
         }
     }
     Ok(())
@@ -77,7 +81,11 @@ async fn create(
     access.require(perms::MANAGE_CHANNELS)?;
     match body.kind.as_str() {
         "text" | "announcement" | "category" => {}
-        "voice" => return Err(ChatError::unsupported("voice channels are not available in v0.1")),
+        "voice" => {
+            return Err(ChatError::unsupported(
+                "voice channels are not available in v0.1",
+            ));
+        }
         _ => return Err(ChatError::validation("type", "unknown channel type")),
     }
     let is_category = body.kind == "category";
@@ -92,7 +100,10 @@ async fn create(
         util::optional_text("topic", body.topic.as_deref(), 1024)?
     };
     if is_category && body.parent_id.is_some() {
-        return Err(ChatError::validation("parent_id", "categories cannot be nested"));
+        return Err(ChatError::validation(
+            "parent_id",
+            "categories cannot be nested",
+        ));
     }
     check_parent(&state, &id, body.parent_id.as_deref()).await?;
     let overwrites = match &body.overwrites {
@@ -102,10 +113,11 @@ async fn create(
         }
         _ => Vec::new(),
     };
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_channels WHERE community_id = $1")
-        .bind(&id)
-        .fetch_one(state.pool())
-        .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_channels WHERE community_id = $1")
+            .bind(&id)
+            .fetch_one(state.pool())
+            .await?;
     if count >= MAX_CHANNELS {
         return Err(ChatError::limit("channels per community"));
     }
@@ -136,10 +148,14 @@ async fn create(
     .bind(now_ms())
     .execute(state.pool())
     .await?;
-    let channel = access::channel(state.pool(), &cid).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     scope::after_channel_change(&state, &channel, &caller).await?;
     util::emit_visibility_diff(&state, &id, &before, &BTreeSet::new()).await?;
-    let channel = access::channel(state.pool(), &cid).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     Ok((StatusCode::CREATED, Json(channel.json(state.host(), None))))
 }
 
@@ -180,7 +196,10 @@ async fn update(
     }
     if let Some(parent) = &body.parent_id {
         if is_category && parent.is_some() {
-            return Err(ChatError::validation("parent_id", "categories cannot be nested"));
+            return Err(ChatError::validation(
+                "parent_id",
+                "categories cannot be nested",
+            ));
         }
         check_parent(&state, &community_id, parent.as_deref()).await?;
         channel.parent_id.clone_from(parent);
@@ -212,7 +231,9 @@ async fn update(
     scope::reconcile_community(&state, &community_id).await?;
     let updated: BTreeSet<String> = std::iter::once(cid.clone()).collect();
     util::emit_visibility_diff(&state, &community_id, &before, &updated).await?;
-    let channel = access::channel(state.pool(), &cid).await?.ok_or_else(ChatError::not_found)?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     Ok(Json(channel.json(state.host(), None)))
 }
 
@@ -229,10 +250,11 @@ async fn delete(
     let community_id = community.community.id.clone();
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     super::attachments::remove_files_where(&state, "channel_id = $1", &cid).await?;
-    let children: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_channels WHERE parent_id = $1")
-        .bind(&cid)
-        .fetch_all(state.pool())
-        .await?;
+    let children: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM chat_channels WHERE parent_id = $1")
+            .bind(&cid)
+            .fetch_all(state.pool())
+            .await?;
     sqlx::query("UPDATE chat_channels SET parent_id = NULL WHERE parent_id = $1")
         .bind(&cid)
         .execute(state.pool())
@@ -242,7 +264,11 @@ async fn delete(
         .execute(state.pool())
         .await?;
     state
-        .publish(&viewers, "channel.delete", json!({ "id": cid, "community_id": community_id }))
+        .publish(
+            &viewers,
+            "channel.delete",
+            json!({ "id": cid, "community_id": community_id }),
+        )
         .await;
     let before = util::visibility(&state, &community_id).await?;
     scope::refresh_community(&state, &community_id).await?;
@@ -283,12 +309,18 @@ async fn reposition(
         let mut parent = channel.parent_id.clone();
         if let Some(new_parent) = &p.parent_id {
             if channel.kind == "category" && new_parent.is_some() {
-                return Err(ChatError::validation("parent_id", "categories cannot be nested"));
+                return Err(ChatError::validation(
+                    "parent_id",
+                    "categories cannot be nested",
+                ));
             }
             if let Some(np) = new_parent
                 && !channels.iter().any(|c| &c.id == np && c.kind == "category")
             {
-                return Err(ChatError::validation("parent_id", "must be a category of this community"));
+                return Err(ChatError::validation(
+                    "parent_id",
+                    "must be a category of this community",
+                ));
             }
             parent.clone_from(new_parent);
         }
@@ -306,5 +338,7 @@ async fn reposition(
     util::emit_visibility_diff(&state, &id, &before, &touched).await?;
     let access = access::community_access(&state, &caller.fid, &id).await?;
     let items = util::visible_channels(&state, &access).await?;
-    Ok(Json(json!({ "items": items.iter().map(|c| c.json(state.host(), None)).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": items.iter().map(|c| c.json(state.host(), None)).collect::<Vec<_>>() }),
+    ))
 }

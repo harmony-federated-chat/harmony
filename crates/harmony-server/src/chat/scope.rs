@@ -177,7 +177,9 @@ async fn request_group(
     if pending {
         return Ok(());
     }
-    let Some(channel_id) = channel_id else { return Ok(()) };
+    let Some(channel_id) = channel_id else {
+        return Ok(());
+    };
     let Some(channel) = access::channel(pool, channel_id).await? else {
         return Ok(());
     };
@@ -202,7 +204,10 @@ async fn request_group(
             "lease_id": id, "kind": "scope", "community_id": community_id, "scope_id": scope,
             "channel_id": null, "expires_at": expires_at,
         });
-        if state.publish_session(&fid, &session, "mls.group_needed", data).await {
+        if state
+            .publish_session(&fid, &session, "mls.group_needed", data)
+            .await
+        {
             return Ok(());
         }
         sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
@@ -228,16 +233,15 @@ pub struct GroupRow {
     pub last_commit_at: i64,
 }
 
-pub(crate) const GROUP_COLS: &str =
-    "group_id, kind, community_id, scope_id, channel_id, fid, epoch, archived, created_at, last_commit_at";
+pub(crate) const GROUP_COLS: &str = "group_id, kind, community_id, scope_id, channel_id, fid, epoch, archived, created_at, last_commit_at";
 
 pub(crate) async fn group(state: &ChatState, group_id: &str) -> ChatResult<Option<GroupRow>> {
-    Ok(
-        sqlx::query_as(&format!("SELECT {GROUP_COLS} FROM chat_groups WHERE group_id = $1"))
-            .bind(group_id)
-            .fetch_optional(state.pool())
-            .await?,
-    )
+    Ok(sqlx::query_as(&format!(
+        "SELECT {GROUP_COLS} FROM chat_groups WHERE group_id = $1"
+    ))
+    .bind(group_id)
+    .fetch_optional(state.pool())
+    .await?)
 }
 
 /// D(g): the devices that should be in the group (spec §4.3.3).
@@ -276,11 +280,12 @@ pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<
 
 /// The active devices of some actors.
 pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired")
-            .bind(fids)
-            .fetch_all(state.pool())
-            .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired",
+    )
+    .bind(fids)
+    .fetch_all(state.pool())
+    .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -298,7 +303,9 @@ pub async fn roster(state: &ChatState, group_id: &str) -> ChatResult<BTreeSet<De
 /// (spec §4.4.2). Devices that are entitled but cannot be added by anyone are told to join
 /// by external commit (`mls.join_needed`).
 pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()> {
-    let Some(group) = group(state, group_id).await? else { return Ok(()) };
+    let Some(group) = group(state, group_id).await? else {
+        return Ok(());
+    };
     if group.archived {
         return Ok(());
     }
@@ -358,7 +365,10 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
             "lease_id": id, "group_id": group_id, "epoch": group.epoch, "expires_at": expires_at,
             "add": add_json, "remove": remove_json, "rotate": rotate,
         });
-        if state.publish_session(&fid, &session, "mls.reconcile", data).await {
+        if state
+            .publish_session(&fid, &session, "mls.reconcile", data)
+            .await
+        {
             return Ok(());
         }
         sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
@@ -369,7 +379,9 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     // Nobody in the roster can commit: entitled devices join by external commit.
     for (fid, session) in adds.into_iter().take(MAX_ADDS) {
         let data = json!({ "group_id": group_id, "epoch": group.epoch });
-        state.publish_session(fid, session, "mls.join_needed", data).await;
+        state
+            .publish_session(fid, session, "mls.join_needed", data)
+            .await;
     }
     Ok(())
 }
@@ -435,7 +447,12 @@ mod tests {
     use super::*;
 
     fn deny_view(kind: &str, id: &str) -> Overwrite {
-        Overwrite { kind: kind.into(), id: id.into(), allow: "0".into(), deny: "1".into() }
+        Overwrite {
+            kind: kind.into(),
+            id: id.into(),
+            allow: "0".into(),
+            deny: "1".into(),
+        }
     }
 
     #[test]
@@ -446,7 +463,12 @@ mod tests {
         let b = scope_id("C1", &[deny_view("role", "C1")]);
         assert_ne!(a, b);
         // Overwrites that do not touch VIEW_CHANNEL do not change the scope.
-        let send_only = Overwrite { kind: "role".into(), id: "C1".into(), allow: "0".into(), deny: "2".into() };
+        let send_only = Overwrite {
+            kind: "role".into(),
+            id: "C1".into(),
+            allow: "0".into(),
+            deny: "2".into(),
+        };
         assert_eq!(a, scope_id("C1", &[send_only]));
     }
 
@@ -454,7 +476,10 @@ mod tests {
     fn scope_id_is_order_independent() {
         let x = deny_view("role", "A");
         let y = deny_view("member", "bob@example.org");
-        assert_eq!(scope_id("C", &[x.clone(), y.clone()]), scope_id("C", &[y, x]));
+        assert_eq!(
+            scope_id("C", &[x.clone(), y.clone()]),
+            scope_id("C", &[y, x])
+        );
     }
 
     #[test]

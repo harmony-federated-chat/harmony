@@ -35,7 +35,10 @@ const UNATTACHED_MS: i64 = 24 * 3_600_000;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/channels/{cid}/attachments", post(create))
-        .route("/attachments/{id}/content", get(download).put(upload).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/attachments/{id}/content",
+            get(download).put(upload).layer(DefaultBodyLimit::disable()),
+        )
 }
 
 fn file_path(state: &ChatState, id: &str) -> PathBuf {
@@ -57,13 +60,19 @@ async fn create(
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     access.require(perms::ATTACH_FILES)?;
     if !access.channel.is_text() {
-        return Err(ChatError::validation("channel", "this channel holds no messages"));
+        return Err(ChatError::validation(
+            "channel",
+            "this channel holds no messages",
+        ));
     }
     if body.size < 0 {
         return Err(ChatError::validation("size", "must not be negative"));
     }
     if u64::try_from(body.size).unwrap_or(u64::MAX) > state.settings().max_attachment_bytes {
-        return Err(ChatError::new(ChatCode::PayloadTooLarge, "the attachment is too large"));
+        return Err(ChatError::new(
+            ChatCode::PayloadTooLarge,
+            "the attachment is too large",
+        ));
     }
     if unb64u(&body.sha256).is_none_or(|h| h.len() != 32) {
         return Err(ChatError::validation("sha256", "must be 32 bytes (b64u)"));
@@ -124,13 +133,22 @@ async fn upload(
         return Err(ChatError::not_found());
     }
     if row.uploaded {
-        return Err(ChatError::new(ChatCode::AlreadyExists, "the content was already uploaded"));
+        return Err(ChatError::new(
+            ChatCode::AlreadyExists,
+            "the content was already uploaded",
+        ));
     }
     if i64::try_from(body.len()).unwrap_or(-1) != row.size {
-        return Err(ChatError::validation("size", "the body size differs from the announced size"));
+        return Err(ChatError::validation(
+            "size",
+            "the body size differs from the announced size",
+        ));
     }
     if b64u(&Sha256::digest(&body)) != row.sha256 {
-        return Err(ChatError::validation("sha256", "the body does not match the announced hash"));
+        return Err(ChatError::validation(
+            "sha256",
+            "the body does not match the announced hash",
+        ));
     }
     let path = file_path(&state, &id);
     if let Some(dir) = path.parent() {
@@ -156,7 +174,11 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
         (size.saturating_sub(n), size - 1)
     } else {
         let s: u64 = start.parse().ok()?;
-        let e = if end.is_empty() { size - 1 } else { end.parse::<u64>().ok()?.min(size - 1) };
+        let e = if end.is_empty() {
+            size - 1
+        } else {
+            end.parse::<u64>().ok()?.min(size - 1)
+        };
         (s, e)
     };
     (start <= end && start < size).then_some((start, end))
@@ -188,7 +210,9 @@ async fn download(
     }
     let size = u64::try_from(row.size).unwrap_or(0);
     let path = file_path(&state, &id);
-    let data = tokio::fs::read(&path).await.map_err(|_| ChatError::not_found())?;
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ChatError::not_found())?;
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -201,7 +225,10 @@ async fn download(
             response = response
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
-            let (s, e) = (usize::try_from(start).unwrap_or(0), usize::try_from(end).unwrap_or(0));
+            let (s, e) = (
+                usize::try_from(start).unwrap_or(0),
+                usize::try_from(end).unwrap_or(0),
+            );
             data.get(s..=e).unwrap_or_default().to_vec()
         }
         None => data,
@@ -220,12 +247,19 @@ pub(crate) async fn remove_files_where<T>(
     bind: &T,
 ) -> ChatResult<()>
 where
-    T: for<'q> sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Clone + Send + Sync + 'static,
+    T: for<'q> sqlx::Encode<'q, sqlx::Postgres>
+        + sqlx::Type<sqlx::Postgres>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
 {
-    let ids: Vec<String> = sqlx::query_scalar(&format!("SELECT id FROM chat_attachments WHERE {condition}"))
-        .bind(bind.clone())
-        .fetch_all(state.pool())
-        .await?;
+    let ids: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT id FROM chat_attachments WHERE {condition}"
+    ))
+    .bind(bind.clone())
+    .fetch_all(state.pool())
+    .await?;
     for id in &ids {
         // A missing file is fine: the upload may never have happened.
         let _ = tokio::fs::remove_file(file_path(state, id)).await;

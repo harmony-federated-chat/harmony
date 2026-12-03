@@ -3,7 +3,7 @@
 
 use std::{env, process::ExitCode};
 
-use harmony_server::{AppState, Config, idp::pocket_id};
+use harmony_server::{AppState, Config, identity, idp::pocket_id};
 use tokio::{net::TcpListener, signal};
 
 /// How long to wait for Pocket ID to come up.
@@ -43,6 +43,12 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|err| format!("migrations: {err}"))?;
 
+    let identity =
+        harmony_server::identity::ServerIdentity::load(&config, &pool, identity::now_secs())
+            .await
+            .map_err(|err| err.to_string())?;
+    identity.spawn_renewal(pool.clone());
+
     start_idp_bootstrap(&config, &pool);
 
     if config.oidc_discovery_url.is_none() {
@@ -63,7 +69,7 @@ async fn run() -> Result<(), String> {
     );
     axum::serve(
         listener,
-        harmony_server::router(AppState::new(config, pool)),
+        harmony_server::router(AppState::new(config, pool).with_identity(identity)),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await

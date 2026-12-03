@@ -199,7 +199,10 @@ impl From<sqlx::Error> for ChatError {
             }
             sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {
                 tracing::warn!(error = %err, "database unavailable");
-                Self::new(ChatCode::Unavailable, "the service is temporarily unavailable")
+                Self::new(
+                    ChatCode::Unavailable,
+                    "the service is temporarily unavailable",
+                )
             }
             _ => {
                 tracing::error!(error = %err, "database error");

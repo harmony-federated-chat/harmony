@@ -1,0 +1,2125 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The high-level engine: one per device. Its methods follow the user-level
+//! flows of Appendix A. Every method takes and returns plain data; the
+//! network layer sends and receives it.
+
+use harmony_core::certs::IdCert;
+use harmony_core::keys::SigningKey;
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::{
+    Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
+    Extensions, GroupId, KeyPackage, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters,
+    Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
+    MlsMessageOut, OpenMlsRand, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent,
+    ProposalType, ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender,
+    SenderRatchetConfiguration, StagedWelcome,
+};
+use openmls_rust_crypto::RustCrypto;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::app_message::{
+    AppBody, MAX_KEYS_PER_MESSAGE, MAX_TARGETED_PER_EPOCH, SharedKey, SyncKey, VaultKeyShare,
+};
+use crate::attachment::{FileKey, encrypt_file};
+use crate::content::{
+    Emoji, Envelope, EnvelopeKind, Evidence, MentionHints, Payload, SignedContent, open_content,
+    reaction_tag, seal_content,
+};
+use crate::credential::{DeviceId, HarmonyCredential};
+use crate::group_ext::GroupExt;
+use crate::history::{HistoryKeyEntry, Key32, KeySource, channel_key};
+use crate::labels::{CTX_CONTENT, EXPORTER_HISTORY};
+use crate::provider::{MlsSigner, Provider};
+use crate::resolver::{CertResolver, Clock, Lookup};
+use crate::signing::serial_to_uint64s;
+use crate::storage::Storage;
+use crate::ulid::ulid;
+use crate::vault::{self, Record, Wrapper, WrapperKind};
+use crate::wire::{
+    AppMessage, AppMessageRequest, ClaimedKeyPackage, CommitEvent, CommitKind, CommitRequest,
+    CreateGroupRequest, DeviceRef, EpochRef, FulfillEntry, Group, GroupInfoResponse, GroupKind,
+    GroupNeeded, HistoryRequestBody, HistoryRequestEvent, KeyEpoch, KeyPackageUpload,
+    ReconcileLease, VaultInfo, WelcomeItem,
+};
+use crate::{B64, CIPHERSUITE, CREDENTIAL_TYPE, E2eeError, GROUP_EXTENSION_TYPE};
+
+/// Maximum key package lifetime (§4.2.5).
+const KEY_PACKAGE_LIFETIME_S: u64 = 30 * 24 * 3600;
+/// Clock margin for `not_before` of leaf lifetimes.
+const LIFETIME_MARGIN_S: u64 = 3600;
+/// Entries per history request (§7).
+const MAX_HISTORY_ENTRIES: usize = 1000;
+
+const DEVICE_KEY: &str = "device";
+const VAULT_KEY: &str = "vault";
+
+// ---------------------------------------------------------------------------
+// Public result types
+
+/// A member leaf of a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMember {
+    /// Leaf index.
+    pub leaf_index: u32,
+    /// The device named by the leaf's credential, if it parses.
+    pub device: Option<DeviceRef>,
+    /// The leaf's MLS signature key.
+    pub signature_key: B64,
+}
+
+/// Result of [`E2eeEngine::reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    /// The commit to upload, or `None` if there was nothing to do.
+    pub commit: Option<CommitRequest>,
+    /// Lease adds that were skipped (no or invalid key package); they join
+    /// by external commit later.
+    pub skipped: Vec<DeviceRef>,
+}
+
+/// Result of processing or merging a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The commit was applied; the group is at `epoch`.
+    Applied {
+        /// The new epoch.
+        epoch: u64,
+        /// This device was removed by the commit.
+        removed: bool,
+        /// Messages to send now (`device_sync` to new own devices, §4.5).
+        outgoing: Vec<AppMessageRequest>,
+    },
+    /// A standalone proposal was stored for the next commit.
+    ProposalStored,
+    /// Already applied (duplicate delivery or the echo of an own commit
+    /// that was merged already).
+    Duplicate,
+    /// Commits are missing: fetch them after epoch `have` first (§4.4.1).
+    PendingEpoch {
+        /// The device's current epoch.
+        have: u64,
+    },
+    /// This device is not a member of the group.
+    NotMember,
+}
+
+/// Result of joining by Welcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// The group.
+    pub group_id: B64,
+    /// The epoch joined at.
+    pub epoch: u64,
+    /// Whether this device was a member already (duplicate Welcome).
+    pub already_member: bool,
+}
+
+/// Result of [`E2eeEngine::process_app_message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppMessageOutcome {
+    /// Keys from a `history_share` were stored (unconfirmed until used).
+    HistoryShare {
+        /// The request it answers.
+        request_id: String,
+        /// Number of keys stored.
+        stored: usize,
+    },
+    /// Keys from a `device_sync` were stored.
+    DeviceSync {
+        /// Number of keys stored.
+        stored: usize,
+        /// Whether the vault key came with it.
+        vault_key: bool,
+    },
+    /// The message is for a newer epoch; catch up on commits first.
+    PendingEpoch,
+    /// Dropped: duplicate, too old, or not decryptable (it is never shown).
+    Ignored,
+}
+
+/// How an envelope's signatures were evaluated (core §9.5.3, §4.8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    /// The author's certificate is valid now.
+    CurrentVerified,
+    /// The certificate was valid when the message was sent but has expired.
+    HistoricallyVerified,
+    /// The session was revoked after the message was sent.
+    RevokedAfter,
+}
+
+/// Decrypted and verified content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyContent {
+    /// The verified payload.
+    pub payload: Payload,
+    /// The plaintext bytes without padding (report evidence, §4.11).
+    pub plaintext: Vec<u8>,
+    /// The verification state.
+    pub verification: Verification,
+}
+
+/// The internal state of an envelope (§4.10). `unavailable` is decided by
+/// the network layer from the history request (`denied`, or 30 days).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decrypted {
+    /// Decrypted and verified: show.
+    Ready(Box<ReadyContent>),
+    /// The envelope's epoch is newer than the device's group state, or the
+    /// device is not in the group yet.
+    PendingEpoch,
+    /// The history key is missing: request it (§4.6.4).
+    PendingKey,
+    /// The author's certificate is not available yet.
+    PendingVerify,
+    /// Invalid: never shown, logged locally.
+    Rejected(String),
+}
+
+/// What to encrypt (§4.7.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvelopeDraft {
+    /// The channel.
+    pub channel_id: String,
+    /// The channel's current group.
+    pub group_id: B64,
+    /// The kind.
+    pub kind: EnvelopeKind,
+    /// The target of an edit or reaction.
+    pub target_id: Option<String>,
+    /// The body (§2.9.2).
+    pub body: serde_json::Value,
+    /// Attachments referenced.
+    pub attachment_ids: Vec<String>,
+    /// Cleartext mentions.
+    pub mention_hints: Option<MentionHints>,
+    /// Reaction tag (reactions).
+    pub reaction_tag: Option<B64>,
+    /// Reuse on retries (`STALE_EPOCH`, §4.10); `None` picks a fresh one.
+    pub client_ref: Option<B64>,
+}
+
+impl EnvelopeDraft {
+    /// A `message` with the given body.
+    #[must_use]
+    pub fn message(channel_id: &str, group_id: &B64, body: serde_json::Value) -> Self {
+        Self {
+            channel_id: channel_id.to_owned(),
+            group_id: group_id.clone(),
+            kind: EnvelopeKind::Message,
+            target_id: None,
+            body,
+            attachment_ids: Vec::new(),
+            mention_hints: Some(MentionHints::default()),
+            reaction_tag: None,
+            client_ref: None,
+        }
+    }
+}
+
+/// The identity a device is created with.
+pub struct DeviceIdentity {
+    /// The session's polyproto identity key.
+    pub identity_key: SigningKey,
+    /// The session's actor ID-Cert.
+    pub cert: IdCert,
+}
+
+// ---------------------------------------------------------------------------
+// Stored records
+
+#[derive(Serialize, Deserialize)]
+struct DeviceRecord {
+    fid: String,
+    session_id: String,
+    identity_key: B64,
+    cert: B64,
+    mls_key: B64,
+    credential: HarmonyCredential,
+    keeper: bool,
+    personal_group: Option<B64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct GroupRecord {
+    group_id: B64,
+    ext: GroupExt,
+    /// Public MLS key of this device's leaf.
+    mls_key: B64,
+    /// Bytes of an own commit waiting for the host's answer.
+    pending_commit: Option<B64>,
+    /// Own devices that the pending commit adds (device sync after merge).
+    pending_own_adds: Vec<DeviceRef>,
+    targeted_epoch: u64,
+    targeted_count: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct StoredKey {
+    entry: HistoryKeyEntry,
+    /// Derived keys are confirmed; shared keys after one successful decrypt.
+    confirmed: bool,
+    in_vault: bool,
+    from: Option<DeviceRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VaultState {
+    vault_id: String,
+    key: B64,
+}
+
+fn group_key(gid: &B64) -> String {
+    format!("group/{gid}")
+}
+
+fn hk_key(gid: &B64, epoch: u64, channel: Option<&str>) -> String {
+    format!("hk/{gid}/{epoch:020}/{}", channel.unwrap_or("~"))
+}
+
+fn signer_key(public: &[u8]) -> String {
+    format!("signer/{}", B64::encode(public))
+}
+
+// ---------------------------------------------------------------------------
+// MLS configuration (§4.2.2)
+
+fn capabilities() -> Capabilities {
+    Capabilities::new(
+        None,
+        Some(&[CIPHERSUITE]),
+        Some(&[ExtensionType::Unknown(GROUP_EXTENSION_TYPE)]),
+        None,
+        Some(&[CredentialType::Other(CREDENTIAL_TYPE)]),
+    )
+}
+
+fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(256)
+        .max_past_epochs(3)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(32, 1000))
+        .use_ratchet_tree_extension(true)
+        .build()
+}
+
+fn mls_out_bytes(m: &MlsMessageOut) -> Result<B64, E2eeError> {
+    m.to_bytes().map(B64).map_err(E2eeError::mls)
+}
+
+fn parse_mls(bytes: &B64) -> Result<MlsMessageBodyIn, E2eeError> {
+    MlsMessageIn::tls_deserialize_exact(bytes.as_slice())
+        .map(MlsMessageIn::extract)
+        .map_err(|e| E2eeError::malformed(format!("MLS message: {e}")))
+}
+
+fn device_ref(d: &DeviceId) -> DeviceRef {
+    DeviceRef::new(d.fid.to_string(), d.session_id.to_string())
+}
+
+fn allowed_proposal(t: ProposalType) -> bool {
+    matches!(
+        t,
+        ProposalType::Add
+            | ProposalType::Remove
+            | ProposalType::Update
+            | ProposalType::ExternalInit
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The engine
+
+/// The end-to-end encryption engine of one device.
+pub struct E2eeEngine<S: Storage> {
+    storage: S,
+    crypto: RustCrypto,
+    clock: Box<dyn Clock + Send + Sync>,
+    device: DeviceRecord,
+    identity: SigningKey,
+    cert: IdCert,
+}
+
+impl<S: Storage> std::fmt::Debug for E2eeEngine<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eeEngine")
+            .field("fid", &self.device.fid)
+            .field("session_id", &self.device.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Storage> E2eeEngine<S> {
+    // ----- setup ---------------------------------------------------------
+
+    /// Sets up a new device: generates its MLS signature key and credential
+    /// (§4.2.4, §4.5 step 1) and stores everything in `storage`.
+    ///
+    /// # Errors
+    ///
+    /// If `cert` is not an actor certificate or storage fails.
+    pub fn create(
+        storage: S,
+        identity: DeviceIdentity,
+        clock: Box<dyn Clock + Send + Sync>,
+    ) -> Result<Self, E2eeError> {
+        let crypto = RustCrypto::default();
+        let fid = identity
+            .cert
+            .fid()
+            .ok_or_else(|| E2eeError::InvalidCredential("not an actor cert".into()))?
+            .to_string();
+        let session_id = identity
+            .cert
+            .session_id()
+            .ok_or_else(|| E2eeError::InvalidCredential("not an actor cert".into()))?
+            .to_string();
+        let identity_der = identity
+            .identity_key
+            .to_pkcs8_der()
+            .map_err(|_| E2eeError::malformed("identity key"))?;
+        let placeholder = HarmonyCredential::issue(
+            &identity.identity_key,
+            &identity.cert,
+            &[0; 32],
+            clock.now_ms(),
+        )?;
+        let mut engine = Self {
+            storage,
+            crypto,
+            clock,
+            device: DeviceRecord {
+                fid,
+                session_id,
+                identity_key: B64(identity_der.to_vec()),
+                cert: B64(identity.cert.as_der().to_vec()),
+                mls_key: B64::default(),
+                credential: placeholder,
+                keeper: false,
+                personal_group: None,
+            },
+            identity: identity.identity_key,
+            cert: identity.cert,
+        };
+        engine.rotate_mls_key()?;
+        Ok(engine)
+    }
+
+    /// Loads a device from `storage` (written by an earlier engine).
+    ///
+    /// # Errors
+    ///
+    /// If the device record is missing or corrupt.
+    pub fn load(storage: S, clock: Box<dyn Clock + Send + Sync>) -> Result<Self, E2eeError> {
+        let raw = storage
+            .get(DEVICE_KEY)?
+            .ok_or_else(|| E2eeError::malformed("no device record"))?;
+        let device: DeviceRecord = serde_json::from_slice(&raw)?;
+        let identity = SigningKey::from_pkcs8_der(device.identity_key.as_slice())
+            .map_err(|_| E2eeError::malformed("identity key"))?;
+        let cert = IdCert::from_der(device.cert.as_slice())
+            .map_err(|_| E2eeError::malformed("device cert"))?;
+        Ok(Self {
+            storage,
+            crypto: RustCrypto::default(),
+            clock,
+            device,
+            identity,
+            cert,
+        })
+    }
+
+    /// The storage backend.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Consumes the engine and returns its storage.
+    pub fn into_storage(self) -> S {
+        self.storage
+    }
+
+    /// This device.
+    #[must_use]
+    pub fn device(&self) -> DeviceRef {
+        DeviceRef::new(&self.device.fid, &self.device.session_id)
+    }
+
+    /// The device's current credential.
+    #[must_use]
+    pub fn credential(&self) -> &HarmonyCredential {
+        &self.device.credential
+    }
+
+    /// Whether this device is a keeper (§4.6.6).
+    #[must_use]
+    pub fn is_keeper(&self) -> bool {
+        self.device.keeper
+    }
+
+    /// Marks this device as keeper or not (§4.6.6). The network layer sends
+    /// the matching `PATCH /me/devices/{session_id}`. A keeper answers every
+    /// history request it can, and keeps all keys.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn set_keeper(&mut self, keeper: bool) -> Result<(), E2eeError> {
+        self.device.keeper = keeper;
+        self.save_device()
+    }
+
+    /// Replaces the session's ID-Cert after renewal (core §9.1) and issues a
+    /// new credential for the same MLS key. Existing leaves stay valid.
+    ///
+    /// # Errors
+    ///
+    /// If `cert` is for another session or storage fails.
+    pub fn update_cert(&mut self, cert: IdCert) -> Result<(), E2eeError> {
+        if cert.fid().map(ToString::to_string).as_deref() != Some(self.device.fid.as_str())
+            || cert.session_id().map(ToString::to_string).as_deref()
+                != Some(self.device.session_id.as_str())
+        {
+            return Err(E2eeError::InvalidCredential(
+                "cert for another session".into(),
+            ));
+        }
+        self.device.credential = HarmonyCredential::issue(
+            &self.identity,
+            &cert,
+            self.device.mls_key.as_slice(),
+            self.clock.now_ms(),
+        )?;
+        self.device.cert = B64(cert.as_der().to_vec());
+        self.cert = cert;
+        self.save_device()
+    }
+
+    fn save_device(&self) -> Result<(), E2eeError> {
+        self.storage
+            .put(DEVICE_KEY, &serde_json::to_vec(&self.device)?)?;
+        Ok(())
+    }
+
+    fn provider(&self) -> Provider<'_, S> {
+        Provider {
+            crypto: &self.crypto,
+            storage: &self.storage,
+        }
+    }
+
+    fn random<const N: usize>(&self) -> Result<[u8; N], E2eeError> {
+        self.crypto.random_array::<N>().map_err(E2eeError::mls)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// A new MLS signature key and credential (§4.2.4, §4.4.7).
+    fn rotate_mls_key(&mut self) -> Result<(), E2eeError> {
+        let seed = Zeroizing::new(self.random::<32>()?);
+        let key = SigningKey::from_ed25519_seed(*seed);
+        let public = key.verifying_key().as_bytes().to_vec();
+        self.storage.put(&signer_key(&public), seed.as_ref())?;
+        self.device.credential =
+            HarmonyCredential::issue(&self.identity, &self.cert, &public, self.now_ms())?;
+        self.device.mls_key = B64(public);
+        self.save_device()
+    }
+
+    fn signer(&self, public: &B64) -> Result<MlsSigner, E2eeError> {
+        let seed = Zeroizing::new(
+            self.storage
+                .get(&signer_key(public.as_slice()))?
+                .ok_or_else(|| E2eeError::malformed("missing MLS signer"))?,
+        );
+        let arr: [u8; 32] = seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eeError::malformed("MLS signer seed"))?;
+        Ok(MlsSigner(SigningKey::from_ed25519_seed(arr)))
+    }
+
+    fn credential_with_key(&self) -> Result<CredentialWithKey, E2eeError> {
+        Ok(CredentialWithKey {
+            credential: self.device.credential.to_mls()?,
+            signature_key: self.device.mls_key.0.clone().into(),
+        })
+    }
+
+    /// Leaf lifetime: at most 30 days and not beyond the cert (§4.2.5).
+    fn lifetime(&self) -> Lifetime {
+        let now = self.now_ms() / 1000;
+        let not_after = (now + KEY_PACKAGE_LIFETIME_S).min(self.cert.validity().not_after);
+        Lifetime::init(now.saturating_sub(LIFETIME_MARGIN_S), not_after)
+    }
+
+    // ----- key packages (§4.2.5) -----------------------------------------
+
+    /// Generates `count` key packages, plus a last-resort one if
+    /// `last_resort`, for `POST /mls/key-packages`.
+    ///
+    /// # Errors
+    ///
+    /// If openmls or storage fails.
+    pub fn key_package_batch(
+        &mut self,
+        count: usize,
+        last_resort: bool,
+    ) -> Result<KeyPackageUpload, E2eeError> {
+        let mut key_packages = Vec::with_capacity(count);
+        for _ in 0..count {
+            key_packages.push(self.key_package(false)?);
+        }
+        let last_resort = if last_resort {
+            Some(self.key_package(true)?)
+        } else {
+            None
+        };
+        Ok(KeyPackageUpload {
+            key_packages,
+            last_resort,
+        })
+    }
+
+    fn key_package(&self, last_resort: bool) -> Result<B64, E2eeError> {
+        let signer = self.signer(&self.device.mls_key)?;
+        let mut builder = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
+            .key_package_lifetime(self.lifetime());
+        if last_resort {
+            builder = builder.mark_as_last_resort();
+        }
+        let bundle = builder
+            .build(
+                CIPHERSUITE,
+                &self.provider(),
+                &signer,
+                self.credential_with_key()?,
+            )
+            .map_err(E2eeError::mls)?;
+        mls_out_bytes(&MlsMessageOut::from(bundle.key_package().clone()))
+    }
+
+    /// Validates a key package for `expected` (§4.4.3 step 2, §5.10.1).
+    ///
+    /// # Errors
+    ///
+    /// If it is malformed, has the wrong ciphersuite, an invalid credential,
+    /// or names another device.
+    pub fn validate_key_package(
+        &self,
+        key_package: &B64,
+        expected: &DeviceRef,
+        resolver: &dyn CertResolver,
+    ) -> Result<KeyPackage, E2eeError> {
+        let MlsMessageBodyIn::KeyPackage(kp_in) = parse_mls(key_package)? else {
+            return Err(E2eeError::malformed("not a key package"));
+        };
+        let kp = validate_kp_in(kp_in, &self.crypto)?;
+        let leaf = kp.leaf_node();
+        let device = self.validate_leaf(leaf, resolver)?;
+        if device_ref(&device) != *expected {
+            return Err(E2eeError::InvalidCredential(
+                "key package names another device".into(),
+            ));
+        }
+        Ok(kp)
+    }
+
+    fn validate_leaf(
+        &self,
+        leaf: &LeafNode,
+        resolver: &dyn CertResolver,
+    ) -> Result<DeviceId, E2eeError> {
+        HarmonyCredential::from_mls(leaf.credential())?.validate(
+            leaf.signature_key().as_slice(),
+            resolver,
+            self.now_ms(),
+        )
+    }
+
+    fn validate_member(
+        &self,
+        credential: &openmls::prelude::Credential,
+        signature_key: &[u8],
+        resolver: &dyn CertResolver,
+    ) -> Result<DeviceId, E2eeError> {
+        HarmonyCredential::from_mls(credential)?.validate(signature_key, resolver, self.now_ms())
+    }
+
+    // ----- groups ----------------------------------------------------------
+
+    fn load_group(&self, gid: &B64) -> Result<Option<MlsGroup>, E2eeError> {
+        MlsGroup::load(self.storage.mls(), &GroupId::from_slice(gid.as_slice()))
+            .map_err(E2eeError::mls)
+    }
+
+    fn active_group(&self, gid: &B64) -> Result<MlsGroup, E2eeError> {
+        let group = self.load_group(gid)?.ok_or(E2eeError::UnknownGroup)?;
+        if !group.is_active() {
+            return Err(E2eeError::NotMember);
+        }
+        Ok(group)
+    }
+
+    fn record(&self, gid: &B64) -> Result<GroupRecord, E2eeError> {
+        let raw = self
+            .storage
+            .get(&group_key(gid))?
+            .ok_or(E2eeError::UnknownGroup)?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    fn save_record(&self, r: &GroupRecord) -> Result<(), E2eeError> {
+        self.storage
+            .put(&group_key(&r.group_id), &serde_json::to_vec(r)?)?;
+        Ok(())
+    }
+
+    /// The current epoch of a group this device is in.
+    #[must_use]
+    pub fn group_epoch(&self, gid: &B64) -> Option<u64> {
+        self.load_group(gid)
+            .ok()
+            .flatten()
+            .filter(MlsGroup::is_active)
+            .map(|g| g.epoch().as_u64())
+    }
+
+    /// The group's members, from the device's view.
+    ///
+    /// # Errors
+    ///
+    /// If the group is unknown.
+    pub fn group_members(&self, gid: &B64) -> Result<Vec<GroupMember>, E2eeError> {
+        let group = self.active_group(gid)?;
+        Ok(group
+            .members()
+            .map(|m| GroupMember {
+                leaf_index: m.index.u32(),
+                device: HarmonyCredential::from_mls(&m.credential)
+                    .and_then(|c| c.device())
+                    .ok()
+                    .map(|d| device_ref(&d)),
+                signature_key: B64(m.signature_key.clone()),
+            })
+            .collect())
+    }
+
+    /// The personal group, once known.
+    #[must_use]
+    pub fn personal_group(&self) -> Option<&B64> {
+        self.device.personal_group.as_ref()
+    }
+
+    /// Drops all MLS state of a group (lost or corrupted state, §4.4.7).
+    /// History keys are kept. Rejoin with [`Self::external_join`] and
+    /// [`CommitKind::Resync`].
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn forget_group(&mut self, gid: &B64) -> Result<(), E2eeError> {
+        if let Some(mut g) = self.load_group(gid)? {
+            g.delete(self.storage.mls()).map_err(E2eeError::mls)?;
+        }
+        self.storage.delete(&group_key(gid))?;
+        Ok(())
+    }
+
+    /// Creates a group on `mls.group_needed` (§4.3.4, §4.3.5, §4.3.7):
+    /// random 16-byte id, this device as the only member, the
+    /// `harmony_group` extension. Returns the `POST /mls/groups` body.
+    ///
+    /// # Errors
+    ///
+    /// If the lease is malformed or openmls fails.
+    pub fn create_group(
+        &mut self,
+        host: &str,
+        lease: &GroupNeeded,
+    ) -> Result<CreateGroupRequest, E2eeError> {
+        let fid = (lease.kind == GroupKind::Personal).then(|| self.device.fid.clone());
+        let ext = GroupExt::new(
+            host,
+            lease.kind,
+            lease.community_id.clone(),
+            lease.scope_id.clone(),
+            lease.channel_id.clone(),
+            fid,
+        );
+        ext.check_shape()?;
+        let gid = B64(self.random::<16>()?.to_vec());
+        let extensions = Extensions::from_vec(vec![
+            ext.to_extension()?,
+            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                &[ExtensionType::Unknown(GROUP_EXTENSION_TYPE)],
+                &[],
+                &[CredentialType::Other(CREDENTIAL_TYPE)],
+            )),
+        ])
+        .map_err(E2eeError::mls)?;
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .padding_size(256)
+            .max_past_epochs(3)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(32, 1000))
+            .use_ratchet_tree_extension(true)
+            .capabilities(capabilities())
+            .lifetime(self.lifetime())
+            .with_group_context_extensions(extensions)
+            .build();
+        let signer = self.signer(&self.device.mls_key)?;
+        let group = MlsGroup::new_with_group_id(
+            &self.provider(),
+            &signer,
+            &config,
+            GroupId::from_slice(gid.as_slice()),
+            self.credential_with_key()?,
+        )
+        .map_err(E2eeError::mls)?;
+        let info = group
+            .export_group_info(&self.crypto, &signer, true)
+            .map_err(E2eeError::mls)?;
+        self.after_join(&group, ext)?;
+        Ok(CreateGroupRequest {
+            group_id: gid,
+            lease_id: lease.lease_id.clone(),
+            group_info: mls_out_bytes(&info)?,
+        })
+    }
+
+    /// Bookkeeping after this device enters a group at some epoch.
+    fn after_join(&mut self, group: &MlsGroup, ext: GroupExt) -> Result<(), E2eeError> {
+        let gid = B64(group.group_id().as_slice().to_vec());
+        let mls_key = group.own_leaf_node().map_or_else(
+            || self.device.mls_key.clone(),
+            |l| B64(l.signature_key().as_slice().to_vec()),
+        );
+        if ext.kind == GroupKind::Personal {
+            self.device.personal_group = Some(gid.clone());
+            self.save_device()?;
+        }
+        self.save_record(&GroupRecord {
+            group_id: gid,
+            ext,
+            mls_key,
+            pending_commit: None,
+            pending_own_adds: Vec::new(),
+            targeted_epoch: group.epoch().as_u64(),
+            targeted_count: 0,
+        })?;
+        self.store_epoch_secret(group)
+    }
+
+    /// Derives and stores `SK(g, e)` for the group's current epoch (§4.6.1).
+    fn store_epoch_secret(&self, group: &MlsGroup) -> Result<(), E2eeError> {
+        let sk = Zeroizing::new(
+            group
+                .export_secret(&self.crypto, EXPORTER_HISTORY, b"", 32)
+                .map_err(E2eeError::mls)?,
+        );
+        let gid = B64(group.group_id().as_slice().to_vec());
+        self.store_key(
+            HistoryKeyEntry {
+                group_id: gid,
+                epoch: group.epoch().as_u64(),
+                channel_id: None,
+                key: B64(sk.to_vec()),
+                source: KeySource::Derived,
+                added_at: self.now_ms(),
+            },
+            true,
+            None,
+        )
+    }
+
+    /// Commits the changes a lease asks for (§4.4.3). `key_packages` are the
+    /// claimed key packages of the lease's `add` devices. Returns the
+    /// `POST /mls/groups/{gid}/commits` body; then call
+    /// [`Self::commit_accepted`] or [`Self::commit_rejected`].
+    ///
+    /// # Errors
+    ///
+    /// If the device is not at the lease's epoch, a remove names a leaf the
+    /// lease does not describe, or openmls fails.
+    pub fn reconcile(
+        &mut self,
+        lease: &ReconcileLease,
+        key_packages: &[ClaimedKeyPackage],
+        resolver: &dyn CertResolver,
+    ) -> Result<ReconcileOutcome, E2eeError> {
+        let mut group = self.active_group(&lease.group_id)?;
+        let mut record = self.record(&lease.group_id)?;
+        if group.epoch().as_u64() != lease.epoch {
+            return Err(E2eeError::Profile("not at the lease's epoch".into()));
+        }
+        // Adds: only devices listed in the lease, with valid credentials.
+        let mut adds = Vec::new();
+        let mut added = Vec::new();
+        let mut skipped = Vec::new();
+        for want in &lease.add {
+            let kp = key_packages
+                .iter()
+                .find(|k| k.fid == want.fid && k.session_id == want.session_id)
+                .and_then(|k| {
+                    self.validate_key_package(&k.key_package, want, resolver)
+                        .ok()
+                });
+            match kp {
+                Some(kp) => {
+                    adds.push(kp);
+                    added.push(want.clone());
+                }
+                None => skipped.push(want.clone()),
+            }
+        }
+        // Removes: each leaf must be the device the lease names.
+        let mut removes = Vec::new();
+        for r in &lease.remove {
+            let idx = LeafNodeIndex::new(r.leaf_index);
+            let member = group
+                .member_at(idx)
+                .ok_or_else(|| E2eeError::Profile("remove of an empty leaf".into()))?;
+            if idx == group.own_leaf_index() {
+                return Err(E2eeError::Profile("lease removes this device".into()));
+            }
+            let named = HarmonyCredential::from_mls(&member.credential)
+                .and_then(|c| c.device())
+                .map(|d| device_ref(&d))?;
+            if named.fid != r.fid || named.session_id != r.session_id {
+                return Err(E2eeError::Profile("remove names another device".into()));
+            }
+            removes.push(idx);
+        }
+        if adds.is_empty() && removes.is_empty() && !lease.rotate {
+            return Ok(ReconcileOutcome {
+                commit: None,
+                skipped,
+            });
+        }
+        let signer = self.signer(&record.mls_key)?;
+        let provider = self.provider();
+        let bundle = group
+            .commit_builder()
+            .propose_adds(adds)
+            .propose_removals(removes)
+            .force_self_update(true)
+            .load_psks(self.storage.mls())
+            .map_err(E2eeError::mls)?
+            .create_group_info(true)
+            .use_ratchet_tree_extension(true)
+            .build(&self.crypto, &self.crypto, &signer, |_| true)
+            .map_err(E2eeError::mls)?
+            .stage_commit(&provider)
+            .map_err(E2eeError::mls)?;
+        let commit = mls_out_bytes(bundle.commit())?;
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|w| mls_out_bytes(&w))
+            .transpose()?;
+        let group_info = bundle
+            .group_info()
+            .cloned()
+            .ok_or_else(|| E2eeError::mls("no group info"))?;
+        record.pending_commit = Some(commit.clone());
+        record.pending_own_adds = added
+            .into_iter()
+            .filter(|d| d.fid == self.device.fid)
+            .collect();
+        self.save_record(&record)?;
+        Ok(ReconcileOutcome {
+            commit: Some(CommitRequest {
+                group_id: lease.group_id.clone(),
+                epoch: lease.epoch,
+                kind: CommitKind::Reconcile,
+                lease_id: Some(lease.lease_id.clone()),
+                commit,
+                group_info: mls_out_bytes(&MlsMessageOut::from(group_info))?,
+                welcome,
+            }),
+            skipped,
+        })
+    }
+
+    /// An empty commit with an update path, without a lease (`kind:
+    /// "update"`). Hosts normally ask for rotation through a lease with
+    /// `rotate: true` (§4.4.8), handled by [`Self::reconcile`].
+    ///
+    /// # Errors
+    ///
+    /// If the group is unknown or openmls fails.
+    pub fn self_update(&mut self, gid: &B64) -> Result<CommitRequest, E2eeError> {
+        let mut group = self.active_group(gid)?;
+        let mut record = self.record(gid)?;
+        let epoch = group.epoch().as_u64();
+        let signer = self.signer(&record.mls_key)?;
+        let provider = self.provider();
+        let bundle = group
+            .commit_builder()
+            .force_self_update(true)
+            .load_psks(self.storage.mls())
+            .map_err(E2eeError::mls)?
+            .create_group_info(true)
+            .use_ratchet_tree_extension(true)
+            .build(&self.crypto, &self.crypto, &signer, |_| true)
+            .map_err(E2eeError::mls)?
+            .stage_commit(&provider)
+            .map_err(E2eeError::mls)?;
+        let commit = mls_out_bytes(bundle.commit())?;
+        let group_info = bundle
+            .group_info()
+            .cloned()
+            .ok_or_else(|| E2eeError::mls("no group info"))?;
+        record.pending_commit = Some(commit.clone());
+        record.pending_own_adds.clear();
+        self.save_record(&record)?;
+        Ok(CommitRequest {
+            group_id: gid.clone(),
+            epoch,
+            kind: CommitKind::Update,
+            lease_id: None,
+            commit,
+            group_info: mls_out_bytes(&MlsMessageOut::from(group_info))?,
+            welcome: None,
+        })
+    }
+
+    /// The host accepted this device's pending commit: merge it.
+    ///
+    /// # Errors
+    ///
+    /// If there is no pending commit or openmls fails.
+    pub fn commit_accepted(&mut self, gid: &B64) -> Result<CommitOutcome, E2eeError> {
+        let mut group = self.active_group(gid)?;
+        let mut record = self.record(gid)?;
+        if record.pending_commit.is_none() {
+            return Ok(CommitOutcome::Duplicate);
+        }
+        group
+            .merge_pending_commit(&self.provider())
+            .map_err(E2eeError::mls)?;
+        record.pending_commit = None;
+        let own_adds = std::mem::take(&mut record.pending_own_adds);
+        if let Some(l) = group.own_leaf_node() {
+            record.mls_key = B64(l.signature_key().as_slice().to_vec());
+        }
+        self.save_record(&record)?;
+        self.store_epoch_secret(&group)?;
+        let outgoing = if record.ext.kind == GroupKind::Personal && !own_adds.is_empty() {
+            self.device_sync_messages(&mut group, &own_adds)?
+        } else {
+            Vec::new()
+        };
+        Ok(CommitOutcome::Applied {
+            epoch: group.epoch().as_u64(),
+            removed: false,
+            outgoing,
+        })
+    }
+
+    /// The host rejected the pending commit (`COMMIT_CONFLICT`): discard it
+    /// (§4.4.3 step 5). Process the winning commit next.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn commit_rejected(&mut self, gid: &B64) -> Result<(), E2eeError> {
+        let mut group = self.active_group(gid)?;
+        let mut record = self.record(gid)?;
+        group
+            .clear_pending_commit(self.storage.mls())
+            .map_err(E2eeError::mls)?;
+        record.pending_commit = None;
+        record.pending_own_adds.clear();
+        self.save_record(&record)
+    }
+
+    /// Joins a group by external commit (§4.4.5), or rejoins after lost
+    /// state with `kind` [`CommitKind::Resync`] and a fresh MLS key
+    /// (§4.4.7). `group` is the host's group record. The device is in the
+    /// group right away; if the host rejects the commit, call
+    /// [`Self::external_join_rejected`] and retry with a fresh `GroupInfo`.
+    ///
+    /// # Errors
+    ///
+    /// If the `GroupInfo` is invalid, has another ciphersuite, its extension
+    /// does not match `group`, or a leaf credential is invalid.
+    pub fn external_join(
+        &mut self,
+        host: &str,
+        group: &Group,
+        info: &GroupInfoResponse,
+        kind: CommitKind,
+        resolver: &dyn CertResolver,
+    ) -> Result<CommitRequest, E2eeError> {
+        if !matches!(kind, CommitKind::ExternalJoin | CommitKind::Resync) {
+            return Err(E2eeError::Profile("external commits are joins".into()));
+        }
+        let MlsMessageBodyIn::GroupInfo(vgi) = parse_mls(&info.group_info)? else {
+            return Err(E2eeError::malformed("not a group info"));
+        };
+        if vgi.ciphersuite() != CIPHERSUITE {
+            return Err(E2eeError::Profile("wrong ciphersuite".into()));
+        }
+        if let Some(existing) = self.load_group(&group.group_id)? {
+            if existing.is_active() && kind == CommitKind::ExternalJoin {
+                return Err(E2eeError::Profile("already a member".into()));
+            }
+            self.forget_group(&group.group_id)?;
+        }
+        if kind == CommitKind::Resync {
+            self.rotate_mls_key()?;
+        }
+        let signer = self.signer(&self.device.mls_key)?;
+        let provider = self.provider();
+        let (mut joined, bundle) = MlsGroup::external_commit_builder()
+            .with_config(join_config())
+            .build_group(&provider, vgi, self.credential_with_key()?)
+            .map_err(E2eeError::mls)?
+            .leaf_node_parameters(
+                LeafNodeParameters::builder()
+                    .with_capabilities(capabilities())
+                    .build(),
+            )
+            .load_psks(self.storage.mls())
+            .map_err(E2eeError::mls)?
+            .create_group_info(true)
+            .use_ratchet_tree_extension(true)
+            .build(&self.crypto, &self.crypto, &signer, |_| true)
+            .map_err(E2eeError::mls)?
+            .finalize(&provider)
+            .map_err(E2eeError::mls)?;
+        let checked = self.check_joined(host, group, &joined, resolver);
+        if let Err(e) = checked {
+            joined.delete(self.storage.mls()).map_err(E2eeError::mls)?;
+            return Err(e);
+        }
+        let ext = checked?;
+        let commit = mls_out_bytes(bundle.commit())?;
+        let group_info = bundle
+            .group_info()
+            .cloned()
+            .ok_or_else(|| E2eeError::mls("no group info"))?;
+        self.after_join(&joined, ext)?;
+        Ok(CommitRequest {
+            group_id: group.group_id.clone(),
+            epoch: info.epoch,
+            kind,
+            lease_id: None,
+            commit,
+            group_info: mls_out_bytes(&MlsMessageOut::from(group_info))?,
+            welcome: None,
+        })
+    }
+
+    /// Checks the extension and every other leaf of a group just joined.
+    fn check_joined(
+        &self,
+        host: &str,
+        expected: &Group,
+        group: &MlsGroup,
+        resolver: &dyn CertResolver,
+    ) -> Result<GroupExt, E2eeError> {
+        let ext = GroupExt::from_extensions(group.extensions())?;
+        if !ext.matches(host, expected) || group.ciphersuite() != CIPHERSUITE {
+            return Err(E2eeError::GroupMismatch);
+        }
+        let own = group.own_leaf_index();
+        for m in group.members().filter(|m| m.index != own) {
+            self.validate_member(&m.credential, &m.signature_key, resolver)?;
+        }
+        Ok(ext)
+    }
+
+    /// The host rejected an external join: drop the group state.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn external_join_rejected(&mut self, gid: &B64) -> Result<(), E2eeError> {
+        self.forget_group(gid)
+    }
+
+    /// Joins by Welcome (`mls.welcome`, §4.4.4). `group` is the host's
+    /// group record (`GET /mls/groups/{gid}`).
+    ///
+    /// # Errors
+    ///
+    /// If the Welcome does not match a key package of this device, has
+    /// another ciphersuite, its extension does not match, or a leaf
+    /// credential is invalid.
+    pub fn process_welcome(
+        &mut self,
+        host: &str,
+        item: &WelcomeItem,
+        group: &Group,
+        resolver: &dyn CertResolver,
+    ) -> Result<Joined, E2eeError> {
+        if let Some(g) = self.load_group(&item.group_id)?
+            && g.is_active()
+            && g.epoch().as_u64() >= item.epoch
+        {
+            return Ok(Joined {
+                group_id: item.group_id.clone(),
+                epoch: g.epoch().as_u64(),
+                already_member: true,
+            });
+        }
+        let MlsMessageBodyIn::Welcome(welcome) = parse_mls(&item.welcome)? else {
+            return Err(E2eeError::malformed("not a welcome"));
+        };
+        if welcome.ciphersuite() != CIPHERSUITE {
+            return Err(E2eeError::Profile("wrong ciphersuite".into()));
+        }
+        let provider = self.provider();
+        let staged = StagedWelcome::new_from_welcome(&provider, &join_config(), welcome, None)
+            .map_err(E2eeError::mls)?;
+        let ext = GroupExt::from_extensions(staged.group_context().extensions())?;
+        if !ext.matches(host, group)
+            || B64(staged.group_context().group_id().as_slice().to_vec()) != item.group_id
+        {
+            return Err(E2eeError::GroupMismatch);
+        }
+        let own = staged.own_leaf_index();
+        for m in staged.members().filter(|m| m.index != own) {
+            self.validate_member(&m.credential, &m.signature_key, resolver)?;
+        }
+        let joined = staged.into_group(&provider).map_err(E2eeError::mls)?;
+        self.after_join(&joined, ext)?;
+        Ok(Joined {
+            group_id: item.group_id.clone(),
+            epoch: joined.epoch().as_u64(),
+            already_member: false,
+        })
+    }
+
+    /// Processes a commit from `mls.commit` or `GET .../commits` (§4.4.1).
+    /// Validates every added or updated leaf (§4.2.4) and the proposal types
+    /// (§4.2.2) before merging, then derives the new epoch's history secret.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::CertPending`] (retry later), or if the commit is invalid
+    /// (the device then resyncs, §4.4.7).
+    #[allow(clippy::too_many_lines)]
+    pub fn process_commit(
+        &mut self,
+        ev: &CommitEvent,
+        resolver: &dyn CertResolver,
+    ) -> Result<CommitOutcome, E2eeError> {
+        let Some(mut group) = self.load_group(&ev.group_id)? else {
+            return Ok(CommitOutcome::NotMember);
+        };
+        if !group.is_active() {
+            return Ok(CommitOutcome::NotMember);
+        }
+        let mut record = self.record(&ev.group_id)?;
+        let have = group.epoch().as_u64();
+        if ev.epoch <= have {
+            return Ok(CommitOutcome::Duplicate);
+        }
+        if ev.epoch > have + 1 {
+            return Ok(CommitOutcome::PendingEpoch { have });
+        }
+        if let Some(pending) = &record.pending_commit {
+            if *pending == ev.commit {
+                return self.commit_accepted(&ev.group_id);
+            }
+            // Another commit won the epoch.
+            group
+                .clear_pending_commit(self.storage.mls())
+                .map_err(E2eeError::mls)?;
+            record.pending_commit = None;
+            record.pending_own_adds.clear();
+            self.save_record(&record)?;
+        }
+        let MlsMessageBodyIn::PublicMessage(pm) = parse_mls(&ev.commit)? else {
+            return Err(E2eeError::Profile(
+                "handshake must be a PublicMessage".into(),
+            ));
+        };
+        let processed = group
+            .process_message(&self.provider(), ProtocolMessage::from(pm))
+            .map_err(E2eeError::mls)?;
+        let sender = processed.sender().clone();
+        let staged = match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(s) => s,
+            ProcessedMessageContent::ProposalMessage(p) => {
+                if !allowed_proposal(p.proposal().proposal_type()) {
+                    return Err(E2eeError::Profile("proposal type not allowed".into()));
+                }
+                if let openmls::prelude::Proposal::Add(a) = p.proposal() {
+                    self.validate_leaf(a.key_package().leaf_node(), resolver)?;
+                }
+                if let openmls::prelude::Proposal::Update(u) = p.proposal() {
+                    self.validate_leaf(u.leaf_node(), resolver)?;
+                }
+                group
+                    .store_pending_proposal(self.storage.mls(), *p)
+                    .map_err(E2eeError::mls)?;
+                return Ok(CommitOutcome::ProposalStored);
+            }
+            _ => return Err(E2eeError::Profile("expected a commit".into())),
+        };
+        if let Some(bad) = staged
+            .queued_proposals()
+            .map(|q| q.proposal().proposal_type())
+            .find(|t| !allowed_proposal(*t))
+        {
+            return Err(E2eeError::Profile(format!("proposal {bad:?} not allowed")));
+        }
+        let mut new_devices = Vec::new();
+        for add in staged.add_proposals() {
+            let d = self.validate_leaf(add.add_proposal().key_package().leaf_node(), resolver)?;
+            new_devices.push(device_ref(&d));
+        }
+        for upd in staged.update_proposals() {
+            self.validate_leaf(upd.update_proposal().leaf_node(), resolver)?;
+        }
+        if let Some(leaf) = staged.update_path_leaf_node() {
+            let d = self.validate_leaf(leaf, resolver)?;
+            if sender == Sender::NewMemberCommit {
+                new_devices.push(device_ref(&d));
+            }
+        }
+        let removed = staged.self_removed();
+        group
+            .merge_staged_commit(&self.provider(), *staged)
+            .map_err(E2eeError::mls)?;
+        if removed || !group.is_active() {
+            return Ok(CommitOutcome::Applied {
+                epoch: ev.epoch,
+                removed: true,
+                outgoing: Vec::new(),
+            });
+        }
+        self.store_epoch_secret(&group)?;
+        let me = self.device();
+        let own_new: Vec<DeviceRef> = new_devices
+            .into_iter()
+            .filter(|d| d.fid == me.fid && *d != me)
+            .collect();
+        let outgoing = if record.ext.kind == GroupKind::Personal && !own_new.is_empty() {
+            self.device_sync_messages(&mut group, &own_new)?
+        } else {
+            Vec::new()
+        };
+        Ok(CommitOutcome::Applied {
+            epoch: group.epoch().as_u64(),
+            removed: false,
+            outgoing,
+        })
+    }
+
+    // ----- application messages (§4.6.5) ------------------------------------
+
+    fn app_message(
+        &self,
+        group: &mut MlsGroup,
+        body: &AppBody,
+        recipients: Vec<DeviceRef>,
+        request_id: Option<String>,
+        fulfills: Option<Vec<FulfillEntry>>,
+    ) -> Result<AppMessageRequest, E2eeError> {
+        let gid = B64(group.group_id().as_slice().to_vec());
+        let mut record = self.record(&gid)?;
+        let epoch = group.epoch().as_u64();
+        if record.targeted_epoch != epoch {
+            record.targeted_epoch = epoch;
+            record.targeted_count = 0;
+        }
+        if record.targeted_count >= MAX_TARGETED_PER_EPOCH {
+            return Err(E2eeError::Limit("targeted messages in this epoch".into()));
+        }
+        let signer = self.signer(&record.mls_key)?;
+        let msg = group
+            .create_message(&self.provider(), &signer, &body.to_bytes()?)
+            .map_err(E2eeError::mls)?;
+        record.targeted_count += 1;
+        self.save_record(&record)?;
+        Ok(AppMessageRequest {
+            group_id: gid,
+            epoch,
+            message: mls_out_bytes(&msg)?,
+            recipients,
+            history_request_id: request_id,
+            fulfills,
+        })
+    }
+
+    /// `device_sync` messages with every stored key and the vault key, to
+    /// `to` (new devices of this actor), in parts of 1000 keys (§4.6.5).
+    fn device_sync_messages(
+        &self,
+        group: &mut MlsGroup,
+        to: &[DeviceRef],
+    ) -> Result<Vec<AppMessageRequest>, E2eeError> {
+        let keys: Vec<SyncKey> = self
+            .all_keys()?
+            .into_iter()
+            .map(|s| SyncKey {
+                group_id: s.entry.group_id,
+                epoch: s.entry.epoch,
+                channel_id: s.entry.channel_id,
+                key: s.entry.key,
+            })
+            .collect();
+        let vault = self.vault_state()?.map(|v| VaultKeyShare {
+            vault_id: v.vault_id,
+            key: v.key,
+        });
+        let chunks: Vec<&[SyncKey]> = if keys.is_empty() {
+            vec![&[]]
+        } else {
+            keys.chunks(MAX_KEYS_PER_MESSAGE).collect()
+        };
+        let n = chunks.len();
+        let mut out = Vec::new();
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let body = AppBody::DeviceSync {
+                part: u32::try_from(i).unwrap_or(u32::MAX),
+                last: i + 1 == n,
+                vault: if i == 0 { vault.clone() } else { None },
+                keys: chunk.to_vec(),
+            };
+            out.push(self.app_message(group, &body, to.to_vec(), None, None)?);
+        }
+        Ok(out)
+    }
+
+    /// Processes a delivered application message (`mls.app_message`).
+    ///
+    /// # Errors
+    ///
+    /// If the sender is not allowed to send that type (§4.6.5).
+    pub fn process_app_message(
+        &mut self,
+        msg: &AppMessage,
+        _resolver: &dyn CertResolver,
+    ) -> Result<AppMessageOutcome, E2eeError> {
+        let Some(mut group) = self.load_group(&msg.group_id)? else {
+            return Ok(AppMessageOutcome::PendingEpoch);
+        };
+        if !group.is_active() {
+            return Ok(AppMessageOutcome::Ignored);
+        }
+        if msg.epoch > group.epoch().as_u64() {
+            return Ok(AppMessageOutcome::PendingEpoch);
+        }
+        let record = self.record(&msg.group_id)?;
+        let MlsMessageBodyIn::PrivateMessage(pm) = parse_mls(&msg.message)? else {
+            return Err(E2eeError::Profile(
+                "application messages are PrivateMessages".into(),
+            ));
+        };
+        let Ok(processed) = group.process_message(&self.provider(), ProtocolMessage::from(pm))
+        else {
+            // Duplicate, too old or undecryptable: drop silently (§4.10).
+            return Ok(AppMessageOutcome::Ignored);
+        };
+        // The leaf credential was validated when the sender joined.
+        let sender = HarmonyCredential::from_mls(processed.credential())?.device()?;
+        let sender = device_ref(&sender);
+        if sender != msg.sender {
+            return Err(E2eeError::Verification(
+                "sender differs from the host's claim".into(),
+            ));
+        }
+        let ProcessedMessageContent::ApplicationMessage(app) = processed.into_content() else {
+            return Err(E2eeError::Profile("expected an application message".into()));
+        };
+        match AppBody::from_bytes(&app.into_bytes())? {
+            AppBody::HistoryShare { request_id, keys } => {
+                let mut stored = 0;
+                for k in keys {
+                    if k.key.as_slice().len() != 32 {
+                        continue;
+                    }
+                    self.store_key(
+                        HistoryKeyEntry {
+                            group_id: k.group_id,
+                            epoch: k.epoch,
+                            channel_id: Some(k.channel_id),
+                            key: k.key,
+                            source: KeySource::Shared,
+                            added_at: self.now_ms(),
+                        },
+                        false,
+                        Some(sender.clone()),
+                    )?;
+                    stored += 1;
+                }
+                Ok(AppMessageOutcome::HistoryShare { request_id, stored })
+            }
+            AppBody::DeviceSync { vault, keys, .. } => {
+                if record.ext.kind != GroupKind::Personal || sender.fid != self.device.fid {
+                    return Err(E2eeError::Profile("device_sync from another actor".into()));
+                }
+                let mut stored = 0;
+                for k in keys {
+                    if k.key.as_slice().len() != 32 {
+                        continue;
+                    }
+                    self.store_key(
+                        HistoryKeyEntry {
+                            group_id: k.group_id,
+                            epoch: k.epoch,
+                            channel_id: k.channel_id,
+                            key: k.key,
+                            source: KeySource::DeviceSync,
+                            added_at: self.now_ms(),
+                        },
+                        true,
+                        Some(sender.clone()),
+                    )?;
+                    stored += 1;
+                }
+                let vault_key = match vault {
+                    Some(v) if self.vault_state()?.is_none() && v.key.as_slice().len() == 32 => {
+                        self.save_vault(&VaultState {
+                            vault_id: v.vault_id,
+                            key: v.key,
+                        })?;
+                        true
+                    }
+                    _ => false,
+                };
+                Ok(AppMessageOutcome::DeviceSync { stored, vault_key })
+            }
+        }
+    }
+
+    // ----- history keys (§4.6) ------------------------------------------------
+
+    fn store_key(
+        &self,
+        entry: HistoryKeyEntry,
+        confirmed: bool,
+        from: Option<DeviceRef>,
+    ) -> Result<(), E2eeError> {
+        let k = hk_key(&entry.group_id, entry.epoch, entry.channel_id.as_deref());
+        if let Some(raw) = self.storage.get(&k)? {
+            let old: StoredKey = serde_json::from_slice(&raw)?;
+            // Never replace a confirmed key with an unconfirmed one.
+            if old.confirmed || !confirmed {
+                return Ok(());
+            }
+        }
+        let in_vault = entry.source == KeySource::Vault;
+        self.storage.put(
+            &k,
+            &serde_json::to_vec(&StoredKey {
+                entry,
+                confirmed,
+                in_vault,
+                from,
+            })?,
+        )?;
+        Ok(())
+    }
+
+    fn stored(
+        &self,
+        gid: &B64,
+        epoch: u64,
+        channel: Option<&str>,
+    ) -> Result<Option<StoredKey>, E2eeError> {
+        Ok(match self.storage.get(&hk_key(gid, epoch, channel))? {
+            Some(raw) => Some(serde_json::from_slice(&raw)?),
+            None => None,
+        })
+    }
+
+    fn all_keys(&self) -> Result<Vec<StoredKey>, E2eeError> {
+        self.storage
+            .scan("hk/")?
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).map_err(E2eeError::from))
+            .collect()
+    }
+
+    /// `CK(channel, g, e)`, from a stored channel key or derived from a
+    /// stored `SK` (§4.6.2). The flag says whether it is confirmed.
+    fn channel_key_for(
+        &self,
+        channel: &str,
+        gid: &B64,
+        epoch: u64,
+    ) -> Result<Option<(Key32, bool)>, E2eeError> {
+        if let Some(sk) = self.stored(gid, epoch, None)?
+            && let Some(k) = sk.entry.key32()
+        {
+            return Ok(Some((channel_key(&k, channel), true)));
+        }
+        Ok(self
+            .stored(gid, epoch, Some(channel))?
+            .and_then(|s| s.entry.key32().map(|k| (k, s.confirmed))))
+    }
+
+    /// The channel key of `(channel, group, epoch)`, if this device has it.
+    #[must_use]
+    pub fn history_key(&self, channel: &str, gid: &B64, epoch: u64) -> Option<[u8; 32]> {
+        self.channel_key_for(channel, gid, epoch)
+            .ok()
+            .flatten()
+            .map(|(k, _)| *k)
+    }
+
+    /// The `POST /history/requests` body for the key epochs of a channel
+    /// (`GET /channels/{cid}/key-epochs`) that this device lacks, newest
+    /// first as listed, at most 1000 (§4.6.4). `None` if nothing is missing.
+    #[must_use]
+    pub fn missing_history(
+        &self,
+        channel_id: &str,
+        epochs: &[KeyEpoch],
+    ) -> Option<HistoryRequestBody> {
+        let entries: Vec<EpochRef> = epochs
+            .iter()
+            .filter(|e| self.history_key(channel_id, &e.group_id, e.epoch).is_none())
+            .take(MAX_HISTORY_ENTRIES)
+            .map(|e| EpochRef {
+                group_id: e.group_id.clone(),
+                epoch: e.epoch,
+            })
+            .collect();
+        (!entries.is_empty()).then(|| HistoryRequestBody {
+            channel_id: channel_id.to_owned(),
+            entries,
+        })
+    }
+
+    /// Answers `history.request` (§4.6.4 step 4): a `history_share` with the
+    /// channel keys this device holds, addressed to the requester only, in
+    /// the current epoch of the event's group. Empty if it holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::Limit`] when the epoch's budget of targeted messages is
+    /// used up (retry in the next epoch), or if this device is not in the
+    /// group.
+    pub fn answer_history_request(
+        &mut self,
+        ev: &HistoryRequestEvent,
+    ) -> Result<Vec<AppMessageRequest>, E2eeError> {
+        let mut keys = Vec::new();
+        for e in &ev.entries {
+            if let Some((k, true)) = self.channel_key_for(&ev.channel_id, &e.group_id, e.epoch)? {
+                keys.push(SharedKey {
+                    channel_id: ev.channel_id.clone(),
+                    group_id: e.group_id.clone(),
+                    epoch: e.epoch,
+                    key: B64(k.to_vec()),
+                });
+            }
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut group = self.active_group(&ev.group_id)?;
+        let mut out = Vec::new();
+        for chunk in keys.chunks(MAX_KEYS_PER_MESSAGE) {
+            let fulfills = chunk
+                .iter()
+                .map(|k| FulfillEntry {
+                    channel_id: k.channel_id.clone(),
+                    group_id: k.group_id.clone(),
+                    epoch: k.epoch,
+                })
+                .collect();
+            let body = AppBody::HistoryShare {
+                request_id: ev.request_id.clone(),
+                keys: chunk.to_vec(),
+            };
+            out.push(self.app_message(
+                &mut group,
+                &body,
+                vec![ev.requester.clone()],
+                Some(ev.request_id.clone()),
+                Some(fulfills),
+            )?);
+        }
+        Ok(out)
+    }
+
+    // ----- content (§4.7, §4.8) -----------------------------------------------
+
+    /// Encrypts and signs an envelope for the channel's group at its current
+    /// epoch (Appendix A "Send a message"). On `STALE_EPOCH` catch up and
+    /// call again with the same `client_ref`.
+    ///
+    /// # Errors
+    ///
+    /// If the device is not in the group or the plaintext is too large.
+    pub fn encrypt(&mut self, draft: EnvelopeDraft) -> Result<Envelope, E2eeError> {
+        let group = self.active_group(&draft.group_id)?;
+        let epoch = group.epoch().as_u64();
+        let (ck, _) = self
+            .channel_key_for(&draft.channel_id, &draft.group_id, epoch)?
+            .ok_or(E2eeError::KeyMissing)?;
+        let client_ref = match draft.client_ref {
+            Some(r) => r,
+            None => B64(self.random::<16>()?.to_vec()),
+        };
+        let cert_serial = serial_to_uint64s(self.cert.serial())?;
+        let client_ts = self.now_ms();
+        let mut env = Envelope {
+            id: None,
+            channel_id: draft.channel_id.clone(),
+            kind: draft.kind,
+            target_id: draft.target_id.clone(),
+            author: self.device.fid.clone(),
+            session_id: self.device.session_id.clone(),
+            cert_serial: cert_serial.clone(),
+            group_id: draft.group_id.clone(),
+            epoch,
+            nonce: B64::default(),
+            ciphertext: B64::default(),
+            client_ref: client_ref.clone(),
+            client_ts,
+            attachment_ids: draft.attachment_ids,
+            mention_hints: draft.mention_hints,
+            reaction_tag: draft.reaction_tag,
+            signature: B64::default(),
+            created_at: None,
+        };
+        let payload = Payload {
+            context: CTX_CONTENT.to_owned(),
+            channel_id: draft.channel_id,
+            kind: draft.kind,
+            target_id: draft.target_id,
+            author: env.author.clone(),
+            session_id: env.session_id.clone(),
+            cert_serial,
+            client_ref,
+            client_ts,
+            body: draft.body,
+        };
+        let content = SignedContent::sign(payload, &self.identity)?;
+        seal_content(&mut env, &content, &ck, self.random::<24>()?)?;
+        env.sign_outer(&self.identity)?;
+        Ok(env)
+    }
+
+    /// A reaction to `target` with a Unicode emoji (§4.7.4). The tag uses the
+    /// target's channel key; the envelope itself the current epoch's.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::KeyMissing`] if the target's key is not available.
+    pub fn react(
+        &mut self,
+        group_id: &B64,
+        target: &Envelope,
+        emoji: &str,
+    ) -> Result<Envelope, E2eeError> {
+        let emoji = Emoji {
+            unicode: emoji.to_owned(),
+        };
+        let tag = self.reaction_tag(target, &emoji)?;
+        self.encrypt(EnvelopeDraft {
+            channel_id: target.channel_id.clone(),
+            group_id: group_id.clone(),
+            kind: EnvelopeKind::Reaction,
+            target_id: target.id.clone(),
+            body: serde_json::json!({ "emoji": emoji }),
+            attachment_ids: Vec::new(),
+            mention_hints: None,
+            reaction_tag: Some(B64(tag.to_vec())),
+            client_ref: None,
+        })
+    }
+
+    /// The reaction tag of `emoji` on `target` (§4.7.4).
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::KeyMissing`] if the target's key is not available.
+    pub fn reaction_tag(&self, target: &Envelope, emoji: &Emoji) -> Result<[u8; 16], E2eeError> {
+        let ck = self
+            .history_key(&target.channel_id, &target.group_id, target.epoch)
+            .ok_or(E2eeError::KeyMissing)?;
+        reaction_tag(&ck, emoji)
+    }
+
+    /// Decrypts and verifies an envelope (§4.8, §4.10).
+    pub fn decrypt(&mut self, env: &Envelope, resolver: &dyn CertResolver) -> Decrypted {
+        match self.try_decrypt(env, resolver) {
+            Ok(d) => d,
+            Err(E2eeError::CertPending) => Decrypted::PendingVerify,
+            Err(e) => Decrypted::Rejected(e.to_string()),
+        }
+    }
+
+    fn try_decrypt(
+        &mut self,
+        env: &Envelope,
+        resolver: &dyn CertResolver,
+    ) -> Result<Decrypted, E2eeError> {
+        let Some((ck, confirmed)) =
+            self.channel_key_for(&env.channel_id, &env.group_id, env.epoch)?
+        else {
+            return Ok(match self.group_epoch(&env.group_id) {
+                Some(e) if env.epoch <= e => Decrypted::PendingKey,
+                _ => Decrypted::PendingEpoch,
+            });
+        };
+        let (plaintext, content) = match open_content(env, &ck) {
+            Ok(x) => x,
+            Err(e) if !confirmed => {
+                // A shared key that does not work: discard it and ask again
+                // (§4.6.4 step 6).
+                let _ = e;
+                self.storage
+                    .delete(&hk_key(&env.group_id, env.epoch, Some(&env.channel_id)))?;
+                return Ok(Decrypted::PendingKey);
+            }
+            Err(e) => return Err(e),
+        };
+        content.payload.check_matches(env)?;
+        let fid = env
+            .author
+            .parse()
+            .map_err(|_| E2eeError::Verification("bad author".into()))?;
+        let sid = env
+            .session_id
+            .parse()
+            .map_err(|_| E2eeError::Verification("bad session".into()))?;
+        let certs = match resolver.session_certs(&fid, &sid) {
+            Lookup::Found(c) => c,
+            Lookup::Pending => return Ok(Decrypted::PendingVerify),
+            Lookup::NotFound => return Err(E2eeError::Verification("unknown session".into())),
+        };
+        let cert = certs
+            .by_serial(&env.cert_serial)
+            .ok_or_else(|| E2eeError::Verification("unknown cert serial".into()))?;
+        let sent_ms = env.created_at.unwrap_or(env.client_ts);
+        cert.verify(&certs.home_server, sent_ms / 1000)
+            .map_err(|_| E2eeError::Verification("cert invalid at send time".into()))?;
+        env.verify_outer(cert)?;
+        content.verify(cert)?;
+        let verification = match certs.revoked_at {
+            Some(r) if sent_ms >= r => {
+                return Ok(Decrypted::Rejected("sent after revocation".into()));
+            }
+            Some(_) => Verification::RevokedAfter,
+            None if cert
+                .verify(&certs.home_server, self.now_ms() / 1000)
+                .is_ok() =>
+            {
+                Verification::CurrentVerified
+            }
+            None => Verification::HistoricallyVerified,
+        };
+        if !confirmed
+            && let Some(mut s) = self.stored(&env.group_id, env.epoch, Some(&env.channel_id))?
+        {
+            s.confirmed = true;
+            self.storage.put(
+                &hk_key(&env.group_id, env.epoch, Some(&env.channel_id)),
+                &serde_json::to_vec(&s)?,
+            )?;
+        }
+        Ok(Decrypted::Ready(Box::new(ReadyContent {
+            payload: content.payload,
+            plaintext,
+            verification,
+        })))
+    }
+
+    /// Report evidence for an envelope this device can read (§4.11).
+    ///
+    /// # Errors
+    ///
+    /// If the envelope is not readable or its cert is unknown.
+    pub fn report_evidence(
+        &mut self,
+        env: &Envelope,
+        resolver: &dyn CertResolver,
+    ) -> Result<Evidence, E2eeError> {
+        let Decrypted::Ready(ready) = self.decrypt(env, resolver) else {
+            return Err(E2eeError::KeyMissing);
+        };
+        let fid = env
+            .author
+            .parse()
+            .map_err(|_| E2eeError::malformed("author"))?;
+        let sid = env
+            .session_id
+            .parse()
+            .map_err(|_| E2eeError::malformed("session"))?;
+        let Lookup::Found(certs) = resolver.session_certs(&fid, &sid) else {
+            return Err(E2eeError::CertPending);
+        };
+        let cert = certs
+            .by_serial(&env.cert_serial)
+            .ok_or(E2eeError::CertPending)?;
+        Ok(Evidence {
+            envelope: env.clone(),
+            plaintext: B64(ready.plaintext),
+            cert: cert.to_pem(),
+        })
+    }
+
+    /// Encrypts a file with a fresh key (§4.7.3). Upload the blob; put the
+    /// key material in the message's `AttachmentRef`.
+    ///
+    /// # Errors
+    ///
+    /// If randomness fails.
+    pub fn encrypt_attachment(&self, plaintext: &[u8]) -> Result<(FileKey, Vec<u8>), E2eeError> {
+        let key = Zeroizing::new(self.random::<32>()?);
+        encrypt_file(*key, self.random::<15>()?, plaintext)
+    }
+
+    // ----- vault (§4.9) ----------------------------------------------------
+
+    fn vault_state(&self) -> Result<Option<VaultState>, E2eeError> {
+        Ok(match self.storage.get(VAULT_KEY)? {
+            Some(raw) => Some(serde_json::from_slice(&raw)?),
+            None => None,
+        })
+    }
+
+    fn save_vault(&self, v: &VaultState) -> Result<(), E2eeError> {
+        self.storage.put(VAULT_KEY, &serde_json::to_vec(v)?)?;
+        Ok(())
+    }
+
+    fn vault_key32(&self) -> Result<(String, Key32), E2eeError> {
+        let v = self.vault_state()?.ok_or(E2eeError::VaultUnavailable)?;
+        let arr: [u8; 32] = v
+            .key
+            .as_slice()
+            .try_into()
+            .map_err(|_| E2eeError::malformed("vault key"))?;
+        Ok((v.vault_id, Zeroizing::new(arr)))
+    }
+
+    fn new_ulid(&self) -> Result<String, E2eeError> {
+        Ok(ulid(self.now_ms(), self.random::<10>()?))
+    }
+
+    /// The vault id, if this device holds the vault key.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn vault_id(&self) -> Result<Option<String>, E2eeError> {
+        Ok(self.vault_state()?.map(|v| v.vault_id))
+    }
+
+    /// Creates the vault on the first device (§4.9.3): a fresh `VK`.
+    /// Returns the `POST /vault` body; add wrappers with
+    /// [`Self::vault_prf_wrapper`].
+    ///
+    /// # Errors
+    ///
+    /// If a vault key is already held.
+    pub fn vault_create(&mut self) -> Result<VaultInfo, E2eeError> {
+        if self.vault_state()?.is_some() {
+            return Err(E2eeError::Profile("vault exists".into()));
+        }
+        let vault_id = self.new_ulid()?;
+        let key = Zeroizing::new(self.random::<32>()?);
+        self.save_vault(&VaultState {
+            vault_id: vault_id.clone(),
+            key: B64(key.to_vec()),
+        })?;
+        Ok(VaultInfo {
+            vault_id,
+            wrappers: Vec::new(),
+            record_count: 0,
+        })
+    }
+
+    /// A PRF wrapper for `VK` (§4.9.2). `prf_output` is the 32 bytes the
+    /// platform's WebAuthn PRF returned for [`vault::prf_salt`].
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without a vault key.
+    pub fn vault_prf_wrapper(
+        &self,
+        credential_id: &[u8],
+        rp_id: &str,
+        prf_output: &[u8; 32],
+    ) -> Result<Wrapper, E2eeError> {
+        let (vault_id, vk) = self.vault_key32()?;
+        let id = self.new_ulid()?;
+        let wk = vault::prf_wrapping_key(prf_output, credential_id);
+        let (nonce, wrapped_key) = vault::wrap_key(&vault_id, &id, &wk, &vk, self.random::<24>()?)?;
+        Ok(Wrapper {
+            id,
+            kind: WrapperKind::Prf,
+            credential_id: Some(B64(credential_id.to_vec())),
+            rp_id: Some(rp_id.to_owned()),
+            nonce,
+            wrapped_key,
+            created_at: self.now_ms(),
+        })
+    }
+
+    /// Unlocks the vault with a PRF output for `credential_id` (§4.9.3).
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] if no wrapper matches or the PRF
+    /// output is wrong.
+    pub fn vault_unlock_prf(
+        &mut self,
+        info: &VaultInfo,
+        credential_id: &[u8],
+        prf_output: &[u8; 32],
+    ) -> Result<(), E2eeError> {
+        let wk = vault::prf_wrapping_key(prf_output, credential_id);
+        let vk = info
+            .wrappers
+            .iter()
+            .filter(|w| {
+                w.kind == WrapperKind::Prf
+                    && w.credential_id.as_ref().map(B64::as_slice) == Some(credential_id)
+            })
+            .find_map(|w| vault::unwrap_key(&info.vault_id, w, &wk).ok())
+            .ok_or(E2eeError::VaultUnavailable)?;
+        self.save_vault(&VaultState {
+            vault_id: info.vault_id.clone(),
+            key: B64(vk.to_vec()),
+        })
+    }
+
+    /// A recovery-code wrapper (§4.9.2; deferred in v0.1, §9.2). Returns the
+    /// code to show once and the wrapper to upload.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without a vault key.
+    #[cfg(feature = "recovery-code")]
+    pub fn vault_recovery_wrapper(&self) -> Result<(String, Wrapper), E2eeError> {
+        let (vault_id, vk) = self.vault_key32()?;
+        let code = vault::recovery_code(self.random::<16>()?);
+        let id = self.new_ulid()?;
+        let wk = vault::recovery_wrapping_key(&code);
+        let (nonce, wrapped_key) = vault::wrap_key(&vault_id, &id, &wk, &vk, self.random::<24>()?)?;
+        Ok((
+            code,
+            Wrapper {
+                id,
+                kind: WrapperKind::Recovery,
+                credential_id: None,
+                rp_id: None,
+                nonce,
+                wrapped_key,
+                created_at: self.now_ms(),
+            },
+        ))
+    }
+
+    /// Unlocks the vault with a recovery code.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] if the code is wrong.
+    #[cfg(feature = "recovery-code")]
+    pub fn vault_unlock_recovery(&mut self, info: &VaultInfo, code: &str) -> Result<(), E2eeError> {
+        let wk = vault::recovery_wrapping_key(code);
+        let vk = info
+            .wrappers
+            .iter()
+            .filter(|w| w.kind == WrapperKind::Recovery)
+            .find_map(|w| vault::unwrap_key(&info.vault_id, w, &wk).ok())
+            .ok_or(E2eeError::VaultUnavailable)?;
+        self.save_vault(&VaultState {
+            vault_id: info.vault_id.clone(),
+            key: B64(vk.to_vec()),
+        })
+    }
+
+    /// Records with every key not yet in the vault, for
+    /// `POST /vault/records` (§4.9.1). The keys are marked as uploaded; the
+    /// network layer calls this at most every 5 minutes.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without a vault key.
+    pub fn vault_records_to_upload(&mut self) -> Result<Vec<Record>, E2eeError> {
+        let (vault_id, vk) = self.vault_key32()?;
+        let pending: Vec<(String, StoredKey)> = self
+            .storage
+            .scan("hk/")?
+            .into_iter()
+            .filter_map(|(k, v)| serde_json::from_slice::<StoredKey>(&v).ok().map(|s| (k, s)))
+            .filter(|(_, s)| !s.in_vault && s.confirmed)
+            .collect();
+        let mut records = Vec::new();
+        for chunk in pending.chunks(vault::MAX_KEYS_PER_RECORD) {
+            let entries: Vec<HistoryKeyEntry> =
+                chunk.iter().map(|(_, s)| s.entry.clone()).collect();
+            let id = self.new_ulid()?;
+            records.push(vault::seal_record(
+                &vault_id,
+                &id,
+                &vk,
+                self.random::<24>()?,
+                &entries,
+            )?);
+            for (k, s) in chunk {
+                let mut s = s.clone();
+                s.in_vault = true;
+                self.storage.put(k, &serde_json::to_vec(&s)?)?;
+            }
+        }
+        Ok(records)
+    }
+
+    /// Imports vault records (`GET /vault/records`). Returns the number of
+    /// keys stored.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without a vault key, or if a record
+    /// does not decrypt.
+    pub fn vault_import_records(&mut self, records: &[Record]) -> Result<usize, E2eeError> {
+        let (vault_id, vk) = self.vault_key32()?;
+        let mut n = 0;
+        for r in records {
+            for mut e in vault::open_record(&vault_id, &vk, r)? {
+                if e.key.as_slice().len() != 32 {
+                    continue;
+                }
+                e.source = KeySource::Vault;
+                self.store_key(e, true, None)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// The key of the core §9.8 identity backup (§4.9.1).
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without a vault key.
+    pub fn identity_backup_key(&self) -> Result<[u8; 32], E2eeError> {
+        let (_, vk) = self.vault_key32()?;
+        Ok(*vault::identity_backup_key(&vk))
+    }
+}
+
+fn validate_kp_in(kp: KeyPackageIn, crypto: &RustCrypto) -> Result<KeyPackage, E2eeError> {
+    let kp = kp
+        .validate(crypto, ProtocolVersion::Mls10)
+        .map_err(E2eeError::mls)?;
+    if kp.ciphersuite() != Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 {
+        return Err(E2eeError::Profile("wrong ciphersuite".into()));
+    }
+    Ok(kp)
+}

@@ -56,7 +56,9 @@ pub struct PresenceHub {
 
 impl PresenceHub {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Conn>> {
-        self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// What others see for `fid`: the most active status of its connections.
@@ -88,15 +90,21 @@ impl PresenceHub {
 impl ChatState {
     /// Registers a connection (called when a device subscribes to the service channel).
     pub async fn connect(&self, fid: &str, session: &str) -> ChatResult<()> {
-        self.presence()
-            .lock()
-            .insert((fid.to_owned(), session.to_owned()), Conn { status: Status::Online, focus: None });
+        self.presence().lock().insert(
+            (fid.to_owned(), session.to_owned()),
+            Conn {
+                status: Status::Online,
+                focus: None,
+            },
+        );
         self.broadcast_presence(fid).await
     }
 
     /// Removes a connection (the device unsubscribed or its session expired).
     pub async fn disconnect(&self, fid: &str, session: &str) -> ChatResult<()> {
-        self.presence().lock().remove(&(fid.to_owned(), session.to_owned()));
+        self.presence()
+            .lock()
+            .remove(&(fid.to_owned(), session.to_owned()));
         self.broadcast_presence(fid).await
     }
 
@@ -125,7 +133,10 @@ impl ChatState {
                         Some(id.clone())
                     }
                     Some(_) => {
-                        return Err(super::error::ChatError::validation("community_id", "must be a ULID or null"));
+                        return Err(super::error::ChatError::validation(
+                            "community_id",
+                            "must be a ULID or null",
+                        ));
                     }
                 };
                 if let Some(conn) = self.presence().lock().get_mut(&key) {
@@ -138,13 +149,17 @@ impl ChatState {
                     .get("status")
                     .and_then(|s| s.as_str())
                     .and_then(Status::parse)
-                    .ok_or_else(|| super::error::ChatError::validation("status", "unknown status"))?;
+                    .ok_or_else(|| {
+                        super::error::ChatError::validation("status", "unknown status")
+                    })?;
                 if let Some(conn) = self.presence().lock().get_mut(&key) {
                     conn.status = status;
                 }
                 self.broadcast_presence(fid).await
             }
-            other => Err(super::error::ChatError::unsupported(format!("unknown command {other}"))),
+            other => Err(super::error::ChatError::unsupported(format!(
+                "unknown command {other}"
+            ))),
         }
     }
 
@@ -171,7 +186,8 @@ impl ChatState {
         for community in communities {
             for (f, s) in self.presence().focused_on(&community) {
                 if f != fid {
-                    self.publish_session(&f, &s, "presence.update", data.clone()).await;
+                    self.publish_session(&f, &s, "presence.update", data.clone())
+                        .await;
                 }
             }
         }
@@ -198,7 +214,8 @@ impl ChatState {
             Some(community) => {
                 for (f, s) in self.presence().focused_on(community) {
                     if f != fid && viewers.contains(&f) {
-                        self.publish_session(&f, &s, "typing.start", data.clone()).await;
+                        self.publish_session(&f, &s, "typing.start", data.clone())
+                            .await;
                     }
                 }
             }
@@ -216,7 +233,13 @@ mod tests {
         let hub = PresenceHub::default();
         assert_eq!(hub.effective("a@x.org"), "offline");
         let put = |s: &str, status| {
-            hub.lock().insert(("a@x.org".into(), s.into()), Conn { status, focus: None });
+            hub.lock().insert(
+                ("a@x.org".into(), s.into()),
+                Conn {
+                    status,
+                    focus: None,
+                },
+            );
         };
         put("1", Status::Invisible);
         assert_eq!(hub.effective("a@x.org"), "offline");

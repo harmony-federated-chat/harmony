@@ -60,19 +60,21 @@ pub(crate) async fn members(pool: &PgPool, community_id: &str) -> ChatResult<Vec
 }
 
 pub(crate) async fn member_count(pool: &PgPool, community_id: &str) -> ChatResult<i64> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")
-        .bind(community_id)
-        .fetch_one(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")
+            .bind(community_id)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 pub(crate) async fn channel(pool: &PgPool, id: &str) -> ChatResult<Option<ChannelRow>> {
-    Ok(
-        sqlx::query_as(&format!("SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 pub(crate) async fn channels(pool: &PgPool, community_id: &str) -> ChatResult<Vec<ChannelRow>> {
@@ -151,15 +153,6 @@ impl CommunityAccess {
         }
         highest_position(&self.roles, &self.member)
     }
-
-    /// The `@everyone` role.
-    #[must_use]
-    pub fn everyone(&self) -> &RoleRow {
-        self.roles
-            .iter()
-            .find(|r| r.id == self.community.id)
-            .expect("every community has an @everyone role")
-    }
 }
 
 /// Position of the highest role of `member` (0 = only `@everyone`).
@@ -183,7 +176,10 @@ pub fn base_permissions(community: &CommunityRow, roles: &[RoleRow], member: &Me
     perms::base(
         community.owner == member.fid,
         everyone,
-        roles.iter().filter(|r| member.roles.contains(&r.id)).map(RoleRow::bits),
+        roles
+            .iter()
+            .filter(|r| member.roles.contains(&r.id))
+            .map(RoleRow::bits),
     )
 }
 
@@ -218,11 +214,20 @@ pub async fn community_access(
     community_id: &str,
 ) -> ChatResult<CommunityAccess> {
     let pool = state.pool();
-    let community = community(pool, community_id).await?.ok_or_else(ChatError::not_found)?;
-    let member = member(pool, community_id, fid).await?.ok_or_else(ChatError::not_found)?;
+    let community = community(pool, community_id)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let member = member(pool, community_id, fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     let roles = roles(pool, community_id).await?;
     let base = base_permissions(&community, &roles, &member);
-    Ok(CommunityAccess { community, roles, member, base })
+    Ok(CommunityAccess {
+        community,
+        roles,
+        member,
+        base,
+    })
 }
 
 /// A caller looking at one channel.
@@ -278,7 +283,9 @@ pub async fn channel_access(
     channel_id: &str,
 ) -> ChatResult<ChannelAccess> {
     let pool = state.pool();
-    let channel = channel(pool, channel_id).await?.ok_or_else(ChatError::not_found)?;
+    let channel = channel(pool, channel_id)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
     if let Some(community_id) = channel.community_id.clone() {
         let community = community_access(state, fid, &community_id).await?;
         let overwrites = effective_overwrites(pool, &channel).await?;

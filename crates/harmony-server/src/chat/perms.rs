@@ -126,8 +126,14 @@ pub fn base(owner: bool, everyone: u64, role_permissions: impl IntoIterator<Item
     if owner {
         return u64::MAX;
     }
-    let all = role_permissions.into_iter().fold(everyone, |acc, p| acc | p);
-    if all & ADMINISTRATOR != 0 { u64::MAX } else { all }
+    let all = role_permissions
+        .into_iter()
+        .fold(everyone, |acc, p| acc | p);
+    if all & ADMINISTRATOR != 0 {
+        u64::MAX
+    } else {
+        all
+    }
 }
 
 /// Whether `base` grants everything and skips overwrites.
@@ -152,7 +158,7 @@ pub fn resolve(base: u64, subject: &Subject<'_>, overwrites: &[Overwrite]) -> u6
     let (mut allow, mut deny) = (0, 0);
     for o in overwrites
         .iter()
-        .filter(|o| o.kind == "role" && subject.roles.iter().any(|r| *r == o.id))
+        .filter(|o| o.kind == "role" && subject.roles.contains(&o.id))
     {
         allow |= o.allow_bits();
         deny |= o.deny_bits();
@@ -187,8 +193,13 @@ mod tests {
         }
     }
 
-    fn subject<'a>(roles: &'a [String]) -> Subject<'a> {
-        Subject { fid: "bob@example.org", owner: false, everyone_role: "C1", roles }
+    fn subject(roles: &[String]) -> Subject<'_> {
+        Subject {
+            fid: "bob@example.org",
+            owner: false,
+            everyone_role: "C1",
+            roles,
+        }
     }
 
     #[test]
@@ -221,7 +232,10 @@ mod tests {
         let b = DEFAULT_EVERYONE;
         let list = [ow("role", "C1", 0, VIEW_CHANNEL)];
         assert_eq!(resolve(b, &s, &list) & VIEW_CHANNEL, 0);
-        let list = [ow("role", "C1", 0, VIEW_CHANNEL), ow("role", "R1", VIEW_CHANNEL, 0)];
+        let list = [
+            ow("role", "C1", 0, VIEW_CHANNEL),
+            ow("role", "R1", VIEW_CHANNEL, 0),
+        ];
         assert_ne!(resolve(b, &s, &list) & VIEW_CHANNEL, 0);
         let list = [
             ow("role", "C1", 0, VIEW_CHANNEL),
@@ -239,15 +253,26 @@ mod tests {
         let p = resolve(b, &s, &[ow("role", "C1", 0, VIEW_CHANNEL)]);
         assert_eq!(p & CHANNEL_SCOPE, 0);
         assert_ne!(p & MANAGE_COMMUNITY, 0, "community bits come from the base");
-        let p = resolve(b | MENTION_EVERYONE, &s, &[ow("role", "C1", 0, SEND_MESSAGES)]);
-        assert_eq!(p & (MENTION_EVERYONE | ATTACH_FILES | EMBED_LINKS | SEND_MESSAGES), 0);
+        let p = resolve(
+            b | MENTION_EVERYONE,
+            &s,
+            &[ow("role", "C1", 0, SEND_MESSAGES)],
+        );
+        assert_eq!(
+            p & (MENTION_EVERYONE | ATTACH_FILES | EMBED_LINKS | SEND_MESSAGES),
+            0
+        );
         assert_ne!(p & VIEW_CHANNEL, 0);
     }
 
     #[test]
     fn overwrites_of_other_roles_do_not_apply() {
         let roles = vec![];
-        let p = resolve(DEFAULT_EVERYONE, &subject(&roles), &[ow("role", "OTHER", 0, VIEW_CHANNEL)]);
+        let p = resolve(
+            DEFAULT_EVERYONE,
+            &subject(&roles),
+            &[ow("role", "OTHER", 0, VIEW_CHANNEL)],
+        );
         assert_ne!(p & VIEW_CHANNEL, 0);
     }
 }

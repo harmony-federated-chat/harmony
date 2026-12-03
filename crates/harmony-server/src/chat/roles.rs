@@ -20,8 +20,7 @@ use super::{
     error::{ChatError, ChatResult},
     ids::ulid,
     model::RoleRow,
-    perms,
-    scope,
+    perms, scope,
     state::ChatState,
     util::{self, double_option},
 };
@@ -42,7 +41,9 @@ async fn list(
     Path(id): Path<String>,
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
-    Ok(Json(json!({ "items": access.roles.iter().map(RoleRow::json).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": access.roles.iter().map(RoleRow::json).collect::<Vec<_>>() }),
+    ))
 }
 
 /// Spec §2.3: only permissions the actor holds may be granted.
@@ -103,10 +104,12 @@ async fn create(
     let mut tx = state.pool().begin().await?;
     // New roles go to position 1; everything above shifts up (spec §5.5). The caller can only
     // create below their own highest role, so a non-owner's new role must stay below it.
-    sqlx::query("UPDATE chat_roles SET position = position + 1 WHERE community_id = $1 AND position >= 1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE chat_roles SET position = position + 1 WHERE community_id = $1 AND position >= 1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO chat_roles (id, community_id, name, color, position, permissions, hoist, mentionable) \
          VALUES ($1, $2, $3, $4, 1, $5, $6, $7)",
@@ -122,7 +125,11 @@ async fn create(
     .await?;
     tx.commit().await?;
     let roles = access::roles(state.pool(), &id).await?;
-    let role = roles.iter().find(|r| r.id == role_id).cloned().ok_or_else(ChatError::not_found)?;
+    let role = roles
+        .iter()
+        .find(|r| r.id == role_id)
+        .cloned()
+        .ok_or_else(ChatError::not_found)?;
     let members = access::member_fids(state.pool(), &id).await?;
     state.publish(&members, "role.create", role.json()).await;
     Ok((StatusCode::CREATED, Json(role.json())))
@@ -143,13 +150,19 @@ async fn role_access(
     caller: &Caller,
     rid: &str,
 ) -> ChatResult<(CommunityAccess, RoleRow)> {
-    let community_id: String = sqlx::query_scalar("SELECT community_id FROM chat_roles WHERE id = $1")
-        .bind(rid)
-        .fetch_optional(state.pool())
-        .await?
-        .ok_or_else(ChatError::not_found)?;
+    let community_id: String =
+        sqlx::query_scalar("SELECT community_id FROM chat_roles WHERE id = $1")
+            .bind(rid)
+            .fetch_optional(state.pool())
+            .await?
+            .ok_or_else(ChatError::not_found)?;
     let access = access::community_access(state, &caller.fid, &community_id).await?;
-    let role = access.roles.iter().find(|r| r.id == rid).cloned().ok_or_else(ChatError::not_found)?;
+    let role = access
+        .roles
+        .iter()
+        .find(|r| r.id == rid)
+        .cloned()
+        .ok_or_else(ChatError::not_found)?;
     Ok((access, role))
 }
 
@@ -243,7 +256,11 @@ async fn delete(
         .await?;
     let members = access::member_fids(state.pool(), &community_id).await?;
     state
-        .publish(&members, "role.delete", json!({ "id": rid, "community_id": community_id }))
+        .publish(
+            &members,
+            "role.delete",
+            json!({ "id": rid, "community_id": community_id }),
+        )
         .await;
     scope::refresh_community(&state, &community_id).await?;
     util::emit_visibility_diff(&state, &community_id, &before, &changed).await?;
@@ -266,8 +283,11 @@ async fn reposition(
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_ROLES)?;
     let mut seen = BTreeSet::new();
-    let mut positions: Vec<(String, i32)> =
-        access.roles.iter().map(|r| (r.id.clone(), r.position)).collect();
+    let mut positions: Vec<(String, i32)> = access
+        .roles
+        .iter()
+        .map(|r| (r.id.clone(), r.position))
+        .collect();
     for p in &body {
         let role = access
             .roles
@@ -275,7 +295,10 @@ async fn reposition(
             .find(|r| r.id == p.id)
             .ok_or_else(|| ChatError::validation("id", "unknown role"))?;
         if role.id == id || p.position < 1 {
-            return Err(ChatError::validation("position", "@everyone is fixed at 0; others start at 1"));
+            return Err(ChatError::validation(
+                "position",
+                "@everyone is fixed at 0; others start at 1",
+            ));
         }
         if !seen.insert(p.id.clone()) {
             return Err(ChatError::validation("id", "duplicate role"));
@@ -290,7 +313,10 @@ async fn reposition(
     }
     let unique: BTreeSet<i32> = positions.iter().map(|e| e.1).collect();
     if unique.len() != positions.len() {
-        return Err(ChatError::validation("position", "positions must be unique"));
+        return Err(ChatError::validation(
+            "position",
+            "positions must be unique",
+        ));
     }
     let mut tx = state.pool().begin().await?;
     for (rid, position) in &positions {
@@ -306,5 +332,7 @@ async fn reposition(
     for role in roles.iter().filter(|r| seen.contains(&r.id)) {
         state.publish(&members, "role.update", role.json()).await;
     }
-    Ok(Json(json!({ "items": roles.iter().map(RoleRow::json).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": roles.iter().map(RoleRow::json).collect::<Vec<_>>() }),
+    ))
 }

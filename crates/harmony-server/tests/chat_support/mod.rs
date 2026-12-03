@@ -66,7 +66,9 @@ pub struct User {
 }
 
 fn random_hex(n: usize) -> String {
-    (0..n).map(|_| format!("{:x}", rand::random::<u8>() % 16)).collect()
+    (0..n)
+        .map(|_| format!("{:x}", rand::random::<u8>() % 16))
+        .collect()
 }
 
 impl World {
@@ -91,7 +93,9 @@ impl World {
                 ("HARMONY_WEB_DIR", "/nonexistent/harmony-web"),
             ];
             Config::from_sources(None, |name| {
-                vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
             })
             .unwrap()
         };
@@ -109,7 +113,14 @@ impl World {
             .with_settings(settings);
         let extension = harmony_server::chat::extension(&state, services);
         let app = harmony_server::router_with(state, vec![extension]);
-        Some(Self { app, events, tokens, certs, pool, dir })
+        Some(Self {
+            app,
+            events,
+            tokens,
+            certs,
+            pool,
+            dir,
+        })
     }
 
     /// A new local user with a fresh token, session and certificate key.
@@ -124,8 +135,19 @@ impl World {
         let key = Arc::new(SigningKey::from_ed25519_seed(rand::random()));
         let serial = "7".to_owned();
         self.tokens.insert(&token, &fid, &session);
-        self.certs.insert(&fid, &session, &serial, CertLookup::Verified(key.verifying_key()));
-        User { fid, token, session, key, serial }
+        self.certs.insert(
+            &fid,
+            &session,
+            &serial,
+            CertLookup::Verified(key.verifying_key()),
+        );
+        User {
+            fid,
+            token,
+            session,
+            key,
+            serial,
+        }
     }
 
     /// Another device of the same actor.
@@ -134,8 +156,19 @@ impl World {
         let session = format!("s{}", random_hex(6));
         let key = Arc::new(SigningKey::from_ed25519_seed(rand::random()));
         self.tokens.insert(&token, &user.fid, &session);
-        self.certs.insert(&user.fid, &session, &user.serial, CertLookup::Verified(key.verifying_key()));
-        User { fid: user.fid.clone(), token, session, key, serial: user.serial.clone() }
+        self.certs.insert(
+            &user.fid,
+            &session,
+            &user.serial,
+            CertLookup::Verified(key.verifying_key()),
+        );
+        User {
+            fid: user.fid.clone(),
+            token,
+            session,
+            key,
+            serial: user.serial.clone(),
+        }
     }
 
     pub async fn raw(
@@ -167,7 +200,10 @@ impl World {
             .unwrap();
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap().to_vec();
+        let bytes = to_bytes(response.into_body(), 64 << 20)
+            .await
+            .unwrap()
+            .to_vec();
         (status, headers, bytes)
     }
 
@@ -209,7 +245,9 @@ impl World {
 
     /// Creates a community and returns the response body (`community`, `channels`, `roles`, `me`).
     pub async fn community(&self, owner: &User, name: &str) -> Value {
-        let (status, body) = self.post(owner, "/communities", json!({ "name": name })).await;
+        let (status, body) = self
+            .post(owner, "/communities", json!({ "name": name }))
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body
     }
@@ -217,11 +255,17 @@ impl World {
     /// Makes `member` join the community with an invite from `owner`.
     pub async fn join(&self, owner: &User, community_id: &str, member: &User) {
         let (status, invite) = self
-            .post(owner, &format!("/communities/{community_id}/invites"), json!({}))
+            .post(
+                owner,
+                &format!("/communities/{community_id}/invites"),
+                json!({}),
+            )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{invite}");
         let code = invite["code"].as_str().unwrap();
-        let (status, body) = self.post(member, &format!("/invites/{code}/accept"), json!({})).await;
+        let (status, body) = self
+            .post(member, &format!("/invites/{code}/accept"), json!({}))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
@@ -281,7 +325,13 @@ impl World {
     }
 
     /// A signed text envelope for `channel_id` as `u`.
-    pub fn envelope(&self, u: &User, channel_id: &str, group_id: &str, epoch: i64) -> EnvelopeRequest {
+    pub fn envelope(
+        &self,
+        u: &User,
+        channel_id: &str,
+        group_id: &str,
+        epoch: i64,
+    ) -> EnvelopeRequest {
         let mut req = EnvelopeRequest {
             channel_id: Some(channel_id.to_owned()),
             kind: "message".into(),
@@ -314,8 +364,18 @@ impl World {
         req.signature = harmony_server::chat::b64u(&key.sign(&tbs).to_bytes());
     }
 
-    pub async fn send_envelope(&self, u: &User, channel_id: &str, req: &EnvelopeRequest) -> (StatusCode, Value) {
-        self.post(u, &format!("/channels/{channel_id}/messages"), serde_json::to_value(req).unwrap()).await
+    pub async fn send_envelope(
+        &self,
+        u: &User,
+        channel_id: &str,
+        req: &EnvelopeRequest,
+    ) -> (StatusCode, Value) {
+        self.post(
+            u,
+            &format!("/channels/{channel_id}/messages"),
+            serde_json::to_value(req).unwrap(),
+        )
+        .await
     }
 
     /// Adds a device to the roster of a group directly (tests that are not about MLS).

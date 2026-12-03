@@ -109,6 +109,7 @@ pub struct ChannelRow {
     pub overwrites: Json<Vec<Overwrite>>,
     pub inherit_overwrites: bool,
     pub group_id: Option<String>,
+    #[allow(dead_code)]
     pub scope_id: Option<String>,
     pub last_message_id: Option<String>,
     pub owner: Option<String>,
@@ -139,6 +140,9 @@ impl ChannelRow {
     /// Whether the channel can hold messages (not a category, not voice).
     #[must_use]
     pub fn is_text(&self) -> bool {
-        matches!(self.kind.as_str(), "text" | "announcement" | "dm" | "group_dm")
+        matches!(
+            self.kind.as_str(),
+            "text" | "announcement" | "dm" | "group_dm"
+        )
     }
 }

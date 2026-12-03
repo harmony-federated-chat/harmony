@@ -37,7 +37,9 @@ impl ChatHandle {
         self.state.touch_device(&caller).await?;
         self.state.connect(fid, session).await?;
         let ready = self.ready(&caller).await?;
-        self.state.publish_session(fid, session, "ready", ready).await;
+        self.state
+            .publish_session(fid, session, "ready", ready)
+            .await;
         mls::forward_waiting(&self.state, fid, session).await?;
         scope::reconcile_actor(&self.state, fid).await
     }
@@ -93,11 +95,12 @@ impl ChatHandle {
     /// The database error.
     pub async fn ready(&self, caller: &Caller) -> ChatResult<Value> {
         let state = &self.state;
-        let ids: Vec<String> =
-            sqlx::query_scalar("SELECT community_id FROM chat_members WHERE fid = $1 ORDER BY community_id")
-                .bind(&caller.fid)
-                .fetch_all(state.pool())
-                .await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT community_id FROM chat_members WHERE fid = $1 ORDER BY community_id",
+        )
+        .bind(&caller.fid)
+        .fetch_all(state.pool())
+        .await?;
         let mut communities = Vec::new();
         let mut presences = Vec::new();
         for id in ids {
@@ -112,11 +115,12 @@ impl ChatHandle {
                 }
             }
         }
-        let dm_ids: Vec<String> =
-            sqlx::query_scalar("SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id")
-                .bind(&caller.fid)
-                .fetch_all(state.pool())
-                .await?;
+        let dm_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id",
+        )
+        .bind(&caller.fid)
+        .fetch_all(state.pool())
+        .await?;
         let mut dms = Vec::new();
         for id in dm_ids {
             if let Some(channel) = access::channel(state.pool(), &id).await? {

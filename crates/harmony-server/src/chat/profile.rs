@@ -62,7 +62,10 @@ fn is_local(state: &ChatState, fid: &str) -> bool {
         .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&state.config().domain))
 }
 
-async fn profile(State(state): State<ChatState>, Path(fid): Path<String>) -> ChatResult<Json<Value>> {
+async fn profile(
+    State(state): State<ChatState>,
+    Path(fid): Path<String>,
+) -> ChatResult<Json<Value>> {
     let fid = util::fid("fid", &fid).map_err(|_| ChatError::not_found())?;
     if !is_local(&state, &fid) {
         return Err(ChatError::not_found());
@@ -92,10 +95,11 @@ async fn update_profile(
     }
     if let Some(a) = &body.avatar {
         if let Some(id) = a {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                .bind(id)
-                .fetch_one(state.pool())
-                .await?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(state.pool())
+                    .await?;
             if !exists {
                 return Err(ChatError::validation("avatar", "unknown image"));
             }
@@ -131,7 +135,9 @@ pub(crate) async fn space_values(state: &ChatState, fid: &str) -> ChatResult<Vec
 
 async fn spaces(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
     caller.own()?;
-    Ok(Json(json!({ "items": space_values(&state, &caller.fid).await? })))
+    Ok(Json(
+        json!({ "items": space_values(&state, &caller.fid).await? }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -152,18 +158,23 @@ async fn put_space(
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
     if body.key != key || body.key != format!("{}/{}", body.host, body.id) {
-        return Err(ChatError::validation("key", "must be <host>/<id> and match the path"));
+        return Err(ChatError::validation(
+            "key",
+            "must be <host>/<id> and match the path",
+        ));
     }
     if !matches!(body.kind.as_str(), "community" | "dm") || !super::ids::is_ulid(&body.id) {
-        return Err(ChatError::validation("kind", "kind must be community or dm, id a ULID"));
+        return Err(ChatError::validation(
+            "kind",
+            "kind must be community or dm, id a ULID",
+        ));
     }
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chat_spaces WHERE fid = $1 AND key <> $2",
-    )
-    .bind(&caller.fid)
-    .bind(&key)
-    .fetch_one(state.pool())
-    .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_spaces WHERE fid = $1 AND key <> $2")
+            .bind(&caller.fid)
+            .bind(&key)
+            .fetch_one(state.pool())
+            .await?;
     if count >= MAX_SPACES {
         return Err(ChatError::limit("spaces"));
     }
@@ -181,9 +192,16 @@ async fn put_space(
     .await?;
     let items = space_values(&state, &caller.fid).await?;
     state
-        .publish(std::slice::from_ref(&caller.fid), "spaces.update", json!({ "items": items }))
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "spaces.update",
+            json!({ "items": items }),
+        )
         .await;
-    let space = items.into_iter().find(|s| s["key"] == key).unwrap_or(Value::Null);
+    let space = items
+        .into_iter()
+        .find(|s| s["key"] == key)
+        .unwrap_or(Value::Null);
     Ok(Json(space))
 }
 
@@ -200,7 +218,11 @@ async fn delete_space(
         .await?;
     let items = space_values(&state, &caller.fid).await?;
     state
-        .publish(std::slice::from_ref(&caller.fid), "spaces.update", json!({ "items": items }))
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "spaces.update",
+            json!({ "items": items }),
+        )
         .await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -212,7 +234,9 @@ async fn blocks(State(state): State<ChatState>, caller: Caller) -> ChatResult<Js
             .bind(&caller.fid)
             .fetch_all(state.pool())
             .await?;
-    Ok(Json(json!({ "items": items.iter().map(|f| json!({ "fid": f })).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "items": items.iter().map(|f| json!({ "fid": f })).collect::<Vec<_>>() }),
+    ))
 }
 
 async fn block(
@@ -267,12 +291,21 @@ async fn upload_image(
     body: Bytes,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     if body.len() > MAX_IMAGE_BYTES {
-        return Err(ChatError::new(ChatCode::PayloadTooLarge, "images are limited to 2 MiB"));
+        return Err(ChatError::new(
+            ChatCode::PayloadTooLarge,
+            "images are limited to 2 MiB",
+        ));
     }
-    let declared = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-    let actual = sniff(&body).ok_or_else(|| ChatError::validation("body", "not a PNG, JPEG or WebP image"))?;
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let actual = sniff(&body)
+        .ok_or_else(|| ChatError::validation("body", "not a PNG, JPEG or WebP image"))?;
     if declared != Some(actual) {
-        return Err(ChatError::validation("content-type", "does not match the image content"));
+        return Err(ChatError::validation(
+            "content-type",
+            "does not match the image content",
+        ));
     }
     let id = ulid();
     sqlx::query("INSERT INTO chat_images (id, owner, content_type, data, created_at) VALUES ($1, $2, $3, $4, $5)")
@@ -287,11 +320,12 @@ async fn upload_image(
 }
 
 async fn image(State(state): State<ChatState>, Path(id): Path<String>) -> ChatResult<Response> {
-    let row: (String, Vec<u8>) = sqlx::query_as("SELECT content_type, data FROM chat_images WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(state.pool())
-        .await?
-        .ok_or_else(ChatError::not_found)?;
+    let row: (String, Vec<u8>) =
+        sqlx::query_as("SELECT content_type, data FROM chat_images WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(state.pool())
+            .await?
+            .ok_or_else(ChatError::not_found)?;
     Response::builder()
         .header(header::CONTENT_TYPE, row.0)
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
@@ -317,7 +351,10 @@ async fn post_inbox(
         return Err(ChatError::not_found());
     }
     if body.kind != "dm" || !super::ids::is_ulid(&body.channel_id) || body.host.is_empty() {
-        return Err(ChatError::validation("kind", "must be a dm item with host and channel_id"));
+        return Err(ChatError::validation(
+            "kind",
+            "must be a dm item with host and channel_id",
+        ));
     }
     state.limiter().check(
         &format!("inbox:{}:{recipient}", caller.fid),
@@ -388,7 +425,11 @@ async fn inbox(
             json!({ "id": id, "from": from, "kind": kind, "host": host, "channel_id": channel_id, "created_at": at })
         })
         .collect();
-    let next = if more { items.last().map(|i| i["id"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["id"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 

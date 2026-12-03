@@ -35,10 +35,15 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/vault", get(show).post(create).delete(destroy))
-        .route("/vault/wrappers/{id}", put(put_wrapper).delete(delete_wrapper))
+        .route(
+            "/vault/wrappers/{id}",
+            put(put_wrapper).delete(delete_wrapper),
+        )
         .route(
             "/vault/records",
-            post(append).get(list).layer(DefaultBodyLimit::max(MAX_PER_REQUEST * MAX_RECORD_BYTES * 2)),
+            post(append).get(list).layer(DefaultBodyLimit::max(
+                MAX_PER_REQUEST * MAX_RECORD_BYTES * 2,
+            )),
         )
 }
 
@@ -59,18 +64,30 @@ struct Wrapper {
 impl Wrapper {
     fn validate(&self) -> ChatResult<()> {
         if !is_ulid(&self.id) {
-            return Err(ChatError::validation("wrappers", "wrapper id must be a ULID"));
+            return Err(ChatError::validation(
+                "wrappers",
+                "wrapper id must be a ULID",
+            ));
         }
         if !matches!(self.kind.as_str(), "prf" | "recovery") {
-            return Err(ChatError::validation("wrappers", "kind must be prf or recovery"));
+            return Err(ChatError::validation(
+                "wrappers",
+                "kind must be prf or recovery",
+            ));
         }
         if self.kind == "prf" && (self.credential_id.is_none() || self.rp_id.is_none()) {
-            return Err(ChatError::validation("wrappers", "prf wrappers need credential_id and rp_id"));
+            return Err(ChatError::validation(
+                "wrappers",
+                "prf wrappers need credential_id and rp_id",
+            ));
         }
         if unb64u(&self.nonce).is_none_or(|n| n.len() != 24)
             || unb64u(&self.wrapped_key).is_none_or(|k| k.is_empty() || k.len() > 1024)
         {
-            return Err(ChatError::validation("wrappers", "nonce must be 24 bytes and wrapped_key b64u"));
+            return Err(ChatError::validation(
+                "wrappers",
+                "nonce must be 24 bytes and wrapped_key b64u",
+            ));
         }
         Ok(())
     }
@@ -102,10 +119,12 @@ async fn wrappers(state: &ChatState, fid: &str) -> ChatResult<Vec<Value>> {
 }
 
 async fn record_count(state: &ChatState, fid: &str) -> ChatResult<i64> {
-    Ok(sqlx::query_scalar("SELECT count(*) FROM chat_vault_records WHERE fid = $1")
-        .bind(fid)
-        .fetch_one(state.pool())
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM chat_vault_records WHERE fid = $1")
+            .bind(fid)
+            .fetch_one(state.pool())
+            .await?,
+    )
 }
 
 async fn show(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
@@ -151,7 +170,10 @@ async fn create(
     .await?
     .rows_affected();
     if inserted == 0 {
-        return Err(ChatError::new(ChatCode::AlreadyExists, "a vault already exists"));
+        return Err(ChatError::new(
+            ChatCode::AlreadyExists,
+            "a vault already exists",
+        ));
     }
     for w in &body.wrappers {
         let mut w = w.clone();
@@ -186,11 +208,12 @@ async fn put_wrapper(
     }
     wrapper.validate()?;
     wrapper.created_at.get_or_insert_with(now_ms);
-    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_vault_wrappers WHERE fid = $1 AND id <> $2")
-        .bind(&caller.fid)
-        .bind(&id)
-        .fetch_one(state.pool())
-        .await?;
+    let existing: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_vault_wrappers WHERE fid = $1 AND id <> $2")
+            .bind(&caller.fid)
+            .bind(&id)
+            .fetch_one(state.pool())
+            .await?;
     if existing >= 20 {
         return Err(ChatError::limit("vault wrappers"));
     }
@@ -251,20 +274,30 @@ async fn append(
     caller.own()?;
     vault_id(&state, &caller.fid).await?;
     if body.records.is_empty() || body.records.len() > MAX_PER_REQUEST {
-        return Err(ChatError::validation("records", "1 to 50 records per request"));
+        return Err(ChatError::validation(
+            "records",
+            "1 to 50 records per request",
+        ));
     }
     for r in &body.records {
         let ok = is_ulid(&r.id)
             && unb64u(&r.nonce).is_some_and(|n| n.len() == 24)
             && unb64u(&r.ciphertext).is_some_and(|c| !c.is_empty());
         if !ok {
-            return Err(ChatError::validation("records", "id must be a ULID, nonce 24 bytes, ciphertext b64u"));
+            return Err(ChatError::validation(
+                "records",
+                "id must be a ULID, nonce 24 bytes, ciphertext b64u",
+            ));
         }
         if r.ciphertext.len() > MAX_RECORD_BYTES * 4 / 3 + 4 {
-            return Err(ChatError::new(ChatCode::PayloadTooLarge, "record too large"));
+            return Err(ChatError::new(
+                ChatCode::PayloadTooLarge,
+                "record too large",
+            ));
         }
     }
-    if record_count(&state, &caller.fid).await? + i64::try_from(body.records.len()).unwrap_or(i64::MAX)
+    if record_count(&state, &caller.fid).await?
+        + i64::try_from(body.records.len()).unwrap_or(i64::MAX)
         > MAX_RECORDS
     {
         return Err(ChatError::limit("vault records"));
@@ -310,7 +343,11 @@ async fn list(
         .take(usize::try_from(limit).unwrap_or(100))
         .map(|(id, nonce, ct)| json!({ "id": id, "nonce": nonce, "ciphertext": ct }))
         .collect();
-    let next = if more { items.last().map(|i| i["id"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["id"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -321,5 +358,9 @@ async fn destroy(State(state): State<ChatState>, caller: Caller) -> ChatResult<S
         .execute(state.pool())
         .await?
         .rows_affected();
-    if removed == 0 { Err(ChatError::not_found()) } else { Ok(StatusCode::NO_CONTENT) }
+    if removed == 0 {
+        Err(ChatError::not_found())
+    } else {
+        Ok(StatusCode::NO_CONTENT)
+    }
 }

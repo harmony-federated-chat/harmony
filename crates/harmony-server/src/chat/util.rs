@@ -11,7 +11,6 @@ use serde::{Deserialize, Deserializer};
 use super::{
     access,
     error::{ChatError, ChatResult},
-    ids::is_ulid,
     model::ChannelRow,
     perms::{self, Overwrite},
     state::ChatState,
@@ -50,7 +49,11 @@ pub fn optional_text(field: &str, value: Option<&str>, max: usize) -> ChatResult
 /// A lower-case channel name with whitespace runs replaced by `-` (spec §2.4).
 pub fn channel_name(value: &str) -> ChatResult<String> {
     let name = text("name", value, 1, 100)?;
-    Ok(name.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase())
+    Ok(name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase())
 }
 
 /// Parses a lower-case FID.
@@ -61,11 +64,6 @@ pub fn fid(field: &str, value: &str) -> ChatResult<String> {
         .map_err(|_| ChatError::validation(field, "not a valid FID"))
 }
 
-/// Parses a ULID path or body parameter. Malformed ids cannot exist, so they are `NOT_FOUND`.
-pub fn ulid_path(value: &str) -> ChatResult<&str> {
-    if is_ulid(value) { Ok(value) } else { Err(ChatError::not_found()) }
-}
-
 /// Parses a `uint64s` permission bitset and rejects reserved bits (spec §2.5.1).
 pub fn bitset(field: &str, value: &str) -> ChatResult<u64> {
     let bits: u64 = value
@@ -74,7 +72,10 @@ pub fn bitset(field: &str, value: &str) -> ChatResult<u64> {
     if perms::is_valid_bitset(bits) {
         Ok(bits)
     } else {
-        Err(ChatError::validation(field, "reserved permission bits are set"))
+        Err(ChatError::validation(
+            field,
+            "reserved permission bits are set",
+        ))
     }
 }
 
@@ -87,20 +88,36 @@ pub fn overwrites(raw: &[Overwrite], role_ids: &BTreeSet<String>) -> ChatResult<
             "role" if role_ids.contains(&o.id) => o.id.clone(),
             "role" => return Err(ChatError::validation("overwrites", "unknown role")),
             "member" => fid("overwrites", &o.id)?,
-            _ => return Err(ChatError::validation("overwrites", "type must be role or member")),
+            _ => {
+                return Err(ChatError::validation(
+                    "overwrites",
+                    "type must be role or member",
+                ));
+            }
         };
         let allow = bitset("overwrites", &o.allow)?;
         let deny = bitset("overwrites", &o.deny)?;
         if (allow | deny) & !perms::CHANNEL_SCOPE != 0 {
-            return Err(ChatError::validation("overwrites", "only channel-scope bits are allowed"));
+            return Err(ChatError::validation(
+                "overwrites",
+                "only channel-scope bits are allowed",
+            ));
         }
         if allow & deny != 0 {
-            return Err(ChatError::validation("overwrites", "allow and deny overlap"));
+            return Err(ChatError::validation(
+                "overwrites",
+                "allow and deny overlap",
+            ));
         }
         if !seen.insert((o.kind.clone(), id.clone())) {
             return Err(ChatError::validation("overwrites", "duplicate overwrite"));
         }
-        out.push(Overwrite { kind: o.kind.clone(), id, allow: allow.to_string(), deny: deny.to_string() });
+        out.push(Overwrite {
+            kind: o.kind.clone(),
+            id,
+            allow: allow.to_string(),
+            deny: deny.to_string(),
+        });
     }
     Ok(out)
 }
@@ -118,7 +135,10 @@ impl Page {
         match self.limit {
             None => Ok(default),
             Some(n) if (1..=max).contains(&n) => Ok(n),
-            Some(_) => Err(ChatError::validation("limit", format!("must be 1 to {max}"))),
+            Some(_) => Err(ChatError::validation(
+                "limit",
+                format!("must be 1 to {max}"),
+            )),
         }
     }
 }
@@ -198,7 +218,12 @@ pub async fn visible_channels(
             continue;
         }
         let overwrites = access::effective_overwrites(state.pool(), &channel).await?;
-        let p = access::channel_permissions(&access.community, access.base, &access.member, &overwrites);
+        let p = access::channel_permissions(
+            &access.community,
+            access.base,
+            &access.member,
+            &overwrites,
+        );
         if perms::is_all(p) || p & perms::VIEW_CHANNEL != 0 {
             if let Some(parent) = &channel.parent_id {
                 parents.insert(parent.clone());

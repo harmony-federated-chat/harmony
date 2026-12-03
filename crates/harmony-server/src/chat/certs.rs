@@ -58,7 +58,10 @@ impl StaticCerts {
         self.keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((fid.to_owned(), session.to_owned(), serial.to_owned()), result);
+            .insert(
+                (fid.to_owned(), session.to_owned(), serial.to_owned()),
+                result,
+            );
     }
 }
 

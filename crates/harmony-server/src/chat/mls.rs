@@ -74,7 +74,11 @@ fn device_json(d: &Device) -> Value {
 }
 
 /// Whether the caller's device is entitled to the group, and whether it is a leaf.
-async fn standing(state: &ChatState, caller: &Caller, group: &GroupRow) -> ChatResult<(bool, bool)> {
+async fn standing(
+    state: &ChatState,
+    caller: &Caller,
+    group: &GroupRow,
+) -> ChatResult<(bool, bool)> {
     let me: Device = (caller.fid.clone(), caller.session.clone());
     if scope::roster(state, &group.group_id).await?.contains(&me) {
         return Ok((true, true));
@@ -84,14 +88,24 @@ async fn standing(state: &ChatState, caller: &Caller, group: &GroupRow) -> ChatR
 }
 
 async fn load_group(state: &ChatState, gid: &str) -> ChatResult<GroupRow> {
-    scope::group(state, gid).await?.ok_or_else(ChatError::not_found)
+    scope::group(state, gid)
+        .await?
+        .ok_or_else(ChatError::not_found)
 }
 
 /// A group the caller's device is entitled to or is a member of; anything else is not found.
-async fn entitled_group(state: &ChatState, caller: &Caller, gid: &str) -> ChatResult<(GroupRow, bool)> {
+async fn entitled_group(
+    state: &ChatState,
+    caller: &Caller,
+    gid: &str,
+) -> ChatResult<(GroupRow, bool)> {
     let group = load_group(state, gid).await?;
     let (entitled, member) = standing(state, caller, &group).await?;
-    if entitled { Ok((group, member)) } else { Err(ChatError::not_found()) }
+    if entitled {
+        Ok((group, member))
+    } else {
+        Err(ChatError::not_found())
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,7 +146,9 @@ async fn list_groups(
     caller: Caller,
     Query(q): Query<GroupsQuery>,
 ) -> ChatResult<Json<Value>> {
-    Ok(Json(json!({ "items": entitled_groups(&state, &caller, q.community_id.as_deref()).await? })))
+    Ok(Json(
+        json!({ "items": entitled_groups(&state, &caller, q.community_id.as_deref()).await? }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -163,12 +179,18 @@ const LEASE_COLS: &str = "kind, group_id, group_kind, community_id, scope_id, ch
     device_fid, device_session, adds, removes, expires_at, used";
 
 /// Loads a lease that the caller's device may still use.
-async fn live_lease(state: &ChatState, caller: &Caller, id: &str, kind: &str) -> ChatResult<LeaseRow> {
-    let lease: Option<LeaseRow> =
-        sqlx::query_as(&format!("SELECT {LEASE_COLS} FROM chat_leases WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(state.pool())
-            .await?;
+async fn live_lease(
+    state: &ChatState,
+    caller: &Caller,
+    id: &str,
+    kind: &str,
+) -> ChatResult<LeaseRow> {
+    let lease: Option<LeaseRow> = sqlx::query_as(&format!(
+        "SELECT {LEASE_COLS} FROM chat_leases WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(state.pool())
+    .await?;
     match lease {
         Some(l)
             if l.kind == kind
@@ -179,7 +201,10 @@ async fn live_lease(state: &ChatState, caller: &Caller, id: &str, kind: &str) ->
         {
             Ok(l)
         }
-        _ => Err(ChatError::new(ChatCode::NotEntitled, "no valid lease for this device")),
+        _ => Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "no valid lease for this device",
+        )),
     }
 }
 
@@ -199,7 +224,10 @@ async fn create_group(
         return Err(ChatError::validation("group_id", "must be 16 bytes (b64u)"));
     }
     if check_blob("group_info", &body.group_info)? > MAX_COMMIT_BYTES {
-        return Err(ChatError::new(ChatCode::PayloadTooLarge, "GroupInfo too large"));
+        return Err(ChatError::new(
+            ChatCode::PayloadTooLarge,
+            "GroupInfo too large",
+        ));
     }
     let lease = live_lease(&state, &caller, &body.lease_id, "group_needed").await?;
     let kind = lease.group_kind.clone().unwrap_or_default();
@@ -215,7 +243,10 @@ async fn create_group(
         .fetch_one(&mut *tx)
         .await?;
         if exists {
-            return Err(ChatError::new(ChatCode::AlreadyExists, "the scope already has a group"));
+            return Err(ChatError::new(
+                ChatCode::AlreadyExists,
+                "the scope already has a group",
+            ));
         }
     }
     sqlx::query(
@@ -276,9 +307,17 @@ async fn create_group(
             } else {
                 None
             };
-            let event = if channel.is_dm() { "dm.update" } else { "channel.update" };
+            let event = if channel.is_dm() {
+                "dm.update"
+            } else {
+                "channel.update"
+            };
             state
-                .publish(&viewers, event, channel.json(state.host(), recipients.as_deref()))
+                .publish(
+                    &viewers,
+                    event,
+                    channel.json(state.host(), recipients.as_deref()),
+                )
                 .await;
         }
     }
@@ -346,17 +385,29 @@ async fn post_commit(
     let group = load_group(&state, &gid).await?;
     let (entitled, member) = standing(&state, &caller, &group).await?;
     if !entitled || group.archived {
-        return Err(ChatError::new(ChatCode::NotEntitled, "this device may not commit to the group"));
+        return Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "this device may not commit to the group",
+        ));
     }
     let size = check_blob("commit", &body.commit)?
         + check_blob("group_info", &body.group_info)?
-        + body.welcome.as_deref().map_or(Ok(0), |w| check_blob("welcome", w))?;
+        + body
+            .welcome
+            .as_deref()
+            .map_or(Ok(0), |w| check_blob("welcome", w))?;
     if size > MAX_COMMIT_BYTES {
-        return Err(ChatError::new(ChatCode::PayloadTooLarge, "commit too large"));
+        return Err(ChatError::new(
+            ChatCode::PayloadTooLarge,
+            "commit too large",
+        ));
     }
     if body.epoch != group.epoch {
-        return Err(ChatError::new(ChatCode::CommitConflict, "the commit is not for the current epoch")
-            .with("current_epoch", group.epoch));
+        return Err(ChatError::new(
+            ChatCode::CommitConflict,
+            "the commit is not for the current epoch",
+        )
+        .with("current_epoch", group.epoch));
     }
     let me: Device = (caller.fid.clone(), caller.session.clone());
     let desired = scope::desired_devices(&state, &group).await?;
@@ -367,24 +418,44 @@ async fn post_commit(
     let mut lease_id = None;
     match body.kind.as_str() {
         "reconcile" => {
-            let id = body.lease_id.clone().ok_or_else(|| ChatError::validation("lease_id", "is required"))?;
+            let id = body
+                .lease_id
+                .clone()
+                .ok_or_else(|| ChatError::validation("lease_id", "is required"))?;
             let lease = live_lease(&state, &caller, &id, "reconcile").await?;
             if lease.group_id.as_deref() != Some(gid.as_str()) {
-                return Err(ChatError::new(ChatCode::NotEntitled, "the lease is for another group"));
+                return Err(ChatError::new(
+                    ChatCode::NotEntitled,
+                    "the lease is for another group",
+                ));
             }
             if !member {
                 return Err(invalid("the committer is not a member of the group"));
             }
             let lease_set = |list: &[Value]| -> BTreeSet<Device> {
                 list.iter()
-                    .filter_map(|v| Some((v.get("fid")?.as_str()?.to_owned(), v.get("session_id")?.as_str()?.to_owned())))
+                    .filter_map(|v| {
+                        Some((
+                            v.get("fid")?.as_str()?.to_owned(),
+                            v.get("session_id")?.as_str()?.to_owned(),
+                        ))
+                    })
                     .collect()
             };
-            if !added.is_subset(&lease_set(&lease.adds.0)) || !removed.is_subset(&lease_set(&lease.removes.0)) {
-                return Err(invalid("the commit changes members the lease does not list"));
+            if !added.is_subset(&lease_set(&lease.adds.0))
+                || !removed.is_subset(&lease_set(&lease.removes.0))
+            {
+                return Err(invalid(
+                    "the commit changes members the lease does not list",
+                ));
             }
-            if added.iter().any(|d| !desired.contains(d) || before.contains(d)) {
-                return Err(invalid("an added device is not entitled or already a member"));
+            if added
+                .iter()
+                .any(|d| !desired.contains(d) || before.contains(d))
+            {
+                return Err(invalid(
+                    "an added device is not entitled or already a member",
+                ));
             }
             lease_id = Some(id);
         }
@@ -393,7 +464,10 @@ async fn post_commit(
                 return Err(invalid("the device is already a member; use resync"));
             }
             if !desired.contains(&me) {
-                return Err(ChatError::new(ChatCode::NotEntitled, "this device is not entitled"));
+                return Err(ChatError::new(
+                    ChatCode::NotEntitled,
+                    "this device is not entitled",
+                ));
             }
             if added != BTreeSet::from([me.clone()]) {
                 return Err(invalid("an external commit adds exactly the committer"));
@@ -413,10 +487,16 @@ async fn post_commit(
         _ => return Err(ChatError::validation("kind", "unknown commit kind")),
     }
     if body.kind == "reconcile" && added.is_empty() != body.welcome.is_none() {
-        return Err(ChatError::validation("welcome", "required exactly when members are added"));
+        return Err(ChatError::validation(
+            "welcome",
+            "required exactly when members are added",
+        ));
     }
     if body.kind != "reconcile" && body.welcome.is_some() {
-        return Err(ChatError::validation("welcome", "external commits carry no welcome"));
+        return Err(ChatError::validation(
+            "welcome",
+            "external commits carry no welcome",
+        ));
     }
     if added.len() > scope::MAX_ADDS || removed.len() > scope::MAX_REMOVES {
         return Err(ChatError::limit("adds or removes per commit"));
@@ -425,13 +505,17 @@ async fn post_commit(
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
     // First valid commit wins: lock the group and re-check the epoch.
-    let current: i64 = sqlx::query_scalar("SELECT epoch FROM chat_groups WHERE group_id = $1 FOR UPDATE")
-        .bind(&gid)
-        .fetch_one(&mut *tx)
-        .await?;
+    let current: i64 =
+        sqlx::query_scalar("SELECT epoch FROM chat_groups WHERE group_id = $1 FOR UPDATE")
+            .bind(&gid)
+            .fetch_one(&mut *tx)
+            .await?;
     if current != body.epoch {
-        return Err(ChatError::new(ChatCode::CommitConflict, "the commit is not for the current epoch")
-            .with("current_epoch", current));
+        return Err(ChatError::new(
+            ChatCode::CommitConflict,
+            "the commit is not for the current epoch",
+        )
+        .with("current_epoch", current));
     }
     sqlx::query(
         "INSERT INTO chat_commits (group_id, epoch, commit, kind, sender_fid, sender_session, created_at) \
@@ -454,12 +538,14 @@ async fn post_commit(
         .execute(&mut *tx)
         .await?;
     for (fid, session) in &removed {
-        sqlx::query("DELETE FROM chat_group_members WHERE group_id = $1 AND fid = $2 AND session_id = $3")
-            .bind(&gid)
-            .bind(fid)
-            .bind(session)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM chat_group_members WHERE group_id = $1 AND fid = $2 AND session_id = $3",
+        )
+        .bind(&gid)
+        .bind(fid)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
     }
     let mut welcome_ids = Vec::new();
     for (fid, session) in &added {
@@ -504,14 +590,18 @@ async fn post_commit(
         "sender": { "fid": caller.fid, "session_id": caller.session }, "kind": body.kind,
     });
     for (fid, session) in before.union(&after) {
-        state.publish_session(fid, session, "mls.commit", event.clone()).await;
+        state
+            .publish_session(fid, session, "mls.commit", event.clone())
+            .await;
     }
     for ((fid, session), id) in welcome_ids {
         let data = json!({
             "id": id, "group_id": gid, "epoch": new_epoch,
             "welcome": body.welcome,
         });
-        state.publish_session(&fid, &session, "mls.welcome", data).await;
+        state
+            .publish_session(&fid, &session, "mls.welcome", data)
+            .await;
     }
     scope::reconcile_group(&state, &gid).await?;
     Ok(Json(json!({ "epoch": new_epoch })))
@@ -530,7 +620,11 @@ async fn list_commits(
     Query(q): Query<CommitsQuery>,
 ) -> ChatResult<Json<Value>> {
     entitled_group(&state, &caller, &gid).await?;
-    let limit = Page { limit: q.limit, after: None }.limit(100, 100)?;
+    let limit = Page {
+        limit: q.limit,
+        after: None,
+    }
+    .limit(100, 100)?;
     let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
         "SELECT epoch, commit, sender_fid, sender_session FROM chat_commits \
          WHERE group_id = $1 AND epoch > $2 ORDER BY epoch LIMIT $3",
@@ -548,7 +642,11 @@ async fn list_commits(
             json!({ "epoch": epoch, "commit": commit, "sender": { "fid": fid, "session_id": session } })
         })
         .collect();
-    let next = if more { items.last().map(|i| i["epoch"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["epoch"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -565,10 +663,16 @@ async fn stale_leaves(
 ) -> ChatResult<StatusCode> {
     let (_, member) = entitled_group(&state, &caller, &gid).await?;
     if !member {
-        return Err(ChatError::new(ChatCode::NotEntitled, "only group members can report leaves"));
+        return Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "only group members can report leaves",
+        ));
     }
     if body.leaf_indices.len() > 100 || body.leaf_indices.iter().any(|i| *i < 0) {
-        return Err(ChatError::validation("leaf_indices", "up to 100 non-negative indices"));
+        return Err(ChatError::validation(
+            "leaf_indices",
+            "up to 100 non-negative indices",
+        ));
     }
     // TODO(openmls): verify that the leaf's credential is really invalid (spec §4.4.6) and add it
     // to the next lease's removes. The report is stored for now.
@@ -613,7 +717,11 @@ async fn ack_welcome(
         .execute(state.pool())
         .await?
         .rows_affected();
-    if n == 0 { Err(ChatError::not_found()) } else { Ok(StatusCode::NO_CONTENT) }
+    if n == 0 {
+        Err(ChatError::not_found())
+    } else {
+        Ok(StatusCode::NO_CONTENT)
+    }
 }
 
 #[derive(Deserialize)]
@@ -642,19 +750,34 @@ async fn post_app_message(
     let group = load_group(&state, &gid).await?;
     let (_, member) = standing(&state, &caller, &group).await?;
     if !member {
-        return Err(ChatError::new(ChatCode::NotEntitled, "only group members can send"));
+        return Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "only group members can send",
+        ));
     }
     check_blob("message", &body.message)?;
     if body.recipients.is_empty() || body.recipients.len() > 100 {
-        return Err(ChatError::validation("recipients", "1 to 100 recipient devices are required"));
+        return Err(ChatError::validation(
+            "recipients",
+            "1 to 100 recipient devices are required",
+        ));
     }
     if body.epoch != group.epoch {
-        return Err(ChatError::new(ChatCode::StaleEpoch, "not the current epoch")
-            .with("current_epoch", group.epoch));
+        return Err(
+            ChatError::new(ChatCode::StaleEpoch, "not the current epoch")
+                .with("current_epoch", group.epoch),
+        );
     }
     let roster = scope::roster(&state, &gid).await?;
-    if body.recipients.iter().any(|r| !roster.contains(&r.device())) {
-        return Err(ChatError::validation("recipients", "every recipient must be a device in the group"));
+    if body
+        .recipients
+        .iter()
+        .any(|r| !roster.contains(&r.device()))
+    {
+        return Err(ChatError::validation(
+            "recipients",
+            "every recipient must be a device in the group",
+        ));
     }
     let sent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_app_messages WHERE group_id = $1 AND epoch = $2 \
@@ -683,7 +806,10 @@ async fn post_app_message(
         .await?;
         let device = row.ok_or_else(ChatError::not_found)?;
         if body.recipients.len() != 1 || body.recipients[0].device() != device {
-            return Err(ChatError::validation("recipients", "a history share goes to the requester only"));
+            return Err(ChatError::validation(
+                "recipients",
+                "a history share goes to the requester only",
+            ));
         }
         requester = Some(device);
     }
@@ -691,7 +817,11 @@ async fn post_app_message(
     let now = now_ms();
     let mut delivered = Vec::new();
     for r in &body.recipients {
-        let mid = if delivered.is_empty() { id.clone() } else { ulid() };
+        let mid = if delivered.is_empty() {
+            id.clone()
+        } else {
+            ulid()
+        };
         sqlx::query(
             "INSERT INTO chat_app_messages (id, group_id, epoch, sender_fid, sender_session, rcpt_fid, \
              rcpt_session, message, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -714,7 +844,9 @@ async fn post_app_message(
             "id": mid, "group_id": gid, "epoch": group.epoch,
             "sender": { "fid": caller.fid, "session_id": caller.session }, "message": body.message,
         });
-        state.publish_session(&r.fid, &r.session_id, "mls.app_message", data).await;
+        state
+            .publish_session(&r.fid, &r.session_id, "mls.app_message", data)
+            .await;
     }
     if let (Some(request_id), Some((rfid, rsession))) = (&body.history_request_id, requester) {
         let mut fulfilled = Vec::new();
@@ -780,7 +912,11 @@ async fn app_messages(
             json!({ "id": id, "group_id": g, "epoch": e, "sender": { "fid": f, "session_id": s }, "message": m })
         })
         .collect();
-    let next = if more { items.last().map(|i| i["id"].clone()) } else { None };
+    let next = if more {
+        items.last().map(|i| i["id"].clone())
+    } else {
+        None
+    };
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
@@ -799,7 +935,11 @@ async fn ack_message(
     .execute(state.pool())
     .await?
     .rows_affected();
-    if n == 0 { Err(ChatError::not_found()) } else { Ok(StatusCode::NO_CONTENT) }
+    if n == 0 {
+        Err(ChatError::not_found())
+    } else {
+        Ok(StatusCode::NO_CONTENT)
+    }
 }
 
 #[derive(Deserialize)]
@@ -835,7 +975,13 @@ pub(crate) async fn dispatch_history(
         .into_iter()
         .filter(|(f, s, ..)| &(f.clone(), s.clone()) != requester)
         .map(|(f, s, keeper, joined)| {
-            let rank = if keeper { 0 } else if f == requester.0 { 1 } else { 2 };
+            let rank = if keeper {
+                0
+            } else if f == requester.0 {
+                1
+            } else {
+                2
+            };
             (rank, joined, (f, s))
         })
         .collect();
@@ -846,7 +992,10 @@ pub(crate) async fn dispatch_history(
     });
     let mut sent = 0;
     for (_, _, (fid, session)) in candidates {
-        if state.publish_session(&fid, &session, "history.request", data.clone()).await {
+        if state
+            .publish_session(&fid, &session, "history.request", data.clone())
+            .await
+        {
             sent += 1;
             if sent == 3 {
                 break;
@@ -863,7 +1012,10 @@ async fn history_request(
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     let access = access::channel_access(&state, &caller.fid, &body.channel_id).await?;
     if body.entries.is_empty() || body.entries.len() > MAX_HISTORY_ENTRIES {
-        return Err(ChatError::validation("entries", "1 to 1000 entries are required"));
+        return Err(ChatError::validation(
+            "entries",
+            "1 to 1000 entries are required",
+        ));
     }
     state.limiter().check(
         &format!("history:{}:{}", caller.fid, caller.session),
@@ -874,8 +1026,10 @@ async fn history_request(
     let all = access.has(perms::READ_MESSAGE_HISTORY);
     let (mut accepted, mut denied) = (Vec::new(), Vec::new());
     for e in &body.entries {
-        let allowed = all || access.channel.is_dm() || {
-            sqlx::query_scalar::<_, bool>(
+        let allowed = all
+            || access.channel.is_dm()
+            || {
+                sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM chat_messages WHERE channel_id = $1 AND group_id = $2 \
                  AND epoch = $3 AND created_at >= $4)",
             )
@@ -885,9 +1039,13 @@ async fn history_request(
             .bind(floor)
             .fetch_one(state.pool())
             .await?
-        };
+            };
         let entry = json!({ "group_id": e.group_id, "epoch": e.epoch });
-        if allowed { accepted.push(entry) } else { denied.push(entry) }
+        if allowed {
+            accepted.push(entry);
+        } else {
+            denied.push(entry);
+        }
     }
     let id = ulid();
     let now = now_ms();
@@ -949,13 +1107,17 @@ pub(crate) async fn forward_waiting(state: &ChatState, fid: &str, session: &str)
         .bind(&id)
         .fetch_all(state.pool())
         .await?;
-        let entries: Vec<Value> =
-            entries.iter().map(|(g, e)| json!({ "group_id": g, "epoch": e })).collect();
+        let entries: Vec<Value> = entries
+            .iter()
+            .map(|(g, e)| json!({ "group_id": g, "epoch": e }))
+            .collect();
         let data = json!({
             "request_id": id, "requester": { "fid": rfid, "session_id": rsession },
             "channel_id": channel_id, "group_id": group, "entries": entries,
         });
-        state.publish_session(fid, session, "history.request", data).await;
+        state
+            .publish_session(fid, session, "history.request", data)
+            .await;
     }
     Ok(())
 }
