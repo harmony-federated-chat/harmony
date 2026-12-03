@@ -22,6 +22,7 @@ use super::auth::TokenSource;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::Event;
 use super::http::Api;
+use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner, chat_namespace};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
@@ -40,6 +41,8 @@ pub struct ChatClientConfig {
     pub host: String,
     /// The gateway URL; derived from `server_url` when `None`.
     pub gateway_url: Option<String>,
+    /// Server URLs of other hosts by domain, for those that are not `https://<domain>`.
+    pub server_urls: std::collections::HashMap<String, String>,
 }
 
 impl ChatClientConfig {
@@ -55,15 +58,19 @@ impl ChatClientConfig {
             server_url: server_url.trim_end_matches('/').to_owned(),
             host: url.host_str().unwrap_or_default().to_owned(),
             gateway_url: None,
+            server_urls: std::collections::HashMap::new(),
         })
     }
 
     fn gateway(&self) -> String {
-        self.gateway_url.clone().unwrap_or_else(|| {
-            let base = self.server_url.replacen("http", "ws", 1);
-            format!("{base}/.p2/core/v1/gateway")
-        })
+        self.gateway_url.clone().unwrap_or_else(|| gateway_url(&self.server_url))
     }
+}
+
+/// The gateway URL of a server.
+pub(crate) fn gateway_url(server_url: &str) -> String {
+    let base = server_url.trim_end_matches('/').replacen("http", "ws", 1);
+    format!("{base}/.p2/core/v1/gateway")
 }
 
 /// The stream of [`Event`]s of a [`ChatClient`].
@@ -113,12 +120,14 @@ pub struct MessagePage {
 
 /// The chat client of one device on one server. Cheap to clone.
 pub struct ChatClient<S: ClientStorage> {
+    /// The connection to the home server (the provider).
     inner: Arc<Inner<S>>,
+    registry: Arc<Registry<S>>,
 }
 
 impl<S: ClientStorage> Clone for ChatClient<S> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self { inner: Arc::clone(&self.inner), registry: Arc::clone(&self.registry) }
     }
 }
 
@@ -168,19 +177,51 @@ impl<S: ClientStorage> ChatClient<S> {
         let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
         let mut engine = engine;
         super::inner::top_up_key_packages(&api, &mut engine).await?;
+        let me = engine.device();
         let token = tokens.token().await?;
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
         gateway_config.services = vec![super::SERVICE.to_owned()];
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner::new(api, config.host, engine, resolver, tx, gateway));
-        tokio::spawn(Arc::clone(&inner).run(gateway_events));
-        Ok((Self { inner }, ChatEvents { rx }))
+        let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        let registry = Registry::new(
+            config.host,
+            tokens,
+            config.server_urls,
+            Arc::new(tokio::sync::Mutex::new(engine)),
+            me,
+            resolver,
+            tx,
+            http,
+        );
+        let inner = registry.add_home(api, gateway, gateway_events);
+        Ok((Self { inner, registry }, ChatEvents { rx }))
+    }
+
+    /// Connects to another host: opens a gateway connection and, for a host that is not the
+    /// home server, obtains an FSAT by key trial (core §6.8). Communities and DMs of that
+    /// host are used with their IDs as before; the client routes by ID. Called automatically
+    /// by [`ChatClient::accept_invite_on`].
+    ///
+    /// # Errors
+    ///
+    /// If the key trial fails or the server is unreachable.
+    pub async fn connect_host(&self, domain: &str) -> ChatResult<()> {
+        self.registry.host(domain).await?;
+        Ok(())
+    }
+
+    /// The connection that serves object \`id\` (community, channel, DM): the host it was
+    /// seen on, else the home server.
+    fn on(&self, id: &str) -> Arc<Inner<S>> {
+        self.registry.for_id(id).unwrap_or_else(|| Arc::clone(&self.inner))
     }
 
     /// Disconnects and stops the client; the event stream ends.
     pub fn close(&self) {
-        self.inner.gateway.close();
+        for host in self.registry.all() {
+            host.gateway.close();
+        }
     }
 
     /// This device: actor and session.
@@ -251,9 +292,10 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn get_community(&self, id: &str) -> ChatResult<CommunityView> {
+        let host = self.on(id);
         let view: CommunityView =
-            self.inner.api.typed(Method::GET, &format!("/communities/{id}"), &[], None).await?;
-        self.inner.remember_view(&view);
+            host.api.typed(Method::GET, &format!("/communities/{id}"), &[], None).await?;
+        host.remember_view(&view);
         Ok(view)
     }
 
@@ -268,6 +310,7 @@ impl<S: ClientStorage> ChatClient<S> {
         name: Option<&str>,
         description: Option<&str>,
     ) -> ChatResult<Community> {
+        let host = self.on(id);
         let mut body = json!({});
         if let Some(n) = name {
             body["name"] = json!(n);
@@ -275,7 +318,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(d) = description {
             body["description"] = json!(d);
         }
-        self.inner.api.typed(Method::PATCH, &format!("/communities/{id}"), &[], Some(&body)).await
+        host.api.typed(Method::PATCH, &format!("/communities/{id}"), &[], Some(&body)).await
     }
 
     /// Deletes a community (owner only).
@@ -284,7 +327,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn delete_community(&self, id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/communities/{id}"), &[], None).await?;
+        let host = self.on(id);
+        host.api.call(Method::DELETE, &format!("/communities/{id}"), &[], None).await?;
         Ok(())
     }
 
@@ -294,7 +338,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn transfer_ownership(&self, id: &str, fid: &str) -> ChatResult<Community> {
-        self.inner
+        let host = self.on(id);
+        host
             .api
             .typed(Method::POST, &format!("/communities/{id}/owner"), &[], Some(&json!({ "fid": fid })))
             .await
@@ -308,6 +353,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_members(&self, community_id: &str, after: Option<&str>, limit: Option<u32>) -> ChatResult<Paged<Member>> {
+        let host = self.on(community_id);
         let mut query = Vec::new();
         if let Some(a) = after {
             query.push(("after", a.to_owned()));
@@ -315,7 +361,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(l) = limit {
             query.push(("limit", l.to_string()));
         }
-        self.inner.api.typed(Method::GET, &format!("/communities/{community_id}/members"), &query, None).await
+        host.api.typed(Method::GET, &format!("/communities/{community_id}/members"), &query, None).await
     }
 
     /// One member.
@@ -324,7 +370,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn get_member(&self, community_id: &str, fid: &str) -> ChatResult<Member> {
-        self.inner.api.typed(Method::GET, &format!("/communities/{community_id}/members/{fid}"), &[], None).await
+        let host = self.on(community_id);
+        host.api.typed(Method::GET, &format!("/communities/{community_id}/members/{fid}"), &[], None).await
     }
 
     /// Changes a member's roles and/or nickname (`Some(None)` clears the nickname).
@@ -339,6 +386,7 @@ impl<S: ClientStorage> ChatClient<S> {
         nick: Option<Option<&str>>,
         roles: Option<&[String]>,
     ) -> ChatResult<Member> {
+        let host = self.on(community_id);
         let mut body = json!({});
         if let Some(n) = nick {
             body["nick"] = json!(n);
@@ -346,7 +394,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(r) = roles {
             body["roles"] = json!(r);
         }
-        self.inner.api.typed(Method::PATCH, &format!("/communities/{community_id}/members/{fid}"), &[], Some(&body)).await
+        host.api.typed(Method::PATCH, &format!("/communities/{community_id}/members/{fid}"), &[], Some(&body)).await
     }
 
     /// Kicks a member.
@@ -355,7 +403,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn kick_member(&self, community_id: &str, fid: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/communities/{community_id}/members/{fid}"), &[], None).await?;
+        let host = self.on(community_id);
+        host.api.call(Method::DELETE, &format!("/communities/{community_id}/members/{fid}"), &[], None).await?;
         Ok(())
     }
 
@@ -365,7 +414,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn leave_community(&self, community_id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/communities/{community_id}/members/@me"), &[], None).await?;
+        let host = self.on(community_id);
+        host.api.call(Method::DELETE, &format!("/communities/{community_id}/members/@me"), &[], None).await?;
         Ok(())
     }
 
@@ -375,7 +425,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_bans(&self, community_id: &str) -> ChatResult<Vec<Ban>> {
-        let page: Paged<Ban> = self.inner.api.typed(Method::GET, &format!("/communities/{community_id}/bans"), &[], None).await?;
+        let host = self.on(community_id);
+        let page: Paged<Ban> = host.api.typed(Method::GET, &format!("/communities/{community_id}/bans"), &[], None).await?;
         Ok(page.items)
     }
 
@@ -385,7 +436,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn ban_member(&self, community_id: &str, fid: &str, reason: Option<&str>) -> ChatResult<Ban> {
-        self.inner
+        let host = self.on(community_id);
+        host
             .api
             .typed(Method::PUT, &format!("/communities/{community_id}/bans/{fid}"), &[], Some(&json!({ "reason": reason })))
             .await
@@ -397,7 +449,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn unban_member(&self, community_id: &str, fid: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/communities/{community_id}/bans/{fid}"), &[], None).await?;
+        let host = self.on(community_id);
+        host.api.call(Method::DELETE, &format!("/communities/{community_id}/bans/{fid}"), &[], None).await?;
         Ok(())
     }
 
@@ -409,12 +462,12 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn create_channel(&self, community_id: &str, channel: &NewChannel) -> ChatResult<Channel> {
-        let c: Channel = self
-            .inner
+        let host = self.on(community_id);
+        let c: Channel = host
             .api
             .typed(Method::POST, &format!("/communities/{community_id}/channels"), &[], Some(&json_of(channel)?))
             .await?;
-        self.inner.remember(&c);
+        host.remember(&c);
         Ok(c)
     }
 
@@ -425,8 +478,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn update_channel(&self, channel_id: &str, patch: &Value) -> ChatResult<Channel> {
-        let c: Channel = self.inner.api.typed(Method::PATCH, &format!("/channels/{channel_id}"), &[], Some(patch)).await?;
-        self.inner.remember(&c);
+        let host = self.on(channel_id);
+        let c: Channel = host.api.typed(Method::PATCH, &format!("/channels/{channel_id}"), &[], Some(patch)).await?;
+        host.remember(&c);
         Ok(c)
     }
 
@@ -436,7 +490,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn delete_channel(&self, channel_id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/channels/{channel_id}"), &[], None).await?;
+        let host = self.on(channel_id);
+        host.api.call(Method::DELETE, &format!("/channels/{channel_id}"), &[], None).await?;
         Ok(())
     }
 
@@ -446,7 +501,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_roles(&self, community_id: &str) -> ChatResult<Vec<Role>> {
-        let page: Paged<Role> = self.inner.api.typed(Method::GET, &format!("/communities/{community_id}/roles"), &[], None).await?;
+        let host = self.on(community_id);
+        let page: Paged<Role> = host.api.typed(Method::GET, &format!("/communities/{community_id}/roles"), &[], None).await?;
         Ok(page.items)
     }
 
@@ -456,7 +512,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn create_role(&self, community_id: &str, role: &NewRole) -> ChatResult<Role> {
-        self.inner
+        let host = self.on(community_id);
+        host
             .api
             .typed(Method::POST, &format!("/communities/{community_id}/roles"), &[], Some(&json_of(role)?))
             .await
@@ -468,7 +525,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn update_role(&self, role_id: &str, patch: &Value) -> ChatResult<Role> {
-        self.inner.api.typed(Method::PATCH, &format!("/roles/{role_id}"), &[], Some(patch)).await
+        let host = self.on(role_id);
+        host.api.typed(Method::PATCH, &format!("/roles/{role_id}"), &[], Some(patch)).await
     }
 
     /// Deletes a role.
@@ -477,7 +535,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn delete_role(&self, role_id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/roles/{role_id}"), &[], None).await?;
+        let host = self.on(role_id);
+        host.api.call(Method::DELETE, &format!("/roles/{role_id}"), &[], None).await?;
         Ok(())
     }
 
@@ -489,7 +548,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn create_invite(&self, community_id: &str, invite: &NewInvite) -> ChatResult<Invite> {
-        self.inner
+        let host = self.on(community_id);
+        host
             .api
             .typed(Method::POST, &format!("/communities/{community_id}/invites"), &[], Some(&json_of(invite)?))
             .await
@@ -501,7 +561,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_invites(&self, community_id: &str) -> ChatResult<Vec<Invite>> {
-        let page: Paged<Invite> = self.inner.api.typed(Method::GET, &format!("/communities/{community_id}/invites"), &[], None).await?;
+        let host = self.on(community_id);
+        let page: Paged<Invite> = host.api.typed(Method::GET, &format!("/communities/{community_id}/invites"), &[], None).await?;
         Ok(page.items)
     }
 
@@ -527,6 +588,34 @@ impl<S: ClientStorage> ChatClient<S> {
             .typed(Method::POST, &format!("/invites/{code}/accept"), &[], Some(&json!({})))
             .await?;
         self.get_community(&joined.community.id).await?;
+        Ok(joined)
+    }
+
+    /// What an invite of another host shows before joining.
+    ///
+    /// # Errors
+    ///
+    /// If the host cannot be reached, \`INVITE_INVALID\` or \`NOT_FOUND\`.
+    pub async fn preview_invite_on(&self, domain: &str, code: &str) -> ChatResult<InvitePreview> {
+        self.registry.host(domain).await?.api.typed(Method::GET, &format!("/invites/{code}"), &[], None).await
+    }
+
+    /// Joins a community of another host with an invite, connecting to the host first. The
+    /// actor holds an FSAT there; the host adds this device to the encryption groups through
+    /// the usual leases.
+    ///
+    /// # Errors
+    ///
+    /// If the host cannot be reached or refuses the invite.
+    pub async fn accept_invite_on(&self, domain: &str, code: &str) -> ChatResult<JoinedCommunity> {
+        let host = self.registry.host(domain).await?;
+        let joined: JoinedCommunity = host
+            .api
+            .typed(Method::POST, &format!("/invites/{code}/accept"), &[], Some(&json!({})))
+            .await?;
+        let view: CommunityView =
+            host.api.typed(Method::GET, &format!("/communities/{}", joined.community.id), &[], None).await?;
+        host.remember_view(&view);
         Ok(joined)
     }
 
@@ -578,7 +667,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn add_dm_recipient(&self, channel_id: &str, fid: &str) -> ChatResult<Channel> {
-        self.inner.api.typed(Method::PUT, &format!("/dms/{channel_id}/recipients/{fid}"), &[], None).await
+        let host = self.on(channel_id);
+        host.api.typed(Method::PUT, &format!("/dms/{channel_id}/recipients/{fid}"), &[], None).await
     }
 
     /// Removes a participant from a group DM, or leaves it (own FID).
@@ -587,7 +677,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn remove_dm_recipient(&self, channel_id: &str, fid: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/dms/{channel_id}/recipients/{fid}"), &[], None).await?;
+        let host = self.on(channel_id);
+        host.api.call(Method::DELETE, &format!("/dms/{channel_id}/recipients/{fid}"), &[], None).await?;
         Ok(())
     }
 
@@ -631,6 +722,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_messages(&self, channel_id: &str, query: &MessageQuery) -> ChatResult<MessagePage> {
+        let host = self.on(channel_id);
         let mut q = Vec::new();
         for (k, v) in [("before", &query.before), ("after", &query.after), ("around", &query.around)] {
             if let Some(v) = v {
@@ -640,10 +732,10 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(l) = query.limit {
             q.push(("limit", l.to_string()));
         }
-        let page = self.inner.api.call(Method::GET, &format!("/channels/{channel_id}/messages"), &q, None).await?;
+        let page = host.api.call(Method::GET, &format!("/channels/{channel_id}/messages"), &q, None).await?;
         let mut items = Vec::new();
         for raw in page["items"].as_array().into_iter().flatten() {
-            items.push(self.inner.readable_message(raw).await?);
+            items.push(host.readable_message(raw).await?);
         }
         Ok(MessagePage {
             items,
@@ -658,8 +750,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn get_message(&self, channel_id: &str, message_id: &str) -> ChatResult<Message> {
-        let raw = self.inner.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
-        self.inner.readable_message(&raw).await
+        let host = self.on(channel_id);
+        let raw = host.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
+        host.readable_message(&raw).await
     }
 
     /// Decrypts a raw envelope with this device's keys.
@@ -676,11 +769,12 @@ impl<S: ClientStorage> ChatClient<S> {
         path: &str,
         mut build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
     ) -> ChatResult<Value> {
+        let host = self.on(channel_id);
         let mut client_ref: Option<B64> = None;
         for _ in 0..12 {
-            let gid = self.inner.channel_group(channel_id).await?;
+            let gid = host.channel_group(channel_id).await?;
             let built = {
-                let mut engine = self.inner.engine.lock().await;
+                let mut engine = host.engine.lock().await;
                 let r = build(&mut engine, &gid, client_ref.as_ref());
                 let _ = engine.storage().persist();
                 r
@@ -696,7 +790,7 @@ impl<S: ClientStorage> ChatClient<S> {
             };
             client_ref = Some(envelope.client_ref.clone());
             let body = serde_json::to_value(&envelope).map_err(|e| ChatError::protocol(e.to_string()))?;
-            match self.inner.api.call(method.clone(), path, &[], Some(&body)).await {
+            match host.api.call(method.clone(), path, &[], Some(&body)).await {
                 Ok(v) => return Ok(v),
                 Err(ChatError::Api { code, details, .. })
                     if matches!(
@@ -708,9 +802,9 @@ impl<S: ClientStorage> ChatClient<S> {
                     ) =>
                 {
                     if let Some(g) = details["group_id"].as_str() {
-                        self.inner.set_group(channel_id, g);
+                        host.set_group(channel_id, g);
                     }
-                    self.inner.catch_up(&envelope.group_id).await?;
+                    host.catch_up(&envelope.group_id).await?;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 Err(e) => return Err(e),
@@ -725,6 +819,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On API or encryption errors.
     pub async fn send_message(&self, channel_id: &str, draft: &MessageDraft) -> ChatResult<Message> {
+        let host = self.on(channel_id);
         let body = json!({
             "text": draft.text, "format": "markdown", "reply_to": draft.reply_to,
             "attachments": draft.attachments, "embeds": [], "silent": draft.silent,
@@ -745,7 +840,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 engine.encrypt(d)
             })
             .await?;
-        self.inner.message_from(&raw).await
+        host.message_from(&raw).await
     }
 
     /// Sends a plain text message.
@@ -792,7 +887,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::DELETE, &format!("/channels/{channel_id}/messages/{message_id}"), &[], None).await?;
+        let host = self.on(channel_id);
+        host.api.call(Method::DELETE, &format!("/channels/{channel_id}/messages/{message_id}"), &[], None).await?;
         Ok(())
     }
 
@@ -802,7 +898,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On API or encryption errors, e.g. when the message's key is missing.
     pub async fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> ChatResult<()> {
-        let raw = self.inner.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
+        let host = self.on(channel_id);
+        let raw = host.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
         let target: Envelope = serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
         self.post_signed(
             channel_id,
@@ -820,10 +917,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On API or encryption errors.
     pub async fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> ChatResult<()> {
-        let raw = self.inner.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
+        let host = self.on(channel_id);
+        let raw = host.api.get(&format!("/channels/{channel_id}/messages/{message_id}")).await?;
         let target: Envelope = serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
-        let tag = self.inner.engine.lock().await.reaction_tag(&target, &Emoji { unicode: emoji.to_owned() })?;
-        self.inner
+        let tag = host.engine.lock().await.reaction_tag(&target, &Emoji { unicode: emoji.to_owned() })?;
+        host
             .api
             .call(
                 Method::DELETE,
@@ -843,9 +941,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On API or encryption errors.
     pub async fn upload_attachment(&self, channel_id: &str, name: &str, mime: &str, data: &[u8]) -> ChatResult<AttachmentRef> {
-        let (file, blob) = self.inner.engine.lock().await.encrypt_attachment(data)?;
-        let slot = self
-            .inner
+        let host = self.on(channel_id);
+        let (file, blob) = host.engine.lock().await.encrypt_attachment(data)?;
+        let slot = host
             .api
             .post(
                 &format!("/channels/{channel_id}/attachments"),
@@ -853,7 +951,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         let id = slot["id"].as_str().ok_or_else(|| ChatError::protocol("attachment id"))?.to_owned();
-        self.inner.api.put_bytes(&format!("/attachments/{id}/content"), blob).await?;
+        host.api.put_bytes(&format!("/attachments/{id}/content"), blob).await?;
         Ok(AttachmentRef {
             id,
             name: name.to_owned(),
@@ -889,16 +987,19 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn typing(&self, channel_id: &str) -> ChatResult<()> {
-        self.inner.api.call(Method::POST, &format!("/channels/{channel_id}/typing"), &[], None).await?;
+        let host = self.on(channel_id);
+        host.api.call(Method::POST, &format!("/channels/{channel_id}/typing"), &[], None).await?;
         Ok(())
     }
 
     fn command(&self, name: &str, data: &Value) {
-        self.inner.gateway.send(GwEnvelope::new(
-            GatewayNamespace::Extension(chat_namespace()),
-            1,
-            Some(json!({ "t": name, "data": data })),
-        ));
+        for host in self.registry.all() {
+            host.gateway.send(GwEnvelope::new(
+                GatewayNamespace::Extension(chat_namespace()),
+                1,
+                Some(json!({ "t": name, "data": data })),
+            ));
+        }
     }
 
     /// Sets this connection's status: `online`, `idle`, `dnd` or `invisible`. Send it again
@@ -918,8 +1019,12 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_read_states(&self) -> ChatResult<Vec<ReadState>> {
-        let page: Paged<ReadState> = self.inner.api.typed(Method::GET, "/me/read-states", &[], None).await?;
-        Ok(page.items)
+        let mut all = Vec::new();
+        for host in self.registry.all() {
+            let page: Paged<ReadState> = host.api.typed(Method::GET, "/me/read-states", &[], None).await?;
+            all.extend(page.items);
+        }
+        Ok(all)
     }
 
     /// Marks a channel read up to a message.
@@ -928,7 +1033,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn mark_read(&self, channel_id: &str, message_id: &str) -> ChatResult<ReadState> {
-        self.inner
+        let host = self.on(channel_id);
+        host
             .api
             .typed(Method::PUT, &format!("/channels/{channel_id}/read"), &[], Some(&json!({ "message_id": message_id })))
             .await

@@ -45,7 +45,11 @@ const GROUP_WAIT: Duration = Duration::from_secs(20);
 pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) api: Api,
     pub(crate) host: String,
-    pub(crate) engine: Mutex<E2eeEngine<S>>,
+    /// One engine per device, shared by the connections to all hosts.
+    pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
+    /// Whether this is the connection to the actor's home server (the provider, §3.1).
+    pub(crate) home: bool,
+    pub(crate) registry: std::sync::Weak<super::hosts::Registry<S>>,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     pub(crate) me: DeviceRef,
     pub(crate) events: mpsc::UnboundedSender<Event>,
@@ -99,16 +103,20 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) fn new(
         api: Api,
         host: String,
-        engine: E2eeEngine<S>,
+        home: bool,
+        engine: Arc<Mutex<E2eeEngine<S>>>,
+        me: DeviceRef,
         resolver: Arc<dyn CertResolver + Send + Sync>,
         events: mpsc::UnboundedSender<Event>,
         gateway: GatewayClient,
+        registry: std::sync::Weak<super::hosts::Registry<S>>,
     ) -> Self {
-        let me = engine.device();
         Self {
             api,
             host,
-            engine: Mutex::new(engine),
+            home,
+            registry,
+            engine,
             resolver,
             me,
             events,
@@ -169,12 +177,27 @@ impl<S: ClientStorage> Inner<S> {
         {
             channel.group_id.clone_from(&known.group_id);
         }
-        channels.insert(channel.id.clone(), channel);
+        channels.insert(channel.id.clone(), channel.clone());
         drop(channels);
+        self.route(&channel.id);
+        if let Some(c) = &channel.community_id {
+            self.route(c);
+        }
         self.group_changed.notify_waiters();
     }
 
+    /// Records that object `id` lives on this host.
+    pub(crate) fn route(&self, id: &str) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.route(id, &self.host);
+        }
+    }
+
     pub(crate) fn remember_view(&self, view: &CommunityView) {
+        self.route(&view.community.id);
+        for r in &view.roles {
+            self.route(&r.id);
+        }
         for c in &view.channels {
             self.remember(c);
         }
@@ -333,7 +356,7 @@ impl<S: ClientStorage> Inner<S> {
                 let gid = b64_of(&data["group_id"])?;
                 self.external_join(&gid, CommitKind::ExternalJoin).await
             }
-            "mls.key_packages_low" => self.ensure_key_packages().await,
+            "mls.key_packages_low" if self.home => self.ensure_key_packages().await,
             "history.request" => self.on_history_request(data).await,
             "history.update" => Ok(()),
             _ => {
@@ -389,7 +412,9 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn sync_mls(&self, groups: &[B64]) -> ChatResult<()> {
-        self.ensure_key_packages().await?;
+        if self.home {
+            self.ensure_key_packages().await?;
+        }
         let welcomes: Value = self.api.get("/mls/welcomes").await?;
         for item in welcomes["items"].as_array().into_iter().flatten() {
             if let Err(err) = self.on_welcome(item).await {
@@ -467,8 +492,15 @@ impl<S: ClientStorage> Inner<S> {
         }
         let mut out = Vec::new();
         for (fid, sessions) in by_fid {
-            let answer = self
-                .api
+            // Key packages live on the provider of the actor, which may be another server.
+            let api = if fid.rsplit('@').next() == Some(self.host.as_str()) {
+                self.api.clone()
+            } else {
+                let domain = fid.rsplit('@').next().unwrap_or_default();
+                let registry = self.registry.upgrade().ok_or(ChatError::Closed)?;
+                registry.host(domain).await?.api.clone()
+            };
+            let answer = api
                 .post(
                     "/mls/key-packages/claim",
                     &json!({ "fid": fid, "session_ids": sessions }),

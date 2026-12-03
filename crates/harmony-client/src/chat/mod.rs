@@ -14,6 +14,7 @@ mod auth;
 mod client;
 mod error;
 mod events;
+mod hosts;
 mod http;
 mod inner;
 mod message;

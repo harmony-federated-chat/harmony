@@ -32,7 +32,7 @@ impl Api {
             return Err(ChatError::protocol("the server URL must be http(s)"));
         }
         Ok(Self {
-            http: reqwest::Client::new(),
+            http: client()?,
             base: format!("{server}{BASE_PATH}"),
             tokens,
         })
@@ -130,4 +130,15 @@ enum Body<'a> {
     None,
     Json(&'a Value),
     Bytes(Vec<u8>),
+}
+
+/// The HTTP client: it trusts `HARMONY_EXTRA_CA_FILE` too (see [`crate::tls`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn client() -> ChatResult<reqwest::Client> {
+    crate::tls::http_client().map_err(ChatError::Transport)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn client() -> ChatResult<reqwest::Client> {
+    Ok(reqwest::Client::new())
 }
