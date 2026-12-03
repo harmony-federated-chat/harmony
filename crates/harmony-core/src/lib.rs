@@ -7,6 +7,7 @@ pub mod canonical_json;
 pub mod certs;
 pub mod dn;
 pub mod fid;
+pub mod gateway;
 pub mod keys;
 pub mod namespace;
 pub mod session_id;
