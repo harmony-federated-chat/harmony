@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Shared state of the chat routes and the seams to the rest of the server.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+use sqlx::PgPool;
+
+use super::{
+    auth::{Caller, ChatAuth},
+    certs::{ChatCerts, UnverifiableCerts},
+    error::{ChatError, ChatResult},
+    events::{ChatEvent, ChatEvents, GatewayChatEvents},
+    ids::now_ms,
+};
+use crate::{AppState, Config, config::ChatConfig, gateway::RejectAll};
+
+/// The pluggable parts of the extension. [`ChatServices::new`] gives a working default:
+/// events go through the gateway hub, and until the real authenticator and certificate store
+/// are plugged in every request is `UNAUTHORIZED` and every signed write `CERT_UNVERIFIABLE`.
+pub struct ChatServices {
+    pub(crate) auth: Arc<dyn ChatAuth>,
+    pub(crate) events: Arc<dyn ChatEvents>,
+    pub(crate) certs: Arc<dyn ChatCerts>,
+    pub(crate) settings: ChatConfig,
+}
+
+impl ChatServices {
+    /// Defaults for `state`.
+    #[must_use]
+    pub fn new(state: &AppState) -> Self {
+        Self {
+            auth: Arc::new(RejectAll),
+            events: Arc::new(GatewayChatEvents(state.gateway.hub().clone())),
+            certs: Arc::new(UnverifiableCerts),
+            settings: state.config.chat.clone(),
+        }
+    }
+
+    /// Replaces the token authentication (HOOK: wire the HSAT/FSAT authenticator here).
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<dyn ChatAuth>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Replaces event delivery.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn ChatEvents>) -> Self {
+        self.events = events;
+        self
+    }
+
+    /// Replaces the certificate lookup (HOOK: wire the ID-Cert store here).
+    #[must_use]
+    pub fn with_certs(mut self, certs: Arc<dyn ChatCerts>) -> Self {
+        self.certs = certs;
+        self
+    }
+
+    /// Replaces the chat settings.
+    #[must_use]
+    pub fn with_settings(mut self, settings: ChatConfig) -> Self {
+        self.settings = settings;
+        self
+    }
+}
+
+/// A sliding-window rate limiter keyed by string (spec §7).
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    /// Records a hit for `key` unless it already had `max` hits within `window`.
+    ///
+    /// # Errors
+    ///
+    /// `RATE_LIMITED` with the seconds until the oldest hit leaves the window.
+    pub fn check(&self, key: &str, max: usize, window: Duration) -> ChatResult<()> {
+        let now = Instant::now();
+        let mut map = self
+            .hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 50_000 {
+            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
+        }
+        let queue = map.entry(key.to_owned()).or_default();
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= max {
+            let wait = queue.front().map_or(1, |t| {
+                (window.saturating_sub(now.duration_since(*t))).as_secs() + 1
+            });
+            return Err(ChatError::rate_limited(wait));
+        }
+        queue.push_back(now);
+        Ok(())
+    }
+}
+
+struct Inner {
+    pool: PgPool,
+    config: Arc<Config>,
+    auth: Arc<dyn ChatAuth>,
+    events: Arc<dyn ChatEvents>,
+    certs: Arc<dyn ChatCerts>,
+    settings: ChatConfig,
+    limiter: RateLimiter,
+    presence: super::presence::PresenceHub,
+}
+
+/// State of every chat handler. Cheap to clone.
+#[derive(Clone)]
+pub struct ChatState {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for ChatState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatState").finish_non_exhaustive()
+    }
+}
+
+impl ChatState {
+    pub(crate) fn new(state: &AppState, services: ChatServices) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                pool: state.pool.clone(),
+                config: Arc::clone(&state.config),
+                auth: services.auth,
+                events: services.events,
+                certs: services.certs,
+                settings: services.settings,
+                limiter: RateLimiter::default(),
+                presence: super::presence::PresenceHub::default(),
+            }),
+        }
+    }
+
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.inner.pool
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    pub(crate) fn settings(&self) -> &ChatConfig {
+        &self.inner.settings
+    }
+
+    pub(crate) fn auth(&self) -> &dyn ChatAuth {
+        &*self.inner.auth
+    }
+
+    pub(crate) fn certs(&self) -> &dyn ChatCerts {
+        &*self.inner.certs
+    }
+
+    pub(crate) fn presence(&self) -> &super::presence::PresenceHub {
+        &self.inner.presence
+    }
+
+    pub(crate) fn limiter(&self) -> &RateLimiter {
+        &self.inner.limiter
+    }
+
+    /// The domain of this server: the `host` of everything it hosts.
+    pub(crate) fn host(&self) -> &str {
+        &self.inner.config.domain
+    }
+
+    /// Delivers `name` with `data` to every device of each actor.
+    pub(crate) async fn publish(&self, fids: &[String], name: &str, data: Value) {
+        if fids.is_empty() {
+            return;
+        }
+        self.inner
+            .events
+            .to_actors(fids, &ChatEvent::new(name, data))
+            .await;
+    }
+
+    /// Delivers an event to one device; false if the gateway does not know it.
+    pub(crate) async fn publish_session(
+        &self,
+        fid: &str,
+        session: &str,
+        name: &str,
+        data: Value,
+    ) -> bool {
+        self.inner
+            .events
+            .to_session(fid, session, &ChatEvent::new(name, data))
+            .await
+    }
+
+    /// Records that a device was seen and refuses retired devices. A new device of a local
+    /// actor is announced to the actor's other devices (`device.add`, spec §6.3.4).
+    pub(crate) async fn touch_device(&self, caller: &Caller) -> ChatResult<()> {
+        let now = now_ms();
+        let (retired, inserted): (bool, bool) = sqlx::query_as(
+            "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
+             VALUES ($1, $2, $3, $3) \
+             ON CONFLICT (fid, session_id) DO UPDATE SET last_seen = EXCLUDED.last_seen \
+             RETURNING retired, (xmax = 0)",
+        )
+        .bind(&caller.fid)
+        .bind(&caller.session)
+        .bind(now)
+        .fetch_one(self.pool())
+        .await?;
+        if retired {
+            return Err(ChatError::unauthorized());
+        }
+        if inserted && caller.local {
+            self.publish(
+                std::slice::from_ref(&caller.fid),
+                "device.add",
+                serde_json::json!({ "session_id": caller.session, "client_hint": null }),
+            )
+            .await;
+        }
+        Ok(())
+    }
+}

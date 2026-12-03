@@ -29,18 +29,28 @@ use crate::{
 /// decompression, and the body limit. The limit sits inside decompression, so
 /// it counts decompressed bytes.
 pub fn apply(router: Router, config: &Config) -> Router {
-    router.layer(DefaultBodyLimit::disable()).layer(
-        ServiceBuilder::new()
-            .layer(middleware::from_fn(telemetry::request_context))
-            .layer(CompressionLayer::new())
-            .layer(middleware::from_fn(problem_for_protocol_errors))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                config.request_timeout,
-            ))
-            .layer(RequestDecompressionLayer::new())
-            .layer(RequestBodyLimitLayer::new(config.max_body_bytes)),
-    )
+    // The extractor-level limit is the configured one; the hard limit below is larger so that
+    // routes that opt out with `DefaultBodyLimit::disable()` (encrypted attachment uploads, up to
+    // the configured attachment size) can take bigger bodies.
+    let hard_limit = config.max_body_bytes.max(
+        usize::try_from(config.chat.max_attachment_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1024),
+    );
+    router
+        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(
+            ServiceBuilder::new()
+                .layer(middleware::from_fn(telemetry::request_context))
+                .layer(CompressionLayer::new())
+                .layer(middleware::from_fn(problem_for_protocol_errors))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    config.request_timeout,
+                ))
+                .layer(RequestDecompressionLayer::new())
+                .layer(RequestBodyLimitLayer::new(hard_limit)),
+        )
 }
 
 /// Turns the bare error responses of axum and the tower layers (404, 405, 408,

@@ -48,7 +48,7 @@ impl AppState {
         let gateway = GatewayState::new(
             config.gateway.clone(),
             Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
-            Arc::new(StaticServices::default()),
+            Arc::new(StaticServices::new([crate::chat::SERVICE])),
         );
         let config = Arc::new(config);
         // HSATs and session records decide who may be issued an ID-Cert.

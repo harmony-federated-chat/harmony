@@ -202,6 +202,29 @@ async fn creates_and_reads_a_user() {
 }
 
 #[tokio::test]
+async fn last_modified_has_whole_second_precision() {
+    // Pocket ID stores timestamps in whole seconds and skips an update when its own timestamp is
+    // before the provider's lastModified. A sub-second lastModified would hide changes made in
+    // the same second the resource was created.
+    let Some(h) = harness().await else { return };
+    let (status, _, user) = h
+        .send(
+            Method::POST,
+            "/Users",
+            Some(user_body(&unique("Sec"), &unique("ext-"))),
+            Some(TOKEN),
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let modified = user["meta"]["lastModified"].as_str().unwrap();
+    assert!(
+        modified.len() == 20 && modified.ends_with('Z') && !modified.contains('.'),
+        "unexpected lastModified {modified}"
+    );
+}
+
+#[tokio::test]
 async fn conflicts_are_uniqueness_errors() {
     let Some(h) = harness().await else { return };
     let name = unique("bob");

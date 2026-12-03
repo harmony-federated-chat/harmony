@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Direct messages and group DMs (spec §5.6). A DM is hosted by the creator's provider.
+
+use std::collections::BTreeSet;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, patch, put},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    access,
+    auth::{Caller, ChatJson},
+    error::{ChatError, ChatResult},
+    ids::{lease_id, now_ms, ulid},
+    model::{CHANNEL_COLS, ChannelRow},
+    scope::{self, LEASE_MS},
+    state::ChatState,
+    util::{self, double_option},
+};
+
+/// Participants of a group DM, including the creator (spec §7).
+pub const MAX_GROUP_DM: usize = 10;
+
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new()
+        .route("/dms", get(list).post(create))
+        .route("/dms/{cid}", patch(update))
+        .route("/dms/{cid}/recipients/{fid}", put(add).delete(remove))
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    recipients: Vec<String>,
+    name: Option<String>,
+}
+
+async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, Vec<String>)> {
+    let recipients = access::dm_recipients(state.pool(), &channel.id).await?;
+    Ok((channel.json(state.host(), Some(&recipients)), recipients))
+}
+
+/// Asks the creating device to make the MLS group of a DM (spec §4.3.5).
+async fn request_dm_group(state: &ChatState, channel_id: &str, caller: &Caller) -> ChatResult<()> {
+    let id = lease_id();
+    let expires_at = now_ms() + LEASE_MS;
+    sqlx::query(
+        "INSERT INTO chat_leases (id, kind, group_kind, channel_id, device_fid, device_session, expires_at) \
+         VALUES ($1, 'group_needed', 'dm', $2, $3, $4, $5)",
+    )
+    .bind(&id)
+    .bind(channel_id)
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .bind(expires_at)
+    .execute(state.pool())
+    .await?;
+    state
+        .publish_session(
+            &caller.fid,
+            &caller.session,
+            "mls.group_needed",
+            json!({
+                "lease_id": id, "kind": "dm", "community_id": null, "scope_id": null,
+                "channel_id": channel_id, "expires_at": expires_at,
+            }),
+        )
+        .await;
+    Ok(())
+}
+
+async fn create(
+    State(state): State<ChatState>,
+    caller: Caller,
+    ChatJson(body): ChatJson<CreateBody>,
+) -> ChatResult<(StatusCode, Json<Value>)> {
+    caller.own()?;
+    let mut others = BTreeSet::new();
+    for r in &body.recipients {
+        let fid = util::fid("recipients", r)?;
+        if fid != caller.fid {
+            others.insert(fid);
+        }
+    }
+    if others.is_empty() {
+        return Err(ChatError::validation(
+            "recipients",
+            "at least one other recipient is required",
+        ));
+    }
+    if others.len() + 1 > MAX_GROUP_DM {
+        return Err(ChatError::limit("group DM participants"));
+    }
+    let name = util::optional_text("name", body.name.as_deref(), 100)?;
+    if others.len() == 1 {
+        let other = others.iter().next().cloned().unwrap_or_default();
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT c.id FROM chat_channels c \
+             JOIN chat_dm_recipients a ON a.channel_id = c.id AND a.fid = $1 \
+             JOIN chat_dm_recipients b ON b.channel_id = c.id AND b.fid = $2 \
+             WHERE c.type = 'dm' LIMIT 1",
+        )
+        .bind(&caller.fid)
+        .bind(&other)
+        .fetch_optional(state.pool())
+        .await?;
+        if let Some(id) = existing {
+            let channel = access::channel(state.pool(), &id)
+                .await?
+                .ok_or_else(ChatError::not_found)?;
+            return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
+        }
+    }
+    let id = ulid();
+    let kind = if others.len() == 1 { "dm" } else { "group_dm" };
+    let mut tx = state.pool().begin().await?;
+    sqlx::query(
+        "INSERT INTO chat_channels (id, type, name, owner, created_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&id)
+    .bind(kind)
+    .bind(if kind == "dm" { None } else { name })
+    .bind(if kind == "dm" {
+        None
+    } else {
+        Some(&caller.fid)
+    })
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
+    for fid in others.iter().chain(std::iter::once(&caller.fid)) {
+        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
+            .bind(&id)
+            .bind(fid)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let channel = access::channel(state.pool(), &id)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let (json, recipients) = dm_json(&state, &channel).await?;
+    state.publish(&recipients, "dm.create", json.clone()).await;
+    request_dm_group(&state, &id, &caller).await?;
+    Ok((StatusCode::CREATED, Json(json)))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    with: Option<String>,
+}
+
+async fn list(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Query(q): Query<ListQuery>,
+) -> ChatResult<Json<Value>> {
+    let with = q
+        .with
+        .as_deref()
+        .map(|w| util::fid("with", w))
+        .transpose()?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id",
+    )
+    .bind(&caller.fid)
+    .fetch_all(state.pool())
+    .await?;
+    let mut items = Vec::new();
+    for id in ids {
+        let Some(channel) = access::channel(state.pool(), &id).await? else {
+            continue;
+        };
+        let (json, recipients) = dm_json(&state, &channel).await?;
+        if with.as_ref().is_none_or(|w| recipients.contains(w)) {
+            items.push(json);
+        }
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct UpdateBody {
+    #[serde(default, deserialize_with = "double_option")]
+    name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    icon: Option<Option<String>>,
+}
+
+/// Loads a group DM the caller takes part in.
+async fn group_dm(state: &ChatState, caller: &Caller, cid: &str) -> ChatResult<ChannelRow> {
+    let access = access::channel_access(state, &caller.fid, cid).await?;
+    if access.channel.kind != "group_dm" {
+        return Err(ChatError::validation(
+            "channel",
+            "only group DMs can be changed",
+        ));
+    }
+    Ok(access.channel)
+}
+
+async fn update(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+    ChatJson(body): ChatJson<UpdateBody>,
+) -> ChatResult<Json<Value>> {
+    let channel = group_dm(&state, &caller, &cid).await?;
+    if channel.owner.as_deref() != Some(caller.fid.as_str()) {
+        return Err(ChatError::missing_permission("GROUP_DM_OWNER"));
+    }
+    let mut name = channel.name.clone();
+    let mut icon = channel.icon.clone();
+    if let Some(n) = &body.name {
+        name = util::optional_text("name", n.as_deref(), 100)?;
+    }
+    if let Some(i) = &body.icon {
+        if let Some(id) = i {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(state.pool())
+                    .await?;
+            if !exists {
+                return Err(ChatError::validation("icon", "unknown image"));
+            }
+        }
+        icon.clone_from(i);
+    }
+    sqlx::query("UPDATE chat_channels SET name = $2, icon = $3 WHERE id = $1")
+        .bind(&cid)
+        .bind(&name)
+        .bind(&icon)
+        .execute(state.pool())
+        .await?;
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let (json, recipients) = dm_json(&state, &channel).await?;
+    state.publish(&recipients, "dm.update", json.clone()).await;
+    Ok(Json(json))
+}
+
+async fn add(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((cid, fid)): Path<(String, String)>,
+) -> ChatResult<Json<Value>> {
+    let channel = group_dm(&state, &caller, &cid).await?;
+    let fid = util::fid("fid", &fid)?;
+    let recipients = access::dm_recipients(state.pool(), &cid).await?;
+    if !recipients.contains(&fid) {
+        if recipients.len() >= MAX_GROUP_DM {
+            return Err(ChatError::limit("group DM participants"));
+        }
+        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
+            .bind(&cid)
+            .bind(&fid)
+            .execute(state.pool())
+            .await?;
+        let (json, all) = dm_json(&state, &channel).await?;
+        state
+            .publish(std::slice::from_ref(&fid), "dm.create", json.clone())
+            .await;
+        let others: Vec<String> = all.into_iter().filter(|f| f != &fid).collect();
+        state.publish(&others, "dm.update", json).await;
+        if let Some(group) = &channel.group_id {
+            scope::reconcile_group(&state, group).await?;
+        }
+    }
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    Ok(Json(dm_json(&state, &channel).await?.0))
+}
+
+async fn remove(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path((cid, fid)): Path<(String, String)>,
+) -> ChatResult<StatusCode> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if access.channel.kind == "dm" {
+        return Err(ChatError::validation(
+            "channel",
+            "a DM cannot be left, only hidden by the client",
+        ));
+    }
+    let owner = access.channel.owner.clone();
+    let is_self = fid == caller.fid;
+    if !is_self && owner.as_deref() != Some(caller.fid.as_str()) {
+        return Err(ChatError::missing_permission("GROUP_DM_OWNER"));
+    }
+    if !access.recipients.contains(&fid) {
+        return Err(ChatError::not_found());
+    }
+    sqlx::query("DELETE FROM chat_dm_recipients WHERE channel_id = $1 AND fid = $2")
+        .bind(&cid)
+        .bind(&fid)
+        .execute(state.pool())
+        .await?;
+    let remaining = access::dm_recipients(state.pool(), &cid).await?;
+    state
+        .publish(
+            std::slice::from_ref(&fid),
+            "dm.remove",
+            json!({ "id": cid, "reason": if is_self { "left" } else { "removed" } }),
+        )
+        .await;
+    if remaining.is_empty() {
+        sqlx::query("DELETE FROM chat_channels WHERE id = $1")
+            .bind(&cid)
+            .execute(state.pool())
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if owner.as_deref() == Some(fid.as_str()) {
+        sqlx::query("UPDATE chat_channels SET owner = $2 WHERE id = $1")
+            .bind(&cid)
+            .bind(&remaining[0])
+            .execute(state.pool())
+            .await?;
+    }
+    let channel: ChannelRow = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"
+    ))
+    .bind(&cid)
+    .fetch_one(state.pool())
+    .await?;
+    let (json, all) = dm_json(&state, &channel).await?;
+    state.publish(&all, "dm.update", json).await;
+    if let Some(group) = &channel.group_id {
+        scope::reconcile_group(&state, group).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
