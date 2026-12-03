@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     access,
-    auth::{Caller, ChatJson, OptionalJson},
+    auth::{Caller, OptionalJson},
     communities::{MAX_COMMUNITIES_PER_ACTOR, full_view},
     error::{ChatCode, ChatError, ChatResult},
     ids::{invite_code, now_ms},
@@ -194,6 +194,9 @@ async fn preview(State(state): State<ChatState>, Path(code): Path<String>) -> Ch
         },
         "inviter": { "fid": invite.inviter, "display_name": display_name },
         "expires_at": invite.expires_at,
+        // HOOK(invite-signup): when true, a client without an account may start signup on this
+        // host from the invite. The signup flow itself is not implemented yet (spec §10.1).
+        "signup_available": state.settings().allow_invite_signups,
     })))
 }
 
@@ -275,6 +278,7 @@ async fn accept(
         .publish(&others, "member.add", access.member.json(&community_id))
         .await;
     scope::reconcile_community(&state, &community_id).await?;
+    announce_joined(&state, &access).await?;
     let channel_id = match &invite.channel_id {
         Some(cid) if access::channel_access(&state, &caller.fid, cid).await.is_ok() => Some(cid.clone()),
         _ => None,
@@ -284,6 +288,30 @@ async fn accept(
         "community": access.community.json(state.host(), count),
         "member": access.member.json(&community_id), "channel_id": channel_id,
     })))
+}
+
+/// Spec §10.1: a "joined" system entry in every text channel the new member can see. Clients
+/// render it from the \`system.joined\` event; it is not stored as a message (the host has no
+/// content keys and cannot make an envelope).
+async fn announce_joined(state: &ChatState, access: &super::access::CommunityAccess) -> ChatResult<()> {
+    let at = now_ms();
+    for channel in util::visible_channels(state, access).await? {
+        if !channel.is_text() {
+            continue;
+        }
+        let viewers = access::channel_viewers(state, &channel).await?;
+        state
+            .publish(
+                &viewers,
+                "system.joined",
+                json!({
+                    "channel_id": channel.id, "community_id": access.community.id,
+                    "fid": access.member.fid, "at": at,
+                }),
+            )
+            .await;
+    }
+    Ok(())
 }
 
 async fn revoke(
@@ -305,6 +333,5 @@ async fn revoke(
         .bind(&code)
         .execute(state.pool())
         .await?;
-    let _ = util::fid; // keep the helper import used when no other helper is needed
     Ok(StatusCode::NO_CONTENT)
 }

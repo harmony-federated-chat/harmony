@@ -17,6 +17,7 @@ pub struct CommunityRow {
     pub icon: Option<String>,
     pub owner: String,
     pub created_at: i64,
+    pub federation_policy: Json<Value>,
 }
 
 impl CommunityRow {
@@ -26,7 +27,7 @@ impl CommunityRow {
         json!({
             "id": self.id, "host": host, "name": self.name, "description": self.description,
             "icon": self.icon, "owner": self.owner, "member_count": member_count,
-            "created_at": self.created_at,
+            "created_at": self.created_at, "federation_policy": self.federation_policy.0,
         })
     }
 }

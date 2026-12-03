@@ -97,6 +97,9 @@ pub struct ChatConfig {
     pub max_members: u32,
     /// Whether only local actors may create communities (spec §5.3).
     pub local_communities_only: bool,
+    /// Whether accepting an invite without an account may start signup on this host (spec
+    /// §10.1). The signup flow itself comes later. Default true.
+    pub allow_invite_signups: bool,
 }
 
 impl Default for ChatConfig {
@@ -106,6 +109,7 @@ impl Default for ChatConfig {
             max_attachment_bytes: 25 * 1024 * 1024,
             max_members: 10_000,
             local_communities_only: false,
+            allow_invite_signups: true,
         }
     }
 }
@@ -167,6 +171,7 @@ struct FileConfig {
     chat_max_attachment_bytes: Option<u64>,
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
+    allow_invite_signups: Option<bool>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -451,7 +456,19 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
                 false
             }
         };
+        let allow_invite_signups = match self.text("HARMONY_ALLOW_INVITE_SIGNUPS", None).as_deref() {
+            None => self.file.allow_invite_signups.unwrap_or(true),
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(other) => {
+                self.problems.push(format!(
+                    "HARMONY_ALLOW_INVITE_SIGNUPS must be true or false, got {other:?}"
+                ));
+                true
+            }
+        };
         ChatConfig {
+            allow_invite_signups,
             storage_dir,
             max_attachment_bytes,
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),

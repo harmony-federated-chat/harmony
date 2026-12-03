@@ -19,7 +19,7 @@ use super::{
 
 pub(crate) async fn community(pool: &PgPool, id: &str) -> ChatResult<Option<CommunityRow>> {
     Ok(sqlx::query_as(
-        "SELECT id, name, description, icon, owner, created_at FROM chat_communities WHERE id = $1",
+        "SELECT id, name, description, icon, owner, created_at, federation_policy FROM chat_communities WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)

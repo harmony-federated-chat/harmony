@@ -176,6 +176,15 @@ struct UpdateBody {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     icon: Option<Option<String>>,
+    federation_policy: Option<FederationPolicy>,
+}
+
+/// Spec §10.1: which servers' actors may join. Stored and returned; enforced with federation.
+#[derive(Deserialize, serde::Serialize)]
+struct FederationPolicy {
+    mode: String,
+    #[serde(default)]
+    domains: Vec<String>,
 }
 
 async fn update(
@@ -197,11 +206,21 @@ async fn update(
         check_icon(&state, icon.as_deref()).await?;
         community.icon.clone_from(icon);
     }
-    sqlx::query("UPDATE chat_communities SET name = $2, description = $3, icon = $4 WHERE id = $1")
+    if let Some(policy) = &body.federation_policy {
+        if !matches!(policy.mode.as_str(), "open" | "blocklist" | "allowlist") || policy.domains.len() > 1000 {
+            return Err(ChatError::validation("federation_policy", "mode must be open, blocklist or allowlist"));
+        }
+        let domains: Vec<String> = policy.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+        community.federation_policy = sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
+    }
+    sqlx::query(
+        "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5 WHERE id = $1",
+    )
         .bind(&id)
         .bind(&community.name)
         .bind(&community.description)
         .bind(&community.icon)
+        .bind(&community.federation_policy)
         .execute(state.pool())
         .await?;
     let count = access::member_count(state.pool(), &id).await?;
