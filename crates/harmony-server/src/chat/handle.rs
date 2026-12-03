@@ -88,6 +88,7 @@ impl ChatHandle {
     /// Runs [`ChatHandle::sweep`] every `period` on a background task until the returned
     /// handle is aborted or the runtime ends. A failed sweep is logged and tried again.
     /// Must run inside a Tokio runtime.
+    #[must_use]
     pub fn spawn_sweeper(&self, period: std::time::Duration) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {

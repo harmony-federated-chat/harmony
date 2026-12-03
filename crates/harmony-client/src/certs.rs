@@ -38,9 +38,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 type Key = (String, String);
 
 enum Entry {
-    Found { certs: SessionCerts, until: Instant },
-    Unknown { since: Instant },
-    Failed { at: Instant },
+    Found {
+        certs: Box<SessionCerts>,
+        until: Instant,
+    },
+    Unknown {
+        since: Instant,
+    },
+    Failed {
+        at: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -52,7 +59,7 @@ struct State {
 struct Shared {
     http: reqwest::Client,
     /// Server URLs by domain, for hosts that are not `https://<domain>`.
-    servers: HashMap<String, String>,
+    servers: Mutex<HashMap<String, String>>,
     state: Mutex<State>,
     updated: Arc<Notify>,
 }
@@ -92,7 +99,7 @@ impl HttpCertResolver {
         Self {
             shared: Arc::new(Shared {
                 http,
-                servers: HashMap::new(),
+                servers: Mutex::new(HashMap::new()),
                 state: Mutex::new(State::default()),
                 updated: Arc::new(Notify::new()),
             }),
@@ -102,15 +109,22 @@ impl HttpCertResolver {
 
     /// Uses `url` for the server of `domain` instead of `https://<domain>`.
     #[must_use]
-    pub fn with_server(mut self, domain: &str, url: &str) -> Self {
-        Arc::get_mut(&mut self.shared)
-            .expect("configured before use")
-            .servers
-            .insert(domain.to_owned(), url.trim_end_matches('/').to_owned());
+    pub fn with_server(self, domain: &str, url: &str) -> Self {
+        self.set_server(domain, url);
         self
     }
 
-    /// Notified after every finished fetch, successful or not.
+    /// Uses `url` for the server of `domain` from now on.
+    pub fn set_server(&self, domain: &str, url: &str) {
+        self.shared
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(domain.to_owned(), url.trim_end_matches('/').to_owned());
+    }
+
+    /// Notified after every finished fetch, successful or not. One waiter is woken, and a
+    /// notification that finds nobody waiting is kept for the next one.
     #[must_use]
     pub fn updated(&self) -> Arc<Notify> {
         Arc::clone(&self.shared.updated)
@@ -123,7 +137,7 @@ impl CertResolver for HttpCertResolver {
         let mut state = lock(&self.shared.state);
         let start = match state.entries.get(&key) {
             Some(Entry::Found { certs, until }) if Instant::now() < *until => {
-                return Lookup::Found(certs.clone());
+                return Lookup::Found((**certs).clone());
             }
             Some(Entry::Unknown { since }) if since.elapsed() < RETRY_AFTER => {
                 return Lookup::NotFound;
@@ -139,7 +153,7 @@ impl CertResolver for HttpCertResolver {
                 let key = (fid.to_string(), session.to_string());
                 let entry = match result {
                     Ok(Some((certs, ttl))) => Entry::Found {
-                        certs,
+                        certs: Box::new(certs),
                         until: Instant::now() + ttl,
                     },
                     Ok(None) => Entry::Unknown {
@@ -154,7 +168,7 @@ impl CertResolver for HttpCertResolver {
                 state.inflight.remove(&key);
                 state.entries.insert(key, entry);
                 drop(state);
-                shared.updated.notify_waiters();
+                shared.updated.notify_one();
             });
         }
         Lookup::Pending
@@ -170,6 +184,8 @@ async fn fetch(
     let domain = fid.domain();
     let base = shared
         .servers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
         .get(domain)
         .cloned()
         .unwrap_or_else(|| format!("https://{domain}"));

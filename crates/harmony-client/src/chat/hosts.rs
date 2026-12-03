@@ -79,7 +79,7 @@ impl TokenSource for FsatSource {
 pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) home_domain: String,
     home_tokens: Arc<dyn TokenSource>,
-    server_urls: HashMap<String, String>,
+    server_urls: StdMutex<HashMap<String, String>>,
     engine: Arc<Mutex<E2eeEngine<S>>>,
     me: DeviceRef,
     resolver: Arc<dyn CertResolver + Send + Sync>,
@@ -105,7 +105,7 @@ impl<S: ClientStorage> Registry<S> {
         Arc::new(Self {
             home_domain,
             home_tokens,
-            server_urls,
+            server_urls: StdMutex::new(server_urls),
             engine,
             me,
             resolver,
@@ -154,9 +154,19 @@ impl<S: ClientStorage> Registry<S> {
 
     fn server_url(&self, domain: &str) -> String {
         self.server_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(domain)
             .cloned()
             .unwrap_or_else(|| format!("https://{domain}"))
+    }
+
+    /// Sets the URL of the server of `domain`, for hosts that are not `https://<domain>`.
+    pub(crate) fn set_server_url(&self, domain: &str, url: &str) {
+        self.server_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(domain.to_owned(), url.trim_end_matches('/').to_owned());
     }
 
     /// Adds the home server's connection.

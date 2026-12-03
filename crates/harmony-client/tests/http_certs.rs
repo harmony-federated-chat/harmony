@@ -61,6 +61,7 @@ impl Fixture {
         }
     }
 
+    #[allow(clippy::unused_self)]
     fn cache(&self, cert: &IdCert, signer: &SigningKey, invalidated: Option<u64>) -> CacheValidity {
         CacheValidity::sign(cert.serial(), now() - 60, now() + 600, invalidated, signer)
     }

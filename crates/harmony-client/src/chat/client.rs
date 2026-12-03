@@ -227,6 +227,13 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
+    /// Tells the client where the server of `domain` is, for hosts that are not at
+    /// `https://<domain>` (a port, or plain HTTP for local testing). Call it before the first
+    /// use of that host, for example before [`ChatClient::accept_invite_on`].
+    pub fn set_host_url(&self, domain: &str, url: &str) {
+        self.registry.set_server_url(domain, url);
+    }
+
     /// The connection that serves object `id` (community, channel, DM): the host it was
     /// seen on, else the home server.
     fn on(&self, id: &str) -> Arc<Inner<S>> {
