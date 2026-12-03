@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Tests against a fake Pocket ID that implements the subset of its v2 API the
+//! bootstrap uses.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use super::*;
+
+const KEY: &str = "test-api-key";
+
+#[derive(Default)]
+struct Fake {
+    config: HashMap<String, String>,
+    client: Option<Value>,
+    secrets: Vec<String>,
+    scim: Option<Value>,
+    users: Vec<Value>,
+    calls: Vec<String>,
+    sync_status: u16,
+    next_id: u32,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+impl Fake {
+    fn new() -> Self {
+        let config = [
+            ("appName", "Pocket ID"),
+            ("allowUserSignups", "disabled"),
+            ("emailOneTimeAccessAsUnauthenticatedEnabled", "false"),
+        ];
+        Self {
+            config: config
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            sync_status: 500,
+            ..Self::default()
+        }
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls.iter().filter(|c| c.as_str() == call).count()
+    }
+
+    fn client_json(&self) -> Value {
+        let mut client = self.client.clone().unwrap();
+        let secrets: Vec<Value> = self
+            .secrets
+            .iter()
+            .map(|s| json!({"id": s, "prefix": &s[..4], "isActive": true}))
+            .collect();
+        client["credentials"] = json!({ "secrets": secrets });
+        client
+    }
+}
+
+fn mint(fake: &mut Fake) -> String {
+    fake.next_id += 1;
+    format!("{:04}secretvalue{:016}", fake.next_id, fake.next_id)
+}
+
+async fn handle(
+    State(state): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(KEY) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut fake = state.lock().unwrap();
+    let path = uri.path().to_owned();
+    fake.calls.push(format!("{method} {path}"));
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let json = |status: StatusCode, value: Value| (status, axum::Json(value)).into_response();
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/api/application-configuration/all") => {
+            let list: Vec<Value> = fake
+                .config
+                .iter()
+                .map(|(k, v)| json!({"key": k, "value": v, "type": ""}))
+                .collect();
+            json(StatusCode::OK, Value::Array(list))
+        }
+        ("PUT", "/api/application-configuration") => {
+            for (k, v) in body.as_object().unwrap() {
+                fake.config.insert(k.clone(), v.as_str().unwrap().into());
+            }
+            json(StatusCode::OK, json!([]))
+        }
+        ("GET", "/api/oidc/clients/harmony") if fake.client.is_some() => {
+            json(StatusCode::OK, fake.client_json())
+        }
+        ("POST", "/api/oidc/clients") => {
+            let secret = mint(&mut fake);
+            fake.secrets.push(secret.clone());
+            fake.client = Some(body);
+            let mut created = fake.client_json();
+            created["createdSecret"] = json!({"secret": secret});
+            json(StatusCode::CREATED, created)
+        }
+        ("PUT", "/api/oidc/clients/harmony") => {
+            let mut body = body;
+            body["id"] = json!("harmony");
+            fake.client = Some(body);
+            json(StatusCode::OK, fake.client_json())
+        }
+        ("POST", "/api/oidc/clients/harmony/secrets") => {
+            let secret = mint(&mut fake);
+            fake.secrets.push(secret.clone());
+            json(StatusCode::CREATED, json!({"secret": secret}))
+        }
+        ("GET", "/api/oidc/clients/harmony/scim-service-provider") if fake.scim.is_some() => {
+            json(StatusCode::OK, fake.scim.clone().unwrap())
+        }
+        ("POST", "/api/scim/service-provider") => {
+            let mut body = body;
+            body["id"] = json!("scim-1");
+            fake.scim = Some(body.clone());
+            json(StatusCode::CREATED, body)
+        }
+        ("PUT", "/api/scim/service-provider/scim-1") => {
+            let mut body = body;
+            body["id"] = json!("scim-1");
+            fake.scim = Some(body.clone());
+            json(StatusCode::OK, body)
+        }
+        ("POST", "/api/scim/service-provider/scim-1/sync") => {
+            StatusCode::from_u16(fake.sync_status)
+                .unwrap()
+                .into_response()
+        }
+        ("GET", "/api/users") => json(StatusCode::OK, json!({"data": fake.users})),
+        ("POST", "/api/users") => {
+            let mut body = body;
+            body["id"] = json!("user-1");
+            fake.users.push(body.clone());
+            json(StatusCode::CREATED, body)
+        }
+        ("POST", "/api/users/user-1/one-time-access-token") => {
+            json(StatusCode::CREATED, json!({"token": "onetimetoken"}))
+        }
+        _ => json(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+    }
+}
+
+async fn serve(state: Shared) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(handle).with_state(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn config(url: &str) -> Config {
+    Config {
+        internal_url: url.into(),
+        public_url: "https://id.example.org".into(),
+        api_key: KEY.into(),
+        harmony_url: "https://chat.example.org".into(),
+        harmony_internal_url: "http://harmony:8080".into(),
+        admin_email: Some("admin@example.org".into()),
+    }
+}
+
+async fn setup() -> (Shared, String) {
+    let state = Shared::default();
+    *state.lock().unwrap() = Fake::new();
+    let url = serve(state.clone()).await;
+    (state, url)
+}
+
+#[tokio::test]
+async fn first_run_creates_everything() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    let report = bootstrap(&config(&url), &store).await.unwrap();
+    assert!(report.changed);
+    assert_eq!(
+        report.admin_link.as_deref(),
+        Some("https://id.example.org/lc/onetimetoken")
+    );
+
+    let stored = store.load().await.unwrap().unwrap();
+    let fake = state.lock().unwrap();
+    let client = fake.client.clone().unwrap();
+    assert_eq!(client["id"], "harmony");
+    assert_eq!(client["name"], "Harmony");
+    assert_eq!(client["isPublic"], false);
+    assert_eq!(client["pkceEnabled"], true);
+    assert_eq!(
+        client["callbackURLs"],
+        json!(["https://chat.example.org/.p2/core/v1/auth/oidc/callback"])
+    );
+    assert_eq!(
+        client["backchannelLogoutURL"],
+        "http://harmony:8080/.p2/core/v1/auth/oidc/backchannel-logout"
+    );
+    assert_eq!(fake.config["allowUserSignups"], "withToken");
+    assert_eq!(
+        fake.config["emailOneTimeAccessAsUnauthenticatedEnabled"],
+        "true"
+    );
+    assert_eq!(fake.config["appName"], "Pocket ID");
+
+    assert_eq!(stored.client_id, "harmony");
+    assert_eq!(stored.client_secret, fake.secrets[0]);
+    assert!(stored.admin_setup_done);
+    let scim = fake.scim.clone().unwrap();
+    assert_eq!(scim["endpoint"], "http://harmony:8080/.p2/core/v1/scim/v2");
+    assert_eq!(scim["token"], stored.scim_token.as_str());
+    assert_eq!(scim["oidcClientId"], "harmony");
+    assert!(stored.scim_token.len() >= 32);
+    assert_eq!(fake.users[0]["email"], "admin@example.org");
+    assert_eq!(fake.users[0]["isAdmin"], true);
+    // The failing sync (the SCIM server does not exist yet) is tolerated.
+    assert_eq!(fake.count("POST /api/scim/service-provider/scim-1/sync"), 1);
+}
+
+#[tokio::test]
+async fn rerun_changes_nothing() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    let before = store.load().await.unwrap().unwrap();
+    state.lock().unwrap().calls.clear();
+
+    let report = bootstrap(&config(&url), &store).await.unwrap();
+    assert!(!report.changed);
+    assert!(report.admin_link.is_none());
+    {
+        let fake = state.lock().unwrap();
+        for call in &fake.calls {
+            assert!(call.starts_with("GET "), "unexpected write: {call}");
+        }
+        assert_eq!(fake.secrets.len(), 1);
+        assert_eq!(fake.users.len(), 1);
+    }
+    assert_eq!(store.load().await.unwrap().unwrap(), before);
+}
+
+#[tokio::test]
+async fn drifted_client_and_scim_are_updated() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    {
+        let mut fake = state.lock().unwrap();
+        fake.client.as_mut().unwrap()["callbackURLs"] = json!(["http://old/cb"]);
+        fake.scim.as_mut().unwrap()["endpoint"] = json!("http://old/scim");
+        fake.config
+            .insert("allowUserSignups".into(), "disabled".into());
+        fake.calls.clear();
+    }
+    let report = bootstrap(&config(&url), &store).await.unwrap();
+    assert!(report.changed);
+    let fake = state.lock().unwrap();
+    assert_eq!(
+        fake.client.as_ref().unwrap()["callbackURLs"],
+        json!(["https://chat.example.org/.p2/core/v1/auth/oidc/callback"])
+    );
+    assert_eq!(
+        fake.scim.as_ref().unwrap()["endpoint"],
+        "http://harmony:8080/.p2/core/v1/scim/v2"
+    );
+    assert_eq!(fake.config["allowUserSignups"], "withToken");
+    assert_eq!(fake.count("POST /api/oidc/clients"), 0);
+    assert_eq!(fake.count("POST /api/scim/service-provider"), 0);
+    assert_eq!(fake.secrets.len(), 1);
+}
+
+#[tokio::test]
+async fn lost_secret_is_replaced() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    store
+        .save(&Credentials {
+            client_secret: "gone".into(),
+            ..store.load().await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    bootstrap(&config(&url), &store).await.unwrap();
+    let secrets = state.lock().unwrap().secrets.clone();
+    assert_eq!(secrets.len(), 2);
+    assert_eq!(
+        store.load().await.unwrap().unwrap().client_secret,
+        secrets[1]
+    );
+}
+
+#[tokio::test]
+async fn no_admin_email_means_no_admin() {
+    let (state, url) = setup().await;
+    let mut cfg = config(&url);
+    cfg.admin_email = None;
+    let report = bootstrap(&cfg, &MemoryStore::default()).await.unwrap();
+    assert!(report.admin_link.is_none());
+    assert_eq!(state.lock().unwrap().users.len(), 0);
+}
+
+#[tokio::test]
+async fn unavailable_pocket_id_is_an_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let err = bootstrap(&config(&url), &MemoryStore::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err}");
+}
+
+#[tokio::test]
+async fn retry_waits_for_pocket_id_to_come_up() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let url = format!("http://{addr}");
+    let state = Shared::default();
+    *state.lock().unwrap() = Fake::new();
+    let late = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let app = Router::new().fallback(handle).with_state(late);
+        axum::serve(listener, app).await.unwrap();
+    });
+    let store = MemoryStore::default();
+    let report = bootstrap_with_retry(&config(&url), &store, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert!(report.changed);
+    assert!(state.lock().unwrap().client.is_some());
+}
+
+#[tokio::test]
+async fn retry_gives_up_after_the_deadline() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let result = bootstrap_with_retry(
+        &config(&url),
+        &MemoryStore::default(),
+        Duration::from_secs(1),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn wrong_api_key_is_not_retried() {
+    let (_, url) = setup().await;
+    let mut cfg = config(&url);
+    cfg.api_key = "wrong".into();
+    let start = std::time::Instant::now();
+    let result = bootstrap_with_retry(&cfg, &MemoryStore::default(), Duration::from_secs(30)).await;
+    assert!(matches!(result, Err(Error::Api { .. })));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn errors_never_contain_secrets() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    let creds = store.load().await.unwrap().unwrap();
+    let debug = format!("{creds:?}");
+    assert!(!debug.contains(&creds.client_secret));
+    assert!(!debug.contains(&creds.scim_token));
+    drop(state);
+}
+
+#[test]
+fn discovery_uses_public_issuer_and_internal_back_channel() {
+    let doc = json!({
+        "issuer": "https://id.example.org",
+        "authorization_endpoint": "https://id.example.org/authorize",
+        "token_endpoint": "https://id.example.org/api/oidc/token",
+        "userinfo_endpoint": "https://id.example.org/api/oidc/userinfo",
+        "jwks_uri": "https://id.example.org/.well-known/jwks.json",
+        "end_session_endpoint": "https://id.example.org/api/oidc/end-session"
+    });
+    let endpoints =
+        OidcEndpoints::from_discovery(&doc, "https://id.example.org", "http://pocket-id:1411")
+            .unwrap();
+    assert_eq!(endpoints.issuer, "https://id.example.org");
+    assert_eq!(endpoints.authorization, "https://id.example.org/authorize");
+    assert_eq!(endpoints.token, "http://pocket-id:1411/api/oidc/token");
+    assert_eq!(
+        endpoints.userinfo,
+        "http://pocket-id:1411/api/oidc/userinfo"
+    );
+    assert_eq!(
+        endpoints.jwks,
+        "http://pocket-id:1411/.well-known/jwks.json"
+    );
+    assert_eq!(
+        endpoints.end_session,
+        "https://id.example.org/api/oidc/end-session"
+    );
+}
+
+#[test]
+fn discovery_rejects_a_foreign_issuer() {
+    let doc = json!({"issuer": "https://evil.example", "authorization_endpoint": "x",
+        "token_endpoint": "x", "userinfo_endpoint": "x", "jwks_uri": "x"});
+    assert!(
+        OidcEndpoints::from_discovery(&doc, "https://id.example.org", "http://pocket-id:1411")
+            .is_err()
+    );
+}

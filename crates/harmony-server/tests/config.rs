@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::{collections::HashMap, time::Duration};
+
+use harmony_server::{Config, LogFormat};
+
+fn load(file: Option<&str>, vars: &[(&str, &str)]) -> Result<Config, String> {
+    let map: HashMap<String, String> = vars
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    Config::from_sources(file, |name| map.get(name).cloned()).map_err(|err| err.to_string())
+}
+
+const DB: (&str, &str) = ("HARMONY_DATABASE_URL", "postgres://u:hunter2@db:5432/h");
+
+#[test]
+fn defaults_apply_when_only_the_database_is_set() {
+    let config = load(None, &[DB]).unwrap();
+    assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
+    assert_eq!(config.domain, "localhost");
+    assert_eq!(config.public_url, "https://localhost");
+    assert_eq!(config.web_dir.to_str(), Some("/usr/share/harmony/web"));
+    assert_eq!(config.log_format, LogFormat::Text);
+    assert_eq!(config.log_level, "info");
+    assert_eq!(config.oidc_discovery_url, None);
+    assert_eq!(config.max_body_bytes, 1024 * 1024);
+    assert_eq!(config.request_timeout, Duration::from_secs(30));
+    assert_eq!(config.database_connect_timeout, Duration::from_secs(60));
+    assert_eq!(config.database_max_connections, 10);
+}
+
+#[test]
+fn database_url_is_required() {
+    let err = load(None, &[]).unwrap_err();
+    assert!(err.contains("HARMONY_DATABASE_URL"), "{err}");
+}
+
+#[test]
+fn legacy_env_names_still_work() {
+    let config = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_LISTEN", "127.0.0.1:9"),
+            ("HARMONY_WEB_DIR", "/w"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.listen.to_string(), "127.0.0.1:9");
+    assert_eq!(config.web_dir.to_str(), Some("/w"));
+}
+
+#[test]
+fn ipv6_listen_address_is_accepted() {
+    let config = load(None, &[DB, ("HARMONY_LISTEN", "[::]:8080")]).unwrap();
+    assert!(config.listen.is_ipv6());
+}
+
+#[test]
+fn public_url_defaults_from_domain_and_is_normalized() {
+    let config = load(None, &[DB, ("HARMONY_DOMAIN", "chat.example.org")]).unwrap();
+    assert_eq!(config.public_url, "https://chat.example.org");
+    let config = load(
+        None,
+        &[DB, ("HARMONY_PUBLIC_URL", "https://h.example.org:8443/")],
+    )
+    .unwrap();
+    assert_eq!(config.public_url, "https://h.example.org:8443");
+}
+
+#[test]
+fn toml_file_is_used_and_env_overrides_it() {
+    let file = r#"
+        database_url = "postgres://u:p@filedb/h"
+        domain = "file.example.org"
+        log_format = "json"
+        max_body_bytes = 2048
+    "#;
+    let config = load(Some(file), &[("HARMONY_DOMAIN", "env.example.org")]).unwrap();
+    assert_eq!(config.database_url.expose(), "postgres://u:p@filedb/h");
+    assert_eq!(config.domain, "env.example.org");
+    assert_eq!(config.log_format, LogFormat::Json);
+    assert_eq!(config.max_body_bytes, 2048);
+}
+
+#[test]
+fn unknown_toml_keys_are_rejected() {
+    let err = load(Some("databse_url = 'x'"), &[DB]).unwrap_err();
+    assert!(err.contains("databse_url"), "{err}");
+}
+
+#[test]
+fn invalid_toml_is_reported() {
+    let err = load(Some("this is not toml"), &[DB]).unwrap_err();
+    assert!(err.to_lowercase().contains("config file"), "{err}");
+}
+
+#[test]
+fn all_problems_are_reported_together() {
+    let err = load(
+        None,
+        &[
+            ("HARMONY_DATABASE_URL", "mysql://x"),
+            ("HARMONY_LISTEN", "nope"),
+            ("HARMONY_DOMAIN", "https://bad/"),
+            ("HARMONY_LOG_FORMAT", "yaml"),
+            ("HARMONY_MAX_BODY_BYTES", "0"),
+            ("HARMONY_REQUEST_TIMEOUT_SECS", "soon"),
+            ("HARMONY_PUBLIC_URL", "ftp://x"),
+            ("HARMONY_OIDC_DISCOVERY_URL", "not a url"),
+        ],
+    )
+    .unwrap_err();
+    for needle in [
+        "HARMONY_DATABASE_URL",
+        "HARMONY_LISTEN",
+        "HARMONY_DOMAIN",
+        "HARMONY_LOG_FORMAT",
+        "HARMONY_MAX_BODY_BYTES",
+        "HARMONY_REQUEST_TIMEOUT_SECS",
+        "HARMONY_PUBLIC_URL",
+        "HARMONY_OIDC_DISCOVERY_URL",
+    ] {
+        assert!(err.contains(needle), "missing {needle} in: {err}");
+    }
+}
+
+#[test]
+fn invalid_log_level_is_rejected() {
+    let err = load(None, &[DB, ("HARMONY_LOG_LEVEL", "info,[bad")]).unwrap_err();
+    assert!(err.contains("HARMONY_LOG_LEVEL"), "{err}");
+}
+
+#[test]
+fn secrets_never_appear_in_debug_or_error_output() {
+    let config = load(None, &[DB]).unwrap();
+    assert!(!format!("{config:?}").contains("hunter2"));
+    let err = load(None, &[("HARMONY_DATABASE_URL", "mysql://u:hunter2@db/x")]).unwrap_err();
+    assert!(!err.contains("hunter2"), "{err}");
+}
+
+#[test]
+fn pocket_id_is_optional() {
+    assert!(load(None, &[DB]).unwrap().pocket_id.is_none());
+}
+
+#[test]
+fn pocket_id_settings_are_read_and_the_key_stays_secret() {
+    let config = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411"),
+            ("HARMONY_POCKET_ID_API_KEY", "key-123"),
+            ("ADMIN_EMAIL", "a@example.org"),
+        ],
+    )
+    .unwrap();
+    let pid = config.pocket_id.as_ref().unwrap();
+    assert_eq!(pid.url, "http://pocket-id:1411");
+    assert_eq!(pid.public_url, "http://pocket-id:1411");
+    assert_eq!(pid.harmony_internal_url, "http://harmony:8080");
+    assert_eq!(pid.admin_email.as_deref(), Some("a@example.org"));
+    assert_eq!(pid.api_key.expose(), "key-123");
+    assert!(!format!("{config:?}").contains("key-123"));
+}
+
+#[test]
+fn pocket_id_url_without_api_key_is_rejected() {
+    let err = load(
+        None,
+        &[DB, ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411")],
+    )
+    .unwrap_err();
+    assert!(err.contains("HARMONY_POCKET_ID_API_KEY"), "{err}");
+}

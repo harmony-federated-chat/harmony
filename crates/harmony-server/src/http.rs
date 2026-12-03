@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! HTTP conventions (§5.4-5.6): request context, error normalisation,
+//! zstd compression, body limit and timeout.
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use tower::ServiceBuilder;
+use tower_http::{
+    compression::CompressionLayer, decompression::RequestDecompressionLayer,
+    limit::RequestBodyLimitLayer, timeout::TimeoutLayer,
+};
+
+use crate::{
+    Config,
+    error::{ApiError, ErrorCode},
+    telemetry,
+};
+
+/// Wraps the router in the shared HTTP layers. From outside to inside:
+/// request ID and logging, response compression (zstd is offered, plain
+/// responses stay available), error normalisation, timeout, request
+/// decompression, and the body limit. The limit sits inside decompression, so
+/// it counts decompressed bytes.
+pub fn apply(router: Router, config: &Config) -> Router {
+    router.layer(DefaultBodyLimit::disable()).layer(
+        ServiceBuilder::new()
+            .layer(middleware::from_fn(telemetry::request_context))
+            .layer(CompressionLayer::new())
+            .layer(middleware::from_fn(problem_for_protocol_errors))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                config.request_timeout,
+            ))
+            .layer(RequestDecompressionLayer::new())
+            .layer(RequestBodyLimitLayer::new(config.max_body_bytes)),
+    )
+}
+
+/// Turns the bare error responses of axum and the tower layers (404, 405, 408,
+/// 413, ...) into problem documents on protocol paths, so clients see one
+/// error format. Operational and static routes keep their plain responses.
+async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
+    let protocol = {
+        let path = request.uri().path();
+        path.starts_with("/.p2/") || path.starts_with("/.well-known/")
+    };
+    let response = next.run(request).await;
+    if !protocol || !(response.status().is_client_error() || response.status().is_server_error()) {
+        return response;
+    }
+    let is_problem = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v == HeaderValue::from_static("application/problem+json"));
+    let Some(code) = ErrorCode::from_status(response.status()).filter(|_| !is_problem) else {
+        return response;
+    };
+    let mut replacement = ApiError::new(code).into_response();
+    // Keep headers such as Allow.
+    for (name, value) in response.headers() {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            replacement
+                .headers_mut()
+                .append(name.clone(), value.clone());
+        }
+    }
+    replacement
+}

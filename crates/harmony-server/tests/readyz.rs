@@ -25,7 +25,7 @@ async fn readyz_is_200_with_migrated_database() {
         eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
         return;
     };
-    let pool = harmony_server::db::connect(&url, std::time::Duration::from_secs(30))
+    let pool = harmony_server::db::connect(&url, std::time::Duration::from_secs(30), 5)
         .await
         .unwrap();
     harmony_server::db::migrate(&pool).await.unwrap();
@@ -36,7 +36,7 @@ async fn readyz_is_200_with_migrated_database() {
         .unwrap();
     assert_eq!(count, 0);
 
-    let response = harmony_server::router(pool, None)
+    let response = harmony_server::router(common::state(common::config(&[]), pool))
         .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
         .await
         .unwrap();
