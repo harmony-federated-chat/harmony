@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use axum::{Extension, Json, Router, routing::get};
 
+use super::idcert;
 use crate::{
     AppState,
     capabilities::{
         CORE_BASE_PATH, CORE_NAMESPACE, CORE_VERSION, Capabilities, Capability, Endpoint,
     },
-    error::{ApiError, ErrorCode},
     idp::SCIM_BASE_PATH,
     scim,
 };
@@ -22,6 +22,7 @@ use crate::{
 pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_capability(Capability::new(CORE_NAMESPACE, [CORE_VERSION]));
     capabilities.register_endpoint(Endpoint::get(format!("{CORE_BASE_PATH}/capabilities")));
+    idcert::register(capabilities);
     scim::register(capabilities);
 }
 
@@ -34,19 +35,13 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             scim::routes(state),
         )
         .route("/capabilities", get(capabilities))
-        // HOOK(server-identity): replace this stub with the server's ID-Cert
-        // once server identity keys exist. §5.2 point 5 requires it for
-        // discovery through a different domain. Not listed in capabilities
-        // until it is real.
-        .route("/idcert/server", get(server_idcert))
+        // The server's ID-Cert is what §5.2 point 5 checks for discovery
+        // through a different domain; see `idcert`.
+        .merge(idcert::routes())
 }
 
 async fn capabilities(
     Extension(capabilities): Extension<Arc<Capabilities>>,
 ) -> Json<Arc<Capabilities>> {
     Json(capabilities)
-}
-
-async fn server_idcert() -> ApiError {
-    ApiError::new(ErrorCode::NotImplemented).detail("the server certificate is not available yet")
 }
