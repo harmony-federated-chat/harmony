@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: typed configuration (env and TOML), structured logging with request IDs,
   problem+json error model, extension route layout, `/.well-known/polyproto-core`,
   capabilities registry and endpoint, zstd compression, body limit and timeout.
+- `harmony-core`: Ed25519 identity keys (`keys`: generation from a caller RNG, PKCS#8/SPKI,
+  strict verification), ID-CSR and ID-Cert (`certs`: issue, strict decode, chain verification,
+  §4.1–4.4), `test-utils` fixtures and golden DER/PEM vectors.
+- Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
 - Compose: new required `POCKET_ID_API_KEY`; harmony waits for a healthy Pocket ID;
