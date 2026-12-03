@@ -21,3 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   polyproto Distinguished Names (`dn`, §3.3), extension namespaces (`namespace`,
   §3.5) and RFC 8785 JSON canonicalization with verification (`canonical_json`, §4.5).
 - `docs/spec-notes.md`: ambiguities in the specification and how they are read.
+- Server: typed configuration (env and TOML), structured logging with request IDs,
+  problem+json error model, extension route layout, `/.well-known/polyproto-core`,
+  capabilities registry and endpoint, zstd compression, body limit and timeout.
