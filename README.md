@@ -8,7 +8,8 @@ extension (communities and channels) on top of unmodified polyproto core. The
 target specification is polyproto core v1.0-beta.16.
 
 Status: **pre-alpha (milestone M0)**. This repository currently contains the
-project skeleton only; no protocol functionality is implemented yet.
+project skeleton and a deployable stack (server, web client, PostgreSQL, Pocket ID);
+no protocol functionality is implemented yet.
 
 ## Components
 
@@ -23,6 +24,19 @@ project skeleton only; no protocol functionality is implemented yet.
 See [docs/architecture.md](docs/architecture.md) for how the pieces fit together
 and [docs/spec-coverage.md](docs/spec-coverage.md) for conformance status.
 
+## Quick start
+
+```sh
+cp .env.example .env
+# edit .env: set POSTGRES_PASSWORD and POCKET_ID_ENCRYPTION_KEY
+# (the generation commands are in the file)
+podman compose up -d --build    # or: docker compose up -d --build
+```
+
+The web client and API are then on <http://localhost:8080> and Pocket ID on
+<http://localhost:1411>. `make smoke` runs this stack end to end with generated
+secrets and tears it down again.
+
 ## Building and testing
 
 All tooling runs in a container, so the only requirements are `make` and Podman
@@ -33,7 +47,8 @@ make dev-image   # build the dev container (Rust, Node, reuse)
 make check       # lint, test and build everything
 ```
 
-Individual targets: `fmt`, `lint`, `test`, `build`.
+Individual targets: `fmt`, `lint`, `test`, `test-db` (database tests against a
+throwaway Postgres), `build`, `image` (server container image) and `smoke`.
 
 ## Licence
 
