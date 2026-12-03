@@ -67,3 +67,59 @@ reads them. Where the text allows several readings, the stricter one is used.
 - "If the serialization of a received JSON payload does not match its JCS-canonical
   form byte-for-byte" is implemented as `canonical_json::verify`, which parses
   the payload strictly, canonicalizes it and compares bytes.
+
+## §4.1 to §4.4 ID-CSRs and ID-Certs
+
+- **Issuer of an actor certificate.** §4.3 says the issuer Name "MUST be an actor
+  `pDN` if the ID-Cert is for an actor". An actor cannot sign certificates, and
+  the next paragraph requires issuer and subject `dc` to be equal, which only
+  makes sense for a home server issuer. Harmony reads it as: the issuer is the
+  pDN of the home server (the subject of its certificate), and must be a home
+  server pDN. Home server certificates are self-signed (§9 `cert` field "is
+  self-signed"), so their issuer equals their subject.
+- **"Subject Unique Identifier".** §4.3 maps the session ID to the X.509 "Subject
+  Unique Identifier", a BIT STRING field that RFC 5280 §4.1.2.8 tells CAs not to
+  generate. Harmony carries the session ID as the `uniqueIdentifier` attribute
+  (OID 0.9.2342.19200300.100.1.44, `IA5String`) of the subject DN, as §3.3 says,
+  and rejects certificates that use the X.509 unique ID fields. `UID` is
+  0.9.2342.19200300.100.1.1 (`UTF8String`), `dc` 0.9.2342.19200300.100.1.25
+  (`IA5String`), `cn` 2.5.4.3 (`UTF8String`). DER lists the RDNs most
+  significant first (`dc=com`, `dc=example`, ..., `uniqueIdentifier`, `UID`,
+  `cn`), one attribute per RDN; multi-valued RDNs and repeated attributes are
+  rejected.
+- **Additional pDN attributes** ("MAY have other attributes", and elsewhere "MUST
+  be non-critical X.509 extensions", which contradicts attributes living in the
+  DN). Harmony accepts extra DN attributes with a numeric OID or one of `c`, `l`,
+  `st`, `o`, `ou`, encoded as `UTF8String`, and ignores unknown non-critical
+  extensions. Unknown critical extensions are rejected (RFC 5280 §4.2).
+- **ID-CSR layout.** "A list of X.509 capabilities which the entity requests":
+  Harmony puts `basicConstraints` and `keyUsage` (critical) into a PKCS #9
+  `extensionRequest` attribute. The CSR version is PKCS #10 v1 (0), since "X.509
+  version v3" cannot apply to a PKCS #10 request. Other request attributes are
+  rejected. §14.1 mentions an expiry date "if set" in a CSR, but PKCS #10 has no
+  such field; Harmony takes validity from the issuing server and checks it is
+  inside the issuer's period (§4.3, §14.1).
+- **§4.4 keyUsage required.** Actors "MUST have the `digitalSignature` OR
+  `contentCommitment` flag" and home servers "MUST have `keyCertSign`", so
+  `keyUsage` is required in both. For actors `basicConstraints` may be omitted
+  ("`CA` false or omitted"); if present with `cA` false it must have no path
+  length. Home servers also get `digitalSignature` in issued certificates (they
+  sign key-trial and other objects); only `keyCertSign` is required on receipt.
+  Harmony requires the home server path length to be exactly 0, present.
+- **Extra extensions.** Issued certificates carry `subjectKeyIdentifier` and (for
+  actors) `authorityKeyIdentifier`, non-critical, key id = leftmost 160 bits of
+  SHA-256 of the key (RFC 7093). Receivers require them to match when both are
+  present, and do not require them.
+- **Validity.** The home server certificate defines the window: an actor
+  certificate may not start before nor end after it (§4.3), checked at issuance
+  and on `verify`. The 60 day lifetime in §9.1 is a SHOULD and not enforced.
+  Times before 2050 are `UTCTime`, later ones `GeneralizedTime` (RFC 5280
+  §4.1.2.5); other encodings are rejected.
+- **Serial numbers** "MUST be unique across all certificates issued by a home
+  server" is server state; `Serial` only enforces RFC 5280 (positive, DER INTEGER
+  of at most 20 octets). §9.1 same-key renewal requires the same session ID and
+  key; `IdCert::renews` also requires a different serial.
+- **Strict encoding.** CSRs and certificates must be canonical DER (re-encoding
+  must reproduce the input), PEM must hold exactly one object, and Ed25519
+  algorithm identifiers must have absent parameters (RFC 8410 §3). Signatures are
+  verified with Ed25519 strict verification.
