@@ -53,6 +53,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     channels: StdMutex<HashMap<String, Channel>>,
     group_changed: Notify,
     history_asked: StdMutex<HashMap<String, Instant>>,
+    /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
+    pending: StdMutex<Vec<Value>>,
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -71,6 +73,26 @@ pub(crate) fn chat_namespace() -> Namespace {
     super::SERVICE
         .parse()
         .expect("the service name is a valid namespace")
+}
+
+/// Uploads key packages when the device has fewer than [`KEY_PACKAGE_LOW`] or no last-resort one.
+/// A fresh device does this before it connects the gateway: the host adds a device to groups as
+/// soon as it knows it, and a lease that finds no key package is wasted for 30 s.
+pub(crate) async fn top_up_key_packages<S: ClientStorage>(
+    api: &Api,
+    engine: &mut E2eeEngine<S>,
+) -> ChatResult<()> {
+    let count = api.get("/mls/key-packages/count").await?;
+    let have = usize::try_from(count["count"].as_u64().unwrap_or(0)).unwrap_or(0);
+    let last_resort = count["last_resort"].as_bool().unwrap_or(false);
+    if have >= KEY_PACKAGE_LOW && last_resort {
+        return Ok(());
+    }
+    let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
+    Inner::<S>::save(engine);
+    api.post("/mls/key-packages", &serde_json::to_value(&upload).map_err(ChatError::crypto)?)
+        .await?;
+    Ok(())
 }
 
 impl<S: ClientStorage> Inner<S> {
@@ -94,6 +116,7 @@ impl<S: ClientStorage> Inner<S> {
             channels: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
+            pending: StdMutex::default(),
         }
     }
 
@@ -101,7 +124,35 @@ impl<S: ClientStorage> Inner<S> {
         let _ = self.events.send(event);
     }
 
-    fn save(engine: &E2eeEngine<S>) {
+    /// New keys arrived: tell the application and retry the messages announced as pending.
+    async fn keys_updated(&self) {
+        self.emit(Event::KeysUpdated);
+        let waiting = std::mem::take(
+            &mut *self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for raw in waiting {
+            match self.message_from(&raw).await {
+                Ok(m) if matches!(m.content, MessageContent::Ready(_)) => {
+                    self.emit(Event::MessageDecrypted(m));
+                }
+                Ok(m) if matches!(m.content, MessageContent::Pending(_)) => {
+                    if m.content == MessageContent::Pending(Pending::Key) {
+                        // The keys were not there when the request was made, or only some
+                        // arrived: ask again for what is still missing.
+                        if let Err(err) = self.ensure_history(&m.channel_id, true).await {
+                            tracing::debug!(%err, "history request failed");
+                        }
+                    }
+                    let mut pending =
+                        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pending.push(raw);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn save(engine: &E2eeEngine<S>) {
         if let Err(err) = engine.storage().persist() {
             tracing::error!(%err, "cannot persist the key storage");
         }
@@ -110,10 +161,16 @@ impl<S: ClientStorage> Inner<S> {
     // ---- channel cache ----------------------------------------------------
 
     pub(crate) fn remember(&self, channel: &Channel) {
-        self.channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(channel.id.clone(), channel.clone());
+        let mut channels = self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut channel = channel.clone();
+        // An HTTP answer can overtake the \`channel.update\` that announced the group.
+        if channel.group_id.is_none()
+            && let Some(known) = channels.get(&channel.id)
+        {
+            channel.group_id.clone_from(&known.group_id);
+        }
+        channels.insert(channel.id.clone(), channel);
+        drop(channels);
         self.group_changed.notify_waiters();
     }
 
@@ -161,6 +218,7 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn channel_group(&self, channel_id: &str) -> ChatResult<B64> {
         let deadline = Instant::now() + GROUP_WAIT;
         let mut refreshed = false;
+        let mut refreshed_again = false;
         loop {
             let changed = self.group_changed.notified();
             tokio::pin!(changed);
@@ -188,6 +246,12 @@ impl<S: ClientStorage> Inner<S> {
             }
             if Instant::now() >= deadline {
                 return Err(ChatError::Timeout("the channel has no encryption group yet".into()));
+            }
+            if !refreshed_again && deadline.saturating_duration_since(Instant::now()) < GROUP_WAIT / 2 {
+                // An update may have been missed: look again.
+                refreshed_again = true;
+                self.refresh_channels().await?;
+                continue;
             }
             let _ = tokio::time::timeout(Duration::from_millis(250), changed).await;
         }
@@ -355,22 +419,8 @@ impl<S: ClientStorage> Inner<S> {
     // ---- key packages (§4.2.5) ----------------------------------------------
 
     pub(crate) async fn ensure_key_packages(&self) -> ChatResult<()> {
-        let count = self.api.get("/mls/key-packages/count").await?;
-        let have = usize::try_from(count["count"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let last_resort = count["last_resort"].as_bool().unwrap_or(false);
-        if have >= KEY_PACKAGE_LOW && last_resort {
-            return Ok(());
-        }
-        let upload = {
-            let mut engine = self.engine.lock().await;
-            let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
-            Self::save(&engine);
-            upload
-        };
-        self.api
-            .post("/mls/key-packages", &serde_json::to_value(&upload).map_err(ChatError::crypto)?)
-            .await?;
-        Ok(())
+        let mut engine = self.engine.lock().await;
+        top_up_key_packages(&self.api, &mut engine).await
     }
 
     // ---- groups and leases (§4.3, §4.4) ---------------------------------------
@@ -553,7 +603,7 @@ impl<S: ClientStorage> Inner<S> {
                 if removed {
                     self.emit(Event::GroupLeft { group_id: gid.to_b64u() });
                 } else {
-                    self.emit(Event::KeysUpdated);
+                    self.keys_updated().await;
                 }
                 false
             }
@@ -653,7 +703,7 @@ impl<S: ClientStorage> Inner<S> {
         match self.post_commit(&req, &[&self.me], &[]).await {
             Ok(()) => {
                 drop(engine);
-                self.emit(Event::KeysUpdated);
+                self.keys_updated().await;
                 Ok(())
             }
             Err(err) => {
@@ -682,7 +732,7 @@ impl<S: ClientStorage> Inner<S> {
             .await;
         if !joined.already_member {
             self.catch_up(&item.group_id).await?;
-            self.emit(Event::KeysUpdated);
+            self.keys_updated().await;
         }
         Ok(())
     }
@@ -697,7 +747,7 @@ impl<S: ClientStorage> Inner<S> {
         match outcome {
             AppMessageOutcome::PendingEpoch => return Ok(()), // stays queued on the host
             AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
-                self.emit(Event::KeysUpdated);
+                self.keys_updated().await;
             }
             _ => {}
         }
@@ -738,13 +788,13 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Asks other devices for the history keys of a channel this device lacks (§4.6.4).
-    pub(crate) async fn ensure_history(&self, channel_id: &str) -> ChatResult<()> {
+    pub(crate) async fn ensure_history(&self, channel_id: &str, force: bool) -> ChatResult<()> {
         {
             let mut asked = self
                 .history_asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if asked.get(channel_id).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            if !force && asked.get(channel_id).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
                 return Ok(());
             }
             asked.insert(channel_id.to_owned(), Instant::now());
@@ -843,7 +893,7 @@ impl<S: ClientStorage> Inner<S> {
             let this = Arc::clone(self);
             let channel = message.channel_id.clone();
             tokio::spawn(async move {
-                if let Err(err) = this.ensure_history(&channel).await {
+                if let Err(err) = this.ensure_history(&channel, false).await {
                     tracing::debug!(%err, "history request failed");
                 }
             });
@@ -853,6 +903,13 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn on_message_create(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let message = self.readable_message(data).await?;
+        if matches!(message.content, MessageContent::Pending(_)) {
+            let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.len() >= 500 {
+                pending.remove(0);
+            }
+            pending.push(data.clone());
+        }
         self.emit(Event::MessageCreated(message));
         Ok(())
     }

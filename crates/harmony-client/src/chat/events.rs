@@ -89,6 +89,8 @@ pub enum Event {
     },
     /// A new message, decrypted if possible.
     MessageCreated(Message),
+    /// A message announced as pending by [\`Event::MessageCreated\`] became readable.
+    MessageDecrypted(Message),
     /// A message was edited. `edit` is the edit itself, decrypted, and verified to come from
     /// the message's author.
     MessageUpdated {

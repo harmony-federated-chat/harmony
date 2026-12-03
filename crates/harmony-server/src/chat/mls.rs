@@ -415,7 +415,6 @@ async fn post_commit(
     let added: BTreeSet<Device> = body.added.iter().map(DeviceRef::device).collect();
     let removed: BTreeSet<Device> = body.removed.iter().map(DeviceRef::device).collect();
     let invalid = |why: &str| ChatError::new(ChatCode::InvalidCommit, why.to_owned());
-    let mut lease_id = None;
     match body.kind.as_str() {
         "reconcile" => {
             let id = body
@@ -457,7 +456,6 @@ async fn post_commit(
                     "an added device is not entitled or already a member",
                 ));
             }
-            lease_id = Some(id);
         }
         "external_join" | "resync" => {
             if member && body.kind == "external_join" {
@@ -577,12 +575,14 @@ async fn post_commit(
             welcome_ids.push(((fid.clone(), session.clone()), id));
         }
     }
-    if let Some(id) = &lease_id {
-        sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Every lease of this group names the old epoch and cannot be used any more. Left
+    // pending, it would keep the host from leasing the next change until it expires.
+    sqlx::query(
+        "UPDATE chat_leases SET used = true WHERE group_id = $1 AND kind = 'reconcile' AND NOT used",
+    )
+    .bind(&gid)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     let after = scope::roster(&state, &gid).await?;
     let event = json!({
