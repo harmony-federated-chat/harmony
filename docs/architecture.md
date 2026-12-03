@@ -20,6 +20,21 @@ skeleton exists.
 generation. The home server serves the built static files, so a deployment
 needs no separate web host.
 
+## Federation
+
+Servers never talk chat to each other; clients talk to each host directly. What
+servers ask one another is the status of ID-Certs (core §9.6, §9.7), through the
+`/.p2/core/v1/idcert/` routes, found by the domain of a federation ID. The
+`federation` module of `harmony-server` fetches and caches them
+(`federation::resolver`), runs key trials and issues foreign server access
+tokens (FSATs, `federation::fsat`, `routes::federation`), and provides the real
+certificate store for signed chat writes (`federation::certs`). The gateway and
+the chat routes accept HSATs and FSATs through one authenticator
+(`AppState::tokens`). Server-wide and per-community allow/blocklists decide
+which servers' actors take part (`federation::policy`). See
+[configuration.md](configuration.md) and
+[federation-testing.md](federation-testing.md).
+
 ## Deployment model
 
 A deployment is one server container image (the server binary plus the web
