@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   scope/DM/personal groups, history keys and shares, device sync, encrypted envelopes and
   attachments, vault with passkey-PRF wrapper; multi-device simulations and a 1k-member benchmark.
   `make build` also builds it for wasm32.
+- Server: harmony-chat extension at `/.p2/harmony-chat/v0` (communities, channels, roles, members,
+  invites, DMs, encrypted message storage, attachments, MLS delivery service, vault, reports) with
+  `HARMONY_CHAT_*` and `HARMONY_ALLOW_INVITE_SIGNUPS` settings.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
