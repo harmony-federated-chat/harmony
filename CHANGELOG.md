@@ -24,3 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: typed configuration (env and TOML), structured logging with request IDs,
   problem+json error model, extension route layout, `/.well-known/polyproto-core`,
   capabilities registry and endpoint, zstd compression, body limit and timeout.
+- Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
+  invite-only signups, email login codes, first-admin setup link).
+- Compose: new required `POCKET_ID_API_KEY`; harmony waits for a healthy Pocket ID;
+  `HARMONY_OIDC_DISCOVERY_URL` is wired. New options `HARMONY_POCKET_ID_URL`,
+  `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.

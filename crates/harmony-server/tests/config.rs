@@ -163,4 +163,38 @@ fn gateway_settings_have_defaults_and_can_be_overridden() {
 
     let err = load(None, &[DB, ("HARMONY_GATEWAY_RESUME_WINDOW_SECS", "0")]).unwrap_err();
     assert!(err.contains("HARMONY_GATEWAY_RESUME_WINDOW_SECS"), "{err}");
+
+fn pocket_id_is_optional() {
+    assert!(load(None, &[DB]).unwrap().pocket_id.is_none());
+}
+
+#[test]
+fn pocket_id_settings_are_read_and_the_key_stays_secret() {
+    let config = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411"),
+            ("HARMONY_POCKET_ID_API_KEY", "key-123"),
+            ("ADMIN_EMAIL", "a@example.org"),
+        ],
+    )
+    .unwrap();
+    let pid = config.pocket_id.as_ref().unwrap();
+    assert_eq!(pid.url, "http://pocket-id:1411");
+    assert_eq!(pid.public_url, "http://pocket-id:1411");
+    assert_eq!(pid.harmony_internal_url, "http://harmony:8080");
+    assert_eq!(pid.admin_email.as_deref(), Some("a@example.org"));
+    assert_eq!(pid.api_key.expose(), "key-123");
+    assert!(!format!("{config:?}").contains("key-123"));
+}
+
+#[test]
+fn pocket_id_url_without_api_key_is_rejected() {
+    let err = load(
+        None,
+        &[DB, ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411")],
+    )
+    .unwrap_err();
+    assert!(err.contains("HARMONY_POCKET_ID_API_KEY"), "{err}");
 }

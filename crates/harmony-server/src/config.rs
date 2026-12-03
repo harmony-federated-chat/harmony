@@ -15,6 +15,8 @@ use crate::gateway::GatewayConfig;
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_DOMAIN: &str = "localhost";
 const DEFAULT_WEB_DIR: &str = "/usr/share/harmony/web";
+/// This server as the other containers of the compose stack reach it.
+const DEFAULT_INTERNAL_URL: &str = "http://harmony:8080";
 const DEFAULT_LOG_LEVEL: &str = "info";
 const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -68,6 +70,8 @@ pub struct Config {
     pub log_level: String,
     /// `OpenID` Provider configuration document URL, for `.well-known` discovery.
     pub oidc_discovery_url: Option<String>,
+    /// Pocket ID setup; `None` skips it.
+    pub pocket_id: Option<PocketIdConfig>,
     /// Largest accepted request body, after decompression.
     pub max_body_bytes: usize,
     /// Time a request may take before it is answered with 408.
@@ -78,6 +82,22 @@ pub struct Config {
     pub database_max_connections: u32,
     /// Gateway (WebSocket) behaviour.
     pub gateway: GatewayConfig,
+}
+
+/// How Harmony sets up and talks to its bundled Pocket ID. Present when
+/// `HARMONY_POCKET_ID_URL` is set.
+#[derive(Clone, Debug)]
+pub struct PocketIdConfig {
+    /// Pocket ID as reached by this server, such as `http://pocket-id:1411`.
+    pub url: String,
+    /// Pocket ID as reached by browsers (its `APP_URL`), and the OIDC issuer.
+    pub public_url: String,
+    /// Pocket ID's `STATIC_API_KEY`.
+    pub api_key: Secret,
+    /// This server as reached by Pocket ID (SCIM endpoint, back-channel logout).
+    pub harmony_internal_url: String,
+    /// Email of the first administrator, created on the first run.
+    pub admin_email: Option<String>,
 }
 
 /// All problems found while loading the configuration.
@@ -105,6 +125,11 @@ struct FileConfig {
     log_format: Option<String>,
     log_level: Option<String>,
     oidc_discovery_url: Option<String>,
+    pocket_id_url: Option<String>,
+    pocket_id_public_url: Option<String>,
+    pocket_id_api_key: Option<String>,
+    internal_url: Option<String>,
+    admin_email: Option<String>,
     max_body_bytes: Option<u64>,
     request_timeout_secs: Option<u64>,
     database_connect_timeout_secs: Option<u64>,
@@ -298,6 +323,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             ));
         }
 
+        let pocket_id = self.pocket_id();
+
         let max_body_bytes = self.number(
             "HARMONY_MAX_BODY_BYTES",
             self.file.max_body_bytes,
@@ -351,12 +378,55 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             log_format,
             log_level,
             oidc_discovery_url,
+            pocket_id,
             max_body_bytes: usize::try_from(max_body_bytes).unwrap_or(usize::MAX),
             request_timeout: Duration::from_secs(request_timeout_secs),
             database_connect_timeout: Duration::from_secs(connect_timeout_secs),
             database_max_connections: u32::try_from(max_connections).unwrap_or(u32::MAX),
             gateway,
         }
+    }
+}
+
+impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    fn pocket_id(&mut self) -> Option<PocketIdConfig> {
+        let url = self.text("HARMONY_POCKET_ID_URL", self.file.pocket_id_url.as_ref())?;
+        let public_url = self
+            .text(
+                "HARMONY_POCKET_ID_PUBLIC_URL",
+                self.file.pocket_id_public_url.as_ref(),
+            )
+            .unwrap_or_else(|| url.clone());
+        let internal = self
+            .text("HARMONY_INTERNAL_URL", self.file.internal_url.as_ref())
+            .unwrap_or_else(|| DEFAULT_INTERNAL_URL.to_owned());
+        for (name, value) in [
+            ("HARMONY_POCKET_ID_URL", &url),
+            ("HARMONY_POCKET_ID_PUBLIC_URL", &public_url),
+            ("HARMONY_INTERNAL_URL", &internal),
+        ] {
+            if !valid_http_url(value) {
+                self.problems
+                    .push(format!("{name} must be an http(s) URL, got {value:?}"));
+            }
+        }
+        let api_key = self.text(
+            "HARMONY_POCKET_ID_API_KEY",
+            self.file.pocket_id_api_key.as_ref(),
+        );
+        if api_key.is_none() {
+            self.problems.push(
+                "HARMONY_POCKET_ID_API_KEY is required when HARMONY_POCKET_ID_URL is set"
+                    .to_owned(),
+            );
+        }
+        Some(PocketIdConfig {
+            url,
+            public_url,
+            api_key: Secret(api_key.unwrap_or_default()),
+            harmony_internal_url: internal,
+            admin_email: self.text("ADMIN_EMAIL", self.file.admin_email.as_ref()),
+        })
     }
 }
 

@@ -4,6 +4,7 @@
 //! Harmony home server.
 
 pub mod db;
+pub mod idp;
 
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
 

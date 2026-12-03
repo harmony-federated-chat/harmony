@@ -16,9 +16,11 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["http2", "ws"] }
 harmony-core = { path = "../harmony-core" }
-serde_json = "1"
-serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "time", "sync"] }
 toml = "0.9"
 tower = { version = "0.5", features = ["util"] }

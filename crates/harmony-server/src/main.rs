@@ -3,9 +3,11 @@
 
 use std::{env, process::ExitCode};
 
-use harmony_server::{AppState, Config};
+use harmony_server::{AppState, Config, idp::pocket_id};
 use tokio::{net::TcpListener, signal};
 
+/// How long to wait for Pocket ID to come up.
+const IDP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 #[tokio::main]
 async fn main() -> ExitCode {
     let result = match env::args().nth(1).as_deref() {
@@ -41,6 +43,8 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|err| format!("migrations: {err}"))?;
 
+    start_idp_bootstrap(&config, &pool);
+
     if config.oidc_discovery_url.is_none() {
         tracing::warn!(
             "HARMONY_OIDC_DISCOVERY_URL is not set; /.well-known/polyproto-core answers 503"
@@ -64,6 +68,45 @@ async fn run() -> Result<(), String> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|err| err.to_string())
+}
+
+/// Starts the Pocket ID setup in the background, so the server serves requests
+/// while the identity provider is still starting. Skipped without
+/// `HARMONY_POCKET_ID_URL`.
+fn start_idp_bootstrap(config: &Config, pool: &sqlx::PgPool) {
+    let Some(pid) = &config.pocket_id else {
+        tracing::info!("HARMONY_POCKET_ID_URL is not set; skipping identity provider setup");
+        return;
+    };
+    let setup = pocket_id::Config {
+        internal_url: pid.url.clone(),
+        public_url: pid.public_url.clone(),
+        api_key: pid.api_key.expose().to_owned(),
+        harmony_url: config.public_url.clone(),
+        harmony_internal_url: pid.harmony_internal_url.clone(),
+        admin_email: pid.admin_email.clone(),
+    };
+    let store = pocket_id::PgStore(pool.clone());
+    tokio::spawn(async move {
+        match pocket_id::bootstrap_with_retry(&setup, &store, IDP_TIMEOUT).await {
+            Ok(report) => {
+                if let Some(link) = report.admin_link {
+                    tracing::warn!(
+                        "ADMIN SETUP: open {link} to register a passkey for the administrator (shown once)"
+                    );
+                }
+                tracing::info!(
+                    "identity provider setup done ({})",
+                    if report.changed {
+                        "configured"
+                    } else {
+                        "already up to date"
+                    }
+                );
+            }
+            Err(err) => tracing::error!("identity provider setup failed: {err}"),
+        }
+    });
 }
 
 /// Resolves on ctrl-c or SIGTERM.
