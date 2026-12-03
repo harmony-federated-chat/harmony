@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+//! Protocol types for polyproto (core v1.0-beta.16), without any I/O.
+
+pub mod fid;
+
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
 pub const fn version() -> &'static str {
