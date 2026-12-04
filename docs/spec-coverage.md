@@ -62,3 +62,6 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | §3.2, §10.1 Members from other servers, federation controls | Implemented (host side) | `crates/harmony-server/tests/chat_federation.rs` |
 | §5.12 Public images | Implemented (re-encoded to WebP, no GIF per spec) | `crates/harmony-server/tests/` |
 | §5.14 `DELETE /vault` sensitive action | Implemented | `crates/harmony-server/tests/` |
+| §3.3 Cross-server DMs, tie-break | Implemented (SDK `start_dm`, `all_dms`; no core service discovery yet) | `crates/harmony-server/tests/chat_federation_e2e.rs` |
+| §5.6 `POST /dms` atomic per pair | Implemented | `crates/harmony-server/tests/chat_misc.rs` |
+| §5.13 Inbox | Implemented (server and SDK) | `crates/harmony-server/tests/chat_federation_e2e.rs` |

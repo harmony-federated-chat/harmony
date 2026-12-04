@@ -102,6 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   desktop confirms signing out other devices and deleting the key backup.
 - SDK and desktop: key backup with an optional recovery code (one-time nudge after 7 days), message
   reports, avatar and community icon upload.
+- DMs with people on other servers: inbox items, `ChatClient::start_dm` and `all_dms`, FSAT
+  connection to the DM host; chat spec §3.3 gains the inbox flow and a canonical-DM tie-break
+  (smallest id wins).
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -111,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `POST /dms` is atomic per pair (unique pair key), so concurrent creation yields one `dm`.
 - The signed-in user shows as online in their own member lists and follows their own status
   changes (`presence.update` reaches the actor's own devices; `ready` includes the caller).
 - Desktop: server rail icons are centred.
