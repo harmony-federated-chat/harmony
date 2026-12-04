@@ -10,11 +10,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::auth::TokenSource;
+use super::error::{ChatError, ChatResult};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::login::{Hsat, LoginError, StepUpPrompt, run_sensitive};
 #[cfg(not(target_arch = "wasm32"))]
 use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
-use super::error::{ChatError, ChatResult};
 
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
@@ -130,9 +130,18 @@ impl Api {
     }
 
     /// Uploads a public image (spec §7); returns its ID.
-    pub(crate) async fn post_image(&self, bytes: Vec<u8>, content_type: &str) -> ChatResult<String> {
+    pub(crate) async fn post_image(
+        &self,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> ChatResult<String> {
         let response = self
-            .send(Method::POST, "/images", &[], Body::Typed(bytes, content_type))
+            .send(
+                Method::POST,
+                "/images",
+                &[],
+                Body::Typed(bytes, content_type),
+            )
             .await?;
         let body: Value = response.json().await?;
         body["id"]

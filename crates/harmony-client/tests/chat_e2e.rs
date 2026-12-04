@@ -680,7 +680,11 @@ async fn a_recovery_code_restores_the_key_backup_on_a_new_device() {
         .vault_restore_with_recovery_code("AAAAA-AAAAA-AAAAA-AAAAA-AAAAA")
         .await;
     assert!(err.is_err(), "a wrong code opens nothing");
-    let restored = two.c().vault_restore_with_recovery_code(&code).await.unwrap();
+    let restored = two
+        .c()
+        .vault_restore_with_recovery_code(&code)
+        .await
+        .unwrap();
     assert!(restored >= 1, "{restored} keys restored");
     one.stop();
     two.stop();
@@ -718,7 +722,11 @@ async fn a_reported_message_reaches_the_moderators_with_its_evidence() {
     assert_eq!(report.reporter, bob_fid);
     // Only people with the permission see reports.
     assert!(bob.c().list_reports(&community_id, None).await.is_err());
-    let listed = alice.c().list_reports(&community_id, Some("open")).await.unwrap();
+    let listed = alice
+        .c()
+        .list_reports(&community_id, Some("open"))
+        .await
+        .unwrap();
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].id, report.id);
     let done = alice
@@ -767,7 +775,10 @@ async fn public_images_become_avatars_and_community_icons() {
     let (community_id, _) = community(&alice).await;
 
     let id = alice.c().upload_image(PNG, "image/png").await.unwrap();
-    assert_eq!(alice.c().download_image(&id).await.unwrap(), PNG);
+    // The server re-encodes public images (to WebP), so the bytes differ but are an image.
+    let stored = alice.c().download_image(&id).await.unwrap();
+    assert_eq!(&stored[..4], b"RIFF");
+    assert_eq!(&stored[8..12], b"WEBP");
     let profile = alice.c().set_avatar(Some(&id)).await.unwrap();
     assert_eq!(profile.avatar.as_deref(), Some(id.as_str()));
     assert_eq!(
@@ -783,7 +794,13 @@ async fn public_images_become_avatars_and_community_icons() {
     assert!(alice.c().set_avatar(None).await.unwrap().avatar.is_none());
 
     // The server decides what an image is: text named .png is refused, and so is a wrong type.
-    assert!(alice.c().upload_image(b"not an image", "image/png").await.is_err());
+    assert!(
+        alice
+            .c()
+            .upload_image(b"not an image", "image/png")
+            .await
+            .is_err()
+    );
     assert!(alice.c().upload_image(PNG, "image/jpeg").await.is_err());
     alice.stop();
 }

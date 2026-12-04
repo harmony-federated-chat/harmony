@@ -235,6 +235,18 @@ impl<S: ClientStorage> ChatClient<S> {
         self.registry.set_server_url(domain, url);
     }
 
+    pub(super) fn api(&self) -> &Api {
+        &self.inner.api
+    }
+
+    pub(super) fn engine(&self) -> &tokio::sync::Mutex<E2eeEngine<S>> {
+        &self.inner.engine
+    }
+
+    pub(super) fn on_id(&self, id: &str) -> Arc<Inner<S>> {
+        self.on(id)
+    }
+
     /// The connection that serves object `id` (community, channel, DM): the host it was
     /// seen on, else the home server.
     fn on(&self, id: &str) -> Arc<Inner<S>> {

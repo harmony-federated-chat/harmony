@@ -114,9 +114,9 @@ impl<S: ClientStorage> ChatClient<S> {
             let evidence = engine.report_evidence(&envelope, &*host.resolver);
             super::inner::Inner::save(&engine);
             evidence.map_err(|e| match e {
-                E2eeError::KeyMissing | E2eeError::CertPending => ChatError::protocol(
-                    "this message cannot be read yet, so it cannot be reported",
-                ),
+                E2eeError::KeyMissing | E2eeError::CertPending => {
+                    ChatError::protocol("this message cannot be read yet, so it cannot be reported")
+                }
                 other => e2ee(other),
             })?
         };
@@ -140,7 +140,10 @@ impl<S: ClientStorage> ChatClient<S> {
         community_id: &str,
         status: Option<&str>,
     ) -> ChatResult<Paged<Report>> {
-        let query: Vec<(&str, String)> = status.map(|s| ("status", s.to_owned())).into_iter().collect();
+        let query: Vec<(&str, String)> = status
+            .map(|s| ("status", s.to_owned()))
+            .into_iter()
+            .collect();
         self.on_id(community_id)
             .api
             .typed(
@@ -168,14 +171,23 @@ impl<S: ClientStorage> ChatClient<S> {
             body["note"] = json!(n);
         }
         self.api()
-            .typed(Method::PATCH, &format!("/reports/{report_id}"), &[], Some(&body))
+            .typed(
+                Method::PATCH,
+                &format!("/reports/{report_id}"),
+                &[],
+                Some(&body),
+            )
             .await
     }
 
     // ---- vault -------------------------------------------------------------------
 
     async fn vault_info(&self) -> ChatResult<Option<VaultInfo>> {
-        match self.api().typed::<VaultInfo>(Method::GET, "/vault", &[], None).await {
+        match self
+            .api()
+            .typed::<VaultInfo>(Method::GET, "/vault", &[], None)
+            .await
+        {
             Ok(info) => Ok(Some(info)),
             Err(ChatError::Api {
                 code: ChatErrorCode::NotFound,
@@ -246,7 +258,10 @@ impl<S: ClientStorage> ChatClient<S> {
                     info
                 };
                 self.api()
-                    .post("/vault", &json!({ "vault_id": info.vault_id, "wrappers": [] }))
+                    .post(
+                        "/vault",
+                        &json!({ "vault_id": info.vault_id, "wrappers": [] }),
+                    )
                     .await?;
                 Ok(())
             }
@@ -273,7 +288,10 @@ impl<S: ClientStorage> ChatClient<S> {
                 Method::PUT,
                 &format!("/vault/wrappers/{}", wrapper.id),
                 &[],
-                Some(&serde_json::to_value(&wrapper).map_err(|e| ChatError::protocol(e.to_string()))?),
+                Some(
+                    &serde_json::to_value(&wrapper)
+                        .map_err(|e| ChatError::protocol(e.to_string()))?,
+                ),
             )
             .await?;
         Ok(code)
@@ -303,7 +321,10 @@ impl<S: ClientStorage> ChatClient<S> {
                 Method::PUT,
                 &format!("/vault/wrappers/{}", wrapper.id),
                 &[],
-                Some(&serde_json::to_value(&wrapper).map_err(|e| ChatError::protocol(e.to_string()))?),
+                Some(
+                    &serde_json::to_value(&wrapper)
+                        .map_err(|e| ChatError::protocol(e.to_string()))?,
+                ),
             )
             .await?;
         Ok(())
@@ -374,14 +395,21 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If there is no vault or the code does not open it.
     pub async fn vault_restore_with_recovery_code(&self, code: &str) -> ChatResult<usize> {
-        let info = self.vault_info().await?.ok_or_else(ChatError::not_found)?;
+        let info = self
+            .vault_info()
+            .await?
+            .ok_or_else(|| ChatError::protocol("there is no key backup to restore"))?;
         {
             let mut engine = self.engine().lock().await;
             if engine.vault_id().map_err(e2ee)?.is_none() {
-                engine.vault_unlock_recovery(&info, code).map_err(|e| match e {
-                    E2eeError::VaultUnavailable => ChatError::protocol("that recovery code is not right"),
-                    other => e2ee(other),
-                })?;
+                engine
+                    .vault_unlock_recovery(&info, code)
+                    .map_err(|e| match e {
+                        E2eeError::VaultUnavailable => {
+                            ChatError::protocol("that recovery code is not right")
+                        }
+                        other => e2ee(other),
+                    })?;
                 super::inner::Inner::save(&engine);
             } else if engine.vault_unlock_recovery(&info, code).is_err() {
                 return Err(ChatError::protocol("that recovery code is not right"));
@@ -399,7 +427,9 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the user does not confirm or the server refuses.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn delete_vault(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
-        self.api().sensitive(Method::DELETE, "/vault", prompt).await?;
+        self.api()
+            .sensitive(Method::DELETE, "/vault", prompt)
+            .await?;
         Ok(())
     }
 }

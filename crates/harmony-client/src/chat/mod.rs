@@ -16,6 +16,7 @@
     clippy::similar_names
 )]
 
+mod account;
 mod auth;
 mod client;
 mod error;
@@ -28,6 +29,7 @@ mod model;
 mod renew;
 mod storage;
 
+pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
 pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
@@ -39,8 +41,8 @@ pub use message::{
 };
 pub use model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
-    NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready, Role,
-    Space,
+    NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready, Report,
+    Role, Space, VaultStatus,
 };
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
