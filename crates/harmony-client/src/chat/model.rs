@@ -398,6 +398,7 @@ pub struct Report {
 
 /// What this actor's key backup (the vault, §4.9) looks like.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VaultStatus {
     /// The provider has a vault for this actor.
     pub exists: bool,

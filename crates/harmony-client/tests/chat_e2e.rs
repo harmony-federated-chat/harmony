@@ -736,15 +736,12 @@ async fn a_reported_message_reaches_the_moderators_with_its_evidence() {
         .unwrap();
     assert_eq!(done.status, "resolved");
     assert_eq!(done.note.as_deref(), Some("removed"));
-    assert!(
-        alice
-            .c()
-            .list_reports(&community_id, Some("open"))
-            .await
-            .unwrap()
-            .items
-            .is_empty()
-    );
+    let open = alice
+        .c()
+        .list_reports(&community_id, Some("open"))
+        .await
+        .unwrap();
+    assert_eq!(open.items.len(), 0);
     // A made-up reason is refused by the server; nothing to report is an error here.
     assert!(
         bob.c()
