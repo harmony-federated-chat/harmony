@@ -33,7 +33,12 @@ use super::{
 };
 
 /// Commit body: commit, GroupInfo and Welcome together (spec §7).
-const MAX_COMMIT_BYTES: usize = 4 * 1024 * 1024;
+///
+/// 16 MiB because the hybrid ML-KEM suite makes every leaf of the ratchet tree about 2.2 KB:
+/// a commit adding one device to a group of 1000 is about 5.7 MB (spec §7).
+const MAX_COMMIT_BYTES: usize = 16 * 1024 * 1024;
+/// HTTP body limit of the commit route: the JSON carries the three blobs as base64url.
+pub(crate) const COMMIT_BODY_LIMIT: usize = MAX_COMMIT_BYTES.div_ceil(3) * 4 + 64 * 1024;
 /// Targeted application messages per sender and epoch (spec §7).
 const MAX_TARGETED_PER_EPOCH: i64 = 500;
 /// History request entries (spec §7).
@@ -49,7 +54,7 @@ pub(crate) fn routes() -> Router<ChatState> {
             "/mls/groups/{gid}/commits",
             get(list_commits)
                 .post(post_commit)
-                .layer(DefaultBodyLimit::max(MAX_COMMIT_BYTES + 64 * 1024)),
+                .layer(DefaultBodyLimit::max(COMMIT_BODY_LIMIT)),
         )
         .route("/mls/groups/{gid}/stale-leaves", post(stale_leaves))
         .route("/mls/groups/{gid}/messages", post(post_app_message))
@@ -1187,4 +1192,25 @@ pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
         scope::reconcile_group(state, &id).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Measured with the hybrid ML-KEM suite (crates/harmony-e2ee bench): one commit
+    /// adding a member to a 1000-device group is 1.2 MB, with a 2.2 MB GroupInfo and a
+    /// 2.2 MB Welcome (every leaf carries two 1.2 KB ML-KEM public keys).
+    const COMMIT_1000_DEVICES: usize = 1_200_000 + 2_230_000 + 2_230_000;
+
+    #[test]
+    fn commit_limit_fits_a_thousand_device_group_with_pq_keys() {
+        assert!(MAX_COMMIT_BYTES >= 2 * COMMIT_1000_DEVICES);
+    }
+
+    #[test]
+    fn commit_body_limit_counts_base64() {
+        // The body is JSON with three base64url blobs, a third bigger than the bytes.
+        assert!(COMMIT_BODY_LIMIT >= MAX_COMMIT_BYTES.div_ceil(3) * 4);
+    }
 }

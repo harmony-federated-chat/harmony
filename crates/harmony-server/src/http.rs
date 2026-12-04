@@ -31,12 +31,16 @@ use crate::{
 pub fn apply(router: Router, config: &Config) -> Router {
     // The extractor-level limit is the configured one; the hard limit below is larger so that
     // routes that opt out with `DefaultBodyLimit::disable()` (encrypted attachment uploads, up to
-    // the configured attachment size) can take bigger bodies.
-    let hard_limit = config.max_body_bytes.max(
-        usize::try_from(config.chat.max_attachment_bytes)
-            .unwrap_or(usize::MAX)
-            .saturating_add(1024),
-    );
+    // the configured attachment size) and MLS commits (hybrid ML-KEM trees are large) can take bigger
+    // bodies.
+    let hard_limit = config
+        .max_body_bytes
+        .max(
+            usize::try_from(config.chat.max_attachment_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1024),
+        )
+        .max(crate::chat::COMMIT_BODY_LIMIT);
     router
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
         .layer(

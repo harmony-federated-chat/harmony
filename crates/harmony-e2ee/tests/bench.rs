@@ -65,6 +65,34 @@ fn thousand_members_in_one_scope_group() {
     };
     let group = w.host.group(&gid).group.clone();
     let resolver = w.resolver.clone();
+    // Sizes the server limits (spec §7) must fit: with the hybrid ML-KEM suite
+    // every leaf carries two 1.2 KB public keys.
+    let kp = w
+        .engine(&late)
+        .key_package_batch(1, false)
+        .unwrap()
+        .key_packages[0]
+        .clone();
+    println!("key package: {} bytes", kp.as_slice().len());
+    println!(
+        "Welcome into 1000 members: {} bytes",
+        item.welcome.as_slice().len()
+    );
+    println!(
+        "GroupInfo with ratchet tree (1000 members): {} bytes",
+        w.host.group(&gid).group_info.as_slice().len()
+    );
+    println!(
+        "commit adding 1 to 1000: {} bytes",
+        w.host
+            .group(&gid)
+            .commits
+            .last()
+            .unwrap()
+            .commit
+            .as_slice()
+            .len()
+    );
     let t = Instant::now();
     w.engine(&late)
         .process_welcome(common::HOST, &item, &group, &resolver)

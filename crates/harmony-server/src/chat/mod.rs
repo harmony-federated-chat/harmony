@@ -39,6 +39,7 @@ mod keys;
 mod members;
 mod messages;
 mod mls;
+pub(crate) use mls::COMMIT_BODY_LIMIT;
 mod model;
 pub mod perms;
 mod presence;
