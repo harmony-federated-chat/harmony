@@ -159,7 +159,9 @@ impl IdCert {
             return Err(CertError::UnsupportedVersion);
         }
         let serial = Serial::from_be_bytes(tbs.serial_number.as_bytes())?;
-        let alg = Algorithm::from_identifier(&tbs.signature)?;
+        if Algorithm::from_identifier(&tbs.signature)? != Algorithm::Ed25519 {
+            return Err(CertError::Key(crate::keys::KeyError::UnsupportedAlgorithm));
+        }
         if tbs.signature != cert.signature_algorithm {
             return Err(CertError::SignatureAlgorithmMismatch);
         }
@@ -181,22 +183,23 @@ impl IdCert {
         if validity.not_before > validity.not_after {
             return Err(CertError::InvalidValidity);
         }
-        let key = VerifyingKey::from_spki(&tbs.subject_public_key_info)?;
         let exts = tbs
             .extensions
             .as_deref()
             .ok_or(CertError::MissingExtensions)?;
         let parsed = ext::parse(exts)?;
+        let (alt_key, alt_signature) = ext::require_alt(&parsed)?;
+        let key = VerifyingKey::from_spki_pair(&tbs.subject_public_key_info, alt_key)?;
         let kind = kind_of(&subject);
         parsed.caps.check_profile(kind)?;
         if kind == EntityKind::HomeServer && (tbs.issuer != tbs.subject || issuer != subject) {
             return Err(CertError::NotSelfSigned);
         }
-        let signature = Signature::from_bytes(
-            alg,
+        let signature = Signature::from_parts(
             cert.signature
                 .as_bytes()
                 .ok_or(CertError::Key(crate::keys::KeyError::MalformedSignature))?,
+            alt_signature,
         )?;
         Ok(Self {
             subject,
@@ -273,9 +276,21 @@ impl IdCert {
         self.verify_signature(&issuer.key)
     }
 
+    /// Both signatures must verify: the Ed25519 one over the whole
+    /// `TBSCertificate`, the ML-DSA one in `altSignatureValue` over the
+    /// `TBSCertificate` without that extension.
     fn verify_signature(&self, key: &VerifyingKey) -> Result<(), CertError> {
-        key.verify(&self.cert.tbs_certificate.to_der()?, &self.signature)
-            .map_err(|_| CertError::InvalidSignature)
+        let tbs = &self.cert.tbs_certificate;
+        let ed = key.verify_ed25519(&tbs.to_der()?, &self.signature.ed25519_bytes());
+        let ml = key.verify_ml_dsa(
+            &without_alt_signature(tbs).to_der()?,
+            self.signature.ml_dsa_bytes(),
+        );
+        if ed.is_ok() && ml.is_ok() {
+            Ok(())
+        } else {
+            Err(CertError::InvalidSignature)
+        }
     }
 
     /// Whether `self` renews `old` in the sense of §9.1: same subject (and so
@@ -380,11 +395,12 @@ fn issue_inner(
             .unwrap_or_else(|| ext::key_identifier(&issuer.key));
         extensions.push(ext::authority_key_id_extension(&id)?);
     }
-    let alg = issuer_key.algorithm().identifier();
+    extensions.extend(ext::alt_key_extensions(csr.public_key())?);
+    let alg = Algorithm::Ed25519.identifier();
     let tbs = TbsCertificate {
         version: Version::V3,
         serial_number: SerialNumber::new(serial.as_be_bytes())?,
-        signature: alg.clone(),
+        signature: alg,
         issuer: issuer_name,
         validity: Validity {
             not_before: to_time(validity.not_before)?,
@@ -396,13 +412,33 @@ fn issue_inner(
         subject_unique_id: None,
         extensions: Some(extensions),
     };
-    let sig = issuer_key.sign(&tbs.to_der()?);
-    let cert = Certificate {
+    IdCert::from_der(&sign_tbs_der(tbs, issuer_key)?)
+}
+
+/// The `TBSCertificate` without its `altSignatureValue` extension: what the ML-DSA signature covers.
+fn without_alt_signature(tbs: &TbsCertificate) -> TbsCertificate {
+    let mut stripped = tbs.clone();
+    stripped.extensions = tbs.extensions.as_deref().map(ext::without_alt_signature);
+    stripped
+}
+
+/// Adds the ML-DSA `altSignatureValue` to `tbs` (replacing an old one), then signs the whole with
+/// Ed25519, as the certificate's own signature.
+fn sign_tbs_der(mut tbs: TbsCertificate, key: &SigningKey) -> Result<Vec<u8>, CertError> {
+    if tbs.extensions.is_some() {
+        let mut stripped = without_alt_signature(&tbs);
+        let alt = key.sign_ml_dsa(&stripped.to_der()?);
+        let mut exts = stripped.extensions.take().unwrap_or_default();
+        exts.push(ext::alt_signature_extension(&alt)?);
+        tbs.extensions = Some(exts);
+    }
+    let sig = key.sign_ed25519(&tbs.to_der()?);
+    Ok(Certificate {
+        signature_algorithm: tbs.signature.clone(),
         tbs_certificate: tbs,
-        signature_algorithm: alg,
-        signature: BitString::from_bytes(&sig.to_bytes())?,
-    };
-    IdCert::from_der(&cert.to_der()?)
+        signature: BitString::from_bytes(&sig)?,
+    }
+    .to_der()?)
 }
 
 #[cfg(test)]
@@ -413,12 +449,5 @@ pub(super) fn tests_time(secs: u64) -> Time {
 /// Signs an arbitrary (possibly invalid) TBS certificate; for negative tests.
 #[cfg(test)]
 pub(super) fn sign_tbs(tbs: TbsCertificate, key: &SigningKey) -> Vec<u8> {
-    let sig = key.sign(&tbs.to_der().unwrap());
-    Certificate {
-        signature_algorithm: tbs.signature.clone(),
-        tbs_certificate: tbs,
-        signature: BitString::from_bytes(&sig.to_bytes()).unwrap(),
-    }
-    .to_der()
-    .unwrap()
+    sign_tbs_der(tbs, key).unwrap()
 }

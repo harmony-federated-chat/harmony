@@ -352,7 +352,7 @@ async fn signed_writes_work_for_local_and_foreign_actors_with_real_certificates(
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // A signature by another key does not verify.
-    let other = harmony_core::keys::SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let other = harmony_core::keys::SigningKey::generate(&mut rand::rngs::OsRng);
     let (status, body) = send(token.clone(), envelope(&alice, &general, &group, &other)).await;
     assert_eq!(
         (status, code(&body)),

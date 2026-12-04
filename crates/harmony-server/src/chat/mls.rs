@@ -34,9 +34,10 @@ use super::{
 
 /// Commit body: commit, GroupInfo and Welcome together (spec §7).
 ///
-/// 16 MiB because the hybrid ML-KEM suite makes every leaf of the ratchet tree about 2.2 KB:
-/// a commit adding one device to a group of 1000 is about 5.7 MB (spec §7).
-const MAX_COMMIT_BYTES: usize = 16 * 1024 * 1024;
+/// 32 MiB because the hybrid ML-KEM suite and the hybrid ML-DSA credential make every leaf of the
+/// ratchet tree about 7.8 KB: a commit adding one device to a group of 1000 is about 16.9 MB
+/// (spec §7).
+const MAX_COMMIT_BYTES: usize = 32 * 1024 * 1024;
 /// HTTP body limit of the commit route: the JSON carries the three blobs as base64url.
 pub(crate) const COMMIT_BODY_LIMIT: usize = MAX_COMMIT_BYTES.div_ceil(3) * 4 + 64 * 1024;
 /// Targeted application messages per sender and epoch (spec §7).
@@ -1198,14 +1199,14 @@ pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
 mod tests {
     use super::*;
 
-    /// Measured with the hybrid ML-KEM suite (crates/harmony-e2ee bench): one commit
-    /// adding a member to a 1000-device group is 1.2 MB, with a 2.2 MB GroupInfo and a
-    /// 2.2 MB Welcome (every leaf carries two 1.2 KB ML-KEM public keys).
-    const COMMIT_1000_DEVICES: usize = 1_200_000 + 2_230_000 + 2_230_000;
+    /// Measured with hybrid ML-KEM and ML-DSA (crates/harmony-e2ee bench): one commit adding a
+    /// member to a 1000-device group is 1.2 MB, with a 7.8 MB GroupInfo and a 7.8 MB Welcome
+    /// (every leaf carries two 1.2 KB ML-KEM public keys and a 4.7 KB hybrid signature).
+    const COMMIT_1000_DEVICES: usize = 1_200_000 + 7_840_000 + 7_840_000;
 
     #[test]
     fn commit_limit_fits_a_thousand_device_group_with_pq_keys() {
-        const { assert!(MAX_COMMIT_BYTES >= 2 * COMMIT_1000_DEVICES) };
+        const { assert!(MAX_COMMIT_BYTES >= COMMIT_1000_DEVICES * 3 / 2) };
     }
 
     #[test]

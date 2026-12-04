@@ -62,6 +62,10 @@ pub enum CertError {
     /// A key or signature is invalid or uses an unsupported algorithm.
     #[error("key error: {0}")]
     Key(#[from] KeyError),
+    /// The ML-DSA half is missing: Harmony requires `subjectAltPublicKeyInfo`,
+    /// `altSignatureAlgorithm` and `altSignatureValue` next to the Ed25519 parts.
+    #[error("the post-quantum key or signature is missing")]
+    MissingPostQuantumPart,
     /// The version is not v3 (certificate) or v1 (request), core §4.3.
     #[error("unsupported version")]
     UnsupportedVersion,

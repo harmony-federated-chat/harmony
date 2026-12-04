@@ -94,7 +94,7 @@ use tower::ServiceExt;
 /// An in-memory home server identity for `example.org`, valid now.
 pub fn identity() -> Arc<ServerIdentity> {
     let settings = config(&[]).identity;
-    let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let csr = IdCsr::home_server("example.org", &key).unwrap();
     let now = now_secs();
     let cert = IdCert::self_sign(
@@ -142,7 +142,7 @@ pub fn csr_pem(fid: &Fid, session_id: &str, key: &SigningKey) -> String {
 }
 
 pub fn new_key() -> SigningKey {
-    SigningKey::generate_ed25519(&mut rand::rngs::OsRng)
+    SigningKey::generate(&mut rand::rngs::OsRng)
 }
 
 /// What the fake knows about one HSAT.

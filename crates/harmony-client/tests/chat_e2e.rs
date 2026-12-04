@@ -70,7 +70,7 @@ struct HomeServer {
 
 impl HomeServer {
     fn new(domain: &str) -> Self {
-        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::home_server(domain, &key).unwrap();
         let validity = ValidityPeriod {
             not_before: now_s() - 7200,
@@ -85,7 +85,7 @@ impl HomeServer {
     }
 
     fn issue(&mut self, fid: &str, session: &str) -> (SigningKey, IdCert) {
-        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::actor(
             &fid.parse::<Fid>().unwrap(),
             session.parse::<SessionId>().unwrap(),

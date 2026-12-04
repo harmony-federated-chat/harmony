@@ -94,7 +94,7 @@ pub struct HomeServer {
 
 impl HomeServer {
     pub fn new(rng: &mut ChaCha20Rng, domain: &str, now_s: u64) -> Self {
-        let key = SigningKey::generate_ed25519(rng);
+        let key = SigningKey::generate(rng);
         let csr = IdCsr::home_server(domain, &key).unwrap();
         let validity = ValidityPeriod {
             not_before: now_s - 7200,
@@ -115,7 +115,7 @@ impl HomeServer {
         session: &str,
         now_s: u64,
     ) -> (SigningKey, IdCert) {
-        let key = SigningKey::generate_ed25519(rng);
+        let key = SigningKey::generate(rng);
         let fid: Fid = fid.parse().unwrap();
         let sid: SessionId = session.parse().unwrap();
         let csr = IdCsr::actor(&fid, sid, &key).unwrap();

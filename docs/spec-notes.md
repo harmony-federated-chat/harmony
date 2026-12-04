@@ -546,9 +546,60 @@ event. `oldInvalidSince` is the time of the replacement.
 - **Cost** (1000-device group, release build): adding a device commit 135 -> 366 ms, Welcome
   141 -> 185 ms, rotation commit 142 -> 478 ms, member processing a rotation 68 ms, encrypt
   34 -> 81 ms, decrypt 0.18 -> 0.19 ms.
-- **ML-DSA.** Deferred. Signatures are checked when made, so harvest-now-decrypt-later cannot
-  forge them later; ID-Certs are Ed25519 as polyproto core requires.
+- **ML-DSA.** Added the same day as hybrid signatures; see the next section.
 - **TLS.** `rustls` uses the aws-lc-rs provider with `prefer-post-quantum`, which offers
   `X25519MLKEM768` first and keeps X25519, secp256r1 and secp384r1. Peers without ML-KEM
   (older servers) negotiate X25519. `ring` stays in the build only for sqlx's database TLS.
+
+## harmony-chat §4.2.6 Hybrid Ed25519 + ML-DSA-87 signatures
+
+Decided 2026-12-04 (project owner), after the NSA advisory of 2026-12-02: a signature is valid only
+if the Ed25519 part and the ML-DSA part verify. The normative text is chat spec §4.2.6; this is the
+reasoning.
+
+- **Representation.** Chosen: option (b), a standard Ed25519 ID-Cert with the ML-DSA key and a
+  co-signature in the non-critical X.509 extensions `subjectAltPublicKeyInfo`,
+  `altSignatureAlgorithm` and `altSignatureValue` (ITU-T X.509 2019 §9.8), the "alternative
+  signature" mechanism. polyproto core §4.2 requires Ed25519 and allows alternatives; an
+  Ed25519-only peer sees a normal certificate and verifies the Ed25519 signature, and Harmony
+  peers require both. Rejected: composite keys and signatures
+  (draft-ietf-lamps-pq-composite-sigs, `id-MLDSA87-Ed25519-SHA512`): the certificate's key and
+  signature algorithms become unknown to an Ed25519-only peer, which then cannot parse the key at
+  all. The extension approach has a cost: ML-DSA bytes are only checked by peers that know them,
+  and a downgrade (stripping the extensions) is prevented by the Ed25519 signature covering them
+  and by Harmony peers refusing certificates without them.
+- **Other signatures** (messages, key trials, challenges, cache validity, envelopes, the MLS
+  credential): one field carries `Ed25519 (64) || ML-DSA-87 (4627)`, so no JSON or wire format gained a
+  field. A peer that only knows Ed25519 reads the first 64 bytes. The coordinator's brief asked
+  for the ML-DSA part "as an extra field next to every Ed25519 signature"; one field with a fixed
+  length split was chosen instead because the fields are hex or base64 strings in a dozen
+  formats and one choke point (`Signature::from_bytes` and `VerifyingKey::verify` in
+  `harmony_core::keys`) is what guarantees that no path checks one half only.
+- **Parameter set.** ML-DSA-87 (key 2592 B, signature 4627 B) over ML-DSA-65 (1952 B, 3309 B):
+  CNSA 2.0 names ML-DSA-87, the advisory concerns the whole public-key stack, and the extra
+  size (0.6 KB per key, 1.3 KB per signature) is small against a 7.7 KB certificate. The level
+  is one `use` line in `harmony_core::keys::mldsa`.
+- **Implementation.** `libcrux-ml-dsa` 0.0.12 (Cryspen, formally verified in part, already in the
+  tree through the openmls libcrux provider, portable code on wasm32). Signing is deterministic
+  (an all-zero `rnd` of FIPS 204) like Ed25519.
+- **Independent seeds.** `SigningKey::generate` draws both seeds from the RNG. A key whose ML-DSA
+  seed is derived from the Ed25519 seed would fall with Ed25519, so `from_test_seed` (which
+  does exactly that) is for tests and fixtures only.
+- **Credential.** The `harmony_idcert` credential no longer embeds the certificate DER, only its
+  serial: embedded, a leaf cost 18 KB and a 1000-device Welcome 18 MB; without it a key package
+  is 9.1 KB and the Welcome 7.8 MB. Validators already needed the certificate store (rule 5), which
+  holds all certificates of a session.
+- **MLS handshake signatures.** openmls 0.10-rc.1 has pure ML-DSA suites (for example
+  `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87`, `0x0907`) but no hybrid signature scheme, and no
+  PQ suite that keeps Ed25519 next to ML-DSA. Taking a pure suite would trade the hybrid KEM and
+  the hybrid signature for single algorithms. Kept: suite `0x004F`, Ed25519 leaf signatures,
+  bound to the hybrid identity by the credential. Residual risk is in spec §4.2.6.
+- **Cost** (1000-device group, release build): key package 3.5 -> 9.1 KB; Welcome and GroupInfo
+  2.2 -> 7.8 MB; commit adding one device 366 ms -> 1.11 s, rotation commit 478 ms -> 1.15 s,
+  Welcome 185 -> 491 ms, encrypt 81 -> 270 ms, decrypt 0.19 -> 0.52 ms. Limits raised: commit body
+  32 MiB, peer responses 1 MiB (a bundle of renewed certificates).
+- **Keys on disk.** The server key, device keys and the e2ee device record use the hybrid PKCS #8.
+  An Ed25519-only key from before this change is refused with a message; there is no
+  migration (pre-release, no deployed users), so an existing server key and its stored
+  certificate must be removed.
 
