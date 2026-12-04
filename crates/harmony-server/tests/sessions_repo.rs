@@ -197,6 +197,33 @@ async fn an_expired_cert_ends_the_session() {
 }
 
 #[tokio::test]
+async fn a_renewed_cert_keeps_the_session_alive_past_the_first_expiry() {
+    let Some(pool) = pool().await else { return };
+    let repo = SessionRepo::new(pool);
+    let fid = format!("a{}@example.org", uniq());
+    let (id, token) = active(&repo, &fid, "sub", None).await;
+    let soon = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2;
+    assert!(
+        repo.consume_initial_allowance(id, "s1", 7, soon)
+            .await
+            .unwrap()
+    );
+    assert!(repo.authenticate(&token).await.unwrap().is_some());
+    // Renewal: another serial, a later end. Never earlier, and only for this actor's session.
+    assert!(repo.extend_id_cert(&fid, "s1", 8, 4_000_000_000).await.unwrap());
+    assert!(!repo.extend_id_cert("other@example.org", "s1", 9, 4_000_000_000).await.unwrap());
+    assert!(repo.extend_id_cert(&fid, "s1", 9, 1000).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let session = repo.authenticate(&token).await.unwrap().expect("still valid");
+    assert_eq!(session.session_id.as_deref(), Some("s1"));
+    assert_eq!(repo.list(&fid, id).await.unwrap()[0].id_cert_serial, Some(9));
+}
+
+#[tokio::test]
 async fn listing_shows_only_the_actors_own_sessions() {
     let Some(pool) = pool().await else { return };
     let repo = SessionRepo::new(pool);
