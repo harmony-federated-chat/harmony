@@ -98,30 +98,19 @@ async fn create(
         return Err(ChatError::limit("group DM participants"));
     }
     let name = util::optional_text("name", body.name.as_deref(), 100)?;
-    if others.len() == 1 {
-        let other = others.iter().next().cloned().unwrap_or_default();
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT c.id FROM chat_channels c \
-             JOIN chat_dm_recipients a ON a.channel_id = c.id AND a.fid = $1 \
-             JOIN chat_dm_recipients b ON b.channel_id = c.id AND b.fid = $2 \
-             WHERE c.type = 'dm' LIMIT 1",
-        )
-        .bind(&caller.fid)
-        .bind(&other)
-        .fetch_optional(state.pool())
-        .await?;
-        if let Some(id) = existing {
-            let channel = access::channel(state.pool(), &id)
-                .await?
-                .ok_or_else(ChatError::not_found)?;
-            return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
-        }
-    }
     let id = ulid();
     let kind = if others.len() == 1 { "dm" } else { "group_dm" };
+    // A `dm` carries a pair key: the unique index makes two concurrent creations of the same
+    // pair resolve to one channel.
+    let pair_key = (kind == "dm").then(|| {
+        let mut fids = [caller.fid.as_str(), others.iter().next().map_or("", |f| f)];
+        fids.sort_unstable();
+        fids.join("|")
+    });
     let mut tx = state.pool().begin().await?;
-    sqlx::query(
-        "INSERT INTO chat_channels (id, type, name, owner, created_at) VALUES ($1, $2, $3, $4, $5)",
+    let inserted = sqlx::query(
+        "INSERT INTO chat_channels (id, type, name, owner, created_at, pair_key) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (pair_key) WHERE pair_key IS NOT NULL DO NOTHING",
     )
     .bind(&id)
     .bind(kind)
@@ -132,8 +121,22 @@ async fn create(
         Some(&caller.fid)
     })
     .bind(now_ms())
+    .bind(&pair_key)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        tx.rollback().await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT id FROM chat_channels WHERE pair_key = $1")
+                .bind(&pair_key)
+                .fetch_optional(state.pool())
+                .await?;
+        let channel = access::channel(state.pool(), &existing.ok_or_else(ChatError::not_found)?)
+            .await?
+            .ok_or_else(ChatError::not_found)?;
+        return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
+    }
     for fid in others.iter().chain(std::iter::once(&caller.fid)) {
         sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
             .bind(&id)

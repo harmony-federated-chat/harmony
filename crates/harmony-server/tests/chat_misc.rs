@@ -15,6 +15,36 @@ use chat_support::{World, code};
 use harmony_server::chat::{CertLookup, b64u, perms};
 use serde_json::json;
 
+/// Two people starting a DM with each other at the same moment get one channel (spec §5.6).
+#[tokio::test]
+async fn concurrent_dm_creation_yields_one_channel() {
+    let w = world!();
+    for _ in 0..10 {
+        let (alice, bob) = (w.user(), w.user());
+        let (a, b, a2, b2) = tokio::join!(
+            w.post(&alice, "/dms", json!({ "recipients": [bob.fid] })),
+            w.post(&bob, "/dms", json!({ "recipients": [alice.fid] })),
+            w.post(&alice, "/dms", json!({ "recipients": [bob.fid] })),
+            w.post(&bob, "/dms", json!({ "recipients": [alice.fid] })),
+        );
+        let results = [&a, &b, &a2, &b2];
+        for (status, body) in results {
+            assert!(
+                *status == StatusCode::CREATED || *status == StatusCode::OK,
+                "{status} {body}"
+            );
+        }
+        let created = results
+            .iter()
+            .filter(|(s, _)| *s == StatusCode::CREATED)
+            .count();
+        assert_eq!(created, 1, "exactly one request creates the DM");
+        assert!(results.iter().all(|(_, body)| body["id"] == a.1["id"]));
+        let (_, list) = w.get(&alice, &format!("/dms?with={}", bob.fid)).await;
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn dms_group_dms_and_blocks() {
     let w = world!();
