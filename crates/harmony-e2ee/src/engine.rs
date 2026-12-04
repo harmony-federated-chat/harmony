@@ -2117,7 +2117,7 @@ impl<S: Storage> E2eeEngine<S> {
 }
 
 fn new_crypto() -> Result<CryptoProvider, E2eeError> {
-    CryptoProvider::new().map_err(|e| E2eeError::mls(e))
+    CryptoProvider::new().map_err(E2eeError::mls)
 }
 
 fn validate_kp_in(kp: KeyPackageIn, crypto: &CryptoProvider) -> Result<KeyPackage, E2eeError> {
