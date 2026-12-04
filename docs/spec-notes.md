@@ -626,3 +626,49 @@ reasoning.
   migration (pre-release, no deployed users), so an existing server key and its stored
   certificate must be removed.
 
+
+## Interop with polyproto-rs
+
+Tests: `interop/polyproto-rs/` (`make interop`), against `polyproto =0.22.0-alpha.3` (2026-11-19,
+MPL-2.0, used as a library only). The newest stable, 0.21.0, targets core beta.13 and has no
+Ed25519 backend; neither release tracks beta.16. Where the two sides disagree, "right" below
+means "matches the pinned beta.16 text"; where the text is silent, no side is wrong.
+
+- **Hybrid certificates and Ed25519-only peers.** The Ed25519 subject key and signature are plain
+  RFC 8410, and the ML-DSA material sits in non-critical extensions, which §3.3 allows. A generic
+  X.509 reader (verify over the received TBS bytes, ignore unknown non-critical extensions)
+  verifies every Harmony certificate and CSR. polyproto-rs *parses* them but cannot *verify*
+  them: it converts to typed structs and checks the signature over a re-encoding, which drops
+  every extension it does not model (`subjectKeyIdentifier`, `authorityKeyIdentifier` and the
+  three alternative-key extensions) and rewrites the subject RDNs in its own order. So the claim
+  "Ed25519-only polyproto peers can verify Harmony certificates" holds for X.509 stacks and is
+  false for polyproto-rs. Spec: Harmony is right (extra non-critical extensions are allowed, §3.3;
+  the RDN order is unspecified), polyproto-rs is non-conformant. Isolated with polyproto-rs-made
+  certificates in `harmony_to_polyproto.rs`. A polyproto-rs peer needs a fix upstream (verify the
+  received bytes); Harmony does not add a non-hybrid profile for it.
+- **RDN order.** polyproto-rs writes `dc..., UID, cn, uniqueIdentifier`, Harmony
+  `dc..., uniqueIdentifier, UID, cn`. Both read either order. Unspecified in the spec.
+- **polyproto-rs certificates in Harmony.** Rejected with `CertError::MissingPostQuantumPart`
+  (CSRs too), not a parse error, by design. `keys::verify_ed25519_only` (added for this) checks
+  plain Ed25519 signatures of foreign peers and agrees with polyproto-rs on certificate, CSR,
+  message and challenge signatures.
+- **Signatures.** The first 64 bytes of a Harmony signature verify in polyproto-rs for messages
+  (JCS bytes), challenge strings and key trials; polyproto-rs signatures verify with the helper.
+  A bare 64-byte signature is a `MalformedSignature` for Harmony's hybrid type.
+- **Key trial wire format.** §6.8: `{ signature, federation_id, cert_serial }` (Harmony, right).
+  polyproto-rs `KeyTrialCompleted`: `signature`, `fid`, `serialNumber`. polyproto-rs also has
+  no beta.16 challenge string (only `trial` + `expires`), and its
+  `KeyTrialResponse::verify_response` has the expiry check inverted (a response before `expires`
+  is refused, one after it accepted).
+- **JCS.** Identical output on the RFC 8785 vectors (both use `serde_json_canonicalizer`).
+  Harmony additionally rejects duplicate member names and integers beyond 2^53 (RFC 8785 §3.1,
+  I-JSON); polyproto-rs accepts and rounds or takes the last value. Harmony is right.
+- **FIDs.** polyproto-rs rejects upper case (spec: case-insensitive; Harmony right), accepts
+  port 0, labels starting or ending with `-`, labels over 63 and domains over 253 characters (the
+  spec's regex does not forbid these; Harmony applies DNS rules, stricter, see §3.1 above). All
+  other edge cases agree.
+- **Session IDs.** Same on all cases (1 to 32 ASCII characters).
+- **pDNs.** Same on structure (missing, duplicate and extra attributes, home server pDNs without
+  `cn`, `UID`, `uniqueIdentifier`). polyproto-rs never compares `dc` with the `UID` domain, so it
+  accepts a wrong `dc` or a reversed order; Harmony rejects both (see §3.3 above; the spec is
+  silent).

@@ -245,3 +245,33 @@ fn debug_does_not_leak_secret() {
     assert!(!shown.contains("9d61"));
     assert!(shown.contains("SigningKey"));
 }
+
+// Reading a foreign Ed25519-only peer (polyproto-rs and others): its keys and
+// signatures are plain RFC 8032, and Harmony can check them without pretending
+// they are hybrid.
+#[test]
+fn ed25519_only_verification_of_foreign_signatures() {
+    let sig = hex(SIG);
+    verify_ed25519_only(&hex(PUB), b"", &sig).unwrap();
+    assert_eq!(
+        verify_ed25519_only(&hex(PUB), b"x", &sig),
+        Err(KeyError::VerificationFailed)
+    );
+    assert_eq!(
+        verify_ed25519_only(&hex(PUB), b"", &sig[..63]),
+        Err(KeyError::MalformedSignature)
+    );
+    assert_eq!(
+        verify_ed25519_only(&hex(PUB)[..31], b"", &sig),
+        Err(KeyError::InvalidPublicKey)
+    );
+    // A hybrid key does not accept the same plain signature.
+    assert_eq!(
+        Signature::from_bytes(&sig),
+        Err(KeyError::MalformedSignature)
+    );
+    // Small-order keys are refused, as in the hybrid path.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    assert!(verify_ed25519_only(&identity, b"", &sig).is_err());
+}
