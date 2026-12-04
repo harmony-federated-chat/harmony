@@ -12,7 +12,7 @@ use harmony_e2ee::host::HostValidator;
 use harmony_e2ee::wire::{
     ClaimedKeyPackage, CommitKind, CommitRequest, DeviceRef, GroupKind, ReconcileLease, RemoveEntry,
 };
-use harmony_e2ee::{B64, E2eeEngine, MemoryStore};
+use harmony_e2ee::B64;
 
 const COMMUNITY: &str = "01JE7R2V000000000000000000";
 
