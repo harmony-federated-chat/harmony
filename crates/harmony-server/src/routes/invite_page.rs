@@ -66,7 +66,11 @@ fn html(status: StatusCode, title: &str, body: &str) -> Response {
          <body><h1>{title}</h1>{body}</body></html>",
         title = escape(title),
     );
-    let mut response = (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page)
+    let mut response = (
+        status,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        page,
+    )
         .into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -100,15 +104,21 @@ async fn find(state: &AppState, code: &str) -> Result<Option<Subject>, Response>
             "<p>Please try again in a moment.</p>",
         )
     };
-    let row: Option<(String, Option<String>, String, Option<i64>, Option<i32>, i32)> =
-        sqlx::query_as(
-            "SELECT kind, community_id, inviter, expires_at, max_uses, uses \
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<i32>,
+        i32,
+    )> = sqlx::query_as(
+        "SELECT kind, community_id, inviter, expires_at, max_uses, uses \
              FROM chat_invites WHERE code = $1",
-        )
-        .bind(code)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|_| internal())?;
+    )
+    .bind(code)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| internal())?;
     let Some((kind, community_id, inviter, expires_at, max_uses, uses)) = row else {
         return Ok(None);
     };
@@ -179,7 +189,11 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
             escape(&code)
         ));
     }
-    let _ = (&subject.invite.kind, &subject.invite.inviter, subject.invite.expires_at);
+    let _ = (
+        &subject.invite.kind,
+        &subject.invite.inviter,
+        subject.invite.expires_at,
+    );
     html(StatusCode::OK, &subject.headline, &body)
 }
 

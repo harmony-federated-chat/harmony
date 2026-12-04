@@ -558,6 +558,9 @@ async fn a_signup_token_is_single_use_short_lived_and_points_at_the_public_url()
 async fn a_signup_token_error_does_not_leak_the_key() {
     let (_, url) = setup().await;
     let signup = PocketSignup::new(&url, "https://id.example.org", "wrong-key");
-    let err = signup.create_token(Duration::from_secs(60)).await.unwrap_err();
+    let err = signup
+        .create_token(Duration::from_secs(60))
+        .await
+        .unwrap_err();
     assert!(!err.to_string().contains("wrong-key"));
 }

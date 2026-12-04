@@ -535,7 +535,10 @@ async fn revoke(
             .await?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let community_id = invite.community_id.clone().ok_or_else(ChatError::not_found)?;
+    let community_id = invite
+        .community_id
+        .clone()
+        .ok_or_else(ChatError::not_found)?;
     let access = access::community_access(&state, &caller.fid, &community_id).await?;
     if invite.inviter != caller.fid {
         access.require(perms::MANAGE_COMMUNITY)?;

@@ -49,12 +49,22 @@ async fn the_invite_page_offers_an_account_and_escapes_the_name() {
     let (_, _, code) = invite(&w, json!({})).await;
     let (status, headers, html) = w.root("GET", &format!("/invite/{code}"), &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers["content-type"].to_str().unwrap().starts_with("text/html"));
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
     assert!(html.contains("Create an account"), "{html}");
     assert!(html.contains("Rust &lt;Friends&gt;"), "{html}");
     assert!(!html.contains("Rust <Friends>"));
     assert!(html.contains(&format!("/invite/{code}/signup")));
-    assert!(headers["content-security-policy"].to_str().unwrap().contains("default-src"));
+    assert!(
+        headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("default-src")
+    );
 }
 
 #[tokio::test]
@@ -66,7 +76,10 @@ async fn signup_issues_one_short_lived_token_and_redirects_to_the_idp() {
     assert_eq!(location, "http://id.test/st/fake1");
     let issued = w.signup.issued.lock().unwrap().clone();
     assert_eq!(issued.len(), 1);
-    assert!(issued[0] <= std::time::Duration::from_secs(900), "{issued:?}");
+    assert!(
+        issued[0] <= std::time::Duration::from_secs(900),
+        "{issued:?}"
+    );
     // The token is bound to the invite.
     let bound: i64 = sqlx::query_scalar("SELECT count(*) FROM invite_signups WHERE code = $1")
         .bind(&code)
@@ -121,7 +134,8 @@ async fn expired_used_up_and_revoked_invites_get_no_token() {
 
     let (_, _, used) = invite(&w, json!({ "max_uses": 1 })).await;
     let bob = w.user();
-    w.post(&bob, &format!("/invites/{used}/accept"), json!({})).await;
+    w.post(&bob, &format!("/invites/{used}/accept"), json!({}))
+        .await;
     assert_eq!(signup(&w, &used, 4).await.0, StatusCode::GONE);
 
     let (_, _, gone) = invite(&w, json!({})).await;
@@ -177,7 +191,9 @@ async fn signups_are_rate_limited_per_ip_and_per_invite() {
 async fn an_unreachable_identity_provider_is_a_clean_error() {
     let w = world!();
     let (_, _, code) = invite(&w, json!({})).await;
-    w.signup.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.signup
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, _, html) = signup(&w, &code, 90).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(html.contains("try again"), "{html}");

@@ -17,7 +17,9 @@ async fn a_dm_invite_is_created_listed_previewed_and_revoked() {
     let (alice, bob) = (w.user(), w.user());
     w.patch(&alice, "/me/profile", json!({ "display_name": "Alice A" }))
         .await;
-    let (status, inv) = w.post(&alice, "/me/invites", json!({ "max_uses": 5 })).await;
+    let (status, inv) = w
+        .post(&alice, "/me/invites", json!({ "max_uses": 5 }))
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{inv}");
     assert_eq!(inv["kind"], "dm");
     assert_eq!(inv["target"], alice.fid);
@@ -52,21 +54,31 @@ async fn a_dm_invite_is_created_listed_previewed_and_revoked() {
 async fn accepting_names_the_inviter_and_counts_each_person_once() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
-    let (_, inv) = w.post(&alice, "/me/invites", json!({ "max_uses": 2 })).await;
+    let (_, inv) = w
+        .post(&alice, "/me/invites", json!({ "max_uses": 2 }))
+        .await;
     let c = inv["code"].as_str().unwrap();
-    let (status, got) = w.post(&bob, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, got) = w
+        .post(&bob, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["kind"], "dm");
     assert_eq!(got["inviter"], alice.fid);
     // Again by the same person: no second use.
-    let (status, _) = w.post(&bob, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&bob, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
     let (_, list) = w.get(&alice, "/me/invites").await;
     assert_eq!(list["items"][0]["uses"], 1);
-    let (status, _) = w.post(&carol, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&carol, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
     let dave = w.user();
-    let (status, body) = w.post(&dave, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, body) = w
+        .post(&dave, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::GONE, "used up: {body}");
     assert_eq!(code(&body), "INVITE_INVALID");
 }
@@ -83,12 +95,17 @@ async fn expiry_blocks_and_your_own_link_are_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // A block looks like an invalid link: the blocked person learns nothing.
-    w.put(&alice, &format!("/me/blocks/{}", bob.fid), json!({})).await;
-    let (status, body) = w.post(&bob, &format!("/invites/{c}/accept"), json!({})).await;
+    w.put(&alice, &format!("/me/blocks/{}", bob.fid), json!({}))
+        .await;
+    let (status, body) = w
+        .post(&bob, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::GONE, "{body}");
     assert_eq!(code(&body), "INVITE_INVALID");
     w.delete(&alice, &format!("/me/blocks/{}", bob.fid)).await;
-    let (status, _) = w.post(&bob, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&bob, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
 
     sqlx::query("UPDATE chat_invites SET expires_at = 1 WHERE code = $1")
@@ -97,7 +114,9 @@ async fn expiry_blocks_and_your_own_link_are_refused() {
         .await
         .unwrap();
     let carol = w.user();
-    let (status, _) = w.post(&carol, &format!("/invites/{c}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&carol, &format!("/invites/{c}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::GONE);
     let (status, body) = w
         .post(&alice, "/me/invites", json!({ "max_uses": 0 }))
@@ -115,9 +134,16 @@ async fn a_dm_invite_works_with_signup_through_the_page() {
     let c = inv["code"].as_str().unwrap();
     let (status, _, html) = w.root("GET", &format!("/invite/{c}"), &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Alice") && html.contains("Create an account"), "{html}");
+    assert!(
+        html.contains("Alice") && html.contains("Create an account"),
+        "{html}"
+    );
     let (status, headers, _) = w
-        .root("POST", &format!("/invite/{c}/signup"), &[("x-forwarded-for", "198.51.100.9")])
+        .root(
+            "POST",
+            &format!("/invite/{c}/signup"),
+            &[("x-forwarded-for", "198.51.100.9")],
+        )
         .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(headers["location"], "http://id.test/st/fake1");

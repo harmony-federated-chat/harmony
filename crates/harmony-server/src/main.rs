@@ -75,12 +75,11 @@ async fn run() -> Result<(), String> {
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     axum::serve(
         listener,
-        harmony_server::router(state)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        harmony_server::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|err| err.to_string())
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|err| err.to_string())
 }
 
 /// Starts the Pocket ID setup in the background, so the server serves requests

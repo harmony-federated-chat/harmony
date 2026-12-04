@@ -200,8 +200,7 @@ impl World {
         adjust(&mut settings);
         config.chat = settings.clone();
         let signup = Arc::new(FakeSignup::default());
-        let state =
-            AppState::new(config, pool.clone()).with_signup_issuer(signup.clone());
+        let state = AppState::new(config, pool.clone()).with_signup_issuer(signup.clone());
         let events = Arc::new(RecordingEvents::default());
         let tokens = Arc::new(StaticTokens::default());
         let certs = Arc::new(StaticCerts::default());

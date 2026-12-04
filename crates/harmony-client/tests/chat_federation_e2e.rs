@@ -291,11 +291,17 @@ async fn a_dm_invite_of_another_server_opens_the_dm() {
     assert_eq!(invite.target.as_deref(), Some("alice@a.test"));
     assert_eq!(alice_c.list_dm_invites().await.unwrap().len(), 1);
 
-    let preview = bob_c.preview_invite_on("a.test", &invite.code).await.unwrap();
+    let preview = bob_c
+        .preview_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
     assert!(preview.is_dm());
     assert_eq!(preview.inviter_fid(), "alice@a.test");
 
-    let dm = bob_c.accept_dm_invite_on("a.test", &invite.code).await.unwrap();
+    let dm = bob_c
+        .accept_dm_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
     assert_eq!(dm.kind, "dm");
     expect_dm(&alice_c, &dm.id).await;
     assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, dm.id);
@@ -305,13 +311,20 @@ async fn a_dm_invite_of_another_server_opens_the_dm() {
     expect_text(&mut bob_ev, "welcome").await;
     // Same person again: fine, one use. The list no longer shows the used-up link.
     assert_eq!(
-        bob_c.accept_dm_invite_on("a.test", &invite.code).await.unwrap().id,
+        bob_c
+            .accept_dm_invite_on("a.test", &invite.code)
+            .await
+            .unwrap()
+            .id,
         dm.id
     );
     assert!(alice_c.list_dm_invites().await.unwrap().is_empty());
 
     // Revoked links are gone for everybody.
-    let second = alice_c.create_dm_invite(&NewInvite::default()).await.unwrap();
+    let second = alice_c
+        .create_dm_invite(&NewInvite::default())
+        .await
+        .unwrap();
     alice_c.revoke_invite(&second.code).await.unwrap();
     assert!(
         bob_c
