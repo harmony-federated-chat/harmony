@@ -573,7 +573,14 @@ async fn the_sweeper_task_reissues_expired_leases_on_its_own() {
     let mut reissued = false;
     for _ in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        if w.group_lease(&alice).is_some_and(|l| l != first) {
+        // Other tests share the database and may run the sweep first, so look at the lease
+        // itself: the expired one is retired.
+        let used: bool = sqlx::query_scalar("SELECT used FROM chat_leases WHERE id = $1")
+            .bind(&first)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        if used {
             reissued = true;
             break;
         }
