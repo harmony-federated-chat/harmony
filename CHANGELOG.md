@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Desktop: message actions show reliably when moving the pointer up the timeline.
 - Flaky `login::stepup` test: the TLS crypto provider is installed first.
 - `POST /dms` is atomic per pair (unique pair key), so concurrent creation yields one `dm`.
 - The signed-in user shows as online in their own member lists and follows their own status
