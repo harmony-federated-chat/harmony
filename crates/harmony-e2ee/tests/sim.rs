@@ -680,6 +680,30 @@ fn invalid_credentials_are_refused() {
     let _ = HOST;
 }
 
+/// A device that joins after another member's session was revoked (the host has not removed
+/// that member yet) still joins: the stale leaf is not a reason to refuse the whole group.
+#[test]
+fn a_welcome_with_a_revoked_member_still_joins() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let b = w.add_device("alice@a.example", "a2");
+    let c = w.add_device("alice@a.example", "a3");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.reconcile(&gid, &a, &[b.clone(), c.clone()], &[], false);
+    w.resolver.revoke(&b, 0);
+    let Some(Ev::Welcome(item)) = w.dev(&c).inbox.pop_front() else {
+        panic!("no welcome for the third device")
+    };
+    let group = w.host.group(&gid).group.clone();
+    let resolver = w.resolver.clone();
+    let joined = w
+        .engine(&c)
+        .process_welcome(HOST, &item, &group, &resolver)
+        .expect("a revoked leaf must not block joining");
+    assert!(!joined.already_member);
+}
+
 #[test]
 fn commit_conflict_is_resolved() {
     let mut w = World::new();
