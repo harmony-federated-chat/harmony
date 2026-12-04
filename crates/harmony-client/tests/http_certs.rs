@@ -47,7 +47,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let home_key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let home_key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::home_server(DOMAIN, &home_key).unwrap();
         let validity = ValidityPeriod {
             not_before: now() - 7200,
@@ -67,7 +67,7 @@ impl Fixture {
     }
 
     fn actor(&self, fid: &str, session: &str, issuer_key: &SigningKey) -> IdCert {
-        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::actor(
             &fid.parse::<Fid>().unwrap(),
             session.parse::<SessionId>().unwrap(),
@@ -175,7 +175,7 @@ async fn certificates_are_fetched_verified_and_cached() {
 async fn a_forged_cache_signature_is_rejected() {
     let f = Fixture::new();
     let cert = f.actor("ada@example.org", "s1", &f.home_key);
-    let forger = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let forger = SigningKey::generate(&mut rand::rngs::OsRng);
     let (url, _) = serve(Stub {
         server: f.server_bundle(),
         actors: json!({ "certs": [bundle(&cert, &f.cache(&cert, &forger, None))] }),

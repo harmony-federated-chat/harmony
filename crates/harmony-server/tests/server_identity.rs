@@ -93,7 +93,7 @@ async fn the_identity_is_created_once_and_renewed_before_it_expires() {
     );
 
     // A new key (here from the environment) gets a new certificate, too.
-    let key = harmony_core::keys::SigningKey::from_ed25519_seed([5; 32]);
+    let key = harmony_core::keys::SigningKey::from_test_seed([5; 32]);
     let pem = key.to_pkcs8_pem().unwrap();
     let env = common::config(&[
         ("HARMONY_DATA_DIR", data_dir),

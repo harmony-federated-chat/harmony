@@ -262,7 +262,7 @@ mod pem_tests {
 
     #[test]
     fn a_certificate_bundle_is_accepted() {
-        let key = harmony_core::keys::SigningKey::from_ed25519_seed([3; 32]);
+        let key = harmony_core::keys::SigningKey::from_test_seed([3; 32]);
         let csr = harmony_core::certs::IdCsr::home_server("example.org", &key).unwrap();
         let cert = harmony_core::certs::IdCert::self_sign(
             &csr,

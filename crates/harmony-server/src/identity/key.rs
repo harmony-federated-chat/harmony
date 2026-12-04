@@ -51,12 +51,19 @@ pub fn load_or_create(source: &KeySource<'_>) -> Result<(SigningKey, KeyOrigin),
     match fs::read_to_string(source.file) {
         Ok(text) => {
             warn_if_open(source.file);
-            let key = SigningKey::from_pkcs8_pem(&text)
-                .map_err(|err| IdentityError::Key(format!("{}: {err}", source.file.display())))?;
+            let key = SigningKey::from_pkcs8_pem(&text).map_err(|err| {
+                let hint = if err == harmony_core::keys::KeyError::UnsupportedAlgorithm {
+                    " (an Ed25519-only key from before the hybrid ML-DSA signatures; \
+                     there is no migration: remove the key and the stored certificate to start over)"
+                } else {
+                    ""
+                };
+                IdentityError::Key(format!("{}: {err}{hint}", source.file.display()))
+            })?;
             Ok((key, KeyOrigin::File))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
             write_new(source.file, &key)?;
             Ok((key, KeyOrigin::Generated))
         }
@@ -139,7 +146,7 @@ mod tests {
     fn the_env_key_wins_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server-key.pem");
-        let key = SigningKey::from_ed25519_seed([7; 32]);
+        let key = SigningKey::from_test_seed([7; 32]);
         let pem = Secret::new(key.to_pkcs8_pem().unwrap().to_string());
         let (loaded, origin) = load_or_create(&source(Some(&pem), &path)).unwrap();
         assert_eq!(origin, KeyOrigin::Env);
@@ -162,7 +169,7 @@ mod tests {
 
     #[test]
     fn error_text_never_contains_key_material() {
-        let key = SigningKey::from_ed25519_seed([9; 32]);
+        let key = SigningKey::from_test_seed([9; 32]);
         let pem = key.to_pkcs8_pem().unwrap().to_string();
         let body: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
         let mut broken = pem.clone();

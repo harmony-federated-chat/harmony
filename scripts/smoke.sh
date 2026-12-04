@@ -135,7 +135,7 @@ cert_json | json "d['idCert']" | openssl_in_container \
     > "$workdir/idcert.out" 2>&1 || { cat "$workdir/idcert.out" >&2; exit 1; }
 grep -q ': OK' "$workdir/idcert.out"
 grep -qi 'dc *= *localhost' "$workdir/idcert.out"
-cert_json | json "d['cacheSignature']" | grep -Eq '^[0-9a-f]{128}$'
+cert_json | json "d['cacheSignature']" | grep -Eq '^[0-9a-f]{9382}$'
 echo "ok: /idcert/server returns a self-signed ID-Cert that openssl verifies, with a cache signature"
 
 serial_before=$(cert_serial)

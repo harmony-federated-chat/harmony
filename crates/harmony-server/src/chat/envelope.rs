@@ -3,7 +3,7 @@
 
 //! Message envelopes (spec §2.9.1) and the outer signature (spec §4.8.1).
 
-use harmony_core::keys::{Algorithm, Signature};
+use harmony_core::keys::Signature;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -141,10 +141,10 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
             "must be 16 bytes (b64u)",
         ));
     }
-    if length(&req.signature) != Some(64) {
+    if length(&req.signature) != Some(harmony_core::keys::SIGNATURE_LEN) {
         return Err(ChatError::validation(
             "signature",
-            "must be 64 bytes (b64u)",
+            "must be a 4691-byte hybrid signature (b64u)",
         ));
     }
     match length(&req.ciphertext) {
@@ -204,7 +204,7 @@ pub async fn verify_outer(
         }
     };
     let signature = unb64u(&req.signature)
-        .and_then(|bytes| Signature::from_bytes(Algorithm::Ed25519, &bytes).ok())
+        .and_then(|bytes| Signature::from_bytes(&bytes).ok())
         .ok_or_else(|| ChatError::validation("signature", "malformed"))?;
     key.verify(&outer_tbs(req, channel_id), &signature)
         .map_err(|_| ChatError::new(ChatCode::SignatureInvalid, "the signature does not verify"))

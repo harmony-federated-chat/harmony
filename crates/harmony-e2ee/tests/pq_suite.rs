@@ -160,3 +160,78 @@ fn legacy_welcomes_are_rejected() {
         "{err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Hybrid identity signatures: both the Ed25519 and the ML-DSA part must verify.
+
+mod hybrid {
+    use super::*;
+    use harmony_core::keys::Signature;
+
+    /// Replaces one half of `sig` (hybrid bytes) with the same half of `other`.
+    fn mix(sig: &[u8], other: &[u8], keep_ed25519: bool) -> B64 {
+        let a = Signature::from_bytes(sig).unwrap();
+        let b = Signature::from_bytes(other).unwrap();
+        let mixed = if keep_ed25519 {
+            Signature::from_parts(&a.ed25519_bytes(), b.ml_dsa_bytes())
+        } else {
+            Signature::from_parts(&b.ed25519_bytes(), a.ml_dsa_bytes())
+        };
+        B64(mixed.unwrap().to_bytes())
+    }
+
+    #[test]
+    fn credentials_with_one_valid_signature_part_are_rejected() {
+        let mut w = World::new();
+        let a = w.add_device("alice@a.example", "a1");
+        let b = w.add_device("bob@b.example", "b1");
+        let resolver = w.resolver.clone();
+        let cred = w.engine(&a).credential().clone();
+        let other = w.engine(&b).credential().clone();
+        let leaf = cred.mls_key.0.clone();
+        let now = w.clock.ms();
+        cred.validate(&leaf, &resolver, now).unwrap();
+        for keep_ed in [true, false] {
+            let mut forged = cred.clone();
+            forged.signature = mix(
+                cred.signature.as_slice(),
+                other.signature.as_slice(),
+                keep_ed,
+            );
+            let err = forged.validate(&leaf, &resolver, now).unwrap_err();
+            assert!(
+                matches!(&err, E2eeError::InvalidCredential(m) if m.contains("signature")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelopes_with_one_valid_signature_part_are_rejected() {
+        let mut w = World::new();
+        let a = w.add_device("alice@a.example", "a1");
+        let b = w.add_device("bob@b.example", "b1");
+        let gid = w.create_group(
+            &a,
+            GroupKind::Scope,
+            Some("01JE7R2V000000000000000000"),
+            None,
+        );
+        w.bind_channel("01JE7R5C000000000000000000", &gid);
+        w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+        w.pump();
+        let env = w.send(&a, "01JE7R5C000000000000000000", "hello");
+        let other = w.send(&b, "01JE7R5C000000000000000000", "hi");
+        let cert = w.identities[&a].1.clone();
+        env.verify_outer(&cert).unwrap();
+        for keep_ed in [true, false] {
+            let mut forged = env.clone();
+            forged.signature = mix(
+                env.signature.as_slice(),
+                other.signature.as_slice(),
+                keep_ed,
+            );
+            assert!(forged.verify_outer(&cert).is_err());
+        }
+    }
+}

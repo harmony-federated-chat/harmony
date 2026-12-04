@@ -272,7 +272,7 @@ fn check_server_cert(domain: &str, bundle: &CertBundle, now: u64) -> Result<(), 
         .cert
         .verify_self_signed(now)
         .map_err(|err| PeerError::Invalid(format!("server certificate: {err}")))?;
-    let expected = IdCsr::home_server(domain, &SigningKey::from_ed25519_seed([0; 32]))
+    let expected = IdCsr::home_server(domain, &SigningKey::from_test_seed([0; 32]))
         .map_err(|_| invalid("not a valid domain"))?;
     if bundle.cert.subject() != expected.subject() {
         return Err(invalid("it is not for the domain asked"));

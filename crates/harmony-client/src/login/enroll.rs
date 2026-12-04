@@ -50,7 +50,7 @@ pub async fn enroll(
 ) -> Result<Enrollment, LoginError> {
     let protocol = |why: String| LoginError::Protocol(why);
     let fid: Fid = fid.parse().map_err(|e| protocol(format!("FID: {e}")))?;
-    let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let session_id: SessionId = format!("d{:012x}", rand::random::<u64>() >> 16)
         .parse()
         .map_err(|e| protocol(format!("session ID: {e:?}")))?;

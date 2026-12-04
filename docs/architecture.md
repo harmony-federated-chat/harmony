@@ -48,8 +48,8 @@ post-quantum everywhere; signatures are not yet.
 | Envelope, attachment, history-key and vault encryption | XChaCha20-Poly1305 with 256-bit keys, HKDF-SHA-256 | Yes |
 | TLS, native clients and server-to-server (rustls with aws-lc-rs) | `X25519MLKEM768` preferred, X25519 as fallback | Yes when the peer offers it |
 | TLS, browsers and the Caddy proxy of the federation stack | `X25519MLKEM768` negotiated by the browser and Go's TLS stack | Yes |
-| Identity: ID-Certs, actor and server keys, HSAT/FSAT, message signatures | Ed25519 (polyproto core) | No, deferred |
-| MLS leaf and commit signatures | Ed25519 | No, deferred |
+| Identity: ID-Certs and ID-CSRs, key trials, message and envelope signatures, cache validity, credentials | Hybrid Ed25519 + ML-DSA-87, both must verify; certificates keep Ed25519 as subject key and signature and carry ML-DSA in X.509 alternative-key extensions | Yes, as long as ML-DSA holds (and Ed25519 stays verifiable for plain polyproto peers) |
+| MLS leaf and handshake signatures | Ed25519 (the suite fixes it; the hybrid credential binds the key) | No: residual risk, see spec §4.2.6 |
 | Database connection (sqlx, rustls with ring) | classical TLS inside the compose network | No |
 
 Notes:
@@ -57,10 +57,10 @@ Notes:
 - AES-128-GCM only protects MLS handshake traffic and small key shares; bulk content uses
   the 256-bit XChaCha20-Poly1305 layer. A quantum computer halves the effective key
   length of a symmetric cipher (Grover), so 256-bit keys keep 128 bits.
-- Ed25519 is not post-quantum safe, but signatures only matter while they are checked.
-  A recorded session cannot be forged retroactively, so harvest-now-decrypt-later
-  threatens confidentiality, not authenticity. ML-DSA signatures wait for a
-  polyproto signature algorithm (the ID-Certs are Ed25519 by the protocol).
+- Since the NSA advisory of 2026-12-02 Ed25519 alone is not trusted: every signature is
+  Ed25519 + ML-DSA-87 and valid only if both parts verify. A signature is 4691 bytes, an actor
+  ID-Cert about 7.7 KB. The MLS handshake keeps plain Ed25519 because openmls has no hybrid
+  signature scheme; see [the chat spec](spec/harmony-chat.md) §4.2.6 for the residual risk.
 - The MLS codepoint is provisional. When IANA assigns final values, it changes in a new
   profile version.
 - Native TLS installs the aws-lc-rs provider once per process (`harmony_client::tls`,

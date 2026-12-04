@@ -21,7 +21,7 @@ use super::ext::{self, Capabilities};
 use super::{CertError, EntityKind, name, pem};
 use crate::dn::Pdn;
 use crate::fid::Fid;
-use crate::keys::{Algorithm, Signature, SigningKey, VerifyingKey};
+use crate::keys::{Algorithm, SigningKey, VerifyingKey};
 use crate::session_id::SessionId;
 
 const LABEL: &str = "CERTIFICATE REQUEST";
@@ -90,22 +90,26 @@ impl IdCsr {
         if req.info.version != Version::V1 {
             return Err(CertError::UnsupportedVersion);
         }
-        let alg = Algorithm::from_identifier(&req.algorithm)?;
-        let key = VerifyingKey::from_spki(&req.info.public_key)?;
-        if key.algorithm() != alg {
-            return Err(CertError::SignatureAlgorithmMismatch);
+        if Algorithm::from_identifier(&req.algorithm)? != Algorithm::Ed25519 {
+            return Err(CertError::Key(crate::keys::KeyError::UnsupportedAlgorithm));
         }
         let subject = name::decode(&req.info.subject, CertError::InvalidSubject)?;
-        let caps = parse_attributes(&req.info.attributes)?;
+        let parsed = parse_attributes(&req.info.attributes)?;
+        let (alt_key, alt_signature) = ext::require_alt(&parsed)?;
+        let key = VerifyingKey::from_spki_pair(&req.info.public_key, alt_key)?;
+        let caps = parsed.caps;
         caps.check_profile(kind_of(&subject))?;
-        let sig = Signature::from_bytes(
-            alg,
+        // Proof of possession of both keys.
+        let ed = key.verify_ed25519(
+            &req.info.to_der()?,
             req.signature
                 .as_bytes()
                 .ok_or(CertError::Key(crate::keys::KeyError::MalformedSignature))?,
-        )?;
-        key.verify(&req.info.to_der()?, &sig)
-            .map_err(|_| CertError::InvalidSignature)?;
+        );
+        let ml = key.verify_ml_dsa(&without_alt_signature(&req.info)?.to_der()?, alt_signature);
+        if ed.is_err() || ml.is_err() {
+            return Err(CertError::InvalidSignature);
+        }
         Ok(Self {
             req,
             der: der.to_vec(),
@@ -186,7 +190,7 @@ pub(super) fn kind_of(pdn: &Pdn) -> EntityKind {
     }
 }
 
-fn parse_attributes(attrs: &SetOfVec<Attribute>) -> Result<Capabilities, CertError> {
+fn parse_attributes(attrs: &SetOfVec<Attribute>) -> Result<ext::Parsed, CertError> {
     let mut exts: Option<Vec<Extension>> = None;
     for a in attrs.iter() {
         if a.oid != const_oid::db::rfc5912::ID_EXTENSION_REQ {
@@ -204,7 +208,49 @@ fn parse_attributes(attrs: &SetOfVec<Attribute>) -> Result<Capabilities, CertErr
                 .map_err(|_| CertError::MalformedExtension("extensionRequest"))?,
         );
     }
-    Ok(ext::parse(&exts.unwrap_or_default())?.caps)
+    ext::parse(&exts.unwrap_or_default())
+}
+
+fn info_with(
+    subject: &Pdn,
+    key: &VerifyingKey,
+    exts: Vec<Extension>,
+) -> Result<CertReqInfo, CertError> {
+    let mut attributes = SetOfVec::new();
+    if !exts.is_empty() {
+        attributes
+            .insert(Attribute::try_from(ExtensionReq(exts))?)
+            .map_err(CertError::Der)?;
+    }
+    Ok(CertReqInfo {
+        version: Version::V1,
+        subject: name::encode(subject)?,
+        public_key: key.to_spki(),
+        attributes,
+    })
+}
+
+/// The request info without the `altSignatureValue` extension: what the ML-DSA signature covers.
+fn without_alt_signature(info: &CertReqInfo) -> Result<CertReqInfo, CertError> {
+    let mut attributes = SetOfVec::new();
+    for a in info.attributes.iter() {
+        let mut a = a.clone();
+        if a.oid == const_oid::db::rfc5912::ID_EXTENSION_REQ {
+            let exts: Vec<Extension> = a
+                .values
+                .iter()
+                .next()
+                .ok_or(CertError::MalformedExtension("extensionRequest"))?
+                .decode_as()
+                .map_err(|_| CertError::MalformedExtension("extensionRequest"))?;
+            a = Attribute::try_from(ExtensionReq(ext::without_alt_signature(&exts)))?;
+        }
+        attributes.insert(a).map_err(CertError::Der)?;
+    }
+    Ok(CertReqInfo {
+        attributes,
+        ..info.clone()
+    })
 }
 
 /// Builds and signs the DER of a request without validating the capabilities.
@@ -213,24 +259,17 @@ pub(super) fn sign(
     key: &SigningKey,
     caps: Capabilities,
 ) -> Result<Vec<u8>, CertError> {
-    let mut attributes = SetOfVec::new();
-    let exts = ext::capability_extensions(caps)?;
-    if !exts.is_empty() {
-        attributes
-            .insert(Attribute::try_from(ExtensionReq(exts))?)
-            .map_err(CertError::Der)?;
-    }
-    let info = CertReqInfo {
-        version: Version::V1,
-        subject: name::encode(subject)?,
-        public_key: key.verifying_key().to_spki(),
-        attributes,
-    };
-    let sig = key.sign(&info.to_der()?);
+    let vk = key.verifying_key();
+    let mut exts = ext::capability_extensions(caps)?;
+    exts.extend(ext::alt_key_extensions(&vk)?);
+    let alt = key.sign_ml_dsa(&info_with(subject, &vk, exts.clone())?.to_der()?);
+    exts.push(ext::alt_signature_extension(&alt)?);
+    let info = info_with(subject, &vk, exts)?;
+    let sig = key.sign_ed25519(&info.to_der()?);
     let req = CertReq {
         info,
-        algorithm: key.algorithm().identifier(),
-        signature: BitString::from_bytes(&sig.to_bytes())?,
+        algorithm: Algorithm::Ed25519.identifier(),
+        signature: BitString::from_bytes(&sig)?,
     };
     Ok(req.to_der()?)
 }

@@ -210,7 +210,7 @@ impl Node {
         harmony_server::db::migrate(&pool).await.unwrap();
 
         let config = config(domain, extra);
-        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::home_server(domain, &key).unwrap();
         let now = now_secs();
         let cert = IdCert::self_sign(
@@ -308,7 +308,7 @@ impl Node {
         let session_id: SessionId = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
             .parse()
             .unwrap();
-        let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::actor(&fid, session_id.clone(), &key).unwrap();
         let (status, body) = self
             .call(
