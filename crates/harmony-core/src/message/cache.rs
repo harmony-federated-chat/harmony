@@ -25,7 +25,7 @@ use super::MessageError;
 /// use harmony_core::keys::SigningKey;
 /// use harmony_core::message::CacheValidity;
 ///
-/// let key = SigningKey::from_ed25519_seed([1; 32]);
+/// let key = SigningKey::from_test_seed([1; 32]);
 /// let serial = Serial::try_from(41)?;
 /// let cv = CacheValidity::sign(&serial, 1_761_088_523, 1_824_160_523, None, &key);
 /// assert!(cv.covers(1_800_000_000));
@@ -109,8 +109,8 @@ impl CacheValidity {
             self.invalidated_at,
         );
         let key = home_server_cert.public_key();
-        let signature = Signature::from_bytes(key.algorithm(), &self.signature)
-            .map_err(MessageError::CacheSignature)?;
+        let signature =
+            Signature::from_bytes(&self.signature).map_err(MessageError::CacheSignature)?;
         key.verify(text.as_bytes(), &signature)
             .map_err(MessageError::CacheSignature)
     }

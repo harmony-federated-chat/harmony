@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_certificate_file_is_accepted() {
-        let key = harmony_core::keys::SigningKey::from_ed25519_seed([1; 32]);
+        let key = harmony_core::keys::SigningKey::from_test_seed([1; 32]);
         let csr = harmony_core::certs::IdCsr::home_server("example.org", &key).unwrap();
         let cert = harmony_core::certs::IdCert::self_sign(
             &csr,

@@ -335,8 +335,7 @@ impl KeyTrialRequest {
         {
             return Err(ChallengeError::CertMismatch);
         }
-        let signature =
-            Signature::from_bytes(actor_cert.public_key().algorithm(), &self.signature)?;
+        let signature = Signature::from_bytes(&self.signature)?;
         challenge.verify(&signature, actor_cert, now)
     }
 }

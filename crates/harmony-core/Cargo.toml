@@ -32,6 +32,7 @@ const-oid = { version = "0.9", features = ["db"] }
 sha2 = { version = "0.10", default-features = false }
 zeroize = "1"
 pkcs8 = { version = "0.10", features = ["std", "alloc"] }
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["std", "mldsa87"] }
 
 [dev-dependencies]
 rand_chacha = "0.3"

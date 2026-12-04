@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::{Router, http::StatusCode};
 use harmony_core::{
     certs::{IdCert, Serial},
-    keys::{Algorithm, Signature, SigningKey},
+    keys::{Signature, SigningKey},
 };
 use harmony_server::identity::{ServerIdentity, decimal, now_secs, signing_string};
 use serde_json::{Value, json};
@@ -56,10 +56,7 @@ fn check_cert(body: &Value, server: &IdCert) -> IdCert {
     let signature = hex_decode(body["cacheSignature"].as_str().unwrap());
     server
         .public_key()
-        .verify(
-            text.as_bytes(),
-            &Signature::from_bytes(Algorithm::Ed25519, &signature).unwrap(),
-        )
+        .verify(text.as_bytes(), &Signature::from_bytes(&signature).unwrap())
         .unwrap();
     cert
 }

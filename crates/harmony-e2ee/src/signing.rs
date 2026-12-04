@@ -10,7 +10,7 @@
 
 use harmony_core::canonical_json;
 use harmony_core::certs::Serial;
-use harmony_core::keys::{Algorithm, Signature, SigningKey, VerifyingKey};
+use harmony_core::keys::{Signature, SigningKey, VerifyingKey};
 use serde::Serialize;
 
 use crate::E2eeError;
@@ -25,7 +25,7 @@ pub fn sign_jcs<T: Serialize>(key: &SigningKey, value: &T) -> Result<Vec<u8>, E2
     Ok(key.sign(&bytes).to_bytes())
 }
 
-/// Verifies an Ed25519 signature over the JCS form of `value`.
+/// Verifies a hybrid (Ed25519 + ML-DSA) signature over the JCS form of `value`.
 ///
 /// # Errors
 ///
@@ -39,13 +39,13 @@ pub fn verify_jcs<T: Serialize>(
     verify_bytes(key, &bytes, signature)
 }
 
-/// Verifies an Ed25519 signature over raw bytes.
+/// Verifies a hybrid (Ed25519 + ML-DSA) signature over raw bytes.
 ///
 /// # Errors
 ///
 /// [`E2eeError::Verification`] if the signature is malformed or invalid.
 pub fn verify_bytes(key: &VerifyingKey, bytes: &[u8], signature: &[u8]) -> Result<(), E2eeError> {
-    let sig = Signature::from_bytes(Algorithm::Ed25519, signature)
+    let sig = Signature::from_bytes(signature)
         .map_err(|_| E2eeError::Verification("malformed signature".into()))?;
     key.verify(bytes, &sig)
         .map_err(|_| E2eeError::Verification("bad signature".into()))
@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn sign_and_verify_canonical_form() {
-        let key = SigningKey::from_ed25519_seed([3; 32]);
+        let key = SigningKey::from_test_seed([3; 32]);
         let v = serde_json::json!({ "b": 1, "a": "x" });
         let sig = sign_jcs(&key, &v).unwrap();
         // Field order does not matter: JCS sorts.

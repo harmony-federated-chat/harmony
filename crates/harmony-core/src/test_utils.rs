@@ -49,7 +49,7 @@ pub struct Actor {
 ///
 /// If `domain` is not a valid domain name.
 pub fn home_server(rng: &mut impl CryptoRngCore, domain: &str) -> HomeServer {
-    home_server_with_key(SigningKey::generate_ed25519(rng), domain)
+    home_server_with_key(SigningKey::generate(rng), domain)
 }
 
 /// Creates a home server for `domain` with the given key.
@@ -86,7 +86,7 @@ impl HomeServer {
         fid: &str,
         session_id: &str,
     ) -> Actor {
-        self.issue_actor_with_key(SigningKey::generate_ed25519(rng), fid, session_id)
+        self.issue_actor_with_key(SigningKey::generate(rng), fid, session_id)
     }
 
     /// Like [`HomeServer::issue_actor`] with a given key.

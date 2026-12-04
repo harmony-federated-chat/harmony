@@ -8,10 +8,7 @@ use axum::{
     extract::{Path, Query, State},
     routing::{get, patch, post},
 };
-use harmony_core::{
-    certs::IdCert,
-    keys::{Algorithm, Signature},
-};
+use harmony_core::{certs::IdCert, keys::Signature};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
@@ -132,7 +129,7 @@ async fn verify_evidence(state: &ChatState, e: &Evidence) -> ChatResult<(String,
         .lookup(&stored.author, &stored.session_id, &stored.cert_serial)
         .await
     {
-        CertLookup::Verified(key) if key.as_bytes() == cert.public_key().as_bytes() => {}
+        CertLookup::Verified(key) if &key == cert.public_key() => {}
         CertLookup::Verified(_) | CertLookup::Rejected => {
             return Err(ChatError::new(
                 ChatCode::SignatureInvalid,
@@ -150,7 +147,7 @@ async fn verify_evidence(state: &ChatState, e: &Evidence) -> ChatResult<(String,
         .get("signature")
         .and_then(Value::as_str)
         .and_then(unb64u)
-        .and_then(|b| Signature::from_bytes(Algorithm::Ed25519, &b).ok())
+        .and_then(|b| Signature::from_bytes(&b).ok())
         .ok_or_else(|| bad("missing inner signature"))?;
     let tbs = harmony_core::canonical_json::to_vec(payload)
         .map_err(|_| bad("payload is not canonicalizable"))?;

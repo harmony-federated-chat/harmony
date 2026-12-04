@@ -301,7 +301,7 @@ async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
         .bytes()
         .await
         .map_err(|e| e.without_url().to_string())?;
-    if bytes.len() > 256 * 1024 {
+    if bytes.len() > 1024 * 1024 {
         return Err("answer too large".into());
     }
     serde_json::from_slice(&bytes)
@@ -344,7 +344,7 @@ fn check_server_cert(domain: &str, bundle: &Bundle, now: u64) -> Result<(), Stri
         .cert
         .verify_self_signed(now)
         .map_err(|e| format!("server certificate: {e}"))?;
-    let expected = IdCsr::home_server(domain, &SigningKey::from_ed25519_seed([0; 32]))
+    let expected = IdCsr::home_server(domain, &SigningKey::from_test_seed([0; 32]))
         .map_err(|_| "not a valid domain".to_owned())?;
     if bundle.cert.subject() != expected.subject() {
         return Err("server certificate: not for the domain asked".into());

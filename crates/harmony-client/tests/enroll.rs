@@ -58,7 +58,7 @@ async fn generate(
 }
 
 async fn stub() -> (String, Arc<Home>) {
-    let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let csr = IdCsr::home_server("example.org", &key).unwrap();
     let cert = IdCert::self_sign(
         &csr,

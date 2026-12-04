@@ -83,6 +83,23 @@ async fn sending_checks_group_epoch_roster_and_signature() {
         (status, code(&body)),
         (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID")
     );
+    // Hybrid signature (Ed25519 + ML-DSA): a valid half is not enough.
+    for flipped in [3_usize, 200] {
+        let mut half = w.envelope(&alice, &general, &group, 0);
+        let mut sig = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            &half.signature,
+        )
+        .unwrap();
+        sig[flipped] ^= 1;
+        half.signature = b64u(&sig);
+        let (status, body) = w.send_envelope(&alice, &general, &half).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"),
+            "byte {flipped}"
+        );
+    }
     let mut wrong_cert = w.envelope(&alice, &general, &group, 0);
     wrong_cert.cert_serial = "99".into();
     w.sign(&alice, &general, &mut wrong_cert);

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::labels::CTX_CREDENTIAL;
 use crate::resolver::{CertResolver, Lookup};
-use crate::signing::{sign_jcs, verify_jcs};
+use crate::signing::{serial_to_uint64s, sign_jcs, verify_jcs};
 use crate::{B64, CREDENTIAL_TYPE, E2eeError};
 
 /// Allowed clock skew for `issued_at` (§4.2.4 rule 2).
@@ -29,8 +29,10 @@ pub struct HarmonyCredential {
     pub fid: String,
     /// The device's session.
     pub session_id: String,
-    /// DER of the session's actor ID-Cert.
-    pub cert: B64,
+    /// Serial (`uint64s`) of the session's actor ID-Cert. The certificate itself is not
+    /// embedded: with the ML-DSA key and signature it is about 8 KB, and every leaf of every
+    /// group would carry it. Validators take it from the certificate store.
+    pub cert_serial: String,
     /// The device's MLS signature key (32-byte Ed25519 public key).
     pub mls_key: B64,
     /// When the credential was made (ms).
@@ -45,7 +47,7 @@ struct Tbs<'a> {
     context: &'a str,
     fid: &'a str,
     session_id: &'a str,
-    cert: &'a B64,
+    cert_serial: &'a str,
     mls_key: &'a B64,
     issued_at: u64,
 }
@@ -81,7 +83,7 @@ impl HarmonyCredential {
             context: CTX_CREDENTIAL.to_owned(),
             fid: fid.to_string(),
             session_id: session_id.to_string(),
-            cert: B64(cert.as_der().to_vec()),
+            cert_serial: serial_to_uint64s(cert.serial())?,
             mls_key: B64(mls_key.to_vec()),
             issued_at,
             signature: B64::default(),
@@ -95,7 +97,7 @@ impl HarmonyCredential {
             context: &self.context,
             fid: &self.fid,
             session_id: &self.session_id,
-            cert: &self.cert,
+            cert_serial: &self.cert_serial,
             mls_key: &self.mls_key,
             issued_at: self.issued_at,
         }
@@ -172,15 +174,17 @@ impl HarmonyCredential {
             return Err(invalid("mls_key differs from the leaf signature key"));
         }
         // Rule 1: the cert is the session's actor ID-Cert.
-        let cert = IdCert::from_der(self.cert.as_slice()).map_err(|_| invalid("bad cert"))?;
-        if cert.fid() != Some(&device.fid) || cert.session_id() != Some(&device.session_id) {
-            return Err(invalid("cert subject differs from fid/session"));
-        }
         let certs = match resolver.session_certs(&device.fid, &device.session_id) {
             Lookup::Found(c) => c,
             Lookup::Pending => return Err(E2eeError::CertPending),
             Lookup::NotFound => return Err(invalid("unknown session")),
         };
+        let cert = certs
+            .by_serial(&self.cert_serial)
+            .ok_or_else(|| invalid("unknown cert serial"))?;
+        if cert.fid() != Some(&device.fid) || cert.session_id() != Some(&device.session_id) {
+            return Err(invalid("cert subject differs from fid/session"));
+        }
         if certs.home_server.subject().domain_components().join(".") != device.fid.domain() {
             return Err(invalid("home server is not the fid's domain"));
         }
