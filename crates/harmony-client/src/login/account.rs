@@ -87,6 +87,9 @@ pub struct SignupLink {
 /// Server settings of the administration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServerSettings {
+    /// Who may create communities on this server.
+    #[serde(default)]
+    pub community_creation: crate::chat::CreationPolicy,
     /// `disabled` or `withToken`.
     pub allow_signups: String,
     pub email_login_codes: bool,
@@ -496,11 +499,16 @@ impl AccountClient {
         &self,
         allow_signups: Option<&str>,
         email_login_codes: Option<bool>,
+        community_creation: Option<&crate::chat::CreationPolicy>,
     ) -> Result<ServerSettings, LoginError> {
         self.plain(
             Method::PATCH,
             "/admin/settings",
-            Some(json!({ "allow_signups": allow_signups, "email_login_codes": email_login_codes })),
+            Some(json!({
+                "allow_signups": allow_signups,
+                "email_login_codes": email_login_codes,
+                "community_creation": community_creation,
+            })),
         )
         .await
     }

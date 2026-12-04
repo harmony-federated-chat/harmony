@@ -62,7 +62,8 @@ async fn start() -> (String, Seen) {
             (StatusCode::FORBIDDEN, Json(json!({ "detail": "this needs a server administrator" })))
         }))
         .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
-            Json(json!({ "allow_signups": body["allow_signups"], "email_login_codes": true, "smtp_configured": false }))
+            Json(json!({ "allow_signups": body["allow_signups"], "email_login_codes": true, "smtp_configured": false,
+                "community_creation": if body["community_creation"].is_null() { json!({}) } else { body["community_creation"].clone() } }))
         }));
     let _ = record;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -122,8 +123,18 @@ async fn administration_calls_decode() {
             .1,
         json!({ "hours": 24, "uses": 3 })
     );
-    let settings = c.set_settings(Some("disabled"), None).await.unwrap();
+    let settings = c.set_settings(Some("disabled"), None, None).await.unwrap();
     assert_eq!(settings.allow_signups, "disabled");
+    let policy = harmony_client::chat::CreationPolicy {
+        local: "admins".into(),
+        foreign: "allowlist".into(),
+        foreign_allow: vec!["b.test".into()],
+    };
+    let settings = c
+        .set_settings(None, None, Some(&policy))
+        .await
+        .unwrap();
+    assert_eq!(settings.community_creation, policy);
 }
 
 #[tokio::test]
