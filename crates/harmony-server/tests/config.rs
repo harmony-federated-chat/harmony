@@ -319,7 +319,7 @@ fn community_creation_is_open_to_locals_and_closed_to_foreigners_by_default() {
     let policy = load(None, &[DB]).unwrap().chat.creation;
     assert_eq!(policy.local, LocalCreation::Everyone);
     assert_eq!(policy.foreign, ForeignCreation::Nobody);
-    assert!(policy.foreign_allow.is_empty());
+    assert_eq!(policy.foreign_allow, Vec::<String>::new());
     let config = load(
         None,
         &[

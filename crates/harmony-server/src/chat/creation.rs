@@ -72,14 +72,14 @@ pub async fn current(
             .as_str()
             .and_then(ForeignCreation::parse)
             .unwrap_or(default.foreign),
-        foreign_allow: value["foreign_allow"]
-            .as_array()
-            .map(|a| {
+        foreign_allow: value["foreign_allow"].as_array().map_or_else(
+            || default.foreign_allow.clone(),
+            |a| {
                 a.iter()
                     .filter_map(|d| d.as_str().map(str::to_owned))
                     .collect()
-            })
-            .unwrap_or_else(|| default.foreign_allow.clone()),
+            },
+        ),
     })
 }
 
