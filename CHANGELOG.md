@@ -120,6 +120,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   invite links (expiry, max uses, revoke) work across servers and for people without an account.
   Desktop: "Join with an invite" works signed out; "Invite to DM" in Settings → Account.
 - Desktop: drag communities out of a folder onto the rail, or between folders.
+- Administration area in the desktop app (users, signup and login links, passkeys, sessions,
+  server settings; admin API `/.p2/harmony-admin/v0`, see `docs/admin-api.md`) and account
+  self-service (new-device link and QR code, passkeys, profile). Community creation policy
+  (`HARMONY_COMMUNITY_CREATION_LOCAL`, `_FOREIGN`, `_FOREIGN_ALLOW`) and choosing the host when
+  creating a community.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

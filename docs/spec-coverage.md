@@ -70,3 +70,5 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Chat §5.2 Space folders | Implemented | `crates/harmony-server/tests/chat_misc.rs` (`space_folders`), desktop `real::tests` |
 | Chat §6.3.4 `profile.update` | Implemented (own devices only) | desktop `real::tests`, SDK events test |
 | Chat §2.7, §5.7 Invite kinds (`dm`), `/me/invites`, signup via invite | Implemented | `crates/harmony-server/tests/invite_signup.rs`, `chat_dm_invites.rs`, `chat_federation_e2e.rs` |
+| Chat §3.1 Creation policy, `GET /server`, creating on another host | Implemented | `crates/harmony-server/tests/chat_communities.rs`, `chat_federation_e2e.rs` |
+| Chat §6.3.1 `ready.server` | Implemented | `crates/harmony-server/tests/` |
