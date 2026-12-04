@@ -271,7 +271,10 @@ impl ServiceHooks for ChatHandle {
                 .device_retired(&key.fid.to_string(), key.session.as_ref())
                 .await
             {
-                tracing::warn!(code = err.code().as_str(), "reconciling a retired device failed");
+                tracing::warn!(
+                    code = err.code().as_str(),
+                    "reconciling a retired device failed"
+                );
             }
         })
     }

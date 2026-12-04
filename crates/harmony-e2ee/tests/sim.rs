@@ -705,7 +705,10 @@ fn a_welcome_with_a_revoked_member_still_joins() {
     // The host then removes the stale leaf; the joiner follows that commit and keeps talking.
     w.reconcile(&gid, &a, &[], std::slice::from_ref(&b), false);
     w.pump();
-    assert_eq!(w.engine(&c).group_epoch(&gid), w.engine(&a).group_epoch(&gid));
+    assert_eq!(
+        w.engine(&c).group_epoch(&gid),
+        w.engine(&a).group_epoch(&gid)
+    );
     w.send(&a, GENERAL, "after the removal");
     assert_eq!(ready_texts(&w.texts(&c, GENERAL)), ["after the removal"]);
 }
