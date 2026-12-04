@@ -22,10 +22,9 @@ port to Windows and macOS. Harmony ships no builds for them yet; this is what ke
 
 - Windows: `make check-windows` (part of `make check`) runs
   `cargo check -p harmony-desktop -p harmony-client --target x86_64-pc-windows-gnu` in the dev
-  container, which has mingw and the Rust target. It type-checks only: nothing is linked or run,
-  so no C code is compiled for Windows and the Windows SDK isn't needed. A real Windows
-  build (`cargo build`) would additionally need mingw to compile the C parts of the crypto
-  dependencies (aws-lc-rs, ring) and has not been tried.
+  container, which has mingw and the Rust target. It type-checks only: nothing is linked or run, and the Windows SDK isn't needed. The C parts of
+  the crypto dependencies (aws-lc-rs) are compiled by the build scripts with mingw, which is why
+  the container has it. Linking a real Windows executable has not been tried.
 - macOS: there is no check, because compiling for `*-apple-darwin` needs the Apple SDK, which
   can't be redistributed in a container. Until a Mac (or a CI runner with one) is available, macOS
   support rests on the rules above. Known unknowns: the `apple-native` keyring backend, the
