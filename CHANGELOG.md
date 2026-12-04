@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_EXTRA_CA_FILE`.
 - Server: gateway service hooks; the chat extension wires subscriptions, commands and presence into
   the gateway.
+- Desktop: real backend over the chat SDK, browser sign-in through Pocket ID, per-profile sessions
+  (`--profile`, `--server`), invite links (including other servers), `--enrol` for scripted tests.
+- `harmony-client`: `HttpCertResolver`, `login::enroll`; welcomes and commits wait for
+  certificates. Session records carry the `fid`. Chat housekeeping sweeps every 10 seconds.
+- `docs/testing-guide.md`; `make desktop-smoke`.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
