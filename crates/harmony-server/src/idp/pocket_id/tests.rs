@@ -232,7 +232,113 @@ async fn first_run_creates_everything() {
     assert_eq!(fake.users[0]["email"], "admin@example.org");
     assert_eq!(fake.users[0]["isAdmin"], true);
     // The failing sync (the SCIM server does not exist yet) is tolerated.
-    assert_eq!(fake.count("POST /api/scim/service-provider/scim-1/sync"), 1);
+    // One sync with the provider's creation, one after the administrator
+    // exists; otherwise the administrator would reach Harmony only when
+    // Pocket ID next pushes by itself.
+    assert_eq!(fake.count("POST /api/scim/service-provider/scim-1/sync"), 2);
+    let last_sync = fake
+        .calls
+        .iter()
+        .rposition(|c| c == "POST /api/scim/service-provider/scim-1/sync");
+    let user_created = fake.calls.iter().position(|c| c == "POST /api/users");
+    assert!(last_sync > user_created, "{:?}", fake.calls);
+}
+
+fn quick_policy() -> SyncPolicy {
+    SyncPolicy {
+        min_interval: Duration::from_millis(300),
+        poll_every: Duration::from_millis(50),
+        wait: Duration::from_secs(1),
+    }
+}
+
+async fn provisioned() -> (Shared, PocketSync) {
+    let (state, url) = setup().await;
+    bootstrap(&config(&url), &MemoryStore::default())
+        .await
+        .unwrap();
+    {
+        let mut fake = state.lock().unwrap();
+        fake.sync_status = 200;
+        fake.calls.clear();
+    }
+    let sync = PocketSync::new(&url, KEY, quick_policy());
+    (state, sync)
+}
+
+#[tokio::test]
+async fn on_demand_sync_asks_pocket_id_to_push() {
+    let (state, sync) = provisioned().await;
+    sync.trigger().await;
+    let fake = state.lock().unwrap();
+    assert_eq!(
+        fake.calls,
+        [
+            "GET /api/oidc/clients/harmony/scim-service-provider",
+            "POST /api/scim/service-provider/scim-1/sync"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn on_demand_sync_is_rate_limited() {
+    let (state, sync) = provisioned().await;
+    for _ in 0..5 {
+        sync.trigger().await;
+    }
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .count("POST /api/scim/service-provider/scim-1/sync"),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    sync.trigger().await;
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .count("POST /api/scim/service-provider/scim-1/sync"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn concurrent_logins_share_one_sync() {
+    let (state, sync) = provisioned().await;
+    let sync = Arc::new(sync);
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let sync = Arc::clone(&sync);
+            tokio::spawn(async move { sync.trigger().await })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .count("POST /api/scim/service-provider/scim-1/sync"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_on_demand_sync_does_not_panic_and_is_still_paced() {
+    let (state, sync) = provisioned().await;
+    state.lock().unwrap().sync_status = 500;
+    sync.trigger().await;
+    sync.trigger().await;
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .count("POST /api/scim/service-provider/scim-1/sync"),
+        1
+    );
 }
 
 #[tokio::test]

@@ -291,6 +291,17 @@ async fn generate(
                 repo.delete(&serial).await?;
                 return Err(err);
             }
+            // Core 6.5: the first ID-Cert turns a provisioned account active.
+            // A failure here must not undo the issued certificate.
+            match state.actors().find_by_localpart(fid.local_name()).await {
+                Ok(Some(actor)) => {
+                    if let Err(err) = state.actors().mark_active(actor.id).await {
+                        tracing::warn!(error = %err, "cannot mark the actor active");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => tracing::warn!(error = %err, "cannot look up the actor to activate"),
+            }
             let pem = cert.to_pem();
             let response = created(identity, cert, now);
             // §6.11: the actor's other sessions learn of the new one.

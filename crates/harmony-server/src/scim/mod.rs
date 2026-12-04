@@ -300,8 +300,49 @@ async fn schema(
 
 // Users.
 
+/// Pocket ID's internal static API user: its SCIM `externalId`, and the ID
+/// under which Harmony pretends to have stored it.
+const STATIC_API_USER_ID: Uuid = Uuid::nil();
+/// The `userName` prefix of Pocket ID's static API user.
+const STATIC_API_USER_PREFIX: &str = "static-api-user";
+
+fn is_static_api_user(body: &Value) -> bool {
+    body["externalId"].as_str() == Some(&STATIC_API_USER_ID.to_string())
+        || body["userName"]
+            .as_str()
+            .is_some_and(|name| name.starts_with(STATIC_API_USER_PREFIX))
+}
+
+/// The answer for the static API user: it is acknowledged so that Pocket ID
+/// does not retry, but no actor is stored, because it is no person.
+fn ignored_user(state: &AppState, status: StatusCode, body: &Value) -> Response {
+    let user_name = body["userName"].as_str().unwrap_or(STATIC_API_USER_PREFIX);
+    let base = base_url(state);
+    let epoch = "1970-01-01T00:00:00Z";
+    let json = serde_json::json!({
+        "schemas": [resources::USER_SCHEMA],
+        "id": STATIC_API_USER_ID.to_string(),
+        "externalId": STATIC_API_USER_ID.to_string(),
+        "userName": user_name,
+        "active": false,
+        "meta": {
+            "resourceType": "User",
+            "created": epoch,
+            "lastModified": epoch,
+            "location": format!("{base}/Users/{STATIC_API_USER_ID}"),
+            "version": resources::etag(1),
+        },
+    });
+    let location = format!("{base}/Users/{STATIC_API_USER_ID}");
+    respond(status, &json, Some(1), Some(&location))
+}
+
 async fn create_user(State(state): State<AppState>, body: Bytes) -> Result<Response, ScimError> {
-    let data = resources::user_from_json(&parse_body(&body)?, &state.config.domain)?;
+    let body = parse_body(&body)?;
+    if is_static_api_user(&body) {
+        return Ok(ignored_user(&state, StatusCode::CREATED, &body));
+    }
+    let data = resources::user_from_json(&body, &state.config.domain)?;
     let actor = state.actors().create(&data).await.map_err(write_error)?;
     let base = base_url(&state);
     let json = resources::user_to_json(&actor, &base);
@@ -319,6 +360,9 @@ async fn get_user(
     Path(id): Path<String>,
 ) -> Result<Response, ScimError> {
     let id = parse_id(&id, "user")?;
+    if id == STATIC_API_USER_ID {
+        return Ok(ignored_user(&state, StatusCode::OK, &Value::Null));
+    }
     let actor = state
         .actors()
         .find_by_id(id)
@@ -362,7 +406,11 @@ async fn replace_user(
     body: Bytes,
 ) -> Result<Response, ScimError> {
     let id = parse_id(&id, "user")?;
-    let data = resources::user_from_json(&parse_body(&body)?, &state.config.domain)?;
+    let body = parse_body(&body)?;
+    if id == STATIC_API_USER_ID || is_static_api_user(&body) {
+        return Ok(ignored_user(&state, StatusCode::OK, &body));
+    }
+    let data = resources::user_from_json(&body, &state.config.domain)?;
     save_user(&state, id, &headers, &data).await
 }
 
@@ -402,6 +450,9 @@ async fn patch_user(
 ) -> Result<Response, ScimError> {
     let id = parse_id(&id, "user")?;
     let message = parse_body(&body)?;
+    if id == STATIC_API_USER_ID {
+        return Ok(ignored_user(&state, StatusCode::OK, &Value::Null));
+    }
     let current = state
         .actors()
         .find_by_id(id)
@@ -419,6 +470,9 @@ async fn delete_user(
     headers: HeaderMap,
 ) -> Result<Response, ScimError> {
     let id = parse_id(&id, "user")?;
+    if id == STATIC_API_USER_ID {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let repo = state.actors();
     let current = repo
         .find_by_id(id)

@@ -110,6 +110,64 @@ fn user_body(name: &str, external: &str) -> Value {
            "active": true})
 }
 
+const STATIC_API_USER: &str = "00000000-0000-0000-0000-000000000000";
+
+#[tokio::test]
+async fn pocket_ids_static_api_user_is_acknowledged_but_never_stored() {
+    let Some(h) = harness().await else { return };
+    let name = unique("static-api-user-");
+    let (status, created) = h
+        .call(
+            Method::POST,
+            "/Users",
+            Some(user_body(&name, STATIC_API_USER)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_ne!(id, "");
+
+    // Pocket ID keeps syncing the resource it was given: all of it succeeds.
+    let path = format!("/Users/{id}");
+    let (status, _) = h
+        .call(Method::PUT, &path, Some(user_body(&name, STATIC_API_USER)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let ops = json!({"schemas": [PATCH], "Operations": [{"op": "replace", "path": "active", "value": false}]});
+    let (status, _) = h.call(Method::PATCH, &path, Some(ops)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h.call(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h.call(Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // No actor exists, neither by external ID nor by name.
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM actors WHERE external_id = $1 OR user_name = $2")
+            .bind(STATIC_API_USER)
+            .bind(&name)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    // A user name of that kind is ignored whatever its external ID.
+    let other = unique("static-api-user-");
+    let (status, _) = h
+        .call(
+            Method::POST,
+            "/Users",
+            Some(user_body(&other, &unique("x"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM actors WHERE user_name = $1")
+        .bind(&other)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 #[tokio::test]
 async fn requires_the_bearer_token() {
     let Some(h) = harness().await else { return };

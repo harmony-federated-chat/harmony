@@ -295,11 +295,38 @@ struct Api {
 
 impl Api {
     fn new(config: &Config) -> Self {
+        Self::with(&config.internal_url, &config.api_key)
+    }
+
+    fn with(internal_url: &str, key: &str) -> Self {
         Self {
             http: reqwest::Client::new(),
-            base: config.internal_url.trim_end_matches('/').to_owned(),
-            key: config.api_key.clone(),
+            base: internal_url.trim_end_matches('/').to_owned(),
+            key: key.to_owned(),
         }
+    }
+
+    /// Asks Pocket ID to push its users and groups to Harmony's SCIM
+    /// endpoint now. `Ok(false)` means there is no service provider yet.
+    async fn sync_scim(&self) -> Result<bool, Error> {
+        let Some(provider) = self
+            .call(
+                Method::GET,
+                &format!("/api/oidc/clients/{CLIENT_ID}/scim-service-provider"),
+                None,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let id = string_field(&provider, "id", "scim-service-provider")?;
+        self.call(
+            Method::POST,
+            &format!("/api/scim/service-provider/{id}/sync"),
+            None,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Sends a request. `Ok(None)` means 404. Bodies and URLs of failures are
@@ -413,6 +440,11 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
         config.admin_email.as_deref().filter(|e| !e.is_empty()),
     ) {
         report.admin_link = Some(ensure_admin(&api, config, email).await?);
+        // The sync of `ensure_scim` ran before the administrator existed, and
+        // Pocket ID would only push the new user on its own schedule.
+        if let Err(err) = api.sync_scim().await {
+            tracing::warn!("SCIM sync not accepted yet ({err}); Pocket ID will retry");
+        }
         report.changed = true;
         creds.admin_setup_done = true;
         store.save(&creds).await.map_err(Error::Store)?;
@@ -635,6 +667,72 @@ async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<String,
         "{}/lc/{token}",
         config.public_url.trim_end_matches('/')
     ))
+}
+
+/// How [`PocketSync`] paces itself.
+#[derive(Clone, Copy, Debug)]
+pub struct SyncPolicy {
+    /// Smallest time between two syncs requested at Pocket ID.
+    pub min_interval: Duration,
+    /// How often a login looks for its actor again while waiting.
+    pub poll_every: Duration,
+    /// How long a login waits for its actor in total.
+    pub wait: Duration,
+}
+
+impl Default for SyncPolicy {
+    fn default() -> Self {
+        Self {
+            min_interval: Duration::from_secs(3),
+            poll_every: Duration::from_millis(500),
+            wait: Duration::from_secs(8),
+        }
+    }
+}
+
+/// On-demand SCIM sync of the bundled Pocket ID. A user created there reaches
+/// Harmony only when Pocket ID pushes, so a login that finds no actor asks for
+/// a push first. Syncs are serialised and rate-limited: callers that arrive
+/// while one runs, or shortly after, share it instead of calling Pocket ID.
+pub struct PocketSync {
+    api: Api,
+    policy: SyncPolicy,
+    last: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl PocketSync {
+    /// Creates the trigger for the Pocket ID at `internal_url`.
+    #[must_use]
+    pub fn new(internal_url: &str, api_key: &str, policy: SyncPolicy) -> Self {
+        Self {
+            api: Api::with(internal_url, api_key),
+            policy,
+            last: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The pacing of this trigger.
+    #[must_use]
+    pub const fn policy(&self) -> SyncPolicy {
+        self.policy
+    }
+
+    /// Requests a sync unless one ran within the minimum interval. Failures
+    /// are logged only; the caller then simply finds no actor.
+    pub async fn trigger(&self) {
+        // The lock is held across the request: a second caller waits for it
+        // and then finds the interval running.
+        let mut last = self.last.lock().await;
+        if last.is_some_and(|at| at.elapsed() < self.policy.min_interval) {
+            return;
+        }
+        *last = Some(Instant::now());
+        match self.api.sync_scim().await {
+            Ok(true) => tracing::info!("requested a SCIM sync at Pocket ID for a new login"),
+            Ok(false) => tracing::warn!("Pocket ID has no SCIM service provider to sync"),
+            Err(err) => tracing::warn!("on-demand SCIM sync failed: {err}"),
+        }
+    }
 }
 
 /// Runs [`bootstrap`], retrying with backoff while Pocket ID is unavailable,

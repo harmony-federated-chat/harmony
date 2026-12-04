@@ -150,6 +150,14 @@ wait_sql() { # description, query, expected
     done
     echo "ok: $1"
 }
+# The bootstrap syncs again after it created the administrator, so the admin
+# is an actor without anyone pushing by hand. Pocket ID's internal static API
+# user is no person and never becomes an actor.
+wait_sql "the administrator is an actor right after startup" \
+    "SELECT count(*) FROM actors WHERE user_name = 'admin' AND active" 1
+wait_sql "Pocket ID's static API user is not an actor" \
+    "SELECT count(*) FROM actors WHERE external_id = '00000000-0000-0000-0000-000000000000' OR user_name LIKE 'static-api-user%'" 0
+
 provider=$(pid_api oidc/clients/harmony/scim-service-provider | json "d['id']")
 pid_sync() { curl -fsS --max-time 60 -X POST -H "X-API-KEY: $(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")" \
     "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null; }
@@ -179,37 +187,50 @@ login_id=$(pid_post POST users '{"username":"loginsmoke","email":"loginsmoke@exa
 pid_sync
 wait_sql "the SCIM sync created the login actor" \
     "SELECT count(*) FROM actors WHERE external_id = '$login_id' AND active" 1
-jar=$workdir/cookies
-otp=$(pid_post POST "users/$login_id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
-curl -fsS --max-time 10 -c "$jar" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
-echo "ok: a one-time access token gave a Pocket ID browser session"
-
-verifier=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
-challenge=$(python3 -c "import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).rstrip(b'=').decode())" "$verifier")
 redirect=http://127.0.0.1:59871/callback
 location() { curl -s --max-time 10 -o /dev/null -w '%{redirect_url}' "$@"; }
-idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=smoke&code_challenge=$challenge&code_challenge_method=S256&client_hint=smoke")
-case "$idp_url" in "http://localhost:$POCKET_ID_PORT/authorize?"*) ;; *) echo "authorize did not redirect to Pocket ID: $idp_url" >&2; exit 1 ;; esac
-# With the session cookie, Pocket ID's authorize endpoint redirects straight back to
-# Harmony's callback with a code (the client needs no consent).
-callback=$(location -b "$jar" "$idp_url")
-case "$callback" in "$base/.p2/core/v1/auth/oidc/callback?code="*) ;; *) echo "Pocket ID did not return a code: $callback" >&2; exit 1 ;; esac
-back=$(location "$callback")
-case "$back" in "$redirect?code="*"&state=smoke") ;; *) echo "callback did not return to the client: $back" >&2; exit 1 ;; esac
-echo "ok: the server completed the OIDC exchange with Pocket ID and redirected to the client"
-hs_code=$(python3 -c "import sys,urllib.parse; print(urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[1]).query)['code'][0])" "$back")
-token_response=$(curl -fsS --max-time 10 -X POST "$base/.p2/core/v1/auth/token" \
-    --data-urlencode grant_type=authorization_code --data-urlencode "code=$hs_code" \
-    --data-urlencode "redirect_uri=$redirect" --data-urlencode "code_verifier=$verifier")
-hsat=$(echo "$token_response" | json "d['access_token']")
-case "$hsat" in hsat_*) ;; *) echo "no HSAT in the token response" >&2; exit 1 ;; esac
-[ "$(echo "$token_response" | json "d['session']['client_hint']")" = smoke ]
-sessions=$(curl -fsS --max-time 10 -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/sessions")
-[ "$(echo "$sessions" | json "len(d['sessions'])")" = 1 ]
+browser_login() { # user id; sets token_response, hsat and sessions
+    local jar otp verifier challenge idp_url callback back hs_code
+    jar=$workdir/cookies-$1
+    otp=$(pid_post POST "users/$1/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
+    curl -fsS --max-time 10 -c "$jar" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
+    echo "ok: a one-time access token gave a Pocket ID browser session"
+
+    verifier=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+    challenge=$(python3 -c "import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).rstrip(b'=').decode())" "$verifier")
+    idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=smoke&code_challenge=$challenge&code_challenge_method=S256&client_hint=smoke")
+    case "$idp_url" in "http://localhost:$POCKET_ID_PORT/authorize?"*) ;; *) echo "authorize did not redirect to Pocket ID: $idp_url" >&2; exit 1 ;; esac
+    # With the session cookie, Pocket ID's authorize endpoint redirects straight back to
+    # Harmony's callback with a code (the client needs no consent).
+    callback=$(location -b "$jar" "$idp_url")
+    case "$callback" in "$base/.p2/core/v1/auth/oidc/callback?code="*) ;; *) echo "Pocket ID did not return a code: $callback" >&2; exit 1 ;; esac
+    back=$(location "$callback")
+    case "$back" in "$redirect?code="*"&state=smoke") ;; *) echo "callback did not return to the client: $back" >&2; exit 1 ;; esac
+    echo "ok: the server completed the OIDC exchange with Pocket ID and redirected to the client"
+    hs_code=$(python3 -c "import sys,urllib.parse; print(urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[1]).query)['code'][0])" "$back")
+    token_response=$(curl -fsS --max-time 10 -X POST "$base/.p2/core/v1/auth/token" \
+        --data-urlencode grant_type=authorization_code --data-urlencode "code=$hs_code" \
+        --data-urlencode "redirect_uri=$redirect" --data-urlencode "code_verifier=$verifier")
+    hsat=$(echo "$token_response" | json "d['access_token']")
+    case "$hsat" in hsat_*) ;; *) echo "no HSAT in the token response" >&2; exit 1 ;; esac
+    [ "$(echo "$token_response" | json "d['session']['client_hint']")" = smoke ]
+    sessions=$(curl -fsS --max-time 10 -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/sessions")
+    [ "$(echo "$sessions" | json "len(d['sessions'])")" = 1 ]
+}
+browser_login "$login_id"
 echo "ok: PKCE token exchange returned an HSAT and the session is listed"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/auth/logout")" = 204 ]
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $hsat" "$base/.p2/core/v1/sessions")" = 401 ]
 echo "ok: logout revokes the HSAT"
+
+# A user created at Pocket ID can sign in at once, without a sync nobody triggered:
+# the callback asks Pocket ID to sync when it finds no actor.
+fresh_id=$(pid_post POST users '{"username":"freshsmoke","email":"freshsmoke@example.org","emailVerified":true,"firstName":"Fresh","lastName":"Smoke","displayName":"Fresh Smoke","isAdmin":false}' | json "d['id']")
+[ "$(psql_harmony "SELECT count(*) FROM actors WHERE external_id = '$fresh_id'" | tr -d '[:space:]')" = 0 ]
+browser_login "$fresh_id"
+echo "ok: a user created at Pocket ID signed in at once, with no manual sync"
+[ "$(psql_harmony "SELECT count(*) FROM actors WHERE external_id = '$fresh_id' AND active" | tr -d '[:space:]')" = 1 ]
+echo "ok: the on-demand sync created the actor"
 
 compose restart harmony >/dev/null
 wait_log "harmony restarted and re-checked Pocket ID" "identity provider setup done (already up to date)" 1
