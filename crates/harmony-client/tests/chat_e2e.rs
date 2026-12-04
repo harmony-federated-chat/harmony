@@ -504,6 +504,33 @@ async fn community_chat_history_devices_and_removal() {
     bob2.stop();
 }
 
+/// Presence of a community's members is told when a device focuses it, whoever connected
+/// before the community existed (the `ready` snapshot cannot know it).
+#[tokio::test(flavor = "multi_thread")]
+async fn focusing_a_community_tells_who_is_online() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+
+    alice.c().focus(Some(&community_id));
+    bob.c().focus(Some(&community_id));
+    let online = |fid: String| {
+        move |e: &Event| match e {
+            Event::Presence(p) if p.fid == fid && p.status == "online" => Some(()),
+            _ => None,
+        }
+    };
+    alice.expect(online(bob_fid.clone())).await;
+    bob.expect(online(alice_fid.clone())).await;
+    alice.stop();
+    bob.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_messages_between_two_actors() {
     let Some(mut w) = World::new().await else {

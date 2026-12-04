@@ -139,8 +139,15 @@ impl ChatState {
                         ));
                     }
                 };
-                if let Some(conn) = self.presence().lock().get_mut(&key) {
-                    conn.focus = focus;
+                let connected = match self.presence().lock().get_mut(&key) {
+                    Some(conn) => {
+                        conn.focus.clone_from(&focus);
+                        true
+                    }
+                    None => false,
+                };
+                if let (true, Some(community)) = (connected, focus) {
+                    self.tell_presence_on_focus(fid, session, &community).await?;
                 }
                 Ok(())
             }
@@ -161,6 +168,40 @@ impl ChatState {
                 "unknown command {other}"
             ))),
         }
+    }
+
+    /// Presence is pushed when it changes, and the `ready` snapshot only knows the communities
+    /// the device was in when it connected. So a device that focuses a community gets who is
+    /// online there (members of communities of up to 1000, like `ready`), and the members who
+    /// already focus it hear that this device's actor is.
+    async fn tell_presence_on_focus(
+        &self,
+        fid: &str,
+        session: &str,
+        community_id: &str,
+    ) -> ChatResult<()> {
+        if access::member_count(self.pool(), community_id).await? > 1000 {
+            return Ok(());
+        }
+        for member in access::member_fids(self.pool(), community_id).await? {
+            let status = self.presence().effective(&member);
+            if member != fid && status != "offline" {
+                let data = json!({ "fid": member, "status": status });
+                self.publish_session(fid, session, "presence.update", data)
+                    .await;
+            }
+        }
+        let status = self.presence().effective(fid);
+        if status != "offline" {
+            let data = json!({ "fid": fid, "status": status });
+            for (f, s) in self.presence().focused_on(community_id) {
+                if f != fid {
+                    self.publish_session(&f, &s, "presence.update", data.clone())
+                        .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The actors that share a DM with `fid`.
