@@ -141,10 +141,10 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
             "must be 16 bytes (b64u)",
         ));
     }
-    if length(&req.signature) != Some(64) {
+    if length(&req.signature) != Some(harmony_core::keys::SIGNATURE_LEN) {
         return Err(ChatError::validation(
             "signature",
-            "must be 64 bytes (b64u)",
+            "must be a 4691-byte hybrid signature (b64u)",
         ));
     }
     match length(&req.ciphertext) {
