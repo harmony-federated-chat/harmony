@@ -55,7 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/session/keymaterial/size", get(size))
 }
 
-fn invalid(field: &str, why: impl ToString) -> ApiError {
+fn invalid(field: &str, why: impl std::fmt::Display) -> ApiError {
     ApiError::validation(vec![FieldError::new(field, why.to_string())])
 }
 

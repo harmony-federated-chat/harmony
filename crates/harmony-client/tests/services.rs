@@ -5,6 +5,8 @@
 //! public discovery, the actor's own table, and the encrypted identity key. Needs
 //! `HARMONY_TEST_DATABASE_URL`.
 
+#![allow(clippy::assert_is_empty)]
+
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;
 
@@ -144,7 +146,7 @@ async fn the_identity_key_is_backed_up_encrypted_and_restored() {
             .key_data
             .contains(&alice.key.to_pkcs8_pem().unwrap()[..20])
     );
-    client.upload(&[entry.clone()]).await.unwrap();
+    client.upload(std::slice::from_ref(&entry)).await.unwrap();
 
     let all = client.download(None).await.unwrap();
     assert_eq!(all, vec![entry.clone()]);
