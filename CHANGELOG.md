@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   certificates. Session records carry the `fid`. Chat housekeeping sweeps every 10 seconds.
 - `docs/testing-guide.md`; `make desktop-smoke` and `make desktop-fed-smoke` (desktop backend
   across two servers).
+- Post-quantum: chat MLS groups use the hybrid suite ML-KEM-768 + X25519 (0x004F, provisional
+  codepoint) on openmls 0.10 (release candidate) with libcrux; native TLS (client HTTP, wss,
+  federation, OIDC) uses rustls with aws-lc-rs and prefers X25519MLKEM768. The commit body limit is
+  16 MiB because ML-KEM key material makes ratchet trees larger.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
