@@ -8,6 +8,7 @@ pub mod canonical_json;
 pub mod certs;
 pub mod challenge;
 pub mod dn;
+pub mod extension;
 mod encoding;
 pub mod fid;
 pub mod gateway;
