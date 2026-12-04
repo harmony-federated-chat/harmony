@@ -30,16 +30,19 @@ mod file {
     use std::path::{Path, PathBuf};
 
     use super::{MemoryStore, Persist, Storage, StorageError};
+    use crate::seal::{self, SealKey};
 
     /// A file-backed store: one JSON file per device below a data directory, replaced
     /// atomically (write to a temporary file, then rename) on every [`Persist::persist`].
     ///
     /// The file holds secrets (identity key, history keys). It is created readable by the
-    /// owner only. Encryption at rest with an OS-keychain key is not done yet.
+    /// owner only. [`FileStore::open_sealed`] also encrypts it with a key from the OS keychain
+    /// (chat spec §4.6.2).
     #[derive(Debug)]
     pub struct FileStore {
         path: PathBuf,
         inner: MemoryStore,
+        seal: Option<SealKey>,
     }
 
     impl FileStore {
@@ -66,13 +69,55 @@ mod file {
         ///
         /// If the file exists but cannot be read or parsed.
         pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
-            let path = path.into();
-            let inner = match std::fs::read(&path) {
-                Ok(bytes) => MemoryStore::import(&bytes)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryStore::new(),
-                Err(e) => return Err(StorageError(format!("{}: {e}", path.display()))),
+            Self::open_with(path.into(), None)
+        }
+
+        /// Opens the store at `path`, encrypted with `key`. A plaintext file from before is
+        /// read and rewritten encrypted at once.
+        ///
+        /// # Errors
+        ///
+        /// If the file cannot be read, decrypted (another key, or changed) or parsed.
+        pub fn open_sealed(path: impl Into<PathBuf>, key: &SealKey) -> Result<Self, StorageError> {
+            Self::open_with(path.into(), Some(key.clone()))
+        }
+
+        fn open_with(path: PathBuf, seal: Option<SealKey>) -> Result<Self, StorageError> {
+            let context = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let err = |e: &dyn std::fmt::Display| StorageError(format!("{}: {e}", path.display()));
+            let (inner, migrate) = match std::fs::read(&path) {
+                Ok(bytes) if seal::is_sealed(&bytes) => {
+                    let key = seal.as_ref().ok_or_else(|| {
+                        err(&"the file is encrypted and no key is available (is the keychain locked?)")
+                    })?;
+                    let plain = seal::open(key, &context, &bytes).map_err(|e| err(&e))?;
+                    (MemoryStore::import(&plain)?, false)
+                }
+                Ok(bytes) => (MemoryStore::import(&bytes)?, seal.is_some()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (MemoryStore::new(), false),
+                Err(e) => return Err(err(&e)),
             };
-            Ok(Self { path, inner })
+            let store = Self { path, inner, seal };
+            if migrate {
+                store.persist()?;
+            }
+            Ok(store)
+        }
+
+        /// Opens the device's store encrypted with `key`.
+        ///
+        /// # Errors
+        ///
+        /// As [`FileStore::open_sealed`].
+        pub fn open_device_sealed(
+            dir: &Path,
+            fid: &str,
+            session_id: &str,
+            key: &SealKey,
+        ) -> Result<Self, StorageError> {
+            Self::open_sealed(Self::path_for(dir, fid, session_id), key)
         }
 
         /// Opens the store of a device below `dir`.
@@ -88,7 +133,14 @@ mod file {
     impl Persist for FileStore {
         fn persist(&self) -> Result<(), StorageError> {
             let io = |e: std::io::Error| StorageError(format!("{}: {e}", self.path.display()));
-            let bytes = self.inner.export()?;
+            let mut bytes = self.inner.export()?;
+            if let Some(key) = &self.seal {
+                let context = self
+                    .path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                bytes = seal::seal(key, &context, &bytes);
+            }
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent).map_err(io)?;
             }
@@ -158,6 +210,47 @@ mod file {
                 let mode = std::fs::metadata(&path).unwrap().permissions().mode();
                 assert_eq!(mode & 0o077, 0, "owner only");
             }
+        }
+
+        #[test]
+        fn a_sealed_store_holds_no_plaintext_and_needs_its_key() {
+            use crate::seal::SealKey;
+            let dir = tempfile::tempdir().unwrap();
+            let path = FileStore::path_for(dir.path(), "alice@example.org", "s1");
+            let key = SealKey::generate();
+            let store = FileStore::open_sealed(&path, &key).unwrap();
+            store.put("a/1", b"very-secret-bytes").unwrap();
+            store.persist().unwrap();
+            let raw = std::fs::read(&path).unwrap();
+            assert!(crate::seal::is_sealed(&raw));
+            assert!(!raw.windows(17).any(|w| w == b"very-secret-bytes"));
+            let again = FileStore::open_sealed(&path, &key).unwrap();
+            assert_eq!(again.get("a/1").unwrap().unwrap(), b"very-secret-bytes");
+            assert!(FileStore::open_sealed(&path, &SealKey::generate()).is_err());
+            assert!(
+                FileStore::open(&path).is_err(),
+                "no key, no plaintext fallback"
+            );
+        }
+
+        #[test]
+        fn a_plaintext_store_is_encrypted_when_opened_with_a_key() {
+            use crate::seal::SealKey;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("old.json");
+            let old = FileStore::open(&path).unwrap();
+            old.put("a/1", b"legacy-secret").unwrap();
+            old.persist().unwrap();
+            assert!(!crate::seal::is_sealed(&std::fs::read(&path).unwrap()));
+            let key = SealKey::generate();
+            let migrated = FileStore::open_sealed(&path, &key).unwrap();
+            assert_eq!(migrated.get("a/1").unwrap().unwrap(), b"legacy-secret");
+            let raw = std::fs::read(&path).unwrap();
+            assert!(
+                crate::seal::is_sealed(&raw),
+                "rewritten at once, not at the next change"
+            );
+            assert!(!raw.windows(13).any(|w| w == b"legacy-secret"));
         }
 
         #[test]

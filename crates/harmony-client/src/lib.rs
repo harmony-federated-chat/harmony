@@ -9,6 +9,7 @@ pub mod chat;
 pub mod federation;
 pub mod gateway;
 pub mod login;
+pub mod seal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 
