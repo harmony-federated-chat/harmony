@@ -469,7 +469,7 @@ impl VerifyingKey {
     pub fn fingerprint(&self) -> [u8; 32] {
         Sha256::new()
             .chain_update(self.ed.as_bytes())
-            .chain_update(&*self.ml)
+            .chain_update(*self.ml)
             .finalize()
             .into()
     }

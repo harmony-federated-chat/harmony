@@ -23,8 +23,9 @@ const CONTEXT: &[u8] = b"harmony-hybrid-sig-v1";
 #[derive(Clone)]
 pub struct Signer {
     seed: Zeroizing<[u8; SEED_LEN]>,
-    key: ml::MLDSA87SigningKey,
-    public: [u8; PUBLIC_KEY_LEN],
+    // Boxed: keys are held across `await` points and moved around a lot.
+    key: Box<ml::MLDSA87SigningKey>,
+    public: Box<[u8; PUBLIC_KEY_LEN]>,
 }
 
 impl Signer {
@@ -32,8 +33,8 @@ impl Signer {
         let pair = ml::generate_key_pair(seed);
         Self {
             seed: Zeroizing::new(seed),
-            public: *pair.verification_key.as_ref(),
-            key: pair.signing_key,
+            public: Box::new(*pair.verification_key.as_ref()),
+            key: Box::new(pair.signing_key),
         }
     }
 
@@ -42,7 +43,7 @@ impl Signer {
     }
 
     pub fn public(&self) -> [u8; PUBLIC_KEY_LEN] {
-        self.public
+        *self.public
     }
 
     /// Signs deterministically (FIPS 204 allows an all-zero `rnd`), like Ed25519.
