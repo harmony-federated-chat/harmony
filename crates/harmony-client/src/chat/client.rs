@@ -201,10 +201,16 @@ impl<S: ClientStorage> ChatClient<S> {
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
         let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        // The home server is at `server_url`, whatever its domain: service discovery for
+        // an actor of the home domain asks it.
+        let mut server_urls = config.server_urls;
+        server_urls
+            .entry(config.host.clone())
+            .or_insert_with(|| config.server_url.clone());
         let registry = Registry::new(
             config.host,
             tokens,
-            config.server_urls,
+            server_urls,
             Arc::new(tokio::sync::Mutex::new(engine)),
             me,
             resolver,

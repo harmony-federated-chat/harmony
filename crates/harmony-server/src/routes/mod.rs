@@ -17,6 +17,8 @@ mod discovery;
 mod federation;
 mod health;
 mod idcert;
+mod keymaterial;
+mod services;
 mod web;
 
 use std::sync::Arc;
