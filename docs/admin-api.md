@@ -57,7 +57,7 @@ comes first, so a non-admin never gets a challenge. `harmony-client` does this i
 | `DELETE /admin/users/{id}/sessions/{session}` | Step-up. Ends one. |
 | `GET /admin/signup-links` | `{ links: [{ id, url, expires_at, usage_limit, usage_count }] }` |
 | `POST /admin/signup-links` | `{ hours, uses }` (1 to 720, 1 to 100). 201. The link is `{pocket id}/st/{token}`. Rate limited. |
-| `DELETE /admin/signup-links/{id}` | |
+| `DELETE /admin/signup-links/{id}` | 204. |
 | `GET /admin/settings` | `{ community_creation, allow_signups, email_login_codes, smtp_configured }` |
 | `PATCH /admin/settings` | `{ community_creation?: { local?, foreign?, foreign_allow? }, allow_signups?, email_login_codes? }` |
 
