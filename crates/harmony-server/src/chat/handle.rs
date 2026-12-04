@@ -137,12 +137,21 @@ impl ChatHandle {
         .fetch_all(state.pool())
         .await?;
         let mut communities = Vec::new();
+        // The caller's own status first: it is online even with no community or DM yet.
         let mut presences = Vec::new();
+        let own = state.presence().effective(&caller.fid);
+        if own != "offline" {
+            presences.push(json!({ "fid": caller.fid, "status": own }));
+        }
         for id in ids {
             let access = access::community_access(state, &caller.fid, &id).await?;
             communities.push(full_view(state, &access).await?);
             if access::member_count(state.pool(), &id).await? <= 1000 {
-                for fid in access::member_fids(state.pool(), &id).await? {
+                for fid in access::member_fids(state.pool(), &id)
+                    .await?
+                    .into_iter()
+                    .filter(|f| *f != caller.fid)
+                {
                     let status = state.presence().effective(&fid);
                     if status != "offline" {
                         presences.push(json!({ "fid": fid, "status": status }));

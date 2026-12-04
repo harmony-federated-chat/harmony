@@ -195,6 +195,8 @@ impl ChatState {
         let status = self.presence().effective(fid);
         if status != "offline" {
             let data = json!({ "fid": fid, "status": status });
+            self.publish_session(fid, session, "presence.update", data.clone())
+                .await;
             for (f, s) in self.presence().focused_on(community_id) {
                 if f != fid {
                     self.publish_session(&f, &s, "presence.update", data.clone())
@@ -233,7 +235,9 @@ impl ChatState {
                 }
             }
         }
-        let partners = self.dm_partners(fid).await?;
+        // The actor's own devices hear it too, or a client would never see its own status.
+        let mut partners = self.dm_partners(fid).await?;
+        partners.push(fid.to_owned());
         self.publish(&partners, "presence.update", data).await;
         Ok(())
     }
