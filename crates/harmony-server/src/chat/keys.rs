@@ -342,6 +342,6 @@ async fn retire(
             json!({ "session_id": session, "client_hint": null }),
         )
         .await;
-    scope::reconcile_actor(&state, &caller.fid).await?;
+    state.device_retired(&caller.fid, &session).await?;
     Ok(StatusCode::NO_CONTENT)
 }

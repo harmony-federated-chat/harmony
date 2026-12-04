@@ -214,6 +214,13 @@ impl ChatState {
             .await
     }
 
+    /// A device was retired: it hears no more events, and the groups it is in get a reconcile
+    /// lease right away, so its leaf is removed and it can no longer read what follows.
+    pub(crate) async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
+        self.inner.events.drop_session(fid, session).await;
+        super::scope::reconcile_actor(self, fid).await
+    }
+
     /// Records that a device was seen and refuses retired devices. A new device of a local
     /// actor is announced to the actor's other devices (`device.add`, spec §6.3.4).
     pub(crate) async fn touch_device(&self, caller: &Caller) -> ChatResult<()> {

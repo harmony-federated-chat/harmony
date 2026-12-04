@@ -471,6 +471,11 @@ pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[Revo
             // The device leaves its MLS groups at the next reconcile (harmony-chat §3.2); a
             // device of an ended session never comes back to do it itself.
             retire_chat_device(&state.pool, &fid, &session_id).await;
+            if let Some(hooks) = state.gateway.hooks() {
+                hooks
+                    .device_retired(&SessionKey::new(fid.clone(), session_id.clone()))
+                    .await;
+            }
             state
                 .gateway
                 .hub()

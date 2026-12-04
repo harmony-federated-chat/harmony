@@ -634,3 +634,87 @@ async fn a_commit_voids_the_pending_leases_of_its_group() {
     assert_eq!(fresh["epoch"], 1, "the lease of epoch 0 was voided");
     assert_ne!(fresh["lease_id"], stale["lease_id"]);
 }
+
+/// Puts `u` into the roster of `gid` (as a commit would have) without a pending welcome.
+async fn in_roster(w: &World, gid: &str, u: &User) {
+    w.join_roster(gid, u, 0).await;
+}
+
+#[tokio::test]
+async fn a_retired_device_is_removed_at_once_by_a_member_device() {
+    let w = world!();
+    let alice = w.user();
+    let phone = w.device_of(&alice);
+    let bob = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    // Alice's phone and bob are in the group; the earlier lease (to add them) is spent.
+    for u in [&phone, &bob] {
+        in_roster(&w, &gid, u).await;
+    }
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.clear();
+    // The session ended (logout, revocation): the host calls the handle, no HTTP request.
+    sqlx::query("UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = $2")
+        .bind(&phone.fid)
+        .bind(&phone.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle
+        .device_retired(&phone.fid, &phone.session)
+        .await
+        .unwrap();
+    let lease = reconcile_lease(&w, &alice)
+        .or_else(|| reconcile_lease(&w, &bob))
+        .expect("a member device is leased to remove the phone");
+    assert_eq!(lease["remove"][0]["session_id"], phone.session);
+    assert!(reconcile_lease(&w, &phone).is_none());
+}
+
+#[tokio::test]
+async fn reconcile_leases_go_to_devices_that_joined_not_to_ones_with_a_pending_welcome() {
+    let w = world!();
+    let alice = w.user();
+    let newer = w.device_of(&alice);
+    let bob = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    in_roster(&w, &gid, &newer).await;
+    // The newer device was added but never processed its welcome; it was seen last.
+    sqlx::query(
+        "INSERT INTO chat_welcomes (id, group_id, epoch, fid, session_id, welcome, created_at) \
+         VALUES ('w1', $1, 1, $2, $3, 'x', 1)",
+    )
+    .bind(&gid)
+    .bind(&newer.fid)
+    .bind(&newer.session)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) VALUES ($1, $2, 9999999999999, 1) \
+         ON CONFLICT (fid, session_id) DO UPDATE SET last_seen = 9999999999999",
+    )
+        .bind(&newer.fid)
+        .bind(&newer.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.clear();
+    w.handle.subscribe(&bob.fid, &bob.session).await.unwrap();
+    assert!(reconcile_lease(&w, &newer).is_none(), "it has not joined");
+}

@@ -156,6 +156,12 @@ pub trait ServiceHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// The device of `key` was retired because its session ended or its certificate stopped
+    /// being valid: the extension should remove it from whatever it holds for it.
+    fn device_retired<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// `key` resumed its session and is still subscribed to `services`.
     fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async {})
