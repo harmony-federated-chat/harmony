@@ -93,6 +93,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A user created in the bundled Pocket ID can sign in at once: a login with no actor triggers a
+  rate-limited SCIM sync. The bootstrap syncs after creating the admin. Pocket ID's static API user
+  is acknowledged but never becomes an actor. Actors turn active on their first ID-Cert.
 - Desktop: a `Ready` from another host no longer replaces the account's own communities and DMs.
 - An accepted MLS commit voids the group's other pending reconcile leases, so a stale lease no
   longer blocks the group for 30 seconds.
