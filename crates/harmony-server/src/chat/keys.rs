@@ -3,9 +3,10 @@
 
 //! Key package directory and device directory (spec §5.10.1, §5.10.2, §5.10.6).
 //!
-//! TODO(openmls): key packages are stored as opaque base64url bytes. The spec's validation
-//! (signature, ciphersuite, lifetime, `harmony_idcert` credential bound to the uploading session)
-//! needs openmls and is the client's job for v0.1; the host checks size, encoding and counts.
+//! Uploaded key packages are checked in full (spec §4.2.5): ciphersuite `0x004F`, signature,
+//! lifetime, capabilities and a `harmony_idcert` credential that names the uploading device and
+//! verifies against its certificate. With [`MlsPolicy::Trusting`](super::MlsPolicy) they stay
+//! opaque bytes and only size, encoding and counts are checked.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -81,6 +82,9 @@ async fn upload(
             "every key package must be base64url bytes",
         ));
     }
+    if let Some(validator) = state.validator() {
+        check_key_packages(&state, validator, &caller, &body).await?;
+    }
     let have = unused(&state, &caller.fid, &caller.session).await?;
     if have + i64::try_from(body.key_packages.len()).unwrap_or(i64::MAX) > MAX_KEY_PACKAGES {
         return Err(ChatError::limit("unused key packages per device"));
@@ -123,6 +127,58 @@ async fn upload(
     Ok(Json(
         json!({ "count": unused(&state, &caller.fid, &caller.session).await? }),
     ))
+}
+
+/// Strict mode: every uploaded package is for this device, is valid, and its credential
+/// verifies; a last-resort package comes only in `last_resort` and the others never are one.
+async fn check_key_packages(
+    state: &ChatState,
+    validator: &std::sync::Arc<harmony_e2ee::host::HostValidator>,
+    caller: &Caller,
+    body: &UploadBody,
+) -> ChatResult<()> {
+    let bad = |why: String| ChatError::validation("key_packages", why);
+    let packages: Vec<(bool, Vec<u8>)> = body
+        .key_packages
+        .iter()
+        .map(|k| (false, unb64u(k).unwrap_or_default()))
+        .chain(
+            body.last_resort
+                .iter()
+                .map(|k| (true, unb64u(k).unwrap_or_default())),
+        )
+        .collect();
+    let v = std::sync::Arc::clone(validator);
+    let facts = tokio::task::spawn_blocking(move || {
+        packages
+            .iter()
+            .map(|(last, bytes)| v.inspect_key_package(bytes).map(|f| (*last, f)))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|_| ChatError::new(super::error::ChatCode::Internal, "validation failed"))?
+    .map_err(|e| bad(e.to_string()))?;
+    for (last, f) in &facts {
+        if f.last_resort != *last {
+            return Err(bad(
+                "last-resort packages go in last_resort, and only they".into()
+            ));
+        }
+        if (
+            f.leaf.device.fid.as_str(),
+            f.leaf.device.session_id.as_str(),
+        ) != (caller.fid.as_str(), caller.session.as_str())
+        {
+            return Err(bad("a key package names another device".into()));
+        }
+    }
+    let leaves: Vec<&harmony_e2ee::host::LeafFacts> = facts.iter().map(|(_, f)| &f.leaf).collect();
+    super::mls_check::verify_credentials(state, &leaves)
+        .await
+        .map_err(|e| match e.code() {
+            super::error::ChatCode::InvalidCommit => bad(e.message().to_owned()),
+            _ => e,
+        })
 }
 
 /// Asks the first device of an actor to create the personal group (spec §4.3.7).

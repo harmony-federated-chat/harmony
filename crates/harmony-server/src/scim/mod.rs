@@ -428,18 +428,27 @@ async fn save_user(
     check_if_match(headers, current.version)?;
     // HOOK(localpart-migration): a localpart change should start the
     // localpart-only migration of core section 12.
-    // HOOK(sessions): when `active` turns false, end the actor's sessions.
     let actor = repo
         .replace(id, data)
         .await
         .map_err(write_error)?
         .ok_or_else(|| ScimError::not_found("user"))?;
+    if current.active && !actor.active {
+        end_sessions(state, &current.localpart).await;
+    }
     Ok(respond(
         StatusCode::OK,
         &resources::user_to_json(&actor, &base_url(state)),
         Some(actor.version),
         None,
     ))
+}
+
+/// Ends every session of a deactivated or deleted actor at once.
+async fn end_sessions(state: &AppState, localpart: &str) {
+    if let Ok(fid) = format!("{localpart}@{}", state.config.domain).parse() {
+        crate::auth::end_actor_sessions(state, &fid).await;
+    }
 }
 
 async fn patch_user(
@@ -480,6 +489,7 @@ async fn delete_user(
         .ok_or_else(|| ScimError::not_found("user"))?;
     check_if_match(&headers, current.version)?;
     if repo.delete(id).await? {
+        end_sessions(&state, &current.localpart).await;
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(ScimError::not_found("user"))

@@ -163,6 +163,33 @@ impl SensitiveRejection {
     }
 }
 
+/// The HSAT session of `headers` with the sensitive action check of core §6.6 passed. For
+/// extensions that have their own request state (harmony-chat); routes of the core router use
+/// the [`SensitiveAction`] extractor.
+pub(crate) async fn sensitive_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedSession, SensitiveRejection> {
+    let unauthorized = || ApiError::new(ErrorCode::Unauthorized).detail("invalid session token");
+    let token = bearer(headers).ok_or_else(unauthorized)?;
+    let session = SessionRepo::new(state.pool.clone())
+        .authenticate(&hash_secret(token))
+        .await?
+        .ok_or_else(unauthorized)?;
+    state.auth.ensure_active(&session.actor_fid).await?;
+    let solution = match headers.get(SENSITIVE_SOLUTION_HEADER) {
+        None => None,
+        Some(value) => Some(value.to_str().map_err(|_| {
+            SensitiveRejection::Api(
+                ApiError::new(ErrorCode::Forbidden)
+                    .detail("the sensitive action proof is not valid"),
+            )
+        })?),
+    };
+    verify_sensitive(&state.config, &state.pool, &state.auth, &session, solution).await?;
+    Ok(session)
+}
+
 impl FromRequestParts<AppState> for SensitiveAction {
     type Rejection = SensitiveRejection;
 

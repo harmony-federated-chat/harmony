@@ -4,14 +4,14 @@
 //! The vault: an encrypted key backup the provider stores (spec §4.9, §5.14). Everything in it
 //! is ciphertext or wrapped key material; the server only enforces structure and limits.
 //!
-//! TODO(core §6.6): `DELETE /vault` is a sensitive action that needs the core confirmation flow.
-//! The core sensitive-action check is not available to this module yet, so the route only
-//! requires an own session.
+//! `DELETE /vault` is a sensitive action (core §6.6): it needs a fresh login proof, checked through
+//! [`ChatSensitive`](super::ChatSensitive).
 
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -351,8 +351,19 @@ async fn list(
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
-async fn destroy(State(state): State<ChatState>, caller: Caller) -> ChatResult<StatusCode> {
-    caller.own()?;
+async fn destroy(
+    State(state): State<ChatState>,
+    caller: Caller,
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode, axum::response::Response> {
+    caller.own().map_err(IntoResponse::into_response)?;
+    state.sensitive().check(&headers).await?;
+    destroy_vault(&state, &caller)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+async fn destroy_vault(state: &ChatState, caller: &Caller) -> ChatResult<StatusCode> {
     let removed = sqlx::query("DELETE FROM chat_vaults WHERE fid = $1")
         .bind(&caller.fid)
         .execute(state.pool())

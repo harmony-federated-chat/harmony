@@ -230,6 +230,18 @@ impl ActorRepo {
         self.find_by("external_id", external_id).await
     }
 
+    /// Whether any actor row, deactivated or tombstoned included, has this `externalId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn external_id_exists(&self, external_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM actors WHERE external_id = $1)")
+            .bind(external_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
     /// Finds an actor by FID localpart (any case). Deleted actors are not
     /// found.
     ///
@@ -310,8 +322,6 @@ impl ActorRepo {
     ///
     /// Returns the database error.
     pub async fn delete(&self, id: Uuid) -> Result<bool, sqlx::Error> {
-        // HOOK(sessions): revoke the actor's sessions and tokens here once
-        // sessions exist (core 6.4).
         let done = sqlx::query(
             "UPDATE actors SET deleted_at = now(), active = false, version = version + 1, \
              updated_at = now() WHERE id = $1 AND deleted_at IS NULL",

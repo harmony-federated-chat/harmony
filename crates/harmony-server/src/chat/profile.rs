@@ -271,6 +271,65 @@ async fn unblock(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Longest side of a stored public image (spec §5.12).
+const MAX_IMAGE_SIDE: u32 = 1024;
+/// Decoder limits: nobody needs a profile picture above 8192 px, and a small file can declare
+/// a huge canvas (decompression bomb).
+const MAX_DECODE_SIDE: u32 = 8192;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Decodes an uploaded PNG, JPEG or WebP (first frame), applies its orientation, scales it to
+/// fit 1024 px and encodes it as lossless WebP. Nothing of the original container survives, so
+/// EXIF, GPS and text chunks are gone, and anything that does not decode is rejected.
+fn reencode(bytes: &[u8]) -> ChatResult<Vec<u8>> {
+    use image::{ImageDecoder, ImageEncoder, codecs::webp::WebPEncoder};
+    let bad = |why: &str| ChatError::validation("body", why.to_owned());
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| bad("not a PNG, JPEG or WebP image"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|_| bad("the image cannot be decoded or is too large"))?;
+    let orientation = decoder.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|_| bad("the image cannot be decoded"))?;
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+    if img.width() > MAX_IMAGE_SIDE || img.height() > MAX_IMAGE_SIDE {
+        img = img.resize(
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_SIDE,
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
+    let mut out = Vec::new();
+    let encoded = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        WebPEncoder::new_lossless(&mut out).write_image(
+            &rgba,
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+    } else {
+        let rgb = img.to_rgb8();
+        WebPEncoder::new_lossless(&mut out).write_image(
+            &rgb,
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+    };
+    encoded.map_err(|_| ChatError::new(ChatCode::Internal, "image encoding failed"))?;
+    Ok(out)
+}
+
 /// The content type of an image, judged by magic bytes (spec §5.12).
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -307,12 +366,16 @@ async fn upload_image(
             "does not match the image content",
         ));
     }
+    // Decoding is CPU work and the input is untrusted: off the async threads.
+    let clean = tokio::task::spawn_blocking(move || reencode(&body))
+        .await
+        .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))??;
     let id = ulid();
     sqlx::query("INSERT INTO chat_images (id, owner, content_type, data, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&id)
         .bind(&caller.fid)
-        .bind(actual)
-        .bind(body.to_vec())
+        .bind("image/webp")
+        .bind(clean)
         .bind(now_ms())
         .execute(state.pool())
         .await?;

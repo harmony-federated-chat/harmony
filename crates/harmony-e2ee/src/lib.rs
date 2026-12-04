@@ -27,6 +27,7 @@ mod engine;
 mod error;
 pub mod group_ext;
 pub mod history;
+pub mod host;
 mod provider;
 pub mod resolver;
 pub mod signing;
