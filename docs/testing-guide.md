@@ -57,6 +57,13 @@ the address is printed in the terminal.
 - Write in `general`. Edit, delete, reply and react from a message's hover toolbar. Drop a file
   onto the window to attach it. Start a direct message from a member's name. Typing, presence and
   unread badges work as in any chat.
+- Emoji, also in reactions, show in colour. Hover a reaction to see who reacted; yours has an
+  accent border. Type `@` and a name to mention a member (Tab or Enter picks the suggestion, or
+  click it): the mention is highlighted for everyone and raises the badge of the mentioned
+  member. `@everyone` mentions the whole community.
+- Pictures show as thumbnails; click one to see it full size. Other files have **Save** (into
+  your Downloads folder) and, once saved, **Open**. A message can have 10 files of up to 25 MB.
+- If you leave or are removed from a community, it disappears from the left rail at once.
 - Encryption is invisible. You never type a key or verify anything. The only trace is a notice
   on a message that cannot be read yet ("waiting for the keys") or whose sender could not be
   verified. That should not happen in normal use.
@@ -115,13 +122,17 @@ chats there. After a restart of Bob's app the community is back on its own. Test
   keychain support yet; use full-disk encryption.
 - **The web client is still on mock data.** Only the desktop app is real.
 - **Voice and video are not built.**
-- No attachment download or preview in the desktop app yet; files are sent but only listed.
-- Mentions are not parsed (an `@name` is plain text); reactions show counts, not who reacted.
+- Files from other people are saved to the Downloads folder (there is no file dialog yet), and
+  mentions offer people and `@everyone`, not roles.
+- A member's name and nickname are read when the community is loaded. The server has no event for
+  profile changes, so a changed name shows after the next reload. There is no custom status text
+  (the protocol has only online, idle, dnd and offline).
 - Foreign communities are found again after a restart only on `https://<domain>` servers (no
   port, which is what federation uses anyway).
-- A message sent just before a new member's connection to the host is up shows for that member
-  as "waiting for the keys" for a moment, then decrypts.
-- Leaving or being removed from a community shows a notice; the sidebar updates on restart.
+- A message sent just before a new member's connection to the host is up is not pushed to that
+  member. The app lists the channel again after every reconnect and, after joining, three and
+  eight seconds later, so it appears within about ten seconds (and may first show as "waiting for
+  the keys").
 - The HSAT and ID-Cert are not renewed automatically. When the session ends, sign in again.
 
 ## Checking it automatically
