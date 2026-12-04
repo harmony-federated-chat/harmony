@@ -1495,6 +1495,20 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(page.items)
     }
 
+    /// Removes a space. Removing a folder dissolves it: its communities stay in the list.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_space(&self, key: &str) -> ChatResult<()> {
+        let key = key.replace('/', "%2F");
+        self.inner
+            .api
+            .call(Method::DELETE, &format!("/me/spaces/{key}"), &[], None)
+            .await
+            .map(|_| ())
+    }
+
     /// Adds or replaces a space.
     ///
     /// # Errors

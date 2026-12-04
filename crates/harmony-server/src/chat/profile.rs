@@ -29,6 +29,10 @@ use super::{
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Entries in the space list (spec §5.2).
 const MAX_SPACES: i64 = 1000;
+/// Folders among the spaces (spec §5.2).
+const MAX_FOLDERS: i64 = 50;
+/// Characters in a folder's name.
+const MAX_FOLDER_NAME: usize = 32;
 
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
@@ -115,22 +119,49 @@ async fn update_profile(
     .bind(&avatar)
     .execute(state.pool())
     .await?;
-    Ok(Json(profile_value(&state, &caller.fid).await?))
+    let profile = profile_value(&state, &caller.fid).await?;
+    // The actor's other devices show the new name and picture without a restart.
+    state
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "profile.update",
+            profile.clone(),
+        )
+        .await;
+    Ok(Json(profile))
+}
+
+type SpaceRow = (
+    String,
+    String,
+    String,
+    String,
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn space_json(row: SpaceRow) -> Value {
+    let (key, host, kind, id, position, name, color, folder) = row;
+    let mut v = json!({ "key": key, "host": host, "kind": kind, "id": id, "position": position });
+    for (field, value) in [("name", name), ("color", color), ("folder", folder)] {
+        if let Some(value) = value {
+            v[field] = json!(value);
+        }
+    }
+    v
 }
 
 pub(crate) async fn space_values(state: &ChatState, fid: &str) -> ChatResult<Vec<Value>> {
-    let rows: Vec<(String, String, String, String, i32)> = sqlx::query_as(
-        "SELECT key, host, kind, id, position FROM chat_spaces WHERE fid = $1 ORDER BY position, key",
+    let rows: Vec<SpaceRow> = sqlx::query_as(
+        "SELECT key, host, kind, id, position, name, color, folder FROM chat_spaces \
+         WHERE fid = $1 ORDER BY position, key",
     )
     .bind(fid)
     .fetch_all(state.pool())
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(key, host, kind, id, position)| {
-            json!({ "key": key, "host": host, "kind": kind, "id": id, "position": position })
-        })
-        .collect())
+    Ok(rows.into_iter().map(space_json).collect())
 }
 
 async fn spaces(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
@@ -148,26 +179,97 @@ struct SpaceBody {
     id: String,
     #[serde(default)]
     position: i32,
+    /// Folders only.
+    #[serde(default)]
+    name: Option<String>,
+    /// Folders only: `#rrggbb`.
+    #[serde(default)]
+    color: Option<String>,
+    /// Communities only: the ID of the folder the space sits in.
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+fn is_hex_color(s: &str) -> bool {
+    s.len() == 7
+        && s.starts_with('#')
+        && s[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Checks the shape of a space (spec §5.2). Folders are keyed `folder/<id>` with an empty
+/// host, carry a name and a colour and never sit in another folder; only communities can sit
+/// in a folder.
+fn check_space(key: &str, body: &SpaceBody) -> ChatResult<()> {
+    if !matches!(body.kind.as_str(), "community" | "dm" | "folder")
+        || !super::ids::is_ulid(&body.id)
+    {
+        return Err(ChatError::validation(
+            "kind",
+            "kind must be community, dm or folder, id a ULID",
+        ));
+    }
+    let expected = if body.kind == "folder" {
+        if !body.host.is_empty() {
+            return Err(ChatError::validation("host", "a folder has no host"));
+        }
+        format!("folder/{}", body.id)
+    } else {
+        format!("{}/{}", body.host, body.id)
+    };
+    if body.key != key || body.key != expected {
+        return Err(ChatError::validation(
+            "key",
+            "must be <host>/<id> (folder/<id> for folders) and match the path",
+        ));
+    }
+    if body.kind != "folder" && (body.name.is_some() || body.color.is_some()) {
+        return Err(ChatError::validation(
+            "name",
+            "only folders have a name and a colour",
+        ));
+    }
+    if body.kind != "community" && body.folder.is_some() {
+        return Err(ChatError::validation(
+            "folder",
+            "only communities sit in a folder",
+        ));
+    }
+    if let Some(name) = &body.name
+        && name.chars().count() > MAX_FOLDER_NAME
+    {
+        return Err(ChatError::validation("name", "at most 32 characters"));
+    }
+    if body.color.as_deref().is_some_and(|c| !is_hex_color(c)) {
+        return Err(ChatError::validation("color", "must be #rrggbb"));
+    }
+    Ok(())
 }
 
 async fn put_space(
     State(state): State<ChatState>,
     caller: Caller,
     Path(key): Path<String>,
-    ChatJson(body): ChatJson<SpaceBody>,
+    ChatJson(mut body): ChatJson<SpaceBody>,
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
-    if body.key != key || body.key != format!("{}/{}", body.host, body.id) {
-        return Err(ChatError::validation(
-            "key",
-            "must be <host>/<id> and match the path",
-        ));
-    }
-    if !matches!(body.kind.as_str(), "community" | "dm") || !super::ids::is_ulid(&body.id) {
-        return Err(ChatError::validation(
-            "kind",
-            "kind must be community or dm, id a ULID",
-        ));
+    check_space(&key, &body)?;
+    body.name = body
+        .name
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    if let Some(folder) = &body.folder {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_spaces WHERE fid = $1 AND kind = 'folder' AND id = $2)",
+        )
+        .bind(&caller.fid)
+        .bind(folder)
+        .fetch_one(state.pool())
+        .await?;
+        if !exists {
+            return Err(ChatError::validation("folder", "unknown folder"));
+        }
     }
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM chat_spaces WHERE fid = $1 AND key <> $2")
@@ -178,9 +280,23 @@ async fn put_space(
     if count >= MAX_SPACES {
         return Err(ChatError::limit("spaces"));
     }
+    if body.kind == "folder" {
+        let folders: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_spaces WHERE fid = $1 AND kind = 'folder' AND key <> $2",
+        )
+        .bind(&caller.fid)
+        .bind(&key)
+        .fetch_one(state.pool())
+        .await?;
+        if folders >= MAX_FOLDERS {
+            return Err(ChatError::limit("folders"));
+        }
+    }
     sqlx::query(
-        "INSERT INTO chat_spaces (fid, key, host, kind, id, position) VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (fid, key) DO UPDATE SET position = EXCLUDED.position",
+        "INSERT INTO chat_spaces (fid, key, host, kind, id, position, name, color, folder) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (fid, key) DO UPDATE SET position = EXCLUDED.position, \
+         name = EXCLUDED.name, color = EXCLUDED.color, folder = EXCLUDED.folder",
     )
     .bind(&caller.fid)
     .bind(&key)
@@ -188,6 +304,9 @@ async fn put_space(
     .bind(&body.kind)
     .bind(&body.id)
     .bind(body.position)
+    .bind(&body.name)
+    .bind(&body.color)
+    .bind(&body.folder)
     .execute(state.pool())
     .await?;
     let items = space_values(&state, &caller.fid).await?;
@@ -211,11 +330,21 @@ async fn delete_space(
     Path(key): Path<String>,
 ) -> ChatResult<StatusCode> {
     caller.own()?;
+    let mut tx = state.pool().begin().await?;
+    // Deleting a folder dissolves it: what was inside goes back to the top level.
+    if let Some(id) = key.strip_prefix("folder/") {
+        sqlx::query("UPDATE chat_spaces SET folder = NULL WHERE fid = $1 AND folder = $2")
+            .bind(&caller.fid)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("DELETE FROM chat_spaces WHERE fid = $1 AND key = $2")
         .bind(&caller.fid)
         .bind(&key)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let items = space_values(&state, &caller.fid).await?;
     state
         .publish(
