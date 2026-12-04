@@ -29,6 +29,9 @@ use crate::{
     gateway, http,
 };
 
+/// How often the chat extension's housekeeping runs.
+const CHAT_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The extensions this server ships. Later milestones add theirs here.
 #[must_use]
 pub fn builtin_extensions() -> Vec<Extension> {
@@ -53,6 +56,11 @@ pub fn router(state: AppState) -> Router {
             .with_certs(certs),
     );
     handle.install(&state.gateway);
+    // Expired leases, unattached uploads and stale requests are swept every few seconds. Some
+    // tests build the router outside a runtime; they need no housekeeping.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(handle.spawn_sweeper(CHAT_SWEEP_PERIOD));
+    }
     extensions.push(chat);
     router_with(state, extensions)
 }

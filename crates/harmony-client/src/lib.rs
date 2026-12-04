@@ -3,6 +3,8 @@
 
 //! Client library for polyproto home servers.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod certs;
 pub mod chat;
 pub mod federation;
 pub mod gateway;

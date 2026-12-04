@@ -1,0 +1,356 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! A [`CertResolver`] that fetches other sessions' ID-Certs over HTTP (core §9.6, §9.7.1).
+//!
+//! The engine asks synchronously. The first question about a session answers
+//! [`Lookup::Pending`] and starts a fetch from the actor's home server: its server certificate
+//! (`/idcert/server`, self-signed, for the domain) and the actor's certificates
+//! (`/idcert/actor/{fid}`). Everything is verified before it is believed: the server
+//! certificate is self-signed and valid, every actor certificate verifies against it, is the
+//! requested actor's and session's, and carries cache validity information the home server
+//! signed. The result is kept until the information's `cacheNotValidAfter` (but at most
+//! [`MAX_AGE`]), then fetched again. [`HttpCertResolver::updated`] fires after every fetch, so
+//! the application can retry what was waiting.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use harmony_core::certs::{IdCert, IdCsr};
+use harmony_core::fid::Fid;
+use harmony_core::keys::SigningKey;
+use harmony_core::message::CacheValidity;
+use harmony_core::session_id::SessionId;
+use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
+use serde_json::Value;
+use tokio::sync::Notify;
+
+const CORE: &str = "/.p2/core/v1";
+/// Longest time an answer is used without asking again, whatever the server allows.
+pub const MAX_AGE: Duration = Duration::from_secs(300);
+/// How long a failed fetch is left alone before the next question starts another.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+/// How far back the point-in-time query looks, so the server does not call it "in the future".
+const SKEW_SECS: u64 = 5;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+type Key = (String, String);
+
+enum Entry {
+    Found {
+        certs: Box<SessionCerts>,
+        until: Instant,
+    },
+    Unknown {
+        since: Instant,
+    },
+    Failed {
+        at: Instant,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<Key, Entry>,
+    inflight: HashSet<Key>,
+}
+
+struct Shared {
+    http: reqwest::Client,
+    /// Server URLs by domain, for hosts that are not `https://<domain>`.
+    servers: Mutex<HashMap<String, String>>,
+    state: Mutex<State>,
+    updated: Arc<Notify>,
+}
+
+/// Resolves certificates over HTTP. Cheap to clone.
+#[derive(Clone)]
+pub struct HttpCertResolver {
+    shared: Arc<Shared>,
+    runtime: tokio::runtime::Handle,
+    blocking: bool,
+}
+
+impl std::fmt::Debug for HttpCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpCertResolver")
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl HttpCertResolver {
+    /// A resolver that fetches with `http` (which decides which roots are trusted). Must be
+    /// created inside a Tokio runtime, whose handle runs the fetches.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    #[must_use]
+    pub fn new(http: reqwest::Client) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                http,
+                servers: Mutex::new(HashMap::new()),
+                state: Mutex::new(State::default()),
+                updated: Arc::new(Notify::new()),
+            }),
+            runtime: tokio::runtime::Handle::current(),
+            blocking: false,
+        }
+    }
+
+    /// Uses `url` for the server of `domain` instead of `https://<domain>`.
+    #[must_use]
+    pub fn with_server(self, domain: &str, url: &str) -> Self {
+        self.set_server(domain, url);
+        self
+    }
+
+    /// Uses `url` for the server of `domain` from now on.
+    pub fn set_server(&self, domain: &str, url: &str) {
+        self.shared
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(domain.to_owned(), url.trim_end_matches('/').to_owned());
+    }
+
+    /// Notified after every finished fetch, successful or not. One waiter is woken, and a
+    /// notification that finds nobody waiting is kept for the next one.
+    #[must_use]
+    pub fn updated(&self) -> Arc<Notify> {
+        Arc::clone(&self.shared.updated)
+    }
+}
+
+impl HttpCertResolver {
+    /// Makes a lookup that is not cached wait for the answer instead of answering
+    /// [`Lookup::Pending`]. For callers that cannot ask again, such as processing a Welcome,
+    /// which consumes the device's key package. Only on a multi-threaded Tokio runtime: the
+    /// wait blocks a worker thread (`block_in_place`).
+    #[must_use]
+    pub const fn blocking(mut self) -> Self {
+        self.blocking = true;
+        self
+    }
+
+    fn cached(&self, key: &Key) -> Option<Lookup<SessionCerts>> {
+        let state = lock(&self.shared.state);
+        match state.entries.get(key)? {
+            Entry::Found { certs, until } if Instant::now() < *until => {
+                Some(Lookup::Found((**certs).clone()))
+            }
+            Entry::Unknown { since } if since.elapsed() < RETRY_AFTER => Some(Lookup::NotFound),
+            _ => None,
+        }
+    }
+}
+
+/// Fetches one session's certificates and files the answer.
+async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
+    let result = fetch(&shared, &fid, &session).await;
+    let key = (fid.to_string(), session.to_string());
+    let entry = match result {
+        Ok(Some((certs, ttl))) => Entry::Found {
+            certs: Box::new(certs),
+            until: Instant::now() + ttl,
+        },
+        Ok(None) => Entry::Unknown {
+            since: Instant::now(),
+        },
+        Err(why) => {
+            tracing::debug!(%fid, %why, "cannot fetch certificates");
+            Entry::Failed { at: Instant::now() }
+        }
+    };
+    let mut state = lock(&shared.state);
+    state.inflight.remove(&key);
+    state.entries.insert(key, entry);
+    drop(state);
+    shared.updated.notify_one();
+}
+
+impl CertResolver for HttpCertResolver {
+    fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
+        let key = (fid.to_string(), session_id.to_string());
+        if let Some(answer) = self.cached(&key) {
+            return answer;
+        }
+        let mut state = lock(&self.shared.state);
+        let start = !matches!(
+            state.entries.get(&key),
+            Some(Entry::Failed { at }) if at.elapsed() < RETRY_AFTER
+        );
+        if start && state.inflight.insert(key.clone()) {
+            drop(state);
+            let task = resolve(Arc::clone(&self.shared), fid.clone(), session_id.clone());
+            if self.blocking {
+                tokio::task::block_in_place(|| self.runtime.block_on(task));
+                return self.cached(&key).unwrap_or(Lookup::Pending);
+            }
+            self.runtime.spawn(task);
+        }
+        Lookup::Pending
+    }
+}
+
+/// What a fetch found: `Ok(None)` for "definitely not there", `Err` when it is not known.
+async fn fetch(
+    shared: &Shared,
+    fid: &Fid,
+    session: &SessionId,
+) -> Result<Option<(SessionCerts, Duration)>, String> {
+    let domain = fid.domain();
+    let base = shared
+        .servers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(domain)
+        .cloned()
+        .unwrap_or_else(|| format!("https://{domain}"));
+    let now = now_secs();
+    let home = get_bundle(shared, &format!("{base}{CORE}/idcert/server"))
+        .await?
+        .ok_or("the server has no certificate")?;
+    check_server_cert(domain, &home, now)?;
+    let mut bundles = actor_bundles(shared, &base, fid, None).await?;
+    bundles.retain(|b| b.cert.session_id() == Some(session));
+    if bundles.is_empty() {
+        // Invalidated certificates only show in a point-in-time query.
+        bundles = actor_bundles(shared, &base, fid, Some(now.saturating_sub(SKEW_SECS))).await?;
+        bundles.retain(|b| b.cert.session_id() == Some(session));
+    }
+    let mut certs = Vec::new();
+    let mut revoked: Option<u64> = None;
+    let mut until = now + MAX_AGE.as_secs();
+    until = until.min(home.cache.not_valid_after);
+    for b in bundles {
+        if b.cert.fid() != Some(fid) {
+            continue;
+        }
+        // The home server's clock may be a little ahead of ours.
+        let at = now.max(b.cache.not_valid_before.min(now + SKEW_SECS));
+        if b.cert.verify(&home.cert, at).is_err() || b.cache.verify(&b.cert, &home.cert).is_err() {
+            tracing::warn!(%fid, "ignoring a certificate that does not verify");
+            continue;
+        }
+        if let Some(t) = b.cache.invalidated_at {
+            revoked = Some(revoked.map_or(t, |r| r.min(t)));
+        }
+        until = until.min(b.cache.not_valid_after);
+        certs.push(b.cert);
+    }
+    if certs.is_empty() {
+        return Ok(None);
+    }
+    let ttl = Duration::from_secs(until.saturating_sub(now));
+    Ok(Some((
+        SessionCerts {
+            home_server: home.cert,
+            certs,
+            revoked_at: revoked.map(|t| t.saturating_mul(1000)),
+        },
+        ttl,
+    )))
+}
+
+struct Bundle {
+    cert: IdCert,
+    cache: CacheValidity,
+}
+
+fn parse_bundle(value: &Value) -> Result<Bundle, String> {
+    let mut object = value.as_object().cloned().ok_or("not an object")?;
+    let pem = object
+        .remove("idCert")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or("no idCert")?;
+    let cert = IdCert::from_pem(&pem).map_err(|e| format!("idCert: {e}"))?;
+    let cache: CacheValidity = serde_json::from_value(Value::Object(object))
+        .map_err(|e| format!("cache information: {e}"))?;
+    Ok(Bundle { cert, cache })
+}
+
+/// `Ok(None)` for a 404.
+async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
+    let response = shared
+        .http
+        .get(url)
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("{url} answered {status}"));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if bytes.len() > 256 * 1024 {
+        return Err("answer too large".into());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+async fn get_bundle(shared: &Shared, url: &str) -> Result<Option<Bundle>, String> {
+    match get_json(shared, url).await? {
+        Some(v) => parse_bundle(&v).map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn actor_bundles(
+    shared: &Shared,
+    base: &str,
+    fid: &Fid,
+    at: Option<u64>,
+) -> Result<Vec<Bundle>, String> {
+    let url = match at {
+        Some(at) => format!("{base}{CORE}/idcert/actor/{fid}?timestamp={at}"),
+        None => format!("{base}{CORE}/idcert/actor/{fid}"),
+    };
+    let Some(value) = get_json(shared, &url).await? else {
+        return Ok(Vec::new());
+    };
+    value["certs"]
+        .as_array()
+        .ok_or("no certs array")?
+        .iter()
+        .map(parse_bundle)
+        .collect()
+}
+
+/// A server certificate must be self-signed, for `domain`, valid now, and its cache
+/// information must carry its own signature.
+fn check_server_cert(domain: &str, bundle: &Bundle, now: u64) -> Result<(), String> {
+    bundle
+        .cert
+        .verify_self_signed(now)
+        .map_err(|e| format!("server certificate: {e}"))?;
+    let expected = IdCsr::home_server(domain, &SigningKey::from_ed25519_seed([0; 32]))
+        .map_err(|_| "not a valid domain".to_owned())?;
+    if bundle.cert.subject() != expected.subject() {
+        return Err("server certificate: not for the domain asked".into());
+    }
+    bundle
+        .cache
+        .verify(&bundle.cert, &bundle.cert)
+        .map_err(|_| "server certificate: cache information not self-signed".to_owned())
+}

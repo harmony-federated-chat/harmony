@@ -545,6 +545,51 @@ async fn expired_group_leases_are_reissued_by_the_sweep() {
 }
 
 #[tokio::test]
+async fn the_sweeper_task_reissues_expired_leases_on_its_own() {
+    let w = world!();
+    let alice = w.user();
+    w.community(&alice, "Club").await;
+    let first = w.group_lease(&alice).unwrap();
+    sqlx::query("UPDATE chat_leases SET expires_at = 1 WHERE id = $1")
+        .bind(&first)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let state = harmony_server::AppState::new(
+        harmony_server::Config::from_sources(None, |n| match n {
+            "HARMONY_DATABASE_URL" => Some(std::env::var("HARMONY_TEST_DATABASE_URL").unwrap()),
+            "HARMONY_DOMAIN" => Some("example.org".into()),
+            _ => None,
+        })
+        .unwrap(),
+        w.pool.clone(),
+    );
+    let services = harmony_server::chat::ChatServices::new(&state)
+        .with_auth(w.tokens.clone())
+        .with_events(w.events.clone())
+        .with_certs(w.certs.clone());
+    let (_, handle) = harmony_server::chat::extension_with_handle(&state, services);
+    let sweeper = handle.spawn_sweeper(std::time::Duration::from_millis(50));
+    let mut reissued = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Other tests share the database and may run the sweep first, so look at the lease
+        // itself: the expired one is retired.
+        let used: bool = sqlx::query_scalar("SELECT used FROM chat_leases WHERE id = $1")
+            .bind(&first)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        if used {
+            reissued = true;
+            break;
+        }
+    }
+    sweeper.abort();
+    assert!(reissued, "the sweeper did not run");
+}
+
+#[tokio::test]
 async fn dm_groups_are_created_then_reconciled_with_the_other_devices() {
     let w = world!();
     let (alice, bob) = (w.user(), w.user());

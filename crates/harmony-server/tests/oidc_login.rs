@@ -293,6 +293,12 @@ async fn native_login_returns_an_hsat_and_a_pending_session() {
     assert_eq!(session.session_id, None);
     assert_eq!(session.id_cert_serial, None);
     assert!(!session.initial_id_cert_issued);
+    assert!(
+        session
+            .fid
+            .as_deref()
+            .is_some_and(|f| f.starts_with("alice@"))
+    );
     assert_eq!(session.client_hint.as_deref(), Some("Test laptop"));
 
     // The IdP saw the home server as a confidential client with PKCE, state
