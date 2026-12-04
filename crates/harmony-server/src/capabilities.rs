@@ -66,6 +66,16 @@ impl Endpoint {
     pub fn post(path: impl Into<String>) -> Self {
         Self::new(&Method::POST, path)
     }
+
+    /// A `PUT` endpoint.
+    pub fn put(path: impl Into<String>) -> Self {
+        Self::new(&Method::PUT, path)
+    }
+
+    /// A `DELETE` endpoint.
+    pub fn delete(path: impl Into<String>) -> Self {
+        Self::new(&Method::DELETE, path)
+    }
 }
 
 /// What the server supports. Built once at startup.

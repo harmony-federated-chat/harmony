@@ -26,6 +26,7 @@ use harmony_client::chat::{
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
 use harmony_e2ee::{CertResolver, Lookup, MemoryStore, SessionCerts};
+use harmony_server::repo::ServiceRepo;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -52,6 +53,18 @@ async fn serve(node: &Node) -> String {
     let app = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url
+}
+
+/// `actor` offers the chat service at `url`.
+async fn register_chat(actor: &Actor, url: &str, node: &Node) {
+    register_service(actor, "harmony-chat", url, node).await;
+}
+
+async fn register_service(actor: &Actor, service: &str, url: &str, node: &Node) {
+    ServiceRepo::new(node.pool.clone())
+        .add(&actor.fid.to_string(), service, url, true)
+        .await
+        .unwrap();
 }
 
 async fn expect_text(events: &mut ChatEvents, text: &str) {
@@ -107,6 +120,10 @@ async fn pair() -> Option<Pair> {
         ("b.test".to_owned(), serve(&b).await),
     ]);
     let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    // Each actor offers chat at its own server (core §7.2). The server does this itself for
+    // accounts made through SCIM; these test actors are made without one.
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
     let directory = Directory::default();
     for (node, actor) in [(&a, &alice), (&b, &bob)] {
         directory.0.write().unwrap().insert(
@@ -338,4 +355,93 @@ async fn a_dm_invite_of_another_server_opens_the_dm() {
     );
     alice_c.close();
     bob_c.close();
+}
+
+/// A stand-in for the home server of `node` that answers service discovery and nothing else:
+/// everything that needs the chat provider must go where discovery points.
+async fn discovery_only(node: &Node) -> String {
+    use axum::{Router, body::Body, extract::Request, http::StatusCode, response::IntoResponse};
+    use tower::ServiceExt;
+    let real = node.router.clone();
+    let app = Router::new().fallback(move |request: Request| {
+        let real = real.clone();
+        async move {
+            if request
+                .uri()
+                .path()
+                .starts_with("/.p2/core/v1/services/discover/")
+            {
+                real.oneshot(request).await.unwrap().into_response()
+            } else {
+                (StatusCode::NOT_FOUND, Body::empty()).into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// Starting a DM finds the peer's chat provider through service discovery (core §7.2): the
+/// address book names a stand-in for b.test that can only answer discovery, so the DM works only
+/// if the client connects where the registered provider URL points.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_finds_the_peers_chat_provider_by_service_discovery() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let (a_url, b_url) = (serve(&a).await, serve(&b).await);
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), a_url.clone()),
+        ("b.test".to_owned(), discovery_only(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    register_chat(&alice, &a_url, &a).await;
+    register_chat(&bob, &b_url, &b).await;
+    // Dave offers chat nowhere, erin's provider does not answer.
+    let (dave, erin) = (b.actor("dave").await, b.actor("erin").await);
+    register_service(&erin, "harmony-chat", "http://127.0.0.1:1", &b).await;
+    register_service(&dave, "voice", &b_url, &b).await;
+
+    let directory = Directory::default();
+    for (node, actor) in [(&a, &alice), (&b, &bob)] {
+        directory.0.write().unwrap().insert(
+            (actor.fid.to_string(), actor.session_id.to_string()),
+            SessionCerts {
+                home_server: node.identity.cert(),
+                certs: vec![actor.cert.clone()],
+                revoked_at: None,
+            },
+        );
+    }
+    let (alice_c, _events) = start("a.test", &alice, &urls, &directory).await;
+    let (bob_c, _bob_events) = start(
+        "b.test",
+        &bob,
+        &HashMap::from([
+            ("a.test".to_owned(), a_url.clone()),
+            ("b.test".to_owned(), b_url.clone()),
+        ]),
+        &directory,
+    )
+    .await;
+
+    let dm = alice_c.start_dm("bob@b.test").await.unwrap();
+    assert_eq!(dm.kind, "dm");
+    expect_dm(&bob_c, &dm.id).await;
+
+    for (peer, why) in [
+        ("dave@b.test", "no harmony-chat provider is registered"),
+        ("erin@b.test", "unreachable"),
+        ("nobody@b.test", "no harmony-chat provider is registered"),
+    ] {
+        let err = alice_c.start_dm(peer).await.unwrap_err().to_string();
+        assert!(err.contains("cannot receive DMs"), "{peer}: {err}");
+        assert!(err.contains(why), "{peer}: {err}");
+    }
 }

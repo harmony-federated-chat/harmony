@@ -147,7 +147,7 @@ fn timestamp(query: &HashMap<String, String>, now: u64) -> Result<Option<u64>, A
 }
 
 /// A FID of this server's domain. Others are not found here.
-fn local_fid(state: &AppState, raw: &str) -> Result<Fid, ApiError> {
+pub(super) fn local_fid(state: &AppState, raw: &str) -> Result<Fid, ApiError> {
     let fid: Fid = raw.parse().map_err(|_| {
         ApiError::validation(vec![FieldError::new("fid", "not a valid federation ID")])
     })?;
@@ -298,6 +298,12 @@ async fn generate(
                 Ok(Some(actor)) => {
                     if let Err(err) = state.actors().mark_active(actor.id).await {
                         tracing::warn!(error = %err, "cannot mark the actor active");
+                    }
+                    // Core §7.2: the actor becomes discoverable for the chat service.
+                    if let Err(err) =
+                        crate::services::register_defaults(&state, &actor.localpart).await
+                    {
+                        tracing::warn!(error = %err, "cannot register the default services");
                     }
                 }
                 Ok(None) => {}

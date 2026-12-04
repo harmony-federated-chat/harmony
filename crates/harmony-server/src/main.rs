@@ -73,6 +73,12 @@ async fn run() -> Result<(), String> {
     let state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
     identity.spawn_renewal(pool, state.gateway.hub().clone());
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
+    // Actors that were active before services existed become discoverable for chat (core §7.2).
+    match harmony_server::services::apply_default_services(&state).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(actors = n, "registered the default services"),
+        Err(err) => tracing::warn!(error = %err, "cannot register the default services"),
+    }
     axum::serve(
         listener,
         harmony_server::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),

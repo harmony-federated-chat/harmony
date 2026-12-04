@@ -18,6 +18,8 @@ mod federation;
 mod health;
 mod idcert;
 mod invite_page;
+mod keymaterial;
+mod services;
 mod web;
 
 use std::sync::Arc;
