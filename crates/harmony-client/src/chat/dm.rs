@@ -106,9 +106,9 @@ impl<S: ClientStorage> Registry<S> {
         let mut items = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let query: Vec<(&str, String)> =
-                after.iter().map(|a| ("after", a.clone())).collect();
-            let page: Paged<InboxItem> = home.api.typed(Method::GET, "/inbox", &query, None).await?;
+            let query: Vec<(&str, String)> = after.iter().map(|a| ("after", a.clone())).collect();
+            let page: Paged<InboxItem> =
+                home.api.typed(Method::GET, "/inbox", &query, None).await?;
             items.extend(page.items);
             match page.next.as_ref().and_then(Value::as_str) {
                 Some(next) => after = Some(next.to_owned()),
@@ -253,9 +253,12 @@ impl<S: ClientStorage> ChatClient<S> {
         let peer_host = if peer_domain == self.registry.home_domain {
             None
         } else {
-            Some(self.registry.host(peer_domain).await.map_err(|e| {
-                ChatError::protocol(format!("{peer} cannot receive DMs: {e}"))
-            })?)
+            Some(
+                self.registry
+                    .host(peer_domain)
+                    .await
+                    .map_err(|e| ChatError::protocol(format!("{peer} cannot receive DMs: {e}")))?,
+            )
         };
         let mut known = self.registry.dms_on(&self.inner, Some(peer)).await?;
         if let Some(host) = &peer_host {

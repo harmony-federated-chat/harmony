@@ -191,9 +191,23 @@ async fn a_dm_race_converges_on_the_oldest_dm() {
     expect_dm(&alice_c, &first.id).await;
     expect_dm(&bob_c, &first.id).await;
     for c in [&alice_c, &bob_c] {
-        assert_eq!(c.start_dm(if c.device().fid.starts_with("alice") { "bob@b.test" } else { "alice@a.test" }).await.unwrap().id, first.id);
+        assert_eq!(
+            c.start_dm(if c.device().fid.starts_with("alice") {
+                "bob@b.test"
+            } else {
+                "alice@a.test"
+            })
+            .await
+            .unwrap()
+            .id,
+            first.id
+        );
         let dms = c.all_dms().await.unwrap();
-        assert_eq!(dms.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), [first.id.as_str()], "the empty duplicate is hidden");
+        assert_eq!(
+            dms.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str()],
+            "the empty duplicate is hidden"
+        );
     }
     // A duplicate that holds messages stays listed.
     bob_c.send_text(&second.id, "still here").await.unwrap();
