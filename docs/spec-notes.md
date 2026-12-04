@@ -414,6 +414,13 @@ challenge body. Harmony's choices, all below `/.p2/core/v1/`:
   Actor Certificate Invalidation event (opcode 4) carries a signature made with the
   revoked certificate's key, which a server cannot produce, so the session-revocation
   route does not send it; the ID-Cert revocation route (§9.2) does.
+  The same holds for every server-side ending of sessions (SCIM deactivation or deletion,
+  back-channel logout, certificate expiry): §6.4 says the server dispatches opcode 4 after a
+  revocation, but §10.7.6 has clients verify a signature by the revoked certificate's key,
+  and §11.2.1 relies on exactly that so a malicious home server cannot invalidate an actor's
+  certificates. A server-made event would be rejected by every client, or, if clients accepted
+  it, would defeat the baseline guarantee. Harmony therefore stays silent on opcode 4 here;
+  the other sessions learn through the certificate status (§9.6, §9.7) and the closed connection.
 - **IdP scopes (§6.3).** The server requests only `openid` and stores the scopes the
   IdP grants with the session record. `p2:core:fid:manage` and `...:persist` are not
   requested yet; the FID change route will read them from the session.
