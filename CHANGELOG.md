@@ -111,6 +111,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for actors on activation) and encrypted identity key backups (§9.8), with SDK support and a
   read-only services list in the desktop. `ChatClient::start_dm` finds the peer's chat provider by
   service discovery.
+- Desktop: folders in the server rail (drag or right-click to group, name and colour, open as a
+  second column with summed badges), synced across devices via the provider's space list (chat
+  spec §5.2 `folder` spaces). Community icons and avatars are drawn (cached, letters as fallback) and
+  update live; new `profile.update` gateway event.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

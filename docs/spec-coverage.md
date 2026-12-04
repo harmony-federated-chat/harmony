@@ -67,3 +67,5 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | §5.13 Inbox | Implemented (server and SDK) | `crates/harmony-server/tests/chat_federation_e2e.rs` |
 | Core §7.1–§7.3 Services | Implemented (route shapes per spec-notes) | `crates/harmony-server/tests/services.rs`, `crates/harmony-client/tests/services.rs` |
 | Core §9.8 Private key backups | Implemented | `crates/harmony-server/tests/keymaterial.rs` |
+| Chat §5.2 Space folders | Implemented | `crates/harmony-server/tests/chat_misc.rs` (`space_folders`), desktop `real::tests` |
+| Chat §6.3.4 `profile.update` | Implemented (own devices only) | desktop `real::tests`, SDK events test |
