@@ -4,7 +4,7 @@
 //! Signup through an invite link: the page at `/invite/<code>`, the single-use signup token
 //! (a fake identity provider stands in for Pocket ID), and the refusals.
 
-#![allow(clippy::too_many_lines, clippy::doc_markdown)]
+#![allow(clippy::too_many_lines, clippy::doc_markdown, clippy::assert_is_empty)]
 
 mod chat_support;
 
@@ -38,8 +38,7 @@ async fn signup(w: &World, code: &str, n: u8) -> (StatusCode, String, String) {
         .await;
     let location = headers
         .get("location")
-        .map(|v| v.to_str().unwrap().to_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |v| v.to_str().unwrap().to_owned());
     (status, location, body)
 }
 
@@ -77,7 +76,7 @@ async fn signup_issues_one_short_lived_token_and_redirects_to_the_idp() {
     let issued = w.signup.issued.lock().unwrap().clone();
     assert_eq!(issued.len(), 1);
     assert!(
-        issued[0] <= std::time::Duration::from_secs(900),
+        issued[0] <= std::time::Duration::from_mins(15),
         "{issued:?}"
     );
     // The token is bound to the invite.

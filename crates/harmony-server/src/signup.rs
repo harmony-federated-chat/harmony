@@ -13,7 +13,7 @@ use crate::gateway::BoxFuture;
 use crate::idp::pocket_id::PocketSignup;
 
 /// How long a signup token lives. The person has to finish the signup within this time.
-pub const TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+pub const TOKEN_TTL: Duration = Duration::from_mins(15);
 /// Signup starts per address and hour.
 pub const PER_IP_PER_HOUR: usize = 5;
 /// Signup starts per invite and hour.

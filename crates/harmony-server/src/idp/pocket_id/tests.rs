@@ -547,7 +547,7 @@ fn discovery_rejects_a_foreign_issuer() {
 async fn a_signup_token_is_single_use_short_lived_and_points_at_the_public_url() {
     let (state, url) = setup().await;
     let signup = PocketSignup::new(&url, "https://id.example.org/", KEY);
-    let issued = signup.create_token(Duration::from_secs(900)).await.unwrap();
+    let issued = signup.create_token(Duration::from_mins(15)).await.unwrap();
     assert_eq!(issued.id, "st-1");
     assert_eq!(issued.url, "https://id.example.org/st/SignupTok1234567");
     let body = state.lock().unwrap().signup_bodies[0].clone();

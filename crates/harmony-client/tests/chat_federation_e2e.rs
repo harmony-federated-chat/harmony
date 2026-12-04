@@ -6,7 +6,11 @@
 //! and both read each other's messages. Also direct messages across the two servers (spec §3.3):
 //! the inbox, the shared DM host and the tie-break of a race. Needs `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::items_after_statements, clippy::too_many_lines)]
+#![allow(
+    clippy::items_after_statements,
+    clippy::too_many_lines,
+    clippy::assert_is_empty
+)]
 
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;

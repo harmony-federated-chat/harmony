@@ -3,7 +3,7 @@
 
 //! Personal invite links that open a DM with the inviter (spec §5.7, kind `dm`).
 
-#![allow(clippy::too_many_lines, clippy::doc_markdown)]
+#![allow(clippy::too_many_lines, clippy::doc_markdown, clippy::assert_is_empty)]
 
 mod chat_support;
 

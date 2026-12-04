@@ -6,7 +6,10 @@
 //! button asks the identity provider for a single-use signup token and sends the browser to
 //! its signup page. See `signup` and docs/architecture.md.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+};
 
 use axum::{
     extract::{ConnectInfo, Path, Request, State},
@@ -21,6 +24,16 @@ use crate::{
 };
 
 const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// `kind, community_id, inviter, expires_at, max_uses, uses` of an invite.
+type InviteRow = (
+    String,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<i32>,
+    i32,
+);
 
 struct Invite {
     kind: String,
@@ -104,14 +117,7 @@ async fn find(state: &AppState, code: &str) -> Result<Option<Subject>, Response>
             "<p>Please try again in a moment.</p>",
         )
     };
-    let row: Option<(
-        String,
-        Option<String>,
-        String,
-        Option<i64>,
-        Option<i32>,
-        i32,
-    )> = sqlx::query_as(
+    let row: Option<InviteRow> = sqlx::query_as(
         "SELECT kind, community_id, inviter, expires_at, max_uses, uses \
              FROM chat_invites WHERE code = $1",
     )
@@ -180,14 +186,15 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
          choose <b>Join with an invite</b> and paste this link:</p><p><code>{link}</code></p>"
     );
     if signup_allowed(&state) {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "<p>No account yet? You can create one on this server. You choose a name and \
              register a passkey, then you come back to the app, sign in, and the invite is \
              waiting for you.</p>\
              <form method=\"post\" action=\"/invite/{}/signup\">\
              <button type=\"submit\">Create an account</button></form>",
             escape(&code)
-        ));
+        );
     }
     let _ = (
         &subject.invite.kind,
@@ -284,7 +291,7 @@ pub async fn signup(
     {
         return limited();
     }
-    let Ok(issued) = issuer.issue(TOKEN_TTL).await else {
+    let Ok(made) = issuer.issue(TOKEN_TTL).await else {
         return html(
             StatusCode::BAD_GATEWAY,
             "Signup is not available right now",
@@ -296,7 +303,7 @@ pub async fn signup(
         "INSERT INTO invite_signups (code, token_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(&code)
-    .bind(&issued.id)
+    .bind(&made.id)
     .bind(now)
     .bind(expires_at)
     .execute(&state.pool)
@@ -310,7 +317,7 @@ pub async fn signup(
         );
     }
     tracing::info!(community = ?subject.invite.community_id, kind = %subject.invite.kind, "signup token made for an invite");
-    let mut response = Redirect::to(&issued.url).into_response();
+    let mut response = Redirect::to(&made.url).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
