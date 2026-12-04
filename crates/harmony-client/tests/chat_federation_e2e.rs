@@ -3,7 +3,8 @@
 
 //! Two servers, two actors, one community on the second server: the actor of the first server
 //! joins with an invite, gets an FSAT by key trial, holds a gateway connection to each host,
-//! and both read each other's messages. Needs `HARMONY_TEST_DATABASE_URL`.
+//! and both read each other's messages. Also direct messages across the two servers (spec §3.3):
+//! the inbox, the shared DM host and the tie-break of a race. Needs `HARMONY_TEST_DATABASE_URL`.
 
 #![allow(clippy::items_after_statements, clippy::too_many_lines)]
 
@@ -64,15 +65,39 @@ async fn expect_text(events: &mut ChatEvents, text: &str) {
     assert_eq!(result, Ok(true), "never saw {text:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_actor_of_another_server_joins_and_chats() {
+type Client = (ChatClient<MemoryStore>, ChatEvents);
+
+struct Pair {
+    alice: Client,
+    bob: Client,
+    // The servers stay alive for the test.
+    _nodes: (Node, Node),
+}
+
+async fn start(
+    domain: &str,
+    actor: &Actor,
+    urls: &HashMap<String, String>,
+    dir: &Directory,
+) -> Client {
+    let mut config = ChatClientConfig::new(&urls[domain]).unwrap();
+    config.host = domain.to_owned();
+    config.server_urls = urls.clone();
+    let source = Arc::new(StaticTokenSource::new(
+        actor.hsat.clone(),
+        actor.key.clone(),
+        actor.cert.clone(),
+    ));
+    ChatClient::start(config, source, MemoryStore::new(), Arc::new(dir.clone()))
+        .await
+        .unwrap()
+}
+
+/// Alice on a.test, Bob on b.test, both clients started.
+async fn pair() -> Option<Pair> {
     let mesh = Arc::new(Mesh::default());
-    let Some(a) = Node::new("a.test", &mesh, &[]).await else {
-        return;
-    };
-    let Some(b) = Node::new("b.test", &mesh, &[]).await else {
-        return;
-    };
+    let a = Node::new("a.test", &mesh, &[]).await?;
+    let b = Node::new("b.test", &mesh, &[]).await?;
     let urls: HashMap<String, String> = HashMap::from([
         ("a.test".to_owned(), serve(&a).await),
         ("b.test".to_owned(), serve(&b).await),
@@ -89,26 +114,121 @@ async fn an_actor_of_another_server_joins_and_chats() {
             },
         );
     }
-    async fn start(
-        domain: &str,
-        actor: &Actor,
-        urls: &HashMap<String, String>,
-        dir: &Directory,
-    ) -> (ChatClient<MemoryStore>, ChatEvents) {
-        let mut config = ChatClientConfig::new(&urls[domain]).unwrap();
-        config.host = domain.to_owned();
-        config.server_urls = urls.clone();
-        let source = Arc::new(StaticTokenSource::new(
-            actor.hsat.clone(),
-            actor.key.clone(),
-            actor.cert.clone(),
-        ));
-        ChatClient::start(config, source, MemoryStore::new(), Arc::new(dir.clone()))
+    Some(Pair {
+        alice: start("a.test", &alice, &urls, &directory).await,
+        bob: start("b.test", &bob, &urls, &directory).await,
+        _nodes: (a, b),
+    })
+}
+
+/// Waits until `client` lists a DM with `id`.
+async fn expect_dm(client: &ChatClient<MemoryStore>, id: &str) {
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(dms) = client.all_dms().await
+                && dms.iter().any(|d| d.id == id)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "the DM {id} never showed up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_across_servers_arrives_by_inbox_and_works() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let dm = alice_c.start_dm("bob@b.test").await.unwrap();
+    assert_eq!(dm.kind, "dm");
+    assert_eq!(dm.host, "a.test");
+    // Starting again finds the same DM.
+    assert_eq!(alice_c.start_dm("bob@b.test").await.unwrap().id, dm.id);
+    // Bob learns about it through his inbox and lists it, hosted on a.test.
+    expect_dm(&bob_c, &dm.id).await;
+    assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, dm.id);
+    assert_eq!(bob_c.list_inbox().await.unwrap().len(), 0);
+    alice_c.send_text(&dm.id, "hi bob").await.unwrap();
+    expect_text(&mut bob_ev, "hi bob").await;
+    bob_c.send_text(&dm.id, "hi alice").await.unwrap();
+    expect_text(&mut alice_ev, "hi alice").await;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// Both start a DM on their own host before either sees the other's inbox item: the one with
+/// the smaller id (created first) is the DM, and both clients settle on it (spec §3.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_race_converges_on_the_oldest_dm() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let first = alice_c.create_dm(&["bob@b.test"], None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = bob_c.create_dm(&["alice@a.test"], None).await.unwrap();
+    assert!(first.id < second.id);
+    alice_c
+        .post_inbox("bob@b.test", "a.test", &first.id)
+        .await
+        .unwrap();
+    bob_c
+        .post_inbox("alice@a.test", "b.test", &second.id)
+        .await
+        .unwrap();
+    expect_dm(&alice_c, &first.id).await;
+    expect_dm(&bob_c, &first.id).await;
+    for c in [&alice_c, &bob_c] {
+        assert_eq!(
+            c.start_dm(if c.device().fid.starts_with("alice") {
+                "bob@b.test"
+            } else {
+                "alice@a.test"
+            })
             .await
             .unwrap()
+            .id,
+            first.id
+        );
+        let dms = c.all_dms().await.unwrap();
+        assert_eq!(
+            dms.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str()],
+            "the empty duplicate is hidden"
+        );
     }
-    let (alice_c, mut alice_ev) = start("a.test", &alice, &urls, &directory).await;
-    let (bob_c, mut bob_ev) = start("b.test", &bob, &urls, &directory).await;
+    // A duplicate that holds messages stays listed.
+    bob_c.send_text(&second.id, "still here").await.unwrap();
+    let dms = bob_c.all_dms().await.unwrap();
+    assert_eq!(dms.len(), 2, "{dms:?}");
+    assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, first.id);
+    let _ = &mut bob_ev;
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_of_another_server_joins_and_chats() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
 
     // Bob hosts a community on b.test and invites Alice, whose home is a.test.
     let view = bob_c.create_community("Federated").await.unwrap();

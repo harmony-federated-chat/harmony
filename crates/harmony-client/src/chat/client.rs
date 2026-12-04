@@ -123,8 +123,8 @@ pub struct MessagePage {
 /// The chat client of one device on one server. Cheap to clone.
 pub struct ChatClient<S: ClientStorage> {
     /// The connection to the home server (the provider).
-    inner: Arc<Inner<S>>,
-    registry: Arc<Registry<S>>,
+    pub(super) inner: Arc<Inner<S>>,
+    pub(super) registry: Arc<Registry<S>>,
 }
 
 impl<S: ClientStorage> Clone for ChatClient<S> {
