@@ -240,7 +240,7 @@ async fn env() -> Option<Env> {
         url,
         idp,
         pool,
-        http: reqwest::Client::new(),
+        http: harmony_server::tls::client(),
         state,
         actors,
     })
@@ -249,7 +249,7 @@ async fn env() -> Option<Env> {
 /// A user's browser: follows every redirect, from the server to the `IdP`
 /// and back to the client's loopback listener.
 fn browser() -> reqwest::Client {
-    reqwest::Client::new()
+    harmony_server::tls::client()
 }
 
 impl Env {
@@ -412,6 +412,7 @@ async fn manual_code(env: &Env) -> (String, String, String) {
         env.url,
         pkce::challenge_s256(&verifier)
     );
+    harmony_server::tls::install_crypto_provider();
     let no_follow = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -485,6 +486,7 @@ async fn the_token_endpoint_enforces_pkce_and_single_use() {
 #[tokio::test]
 async fn authorize_rejects_bad_requests_without_redirecting() {
     let Some(env) = env().await else { return };
+    harmony_server::tls::install_crypto_provider();
     let no_follow = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

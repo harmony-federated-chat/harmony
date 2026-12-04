@@ -88,7 +88,7 @@ async fn stub() -> (String, Arc<Home>) {
 async fn enrolling_makes_a_key_and_returns_the_issued_certificate() {
     let (url, home) = stub().await;
     let e = enroll(
-        &reqwest::Client::new(),
+        &harmony_client::tls::http_client().unwrap(),
         &url,
         &Hsat::new("hsat_good"),
         "ada@example.org",
@@ -102,7 +102,7 @@ async fn enrolling_makes_a_key_and_returns_the_issued_certificate() {
     assert_eq!(home.seen_auth.lock().unwrap().len(), 1);
     // Another enrollment is another session with another key.
     let e2 = enroll(
-        &reqwest::Client::new(),
+        &harmony_client::tls::http_client().unwrap(),
         &url,
         &Hsat::new("hsat_good"),
         "ada@example.org",
@@ -116,7 +116,7 @@ async fn enrolling_makes_a_key_and_returns_the_issued_certificate() {
 async fn a_refused_token_and_a_bad_fid_are_errors() {
     let (url, _) = stub().await;
     let err = enroll(
-        &reqwest::Client::new(),
+        &harmony_client::tls::http_client().unwrap(),
         &url,
         &Hsat::new("hsat_bad"),
         "ada@example.org",
@@ -128,7 +128,7 @@ async fn a_refused_token_and_a_bad_fid_are_errors() {
         "{err}"
     );
     let err = enroll(
-        &reqwest::Client::new(),
+        &harmony_client::tls::http_client().unwrap(),
         &url,
         &Hsat::new("hsat_good"),
         "not a fid",

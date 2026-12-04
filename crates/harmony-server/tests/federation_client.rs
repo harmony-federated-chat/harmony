@@ -33,7 +33,7 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
     };
     let alice = a.actor("alice").await;
     let url = serve(&b).await;
-    let client = FederationClient::new(reqwest::Client::new());
+    let client = FederationClient::new(harmony_client::tls::http_client().unwrap());
 
     let session = client
         .acquire_fsat(

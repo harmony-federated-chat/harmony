@@ -81,6 +81,7 @@ fn option<'a>(args: &'a Args, name: &str) -> Result<&'a str, String> {
 }
 
 fn http(args: &Args) -> Result<reqwest::Client, String> {
+    harmony_client::tls::install_crypto_provider();
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
     if let Some(ca) = &args.ca {
         let pem = std::fs::read(ca).map_err(|e| format!("{}: {e}", ca.display()))?;

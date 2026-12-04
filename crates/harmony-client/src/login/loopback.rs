@@ -200,7 +200,7 @@ mod tests {
         let state = login.pending.state.clone();
         let task = tokio::spawn(async move {
             login
-                .complete(&reqwest::Client::new(), Duration::from_secs(10))
+                .complete(&crate::tls::http_client().unwrap(), Duration::from_secs(10))
                 .await
         });
         assert!(hit("", "/other", port).await.contains("404"));
@@ -226,7 +226,10 @@ mod tests {
     async fn times_out_without_a_callback() {
         let login = LoopbackLogin::start("https://x.test", None).await.unwrap();
         let err = login
-            .complete(&reqwest::Client::new(), Duration::from_millis(100))
+            .complete(
+                &crate::tls::http_client().unwrap(),
+                Duration::from_millis(100),
+            )
             .await;
         assert!(matches!(err, Err(LoginError::Timeout)));
     }

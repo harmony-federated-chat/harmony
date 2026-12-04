@@ -9,14 +9,14 @@ use harmony_core::certs::IdCert;
 use harmony_core::keys::SigningKey;
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
-    Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
-    Extensions, GroupId, KeyPackage, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters,
-    Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
-    MlsMessageOut, OpenMlsRand, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent,
-    ProposalType, ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender,
+    Capabilities, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions, GroupId,
+    KeyPackage, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters, Lifetime, MlsGroup,
+    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
+    OpenMlsRand, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, ProposalType,
+    ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender,
     SenderRatchetConfiguration, StagedWelcome,
 };
-use openmls_rust_crypto::RustCrypto;
+use openmls_libcrux_crypto::CryptoProvider;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -291,7 +291,11 @@ fn capabilities() -> Capabilities {
     Capabilities::new(
         None,
         Some(&[CIPHERSUITE]),
-        Some(&[ExtensionType::Unknown(GROUP_EXTENSION_TYPE)]),
+        // openmls 0.10 requires LastResort for last-resort key packages (§4.2.5).
+        Some(&[
+            ExtensionType::Unknown(GROUP_EXTENSION_TYPE),
+            ExtensionType::LastResort,
+        ]),
         None,
         Some(&[CredentialType::Other(CREDENTIAL_TYPE)]),
     )
@@ -337,7 +341,7 @@ fn allowed_proposal(t: ProposalType) -> bool {
 /// The end-to-end encryption engine of one device.
 pub struct E2eeEngine<S: Storage> {
     storage: S,
-    crypto: RustCrypto,
+    crypto: CryptoProvider,
     clock: Box<dyn Clock + Send + Sync>,
     device: DeviceRecord,
     identity: SigningKey,
@@ -367,7 +371,7 @@ impl<S: Storage> E2eeEngine<S> {
         identity: DeviceIdentity,
         clock: Box<dyn Clock + Send + Sync>,
     ) -> Result<Self, E2eeError> {
-        let crypto = RustCrypto::default();
+        let crypto = new_crypto()?;
         let fid = identity
             .cert
             .fid()
@@ -425,7 +429,7 @@ impl<S: Storage> E2eeEngine<S> {
             .map_err(|_| E2eeError::malformed("device cert"))?;
         Ok(Self {
             storage,
-            crypto: RustCrypto::default(),
+            crypto: new_crypto()?,
             clock,
             device,
             identity,
@@ -821,18 +825,16 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Derives and stores `SK(g, e)` for the group's current epoch (§4.6.1).
     fn store_epoch_secret(&self, group: &MlsGroup) -> Result<(), E2eeError> {
-        let sk = Zeroizing::new(
-            group
-                .export_secret(&self.crypto, EXPORTER_HISTORY, b"", 32)
-                .map_err(E2eeError::mls)?,
-        );
+        let sk = group
+            .export_secret(&self.crypto, EXPORTER_HISTORY, b"", 32)
+            .map_err(E2eeError::mls)?;
         let gid = B64(group.group_id().as_slice().to_vec());
         self.store_key(
             HistoryKeyEntry {
                 group_id: gid,
                 epoch: group.epoch().as_u64(),
                 channel_id: None,
-                key: B64(sk.to_vec()),
+                key: B64(sk.as_slice().to_vec()),
                 source: KeySource::Derived,
                 added_at: self.now_ms(),
             },
@@ -2114,11 +2116,15 @@ impl<S: Storage> E2eeEngine<S> {
     }
 }
 
-fn validate_kp_in(kp: KeyPackageIn, crypto: &RustCrypto) -> Result<KeyPackage, E2eeError> {
+fn new_crypto() -> Result<CryptoProvider, E2eeError> {
+    CryptoProvider::new().map_err(E2eeError::mls)
+}
+
+fn validate_kp_in(kp: KeyPackageIn, crypto: &CryptoProvider) -> Result<KeyPackage, E2eeError> {
     let kp = kp
         .validate(crypto, ProtocolVersion::Mls10)
         .map_err(E2eeError::mls)?;
-    if kp.ciphersuite() != Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 {
+    if kp.ciphersuite() != CIPHERSUITE {
         return Err(E2eeError::Profile("wrong ciphersuite".into()));
     }
     Ok(kp)

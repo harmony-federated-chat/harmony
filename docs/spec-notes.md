@@ -514,3 +514,41 @@ event. `oldInvalidSince` is the time of the replacement.
   `FEDERATION`): the chat API has no code of its own for it. The invite preview
   stays available without a token, because the host cannot tell who is looking;
   with a token of an excluded server it is refused.
+
+## harmony-chat §4.2.1 Post-quantum cryptography
+
+- **Suite.** `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (`0x004F`) is the only MLS
+  suite. The codepoints are provisional in draft-ietf-mls-pq-ciphersuites-06: `0x004F` is the
+  AES-128-GCM/SHA-256 hybrid, `0x004E` the AES-256-GCM/SHA-384 one, `0x004D` X-Wing with
+  ChaCha20. `0x004F` was available in the chosen openmls, so it is used; it keeps the
+  128-bit AES profile of the old suite.
+- **Versions.** openmls `0.10.0-rc.1` (the release candidate of 2026-11-23; there is no
+  0.10.0 yet) with `openmls_libcrux_crypto` `0.5.0-rc.1` and `openmls_memory_storage`
+  `0.7.0-rc.1`. They built for the host and for `wasm32-unknown-unknown` and needed three code
+  changes only: the provider type, the `LastResort` extension in the leaf capabilities (0.10
+  requires it for last-resort key packages) and `ExportedSecret::as_slice`. Fallback if the rc
+  turns out to be unusable: openmls 0.9.2 with `openmls_libcrux_crypto` 0.4.0 (the PQ suites
+  exist there too, behind the same feature). 0.10 changed `DeriveKeyPair` for the ML-KEM suites,
+  so groups of the two versions do not interoperate; there is no deployed group, so no
+  migration. Move to the final 0.10.0 when it is released.
+- **Feature wiring.** The PQ suites are enabled with the features `draft-ietf-mls-pq-ciphersuites`
+  of `openmls_traits` and `openmls_libcrux_crypto`, not of `openmls`: the feature of `openmls`
+  names `openmls_sqlite_storage` as a weak dependency, which makes Cargo's lockfile pull
+  `rusqlite`/`libsqlite3-sys` 0.39 and conflict with sqlx on `links = "sqlite3"`.
+- **wasm32.** `harmony-e2ee` builds for `wasm32-unknown-unknown` with the libcrux provider;
+  randomness comes from the browser through openmls' `js` feature (getrandom 0.4 `wasm_js`,
+  no extra `--cfg`). The key package provider seeds its HMAC-DRBG from `getrandom`, so engine
+  creation can fail without a secure random source (`E2eeError::Mls`).
+- **Sizes.** A key package is about 3.5 KB (two ML-KEM-768 + X25519 public keys, 1.2 KB each,
+  plus the credential). A group of 1000 devices has a 2.2 MB ratchet tree: a commit adding one
+  device is 1.2 MB with a 2.2 MB GroupInfo and a 2.2 MB Welcome. The commit body limit is
+  therefore 16 MiB (was 4 MiB), and the route body limit counts the base64 text.
+- **Cost** (1000-device group, release build): adding a device commit 135 -> 366 ms, Welcome
+  141 -> 185 ms, rotation commit 142 -> 478 ms, member processing a rotation 68 ms, encrypt
+  34 -> 81 ms, decrypt 0.18 -> 0.19 ms.
+- **ML-DSA.** Deferred. Signatures are checked when made, so harvest-now-decrypt-later cannot
+  forge them later; ID-Certs are Ed25519 as polyproto core requires.
+- **TLS.** `rustls` uses the aws-lc-rs provider with `prefer-post-quantum`, which offers
+  `X25519MLKEM768` first and keeps X25519, secp256r1 and secp384r1. Peers without ML-KEM
+  (older servers) negotiate X25519. `ring` stays in the build only for sqlx's database TLS.
+

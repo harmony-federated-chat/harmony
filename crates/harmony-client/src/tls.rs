@@ -8,12 +8,27 @@
 //! not the operating system's store. [`http_client`] adds the root
 //! certificates of the PEM file named by `HARMONY_EXTRA_CA_FILE`. Only HTTPS
 //! requests made through this client trust the extra roots; the gateway's
-//! `wss://` connections do not yet.
+//! `wss://` connections do too (`RootedConnector`).
+//!
+//! All native TLS uses rustls with the aws-lc-rs provider, which offers the
+//! hybrid post-quantum key exchange `X25519MLKEM768` first
+//! ([`install_crypto_provider`]). Servers that do not know it fall back to
+//! X25519.
 
 use std::path::Path;
 
 /// The environment variable naming the file with extra root certificates.
 pub const EXTRA_CA_ENV: &str = "HARMONY_EXTRA_CA_FILE";
+
+/// Installs the process-wide rustls crypto provider: aws-lc-rs with
+/// `X25519MLKEM768` preferred. Safe to call any number of times; if another
+/// provider was installed first, that one stays.
+pub fn install_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
 
 /// A client that trusts the built-in roots and the certificates in `ca_file`.
 ///
@@ -22,6 +37,7 @@ pub const EXTRA_CA_ENV: &str = "HARMONY_EXTRA_CA_FILE";
 /// A description of the problem if the file cannot be read, holds no
 /// certificate, or the client cannot be built.
 pub fn client_with_roots(ca_file: Option<&Path>) -> Result<reqwest::Client, String> {
+    install_crypto_provider();
     let mut builder = reqwest::Client::builder();
     if let Some(path) = ca_file {
         let pem =

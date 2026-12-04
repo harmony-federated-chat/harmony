@@ -22,6 +22,7 @@ mod routes;
 pub mod scim;
 mod state;
 pub mod telemetry;
+pub mod tls;
 
 pub use capabilities::{Capability, Endpoint, Extension};
 pub use config::{ChatConfig, Config, ConfigError, FederationConfig, LogFormat};
