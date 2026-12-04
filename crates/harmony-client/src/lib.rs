@@ -8,8 +8,10 @@ pub mod certs;
 pub mod chat;
 pub mod federation;
 pub mod gateway;
+pub mod keybackup;
 pub mod login;
 pub mod seal;
+pub mod services;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 

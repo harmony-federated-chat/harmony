@@ -7,7 +7,9 @@
 use serde_json::Value;
 
 use super::message::Message;
-use super::model::{Channel, Community, CommunityView, Member, Presence, ReadState, Ready, Role};
+use super::model::{
+    Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Role, Space,
+};
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +185,11 @@ pub enum Event {
         /// The message.
         message: String,
     },
+    /// The actor's space list changed (a folder was made, a community moved), perhaps on
+    /// another device (provider only).
+    SpacesUpdated(Vec<Space>),
+    /// The actor's profile changed, perhaps on another device (provider only).
+    ProfileUpdated(Profile),
     /// An event this client version does not know.
     Unknown {
         /// Its name.
@@ -256,6 +263,8 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
             until: n(data, "until"),
         },
         "presence.update" => Event::Presence(de(data)?),
+        "spaces.update" => Event::SpacesUpdated(de(&data["items"])?),
+        "profile.update" => Event::ProfileUpdated(de(data)?),
         "read_state.update" => Event::ReadStateUpdated(de(data)?),
         "mention" => Event::Mention {
             channel_id: s(data, "channel_id")?,
@@ -305,6 +314,29 @@ mod tests {
                 community_id: "2".into()
             })
         );
+    }
+
+    #[test]
+    fn space_and_profile_updates_are_typed() {
+        let e = translate_plain(
+            "spaces.update",
+            &json!({ "items": [
+                { "key": "folder/f1", "host": "", "kind": "folder", "id": "f1", "position": 0,
+                  "name": "Games", "color": "#3366ff" },
+                { "key": "a.org/c1", "host": "a.org", "kind": "community", "id": "c1",
+                  "position": 2, "folder": "f1" },
+            ] }),
+        );
+        let Some(Event::SpacesUpdated(items)) = e else {
+            panic!("not a spaces update: {e:?}");
+        };
+        assert_eq!(items[0].name.as_deref(), Some("Games"));
+        assert_eq!(items[1].folder.as_deref(), Some("f1"));
+        let e = translate_plain(
+            "profile.update",
+            &json!({ "fid": "a@x.org", "display_name": "A", "avatar": "img1", "bot": false }),
+        );
+        assert!(matches!(e, Some(Event::ProfileUpdated(p)) if p.avatar.as_deref() == Some("img1")));
     }
 
     #[test]

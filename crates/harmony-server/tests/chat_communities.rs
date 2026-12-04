@@ -850,7 +850,7 @@ async fn community_creation_can_be_limited_to_server_admins() {
 #[tokio::test]
 async fn foreign_creation_follows_nobody_allowlist_everyone() {
     let w = world!();
-    let (b, c) = (w.user_on("b.example"), w.user_on("c.example"));
+    let b = w.user_on("b.example");
     // Default: nobody from other servers.
     let (status, body) = w.post(&b, "/communities", json!({ "name": "x" })).await;
     assert_eq!(

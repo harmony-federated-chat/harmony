@@ -201,10 +201,16 @@ impl<S: ClientStorage> ChatClient<S> {
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
         let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        // The home server is at `server_url`, whatever its domain: service discovery for
+        // an actor of the home domain asks it.
+        let mut server_urls = config.server_urls;
+        server_urls
+            .entry(config.host.clone())
+            .or_insert_with(|| config.server_url.clone());
         let registry = Registry::new(
             config.host,
             tokens,
-            config.server_urls,
+            server_urls,
             Arc::new(tokio::sync::Mutex::new(engine)),
             me,
             resolver,
@@ -1540,6 +1546,20 @@ impl<S: ClientStorage> ChatClient<S> {
             .typed(Method::GET, "/me/spaces", &[], None)
             .await?;
         Ok(page.items)
+    }
+
+    /// Removes a space. Removing a folder dissolves it: its communities stay in the list.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn delete_space(&self, key: &str) -> ChatResult<()> {
+        let key = key.replace('/', "%2F");
+        self.inner
+            .api
+            .call(Method::DELETE, &format!("/me/spaces/{key}"), &[], None)
+            .await
+            .map(|_| ())
     }
 
     /// Adds or replaces a space.

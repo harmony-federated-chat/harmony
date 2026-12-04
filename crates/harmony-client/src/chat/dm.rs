@@ -131,7 +131,7 @@ impl<S: ClientStorage> Registry<S> {
             host: host.host.clone(),
             kind: "dm".to_owned(),
             id: channel.id.clone(),
-            position: 0,
+            ..Space::default()
         };
         let key = space.key.replace('/', "%2F");
         let body = serde_json::to_value(&space).unwrap_or(Value::Null);
@@ -194,7 +194,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host: &str,
         channel_id: &str,
     ) -> ChatResult<()> {
-        let provider = self.registry.host(domain_of(recipient)?).await?;
+        let provider = self.registry.chat_provider_of(recipient).await?;
         provider
             .api
             .call(
@@ -239,27 +239,21 @@ impl<S: ClientStorage> ChatClient<S> {
         self.registry.process_inbox().await
     }
 
-    /// Starts a DM with `peer`, who may be on another server (§3.3). Looks for an existing DM
+    /// Starts a DM with `peer`, who may be on another server (§3.3). Finds the peer's chat
+    /// provider by service discovery (core §7.2). Looks for an existing DM
     /// on the own provider and on the peer's provider and reuses the canonical one (smallest
     /// ID); otherwise creates it on the own provider and posts an inbox item to the peer.
     ///
     /// # Errors
     ///
-    /// If the peer's provider cannot be reached (the peer cannot receive DMs) or on any API
-    /// error.
+    /// If the peer offers no chat provider or it cannot be reached (the peer cannot receive
+    /// DMs), or on any API error.
     pub async fn start_dm(&self, peer: &str) -> ChatResult<Channel> {
         let me = self.inner.me.fid.clone();
-        let peer_domain = domain_of(peer)?;
-        let peer_host = if peer_domain == self.registry.home_domain {
-            None
-        } else {
-            Some(
-                self.registry
-                    .host(peer_domain)
-                    .await
-                    .map_err(|e| ChatError::protocol(format!("{peer} cannot receive DMs: {e}")))?,
-            )
-        };
+        domain_of(peer)?;
+        // Core §7.2: the peer's chat provider is where their home server says it is.
+        let provider = self.registry.chat_provider_of(peer).await?;
+        let peer_host = (!provider.home).then_some(provider);
         let mut known = self.registry.dms_on(&self.inner, Some(peer)).await?;
         if let Some(host) = &peer_host {
             known.extend(self.registry.dms_on(host, Some(&me)).await?);

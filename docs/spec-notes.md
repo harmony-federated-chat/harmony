@@ -627,6 +627,65 @@ reasoning.
   certificate must be removed.
 
 
+## §7 Services and §9.8 Private key backups
+
+The pinned spec fixes none of the route shapes; it points to the API documentation. Harmony's
+reading follows the route paths of polyproto-rs 0.22 (read only, nothing copied) and the rules
+below. Core defines no abuse-report route (chat has its own, §5.x of harmony-chat), so there is none.
+
+**Services.** Routes under `/.p2/core/v1/services`. A service name is `[a-z0-9_-]{1,64}`
+(`harmony-chat`); a provider is a normalized `http(s)` base URL without userinfo, query or
+fragment. Every entry is `{service, url, primary}`.
+
+- `POST /services` `{service: {service, url, primary}}` registers a provider (201, 409 if it is
+  registered, 409 at 64 entries). The first provider of a service is primary whatever the body
+  says (§7.3: keys are unique, the actor must pick a primary).
+- `PUT /services/primary` `{name, url}` is always a sensitive action (§7.3) and answers with the
+  service's providers. `DELETE /services?name=&url=` removes a provider; removing the *primary*
+  one is sensitive (§7.3: "changing a primary service provider entry") and the oldest remaining
+  provider takes over, reported as `[{service, newPrimary}]`. Registering with `primary: true`
+  while another primary exists replaces it, so that is sensitive too. A non-primary change is not.
+- `GET /services/discover/{fid}[/{service}]?limit=` is public (§7.2: the asking client has no
+  account on the server). 200 with the primary first, 204 if nothing is registered. An unknown
+  actor of the domain is also 204, so discovery is no account-existence oracle; a FID of another
+  domain is 404.
+- Only a session that already has its ID-Cert may change the table (sensitive actions are bound
+  to a session, §6.6).
+- **Default registration.** §7.2 says an actor "MUST add" the entry. Harmony's chat is a core
+  feature, so the home server adds `harmony-chat` -> its public URL, primary, for the actor when
+  the first ID-Cert makes the account active (§6.5), and once at start-up for accounts that were
+  active before this existed. It does so once per actor (`actors.services_defaulted`); what the
+  actor deletes later stays deleted, and a provider the actor chose first is not displaced.
+  Rationale: without it nobody could start a DM, and the actor's own consent is preserved by
+  letting them remove or move it (a sensitive action for the primary).
+- **Client.** `harmony_client::services::discover` and `ServicesClient`; `ChatClient::start_dm`
+  and `post_inbox` look up the peer's `harmony-chat` provider on the peer's home server (found
+  by the address book or `https://<domain>`) and fail with "<fid> cannot receive DMs: ..." when
+  none is registered or it is unreachable. The provider's domain is learned from its
+  self-signed server certificate unless the URL is one the client already knows. Clients never
+  replace a primary silently (§7.3); the application asks the user, then passes a `StepUpPrompt`.
+  Limit: the actor's own chat connection is still its home server, so moving one's own
+  `harmony-chat` provider elsewhere is not followed by the client yet.
+
+**Key backups (§9.8).** Routes `POST|GET|DELETE /session/keymaterial` and
+`GET /session/keymaterial/size`. An entry is `{keyData, serialNumber, encryptionAlgorithms}`
+(camelCase, as polyproto-rs); `serialNumber` is a decimal string of the ID-Cert serial, which
+must be one of the caller's certificates (422 otherwise); `keyData` is opaque text the server
+never inspects. `POST` takes a JSON array of 1 to 64 entries, replaces by serial, and refuses
+more than 16 KiB of `keyData` per request (413; the limit is also in the `X-MAX-PAYLOAD-SIZE`
+header of the public `/size` route) or more than 1024 entries per actor (409). `GET ?serials=1,2`
+(all without the parameter; 204 if none) and `DELETE ?serials=` (required, sensitive action,
+204). Backups belong to the actor, not the session, and survive session revocation (they exist
+for migration).
+
+*Relation to the chat vault.* The vault (harmony-chat §4.9) stores chat history keys on the chat
+provider; §9.8 stores identity keys on the home server, one per ID-Cert. They are separate stores
+under one root secret: harmony-chat §4.9.1 already defines the identity backup key as
+`HKDF-Expand-SHA256(VK, "harmony-chat.v0 identity backup", 32)`, and `keybackup::seal_identity_key`
+takes exactly that key, with XChaCha20-Poly1305 and `keyData` = base64url(nonce || ciphertext
+of the PKCS #8 hybrid key), associated data `harmony-core.v0 key backup:<fid>:<serial>`. A client
+without chat passes any other 32-byte key. The server stores ciphertext only.
+
 ## Interop with polyproto-rs
 
 Tests: `interop/polyproto-rs/` (`make interop`), against `polyproto =0.22.0-alpha.3` (2026-11-19,
