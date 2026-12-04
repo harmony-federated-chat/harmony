@@ -771,6 +771,148 @@ async fn sensitive_actions_need_a_fresh_proof_bound_to_a_nonce() {
     );
 }
 
+/// A prompt that plays the browser: it follows the URL (`IdP`, server callback, loopback page).
+fn browser_prompt(opened: &Arc<Mutex<Vec<String>>>) -> harmony_client::login::StepUpPrompt {
+    let opened = Arc::clone(opened);
+    harmony_client::login::StepUpPrompt::new(
+        move |url| {
+            opened.lock().unwrap().push(url.to_owned());
+            let url = url.to_owned();
+            tokio::spawn(async move {
+                let _ = browser().get(&url).send().await;
+            });
+        },
+        Duration::from_secs(20),
+    )
+}
+
+async fn sensitive_with_step_up(
+    env: &Env,
+    hsat: &Hsat,
+    prompt: &harmony_client::login::StepUpPrompt,
+) -> Result<(u16, Vec<u8>), LoginError> {
+    let url = format!("{}/.p2/test/v1/sensitive", env.url);
+    harmony_client::login::run_sensitive(&env.http, &env.url, hsat, prompt, |proof| {
+        let mut request = env.http.post(&url).bearer_auth(hsat.expose());
+        if let Some(proof) = proof {
+            request = request.header("X-P2-Sensitive-Solution", proof);
+        }
+        async move {
+            let response = request.send().await?;
+            Ok((response.status().as_u16(), response.bytes().await?.to_vec()))
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_client_runs_the_step_up_in_the_browser_and_repeats_the_request() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, _) = env.login("step-up").await.unwrap();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (status, body) = sensitive_with_step_up(&env, &hsat, &browser_prompt(&opened))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["actor"],
+        "alice@example.org"
+    );
+    assert_eq!(opened.lock().unwrap().len(), 1, "the user confirmed once");
+
+    // The IdP was asked the way core 6.6.2 says: fresh login, the challenge's nonce, the server's callback.
+    let idp_request = env
+        .idp
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(idp_request["prompt"], "login");
+    assert_eq!(idp_request["max_age"], "0");
+    assert_eq!(idp_request["scope"], "openid");
+    assert!(harmony_core::auth::SensitiveChallenge::nonce_is_valid(
+        &idp_request["nonce"]
+    ));
+    assert_eq!(
+        idp_request["redirect_uri"],
+        format!("{}/.p2/core/v1/auth/oidc/callback", env.url)
+    );
+}
+
+#[tokio::test]
+async fn a_step_up_that_the_user_cancels_ends_with_a_denial_and_nothing_runs() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, _) = env.login("cancel").await.unwrap();
+    // The browser reports the IdP's refusal to the loopback listener.
+    let prompt = harmony_client::login::StepUpPrompt::new(
+        |url| {
+            let url = url::Url::parse(url).unwrap();
+            // What the IdP does when the user cancels: back to the server's callback with an error.
+            let idp_state = url
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            let callback = url
+                .query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = browser()
+                    .get(format!("{callback}?error=access_denied&state={idp_state}"))
+                    .send()
+                    .await;
+            });
+        },
+        Duration::from_secs(20),
+    );
+    let err = sensitive_with_step_up(&env, &hsat, &prompt)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, LoginError::Denied(e) if e == "access_denied"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_step_up_route_needs_a_session_and_checks_its_input() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, _) = env.login("route").await.unwrap();
+    let url = format!("{}/.p2/core/v1/auth/step-up", env.url);
+    let body = |nonce: &str, redirect: &str| json!({ "nonce": nonce, "redirect_uri": redirect, "state": "s" });
+    let anonymous = env
+        .http
+        .post(&url)
+        .json(&body(&"n".repeat(43), "http://127.0.0.1:40000/callback"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    for bad in [
+        body("short", "http://127.0.0.1:40000/callback"),
+        body(&"n".repeat(43), "https://evil.example/callback"),
+        body(&"n".repeat(43), "http://localhost:40000/callback"),
+    ] {
+        let response = env
+            .http
+            .post(&url)
+            .bearer_auth(hsat.expose())
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422, "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
     let Some(env) = env().await else { return };

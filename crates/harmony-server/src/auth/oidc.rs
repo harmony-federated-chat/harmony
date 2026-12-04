@@ -54,6 +54,9 @@ pub struct AuthorizationRequest<'a> {
     pub nonce: &'a str,
     /// S256 challenge of the upstream PKCE.
     pub code_challenge: &'a str,
+    /// Force a fresh interactive login (`prompt=login&max_age=0`), for a sensitive action
+    /// (core §6.6.2).
+    pub fresh_login: bool,
 }
 
 /// Why the code exchange failed.
@@ -87,6 +90,9 @@ pub struct IdpLogin {
     pub claims: Claims,
     /// The scopes the `IdP` granted, space separated.
     pub scopes: String,
+    /// The ID token itself. Only a sensitive action's step-up hands it on (to the client that
+    /// started it, who presents it as the proof of core §6.6.2); a login drops it.
+    pub id_token: String,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +162,11 @@ impl OidcClient {
             .append_pair("nonce", request.nonce)
             .append_pair("code_challenge", request.code_challenge)
             .append_pair("code_challenge_method", pkce::METHOD_S256);
+        if request.fresh_login {
+            url.query_pairs_mut()
+                .append_pair("prompt", "login")
+                .append_pair("max_age", "0");
+        }
         url.into()
     }
 
@@ -221,6 +232,7 @@ impl OidcClient {
         Ok(IdpLogin {
             claims,
             scopes: body.scope.unwrap_or_else(|| REQUEST_SCOPE.to_owned()),
+            id_token,
         })
     }
 }
@@ -245,15 +257,39 @@ mod tests {
     }
 
     #[test]
+    fn a_step_up_asks_the_idp_for_a_fresh_login() {
+        let url = client().authorization_url(&AuthorizationRequest {
+            redirect_uri: "https://hs.test/cb",
+            state: "st",
+            nonce: "no",
+            code_challenge: "ch",
+            fresh_login: true,
+        });
+        let q: std::collections::HashMap<_, _> = Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(q["prompt"], "login");
+        assert_eq!(q["max_age"], "0");
+        assert_eq!(q["nonce"], "no");
+    }
+
+    #[test]
     fn authorization_url_carries_pkce_state_and_nonce() {
         let url = client().authorization_url(&AuthorizationRequest {
             redirect_uri: "https://hs.test/.p2/core/v1/auth/oidc/callback",
             state: "st",
             nonce: "no",
             code_challenge: "ch",
+            fresh_login: false,
         });
         let url = Url::parse(&url).unwrap();
         assert_eq!(url.host_str(), Some("idp.test"));
+        assert!(
+            url.query_pairs()
+                .all(|(k, _)| k != "prompt" && k != "max_age")
+        );
         let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(q["response_type"], "code");
         assert_eq!(q["client_id"], "harmony");

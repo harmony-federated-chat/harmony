@@ -16,6 +16,7 @@
 //!   listens on `127.0.0.1:<random port>` and finishes the login by itself.
 //! - [`SessionsClient`] lists and revokes sessions with an HSAT.
 //! - [`renew_cert`] renews the session's ID-Cert with the same key (§9.1).
+//! - [`run_sensitive`] runs a request that may need the user to confirm at the `IdP` (§6.6).
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
 
 mod enroll;
@@ -24,6 +25,7 @@ mod loopback;
 mod pending;
 mod renew;
 mod sessions;
+mod stepup;
 
 pub use enroll::{Enrollment, enroll};
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +33,7 @@ pub use loopback::LoopbackLogin;
 pub use pending::{LoginOutcome, PendingLogin};
 pub use renew::renew_cert;
 pub use sessions::SessionsClient;
+pub use stepup::{StepUpLogin, StepUpPrompt, ensure_success, parse_challenge, run_sensitive};
 
 use std::fmt;
 
