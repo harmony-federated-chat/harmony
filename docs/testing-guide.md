@@ -68,25 +68,42 @@ If a session ends (revoked, expired), the app returns to the sign-in screen with
 ## 5. Two servers (federation)
 
 ```sh
-make fed-up                       # needs port 443; see docs/federation-testing.md for options
+make fed-up       # a.localhost and b.localhost, each with its own Pocket ID
 ```
 
-This starts `https://a.localhost` and `https://b.localhost` with a private CA in `.fed/ca.pem`.
-Create users at each server's Pocket ID (ports 1411 and 1412), as in step 2. Then start the app
-trusting the test CA, one profile per server:
+The two servers' public URLs are `https://a.localhost` and `https://b.localhost` **without a
+port**, so the app and the browser reach them on host port **443**. Rootless Podman may refuse
+that port: allow it once with `sudo sysctl net.ipv4.ip_unprivileged_port_start=443`. A different
+`FED_HTTPS_PORT` works for scripts (`make desktop-fed-smoke` runs the app inside the stacks'
+network and needs no host 443), but not for a browser login or the app on your host.
+`*.localhost` resolves to 127.0.0.1 on its own.
+
+Each server has its own Pocket ID, on plain HTTP: `http://localhost:1411` for A and
+`http://localhost:1412` for B. Set both up as in step 2 (`scripts/fed.sh logs | grep 'ADMIN SETUP'`
+prints one setup link per server) and create one user on each, for example `alice` on A and `bob`
+on B.
+
+Trust the test CA (`.fed/ca.pem`) in two places:
+
+- **The app:** `export HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem` before starting it. It covers the
+  HTTPS requests and the live `wss://` connection.
+- **Your browser.** The sign-in starts at `https://a.localhost/...`, a page served with a
+  certificate from that CA, and only then continues to Pocket ID on plain `http://localhost`.
+  Without the CA in the browser you get a certificate warning there. Import it as in
+  `docs/federation-testing.md` (Firefox: Authorities, Import; Chromium: `certutil` on
+  `~/.pki/nssdb`).
+
+Then start one app per profile, each on its own server:
 
 ```sh
-export HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem
 dist/harmony-desktop --profile alice --server https://a.localhost
 dist/harmony-desktop --profile bob   --server https://b.localhost
 ```
 
-Alice creates a community on A, copies its invite link (`https://a.localhost/invite/...`) and
-Bob joins it from B with that link. Bob's app signs in to A with a foreign token (the key trial
-of the spec) and chats there; the community comes back on its own after a restart.
-
-The test CA also has to be trusted by your browser for the Pocket ID sign-in pages only if you
-use HTTPS there; they are plain `http://localhost` and need nothing.
+Alice creates a community, copies its invite link (`https://a.localhost/invite/...`) and Bob joins
+from B by pasting it. Bob's app signs in to A with a foreign token (the key trial of the spec) and
+chats there. After a restart of Bob's app the community is back on its own. Tested by
+`make desktop-fed-smoke`.
 
 ## Known limitations
 
@@ -100,12 +117,16 @@ use HTTPS there; they are plain `http://localhost` and need nothing.
 - **Voice and video are not built.**
 - No attachment download or preview in the desktop app yet; files are sent but only listed.
 - Mentions are not parsed (an `@name` is plain text); reactions show counts, not who reacted.
-- Foreign communities are found again after a restart only on `https://<domain>` servers.
+- Foreign communities are found again after a restart only on `https://<domain>` servers (no
+  port, which is what federation uses anyway).
+- A message sent just before a new member's connection to the host is up shows for that member
+  as "waiting for the keys" for a moment, then decrypts.
 - Leaving or being removed from a community shows a notice; the sidebar updates on restart.
 - The HSAT and ID-Cert are not renewed automatically. When the session ends, sign in again.
 
 ## Checking it automatically
 
-`make desktop-smoke` brings up a stack on spare ports (20000/20001), signs two users in without
+`make desktop-fed-smoke` does the same across two servers (foreign invite link, chat both ways,
+restart). `make desktop-smoke` brings up a stack on spare ports (20000/20001), signs two users in without
 a browser (one-time access token plus `harmony-desktop --enrol`), and lets them chat through the
 app's backend. `make test-db` runs the same flows in-process.
