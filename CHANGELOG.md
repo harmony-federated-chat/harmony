@@ -105,6 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - DMs with people on other servers: inbox items, `ChatClient::start_dm` and `all_dms`, FSAT
   connection to the DM host; chat spec §3.3 gains the inbox flow and a canonical-DM tie-break
   (smallest id wins).
+- Desktop: the system file dialog (XDG portal) for community icons and avatars, with a preview; a
+  paperclip attach button in the composer; saving an attachment asks where to save.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
