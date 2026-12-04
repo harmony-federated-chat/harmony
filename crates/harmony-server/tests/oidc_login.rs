@@ -639,6 +639,41 @@ async fn the_gateway_authenticator_accepts_only_active_sessions() {
     );
 }
 
+#[tokio::test]
+async fn ending_a_session_retires_its_chat_device() {
+    let Some(env) = env().await else { return };
+    env.set_user("dora");
+    let (hsat, session) = env.login("chat").await.unwrap();
+    let id: Uuid = session.id.parse().unwrap();
+    assert!(
+        env.repo()
+            .consume_initial_allowance(id, "devchat", 5, unix_now() + 3600)
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
+         VALUES ('dora@example.org', 'devchat', 1, 1) ON CONFLICT DO NOTHING",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let retired = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT retired FROM chat_devices WHERE fid = 'dora@example.org' AND session_id = 'devchat'",
+        )
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+    };
+    assert!(!retired().await);
+    env.sessions(&hsat).logout().await.unwrap();
+    assert!(
+        retired().await,
+        "the logout leaves the chat device in its groups"
+    );
+}
+
 fn solution(env: &Env, sub: &str, nonce: &str, auth_age: u64) -> String {
     let now = unix_now();
     keys::sign(&json!({

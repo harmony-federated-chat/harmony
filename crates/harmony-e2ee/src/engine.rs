@@ -1191,7 +1191,12 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let own = staged.own_leaf_index();
         for m in staged.members().filter(|m| m.index != own) {
-            self.validate_member(&m.credential, &m.signature_key, resolver)?;
+            HarmonyCredential::from_mls(&m.credential)?.validate_with(
+                &m.signature_key,
+                resolver,
+                self.now_ms(),
+                true,
+            )?;
         }
         let joined = staged.into_group(&provider).map_err(E2eeError::mls)?;
         self.after_join(&joined, ext)?;

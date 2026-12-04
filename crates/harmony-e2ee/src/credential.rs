@@ -167,6 +167,24 @@ impl HarmonyCredential {
         resolver: &dyn CertResolver,
         now_ms: u64,
     ) -> Result<DeviceId, E2eeError> {
+        self.validate_with(leaf_signature_key, resolver, now_ms, false)
+    }
+
+    /// Like [`HarmonyCredential::validate`]; with `allow_revoked`, rule 5 is skipped. A device
+    /// that joins by Welcome takes the tree as it is: a member whose session ended is a stale
+    /// leaf the host removes at its next reconcile, and refusing the whole group over it
+    /// would lock the joiner out.
+    ///
+    /// # Errors
+    ///
+    /// As for [`HarmonyCredential::validate`].
+    pub fn validate_with(
+        &self,
+        leaf_signature_key: &[u8],
+        resolver: &dyn CertResolver,
+        now_ms: u64,
+        allow_revoked: bool,
+    ) -> Result<DeviceId, E2eeError> {
         let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
         let device = self.device()?;
         // Rule 4: the credential names the leaf's key.
@@ -204,7 +222,7 @@ impl HarmonyCredential {
         verify_jcs(cert.public_key(), &self.tbs(), self.signature.as_slice())
             .map_err(|_| invalid("bad credential signature"))?;
         // Rule 5: the session is not revoked.
-        if certs.revoked_at.is_some() {
+        if certs.revoked_at.is_some() && !allow_revoked {
             return Err(invalid("session revoked"));
         }
         Ok(device)

@@ -427,6 +427,27 @@ pub async fn announce_new_session(
     state.gateway.hub().announce_new_session(&key, cert).await
 }
 
+/// Marks the chat device of an ended session retired and drops its unused key packages.
+async fn retire_chat_device(pool: &sqlx::PgPool, fid: &Fid, session: &SessionId) {
+    let (fid, session) = (fid.to_string(), session.to_string());
+    let result = async {
+        sqlx::query("UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = $2")
+            .bind(&fid)
+            .bind(&session)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM chat_key_packages WHERE fid = $1 AND session_id = $2")
+            .bind(&fid)
+            .bind(&session)
+            .execute(pool)
+            .await
+    }
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "could not retire the chat device of a revoked session");
+    }
+}
+
 /// What follows when sessions are revoked: their ID-Certs are invalidated
 /// (core §9.2: revoking a session and invalidating its certificate go
 /// together, so other servers learn of it through the cache validity
@@ -447,6 +468,9 @@ pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[Revo
             {
                 tracing::error!(error = %err, "could not invalidate the ID-Certs of a revoked session");
             }
+            // The device leaves its MLS groups at the next reconcile (harmony-chat §3.2); a
+            // device of an ended session never comes back to do it itself.
+            retire_chat_device(&state.pool, &fid, &session_id).await;
             state
                 .gateway
                 .hub()
