@@ -547,8 +547,7 @@ mod tests {
             }
         }
         client.close();
-        let seen = tokens.lock().unwrap().clone();
-        seen
+        tokens.lock().unwrap().clone()
     }
 
     #[tokio::test]
