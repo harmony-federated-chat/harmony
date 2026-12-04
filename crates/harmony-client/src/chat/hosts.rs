@@ -88,6 +88,7 @@ pub(crate) struct Registry<S: ClientStorage> {
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<HashMap<String, String>>,
     connecting: Mutex<()>,
+    pub(crate) inbox_lock: Mutex<()>,
 }
 
 impl<S: ClientStorage> Registry<S> {
@@ -114,6 +115,7 @@ impl<S: ClientStorage> Registry<S> {
             hosts: StdMutex::default(),
             routes: StdMutex::default(),
             connecting: Mutex::new(()),
+            inbox_lock: Mutex::new(()),
         })
     }
 

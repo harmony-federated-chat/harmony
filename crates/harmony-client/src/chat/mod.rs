@@ -19,6 +19,7 @@
 mod account;
 mod auth;
 mod client;
+mod dm;
 mod error;
 mod events;
 mod hosts;
@@ -33,6 +34,7 @@ pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
 pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
+pub use dm::{InboxItem, canonical_dms};
 pub use events::{Event, translate_plain};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;

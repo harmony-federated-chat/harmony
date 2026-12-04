@@ -370,7 +370,15 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         match name {
-            "ready" => self.on_ready(data).await,
+            "ready" => {
+                let done = self.on_ready(data).await;
+                self.read_inbox_soon();
+                done
+            }
+            "inbox.item" => {
+                self.read_inbox_soon();
+                Ok(())
+            }
             "message.create" => self.on_message_create(data).await,
             "message.update" => self.on_message_update(data).await,
             "reaction.add" => self.on_reaction_add(data).await,
@@ -417,6 +425,15 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     // ---- ready and resynchronisation (§6.4) -----------------------------------
+
+    /// The provider told us about an inbox item, or we connected: read the inbox (§3.3).
+    fn read_inbox_soon(&self) {
+        if self.home
+            && let Some(registry) = self.registry.upgrade()
+        {
+            registry.process_inbox_soon();
+        }
+    }
 
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let ready: Ready = parse(data, "ready")?;
