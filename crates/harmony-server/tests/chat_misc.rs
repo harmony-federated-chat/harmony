@@ -614,3 +614,72 @@ async fn malformed_public_images_are_rejected() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// The presence entries of `fid` in the events named `name` that reached `fid`.
+fn own_statuses(w: &World, fid: &str, name: &str) -> Vec<String> {
+    let mut out = vec![];
+    for e in w.events.for_actor(fid, name) {
+        let data = e.data;
+        let list = data["presences"]
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![data]);
+        for p in list {
+            if p["fid"] == fid {
+                out.push(p["status"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_device_hears_its_own_presence() {
+    let w = world!();
+    let alice = w.user();
+    // A fresh account with no community or DM: `ready` still says it is online.
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    assert_eq!(own_statuses(&w, &alice.fid, "ready"), ["online"]);
+
+    // A community created after connecting: focusing it tells the device about itself.
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    w.events.clear();
+    w.handle
+        .command(
+            &alice.fid,
+            &alice.session,
+            "focus",
+            &json!({ "community_id": id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own_statuses(&w, &alice.fid, "presence.update"), ["online"]);
+
+    // Its own status changes reach it too, `invisible` as `offline`.
+    for (set, seen) in [
+        ("idle", "idle"),
+        ("dnd", "dnd"),
+        ("invisible", "offline"),
+        ("online", "online"),
+    ] {
+        w.events.clear();
+        w.handle
+            .command(
+                &alice.fid,
+                &alice.session,
+                "presence.set",
+                &json!({ "status": set }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            own_statuses(&w, &alice.fid, "presence.update"),
+            [seen],
+            "{set}"
+        );
+    }
+}
