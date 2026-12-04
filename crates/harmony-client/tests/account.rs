@@ -62,7 +62,7 @@ async fn start() -> (String, Seen) {
             (StatusCode::FORBIDDEN, Json(json!({ "detail": "this needs a server administrator" })))
         }))
         .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
-            Json(json!({ "allow_signups": body["allow_signups"], "email_login_codes": true, "smtp_configured": false,
+            Json(json!({ "allow_signups": if body["allow_signups"].is_null() { json!("withToken") } else { body["allow_signups"].clone() }, "email_login_codes": true, "smtp_configured": false,
                 "community_creation": if body["community_creation"].is_null() { json!({}) } else { body["community_creation"].clone() } }))
         }));
     let _ = record;
@@ -130,10 +130,7 @@ async fn administration_calls_decode() {
         foreign: "allowlist".into(),
         foreign_allow: vec!["b.test".into()],
     };
-    let settings = c
-        .set_settings(None, None, Some(&policy))
-        .await
-        .unwrap();
+    let settings = c.set_settings(None, None, Some(&policy)).await.unwrap();
     assert_eq!(settings.community_creation, policy);
 }
 
