@@ -111,6 +111,45 @@ fn thousand_members_in_one_scope_group() {
     w.engine(&late).process_commit(&ev, &resolver).unwrap();
     println!("process rotation commit (member): {:?}", t.elapsed());
 
+    // The host's check of a commit (spec §4.4.4) on a 1000-member group: load the previous
+    // GroupInfo's tree, process the commit, load the uploaded GroupInfo and compare.
+    let rotate = w.engine(&owner).self_update(&gid).unwrap();
+    let hg = w.host.group(&gid);
+    let validator = harmony_e2ee::host::HostValidator::new().unwrap();
+    let ext = common::expected_ext(&hg.group);
+    let t = Instant::now();
+    let facts = validator
+        .check_commit(
+            hg.group_info.as_slice(),
+            rotate.commit.as_slice(),
+            rotate.group_info.as_slice(),
+            None,
+            &ext,
+            gid.as_slice(),
+        )
+        .unwrap();
+    println!(
+        "HOST check_commit (update commit, 1000 members): {:?} ({} leaves after)",
+        t.elapsed(),
+        facts.after.len()
+    );
+    let t = Instant::now();
+    validator.members(hg.group_info.as_slice()).unwrap();
+    println!(
+        "HOST load of a 1000-member GroupInfo alone: {:?}",
+        t.elapsed()
+    );
+    let kp = w
+        .engine(&late)
+        .key_package_batch(1, false)
+        .unwrap()
+        .key_packages[0]
+        .clone();
+    let t = Instant::now();
+    validator.inspect_key_package(kp.as_slice()).unwrap();
+    println!("HOST inspect_key_package: {:?}", t.elapsed());
+    w.engine(&owner).commit_rejected(&gid).unwrap();
+
     let t = Instant::now();
     let env = w.send(&owner, CHANNEL, "hello 1000");
     println!("encrypt + sign one envelope: {:?}", t.elapsed());
