@@ -116,14 +116,6 @@ echo "ok: Pocket ID has the Harmony OIDC client, the SCIM provider and the signu
 [ "$(count_log "ADMIN SETUP: open http://localhost:$POCKET_ID_PORT/lc/")" = 1 ]
 echo "ok: the admin setup link was logged"
 
-# The bootstrap syncs again after it created the administrator, so the admin
-# is an actor without anyone pushing by hand. Pocket ID's internal static API
-# user is no person and never becomes an actor.
-wait_sql "the administrator is an actor right after startup" \
-    "SELECT count(*) FROM actors WHERE user_name = 'admin' AND active" 1
-wait_sql "Pocket ID's static API user is not an actor" \
-    "SELECT count(*) FROM actors WHERE external_id = '00000000-0000-0000-0000-000000000000' OR user_name LIKE 'static-api-user%'" 0
-
 # The home server's identity: /idcert/server returns a self-signed ID-Cert
 # that parses and verifies, with signed cache validity information (§9.7.1).
 # The postgres image already used by the stack has the openssl tool.
@@ -158,6 +150,14 @@ wait_sql() { # description, query, expected
     done
     echo "ok: $1"
 }
+# The bootstrap syncs again after it created the administrator, so the admin
+# is an actor without anyone pushing by hand. Pocket ID's internal static API
+# user is no person and never becomes an actor.
+wait_sql "the administrator is an actor right after startup" \
+    "SELECT count(*) FROM actors WHERE user_name = 'admin' AND active" 1
+wait_sql "Pocket ID's static API user is not an actor" \
+    "SELECT count(*) FROM actors WHERE external_id = '00000000-0000-0000-0000-000000000000' OR user_name LIKE 'static-api-user%'" 0
+
 provider=$(pid_api oidc/clients/harmony/scim-service-provider | json "d['id']")
 pid_sync() { curl -fsS --max-time 60 -X POST -H "X-API-KEY: $(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")" \
     "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null; }
