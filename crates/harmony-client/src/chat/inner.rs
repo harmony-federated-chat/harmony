@@ -562,6 +562,24 @@ impl<S: ClientStorage> Inner<S> {
         Ok(out)
     }
 
+    /// Gives a resolver that fetches over the network a moment to find the certificates of a
+    /// device about to be added: a commit skips devices whose certificates are unknown, and
+    /// the host would only offer them again after the lease ran out.
+    async fn await_cert(&self, device: &DeviceRef) {
+        let (Ok(fid), Ok(session)) = (device.fid.parse(), device.session_id.parse()) else {
+            return;
+        };
+        for _ in 0..40 {
+            if !matches!(
+                self.resolver.session_certs(&fid, &session),
+                harmony_e2ee::Lookup::Pending
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Commits what a lease asks for (§4.4.3).
     async fn on_reconcile(&self, data: &Value) -> ChatResult<()> {
         let gid = b64_of(&data["group_id"])?;
@@ -576,6 +594,9 @@ impl<S: ClientStorage> Inner<S> {
         let add = Self::devices(&data["add"]);
         let remove = Self::devices(&data["remove"]);
         let rotate = data["rotate"].as_bool().unwrap_or(false);
+        for device in &add {
+            self.await_cert(device).await;
+        }
         let key_packages = self.claim(&add).await?;
 
         let mut engine = self.engine.lock().await;
@@ -815,11 +836,23 @@ impl<S: ClientStorage> Inner<S> {
                 None,
             )
             .await?;
-        let joined = {
-            let mut engine = self.engine.lock().await;
-            let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
-            Self::save(&engine);
-            r?
+        // The inviter's certificate may still be on its way (a resolver that fetches over the
+        // network answers "pending" first): try again for a while before giving up.
+        let mut attempt = 0;
+        let joined = loop {
+            let r = {
+                let mut engine = self.engine.lock().await;
+                let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
+                Self::save(&engine);
+                r
+            };
+            match r {
+                Err(E2eeError::CertPending) if attempt < 40 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                other => break other?,
+            }
         };
         let _ = self
             .api

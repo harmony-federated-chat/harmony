@@ -69,6 +69,7 @@ struct Shared {
 pub struct HttpCertResolver {
     shared: Arc<Shared>,
     runtime: tokio::runtime::Handle,
+    blocking: bool,
 }
 
 impl std::fmt::Debug for HttpCertResolver {
@@ -104,6 +105,7 @@ impl HttpCertResolver {
                 updated: Arc::new(Notify::new()),
             }),
             runtime: tokio::runtime::Handle::current(),
+            blocking: false,
         }
     }
 
@@ -131,45 +133,72 @@ impl HttpCertResolver {
     }
 }
 
+impl HttpCertResolver {
+    /// Makes a lookup that is not cached wait for the answer instead of answering
+    /// [`Lookup::Pending`]. For callers that cannot ask again, such as processing a Welcome,
+    /// which consumes the device's key package. Only on a multi-threaded Tokio runtime: the
+    /// wait blocks a worker thread (`block_in_place`).
+    #[must_use]
+    pub const fn blocking(mut self) -> Self {
+        self.blocking = true;
+        self
+    }
+
+    fn cached(&self, key: &Key) -> Option<Lookup<SessionCerts>> {
+        let state = lock(&self.shared.state);
+        match state.entries.get(key)? {
+            Entry::Found { certs, until } if Instant::now() < *until => {
+                Some(Lookup::Found((**certs).clone()))
+            }
+            Entry::Unknown { since } if since.elapsed() < RETRY_AFTER => Some(Lookup::NotFound),
+            _ => None,
+        }
+    }
+}
+
+/// Fetches one session's certificates and files the answer.
+async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
+    let result = fetch(&shared, &fid, &session).await;
+    let key = (fid.to_string(), session.to_string());
+    let entry = match result {
+        Ok(Some((certs, ttl))) => Entry::Found {
+            certs: Box::new(certs),
+            until: Instant::now() + ttl,
+        },
+        Ok(None) => Entry::Unknown {
+            since: Instant::now(),
+        },
+        Err(why) => {
+            tracing::debug!(%fid, %why, "cannot fetch certificates");
+            Entry::Failed { at: Instant::now() }
+        }
+    };
+    let mut state = lock(&shared.state);
+    state.inflight.remove(&key);
+    state.entries.insert(key, entry);
+    drop(state);
+    shared.updated.notify_one();
+}
+
 impl CertResolver for HttpCertResolver {
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         let key = (fid.to_string(), session_id.to_string());
+        if let Some(answer) = self.cached(&key) {
+            return answer;
+        }
         let mut state = lock(&self.shared.state);
-        let start = match state.entries.get(&key) {
-            Some(Entry::Found { certs, until }) if Instant::now() < *until => {
-                return Lookup::Found((**certs).clone());
+        let start = !matches!(
+            state.entries.get(&key),
+            Some(Entry::Failed { at }) if at.elapsed() < RETRY_AFTER
+        );
+        if start && state.inflight.insert(key.clone()) {
+            drop(state);
+            let task = resolve(Arc::clone(&self.shared), fid.clone(), session_id.clone());
+            if self.blocking {
+                tokio::task::block_in_place(|| self.runtime.block_on(task));
+                return self.cached(&key).unwrap_or(Lookup::Pending);
             }
-            Some(Entry::Unknown { since }) if since.elapsed() < RETRY_AFTER => {
-                return Lookup::NotFound;
-            }
-            Some(Entry::Failed { at }) => at.elapsed() >= RETRY_AFTER,
-            _ => true,
-        };
-        if start && state.inflight.insert(key) {
-            let shared = Arc::clone(&self.shared);
-            let (fid, session) = (fid.clone(), session_id.clone());
-            self.runtime.spawn(async move {
-                let result = fetch(&shared, &fid, &session).await;
-                let key = (fid.to_string(), session.to_string());
-                let entry = match result {
-                    Ok(Some((certs, ttl))) => Entry::Found {
-                        certs: Box::new(certs),
-                        until: Instant::now() + ttl,
-                    },
-                    Ok(None) => Entry::Unknown {
-                        since: Instant::now(),
-                    },
-                    Err(why) => {
-                        tracing::debug!(%fid, %why, "cannot fetch certificates");
-                        Entry::Failed { at: Instant::now() }
-                    }
-                };
-                let mut state = lock(&shared.state);
-                state.inflight.remove(&key);
-                state.entries.insert(key, entry);
-                drop(state);
-                shared.updated.notify_one();
-            });
+            self.runtime.spawn(task);
         }
         Lookup::Pending
     }
