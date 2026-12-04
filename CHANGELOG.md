@@ -93,6 +93,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Members show online after creating or joining a community: focusing a community sends its
+  presence.
+- A device can join a group by welcome even when another member's session has ended; this caused
+  "cannot be read yet" and "not sent: timed out" for joiners.
+- Ending a session (logout, back-channel logout, revoke) retires its chat device, which leaves its
+  groups at the next reconcile.
+- The desktop keys directory is created with mode 0700 (an existing one is tightened).
 - A user created in the bundled Pocket ID can sign in at once: a login with no actor triggers a
   rate-limited SCIM sync. The bootstrap syncs after creating the admin. Pocket ID's static API user
   is acknowledged but never becomes an actor. Actors turn active on their first ID-Cert.
