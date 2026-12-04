@@ -365,6 +365,22 @@ signature in hex), flattened into the same object:
   the second a resource was created is not lost. Pocket ID also refuses to issue tokens to
   a disabled user, so a disabled user cannot complete an OIDC login at all.
 
+- **Pocket ID's static API user.** Pocket ID pushes its internal API-key user over SCIM
+  (`externalId` `00000000-0000-0000-0000-000000000000`, `userName` `static-api-user-*`).
+  It is no person, so Harmony stores no actor for it. Creating or replacing it answers
+  success (`201`/`200`) with a stand-in resource whose `id` is the all-zero UUID, and
+  `GET`, `PUT`, `PATCH` and `DELETE` on that ID succeed too, so Pocket ID neither fails
+  nor retries. Not checked against Pocket ID's source; the compose smoke test shows
+  that no actor appears.
+- **On-demand sync at login.** A user created at Pocket ID reaches Harmony only when
+  Pocket ID pushes SCIM, on its own schedule. With the bundled Pocket ID, a login whose
+  identity has no actor asks Pocket ID's API for a sync (`POST
+  /api/scim/service-provider/{id}/sync`) and looks again for up to 8 seconds, before it
+  ends with `access_denied`. Syncs are serialised and at most one per 3 seconds. The
+  bootstrap also syncs after it created the administrator.
+- **Pending to active (§6.5).** The first ID-Cert issued to an actor (the initial
+  allowance of its session) moves the account from `pending` to `active`.
+
 ## §6.1, §6.3, §6.4, §6.6 Witnessed login, sessions, sensitive actions
 
 The spec fixes no paths or payloads for these routes except the sensitive action

@@ -277,7 +277,13 @@ async fn callback(
             p.public_url.trim_end_matches('/') == oidc.issuer().trim_end_matches('/')
         });
     let external = external_id(&login.claims.iss, sub, bundled);
-    let Some(fid) = actors.find_by_external_id(&external).await? else {
+    let mut found = actors.find_by_external_id(&external).await?;
+    if found.is_none() && bundled {
+        // A user created at Pocket ID reaches Harmony only when it pushes
+        // SCIM, so ask it to now and wait briefly.
+        found = state.auth.find_after_sync(&*actors, &external).await?;
+    }
+    let Some(fid) = found else {
         tracing::info!("login of an identity without an actor");
         return Ok(deny("access_denied"));
     };

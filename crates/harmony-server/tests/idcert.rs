@@ -14,6 +14,7 @@ use harmony_core::{
     keys::{Algorithm, Signature, SigningKey},
 };
 use harmony_server::identity::{ServerIdentity, decimal, now_secs, signing_string};
+use harmony_server::repo::{ActorData, ActorRepo, ActorStatus};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -241,6 +242,38 @@ async fn the_initial_cert_is_issued_once_per_hsat() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_first_cert_makes_a_pending_actor_active() {
+    let authorizer = Arc::new(FakeAuthorizer::default());
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let (router, _) = app(pool.clone(), &authorizer);
+    let fid = unique_fid();
+    let repo = ActorRepo::new(pool);
+    let actor = repo
+        .create(&ActorData {
+            external_id: format!("ext-{}", fid.local_name()),
+            user_name: fid.local_name().to_owned(),
+            localpart: fid.local_name().to_owned(),
+            display_name: None,
+            given_name: None,
+            family_name: None,
+            emails: Vec::new(),
+            active: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(actor.status, ActorStatus::Pending);
+    authorizer.pending("t1", &fid);
+
+    let body = json!({ "idCsr": csr_pem(&fid, "laptop", &new_key()) });
+    let response = post(&router, GENERATE, Some("t1"), None, &body).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let actor = repo.find_by_id(actor.id).await.unwrap().unwrap();
+    assert_eq!(actor.status, ActorStatus::Active);
 }
 
 #[tokio::test]

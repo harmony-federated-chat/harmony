@@ -13,6 +13,7 @@ use crate::{
     federation::{Federation, Peers, TokenAuthenticator},
     gateway::{GatewayState, StaticServices},
     identity::{ActorCertRepo, CertChangeGreeter, ServerIdentity, SharedAuthorizer},
+    idp::pocket_id::{PocketSync, SyncPolicy},
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
 };
 
@@ -49,6 +50,13 @@ impl AppState {
             pool.clone(),
             config.domain.clone(),
         )));
+        if let Some(pocket) = &config.pocket_id {
+            auth.set_idp_sync(Arc::new(PocketSync::new(
+                &pocket.url,
+                pocket.api_key.expose(),
+                SyncPolicy::default(),
+            )));
+        }
         let auth = Arc::new(auth);
         let federation = Arc::new(Federation::new(&config.federation, pool.clone()));
         let tokens = Arc::new(TokenAuthenticator::new(

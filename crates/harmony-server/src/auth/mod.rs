@@ -31,7 +31,7 @@ pub mod redirect;
 use std::{
     fmt::{self, Write as _},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -125,12 +125,60 @@ impl ActorLookup for ScimActorLookup {
     }
 }
 
+/// Asks the `IdP` to provision its users now, for a login whose identity has no
+/// actor yet (the bundled Pocket ID pushes SCIM only on its own schedule).
+pub trait IdpSync: Send + Sync + 'static {
+    /// Requests a sync. Implementations pace themselves, so calling this often
+    /// is cheap; failures are theirs to log.
+    fn trigger(&self) -> BoxFuture<'_, ()>;
+    /// How often to look for the actor again while waiting.
+    fn poll_every(&self) -> Duration;
+    /// How long to wait for the actor in total.
+    fn wait(&self) -> Duration;
+}
+
+impl IdpSync for pocket_id::PocketSync {
+    fn trigger(&self) -> BoxFuture<'_, ()> {
+        Box::pin(Self::trigger(self))
+    }
+
+    fn poll_every(&self) -> Duration {
+        self.policy().poll_every
+    }
+
+    fn wait(&self) -> Duration {
+        self.policy().wait
+    }
+}
+
+/// Looks for the actor of an identity that was not found, asking the `IdP` to
+/// sync and polling for a bounded time. `None` means the identity stays
+/// unknown, and the login is denied.
+pub(crate) async fn find_after_sync(
+    lookup: &dyn ActorLookup,
+    sync: &dyn IdpSync,
+    external_id: &str,
+) -> Result<Option<Fid>, ApiError> {
+    let deadline = Instant::now() + sync.wait();
+    loop {
+        sync.trigger().await;
+        if let Some(fid) = lookup.find_by_external_id(external_id).await? {
+            return Ok(Some(fid));
+        }
+        if Instant::now() + sync.poll_every() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(sync.poll_every()).await;
+    }
+}
+
 /// Runtime pieces of the login that are not plain configuration: the lazily
 /// discovered `IdP` client and the actor lookup.
 #[derive(Default)]
 pub struct AuthRuntime {
     idp: OnceCell<Arc<OidcClient>>,
     actors: RwLock<Option<Arc<dyn ActorLookup>>>,
+    idp_sync: RwLock<Option<Arc<dyn IdpSync>>>,
 }
 
 impl fmt::Debug for AuthRuntime {
@@ -147,6 +195,33 @@ impl AuthRuntime {
             .actors
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
+    }
+
+    /// Installs the on-demand sync that logins of unknown identities trigger.
+    /// `AppState::new` installs it for the bundled Pocket ID.
+    pub fn set_idp_sync(&self, sync: Arc<dyn IdpSync>) {
+        *self
+            .idp_sync
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sync);
+    }
+
+    /// Finds the actor of an identity the lookup did not know: syncs the `IdP`
+    /// and waits briefly for it. Without a sync, the identity is unknown.
+    pub(crate) async fn find_after_sync(
+        &self,
+        lookup: &dyn ActorLookup,
+        external_id: &str,
+    ) -> Result<Option<Fid>, ApiError> {
+        let sync = self
+            .idp_sync
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match sync {
+            Some(sync) => find_after_sync(lookup, &*sync, external_id).await,
+            None => Ok(None),
+        }
     }
 
     /// Fixes the `IdP` settings instead of discovering them (tests, and
@@ -387,7 +462,90 @@ pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[Revo
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
     use super::*;
+
+    /// Knows `known` only after `sync` ran `appears_after` times.
+    struct Lookup {
+        syncs: Arc<AtomicUsize>,
+        appears_after: usize,
+        lookups: Mutex<usize>,
+    }
+
+    impl ActorLookup for Lookup {
+        fn find_by_external_id<'a>(
+            &'a self,
+            _external_id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Fid>, ApiError>> {
+            Box::pin(async move {
+                *self.lookups.lock().unwrap() += 1;
+                let known = self.syncs.load(Ordering::SeqCst) >= self.appears_after;
+                Ok(known.then(|| "alice@example.org".parse().unwrap()))
+            })
+        }
+
+        fn is_active<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    struct Sync(Arc<AtomicUsize>);
+
+    impl IdpSync for Sync {
+        fn trigger(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+
+        fn poll_every(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+
+        fn wait(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+    }
+
+    fn lookup(appears_after: usize) -> (Lookup, Sync) {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let lookup = Lookup {
+            syncs: Arc::clone(&syncs),
+            appears_after,
+            lookups: Mutex::new(0),
+        };
+        (lookup, Sync(syncs))
+    }
+
+    #[tokio::test]
+    async fn an_unknown_identity_is_found_once_the_sync_delivered_it() {
+        let (lookup, sync) = lookup(1);
+        let fid = find_after_sync(&lookup, &sync, "new-user").await.unwrap();
+        assert_eq!(fid.unwrap().to_string(), "alice@example.org");
+        assert_eq!(sync.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_identity_the_sync_does_not_deliver_is_denied_after_a_bounded_wait() {
+        let (lookup, sync) = lookup(usize::MAX);
+        let started = std::time::Instant::now();
+        assert!(
+            find_after_sync(&lookup, &sync, "ghost")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(*lookup.lookups.lock().unwrap() > 1, "must poll");
+        assert!(sync.0.load(Ordering::SeqCst) >= 1);
+    }
 
     #[test]
     fn external_id_for_bundled_pocket_id_is_the_bare_sub() {
