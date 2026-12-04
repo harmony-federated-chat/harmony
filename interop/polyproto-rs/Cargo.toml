@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-interop-polyproto-rs"
+description = "Interop tests: Harmony against the polyproto-rs reference SDK (test-only)"
+license = "Apache-2.0 OR MIT"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Not part of the main workspace: `cargo build --workspace` never builds it, and it has its own
+# lockfile. Run it with `make interop`.
+[workspace]
+
+[dependencies]
+harmony-core = { path = "../../crates/harmony-core", features = ["test-utils"] }
+# MPL-2.0. Used as a library from crates.io, never copied. The newest release, the only one that
+# ships an Ed25519 backend; see README.md for how it relates to the pinned spec.
+polyproto = { version = "=0.22.0-alpha.3", default-features = false, features = ["types", "serde", "ed25519"] }
+der = { version = "0.7", features = ["std", "alloc", "oid", "pem"] }
+x509-cert = { version = "0.2", features = ["std", "pem"] }
+spki = { version = "0.7", features = ["std", "alloc", "pem"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rand = "0.10"
+rand_chacha = "0.3"
