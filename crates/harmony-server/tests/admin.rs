@@ -1125,3 +1125,63 @@ async fn the_routes_are_listed_in_the_capabilities() {
     assert!(text.contains("/.p2/harmony-admin/v0/admin/users"));
     let _ = hash_secret("unused");
 }
+
+#[tokio::test]
+async fn who_may_create_communities_is_a_server_setting() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let (alice, _) = env.session("alice").await;
+    let (status, changed) = env
+        .call(
+            "PATCH",
+            "/admin/settings",
+            Some(&boss),
+            None,
+            Some(json!({ "community_creation": {
+                "local": "admins", "foreign": "allowlist", "foreign_allow": ["B.example", " c.example "] } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["community_creation"]["local"], "admins");
+    assert_eq!(
+        changed["community_creation"]["foreign_allow"],
+        json!(["b.example", "c.example"])
+    );
+    // The chat server advertises it at once, without a token.
+    let advertised: Value = env
+        .http
+        .get(format!("{}/.p2/harmony-chat/v0/server", env.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(advertised["community_creation"]["foreign"], "allowlist");
+    // Plain users may not change it; bad values are refused.
+    let (status, _) = env
+        .call(
+            "PATCH",
+            "/admin/settings",
+            Some(&alice),
+            None,
+            Some(json!({ "community_creation": { "local": "everyone" } })),
+        )
+        .await;
+    assert_eq!(status, 403);
+    let (status, _) = env
+        .call(
+            "PATCH",
+            "/admin/settings",
+            Some(&boss),
+            None,
+            Some(json!({ "community_creation": { "foreign": "some" } })),
+        )
+        .await;
+    assert_eq!(status, 422);
+    // Back to the configured defaults, which the chat tests of this database expect.
+    sqlx::query("DELETE FROM server_meta WHERE key = 'community_creation_policy'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+}

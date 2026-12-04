@@ -131,6 +131,9 @@ pub struct SignupLinkList {
 
 #[derive(Serialize)]
 pub struct SettingsDto {
+    /// Who may create communities: `local` (`everyone` or `admins`), `foreign` (`nobody`,
+    /// `everyone` or `allowlist`) and `foreign_allow` (domains).
+    pub community_creation: serde_json::Value,
     /// `disabled` (nobody signs up) or `withToken` (only with a signup link).
     pub allow_signups: String,
     /// Whether "email me a login code" is on at the sign-in page.
@@ -140,7 +143,15 @@ pub struct SettingsDto {
 }
 
 #[derive(Deserialize)]
+pub struct CreationPatch {
+    pub local: Option<String>,
+    pub foreign: Option<String>,
+    pub foreign_allow: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 pub struct SettingsPatch {
+    pub community_creation: Option<CreationPatch>,
     pub allow_signups: Option<String>,
     pub email_login_codes: Option<bool>,
 }

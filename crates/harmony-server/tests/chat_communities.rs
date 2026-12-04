@@ -704,9 +704,8 @@ async fn foreign_actors_can_join_and_creation_can_be_restricted() {
         .await;
     assert_eq!(
         (status, code(&body)),
-        (StatusCode::FORBIDDEN, "MISSING_PERMISSION")
+        (StatusCode::FORBIDDEN, "COMMUNITY_CREATION_RESTRICTED")
     );
-    assert_eq!(body["details"]["permission"], "CREATE_COMMUNITY");
     let view = w.community(&alice, "Open").await;
     let id = view["community"]["id"].as_str().unwrap();
     w.join(&alice, id, &remote).await;
@@ -808,4 +807,103 @@ async fn joining_announces_a_system_entry_and_invites_advertise_signup() {
         )
         .await;
     assert_eq!(p["signup_available"], false);
+}
+
+// ---- who may create communities (chat spec §3.1) ----
+
+use harmony_server::config::{ForeignCreation, LocalCreation};
+
+#[tokio::test]
+async fn community_creation_can_be_limited_to_server_admins() {
+    let w = world!(|c| c.creation.local = LocalCreation::Admins);
+    let (boss, plain) = (w.user(), w.user());
+    w.admins.insert(&boss.fid);
+    let (status, body) = w
+        .post(&plain, "/communities", json!({ "name": "nope" }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "COMMUNITY_CREATION_RESTRICTED"),
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("administrator")
+    );
+    let view = w.community(&boss, "Admin's").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    // Joining and reading stay open; existing communities are untouched.
+    w.join(&boss, id, &plain).await;
+    let (status, _) = w.get(&plain, &format!("/communities/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    for (who, can) in [(&boss, true), (&plain, false)] {
+        w.events.clear();
+        w.handle.subscribe(&who.fid, &who.session).await.unwrap();
+        let ready = &w.events.for_actor(&who.fid, "ready")[0].data;
+        assert_eq!(ready["server"]["community_creation"]["local"], "admins");
+        assert_eq!(ready["server"]["can_create_community"], can, "{}", who.fid);
+    }
+}
+
+#[tokio::test]
+async fn foreign_creation_follows_nobody_allowlist_everyone() {
+    let w = world!();
+    let (b, c) = (w.user_on("b.example"), w.user_on("c.example"));
+    // Default: nobody from other servers.
+    let (status, body) = w.post(&b, "/communities", json!({ "name": "x" })).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "COMMUNITY_CREATION_RESTRICTED"),
+        "{body}"
+    );
+    let w = world!(|c| {
+        c.creation.foreign = ForeignCreation::Allowlist;
+        c.creation.foreign_allow = vec!["b.example".into()];
+    });
+    let (b, c) = (w.user_on("b.example"), w.user_on("c.example"));
+    let (status, body) = w
+        .post(&b, "/communities", json!({ "name": "From B" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["community"]["owner"], b.fid);
+    let (status, body) = w
+        .post(&c, "/communities", json!({ "name": "From C" }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "COMMUNITY_CREATION_RESTRICTED")
+    );
+    let w = world!(|c| c.creation.foreign = ForeignCreation::Everyone);
+    let c = w.user_on("c.example");
+    let (status, _) = w
+        .post(&c, "/communities", json!({ "name": "From C" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn the_policy_is_public_and_changes_at_runtime() {
+    let w = world!(|c| c.creation.foreign = ForeignCreation::Nobody);
+    let (status, body) = w.call(None, "GET", "/server", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["community_creation"]["local"], "everyone");
+    assert_eq!(body["community_creation"]["foreign"], "nobody");
+    assert_eq!(body["community_creation"]["foreign_allow"], json!([]));
+}
+
+#[tokio::test]
+async fn everyone_may_create_communities_by_default() {
+    let w = world!();
+    let alice = w.user();
+    w.community(&alice, "Open").await;
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    let ready = &w.events.for_actor(&alice.fid, "ready")[0].data;
+    assert_eq!(ready["server"]["community_creation"]["foreign"], "nobody");
+    assert_eq!(ready["server"]["can_create_community"], true);
 }

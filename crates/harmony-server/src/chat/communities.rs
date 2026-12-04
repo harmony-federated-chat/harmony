@@ -71,8 +71,9 @@ async fn create(
     caller: Caller,
     ChatJson(body): ChatJson<CreateBody>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
-    if state.settings().local_communities_only && !caller.local {
-        return Err(ChatError::missing_permission("CREATE_COMMUNITY"));
+    let policy = state.creation_policy().await?;
+    if !super::creation::permits(&policy, state.admins(), &caller).await {
+        return Err(super::creation::refusal(&caller));
     }
     let name = util::text("name", &body.name, 1, 100)?;
     check_icon(&state, body.icon.as_deref()).await?;

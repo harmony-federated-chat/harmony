@@ -312,3 +312,59 @@ fn federation_rejects_bad_domains_and_a_recheck_beyond_24_hours() {
     assert!(err.contains("HARMONY_FEDERATION_BLOCK"), "{err}");
     assert!(err.contains("HARMONY_FEDERATION_RECHECK_SECS"), "{err}");
 }
+
+#[test]
+fn community_creation_is_open_to_locals_and_closed_to_foreigners_by_default() {
+    use harmony_server::config::{ForeignCreation, LocalCreation};
+    let policy = load(None, &[DB]).unwrap().chat.creation;
+    assert_eq!(policy.local, LocalCreation::Everyone);
+    assert_eq!(policy.foreign, ForeignCreation::Nobody);
+    assert!(policy.foreign_allow.is_empty());
+    let config = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_COMMUNITY_CREATION_LOCAL", "admins"),
+            ("HARMONY_COMMUNITY_CREATION_FOREIGN", "allowlist"),
+            (
+                "HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW",
+                "B.example, c.example ,",
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.chat.creation.local, LocalCreation::Admins);
+    assert_eq!(config.chat.creation.foreign, ForeignCreation::Allowlist);
+    assert_eq!(
+        config.chat.creation.foreign_allow,
+        ["b.example", "c.example"]
+    );
+    for name in [
+        "HARMONY_COMMUNITY_CREATION_LOCAL",
+        "HARMONY_COMMUNITY_CREATION_FOREIGN",
+    ] {
+        let err = load(None, &[DB, (name, "nobody-ish")]).unwrap_err();
+        assert!(err.contains(name), "{err}");
+    }
+}
+
+#[test]
+fn the_policy_decides_per_actor() {
+    use harmony_server::config::{CreationPolicy, ForeignCreation, LocalCreation};
+    let mut p = CreationPolicy::default();
+    assert!(p.permits(true, false, "a.example"));
+    assert!(!p.permits(false, false, "b.example"), "foreigners: nobody");
+    p.local = LocalCreation::Admins;
+    assert!(!p.permits(true, false, "a.example"));
+    assert!(p.permits(true, true, "a.example"));
+    assert!(
+        !p.permits(false, true, "b.example"),
+        "a foreign admin is no admin here"
+    );
+    p.foreign = ForeignCreation::Allowlist;
+    p.foreign_allow = vec!["b.example".into()];
+    assert!(p.permits(false, false, "B.example"));
+    assert!(!p.permits(false, false, "c.example"));
+    p.foreign = ForeignCreation::Everyone;
+    assert!(p.permits(false, false, "c.example"));
+}

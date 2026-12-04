@@ -31,6 +31,8 @@ use axum::{
     routing::{delete, get, post},
 };
 use harmony_core::fid::Fid;
+
+use crate::config::{ForeignCreation, LocalCreation};
 use uuid::Uuid;
 
 use self::{
@@ -182,9 +184,64 @@ async fn caller(
         .as_ref()
         .and_then(|p| p.admin_email.as_deref())
         .filter(|e| !e.is_empty());
-    let is_admin = user.is_admin
-        || matches!((&user.email, admin_email), (Some(have), Some(want)) if have.eq_ignore_ascii_case(want));
+    let is_admin = is_admin_user(admin_email, &user);
     Ok((user, is_admin))
+}
+
+fn is_admin_user(admin_email: Option<&str>, user: &PocketUser) -> bool {
+    user.is_admin
+        || matches!((&user.email, admin_email), (Some(have), Some(want)) if have.eq_ignore_ascii_case(want))
+}
+
+/// Tells chat which local actors are server administrators: the actor's identity provider
+/// user is an administrator (or has the `ADMIN_EMAIL` address).
+pub struct PocketAdmins {
+    pool: sqlx::PgPool,
+    config: Arc<crate::Config>,
+}
+
+impl PocketAdmins {
+    /// For the server `state` belongs to.
+    #[must_use]
+    pub fn new(state: &AppState) -> Self {
+        Self {
+            pool: state.pool.clone(),
+            config: Arc::clone(&state.config),
+        }
+    }
+}
+
+impl crate::chat::ServerAdmins for PocketAdmins {
+    fn is_admin<'a>(&'a self, fid: &'a str) -> crate::gateway::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(pocket_config) = self.config.pocket_id.as_ref() else {
+                return false;
+            };
+            let localpart = fid.split('@').next().unwrap_or_default();
+            let Ok(Some(actor)) = crate::repo::ActorRepo::new(self.pool.clone())
+                .find_by_localpart(localpart)
+                .await
+            else {
+                return false;
+            };
+            match PocketAdmin::new(pocket_config)
+                .user(&actor.external_id)
+                .await
+            {
+                Ok(user) => is_admin_user(
+                    pocket_config
+                        .admin_email
+                        .as_deref()
+                        .filter(|e| !e.is_empty()),
+                    &user,
+                ),
+                Err(err) => {
+                    tracing::warn!("could not tell whether {fid} is an administrator: {err}");
+                    false
+                }
+            }
+        })
+    }
 }
 
 /// The pocket client for a server administrator; everybody else gets 403.
@@ -644,7 +701,8 @@ async fn delete_signup_link(
 const SIGNUPS: &str = "allowUserSignups";
 const LOGIN_CODES: &str = "emailOneTimeAccessAsUnauthenticatedEnabled";
 
-async fn settings_dto(pocket: &PocketAdmin) -> Result<SettingsDto, ApiError> {
+async fn settings_dto(state: &AppState, pocket: &PocketAdmin) -> Result<SettingsDto, ApiError> {
+    let policy = crate::chat::creation::current(&state.pool, &state.config.chat.creation).await?;
     let settings = pocket.settings().await?;
     let text = |key: &str| {
         settings
@@ -653,6 +711,7 @@ async fn settings_dto(pocket: &PocketAdmin) -> Result<SettingsDto, ApiError> {
             .unwrap_or_default()
     };
     Ok(SettingsDto {
+        community_creation: crate::chat::creation::policy_json(&policy),
         allow_signups: text(SIGNUPS).to_owned(),
         email_login_codes: text(LOGIN_CODES) == "true",
         smtp_configured: !text("smtpHost").is_empty(),
@@ -664,7 +723,7 @@ async fn get_settings(
     AuthSession(session): AuthSession,
 ) -> Result<Json<SettingsDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
-    settings_dto(&pocket).await.map(Json)
+    settings_dto(&state, &pocket).await.map(Json)
 }
 
 async fn patch_settings(
@@ -689,5 +748,43 @@ async fn patch_settings(
     if !changes.is_empty() {
         pocket.update_settings(&changes).await?;
     }
-    settings_dto(&pocket).await.map(Json)
+    if let Some(change) = body.community_creation {
+        let mut policy =
+            crate::chat::creation::current(&state.pool, &state.config.chat.creation).await?;
+        if let Some(local) = change.local {
+            policy.local = LocalCreation::parse(&local).ok_or_else(|| {
+                bad_field(
+                    "community_creation.local",
+                    "must be \"everyone\" or \"admins\"",
+                )
+            })?;
+        }
+        if let Some(foreign) = change.foreign {
+            policy.foreign = ForeignCreation::parse(&foreign).ok_or_else(|| {
+                bad_field(
+                    "community_creation.foreign",
+                    "must be \"nobody\", \"everyone\" or \"allowlist\"",
+                )
+            })?;
+        }
+        if let Some(allow) = change.foreign_allow {
+            policy.foreign_allow = allow
+                .iter()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect();
+            if policy
+                .foreign_allow
+                .iter()
+                .any(|d| d.contains(['/', ' ', '@']))
+            {
+                return Err(bad_field(
+                    "community_creation.foreign_allow",
+                    "must be domain names",
+                ));
+            }
+        }
+        crate::chat::creation::store(&state.pool, &policy).await?;
+    }
+    settings_dto(&state, &pocket).await.map(Json)
 }
