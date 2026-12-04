@@ -107,6 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (smallest id wins).
 - Desktop: the system file dialog (XDG portal) for community icons and avatars, with a preview; a
   paperclip attach button in the composer; saving an attachment asks where to save.
+- Services and discovery (core §7: register, delete, primary, discover; `harmony-chat` registered
+  for actors on activation) and encrypted identity key backups (§9.8), with SDK support and a
+  read-only services list in the desktop. `ChatClient::start_dm` finds the peer's chat provider by
+  service discovery.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -116,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Flaky `login::stepup` test: the TLS crypto provider is installed first.
 - `POST /dms` is atomic per pair (unique pair key), so concurrent creation yields one `dm`.
 - The signed-in user shows as online in their own member lists and follows their own status
   changes (`presence.update` reaches the actor's own devices; `ready` includes the caller).
