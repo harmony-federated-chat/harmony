@@ -486,7 +486,9 @@ pub(crate) async fn end_actor_sessions(state: &AppState, fid: &Fid) {
         .await
     {
         Ok(revoked) => terminate_gateway_sessions(state, &revoked).await,
-        Err(err) => tracing::error!(error = %err, "could not revoke the sessions of a deactivated actor"),
+        Err(err) => {
+            tracing::error!(error = %err, "could not revoke the sessions of a deactivated actor")
+        }
     }
     let left: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
         "UPDATE chat_devices SET retired = true WHERE fid = $1 AND NOT retired RETURNING session_id",

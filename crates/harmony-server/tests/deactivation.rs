@@ -66,8 +66,8 @@ impl Harness {
             .uri(format!("/.p2/core/v1/scim/v2{path}"))
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
         let body = body.map_or_else(Body::empty, |b| {
-            request = std::mem::take(&mut request)
-                .header(header::CONTENT_TYPE, "application/scim+json");
+            request =
+                std::mem::take(&mut request).header(header::CONTENT_TYPE, "application/scim+json");
             Body::from(b.to_string())
         });
         let response = self
@@ -80,7 +80,10 @@ impl Harness {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// A user with an active session that has a chat device (and one device that has none).
@@ -187,7 +190,9 @@ async fn deactivating_through_scim_ends_sessions_and_retires_devices() {
     let Some(h) = harness().await else { return };
     let (id, fid, session, _) = h.user_with_devices().await;
     let ops = json!({"schemas": [PATCH], "Operations": [{"op": "replace", "path": "active", "value": false}]});
-    let (status, _) = h.scim(Method::PATCH, &format!("/Users/{id}"), Some(ops)).await;
+    let (status, _) = h
+        .scim(Method::PATCH, &format!("/Users/{id}"), Some(ops))
+        .await;
     assert_eq!(status, StatusCode::OK);
     h.assert_ended(&fid, session).await;
 }
@@ -206,7 +211,9 @@ async fn an_update_that_keeps_the_actor_active_ends_nothing() {
     let Some(h) = harness().await else { return };
     let (id, fid, session, _) = h.user_with_devices().await;
     let ops = json!({"schemas": [PATCH], "Operations": [{"op": "replace", "path": "name.givenName", "value": "New"}]});
-    let (status, _) = h.scim(Method::PATCH, &format!("/Users/{id}"), Some(ops)).await;
+    let (status, _) = h
+        .scim(Method::PATCH, &format!("/Users/{id}"), Some(ops))
+        .await;
     assert_eq!(status, StatusCode::OK);
     let revoked: bool =
         sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM sessions WHERE id = $1")
@@ -223,7 +230,6 @@ async fn an_update_that_keeps_the_actor_active_ends_nothing() {
             .unwrap();
     assert_eq!(retired, 0);
 }
-
 
 #[tokio::test]
 async fn deleting_the_vault_with_a_real_hsat_needs_the_core_challenge() {

@@ -15,8 +15,6 @@ use chat_support::{World, code};
 use harmony_server::chat::{CertLookup, b64u, perms};
 use serde_json::json;
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0000000000";
-
 #[tokio::test]
 async fn dms_group_dms_and_blocks() {
     let w = world!();
@@ -177,7 +175,7 @@ async fn profile_spaces_and_images() {
             "POST",
             "/images",
             Some("image/png"),
-            PNG.to_vec(),
+            small_png(),
             &[],
         )
         .await;
@@ -187,7 +185,12 @@ async fn profile_spaces_and_images() {
     let (status, _, bytes) = w
         .raw(None, "GET", &format!("/images/{iid}"), None, vec![], &[])
         .await;
-    assert_eq!((status, bytes), (StatusCode::OK, PNG.to_vec()));
+    assert_eq!(status, StatusCode::OK);
+    // Served as re-encoded WebP, never as uploaded.
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::WebP
+    );
     let (status, _, _) = w
         .raw(
             Some(&alice),
@@ -205,7 +208,7 @@ async fn profile_spaces_and_images() {
             "POST",
             "/images",
             Some("image/jpeg"),
-            PNG.to_vec(),
+            small_png(),
             &[],
         )
         .await;
@@ -214,7 +217,7 @@ async fn profile_spaces_and_images() {
         StatusCode::BAD_REQUEST,
         "declared type must match the bytes"
     );
-    let big = [PNG, &vec![0u8; 3 << 20]].concat();
+    let big = [small_png(), vec![0u8; 3 << 20]].concat();
     let (status, _, _) = w
         .raw(Some(&alice), "POST", "/images", Some("image/png"), big, &[])
         .await;
@@ -469,4 +472,115 @@ async fn reports_verify_evidence_and_moderators_resolve() {
         .await;
     assert!(open["items"].as_array().unwrap().is_empty());
     let _ = perms::MODERATE_REPORTS;
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A real PNG with a `tEXt` chunk (stand-in for EXIF or GPS metadata) after the header.
+fn png_with_text(width: u32, height: u32, secret: &str) -> Vec<u8> {
+    let pixels = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x / 16 % 251) as u8, (y / 16 % 241) as u8, 7])
+    });
+    let mut plain = std::io::Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut plain, image::ImageFormat::Png)
+        .unwrap();
+    let plain = plain.into_inner();
+    let mut chunk = b"tEXt".to_vec();
+    chunk.extend_from_slice(b"Comment\0");
+    chunk.extend_from_slice(secret.as_bytes());
+    let mut text = u32::try_from(chunk.len() - 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    text.extend_from_slice(&chunk);
+    text.extend_from_slice(&crc32(&chunk).to_be_bytes());
+    // 8 signature bytes + 25 for IHDR (length, type, 13 data, crc).
+    [&plain[..33], &text, &plain[33..]].concat()
+}
+
+fn small_png() -> Vec<u8> {
+    png_with_text(8, 8, "x")
+}
+
+async fn upload(
+    w: &World,
+    u: &chat_support::User,
+    mime: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let (status, _, resp) = w
+        .raw(Some(u), "POST", "/images", Some(mime), body, &[])
+        .await;
+    if status != StatusCode::CREATED {
+        return (status, resp);
+    }
+    let id = serde_json::from_slice::<serde_json::Value>(&resp).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, headers, bytes) = w
+        .raw(None, "GET", &format!("/images/{id}"), None, vec![], &[])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/webp");
+    (StatusCode::CREATED, bytes)
+}
+
+#[tokio::test]
+async fn public_images_are_reencoded_without_metadata_and_capped_at_1024_px() {
+    let w = world!();
+    let alice = w.user();
+    let (status, bytes) = upload(
+        &w,
+        &alice,
+        "image/png",
+        png_with_text(40, 30, "SECRET-GPS-1234"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        !bytes.windows(15).any(|win| win == b"SECRET-GPS-1234"),
+        "metadata is gone"
+    );
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (40, 30));
+    // Larger than 1024 px: scaled to fit, aspect ratio kept.
+    let (status, bytes) = upload(&w, &alice, "image/png", png_with_text(3000, 1500, "x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (1024, 512));
+}
+
+#[tokio::test]
+async fn malformed_public_images_are_rejected() {
+    let w = world!();
+    let alice = w.user();
+    // Valid magic bytes, truncated body.
+    let mut truncated = png_with_text(64, 64, "x");
+    truncated.truncate(truncated.len() / 2);
+    let (status, _) = upload(&w, &alice, "image/png", truncated).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A JPEG header and nothing else.
+    let (status, _) = upload(
+        &w,
+        &alice,
+        "image/jpeg",
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

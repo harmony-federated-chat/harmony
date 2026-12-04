@@ -35,6 +35,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 jsonwebtoken = "9"
 url = "2"
+# Public images are decoded and re-encoded (metadata stripped, size limited): PNG, JPEG and WebP only.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [dev-dependencies]
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }

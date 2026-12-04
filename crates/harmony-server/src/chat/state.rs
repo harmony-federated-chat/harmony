@@ -15,10 +15,10 @@ use sqlx::PgPool;
 use super::{
     auth::{Caller, ChatAuth},
     certs::{ChatCerts, UnverifiableCerts},
-    sensitive::{ChatSensitive, CoreSensitive},
     error::{ChatError, ChatResult},
     events::{ChatEvent, ChatEvents, GatewayChatEvents},
     ids::now_ms,
+    sensitive::{ChatSensitive, CoreSensitive},
 };
 use crate::{AppState, Config, config::ChatConfig, gateway::RejectAll};
 
