@@ -147,7 +147,8 @@ impl ChatState {
                     None => false,
                 };
                 if let (true, Some(community)) = (connected, focus) {
-                    self.tell_presence_on_focus(fid, session, &community).await?;
+                    self.tell_presence_on_focus(fid, session, &community)
+                        .await?;
                 }
                 Ok(())
             }

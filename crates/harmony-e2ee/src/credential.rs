@@ -174,6 +174,10 @@ impl HarmonyCredential {
     /// that joins by Welcome takes the tree as it is: a member whose session ended is a stale
     /// leaf the host removes at its next reconcile, and refusing the whole group over it
     /// would lock the joiner out.
+    ///
+    /// # Errors
+    ///
+    /// As for [`HarmonyCredential::validate`].
     pub fn validate_with(
         &self,
         leaf_signature_key: &[u8],

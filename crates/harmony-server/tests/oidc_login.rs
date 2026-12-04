@@ -668,7 +668,10 @@ async fn ending_a_session_retires_its_chat_device() {
     };
     assert!(!retired().await);
     env.sessions(&hsat).logout().await.unwrap();
-    assert!(retired().await, "the logout leaves the chat device in its groups");
+    assert!(
+        retired().await,
+        "the logout leaves the chat device in its groups"
+    );
 }
 
 fn solution(env: &Env, sub: &str, nonce: &str, auth_age: u64) -> String {
