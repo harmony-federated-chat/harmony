@@ -360,6 +360,13 @@ impl IdCert {
         self.subject.session_id()
     }
 
+    /// The domain the certificate is for: the `dc` components of its subject, most specific
+    /// label first, joined by dots (`chat.example.com`).
+    #[must_use]
+    pub fn domain(&self) -> String {
+        self.subject.domain_components().join(".")
+    }
+
     /// The federation ID, for an actor certificate.
     #[must_use]
     pub fn fid(&self) -> Option<&Fid> {
