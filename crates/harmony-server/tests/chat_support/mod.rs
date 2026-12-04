@@ -119,7 +119,21 @@ impl World {
         Self::build(true, |_| {}).await
     }
 
+    /// A world that validates MLS objects like production (`MlsPolicy::Strict`); its tests need
+    /// real key packages, GroupInfos and commits.
+    pub async fn strict() -> Option<Self> {
+        Self::build_with(false, MlsPolicy::Strict, |_| {}).await
+    }
+
     async fn build(exclusive: bool, adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
+        Self::build_with(exclusive, MlsPolicy::Trusting, adjust).await
+    }
+
+    async fn build_with(
+        exclusive: bool,
+        policy: MlsPolicy,
+        adjust: impl FnOnce(&mut ChatConfig),
+    ) -> Option<Self> {
         let guard = if exclusive {
             Guard::Exclusive(SWEEP_LOCK.write().await)
         } else {
@@ -159,7 +173,7 @@ impl World {
             .with_events(events.clone())
             .with_certs(certs.clone())
             .with_sensitive(Arc::new(HeaderSensitive))
-            .with_mls_policy(MlsPolicy::Trusting)
+            .with_mls_policy(policy)
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         let app = harmony_server::router_with(state, vec![extension]);
