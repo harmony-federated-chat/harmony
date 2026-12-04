@@ -17,11 +17,15 @@ mod discovery;
 mod federation;
 mod health;
 mod idcert;
+mod invite_page;
 mod web;
 
 use std::sync::Arc;
 
-use axum::{Extension as AxumExtension, Router, routing::get};
+use axum::{
+    Extension as AxumExtension, Router,
+    routing::{get, post},
+};
 
 use crate::{
     AppState,
@@ -78,6 +82,9 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
             "/.well-known/polyproto-core",
             get(discovery::polyproto_core),
         )
+        // Invite links open in a browser: a server-rendered page, not the web client.
+        .route("/invite/{code}", get(invite_page::page))
+        .route("/invite/{code}/signup", post(invite_page::signup))
         .nest(CORE_BASE_PATH, core::routes(&state))
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));

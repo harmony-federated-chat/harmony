@@ -34,6 +34,7 @@ struct Fake {
     calls: Vec<String>,
     sync_status: u16,
     next_id: u32,
+    signup_bodies: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -157,6 +158,13 @@ async fn handle(
         }
         ("POST", "/api/users/user-1/one-time-access-token") => {
             json(StatusCode::CREATED, json!({"token": "onetimetoken"}))
+        }
+        ("POST", "/api/signup-tokens") => {
+            fake.signup_bodies.push(body);
+            json(
+                StatusCode::CREATED,
+                json!({"id": "st-1", "token": "SignupTok1234567", "usageLimit": 1}),
+            )
         }
         _ => json(StatusCode::NOT_FOUND, json!({"error": "not found"})),
     }
@@ -533,4 +541,23 @@ fn discovery_rejects_a_foreign_issuer() {
         OidcEndpoints::from_discovery(&doc, "https://id.example.org", "http://pocket-id:1411")
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_signup_token_is_single_use_short_lived_and_points_at_the_public_url() {
+    let (state, url) = setup().await;
+    let signup = PocketSignup::new(&url, "https://id.example.org/", KEY);
+    let issued = signup.create_token(Duration::from_secs(900)).await.unwrap();
+    assert_eq!(issued.id, "st-1");
+    assert_eq!(issued.url, "https://id.example.org/st/SignupTok1234567");
+    let body = state.lock().unwrap().signup_bodies[0].clone();
+    assert_eq!(body, json!({"ttl": "900s", "usageLimit": 1}));
+}
+
+#[tokio::test]
+async fn a_signup_token_error_does_not_leak_the_key() {
+    let (_, url) = setup().await;
+    let signup = PocketSignup::new(&url, "https://id.example.org", "wrong-key");
+    let err = signup.create_token(Duration::from_secs(60)).await.unwrap_err();
+    assert!(!err.to_string().contains("wrong-key"));
 }

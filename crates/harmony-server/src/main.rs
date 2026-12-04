@@ -73,7 +73,11 @@ async fn run() -> Result<(), String> {
     let state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
     identity.spawn_renewal(pool, state.gateway.hub().clone());
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
-    axum::serve(listener, harmony_server::router(state))
+    axum::serve(
+        listener,
+        harmony_server::router(state)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|err| err.to_string())
