@@ -70,7 +70,7 @@ pub use ids::{b64u, now_ms, ulid};
 pub use mls_check::MlsPolicy;
 pub use scope::scope_id;
 pub use sensitive::{ChatSensitive, CoreSensitive, HeaderSensitive};
-pub use state::{ChatServices, ChatState};
+pub use state::{ChatServices, ChatState, RateLimiter};
 
 use crate::{
     AppState,

@@ -178,8 +178,15 @@ pub struct CommunityView {
 pub struct Invite {
     /// The code.
     pub code: String,
-    /// Community.
+    /// `community`, or `dm` for a personal invite that opens a DM with its creator.
+    #[serde(default = "community_kind")]
+    pub kind: String,
+    /// Community; empty for a `dm` invite.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub community_id: String,
+    /// The actor a `dm` invite opens a DM with.
+    #[serde(default)]
+    pub target: Option<String>,
     /// Channel opened after joining.
     #[serde(default)]
     pub channel_id: Option<String>,
@@ -200,20 +207,50 @@ pub struct Invite {
     pub uses: u64,
 }
 
+fn community_kind() -> String {
+    "community".to_owned()
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
 /// What an invite shows before joining (§5.7).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct InvitePreview {
     /// The code.
     pub code: String,
+    /// `community`, or `dm` for a personal invite.
+    #[serde(default = "community_kind")]
+    pub kind: String,
     /// Host domain.
     pub host: String,
-    /// The community (`id`, `name`, `description`, `icon`, `member_count`).
+    /// The community (`id`, `name`, `description`, `icon`, `member_count`); null for a `dm`
+    /// invite.
+    #[serde(default)]
     pub community: Value,
-    /// The inviter (`fid`, `display_name`).
+    /// The inviter (`fid`, `display_name`, and for a `dm` invite `avatar`).
     pub inviter: Value,
     /// Expiry (ms).
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Whether a person without an account can create one on this host from the invite.
+    #[serde(default)]
+    pub signup_available: bool,
+}
+
+impl InvitePreview {
+    /// Whether this is a personal invite that opens a DM.
+    #[must_use]
+    pub fn is_dm(&self) -> bool {
+        self.kind == "dm"
+    }
+
+    /// The inviter's FID.
+    #[must_use]
+    pub fn inviter_fid(&self) -> &str {
+        self.inviter["fid"].as_str().unwrap_or_default()
+    }
 }
 
 /// The answer to accepting an invite (§5.7).

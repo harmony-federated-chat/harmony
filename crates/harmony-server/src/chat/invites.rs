@@ -25,11 +25,14 @@ use super::{
 
 /// Active invites per community (spec §7).
 pub const MAX_INVITES: i64 = 1000;
+/// Active personal (DM) invites per actor.
+pub const MAX_DM_INVITES: i64 = 20;
 const DEFAULT_EXPIRY_SECONDS: i64 = 604_800;
 
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/communities/{id}/invites", post(create).get(list))
+        .route("/me/invites", post(create_dm).get(list_dm))
         .route("/invites/{code}", get(preview).delete(revoke))
         .route("/invites/{code}/accept", post(accept))
 }
@@ -37,7 +40,8 @@ pub(crate) fn routes() -> Router<ChatState> {
 #[derive(sqlx::FromRow)]
 struct InviteRow {
     code: String,
-    community_id: String,
+    kind: String,
+    community_id: Option<String>,
     channel_id: Option<String>,
     inviter: String,
     created_at: i64,
@@ -47,15 +51,20 @@ struct InviteRow {
 }
 
 const INVITE_COLS: &str =
-    "code, community_id, channel_id, inviter, created_at, expires_at, max_uses, uses";
+    "code, kind, community_id, channel_id, inviter, created_at, expires_at, max_uses, uses";
 
 impl InviteRow {
     fn json(&self) -> Value {
         json!({
-            "code": self.code, "community_id": self.community_id, "channel_id": self.channel_id,
+            "code": self.code, "kind": self.kind, "community_id": self.community_id,
+            "target": (self.kind == "dm").then_some(&self.inviter), "channel_id": self.channel_id,
             "inviter": self.inviter, "created_at": self.created_at, "expires_at": self.expires_at,
             "max_uses": self.max_uses, "uses": self.uses,
         })
+    }
+
+    fn is_dm(&self) -> bool {
+        self.kind == "dm"
     }
 
     fn usable(&self, now: i64) -> bool {
@@ -91,17 +100,7 @@ async fn create(
         }
         None => access.require(perms::CREATE_INVITE)?,
     }
-    let seconds = match body.expires_in_seconds {
-        None => Some(DEFAULT_EXPIRY_SECONDS),
-        Some(None) => None,
-        Some(Some(s)) if s > 0 => Some(s),
-        Some(Some(_)) => {
-            return Err(ChatError::validation(
-                "expires_in_seconds",
-                "must be positive",
-            ));
-        }
-    };
+    let seconds = expiry_seconds(body.expires_in_seconds)?;
     if body.max_uses.is_some_and(|m| m < 1) {
         return Err(ChatError::validation("max_uses", "must be at least 1"));
     }
@@ -139,6 +138,78 @@ async fn create(
     .fetch_one(state.pool())
     .await?;
     Ok((StatusCode::CREATED, Json(row.json())))
+}
+
+fn expiry_seconds(requested: Option<Option<i64>>) -> ChatResult<Option<i64>> {
+    match requested {
+        None => Ok(Some(DEFAULT_EXPIRY_SECONDS)),
+        Some(None) => Ok(None),
+        Some(Some(s)) if s > 0 => Ok(Some(s)),
+        Some(Some(_)) => Err(ChatError::validation(
+            "expires_in_seconds",
+            "must be positive",
+        )),
+    }
+}
+
+/// `POST /me/invites`: a personal invite link that opens a DM with the caller (kind `dm`).
+async fn create_dm(
+    State(state): State<ChatState>,
+    caller: Caller,
+    OptionalJson(body): OptionalJson<CreateBody>,
+) -> ChatResult<(StatusCode, Json<Value>)> {
+    caller.own()?;
+    let seconds = expiry_seconds(body.expires_in_seconds)?;
+    if body.max_uses.is_some_and(|m| m < 1) {
+        return Err(ChatError::validation("max_uses", "must be at least 1"));
+    }
+    let now = now_ms();
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_invites WHERE kind = 'dm' AND inviter = $1 \
+         AND (expires_at IS NULL OR expires_at > $2) AND (max_uses IS NULL OR uses < max_uses)",
+    )
+    .bind(&caller.fid)
+    .bind(now)
+    .fetch_one(state.pool())
+    .await?;
+    if active >= MAX_DM_INVITES {
+        return Err(ChatError::limit("personal invites"));
+    }
+    let code = invite_code();
+    sqlx::query(
+        "INSERT INTO chat_invites (code, kind, community_id, inviter, created_at, expires_at, max_uses) \
+         VALUES ($1, 'dm', NULL, $2, $3, $4, $5)",
+    )
+    .bind(&code)
+    .bind(&caller.fid)
+    .bind(now)
+    .bind(seconds.map(|s| now + s * 1000))
+    .bind(body.max_uses)
+    .execute(state.pool())
+    .await?;
+    let row: InviteRow = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE code = $1"
+    ))
+    .bind(&code)
+    .fetch_one(state.pool())
+    .await?;
+    Ok((StatusCode::CREATED, Json(row.json())))
+}
+
+/// `GET /me/invites`: the caller's own personal invites that still work.
+async fn list_dm(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
+    caller.own()?;
+    let rows: Vec<InviteRow> = sqlx::query_as(&format!(
+        "SELECT {INVITE_COLS} FROM chat_invites WHERE kind = 'dm' AND inviter = $1 \
+         AND (expires_at IS NULL OR expires_at > $2) AND (max_uses IS NULL OR uses < max_uses) \
+         ORDER BY created_at, code"
+    ))
+    .bind(&caller.fid)
+    .bind(now_ms())
+    .fetch_all(state.pool())
+    .await?;
+    let items: Vec<Value> = rows.iter().map(InviteRow::json).collect();
+    Ok(Json(json!({ "items": items, "next": null })))
 }
 
 async fn list(
@@ -201,7 +272,11 @@ async fn preview(
     Path(code): Path<String>,
 ) -> ChatResult<Json<Value>> {
     let invite = find(&state, &code).await?;
-    let community = access::community(state.pool(), &invite.community_id)
+    if invite.is_dm() {
+        return dm_preview(&state, &invite).await;
+    }
+    let community_id = invite.community_id.clone().ok_or_else(invalid)?;
+    let community = access::community(state.pool(), &community_id)
         .await?
         .ok_or_else(invalid)?;
     // Anonymous previews cannot be told from anyone else; a caller known to be from an
@@ -217,17 +292,90 @@ async fn preview(
             .await?
             .flatten();
     Ok(Json(json!({
-        "code": invite.code, "host": state.host(),
+        "code": invite.code, "kind": "community", "host": state.host(),
         "community": {
             "id": community.id, "name": community.name, "description": community.description,
             "icon": community.icon, "member_count": count,
         },
         "inviter": { "fid": invite.inviter, "display_name": display_name },
         "expires_at": invite.expires_at,
-        // HOOK(invite-signup): when true, a client without an account may start signup on this
-        // host from the invite. The signup flow itself is not implemented yet (spec §10.1).
+        // When true, a client without an account may start signup on this host from the invite
+        // (the page at `/invite/<code>`, spec §10.1).
         "signup_available": state.settings().allow_invite_signups,
     })))
+}
+
+/// The preview of a personal invite: who it opens a DM with, but no community.
+async fn dm_preview(state: &ChatState, invite: &InviteRow) -> ChatResult<Json<Value>> {
+    let profile: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT display_name, avatar FROM chat_profiles WHERE fid = $1")
+            .bind(&invite.inviter)
+            .fetch_optional(state.pool())
+            .await?;
+    let (display_name, avatar) = profile.unwrap_or((None, None));
+    Ok(Json(json!({
+        "code": invite.code, "kind": "dm", "host": state.host(),
+        "inviter": { "fid": invite.inviter, "display_name": display_name, "avatar": avatar },
+        "expires_at": invite.expires_at,
+        "signup_available": state.settings().allow_invite_signups,
+    })))
+}
+
+/// Accepting a personal invite: checks it and counts the person once. The client then starts
+/// the DM with the inviter, through the usual DM flow (spec §3.3), which also covers
+/// inviters and invitees on different servers.
+async fn accept_dm(
+    state: &ChatState,
+    caller: &Caller,
+    invite: &InviteRow,
+) -> ChatResult<Json<Value>> {
+    if invite.inviter == caller.fid {
+        return Err(ChatError::validation(
+            "code",
+            "this is your own invite link",
+        ));
+    }
+    // A block looks like any dead link, so the blocked person learns nothing.
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_blocks WHERE fid = $1 AND blocked = $2)",
+    )
+    .bind(&invite.inviter)
+    .bind(&caller.fid)
+    .fetch_one(state.pool())
+    .await?;
+    if blocked {
+        return Err(invalid());
+    }
+    let answer = || Json(json!({ "kind": "dm", "inviter": invite.inviter }));
+    let used: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_invite_uses WHERE code = $1 AND fid = $2)",
+    )
+    .bind(&invite.code)
+    .bind(&caller.fid)
+    .fetch_one(state.pool())
+    .await?;
+    if used {
+        return Ok(answer());
+    }
+    let now = now_ms();
+    let claimed = sqlx::query(
+        "UPDATE chat_invites SET uses = uses + 1 WHERE code = $1 \
+         AND (expires_at IS NULL OR expires_at > $2) AND (max_uses IS NULL OR uses < max_uses)",
+    )
+    .bind(&invite.code)
+    .bind(now)
+    .execute(state.pool())
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(invalid());
+    }
+    sqlx::query("INSERT INTO chat_invite_uses (code, fid) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(&invite.code)
+        .bind(&caller.fid)
+        .execute(state.pool())
+        .await?;
+    Ok(answer())
 }
 
 async fn accept(
@@ -244,7 +392,10 @@ async fn accept(
     .fetch_optional(pool)
     .await?;
     let invite = row.ok_or_else(invalid)?;
-    let community_id = invite.community_id.clone();
+    if invite.is_dm() {
+        return accept_dm(&state, &caller, &invite).await;
+    }
+    let community_id = invite.community_id.clone().ok_or_else(invalid)?;
     if !caller.local
         && let Some(community) = access::community(pool, &community_id).await?
     {
@@ -374,7 +525,21 @@ async fn revoke(
     .fetch_optional(state.pool())
     .await?;
     let invite = row.ok_or_else(ChatError::not_found)?;
-    let access = access::community_access(&state, &caller.fid, &invite.community_id).await?;
+    if invite.is_dm() {
+        if invite.inviter != caller.fid {
+            return Err(ChatError::not_found());
+        }
+        sqlx::query("DELETE FROM chat_invites WHERE code = $1")
+            .bind(&code)
+            .execute(state.pool())
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let community_id = invite
+        .community_id
+        .clone()
+        .ok_or_else(ChatError::not_found)?;
+    let access = access::community_access(&state, &caller.fid, &community_id).await?;
     if invite.inviter != caller.fid {
         access.require(perms::MANAGE_COMMUNITY)?;
     }

@@ -22,6 +22,7 @@ pub mod repo;
 mod routes;
 pub mod scim;
 pub mod services;
+pub mod signup;
 mod state;
 pub mod telemetry;
 pub mod tls;

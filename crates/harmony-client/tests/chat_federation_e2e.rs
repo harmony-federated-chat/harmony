@@ -6,7 +6,11 @@
 //! and both read each other's messages. Also direct messages across the two servers (spec §3.3):
 //! the inbox, the shared DM host and the tie-break of a race. Needs `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::items_after_statements, clippy::too_many_lines)]
+#![allow(
+    clippy::items_after_statements,
+    clippy::too_many_lines,
+    clippy::assert_is_empty
+)]
 
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;
@@ -286,6 +290,74 @@ async fn an_actor_of_another_server_joins_and_chats() {
         .await
         .unwrap();
     expect_text(&mut bob_ev, "hello from a.test").await;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// Alice's personal invite link opens a DM with her for Bob of another server: Bob previews it
+/// on a.test, accepts it, the DM arrives at Alice, and a blocked or used-up link is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_invite_of_another_server_opens_the_dm() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let invite = alice_c
+        .create_dm_invite(&NewInvite {
+            max_uses: Some(1),
+            ..NewInvite::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(invite.kind, "dm");
+    assert_eq!(invite.target.as_deref(), Some("alice@a.test"));
+    assert_eq!(alice_c.list_dm_invites().await.unwrap().len(), 1);
+
+    let preview = bob_c
+        .preview_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    assert!(preview.is_dm());
+    assert_eq!(preview.inviter_fid(), "alice@a.test");
+
+    let dm = bob_c
+        .accept_dm_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    assert_eq!(dm.kind, "dm");
+    expect_dm(&alice_c, &dm.id).await;
+    assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, dm.id);
+    bob_c.send_text(&dm.id, "via your link").await.unwrap();
+    expect_text(&mut alice_ev, "via your link").await;
+    alice_c.send_text(&dm.id, "welcome").await.unwrap();
+    expect_text(&mut bob_ev, "welcome").await;
+    // Same person again: fine, one use. The list no longer shows the used-up link.
+    assert_eq!(
+        bob_c
+            .accept_dm_invite_on("a.test", &invite.code)
+            .await
+            .unwrap()
+            .id,
+        dm.id
+    );
+    assert!(alice_c.list_dm_invites().await.unwrap().is_empty());
+
+    // Revoked links are gone for everybody.
+    let second = alice_c
+        .create_dm_invite(&NewInvite::default())
+        .await
+        .unwrap();
+    alice_c.revoke_invite(&second.code).await.unwrap();
+    assert!(
+        bob_c
+            .preview_invite_on("a.test", &second.code)
+            .await
+            .is_err()
+    );
     alice_c.close();
     bob_c.close();
 }

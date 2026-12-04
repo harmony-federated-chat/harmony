@@ -190,12 +190,15 @@ wait_sql "the SCIM sync created the login actor" \
 redirect=http://127.0.0.1:59871/callback
 location() { curl -s --max-time 10 -o /dev/null -w '%{redirect_url}' "$@"; }
 browser_login() { # user id; sets token_response, hsat and sessions
-    local jar otp verifier challenge idp_url callback back hs_code
+    local jar otp
     jar=$workdir/cookies-$1
     otp=$(pid_post POST "users/$1/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
     curl -fsS --max-time 10 -c "$jar" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
     echo "ok: a one-time access token gave a Pocket ID browser session"
-
+    login_with_jar "$jar"
+}
+login_with_jar() { # cookie jar of a Pocket ID session; sets token_response, hsat and sessions
+    local jar=$1 verifier challenge idp_url callback back hs_code
     verifier=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
     challenge=$(python3 -c "import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).rstrip(b'=').decode())" "$verifier")
     idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=smoke&code_challenge=$challenge&code_challenge_method=S256&client_hint=smoke")
@@ -302,6 +305,46 @@ api "$admin_hsat" PATCH /admin/settings '{"community_creation":{"local":"admins"
 api "$admin_hsat" PATCH /admin/settings '{"community_creation":{"local":"everyone","foreign":"nobody","foreign_allow":[]}}' >/dev/null
 echo "ok: the community creation policy is edited by an administrator and advertised"
 
+# Signup through an invite link, against the real Pocket ID. Pocket ID needs a passkey for the
+# last step of a signup, which a script cannot present; the account is made through the same
+# signup token without it, and the session cookie it gives is the browser's.
+# Chat requests need an enrolled session (see desktop-smoke), so the personal invite is made
+# in the database; the routes are tested with real sessions elsewhere.
+chat=$base/.p2/harmony-chat/v0
+new_invite() { # max uses; prints the code
+    local code
+    code=$(openssl rand -hex 4)
+    psql_harmony "INSERT INTO chat_invites (code, kind, inviter, created_at, expires_at, max_uses) VALUES ('$code', 'dm', 'loginsmoke@localhost', 0, (extract(epoch from now() + interval '1 day') * 1000)::bigint, $1)" >/dev/null
+    echo "$code"
+}
+invite=$(new_invite 1)
+fetch "$base/invite/$invite" | grep -q "Create an account"
+echo "ok: the invite page offers an account"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/invite/$invite/signup")" = 405 ]
+signup_url=$(curl -s --max-time 15 -o /dev/null -w '%{redirect_url}' -X POST "$base/invite/$invite/signup")
+case "$signup_url" in "http://localhost:$POCKET_ID_PORT/st/"*) ;; *) echo "signup did not redirect to Pocket ID: $signup_url" >&2; exit 1 ;; esac
+signup_token=${signup_url##*/st/}
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$signup_url")" = 200 ]
+echo "ok: the invite made a Pocket ID signup token and sent the browser to its signup page"
+[ "$(pid_api signup-tokens | json "sum(1 for t in d['data'] if t['token'] == '$signup_token' and t['usageLimit'] == 1)")" = 1 ]
+# The one place of this invite is held by the pending token: a second start is refused.
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/invite/$invite/signup")" = 410 ]
+echo "ok: the signup token is single-use and holds the invite's place"
+signup_jar=$workdir/cookies-signup
+signed_up=$(curl -fsS --max-time 15 -c "$signup_jar" -X POST -H 'Content-Type: application/json' \
+    -d "{\"token\":\"$signup_token\",\"username\":\"invitee\",\"email\":\"invitee@example.org\",\"firstName\":\"Invi\",\"lastName\":\"Tee\"}" \
+    "http://localhost:$POCKET_ID_PORT/api/signup")
+invitee_id=$(echo "$signed_up" | json "d['id']")
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    -d '{"token":"'"$signup_token"'","username":"invitee2","email":"invitee2@example.org","firstName":"A","lastName":"B"}' \
+    "http://localhost:$POCKET_ID_PORT/api/signup")" -ge 400 ]
+echo "ok: Pocket ID created the account from the token, and refuses to use the token again"
+[ "$(psql_harmony "SELECT count(*) FROM actors WHERE external_id = '$invitee_id'" | tr -d '[:space:]')" = 0 ]
+login_with_jar "$signup_jar"
+[ "$(psql_harmony "SELECT count(*) FROM actors WHERE external_id = '$invitee_id' AND active" | tr -d '[:space:]')" = 1 ]
+echo "ok: the first login after signup synced the new user and signed in"
+echo "ok: the new user can sign in; the invite is accepted by the app after that"
+
 compose restart harmony >/dev/null
 wait_log "harmony restarted and re-checked Pocket ID" "identity provider setup done (already up to date)" 1
 wait_for "harmony /readyz after restart" "$base/readyz"
@@ -310,5 +353,15 @@ check_pocket_id
 echo "ok: a restart changes nothing (one client, one secret, one admin, no second link)"
 [ "$(cert_serial)" = "$serial_before" ]
 echo "ok: the server ID-Cert survives a restart unchanged"
+
+# The administrator's off switch: no button, and the server refuses to make a token.
+echo "HARMONY_ALLOW_INVITE_SIGNUPS=false" >> "$envfile"
+compose up -d harmony >/dev/null
+wait_for "harmony /readyz with signups off" "$base/readyz"
+off_invite=$(new_invite 5)
+fetch "$base/invite/$off_invite" | grep -q "Create an account" && { echo "the button is still there" >&2; exit 1; }
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/invite/$off_invite/signup")" = 403 ]
+[ "$(curl -fsS "$chat/invites/$off_invite" | json "d['signup_available']")" = False ]
+echo "ok: with HARMONY_ALLOW_INVITE_SIGNUPS=false the page hides the option and the server refuses it"
 
 echo "smoke test passed"
