@@ -196,6 +196,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let me = engine.device();
         let token = tokens.token().await?;
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
+        gateway_config.token_provider = Some(super::auth::provider_of(&tokens));
         gateway_config.services = vec![super::SERVICE.to_owned()];
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();

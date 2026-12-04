@@ -15,18 +15,21 @@
 //! - [`LoopbackLogin`] (native only) adds RFC 8252's loopback redirect: it
 //!   listens on `127.0.0.1:<random port>` and finishes the login by itself.
 //! - [`SessionsClient`] lists and revokes sessions with an HSAT.
+//! - [`renew_cert`] renews the session's ID-Cert with the same key (§9.1).
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
 
 mod enroll;
 #[cfg(not(target_arch = "wasm32"))]
 mod loopback;
 mod pending;
+mod renew;
 mod sessions;
 
 pub use enroll::{Enrollment, enroll};
 #[cfg(not(target_arch = "wasm32"))]
 pub use loopback::LoopbackLogin;
 pub use pending::{LoginOutcome, PendingLogin};
+pub use renew::renew_cert;
 pub use sessions::SessionsClient;
 
 use std::fmt;

@@ -67,3 +67,15 @@ impl TokenSource for StaticTokenSource {
         Ok((self.key.clone(), self.cert.clone()))
     }
 }
+
+/// The gateway's view of a token source: before each connection it asks for the token again, so
+/// a renewed HSAT or an FSAT that was re-acquired is used by the reconnect.
+pub(crate) fn provider_of(
+    tokens: &std::sync::Arc<dyn TokenSource>,
+) -> crate::gateway::TokenProvider {
+    let tokens = std::sync::Arc::clone(tokens);
+    crate::gateway::TokenProvider::new(move || {
+        let tokens = std::sync::Arc::clone(&tokens);
+        Box::pin(async move { tokens.token().await.ok() })
+    })
+}

@@ -25,6 +25,7 @@ mod http;
 mod inner;
 mod message;
 mod model;
+mod renew;
 mod storage;
 
 pub use auth::{StaticTokenSource, TokenSource};
@@ -41,6 +42,7 @@ pub use model::{
     NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready, Role,
     Space,
 };
+pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
 pub use storage::Persist;
