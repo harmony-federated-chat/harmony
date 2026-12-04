@@ -848,6 +848,61 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(joined)
     }
 
+    /// Creates a personal invite link: whoever opens it can start a DM with this actor.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_dm_invite(&self, invite: &NewInvite) -> ChatResult<Invite> {
+        self.inner
+            .api
+            .typed(Method::POST, "/me/invites", &[], Some(&json_of(invite)?))
+            .await
+    }
+
+    /// This actor's personal invites that still work.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_dm_invites(&self) -> ChatResult<Vec<Invite>> {
+        let page: Paged<Invite> = self
+            .inner
+            .api
+            .typed(Method::GET, "/me/invites", &[], None)
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Uses a personal invite of `domain` (this actor's own server or another one): the host
+    /// checks and counts it, then the DM with the inviter is started through the usual DM flow
+    /// (§3.3), which also works across servers. Returns the DM.
+    ///
+    /// # Errors
+    ///
+    /// `INVITE_INVALID` (also when the inviter blocked this actor), or any API error.
+    pub async fn accept_dm_invite_on(&self, domain: &str, code: &str) -> ChatResult<Channel> {
+        let host = if domain == self.registry.home_domain {
+            self.inner.clone()
+        } else {
+            self.registry.host(domain).await?
+        };
+        let answer: Value = host
+            .api
+            .typed(
+                Method::POST,
+                &format!("/invites/{code}/accept"),
+                &[],
+                Some(&json!({})),
+            )
+            .await?;
+        let inviter = answer["inviter"]
+            .as_str()
+            .ok_or_else(|| ChatError::protocol("the invite names no inviter"))?
+            .to_owned();
+        self.start_dm(&inviter).await
+    }
+
     /// Revokes an invite.
     ///
     /// # Errors
