@@ -19,9 +19,13 @@ recovery-code = []
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }
-openmls = "0.9.2"
-openmls_rust_crypto = "0.6"
-openmls_traits = "0.6"
+openmls = { version = "0.10.0-rc.1", default-features = false }
+openmls_memory_storage = "0.7.0-rc.1"
+openmls_libcrux_crypto = { version = "0.5.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
+# The PQ suites are enabled through openmls_traits, not openmls: the openmls feature of the same name
+# lists openmls_sqlite_storage as a weak dependency, which makes the lockfile pull rusqlite and
+# clash with sqlx on `links = "sqlite3"`.
+openmls_traits = { version = "0.7.0-rc.1", features = ["draft-ietf-mls-pq-ciphersuites"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
@@ -35,9 +39,10 @@ rand_core = "0.6"
 
 # Randomness and time from the browser on wasm32 (openmls `js`, getrandom 0.2 for rand_core 0.6).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-openmls = { version = "0.9.2", features = ["js"] }
+openmls = { version = "0.10.0-rc.1", default-features = false, features = ["js"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 rand_chacha = "0.3"
+openmls_basic_credential = "0.7.0-rc.1"

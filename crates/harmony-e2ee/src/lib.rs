@@ -9,7 +9,7 @@
 //! and outputs are the plain serde types of [`wire`], which mirror the HTTP
 //! API (§5) and gateway payloads (§6).
 //!
-//! - MLS (RFC 9420) via `openmls` with the `RustCrypto` provider, profile §4.2.
+//! - MLS (RFC 9420) via `openmls` with the libcrux provider, profile §4.2.
 //!   Randomness comes from the provider; time from an injected [`Clock`].
 //! - Credentials bound to ID-Certs (§4.2.4), checked through an injected
 //!   [`CertResolver`].
@@ -48,7 +48,7 @@ pub use storage::{MemoryStore, Storage, StorageError};
 
 /// MLS ciphersuite of every group (§4.2.1).
 pub const CIPHERSUITE: openmls::prelude::Ciphersuite =
-    openmls::prelude::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    openmls::prelude::Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 /// Group context extension type `harmony_group` (§4.2.3).
 pub const GROUP_EXTENSION_TYPE: u16 = 0xF4A1;
 /// Credential type `harmony_idcert` (§4.2.4).

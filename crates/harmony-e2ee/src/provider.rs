@@ -1,24 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! The openmls provider: `RustCrypto` for crypto and randomness, plus the
+//! The openmls provider: libcrux for crypto and randomness, plus the
 //! engine's storage.
 
 use harmony_core::keys::SigningKey;
 use openmls::prelude::{OpenMlsProvider, SignatureScheme};
-use openmls_rust_crypto::RustCrypto;
+use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::signatures::{Signer, SignerError};
 
 use crate::storage::Storage;
 
 pub(crate) struct Provider<'a, S: Storage> {
-    pub crypto: &'a RustCrypto,
+    pub crypto: &'a CryptoProvider,
     pub storage: &'a S,
 }
 
 impl<S: Storage> OpenMlsProvider for Provider<'_, S> {
-    type CryptoProvider = RustCrypto;
-    type RandProvider = RustCrypto;
+    type CryptoProvider = CryptoProvider;
+    type RandProvider = CryptoProvider;
     type StorageProvider = S::Mls;
 
     fn storage(&self) -> &Self::StorageProvider {

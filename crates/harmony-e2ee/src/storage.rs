@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
-use openmls_rust_crypto::MemoryStorage;
+use openmls_memory_storage::MemoryStorage;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider};
 use serde::{Deserialize, Serialize};
 
