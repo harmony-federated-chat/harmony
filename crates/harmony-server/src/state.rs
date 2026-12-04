@@ -13,8 +13,9 @@ use crate::{
     federation::{Federation, Peers, TokenAuthenticator},
     gateway::{GatewayState, StaticServices},
     identity::{ActorCertRepo, CertChangeGreeter, ServerIdentity, SharedAuthorizer},
-    idp::pocket_id::{PocketSync, SyncPolicy},
+    idp::pocket_id::{PocketSignup, PocketSync, SyncPolicy},
     repo::{ActorRepo, GroupRepo, ServerMetaRepo},
+    signup::SignupIssuer,
 };
 
 /// State shared by all handlers. Cheap to clone.
@@ -38,6 +39,10 @@ pub struct AppState {
     /// The authenticator for HSATs and FSATs: what the gateway and the chat
     /// routes use.
     pub tokens: Arc<TokenAuthenticator>,
+    /// Makes signup tokens for invite links. `None` without a bundled identity provider.
+    pub signup: Option<Arc<dyn SignupIssuer>>,
+    /// Rate limits of the signup start.
+    pub signup_limits: Arc<crate::chat::RateLimiter>,
 }
 
 impl AppState {
@@ -57,6 +62,13 @@ impl AppState {
                 SyncPolicy::default(),
             )));
         }
+        let signup: Option<Arc<dyn SignupIssuer>> = config.pocket_id.as_ref().map(|pocket| {
+            Arc::new(PocketSignup::new(
+                &pocket.url,
+                &pocket.public_url,
+                pocket.api_key.expose(),
+            )) as Arc<dyn SignupIssuer>
+        });
         let auth = Arc::new(auth);
         let federation = Arc::new(Federation::new(&config.federation, pool.clone()));
         let tokens = Arc::new(TokenAuthenticator::new(
@@ -81,7 +93,16 @@ impl AppState {
             issuance: Arc::new(issuance),
             federation,
             tokens,
+            signup,
+            signup_limits: Arc::new(crate::chat::RateLimiter::default()),
         }
+    }
+
+    /// Replaces who makes signup tokens, for example with a fake in tests.
+    #[must_use]
+    pub fn with_signup_issuer(mut self, issuer: Arc<dyn SignupIssuer>) -> Self {
+        self.signup = Some(issuer);
+        self
     }
 
     /// Replaces how other servers are reached, for example with in-process

@@ -72,6 +72,27 @@ the address is printed in the terminal.
 
 If a session ends (revoked, expired), the app returns to the sign-in screen with a message.
 
+### Invite links and new people
+
+An invite link also works for people without an account. Open `http://localhost:8080/invite/<code>`
+in a browser: the page shows what the invite is for and, if the server allows it, a **Create an
+account** button. It sends you to Pocket ID's signup page (a single-use token that expires after
+15 minutes), where you choose a username and email and register a passkey. Then go back to the app
+and sign in; the invite is accepted by the first sign-in.
+
+In the desktop app you can do this while signed out: on the sign-in screen choose **Join with an
+invite**, paste the link, and then **Create an account** (opens the browser) and **Sign in and join**.
+
+The administrator switches this off with `HARMONY_ALLOW_INVITE_SIGNUPS=false` in `.env` (default
+`true`; also in `docs/configuration.md`). With it off the page has no account button, the server
+refuses the signup, and only people with an account can use invites. Pending signup tokens count
+against an invite's maximum number of uses until they expire.
+
+**Personal DM links.** In Settings, My account, **Invite to DM** makes a link that opens a DM with
+you (7 days by default, revocable in the same list). Pasting one under **+**, **Join with an
+invite** opens the chat; it also works across servers and for people who sign up through it.
+Someone you blocked cannot use it.
+
 ## 5. Two servers (federation)
 
 ```sh
@@ -159,7 +180,9 @@ chats there. After a restart of Bob's app the community is back on its own. Test
 
 ## Checking it automatically
 
-`make desktop-fed-smoke` does the same across two servers (foreign invite link, chat both ways,
+`make smoke` also drives the signup through an invite link against the real Pocket ID (it makes the
+signup token the invite page asks for, signs up with it, logs in and joins; the passkey step needs a
+browser and is skipped). `make desktop-fed-smoke` does the same across two servers (foreign invite link, chat both ways,
 restart). `make desktop-smoke` brings up a stack on spare ports (20000/20001), signs two users in without
 a browser (one-time access token plus `harmony-desktop --enrol`), and lets them chat through the
 app's backend. `make test-db` runs the same flows in-process.

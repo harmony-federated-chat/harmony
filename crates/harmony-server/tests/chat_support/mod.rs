@@ -79,8 +79,42 @@ macro_rules! world {
     };
 }
 
+/// A signup issuer that records its calls and hands out predictable links.
+#[derive(Default)]
+pub struct FakeSignup {
+    pub issued: std::sync::Mutex<Vec<std::time::Duration>>,
+    pub fail: std::sync::atomic::AtomicBool,
+}
+
+impl harmony_server::signup::SignupIssuer for FakeSignup {
+    fn issue(
+        &self,
+        ttl: std::time::Duration,
+    ) -> harmony_server::gateway::BoxFuture<
+        '_,
+        Result<harmony_server::signup::IssuedSignup, harmony_server::signup::SignupError>,
+    > {
+        let n = {
+            let mut issued = self.issued.lock().unwrap();
+            issued.push(ttl);
+            issued.len()
+        };
+        let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                return Err(harmony_server::signup::SignupError::Unavailable);
+            }
+            Ok(harmony_server::signup::IssuedSignup {
+                id: format!("token-{n}"),
+                url: format!("http://id.test/st/fake{n}"),
+            })
+        })
+    }
+}
+
 pub struct World {
     pub app: Router,
+    pub signup: Arc<FakeSignup>,
     pub events: Arc<RecordingEvents>,
     pub tokens: Arc<StaticTokens>,
     pub certs: Arc<StaticCerts>,
@@ -148,7 +182,7 @@ impl World {
             .unwrap();
         harmony_server::db::migrate(&pool).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config: Config = {
+        let mut config: Config = {
             let vars = [
                 ("HARMONY_DATABASE_URL", url.as_str()),
                 ("HARMONY_DOMAIN", "example.org"),
@@ -161,10 +195,12 @@ impl World {
             })
             .unwrap()
         };
-        let state = AppState::new(config, pool.clone());
-        let mut settings = state.config.chat.clone();
+        let mut settings = config.chat.clone();
         settings.storage_dir = dir.path().to_path_buf();
         adjust(&mut settings);
+        config.chat = settings.clone();
+        let signup = Arc::new(FakeSignup::default());
+        let state = AppState::new(config, pool.clone()).with_signup_issuer(signup.clone());
         let events = Arc::new(RecordingEvents::default());
         let tokens = Arc::new(StaticTokens::default());
         let certs = Arc::new(StaticCerts::default());
@@ -179,6 +215,7 @@ impl World {
         let app = harmony_server::router_with(state, vec![extension]);
         Some(Self {
             app,
+            signup,
             events,
             tokens,
             certs,
@@ -287,6 +324,35 @@ impl World {
         let (status, _, bytes) = self.raw(user, method, path, ct, bytes, &[]).await;
         let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, json)
+    }
+
+    /// A request outside the extension (the invite pages). `extra` are headers.
+    pub async fn root(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut request = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(path);
+        for (k, v) in extra {
+            request = request.header(*k, *v);
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
     }
 
     pub async fn get(&self, u: &User, path: &str) -> (StatusCode, Value) {

@@ -669,6 +669,43 @@ async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<String,
     ))
 }
 
+/// Makes single-use signup tokens at the bundled Pocket ID (`POST /api/signup-tokens`, admin API
+/// key), for signup through invite links. Pocket ID itself expires and counts the tokens.
+pub struct PocketSignup {
+    api: Api,
+    public_url: String,
+}
+
+impl PocketSignup {
+    /// Creates the issuer for the Pocket ID at `internal_url`; browsers reach it at
+    /// `public_url`.
+    #[must_use]
+    pub fn new(internal_url: &str, public_url: &str, api_key: &str) -> Self {
+        Self {
+            api: Api::with(internal_url, api_key),
+            public_url: public_url.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    /// Makes a token that works once and expires after `ttl`.
+    ///
+    /// # Errors
+    ///
+    /// If Pocket ID cannot be reached, refuses, or answers without a token.
+    pub async fn create_token(&self, ttl: Duration) -> Result<crate::signup::IssuedSignup, Error> {
+        let body = json!({ "ttl": format!("{}s", ttl.as_secs()), "usageLimit": 1 });
+        let made = self
+            .api
+            .need(Method::POST, "/api/signup-tokens", Some(&body))
+            .await?;
+        let token = string_field(&made, "token", "/api/signup-tokens")?;
+        Ok(crate::signup::IssuedSignup {
+            id: string_field(&made, "id", "/api/signup-tokens")?,
+            url: format!("{}/st/{token}", self.public_url),
+        })
+    }
+}
+
 /// How [`PocketSync`] paces itself.
 #[derive(Clone, Copy, Debug)]
 pub struct SyncPolicy {
