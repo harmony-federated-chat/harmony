@@ -289,6 +289,115 @@ async fn profile_spaces_and_images() {
 }
 
 #[tokio::test]
+async fn space_folders() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let community = |position: i64, folder: Option<&str>| {
+        let id = harmony_server::chat::ulid();
+        let key = format!("example.org/{id}");
+        let mut space = json!({
+            "key": key, "host": "example.org", "kind": "community", "id": id,
+            "position": position,
+        });
+        if let Some(f) = folder {
+            space["folder"] = json!(f);
+        }
+        (key, space)
+    };
+    let folder = |name: Option<&str>, color: Option<&str>| {
+        let id = harmony_server::chat::ulid();
+        let mut space = json!({
+            "key": format!("folder/{id}"), "host": "", "kind": "folder", "id": id, "position": 0,
+        });
+        if let Some(n) = name {
+            space["name"] = json!(n);
+        }
+        if let Some(c) = color {
+            space["color"] = json!(c);
+        }
+        space
+    };
+    let enc = |key: &str| format!("/me/spaces/{}", key.replace('/', "%2F"));
+
+    // A folder with a name and a colour, and a community in it.
+    let f = folder(Some("Games"), Some("#3366ff"));
+    let fid = f["id"].as_str().unwrap().to_owned();
+    let (status, body) = w
+        .put(&alice, &enc(f["key"].as_str().unwrap()), f.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            body["kind"].as_str(),
+            body["name"].as_str(),
+            body["color"].as_str()
+        ),
+        (Some("folder"), Some("Games"), Some("#3366ff"))
+    );
+    let (ckey, c) = community(1, Some(&fid));
+    let (status, body) = w.put(&alice, &enc(&ckey), c).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["folder"], fid);
+    let (_, list) = w.get(&alice, "/me/spaces").await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+
+    // Validation.
+    let bad = [
+        // a folder inside a folder
+        json!({ "key": format!("folder/{}", harmony_server::chat::ulid()), "host": "", "kind": "folder",
+                "id": harmony_server::chat::ulid(), "position": 0, "folder": fid }),
+        folder(None, Some("blue")),
+        folder(Some(&"n".repeat(33)), None),
+        // a community in a folder that does not exist
+        community(0, Some(&harmony_server::chat::ulid())).1,
+    ];
+    for mut space in bad {
+        // The key has to match the id for the checks above to be about the folder rules.
+        let id = space["id"].as_str().unwrap().to_owned();
+        space["key"] = json!(if space["kind"] == "folder" {
+            format!("folder/{id}")
+        } else {
+            format!("example.org/{id}")
+        });
+        let (status, body) = w
+            .put(&alice, &enc(space["key"].as_str().unwrap()), space)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // A name or colour on a community, and a community in somebody else's folder.
+    let (key, mut c) = community(0, None);
+    c["name"] = json!("x");
+    let (status, _) = w.put(&alice, &enc(&key), c).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (key, c) = community(0, Some(&fid));
+    let (status, _) = w.put(&bob, &enc(&key), c).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // At most 50 folders (the one above counts).
+    for _ in 0..49 {
+        let f = folder(None, None);
+        let (status, body) = w.put(&alice, &enc(f["key"].as_str().unwrap()), f).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let f = folder(None, None);
+    let (status, body) = w.put(&alice, &enc(f["key"].as_str().unwrap()), f).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "LIMIT_REACHED");
+
+    // Deleting a folder dissolves it: its communities go back to the top level.
+    let (status, _) = w.delete(&alice, &enc(&format!("folder/{fid}"))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = w.get(&alice, "/me/spaces").await;
+    let moved = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == ckey)
+        .unwrap();
+    assert!(moved["folder"].is_null(), "{moved}");
+}
+
+#[tokio::test]
 async fn vault_records_wrappers_and_limits() {
     let w = world!();
     let (alice, bob) = (w.user(), w.user());

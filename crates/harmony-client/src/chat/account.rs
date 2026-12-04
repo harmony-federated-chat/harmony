@@ -48,6 +48,19 @@ impl<S: ClientStorage> ChatClient<S> {
         self.api().get_bytes(&format!("/images/{id}")).await
     }
 
+    /// The bytes of a public image kept by the server that serves `scope` (a community, channel
+    /// or DM ID); the home server for anything else. Community icons of other servers live there.
+    ///
+    /// # Errors
+    ///
+    /// If the image does not exist.
+    pub async fn download_image_for(&self, scope: &str, id: &str) -> ChatResult<Vec<u8>> {
+        self.on_id(scope)
+            .api
+            .get_bytes(&format!("/images/{id}"))
+            .await
+    }
+
     /// Sets this actor's avatar to an uploaded image, or removes it (`None`).
     ///
     /// # Errors

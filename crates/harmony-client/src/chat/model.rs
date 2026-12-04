@@ -258,19 +258,28 @@ pub struct Profile {
 }
 
 /// A space-list entry (§5.2).
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Space {
     /// `<host>/<id>`.
     pub key: String,
     /// Host domain.
     pub host: String,
-    /// `community` or `dm`.
+    /// `community`, `dm` or `folder`.
     pub kind: String,
     /// ID.
     pub id: String,
-    /// Sort position.
+    /// Sort position: among the top-level entries, or inside the folder.
     #[serde(default)]
     pub position: i64,
+    /// A folder's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A folder's colour, `#rrggbb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The ID of the folder a community sits in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 /// A presence value (§2.10).

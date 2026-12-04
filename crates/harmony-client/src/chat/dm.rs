@@ -131,7 +131,7 @@ impl<S: ClientStorage> Registry<S> {
             host: host.host.clone(),
             kind: "dm".to_owned(),
             id: channel.id.clone(),
-            position: 0,
+            ..Space::default()
         };
         let key = space.key.replace('/', "%2F");
         let body = serde_json::to_value(&space).unwrap_or(Value::Null);
