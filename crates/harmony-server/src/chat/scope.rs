@@ -131,6 +131,8 @@ async fn candidates(
             "SELECT m.fid, m.session_id FROM chat_group_members m \
              JOIN chat_devices d ON d.fid = m.fid AND d.session_id = m.session_id \
              WHERE m.group_id = $1 AND NOT d.retired \
+               AND NOT EXISTS (SELECT 1 FROM chat_welcomes w WHERE w.group_id = m.group_id \
+                               AND w.fid = m.fid AND w.session_id = m.session_id) \
              ORDER BY d.keeper DESC, d.last_seen DESC",
         )
         .bind(group)

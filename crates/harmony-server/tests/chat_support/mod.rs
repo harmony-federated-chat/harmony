@@ -60,6 +60,7 @@ pub struct World {
     pub tokens: Arc<StaticTokens>,
     pub certs: Arc<StaticCerts>,
     pub pool: PgPool,
+    pub handle: harmony_server::chat::ChatHandle,
     pub dir: tempfile::TempDir,
 }
 
@@ -118,7 +119,7 @@ impl World {
             .with_events(events.clone())
             .with_certs(certs.clone())
             .with_settings(settings);
-        let extension = harmony_server::chat::extension(&state, services);
+        let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         let app = harmony_server::router_with(state, vec![extension]);
         Some(Self {
             app,
@@ -126,6 +127,7 @@ impl World {
             tokens,
             certs,
             pool,
+            handle,
             dir,
         })
     }

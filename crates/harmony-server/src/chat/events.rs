@@ -67,6 +67,11 @@ pub trait ChatEvents: Send + Sync + 'static {
         session: &'a str,
         event: &'a ChatEvent,
     ) -> BoxFuture<'a, bool>;
+
+    /// Closes the gateway connection of a device that was retired, so it hears no more events.
+    fn drop_session<'a>(&'a self, _fid: &'a str, _session: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Publishes through the gateway hub.
@@ -98,6 +103,20 @@ impl ChatEvents for GatewayChatEvents {
             self.0
                 .publish_to_session(&SessionKey::new(fid, session), event.envelope())
                 .await
+        })
+    }
+
+    fn drop_session<'a>(&'a self, fid: &'a str, session: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let (Ok(fid), Ok(session)) = (fid.parse::<Fid>(), session.parse::<SessionId>()) {
+                self.0
+                    .terminate_session(
+                        &SessionKey::new(fid, session),
+                        harmony_core::gateway::CloseCode::NotAuthenticated,
+                        "device retired",
+                    )
+                    .await;
+            }
         })
     }
 }

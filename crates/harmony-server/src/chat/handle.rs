@@ -58,6 +58,17 @@ impl ChatHandle {
         self.state.disconnect(fid, session).await
     }
 
+    /// Call when a device was retired (its session ended, or its certificate failed a re-check):
+    /// closes its connection and makes the host remove it from its groups right away. The
+    /// caller has marked it retired in `chat_devices`.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
+        self.state.device_retired(fid, session).await
+    }
+
     /// Handles a command (`op` 1) of the service channel: `focus` and `presence.set`. An
     /// error becomes a Command Error (§6.2) with the code of the error.
     ///
@@ -251,6 +262,20 @@ impl ServiceHooks for ChatHandle {
             let _ = self
                 .unsubscribe(&key.fid.to_string(), key.session.as_ref())
                 .await;
+        })
+    }
+
+    fn device_retired<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = self
+                .device_retired(&key.fid.to_string(), key.session.as_ref())
+                .await
+            {
+                tracing::warn!(
+                    code = err.code().as_str(),
+                    "reconciling a retired device failed"
+                );
+            }
         })
     }
 

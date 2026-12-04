@@ -46,6 +46,11 @@ pub async fn end_foreign_sessions(state: &AppState, sessions: &[ForeignSession])
         {
             tracing::warn!(error = %err, "could not retire a foreign device");
         }
+        if let Some(hooks) = state.gateway.hooks() {
+            hooks
+                .device_retired(&SessionKey::new(s.fid.clone(), s.session_id.clone()))
+                .await;
+        }
     }
 }
 
