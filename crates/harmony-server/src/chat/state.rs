@@ -18,6 +18,7 @@ use super::{
     error::{ChatError, ChatResult},
     events::{ChatEvent, ChatEvents, GatewayChatEvents},
     ids::now_ms,
+    mls_check::{MlsPolicy, Validator, new_validator},
     sensitive::{ChatSensitive, CoreSensitive},
 };
 use crate::{AppState, Config, config::ChatConfig, gateway::RejectAll};
@@ -30,6 +31,7 @@ pub struct ChatServices {
     pub(crate) events: Arc<dyn ChatEvents>,
     pub(crate) certs: Arc<dyn ChatCerts>,
     pub(crate) sensitive: Arc<dyn ChatSensitive>,
+    pub(crate) mls: MlsPolicy,
     pub(crate) settings: ChatConfig,
 }
 
@@ -42,6 +44,7 @@ impl ChatServices {
             events: Arc::new(GatewayChatEvents(state.gateway.hub().clone())),
             certs: Arc::new(UnverifiableCerts),
             sensitive: Arc::new(CoreSensitive::new(state)),
+            mls: MlsPolicy::Strict,
             settings: state.config.chat.clone(),
         }
     }
@@ -71,6 +74,13 @@ impl ChatServices {
     #[must_use]
     pub fn with_sensitive(mut self, sensitive: Arc<dyn ChatSensitive>) -> Self {
         self.sensitive = sensitive;
+        self
+    }
+
+    /// Replaces how strictly MLS objects are checked (default [`MlsPolicy::Strict`]).
+    #[must_use]
+    pub fn with_mls_policy(mut self, mls: MlsPolicy) -> Self {
+        self.mls = mls;
         self
     }
 
@@ -128,6 +138,7 @@ struct Inner {
     events: Arc<dyn ChatEvents>,
     certs: Arc<dyn ChatCerts>,
     sensitive: Arc<dyn ChatSensitive>,
+    validator: Option<Validator>,
     settings: ChatConfig,
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
@@ -156,6 +167,7 @@ impl ChatState {
                 events: services.events,
                 certs: services.certs,
                 sensitive: services.sensitive,
+                validator: (services.mls == MlsPolicy::Strict).then(new_validator),
                 settings: services.settings,
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
@@ -182,6 +194,11 @@ impl ChatState {
 
     pub(crate) fn certs(&self) -> &dyn ChatCerts {
         &*self.inner.certs
+    }
+
+    /// The MLS validator, unless the policy trusts the clients' claims.
+    pub(crate) fn validator(&self) -> Option<&Validator> {
+        self.inner.validator.as_ref()
     }
 
     pub(crate) fn sensitive(&self) -> &dyn ChatSensitive {

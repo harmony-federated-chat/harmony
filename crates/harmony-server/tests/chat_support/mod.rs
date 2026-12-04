@@ -25,7 +25,7 @@ use harmony_core::keys::SigningKey;
 use harmony_server::{
     AppState, ChatConfig, Config,
     chat::{
-        CertLookup, ChatServices, HeaderSensitive, RecordingEvents, StaticCerts,
+        CertLookup, ChatServices, HeaderSensitive, MlsPolicy, RecordingEvents, StaticCerts,
         envelope::{EnvelopeRequest, outer_tbs},
         perms,
         testing::StaticTokens,
@@ -159,6 +159,7 @@ impl World {
             .with_events(events.clone())
             .with_certs(certs.clone())
             .with_sensitive(Arc::new(HeaderSensitive))
+            .with_mls_policy(MlsPolicy::Trusting)
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         let app = harmony_server::router_with(state, vec![extension]);

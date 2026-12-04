@@ -16,6 +16,8 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", features = ["http2", "ws"] }
 harmony-core = { path = "../harmony-core" }
+# The host validates MLS key packages and commits with the same code the clients use (spec §4.4.4).
+harmony-e2ee = { path = "../harmony-e2ee" }
 base64 = "0.22"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "json"] }

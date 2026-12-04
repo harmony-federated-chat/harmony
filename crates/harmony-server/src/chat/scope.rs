@@ -316,7 +316,20 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     let desired = desired_devices(state, &group).await?;
     let current = roster(state, group_id).await?;
     let adds: Vec<&Device> = desired.difference(&current).collect();
-    let removes: Vec<&Device> = current.difference(&desired).collect();
+    // Devices whose credential a member reported and the host verified as invalid (spec §4.4.6).
+    let stale: BTreeSet<Device> = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT fid, session_id FROM chat_stale_leaves \
+         WHERE group_id = $1 AND fid IS NOT NULL AND session_id IS NOT NULL",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .filter(|d| current.contains(d))
+    .collect();
+    let mut removes: Vec<&Device> = current.difference(&desired).collect();
+    let extra: Vec<&Device> = stale.iter().filter(|d| !removes.contains(d)).collect();
+    removes.extend(extra);
     let rotate = adds.is_empty()
         && removes.is_empty()
         && now - group.last_commit_at > ROTATE_AFTER_MS
