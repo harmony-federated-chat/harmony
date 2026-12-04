@@ -400,7 +400,7 @@ mod tests {
 
     async fn validator(min_refetch: Duration) -> (IdTokenValidator, Jwks) {
         let (url, jwks) = serve(keys::jwks(&["key-a"])).await;
-        let cache = JwksCache::new(url, reqwest::Client::new(), min_refetch);
+        let cache = JwksCache::new(url, crate::tls::client(), min_refetch);
         (IdTokenValidator::new(ISS, CLIENT, cache), jwks)
     }
 
@@ -601,7 +601,7 @@ mod tests {
     async fn an_unreachable_jwks_is_an_error() {
         let cache = JwksCache::new(
             "http://127.0.0.1:1/jwks",
-            reqwest::Client::new(),
+            crate::tls::client(),
             Duration::ZERO,
         );
         let v = IdTokenValidator::new(ISS, CLIENT, cache);

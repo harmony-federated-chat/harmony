@@ -224,7 +224,9 @@ async fn discover(config: &crate::Config) -> Result<OidcEndpoints, String> {
         .oidc_discovery_url
         .as_deref()
         .ok_or("no OIDC discovery URL is configured")?;
-    let document: serde_json::Value = reqwest::get(url)
+    let document: serde_json::Value = crate::tls::client()
+        .get(url)
+        .send()
         .await
         .map_err(|err| err.without_url().to_string())?
         .json()

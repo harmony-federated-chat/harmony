@@ -20,7 +20,10 @@ base64 = "0.22"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "json"] }
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# TLS for outbound HTTPS (federation, OIDC): aws-lc-rs for the hybrid X25519MLKEM768 key exchange.
+# sqlx still uses ring for the database connection.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "time", "sync"] }
@@ -38,4 +41,5 @@ harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 harmony-client = { path = "../harmony-client" }
 tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 zstd = "0.13"

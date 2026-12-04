@@ -1205,12 +1205,12 @@ mod tests {
 
     #[test]
     fn commit_limit_fits_a_thousand_device_group_with_pq_keys() {
-        assert!(MAX_COMMIT_BYTES >= 2 * COMMIT_1000_DEVICES);
+        const { assert!(MAX_COMMIT_BYTES >= 2 * COMMIT_1000_DEVICES) };
     }
 
     #[test]
     fn commit_body_limit_counts_base64() {
         // The body is JSON with three base64url blobs, a third bigger than the bytes.
-        assert!(COMMIT_BODY_LIMIT >= MAX_COMMIT_BYTES.div_ceil(3) * 4);
+        const { assert!(COMMIT_BODY_LIMIT >= MAX_COMMIT_BYTES.div_ceil(3) * 4) };
     }
 }

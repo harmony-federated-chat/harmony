@@ -115,6 +115,7 @@ impl HttpPeers {
     /// A description of the problem if the CA file cannot be read or parsed,
     /// or the client cannot be built.
     pub fn new(config: &FederationConfig) -> Result<Self, String> {
+        crate::tls::install_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

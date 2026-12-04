@@ -31,6 +31,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config = Config::load().map_err(|err| err.to_string())?;
     harmony_server::telemetry::init(&config);
+    harmony_server::tls::install_crypto_provider();
     if let Err(err) = harmony_server::federation::HttpPeers::new(&config.federation) {
         return Err(format!("federation: {err}"));
     }

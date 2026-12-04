@@ -107,7 +107,7 @@ impl OidcClient {
     /// Creates the client.
     #[must_use]
     pub fn new(settings: IdpSettings) -> Self {
-        let http = reqwest::Client::new();
+        let http = crate::tls::client();
         let jwks = JwksCache::new(
             settings.endpoints.jwks.clone(),
             http.clone(),

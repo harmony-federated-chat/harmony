@@ -4,6 +4,9 @@
 //! Every group uses the hybrid post-quantum suite (profile §4.2.1); engines
 //! reject key packages and Welcomes of any other suite.
 
+// Devices are named a, b like in the spec's examples.
+#![allow(clippy::many_single_char_names)]
+
 mod common;
 
 use common::{Ev, World};

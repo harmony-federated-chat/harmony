@@ -90,13 +90,13 @@ mod native {
     /// a private certificate authority.
     #[derive(Clone)]
     pub struct RootedConnector {
-        config: Option<std::sync::Arc<rustls::ClientConfig>>,
+        config: std::sync::Arc<rustls::ClientConfig>,
     }
 
     impl std::fmt::Debug for RootedConnector {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("RootedConnector")
-                .field("extra_roots", &self.config.is_some())
+                .field("kx_groups", &"X25519MLKEM768 first")
                 .finish()
         }
     }
@@ -108,30 +108,30 @@ mod native {
         ///
         /// A description of the problem if the file cannot be read or holds no certificate.
         pub fn new(ca_file: Option<&std::path::Path>) -> Result<Self, String> {
-            let Some(path) = ca_file else {
-                return Ok(Self { config: None });
-            };
-            let pem =
-                std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let certs = pem_certificates(&String::from_utf8_lossy(&pem));
-            if certs.is_empty() {
-                return Err(format!("{} holds no certificate", path.display()));
-            }
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            for der in certs {
-                roots
-                    .add(rustls::pki_types::CertificateDer::from(der))
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(path) = ca_file {
+                let pem = std::fs::read(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let certs = pem_certificates(&String::from_utf8_lossy(&pem));
+                if certs.is_empty() {
+                    return Err(format!("{} holds no certificate", path.display()));
+                }
+                for der in certs {
+                    roots
+                        .add(rustls::pki_types::CertificateDer::from(der))
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
             }
-            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            // aws-lc-rs offers X25519MLKEM768 first (see `crate::tls`).
+            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| e.to_string())?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             Ok(Self {
-                config: Some(std::sync::Arc::new(config)),
+                config: std::sync::Arc::new(config),
             })
         }
 
@@ -155,10 +155,7 @@ mod native {
             url: &'a str,
         ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
             Box::pin(async move {
-                let tls = self
-                    .config
-                    .clone()
-                    .map(tokio_tungstenite::Connector::Rustls);
+                let tls = Some(tokio_tungstenite::Connector::Rustls(self.config.clone()));
                 let (socket, _) =
                     tokio_tungstenite::connect_async_tls_with_config(url, None, false, tls)
                         .await
@@ -185,6 +182,7 @@ mod native {
             url: &'a str,
         ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
             Box::pin(async move {
+                crate::tls::install_crypto_provider();
                 let (socket, _) = tokio_tungstenite::connect_async(url)
                     .await
                     .map_err(|e| TransportError(e.to_string()))?;

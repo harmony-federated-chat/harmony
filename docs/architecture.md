@@ -35,6 +35,38 @@ which servers' actors take part (`federation::policy`). See
 [configuration.md](configuration.md) and
 [federation-testing.md](federation-testing.md).
 
+## Cryptography
+
+Harmony defends against "harvest now, decrypt later": recorded traffic and state
+that a future quantum computer could read. Key agreement is hybrid
+post-quantum everywhere; signatures are not yet.
+
+| Where | Algorithm | Post-quantum safe? |
+|---|---|---|
+| Chat group key agreement (MLS, `harmony-e2ee`) | `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, codepoint `0x004F` (provisional, draft-ietf-mls-pq-ciphersuites), openmls 0.10 with libcrux | Yes: ML-KEM-768 + X25519 hybrid KEM |
+| MLS message protection | AES-128-GCM | Adequate (see notes) |
+| Envelope, attachment, history-key and vault encryption | XChaCha20-Poly1305 with 256-bit keys, HKDF-SHA-256 | Yes |
+| TLS, native clients and server-to-server (rustls with aws-lc-rs) | `X25519MLKEM768` preferred, X25519 as fallback | Yes when the peer offers it |
+| TLS, browsers and the Caddy proxy of the federation stack | `X25519MLKEM768` negotiated by the browser and Go's TLS stack | Yes |
+| Identity: ID-Certs, actor and server keys, HSAT/FSAT, message signatures | Ed25519 (polyproto core) | No, deferred |
+| MLS leaf and commit signatures | Ed25519 | No, deferred |
+| Database connection (sqlx, rustls with ring) | classical TLS inside the compose network | No |
+
+Notes:
+
+- AES-128-GCM only protects MLS handshake traffic and small key shares; bulk content uses
+  the 256-bit XChaCha20-Poly1305 layer. A quantum computer halves the effective key
+  length of a symmetric cipher (Grover), so 256-bit keys keep 128 bits.
+- Ed25519 is not post-quantum safe, but signatures only matter while they are checked.
+  A recorded session cannot be forged retroactively, so harvest-now-decrypt-later
+  threatens confidentiality, not authenticity. ML-DSA signatures wait for a
+  polyproto signature algorithm (the ID-Certs are Ed25519 by the protocol).
+- The MLS codepoint is provisional. When IANA assigns final values, it changes in a new
+  profile version.
+- Native TLS installs the aws-lc-rs provider once per process (`harmony_client::tls`,
+  `harmony_server::tls`); `reqwest` is built without a provider of its own, so a client
+  made before installation fails loudly instead of using a classical-only default.
+
 ## Deployment model
 
 A deployment is one server container image (the server binary plus the web

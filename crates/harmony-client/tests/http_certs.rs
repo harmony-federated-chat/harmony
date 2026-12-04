@@ -149,7 +149,8 @@ async fn certificates_are_fetched_verified_and_cached() {
         hits: AtomicUsize::new(0),
     })
     .await;
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, &url);
     let (fid, session) = ("ada@example.org".parse().unwrap(), "s1".parse().unwrap());
     assert!(matches!(
         resolver.session_certs(&fid, &session),
@@ -181,7 +182,8 @@ async fn a_forged_cache_signature_is_rejected() {
         hits: AtomicUsize::new(0),
     })
     .await;
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, &url);
     let (fid, session) = ("ada@example.org".parse().unwrap(), "s1".parse().unwrap());
     assert!(matches!(
         settled(&resolver, &fid, &session).await,
@@ -200,7 +202,8 @@ async fn a_certificate_not_issued_by_the_home_server_is_rejected() {
         hits: AtomicUsize::new(0),
     })
     .await;
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, &url);
     let (fid, session) = ("ada@example.org".parse().unwrap(), "s1".parse().unwrap());
     assert!(matches!(
         settled(&resolver, &fid, &session).await,
@@ -219,7 +222,8 @@ async fn other_sessions_are_not_found_and_invalidated_ones_are_revoked() {
         hits: AtomicUsize::new(0),
     })
     .await;
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, &url);
     let fid: Fid = "ada@example.org".parse().unwrap();
     let other: SessionId = "s2".parse().unwrap();
     assert!(matches!(
@@ -235,8 +239,8 @@ async fn other_sessions_are_not_found_and_invalidated_ones_are_revoked() {
 
 #[tokio::test]
 async fn an_unreachable_server_stays_open_not_unknown() {
-    let resolver =
-        HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, "http://127.0.0.1:1");
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, "http://127.0.0.1:1");
     let (fid, session): (Fid, SessionId) =
         ("ada@example.org".parse().unwrap(), "s1".parse().unwrap());
     assert!(matches!(
