@@ -119,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   single-use Pocket ID signup token (`HARMONY_ALLOW_INVITE_SIGNUPS=false` turns it off). Personal DM
   invite links (expiry, max uses, revoke) work across servers and for people without an account.
   Desktop: "Join with an invite" works signed out; "Invite to DM" in Settings → Account.
+- Desktop: drag communities out of a folder onto the rail, or between folders.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
