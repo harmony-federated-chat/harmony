@@ -34,11 +34,11 @@ use crate::{
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     gateway::SessionKey,
-    repo::sessions::SessionRepo,
     identity::{
         CacheInfoJson, IssuanceDecision, SensitiveActionRequest, ServerIdentity, StoredCert,
         now_secs,
     },
+    repo::sessions::SessionRepo,
 };
 
 pub fn register(capabilities: &mut Capabilities) {

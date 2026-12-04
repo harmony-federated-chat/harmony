@@ -22,7 +22,7 @@ use crate::login::{Hsat, LoginError, renew_cert};
 #[derive(Debug)]
 pub enum RenewEvent {
     /// The session has a new certificate; store it and tell the encryption engine.
-    Renewed(IdCert),
+    Renewed(Box<IdCert>),
     /// A renewal failed for a reason that may pass (the network, a busy server). It is tried
     /// again.
     Failed(String),
@@ -161,7 +161,7 @@ impl RenewingTokenSource {
                 continue;
             }
             match self.renew_if_due().await {
-                Ok(Some(cert)) => on_event(RenewEvent::Renewed(cert)).await,
+                Ok(Some(cert)) => on_event(RenewEvent::Renewed(Box::new(cert))).await,
                 Ok(None) => {}
                 Err(LoginError::Server {
                     status: 401 | 403, ..

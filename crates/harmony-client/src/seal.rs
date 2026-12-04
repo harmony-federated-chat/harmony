@@ -72,6 +72,10 @@ pub fn is_sealed(data: &[u8]) -> bool {
 }
 
 /// Encrypts `plaintext` for the file called `context`.
+///
+/// # Panics
+///
+/// Never in practice: ChaCha20-Poly1305 encrypts any message that fits in memory.
 #[must_use]
 pub fn seal(key: &SealKey, context: &str, plaintext: &[u8]) -> Vec<u8> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key.0));

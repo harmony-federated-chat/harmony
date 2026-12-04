@@ -204,7 +204,7 @@ async fn the_background_task_keeps_renewing_across_many_lifetimes() {
         .unwrap()
         .iter()
         .filter_map(|e| match e {
-            RenewEvent::Renewed(c) => Some(c.clone()),
+            RenewEvent::Renewed(c) => Some((**c).clone()),
             _ => None,
         })
         .collect();

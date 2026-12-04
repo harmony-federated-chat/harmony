@@ -214,13 +214,29 @@ async fn a_renewed_cert_keeps_the_session_alive_past_the_first_expiry() {
     );
     assert!(repo.authenticate(&token).await.unwrap().is_some());
     // Renewal: another serial, a later end. Never earlier, and only for this actor's session.
-    assert!(repo.extend_id_cert(&fid, "s1", 8, 4_000_000_000).await.unwrap());
-    assert!(!repo.extend_id_cert("other@example.org", "s1", 9, 4_000_000_000).await.unwrap());
+    assert!(
+        repo.extend_id_cert(&fid, "s1", 8, 4_000_000_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .extend_id_cert("other@example.org", "s1", 9, 4_000_000_000)
+            .await
+            .unwrap()
+    );
     assert!(repo.extend_id_cert(&fid, "s1", 9, 1000).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    let session = repo.authenticate(&token).await.unwrap().expect("still valid");
+    let session = repo
+        .authenticate(&token)
+        .await
+        .unwrap()
+        .expect("still valid");
     assert_eq!(session.session_id.as_deref(), Some("s1"));
-    assert_eq!(repo.list(&fid, id).await.unwrap()[0].id_cert_serial, Some(9));
+    assert_eq!(
+        repo.list(&fid, id).await.unwrap()[0].id_cert_serial,
+        Some(9)
+    );
 }
 
 #[tokio::test]
