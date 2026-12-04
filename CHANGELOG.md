@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   second column with summed badges), synced across devices via the provider's space list (chat
   spec §5.2 `folder` spaces). Community icons and avatars are drawn (cached, letters as fallback) and
   update live; new `profile.update` gateway event.
+- Invite links can create an account: `/invite/<code>` offers "Create an account" through a
+  single-use Pocket ID signup token (`HARMONY_ALLOW_INVITE_SIGNUPS=false` turns it off). Personal DM
+  invite links (expiry, max uses, revoke) work across servers and for people without an account.
+  Desktop: "Join with an invite" works signed out; "Invite to DM" in Settings → Account.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
