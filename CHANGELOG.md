@@ -84,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   X.509 alternative-key extensions, so Ed25519-only polyproto peers can still read them. The MLS
   credential references the certificate by serial. Commit body limit 32 MiB; peer certificate
   responses 1 MiB. Existing Ed25519-only server and device keys are refused (no migration).
+- `harmony_core::keys::verify_ed25519_only` for reading foreign Ed25519-only polyproto peers;
+  `interop/polyproto-rs` test crate and `make interop` (29 tests against polyproto-rs 0.22.0-alpha.3).
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
