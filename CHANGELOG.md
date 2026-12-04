@@ -95,6 +95,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   re-encoded to WebP (at most 1024 px, metadata stripped); SCIM deactivation or deletion ends the
   actor's sessions at once and retires their chat devices, and known inactive logins are denied
   without the sync wait.
+- Desktop: the profile (session, keys) is encrypted with a key from the system keychain (Secret
+  Service); plaintext profiles migrate automatically, with a plaintext 0600 fallback and a warning.
+- Client: session ID-Certs renew automatically and the gateway reconnects with the current token.
+- Sensitive actions (core §6.6.2): server route `auth/step-up` and a browser-based client flow; the
+  desktop confirms signing out other devices and deleting the key backup.
+- SDK and desktop: key backup with an optional recovery code (one-time nudge after 7 days), message
+  reports, avatar and community icon upload.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -104,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Renewing an ID-Cert extends the session; before, sessions ended at the first cert's expiry.
 - Flaky `chat_mls` tests caused by sweeps over the shared test database.
 - Desktop: sending a message no longer scrolls the timeline to the top; choosing Offline sends
   `invisible`.
