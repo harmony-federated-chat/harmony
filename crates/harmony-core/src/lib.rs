@@ -15,6 +15,7 @@ pub mod keys;
 pub mod message;
 pub mod namespace;
 pub mod pkce;
+pub mod services;
 pub mod session_id;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
