@@ -37,6 +37,31 @@ use tower::ServiceExt;
 
 pub const BASE: &str = "/.p2/harmony-chat/v0";
 
+/// Worlds share one database, and `ChatHandle::sweep` works on every group in it: it voids
+/// leases, re-leases other worlds' groups into its own event sink and deletes old welcomes.
+/// A test that sweeps therefore runs alone (`world_exclusive!`); every other world holds a
+/// shared guard for as long as it lives. Without this, tests such as
+/// `commits_are_ordered_leased_and_deliver_welcomes` failed now and then when a sweep from
+/// another test ran in the middle of them.
+static SWEEP_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[allow(dead_code)]
+enum Guard {
+    Shared(tokio::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(tokio::sync::RwLockWriteGuard<'static, ()>),
+}
+
+/// Like `world!`, for tests that run `ChatHandle::sweep`.
+#[macro_export]
+macro_rules! world_exclusive {
+    () => {
+        match $crate::chat_support::World::exclusive().await {
+            Some(w) => w,
+            None => return,
+        }
+    };
+}
+
 /// Skips the test (returns) when no database is configured.
 #[macro_export]
 macro_rules! world {
@@ -62,6 +87,7 @@ pub struct World {
     pub pool: PgPool,
     pub handle: harmony_server::chat::ChatHandle,
     pub dir: tempfile::TempDir,
+    _guard: Guard,
 }
 
 #[derive(Clone)]
@@ -85,6 +111,20 @@ impl World {
     }
 
     pub async fn with(adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
+        Self::build(false, adjust).await
+    }
+
+    /// A world that no other world of this test binary overlaps with.
+    pub async fn exclusive() -> Option<Self> {
+        Self::build(true, |_| {}).await
+    }
+
+    async fn build(exclusive: bool, adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
+        let guard = if exclusive {
+            Guard::Exclusive(SWEEP_LOCK.write().await)
+        } else {
+            Guard::Shared(SWEEP_LOCK.read().await)
+        };
         let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
             eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
             return None;
@@ -129,6 +169,7 @@ impl World {
             pool,
             handle,
             dir,
+            _guard: guard,
         })
     }
 

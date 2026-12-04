@@ -512,7 +512,7 @@ async fn application_messages_and_history_requests() {
 
 #[tokio::test]
 async fn expired_group_leases_are_reissued_by_the_sweep() {
-    let w = world!();
+    let w = world_exclusive!();
     let alice = w.user();
     w.community(&alice, "Club").await;
     let first = w.group_lease(&alice).unwrap();
@@ -546,7 +546,7 @@ async fn expired_group_leases_are_reissued_by_the_sweep() {
 
 #[tokio::test]
 async fn the_sweeper_task_reissues_expired_leases_on_its_own() {
-    let w = world!();
+    let w = world_exclusive!();
     let alice = w.user();
     w.community(&alice, "Club").await;
     let first = w.group_lease(&alice).unwrap();
@@ -692,11 +692,12 @@ async fn reconcile_leases_go_to_devices_that_joined_not_to_ones_with_a_pending_w
     // The newer device was added but never processed its welcome; it was seen last.
     sqlx::query(
         "INSERT INTO chat_welcomes (id, group_id, epoch, fid, session_id, welcome, created_at) \
-         VALUES ('w1', $1, 1, $2, $3, 'x', 1)",
+         VALUES ($4, $1, 1, $2, $3, 'x', 1)",
     )
     .bind(&gid)
     .bind(&newer.fid)
     .bind(&newer.session)
+    .bind(format!("w-{}", newer.session))
     .execute(&w.pool)
     .await
     .unwrap();
