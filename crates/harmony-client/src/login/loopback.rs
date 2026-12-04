@@ -15,7 +15,7 @@ use tokio::{
 use super::{LoginError, LoginOutcome, PendingLogin};
 
 /// The path the server accepts for loopback redirects.
-const CALLBACK_PATH: &str = "/callback";
+pub(super) const CALLBACK_PATH: &str = "/callback";
 const MAX_REQUEST: usize = 16 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -120,7 +120,7 @@ impl LoopbackLogin {
 }
 
 /// Reads the request line of a `GET` and returns its target.
-async fn read_target(stream: &mut TcpStream) -> Option<String> {
+pub(super) async fn read_target(stream: &mut TcpStream) -> Option<String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     let read = async {
@@ -141,7 +141,7 @@ async fn read_target(stream: &mut TcpStream) -> Option<String> {
     (parts.next()? == "GET").then(|| parts.next().map(str::to_owned))?
 }
 
-async fn respond(stream: &mut TcpStream, status: &str, text: &str) {
+pub(super) async fn respond(stream: &mut TcpStream, status: &str, text: &str) {
     let body = format!("<!doctype html><meta charset=utf-8><title>Harmony</title><p>{text}</p>");
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\

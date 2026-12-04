@@ -3,6 +3,8 @@
 
 use harmony_core::auth::{LOGOUT_PATH, RevokedCount, SESSIONS_PATH, SessionList, SessionRecord};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::stepup::{StepUpPrompt, ensure_success, run_sensitive};
 use super::{Hsat, LoginError, base, check};
 
 /// Session calls of a logged-in client (core §6.4.1).
@@ -74,6 +76,34 @@ impl SessionsClient {
             .await
             .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
         Ok(count.revoked)
+    }
+
+    /// Signs out every other session. The server may treat this as a sensitive action
+    /// (core §6.6): then the user confirms at the identity provider first, through `prompt`.
+    /// Returns how many sessions were revoked.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm, the server refuses or is unreachable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn revoke_others(&self, prompt: &StepUpPrompt) -> Result<usize, LoginError> {
+        let url = format!("{}{SESSIONS_PATH}?keep_current=true", self.base);
+        let (status, body) = run_sensitive(&self.http, &self.base, &self.hsat, prompt, |proof| {
+            let mut request = self.auth(self.http.delete(&url));
+            if let Some(proof) = proof {
+                request = request.header(harmony_core::auth::SENSITIVE_SOLUTION_HEADER, proof);
+            }
+            async move {
+                let response = request.send().await?;
+                let status = response.status().as_u16();
+                Ok((status, response.bytes().await?.to_vec()))
+            }
+        })
+        .await?;
+        ensure_success(status, &body)?;
+        serde_json::from_slice::<RevokedCount>(&body)
+            .map(|c| c.revoked)
+            .map_err(|e| LoginError::Protocol(e.to_string()))
     }
 
     /// Logs out: revokes the calling session.

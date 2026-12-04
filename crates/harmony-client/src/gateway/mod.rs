@@ -20,11 +20,39 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use harmony_core::gateway::ServerPayload;
+use std::fmt;
 use tokio::sync::mpsc;
 
 pub use transport::{Connection, Connector, Frame, TransportError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{RootedConnector, TungsteniteConnection, TungsteniteConnector};
+
+/// Supplies the token for each new connection, so a reconnect after the token was renewed
+/// (an FSAT that expired, a rotated HSAT) uses the current one. Returns `None` if no token is
+/// available at the moment; the last known one is then used.
+#[derive(Clone)]
+pub struct TokenProvider(
+    std::sync::Arc<dyn Fn() -> transport::BoxFuture<'static, Option<String>> + Send + Sync>,
+);
+
+impl TokenProvider {
+    /// A provider from an async function.
+    pub fn new(
+        f: impl Fn() -> transport::BoxFuture<'static, Option<String>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub(crate) async fn get(&self) -> Option<String> {
+        (self.0)().await
+    }
+}
+
+impl fmt::Debug for TokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenProvider(..)")
+    }
+}
 
 /// Settings of a [`GatewayClient`].
 #[derive(Debug, Clone)]
@@ -33,6 +61,9 @@ pub struct GatewayClientConfig {
     pub url: String,
     /// The session token (core §6.4).
     pub token: String,
+    /// Asked for the token before every connection attempt, if set; `token` is then only the
+    /// first one and the fallback.
+    pub token_provider: Option<TokenProvider>,
     /// Service channels to subscribe to after every fresh identification.
     pub services: Vec<String>,
     /// First reconnect delay; it doubles with every failed attempt.
@@ -50,6 +81,7 @@ impl GatewayClientConfig {
         Self {
             url: url.into(),
             token: token.into(),
+            token_provider: None,
             services: Vec::new(),
             backoff_initial: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),

@@ -227,6 +227,7 @@ impl<S: ClientStorage> Registry<S> {
             super::client::gateway_url(&server_url),
             tokens.token().await?,
         );
+        config.token_provider = Some(super::auth::provider_of(&tokens));
         config.services = vec![super::SERVICE.to_owned()];
         let (gateway, events) = GatewayClient::connect_native(config);
         let inner = Arc::new(Inner::new(

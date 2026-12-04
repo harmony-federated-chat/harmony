@@ -37,6 +37,10 @@ use crate::{
 const AUTHORIZE: &str = "/auth/authorize";
 const TOKEN: &str = "/auth/token";
 const LOGOUT: &str = "/auth/logout";
+const STEP_UP: &str = "/auth/step-up";
+/// Marks a login attempt that is a step-up (core §6.6.2): in `code_challenge`, followed by the
+/// session's record ID. A login's own challenge never contains a colon.
+const STEP_UP_MARK: &str = "step-up:";
 const SESSIONS: &str = "/sessions";
 const MAX_CLIENT_STATE: usize = 512;
 /// How long a logout token ID is remembered against replay.
@@ -50,6 +54,7 @@ pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_endpoint(Endpoint::post(full(TOKEN)));
     capabilities.register_endpoint(Endpoint::post(OIDC_BACKCHANNEL_LOGOUT_PATH));
     capabilities.register_endpoint(Endpoint::post(full(LOGOUT)));
+    capabilities.register_endpoint(Endpoint::post(full(STEP_UP)));
     capabilities.register_endpoint(Endpoint::get(full(SESSIONS)));
     capabilities.register_endpoint(Endpoint::new(&axum::http::Method::DELETE, full(SESSIONS)));
     capabilities.register_endpoint(Endpoint::new(
@@ -74,6 +79,7 @@ pub fn routes() -> Router<AppState> {
             post(backchannel_logout),
         )
         .route(LOGOUT, post(logout))
+        .route(STEP_UP, post(step_up))
         .route(SESSIONS, get(list_sessions).delete(revoke_all))
         .route("/sessions/{id}", delete(revoke_one))
 }
@@ -184,8 +190,76 @@ async fn authorize(
         state: &idp_state,
         nonce: &nonce,
         code_challenge: &pkce::challenge_s256(&verifier),
+        fresh_login: false,
     });
     Ok(no_store(Redirect::to(&url).into_response()))
+}
+
+#[derive(Deserialize)]
+struct StepUpBody {
+    nonce: String,
+    redirect_uri: String,
+    state: Option<String>,
+}
+
+/// The client leg of a sensitive action (core §6.6.2). The client cannot talk to the `IdP`
+/// itself: the server is the `IdP`'s confidential client and the only party whose callback the
+/// `IdP` knows. So the client hands over the challenge nonce and its redirect URI, the server
+/// answers with the `IdP` URL (`prompt=login`, `max_age=0`, that nonce), and after the browser
+/// came back the callback redirects the client with the validated ID token, which the client
+/// presents in `X-P2-Sensitive-Solution`. Requires the HSAT the challenge was issued to.
+async fn step_up(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Json(body): Json<StepUpBody>,
+) -> Result<Response, ApiError> {
+    let mut errors = Vec::new();
+    if !harmony_core::auth::SensitiveChallenge::nonce_is_valid(&body.nonce) {
+        errors.push(FieldError::new("nonce", "not a challenge nonce"));
+    }
+    if redirect::validate(&body.redirect_uri, &state.config.public_url).is_err() {
+        errors.push(FieldError::new(
+            "redirect_uri",
+            "must be this server's web client callback or http://127.0.0.1:<port>/callback",
+        ));
+    }
+    if body
+        .state
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_CLIENT_STATE)
+    {
+        errors.push(FieldError::new("state", "too long"));
+    }
+    if !errors.is_empty() {
+        return Err(ApiError::validation(errors));
+    }
+    let oidc = state.auth.oidc(&state.config, &state.pool).await?;
+    let idp_state = random_string(32);
+    let verifier = pkce::verifier_from_random(&random_bytes());
+    SessionRepo::new(state.pool.clone())
+        .create_login_attempt(
+            &hash_secret(&idp_state),
+            &LoginAttempt {
+                nonce: body.nonce.clone(),
+                idp_code_verifier: verifier.clone(),
+                redirect_uri: body.redirect_uri,
+                client_state: body.state,
+                code_challenge: format!("{STEP_UP_MARK}{}", session.id),
+                client_hint: None,
+            },
+            LOGIN_TTL_SECS,
+        )
+        .await?;
+    let url = oidc.authorization_url(&AuthorizationRequest {
+        redirect_uri: &callback_url(&state),
+        state: &idp_state,
+        nonce: &body.nonce,
+        code_challenge: &pkce::challenge_s256(&verifier),
+        fresh_login: true,
+    });
+    Ok(no_store(
+        Json(serde_json::json!({ "authorize_url": url })).into_response(),
+    ))
 }
 
 fn random_bytes() -> [u8; 32] {
@@ -267,6 +341,13 @@ async fn callback(
         }
     };
 
+    if attempt.code_challenge.starts_with(STEP_UP_MARK) {
+        // A step-up proves a fresh login of an identity the session already has; the
+        // session check happens when the proof is presented.
+        let mut pairs = vec![("id_token", login.id_token.as_str())];
+        pairs.extend(client_state.map(|s| ("state", s)));
+        return Ok(to_client(&attempt.redirect_uri, &pairs));
+    }
     let Some(actors) = state.auth.actors() else {
         tracing::error!("no actor lookup is installed, login is impossible");
         return Ok(deny("temporarily_unavailable"));

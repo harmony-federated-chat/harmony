@@ -118,8 +118,13 @@ chats there. After a restart of Bob's app the community is back on its own. Test
   orders the group's changes; members cannot yet veto them.
 - **A malicious home server can mint sessions for its accounts.** That is inherent to the
   protocol: the home server issues the ID-Certs.
-- **The key store is plaintext on disk** (mode 0600) in the profile directory. There is no OS
-  keychain support yet; use full-disk encryption.
+- **The key store is encrypted only when a system keychain is available.** The session and the
+  encryption keys in the profile directory are encrypted with a key held in the Secret Service
+  (KWallet, GNOME Keyring); an older plaintext profile is migrated on its first start. Without a
+  Secret Service (a container, a headless box) or with `HARMONY_KEYCHAIN=off`, the files stay
+  plaintext (mode 0600) and the app prints a warning. There is no passphrase fallback. If the
+  keychain is locked or lost after a profile was encrypted, the app cannot read it and asks for a
+  new sign-in.
 - **The web client is still on mock data.** Only the desktop app is real.
 - **Voice and video are not built.**
 - Files from other people are saved to the Downloads folder (there is no file dialog yet), and
@@ -133,7 +138,24 @@ chats there. After a restart of Bob's app the community is back on its own. Test
   member. The app lists the channel again after every reconnect and, after joining, three and
   eight seconds later, so it appears within about ten seconds (and may first show as "waiting for
   the keys").
-- The HSAT and ID-Cert are not renewed automatically. When the session ends, sign in again.
+- The session's ID-Cert is renewed in the background at half its lifetime (default 30 days) with
+  the same key, and the gateway reconnects with the current token, so a running app needs no
+  sign-in. An HSAT has no lifetime of its own: it works while the session's latest certificate is
+  valid. If the app stays closed longer than one certificate lifetime, or the session was revoked,
+  the next start asks for a new sign-in.
+- Sensitive actions (signing out other devices, deleting the key backup) open the browser for a
+  fresh login at the identity provider and then repeat the request. Without a browser on the
+  machine the action cannot be confirmed.
+- The key backup is opt-in: a recovery code is made under Settings, Security (nothing at sign-up),
+  and a one-time reminder appears after 7 days for a single-device account. The passkey (PRF)
+  wrapper exists in the SDK (`vault_add_passkey`) but the desktop has no passkey step yet. The
+  desktop uploads keys to the backup when the code is made, not periodically, and has no screen
+  to restore from a recovery code on a new device (the SDK has
+  `vault_restore_with_recovery_code`).
+- Avatars and community icons are chosen by typing a path or dropping a file (no file dialog).
+  They are not drawn in the timeline or member list yet. The server re-encodes them to WebP.
+- Reports can be made from the message menu; moderators can list and resolve them through the SDK,
+  but the desktop has no moderator screen yet.
 
 ## Checking it automatically
 

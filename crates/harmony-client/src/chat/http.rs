@@ -11,6 +11,10 @@ use serde_json::Value;
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::login::{Hsat, LoginError, StepUpPrompt, run_sensitive};
+#[cfg(not(target_arch = "wasm32"))]
+use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
@@ -20,6 +24,8 @@ pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
 pub(crate) struct Api {
     http: reqwest::Client,
     base: String,
+    /// The server's URL without the extension's path.
+    server: String,
     tokens: Arc<dyn TokenSource>,
 }
 
@@ -34,6 +40,7 @@ impl Api {
         Ok(Self {
             http: client()?,
             base: format!("{server}{BASE_PATH}"),
+            server: server.to_owned(),
             tokens,
         })
     }
@@ -59,6 +66,7 @@ impl Api {
             Body::Bytes(b) => request
                 .header("content-type", "application/octet-stream")
                 .body(b),
+            Body::Typed(b, content_type) => request.header("content-type", content_type).body(b),
         };
         let response = request.send().await?;
         if response.status().is_success() {
@@ -121,6 +129,65 @@ impl Api {
         Ok(())
     }
 
+    /// Uploads a public image (spec §7); returns its ID.
+    pub(crate) async fn post_image(
+        &self,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> ChatResult<String> {
+        let response = self
+            .send(
+                Method::POST,
+                "/images",
+                &[],
+                Body::Typed(bytes, content_type),
+            )
+            .await?;
+        let body: Value = response.json().await?;
+        body["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ChatError::protocol("image id"))
+    }
+
+    /// A call the server may answer with a sensitive action challenge (core §6.6): the user
+    /// confirms at the identity provider through `prompt` and the call is repeated with the
+    /// proof. Returns the JSON answer (`null` for 204).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn sensitive(
+        &self,
+        method: Method,
+        path: &str,
+        prompt: &StepUpPrompt,
+    ) -> ChatResult<Value> {
+        let hsat = Hsat::new(self.tokens.token().await?);
+        let (status, body) = run_sensitive(&self.http, &self.server, &hsat, prompt, |proof| {
+            let mut request = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.base))
+                .bearer_auth(hsat.expose());
+            if let Some(proof) = proof {
+                request = request.header(SENSITIVE_SOLUTION_HEADER, proof);
+            }
+            async move {
+                let response = request.send().await?;
+                let status = response.status().as_u16();
+                Ok((status, response.bytes().await?.to_vec()))
+            }
+        })
+        .await
+        .map_err(|e| match e {
+            LoginError::Denied(_) | LoginError::Timeout => {
+                ChatError::protocol(format!("the confirmation was not completed: {e}"))
+            }
+            other => ChatError::Transport(other.to_string()),
+        })?;
+        if (200..300).contains(&status) {
+            return Ok(serde_json::from_slice(&body).unwrap_or(Value::Null));
+        }
+        Err(ChatError::from_response(status, None, &body))
+    }
+
     pub(crate) async fn get_bytes(&self, path: &str) -> ChatResult<Vec<u8>> {
         let response = self.send(Method::GET, path, &[], Body::None).await?;
         Ok(response.bytes().await?.to_vec())
@@ -131,6 +198,7 @@ enum Body<'a> {
     None,
     Json(&'a Value),
     Bytes(Vec<u8>),
+    Typed(Vec<u8>, &'a str),
 }
 
 /// The HTTP client: it trusts `HARMONY_EXTRA_CA_FILE` too (see [`crate::tls`]).

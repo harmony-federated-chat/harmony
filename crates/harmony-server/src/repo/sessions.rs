@@ -511,6 +511,35 @@ impl SessionRepo {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Records a renewed ID-Cert of a session: its serial, and its end if that is later than
+    /// the one on record. A session works while its latest certificate is valid, so without
+    /// this a session would end when its first certificate expired, however often the client
+    /// renewed. `false` if the actor has no live session with this session ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn extend_id_cert(
+        &self,
+        actor_fid: &str,
+        session_id: &str,
+        serial: u64,
+        cert_not_after_unix: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "UPDATE sessions SET id_cert_serial = $3, \
+             id_cert_expires_at = GREATEST(id_cert_expires_at, to_timestamp($4::double precision)) \
+             WHERE actor_fid = $1 AND session_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(actor_fid)
+        .bind(session_id)
+        .bind(i64::try_from(serial).unwrap_or(i64::MAX))
+        .bind(i64::try_from(cert_not_after_unix).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Stores a challenge nonce for a session (core §6.6.1).
     ///
     /// # Errors

@@ -125,7 +125,11 @@ impl<C: Connector> Driver<C> {
             {
                 return;
             }
-            let reaction = react_to_close(code);
+            let mut reaction = react_to_close(code);
+            if reaction == Reaction::Stop && self.newer_token_exists().await {
+                // The token the connection used was out of date; a renewed one may be accepted.
+                reaction = Reaction::FreshNow;
+            }
             match reaction {
                 Reaction::Stop => {
                     let _ = self.emit(GatewayEvent::Closed { code, reason }).await;
@@ -152,6 +156,30 @@ impl<C: Connector> Driver<C> {
         }
     }
 
+    /// Takes the current token from the provider, if there is one.
+    async fn refresh_token(&mut self) {
+        if let Some(provider) = &self.config.token_provider
+            && let Some(token) = provider.get().await
+        {
+            self.config.token = token;
+        }
+    }
+
+    /// After the server refused the token: whether the provider has another one to try, which
+    /// it has when the token was renewed since the connection was opened.
+    async fn newer_token_exists(&mut self) -> bool {
+        let Some(provider) = &self.config.token_provider else {
+            return false;
+        };
+        match provider.get().await {
+            Some(token) if token != self.config.token => {
+                self.config.token = token;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Sleeps for `delay`; true if the client was closed meanwhile.
     async fn sleep_or_shutdown(&mut self, delay: Duration) -> bool {
         let sleep = tokio::time::sleep(delay);
@@ -174,6 +202,7 @@ impl<C: Connector> Driver<C> {
 
     async fn connection(&mut self) -> Ended {
         let lost = |reason: String| Ended::Lost { code: None, reason };
+        self.refresh_token().await;
         let mut conn = match self.connector.connect(&self.config.url).await {
             Ok(conn) => conn,
             Err(err) => return lost(err.to_string()),
@@ -409,6 +438,165 @@ mod tests {
             ]
         );
         assert_eq!(backoff_delay(u32::MAX, 500 * MS, 4000 * MS), 4000 * MS);
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    use super::super::transport::{BoxFuture, TransportError};
+    use super::super::{GatewayClient, TokenProvider};
+    use harmony_core::gateway::Hello;
+
+    /// A scripted server: every connection says Hello, notes the token of the Identify it
+    /// gets, and closes with the next code of the script.
+    struct Script {
+        tokens: Arc<Mutex<Vec<String>>>,
+        closes: Mutex<Vec<u16>>,
+    }
+
+    struct ScriptConn {
+        tokens: Arc<Mutex<Vec<String>>>,
+        close: u16,
+        hello_sent: bool,
+        identified: bool,
+    }
+
+    impl Connection for ScriptConn {
+        fn send_text(&mut self, text: String) -> BoxFuture<'_, Result<(), TransportError>> {
+            Box::pin(async move {
+                if let Ok(env) = serde_json::from_str::<Envelope>(&text)
+                    && let Ok(ClientPayload::Identify(id)) = ClientPayload::from_envelope(env)
+                {
+                    self.tokens.lock().unwrap().push(id.token);
+                    self.identified = true;
+                }
+                Ok(())
+            })
+        }
+
+        fn recv(&mut self) -> BoxFuture<'_, Frame> {
+            Box::pin(async move {
+                if !self.hello_sent {
+                    self.hello_sent = true;
+                    let hello = ServerPayload::Hello(Hello {
+                        heartbeat_interval: 60_000,
+                    });
+                    return Frame::Text(serde_json::to_string(&hello.to_envelope(None)).unwrap());
+                }
+                if self.identified {
+                    tokio::time::sleep(80 * MS).await;
+                    return Frame::Closed {
+                        code: Some(self.close),
+                        reason: "scripted".into(),
+                    };
+                }
+                std::future::pending().await
+            })
+        }
+
+        fn close(&mut self, _: u16, _: &str) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    impl Connector for Script {
+        type Conn = ScriptConn;
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<ScriptConn, TransportError>> {
+            Box::pin(async move {
+                let close = self.closes.lock().unwrap().pop().unwrap_or(1006);
+                Ok(ScriptConn {
+                    tokens: Arc::clone(&self.tokens),
+                    close,
+                    hello_sent: false,
+                    identified: false,
+                })
+            })
+        }
+    }
+
+    fn provider(current: &Arc<Mutex<String>>) -> TokenProvider {
+        let current = Arc::clone(current);
+        TokenProvider::new(move || {
+            let current = Arc::clone(&current);
+            Box::pin(async move { Some(current.lock().unwrap().clone()) })
+        })
+    }
+
+    async fn run_script(
+        closes: Vec<u16>,
+        current: &Arc<Mutex<String>>,
+        until: &str,
+    ) -> Vec<String> {
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let mut config = GatewayClientConfig::new("ws://x", "first");
+        config.token_provider = Some(provider(current));
+        config.backoff_initial = MS;
+        let (client, mut events) = GatewayClient::connect(
+            Script {
+                tokens: Arc::clone(&tokens),
+                closes: Mutex::new(closes),
+            },
+            config,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !tokens.lock().unwrap().iter().any(|t| t == until)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::select! {
+                _ = events.next_event() => {}
+                () = tokio::time::sleep(10 * MS) => {}
+            }
+        }
+        client.close();
+        tokens.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn every_connection_uses_the_current_token() {
+        let current = Arc::new(Mutex::new("t1".to_owned()));
+        let c = Arc::clone(&current);
+        let task = tokio::spawn(async move { run_script(vec![], &c, "t2").await });
+        tokio::time::sleep(200 * MS).await;
+        *current.lock().unwrap() = "t2".into();
+        let seen = task.await.unwrap();
+        assert_eq!(seen.first().map(String::as_str), Some("t1"));
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some("t2"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_retried_once_with_a_renewed_one() {
+        // The server refuses the first token with 4004; by then the source has a new one.
+        let current = Arc::new(Mutex::new("old".to_owned()));
+        let c = Arc::clone(&current);
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let mut config = GatewayClientConfig::new("ws://x", "old");
+        config.token_provider = Some(provider(&c));
+        config.backoff_initial = MS;
+        let (client, mut events) = GatewayClient::connect(
+            Script {
+                tokens: Arc::clone(&tokens),
+                closes: Mutex::new(vec![4004]),
+            },
+            config,
+        );
+        // The renewal happens while the first connection is up.
+        tokio::time::sleep(30 * MS).await;
+        *current.lock().unwrap() = "renewed".into();
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && tokens.lock().unwrap().len() < 2 {
+            tokio::select! {
+                e = events.next_event() => { if matches!(e, Some(super::super::GatewayEvent::Closed { .. })) { closed = true; break; } }
+                () = tokio::time::sleep(10 * MS) => {}
+            }
+        }
+        client.close();
+        let seen = tokens.lock().unwrap().clone();
+        assert!(
+            !closed,
+            "the client gave up on a token that could be renewed: {seen:?}"
+        );
+        assert_eq!(seen.last().map(String::as_str), Some("renewed"), "{seen:?}");
     }
 
     #[test]

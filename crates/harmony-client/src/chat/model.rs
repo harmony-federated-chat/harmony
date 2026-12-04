@@ -364,3 +364,50 @@ pub struct NewInvite {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u64>,
 }
+
+/// An abuse report (§5.9.7), as the reporter and the moderators see it. The evidence stays on
+/// the server; the client lists who reported what and why.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Report {
+    /// ID.
+    pub id: String,
+    /// The community the reported channel belongs to; `None` for a direct message.
+    #[serde(default)]
+    pub community_id: Option<String>,
+    /// The channel of the reported messages.
+    pub channel_id: String,
+    /// Who reported.
+    pub reporter: String,
+    /// `spam`, `harassment`, `illegal`, `self_harm` or `other`.
+    pub reason: String,
+    /// `open`, `resolved` or `dismissed`.
+    pub status: String,
+    /// The reporter's comment.
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// A moderator's note on the resolution.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Creation time (ms).
+    #[serde(default)]
+    pub created_at: u64,
+    /// The signed evidence: the reported envelopes with their decrypted content.
+    #[serde(default)]
+    pub evidence: serde_json::Value,
+}
+
+/// What this actor's key backup (the vault, §4.9) looks like.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct VaultStatus {
+    /// The provider has a vault for this actor.
+    pub exists: bool,
+    /// This device holds the vault key, so it can back up and restore keys.
+    pub this_device_holds_key: bool,
+    /// A recovery code wrapper exists.
+    pub has_recovery_code: bool,
+    /// A passkey (WebAuthn PRF) wrapper exists.
+    pub has_passkey: bool,
+    /// Number of backup records on the provider.
+    pub record_count: u64,
+}

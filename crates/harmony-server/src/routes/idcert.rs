@@ -38,6 +38,7 @@ use crate::{
         CacheInfoJson, IssuanceDecision, SensitiveActionRequest, ServerIdentity, StoredCert,
         now_secs,
     },
+    repo::sessions::SessionRepo,
 };
 
 pub fn register(capabilities: &mut Capabilities) {
@@ -335,6 +336,7 @@ async fn generate(
                 .await?
                 .is_some_and(|old| old.cert.public_key() != cert.public_key());
             repo.insert(&cert, &fid, &session, false, now).await?;
+            extend_session(&state, &fid, &session, &cert).await?;
             if rotates {
                 // §9.1: a new key replaces the old one. The old certificate is
                 // invalidated now, so other servers stop accepting it.
@@ -390,7 +392,31 @@ async fn renew(
         return Err(ApiError::new(ErrorCode::Internal));
     }
     repo.insert(&cert, &fid, &session, false, now).await?;
+    extend_session(&state, &fid, &session, &cert).await?;
     Ok(created(identity, cert, now))
+}
+
+/// A session lives as long as its latest certificate (`repo::sessions`): tell it about a new one.
+async fn extend_session(
+    state: &AppState,
+    fid: &Fid,
+    session: &SessionId,
+    cert: &IdCert,
+) -> Result<(), ApiError> {
+    let serial = cert
+        .serial()
+        .as_be_bytes()
+        .iter()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    SessionRepo::new(state.pool.clone())
+        .extend_id_cert(
+            &fid.to_string(),
+            session.as_str(),
+            serial,
+            cert.validity().not_after,
+        )
+        .await?;
+    Ok(())
 }
 
 fn ensure_same_actor(authenticated: &Fid, requested: &Fid) -> Result<(), ApiError> {

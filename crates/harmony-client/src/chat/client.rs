@@ -196,6 +196,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let me = engine.device();
         let token = tokens.token().await?;
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
+        gateway_config.token_provider = Some(super::auth::provider_of(&tokens));
         gateway_config.services = vec![super::SERVICE.to_owned()];
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -232,6 +233,18 @@ impl<S: ClientStorage> ChatClient<S> {
     /// use of that host, for example before [`ChatClient::accept_invite_on`].
     pub fn set_host_url(&self, domain: &str, url: &str) {
         self.registry.set_server_url(domain, url);
+    }
+
+    pub(super) fn api(&self) -> &Api {
+        &self.inner.api
+    }
+
+    pub(super) fn engine(&self) -> &tokio::sync::Mutex<E2eeEngine<S>> {
+        &self.inner.engine
+    }
+
+    pub(super) fn on_id(&self, id: &str) -> Arc<Inner<S>> {
+        self.on(id)
     }
 
     /// The connection that serves object `id` (community, channel, DM): the host it was

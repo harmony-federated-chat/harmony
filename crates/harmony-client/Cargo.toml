@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }
-harmony-e2ee = { path = "../harmony-e2ee" }
+harmony-e2ee = { path = "../harmony-e2ee", features = ["recovery-code"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +23,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 url = "2"
 rand = "0.8"
 base64 = "0.22"
+chacha20poly1305 = "0.10"
 thiserror = "2"
 tracing = "0.1"
 tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
