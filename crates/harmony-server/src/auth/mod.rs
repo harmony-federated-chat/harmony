@@ -79,6 +79,16 @@ pub trait ActorLookup: Send + Sync + 'static {
     /// session token, so deactivating or deleting an actor at the `IdP` (SCIM)
     /// ends its sessions even if the `IdP`'s own logout never arrives.
     fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>>;
+
+    /// Whether an actor with this `externalId` exists at all, active or not. A login of a
+    /// known but inactive identity is denied at once; only unknown identities wait for an
+    /// `IdP` sync. The default knows nobody.
+    fn knows_external_id<'a>(
+        &'a self,
+        _external_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// The SCIM-provisioned actors (core §6.2.1): an actor is found by the
@@ -109,6 +119,17 @@ impl ActorLookup for ScimActorLookup {
             Ok(actor
                 .filter(|actor| actor.active)
                 .and_then(|actor| format!("{}@{}", actor.localpart, self.domain).parse().ok()))
+        })
+    }
+
+    fn knows_external_id<'a>(
+        &'a self,
+        external_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            Ok(ActorRepo::new(self.pool.clone())
+                .external_id_exists(external_id)
+                .await?)
         })
     }
 
@@ -159,6 +180,10 @@ pub(crate) async fn find_after_sync(
     sync: &dyn IdpSync,
     external_id: &str,
 ) -> Result<Option<Fid>, ApiError> {
+    // A deactivated or deleted actor is known: syncing cannot change that, so no waiting.
+    if lookup.knows_external_id(external_id).await? {
+        return Ok(None);
+    }
     let deadline = Instant::now() + sync.wait();
     loop {
         sync.trigger().await;
@@ -448,6 +473,47 @@ async fn retire_chat_device(pool: &sqlx::PgPool, fid: &Fid, session: &SessionId)
     }
 }
 
+/// An actor was deactivated or deleted (SCIM): every session ends at once. The HSATs are
+/// revoked, their ID-Certs invalidated (core §9.2), their gateway connections closed and their
+/// chat devices retired, so group members remove them at the next reconcile. Chat devices
+/// without a session record are retired the same way. (FSATs of a local actor are held by
+/// other servers; they stop working through the invalidated certificates.)
+pub(crate) async fn end_actor_sessions(state: &AppState, fid: &Fid) {
+    use harmony_core::gateway::CloseCode;
+    match SessionRepo::new(state.pool.clone())
+        .revoke_all(&fid.to_string(), None)
+        .await
+    {
+        Ok(revoked) => terminate_gateway_sessions(state, &revoked).await,
+        Err(err) => tracing::error!(error = %err, "could not revoke the sessions of a deactivated actor"),
+    }
+    let left: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "UPDATE chat_devices SET retired = true WHERE fid = $1 AND NOT retired RETURNING session_id",
+    )
+    .bind(fid.to_string())
+    .fetch_all(&state.pool)
+    .await;
+    for session in left.unwrap_or_default() {
+        let Ok(session_id) = session.parse::<SessionId>() else {
+            continue;
+        };
+        let _ = sqlx::query("DELETE FROM chat_key_packages WHERE fid = $1 AND session_id = $2")
+            .bind(fid.to_string())
+            .bind(&session)
+            .execute(&state.pool)
+            .await;
+        let key = SessionKey::new(fid.clone(), session_id);
+        if let Some(hooks) = state.gateway.hooks() {
+            hooks.device_retired(&key).await;
+        }
+        state
+            .gateway
+            .hub()
+            .terminate_session(&key, CloseCode::NotAuthenticated, "account deactivated")
+            .await;
+    }
+}
+
 /// What follows when sessions are revoked: their ID-Certs are invalidated
 /// (core §9.2: revoking a session and invalidating its certificate go
 /// together, so other servers learn of it through the cache validity
@@ -506,6 +572,8 @@ mod tests {
         syncs: Arc<AtomicUsize>,
         appears_after: usize,
         lookups: Mutex<usize>,
+        /// Known to the lookup, but never found (deactivated).
+        inactive: bool,
     }
 
     impl ActorLookup for Lookup {
@@ -522,6 +590,13 @@ mod tests {
 
         fn is_active<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
             Box::pin(async { Ok(true) })
+        }
+
+        fn knows_external_id<'a>(
+            &'a self,
+            _external_id: &'a str,
+        ) -> BoxFuture<'a, Result<bool, ApiError>> {
+            Box::pin(async move { Ok(self.inactive) })
         }
     }
 
@@ -549,8 +624,24 @@ mod tests {
             syncs: Arc::clone(&syncs),
             appears_after,
             lookups: Mutex::new(0),
+            inactive: false,
         };
         (lookup, Sync(syncs))
+    }
+
+    #[tokio::test]
+    async fn a_known_but_inactive_identity_is_denied_without_waiting_for_a_sync() {
+        let (mut lookup, sync) = lookup(usize::MAX);
+        lookup.inactive = true;
+        let started = std::time::Instant::now();
+        assert!(
+            find_after_sync(&lookup, &sync, "dora")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(sync.0.load(Ordering::SeqCst), 0, "no sync was asked for");
     }
 
     #[tokio::test]
