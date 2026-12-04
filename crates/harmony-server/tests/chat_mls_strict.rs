@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The host validates MLS objects (spec §4.4.4): real engines make key packages, GroupInfos and
+//! The host validates MLS objects (spec §4.4.4): real engines make key packages, `GroupInfo`s and
 //! commits, the host refuses what does not hold up and reads the roster out of the commits.
 
 #![allow(clippy::too_many_lines, clippy::similar_names)]
@@ -89,7 +89,7 @@ impl Pki {
                 identity_key: identity,
                 cert: cert.clone(),
             },
-            Box::new(|| u64::try_from(now_s() * 1000).unwrap()),
+            Box::new(|| now_s() * 1000),
         )
         .unwrap();
         Member { user, engine, cert }
@@ -247,7 +247,7 @@ async fn commits_are_read_by_the_host_and_forgeries_are_refused() {
         lease_id: lease_id.clone(),
         group_id: create.group_id.clone(),
         epoch: 0,
-        expires_at: u64::try_from(now_s() * 1000 + 30_000).unwrap(),
+        expires_at: now_s() * 1000 + 30_000,
         add: vec![bob_ref.clone()],
         remove: vec![],
         rotate: false,

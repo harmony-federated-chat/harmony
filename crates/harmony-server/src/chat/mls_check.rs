@@ -101,13 +101,12 @@ pub(crate) async fn verify_credentials(state: &ChatState, leaves: &[&LeafFacts])
             leaf.device.session_id.clone(),
             leaf.credential.cert_serial.clone(),
         );
-        let found = match seen.get(&key) {
-            Some(found) => found.clone(),
-            None => {
-                let found = state.certs().lookup(&key.0, &key.1, &key.2).await;
-                seen.insert(key, found.clone());
-                found
-            }
+        let found = if let Some(found) = seen.get(&key) {
+            found.clone()
+        } else {
+            let found = state.certs().lookup(&key.0, &key.1, &key.2).await;
+            seen.insert(key, found.clone());
+            found
         };
         match found {
             CertLookup::Verified(cert_key) => {

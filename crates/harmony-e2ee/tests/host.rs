@@ -118,7 +118,7 @@ fn the_roster_comes_from_the_commit() {
     assert_eq!(facts.path_leaf.as_ref().unwrap().device, owner);
 
     f.w.post_and_deliver(&req, &owner, &[bob.clone(), carol.clone()], &[], &[]);
-    let req = f.commit(&[], &[bob.clone()]);
+    let req = f.commit(&[], std::slice::from_ref(&bob));
     let facts = f.check(&req).unwrap();
     assert!(facts.adds.is_empty());
     assert_eq!(facts.removes.len(), 1);
@@ -132,7 +132,7 @@ fn the_roster_comes_from_the_commit() {
 fn commits_that_do_not_fit_the_group_are_refused() {
     let mut f = fixture();
     let (bob, carol, owner) = (f.bob.clone(), f.carol.clone(), f.owner.clone());
-    let req = f.commit(&[bob.clone()], &[]);
+    let req = f.commit(std::slice::from_ref(&bob), &[]);
     f.check(&req).unwrap();
 
     // A Welcome is required exactly when members are added.
@@ -140,7 +140,7 @@ fn commits_that_do_not_fit_the_group_are_refused() {
     no_welcome.welcome = None;
     assert!(f.check(&no_welcome).is_err());
     // ... and it must be the one of this commit.
-    let other = f.commit(&[carol.clone()], &[]);
+    let other = f.commit(std::slice::from_ref(&carol), &[]);
     let mut swapped = req.clone();
     swapped.welcome = other.welcome.clone();
     assert!(f.check(&swapped).is_err());
@@ -181,8 +181,8 @@ fn commits_that_do_not_fit_the_group_are_refused() {
 fn external_commits_name_the_joiner_and_a_resync_the_old_leaf() {
     let mut f = fixture();
     let (bob, owner) = (f.bob.clone(), f.owner.clone());
-    let req = f.commit(&[bob.clone()], &[]);
-    f.w.post_and_deliver(&req, &owner, &[bob.clone()], &[], &[]);
+    let req = f.commit(std::slice::from_ref(&bob), &[]);
+    f.w.post_and_deliver(&req, &owner, std::slice::from_ref(&bob), &[], &[]);
     f.w.pump();
     // Bob loses his state and rejoins with a new key.
     let hg = f.w.host.group(&f.gid);

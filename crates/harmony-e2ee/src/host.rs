@@ -3,7 +3,7 @@
 
 //! The host's public view of a group (§4.4.4): what a delivery service checks on key packages
 //! and commits without ever holding a secret. It uses openmls' `PublicGroup` over the ratchet
-//! tree of the stored GroupInfo, so the host learns the roster from the MLS objects instead of
+//! tree of the stored `GroupInfo`, so the host learns the roster from the MLS objects instead of
 //! trusting what the client says.
 //!
 //! The checks that need the certificate store (credential rules 1, 2 and 5 of §4.2.4) are
@@ -186,7 +186,7 @@ impl HostValidator {
         })
     }
 
-    /// Loads the public group a GroupInfo describes: the signature, the tree hash and the leaf
+    /// Loads the public group a `GroupInfo` describes: the signature, the tree hash and the leaf
     /// signatures are verified. Lifetimes of existing leaves are not checked, since a leaf
     /// outlives its key package.
     fn load(&self, group_info: &[u8]) -> Result<PublicGroup, E2eeError> {
@@ -228,11 +228,11 @@ impl HostValidator {
         Ok(())
     }
 
-    /// The leaves of the group a GroupInfo describes, for checking stale-leaf reports.
+    /// The leaves of the group a `GroupInfo` describes, for checking stale-leaf reports.
     ///
     /// # Errors
     ///
-    /// [`E2eeError`] if the GroupInfo is invalid.
+    /// [`E2eeError`] if the `GroupInfo` is invalid.
     pub fn members(&self, group_info: &[u8]) -> Result<Vec<Option<LeafFacts>>, E2eeError> {
         let group = self.load(group_info)?;
         Ok(group
@@ -241,7 +241,7 @@ impl HostValidator {
             .collect())
     }
 
-    /// Checks the first GroupInfo of a new group (`POST /mls/groups`): epoch 0, the expected
+    /// Checks the first `GroupInfo` of a new group (`POST /mls/groups`): epoch 0, the expected
     /// extension and group id, and the creator as the only leaf.
     ///
     /// # Errors
@@ -271,16 +271,17 @@ impl HostValidator {
         )
     }
 
-    /// Processes a commit against the previous GroupInfo and checks the uploaded one and the
+    /// Processes a commit against the previous `GroupInfo` and checks the uploaded one and the
     /// Welcome against the result (§4.4.4 steps 2, 4 and 5): the commit must be valid for the
     /// group (framing, sender signature, proposals, path, confirmation tag), use only `Add`,
-    /// `Remove` and `ExternalInit` proposals, and the new GroupInfo must describe exactly the
+    /// `Remove` and `ExternalInit` proposals, and the new `GroupInfo` must describe exactly the
     /// resulting group, with the expected extension, the new epoch and the ratchet tree. A
     /// Welcome must carry one secret for each added key package, and no other.
     ///
     /// # Errors
     ///
     /// [`E2eeError`] describing what is wrong.
+    #[allow(clippy::too_many_lines)]
     pub fn check_commit(
         &self,
         previous_group_info: &[u8],
@@ -362,7 +363,7 @@ impl HostValidator {
             .map_err(E2eeError::mls)?;
         let after = devices(&group);
 
-        // The uploaded GroupInfo must describe the merged group.
+        // The uploaded `GroupInfo` must describe the merged group.
         let uploaded = self.load(new_group_info)?;
         Self::check_group(&uploaded, expect, group_id)?;
         if uploaded.group_context().epoch().as_u64() != new_epoch
@@ -379,7 +380,11 @@ impl HostValidator {
                 let MlsMessageBodyIn::Welcome(w) = parse_mls(w)? else {
                     return Err(E2eeError::malformed("not a welcome"));
                 };
-                let mut got: Vec<_> = w.secrets().iter().map(|s| s.new_member()).collect();
+                let mut got: Vec<_> = w
+                    .secrets()
+                    .iter()
+                    .map(openmls::prelude::EncryptedGroupSecrets::new_member)
+                    .collect();
                 let mut want = add_refs;
                 if w.ciphersuite() != CIPHERSUITE || got.len() != want.len() {
                     return Err(E2eeError::Profile(

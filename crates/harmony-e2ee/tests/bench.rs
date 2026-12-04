@@ -16,6 +16,7 @@ const CHANNEL: &str = "01JE7R5C000000000000000000";
 
 #[test]
 #[ignore = "benchmark"]
+#[allow(clippy::too_many_lines)]
 fn thousand_members_in_one_scope_group() {
     let mut w = World::new();
     let owner = w.add_device("owner@a.example", "o1");

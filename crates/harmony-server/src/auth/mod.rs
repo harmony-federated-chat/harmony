@@ -487,7 +487,7 @@ pub(crate) async fn end_actor_sessions(state: &AppState, fid: &Fid) {
     {
         Ok(revoked) => terminate_gateway_sessions(state, &revoked).await,
         Err(err) => {
-            tracing::error!(error = %err, "could not revoke the sessions of a deactivated actor")
+            tracing::error!(error = %err, "could not revoke the sessions of a deactivated actor");
         }
     }
     let left: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
