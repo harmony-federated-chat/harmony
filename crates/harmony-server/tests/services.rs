@@ -132,7 +132,7 @@ async fn the_first_provider_becomes_the_primary_one() {
 }
 
 #[tokio::test]
-async fn discovery_is_public_filters_by_service_and_reports_no_content_and_unknown_actors() {
+async fn discovery_is_public_filters_by_service_and_reports_no_content_and_foreign_domains() {
     let Some(env) = env().await else { return };
     let fid = env.actor("t-disc").await;
     env.register("t-disc", "voice", "https://v.example.org", false)
@@ -150,8 +150,9 @@ async fn discovery_is_public_filters_by_service_and_reports_no_content_and_unkno
     );
     let (status, _) = env.discover(&fid, Some("nothing")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    // Nobody learns whether an account exists: an unknown actor offers nothing, too.
     let unknown = unique_fid();
-    assert_eq!(env.discover(&unknown, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(env.discover(&unknown, None).await.0, StatusCode::NO_CONTENT);
     let foreign: Fid = "x@other.example".parse().unwrap();
     assert_eq!(env.discover(&foreign, None).await.0, StatusCode::NOT_FOUND);
     let (status, _) = env

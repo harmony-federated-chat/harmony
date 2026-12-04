@@ -7,7 +7,9 @@
 //! - `POST   /services`: register a provider of a service for the calling actor (§7.2).
 //! - `DELETE /services?name=&url=`: remove a provider.
 //! - `PUT    /services/primary`: make a provider the primary one (§7.3).
-//! - `GET    /services/discover/{fid}[/{service}]`: public; the providers of an actor.
+//! - `GET    /services/discover/{fid}[/{service}]`: public; the providers of an actor. An actor
+//!   without providers, and one that does not exist, both answer 204: discovery does not tell
+//!   whether an account exists.
 //!
 //! Replacing, changing or removing the primary provider is a sensitive action (§7.3, §6.6).
 
@@ -233,14 +235,6 @@ async fn discover(
     let fid = local_fid(&state, &fid)?;
     let service = service.as_deref().map(name).transpose()?;
     let limit = limit(&query)?;
-    if state
-        .actors()
-        .find_by_localpart(fid.local_name())
-        .await?
-        .is_none()
-    {
-        return Err(ApiError::new(ErrorCode::NotFound).detail("no such actor"));
-    }
     let list = ServiceRepo::new(state.pool.clone())
         .list(
             &fid.to_string(),
