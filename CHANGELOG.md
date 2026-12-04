@@ -97,8 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   presence.
 - A device can join a group by welcome even when another member's session has ended; this caused
   "cannot be read yet" and "not sent: timed out" for joiners.
-- Ending a session (logout, back-channel logout, revoke) retires its chat device, which leaves its
-  groups at the next reconcile.
+- Ending a session (logout, back-channel logout, revoke, failed foreign cert re-check) retires its
+  chat device: its gateway connection closes and an online member removes it from its groups at
+  once. Reconcile leases go only to devices that have joined the group.
 - The desktop keys directory is created with mode 0700 (an existing one is tightened).
 - A user created in the bundled Pocket ID can sign in at once: a login with no actor triggers a
   rate-limited SCIM sync. The bootstrap syncs after creating the admin. Pocket ID's static API user
