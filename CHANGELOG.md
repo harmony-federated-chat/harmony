@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The signed-in user shows as online in their own member lists and follows their own status
+  changes (`presence.update` reaches the actor's own devices; `ready` includes the caller).
+- Desktop: server rail icons are centred.
 - Renewing an ID-Cert extends the session; before, sessions ended at the first cert's expiry.
 - Flaky `chat_mls` tests caused by sweeps over the shared test database.
 - Desktop: sending a message no longer scrolls the timeline to the top; choosing Offline sends
