@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The account client against a stand-in server that answers with the documented bodies of
+//! `docs/admin-api.md`. The real routes are tested in `harmony-server` (`tests/admin.rs`).
+
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    extract::Query,
+    http::{HeaderMap, StatusCode},
+    routing::{get, patch, post},
+};
+use harmony_client::login::{AccountClient, Hsat, LoginError, StepUpPrompt};
+use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
+
+type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn user() -> Value {
+    json!({ "id": "u1", "username": "alice", "display_name": "Alice", "first_name": "Alice",
+        "last_name": "", "email": "alice@example.org", "is_admin": false, "disabled": false,
+        "last_seen_at": 1_700_000_000 })
+}
+
+async fn start() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let record =
+        |seen: &Seen, what: &str, body: Value| seen.lock().unwrap().push((what.into(), body));
+    let app = Router::new()
+        .route("/.p2/harmony-admin/v0/me", get({
+            let seen = seen.clone();
+            move |headers: HeaderMap| async move {
+                seen.lock().unwrap().push(("me".into(), json!(headers["authorization"].to_str().unwrap())));
+                Json(json!({ "user": user(), "is_admin": true, "passkeys": [
+                    { "id": "p1", "name": "Laptop", "created_at": "2026-12-01T10:00:00Z" }] }))
+            }
+        }).patch({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("profile".into(), body));
+                Json(user())
+            }
+        }))
+        .route("/.p2/harmony-admin/v0/me/login-link", post(|| async {
+            Json(json!({ "url": "http://pid/lc/abc123", "token": "abc123", "expires_at": 1_700_000_900 }))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/users", get(|Query(q): Query<HashMap<String, String>>| async move {
+            assert_eq!(q["search"], "al ice");
+            Json(json!({ "users": [user()], "total": 1, "page": 1, "pages": 1 }))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/signup-links", post({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("signup".into(), body));
+                (StatusCode::CREATED, Json(json!({ "id": "s1", "url": "http://pid/st/x",
+                    "expires_at": "2030-01-01T00:00:00Z", "usage_limit": 3, "usage_count": 0 })))
+            }
+        }))
+        .route("/.p2/harmony-admin/v0/admin/users/u1/disable", post(|| async {
+            (StatusCode::FORBIDDEN, Json(json!({ "detail": "this needs a server administrator" })))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
+            Json(json!({ "allow_signups": body["allow_signups"], "email_login_codes": true, "smtp_configured": false }))
+        }));
+    let _ = record;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, seen)
+}
+
+fn client(url: &str) -> AccountClient {
+    AccountClient::new(
+        harmony_client::tls::http_client().unwrap(),
+        url,
+        Hsat::new("hsat_test"),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn own_account_calls_decode_and_send_the_token() {
+    let (url, seen) = start().await;
+    let c = client(&url);
+    let me = c.me().await.unwrap();
+    assert!(me.is_admin);
+    assert_eq!(me.user.username, "alice");
+    assert_eq!(me.passkeys[0].name, "Laptop");
+    assert_eq!(seen.lock().unwrap()[0].1, "Bearer hsat_test");
+    let link = c.login_link(None).await.unwrap();
+    assert_eq!(link.url, "http://pid/lc/abc123");
+    assert_eq!(link.token, "abc123");
+    c.update_profile(Some("Alice L"), None).await.unwrap();
+    let body = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == "profile")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(body["display_name"], "Alice L");
+    assert!(body["email"].is_null());
+}
+
+#[tokio::test]
+async fn administration_calls_decode() {
+    let (url, seen) = start().await;
+    let c = client(&url);
+    let list = c.users("al ice", 1).await.unwrap();
+    assert_eq!(list.users[0].last_seen_at, Some(1_700_000_000));
+    let link = c.create_signup_link(24, 3).await.unwrap();
+    assert_eq!(link.usage_limit, 3);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "signup")
+            .unwrap()
+            .1,
+        json!({ "hours": 24, "uses": 3 })
+    );
+    let settings = c.set_settings(Some("disabled"), None).await.unwrap();
+    assert_eq!(settings.allow_signups, "disabled");
+}
+
+#[tokio::test]
+async fn a_refused_sensitive_call_reports_the_servers_reason() {
+    let (url, _) = start().await;
+    let prompt = StepUpPrompt::new(
+        |_| panic!("no confirmation expected"),
+        Duration::from_secs(1),
+    );
+    let err = client(&url).disable_user(&prompt, "u1").await.unwrap_err();
+    assert!(
+        matches!(err, LoginError::Server { status: 403, ref detail } if detail.contains("administrator")),
+        "{err:?}"
+    );
+}
