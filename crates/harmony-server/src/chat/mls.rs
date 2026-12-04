@@ -4,13 +4,14 @@
 //! The MLS delivery service (spec §4.4, §5.10): groups, ordered commits, leases, welcomes,
 //! targeted application messages and history key requests. MLS objects are opaque to the host.
 //!
-//! TODO(openmls): the spec (§4.4.4) has the host process every commit with an MLS public-group
-//! view (openmls `PublicGroup`) to validate it and to learn the roster. v0.1 does the ordering,
-//! epoch, lease and entitlement checks and takes the membership change from the `added` and
-//! `removed` fields of the request (an extension of the spec's CommitRequest), cross-checked
-//! against the lease. Parsing credentials and leaf indices from the commit is not done.
+//! The host validates what it stores (spec §4.4.4) with the public group view of
+//! `harmony_e2ee::host`: new groups, commits and the uploaded GroupInfo and Welcome are parsed,
+//! the membership change is read from the commit itself, and credentials are checked against the
+//! certificate store. The `added` and `removed` fields of a commit request are optional
+//! cross-checks. With [`MlsPolicy::Trusting`](super::MlsPolicy) (tests with made-up blobs) the
+//! MLS objects stay opaque and those fields are the membership change.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -26,11 +27,13 @@ use super::{
     auth::{Caller, ChatJson},
     error::{ChatCode, ChatError, ChatResult},
     ids::{now_ms, ulid, unb64u},
+    mls_check::{expected_ext, group_ext, invalid, verify_credentials},
     perms,
     scope::{self, Device, GROUP_COLS, GroupRow},
     state::ChatState,
     util::Page,
 };
+use harmony_e2ee::host::{CommitFacts, LeafFacts};
 
 /// Commit body: commit, GroupInfo and Welcome together (spec §7).
 ///
@@ -237,6 +240,40 @@ async fn create_group(
     }
     let lease = live_lease(&state, &caller, &body.lease_id, "group_needed").await?;
     let kind = lease.group_kind.clone().unwrap_or_default();
+    if let Some(validator) = state.validator() {
+        let ext = expected_ext(
+            state.host(),
+            &kind,
+            lease.community_id.as_deref(),
+            lease.scope_id.as_deref(),
+            if kind == "dm" {
+                lease.channel_id.as_deref()
+            } else {
+                None
+            },
+            lease.fid.as_deref(),
+        )?;
+        let (v, info, gid) = (
+            Arc::clone(validator),
+            unb64u(&body.group_info).unwrap_or_default(),
+            unb64u(&body.group_id).unwrap_or_default(),
+        );
+        let creator = tokio::task::spawn_blocking(move || v.check_new_group(&info, &ext, &gid))
+            .await
+            .map_err(|_| ChatError::new(ChatCode::Internal, "validation failed"))?
+            .map_err(|e| invalid(&e))?;
+        if (
+            creator.device.fid.as_str(),
+            creator.device.session_id.as_str(),
+        ) != (caller.fid.as_str(), caller.session.as_str())
+        {
+            return Err(ChatError::new(
+                ChatCode::InvalidCommit,
+                "the group's only member must be the creating device",
+            ));
+        }
+        verify_credentials(&state, &[&creator]).await?;
+    }
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
     if kind == "scope" {
@@ -382,6 +419,98 @@ struct CommitBody {
     removed: Vec<DeviceRef>,
 }
 
+/// Strict mode: reads the membership change out of the commit (spec §4.4.4) and checks it
+/// against the committer, the kind of commit and the certificate store. Returns the devices
+/// added and removed, as the commit says; the request's own `added` and `removed` must agree
+/// if they are given.
+async fn commit_facts(
+    state: &ChatState,
+    caller: &Caller,
+    group: &GroupRow,
+    body: &CommitBody,
+    claimed_added: &BTreeSet<Device>,
+    claimed_removed: &BTreeSet<Device>,
+) -> ChatResult<(BTreeSet<Device>, BTreeSet<Device>, CommitFacts)> {
+    let Some(validator) = state.validator() else {
+        return Err(ChatError::new(ChatCode::Internal, "no validator"));
+    };
+    let previous: String =
+        sqlx::query_scalar("SELECT group_info FROM chat_groups WHERE group_id = $1")
+            .bind(&group.group_id)
+            .fetch_one(state.pool())
+            .await?;
+    let ext = group_ext(state, group)?;
+    let bytes = |text: &str| unb64u(text).unwrap_or_default();
+    let (v, previous, commit, info, welcome, gid) = (
+        Arc::clone(validator),
+        bytes(&previous),
+        bytes(&body.commit),
+        bytes(&body.group_info),
+        body.welcome.as_deref().map(bytes),
+        bytes(&group.group_id),
+    );
+    let facts = tokio::task::spawn_blocking(move || {
+        v.check_commit(&previous, &commit, &info, welcome.as_deref(), &ext, &gid)
+    })
+    .await
+    .map_err(|_| ChatError::new(ChatCode::Internal, "validation failed"))?
+    .map_err(|e| invalid(&e))?;
+    let bad = |why: &str| ChatError::new(ChatCode::InvalidCommit, why.to_owned());
+    let me = (caller.fid.as_str(), caller.session.as_str());
+    let is_me = |l: &LeafFacts| (l.device.fid.as_str(), l.device.session_id.as_str()) == me;
+    let device = |l: &LeafFacts| (l.device.fid.clone(), l.device.session_id.clone());
+    let external = matches!(body.kind.as_str(), "external_join" | "resync");
+    if facts.external != external {
+        return Err(bad("the commit's sender does not fit its kind"));
+    }
+    if external {
+        let joiner = facts
+            .path_leaf
+            .as_ref()
+            .filter(|l| is_me(l))
+            .ok_or_else(|| bad("an external commit adds exactly the committer"))?;
+        if body.kind == "external_join" && facts.before.contains(&joiner.device) {
+            return Err(bad("the device is already a member; use resync"));
+        }
+    } else {
+        if !facts.sender.as_ref().is_some_and(is_me) {
+            return Err(bad("the committer's leaf is not this device"));
+        }
+        if facts.path_leaf.as_ref().is_some_and(|l| !is_me(l)) {
+            return Err(bad("the update path changes another device's leaf"));
+        }
+        if body.kind == "update" && (!facts.adds.is_empty() || !facts.removes.is_empty()) {
+            return Err(bad("an update changes no members"));
+        }
+    }
+    let mut to_verify: Vec<&LeafFacts> = facts.adds.iter().collect();
+    to_verify.extend(facts.path_leaf.iter());
+    verify_credentials(state, &to_verify).await?;
+    let (added, removed): (BTreeSet<Device>, BTreeSet<Device>) = if external {
+        (
+            facts.path_leaf.iter().map(device).collect(),
+            BTreeSet::new(),
+        )
+    } else {
+        (
+            facts.adds.iter().map(device).collect(),
+            facts
+                .removes
+                .iter()
+                .filter(|l| !facts.after.contains(&l.device))
+                .map(device)
+                .collect(),
+        )
+    };
+    // The optional fields of the request must agree with the commit.
+    if (!claimed_added.is_empty() && *claimed_added != added)
+        || (!claimed_removed.is_empty() && *claimed_removed != removed)
+    {
+        return Err(bad("added/removed do not match the commit"));
+    }
+    Ok((added, removed, facts))
+}
+
 async fn post_commit(
     State(state): State<ChatState>,
     caller: Caller,
@@ -418,8 +547,22 @@ async fn post_commit(
     let me: Device = (caller.fid.clone(), caller.session.clone());
     let desired = scope::desired_devices(&state, &group).await?;
     let before = scope::roster(&state, &gid).await?;
-    let added: BTreeSet<Device> = body.added.iter().map(DeviceRef::device).collect();
-    let removed: BTreeSet<Device> = body.removed.iter().map(DeviceRef::device).collect();
+    let claimed_added: BTreeSet<Device> = body.added.iter().map(DeviceRef::device).collect();
+    let claimed_removed: BTreeSet<Device> = body.removed.iter().map(DeviceRef::device).collect();
+    let (added, removed, facts) = if state.validator().is_some() {
+        let (added, removed, facts) = commit_facts(
+            &state,
+            &caller,
+            &group,
+            &body,
+            &claimed_added,
+            &claimed_removed,
+        )
+        .await?;
+        (added, removed, Some(facts))
+    } else {
+        (claimed_added, claimed_removed, None)
+    };
     let invalid = |why: &str| ChatError::new(ChatCode::InvalidCommit, why.to_owned());
     match body.kind.as_str() {
         "reconcile" => {
@@ -447,8 +590,15 @@ async fn post_commit(
                     })
                     .collect()
             };
+            let lease_removes = lease_set(&lease.removes.0);
             if !added.is_subset(&lease_set(&lease.adds.0))
-                || !removed.is_subset(&lease_set(&lease.removes.0))
+                || !removed.is_subset(&lease_removes)
+                || facts.as_ref().is_some_and(|f| {
+                    f.removes.iter().any(|l| {
+                        !lease_removes
+                            .contains(&(l.device.fid.clone(), l.device.session_id.clone()))
+                    })
+                })
             {
                 return Err(invalid(
                     "the commit changes members the lease does not list",
@@ -550,6 +700,27 @@ async fn post_commit(
         .bind(session)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "DELETE FROM chat_stale_leaves WHERE group_id = $1 AND fid = $2 AND session_id = $3",
+        )
+        .bind(&gid)
+        .bind(fid)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(facts) = &facts {
+        // Removed leaves are blank now; a report about one is spent.
+        let indices: Vec<i32> = facts
+            .removes
+            .iter()
+            .filter_map(|l| l.leaf_index.and_then(|i| i32::try_from(i).ok()))
+            .collect();
+        sqlx::query("DELETE FROM chat_stale_leaves WHERE group_id = $1 AND leaf_index = ANY($2)")
+            .bind(&gid)
+            .bind(&indices)
+            .execute(&mut *tx)
+            .await?;
     }
     let mut welcome_ids = Vec::new();
     for (fid, session) in &added {
@@ -680,20 +851,56 @@ async fn stale_leaves(
             "up to 100 non-negative indices",
         ));
     }
-    // TODO(openmls): verify that the leaf's credential is really invalid (spec §4.4.6) and add it
-    // to the next lease's removes. The report is stored for now.
-    for index in &body.leaf_indices {
+    // Strict: only leaves whose credential really is invalid count (spec §4.4.6); the next lease
+    // removes their device. Reports about valid leaves are ignored, as are unknown indices.
+    let mut verified: Vec<(i32, Option<Device>)> = Vec::new();
+    if let Some(validator) = state.validator() {
+        let info: String =
+            sqlx::query_scalar("SELECT group_info FROM chat_groups WHERE group_id = $1")
+                .bind(&gid)
+                .fetch_one(state.pool())
+                .await?;
+        let (v, bytes) = (Arc::clone(validator), unb64u(&info).unwrap_or_default());
+        let leaves = tokio::task::spawn_blocking(move || v.members(&bytes))
+            .await
+            .map_err(|_| ChatError::new(ChatCode::Internal, "validation failed"))?
+            .map_err(|e| invalid(&e))?;
+        for index in &body.leaf_indices {
+            let leaf = usize::try_from(*index)
+                .ok()
+                .and_then(|i| leaves.get(i))
+                .and_then(Option::as_ref);
+            let Some(leaf) = leaf else { continue };
+            if verify_credentials(&state, &[leaf])
+                .await
+                .is_err_and(|e| e.code() == ChatCode::InvalidCommit)
+            {
+                verified.push((
+                    *index,
+                    Some((leaf.device.fid.clone(), leaf.device.session_id.clone())),
+                ));
+            }
+        }
+    } else {
+        verified.extend(body.leaf_indices.iter().map(|i| (*i, None)));
+    }
+    for (index, device) in &verified {
         sqlx::query(
-            "INSERT INTO chat_stale_leaves (group_id, leaf_index, reporter_fid, reporter_session, created_at) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            "INSERT INTO chat_stale_leaves (group_id, leaf_index, reporter_fid, reporter_session, created_at, fid, session_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
         )
         .bind(&gid)
         .bind(index)
         .bind(&caller.fid)
         .bind(&caller.session)
         .bind(now_ms())
+        .bind(device.as_ref().map(|d| &d.0))
+        .bind(device.as_ref().map(|d| &d.1))
         .execute(state.pool())
         .await?;
+    }
+    if verified.iter().any(|(_, d)| d.is_some()) {
+        scope::reconcile_group(&state, &gid).await?;
     }
     Ok(StatusCode::ACCEPTED)
 }

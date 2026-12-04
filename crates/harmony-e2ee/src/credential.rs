@@ -154,6 +154,34 @@ impl HarmonyCredential {
         })
     }
 
+    /// The cryptographic part of §4.2.4 for a caller that holds the certificate store itself
+    /// (the host): rule 4 (the leaf's key), rule 2's "not in the future" and rule 3 (the
+    /// signature by `cert_key`, the public key of the certificate `cert_serial` names). That
+    /// the certificate exists, belongs to the session, is current and unrevoked (rules 1, 2
+    /// and 5) is the caller's lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::InvalidCredential`] if a rule fails.
+    pub fn verify_with_cert_key(
+        &self,
+        leaf_signature_key: &[u8],
+        cert_key: &harmony_core::keys::VerifyingKey,
+        now_ms: u64,
+    ) -> Result<DeviceId, E2eeError> {
+        let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
+        let device = self.device()?;
+        if self.mls_key.as_slice() != leaf_signature_key || leaf_signature_key.len() != 32 {
+            return Err(invalid("mls_key differs from the leaf signature key"));
+        }
+        if self.issued_at > now_ms.saturating_add(MAX_SKEW_MS) {
+            return Err(invalid("issued_at in the future"));
+        }
+        verify_jcs(cert_key, &self.tbs(), self.signature.as_slice())
+            .map_err(|_| invalid("bad credential signature"))?;
+        Ok(device)
+    }
+
     /// Validates the credential for a leaf whose signature key is
     /// `leaf_signature_key`, per the five rules of §4.2.4.
     ///

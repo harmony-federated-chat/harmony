@@ -16,6 +16,7 @@ use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
 use harmony_e2ee::content::Envelope;
+use harmony_e2ee::host::HostValidator;
 use harmony_e2ee::wire::{
     AppMessage, AppMessageRequest, ClaimedKeyPackage, CommitEvent, CommitKind, CommitRequest,
     DeviceRef, Group, GroupInfoResponse, GroupKind, GroupNeeded, HistoryRequestEvent, KeyEpoch,
@@ -172,6 +173,20 @@ pub struct Host {
 pub enum HostError {
     CommitConflict(u64),
     StaleEpoch,
+    /// The host's own validation (`harmony_e2ee::host`) refused the commit.
+    Invalid(String),
+}
+
+/// The group extension the host expects for `g`.
+pub fn expected_ext(g: &Group) -> harmony_e2ee::group_ext::GroupExt {
+    harmony_e2ee::group_ext::GroupExt::new(
+        HOST,
+        g.kind,
+        g.community_id.clone(),
+        g.scope_id.clone(),
+        g.channel_id.clone(),
+        g.fid.clone(),
+    )
 }
 
 impl Host {
@@ -201,6 +216,18 @@ impl Host {
         if req.epoch != g.group.epoch {
             return Err(HostError::CommitConflict(g.group.epoch));
         }
+        // Like the real host: the commit must be valid for the group's public state.
+        HostValidator::new()
+            .unwrap()
+            .check_commit(
+                g.group_info.as_slice(),
+                req.commit.as_slice(),
+                req.group_info.as_slice(),
+                req.welcome.as_ref().map(B64::as_slice),
+                &expected_ext(&g.group),
+                req.group_id.as_slice(),
+            )
+            .map_err(|e| HostError::Invalid(e.to_string()))?;
         g.group.epoch += 1;
         g.group_info = req.group_info.clone();
         g.commits.push(CommitEvent {

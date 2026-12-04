@@ -55,8 +55,10 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 |---|---|---|
 | §4.2–§4.11, §4.14 Client E2EE (MLS groups, history, device sync, envelopes, attachments, vault) | Implemented in `harmony-e2ee` (recovery code behind the `recovery-code` feature); host-side commit validation (§4.4.4) pending | `crates/harmony-e2ee/tests/sim.rs` |
 | §2, §3, §5 Communities, permissions, HTTP API | Implemented (host) | `crates/harmony-server/tests/chat_*.rs` |
-| §4 Delivery service (host side) | Partial: epoch, ordering, lease and entitlement checks; commits not parsed with openmls (TODO §4.4.4) | `crates/harmony-server/tests/chat_mls.rs` |
+| §4 Delivery service (host side) | Implemented: epoch, ordering, leases, entitlement, openmls commit/key package/stale-leaf validation (§4.4.4, §4.2.5) | `crates/harmony-server/tests/chat_mls.rs` |
 | §6 Gateway events and commands | Implemented (events); commands via `ChatHandle`, gateway glue pending | |
 | §7 Limits | Implemented | |
 | §8 Migration routes | Not implemented | |
 | §3.2, §10.1 Members from other servers, federation controls | Implemented (host side) | `crates/harmony-server/tests/chat_federation.rs` |
+| §5.12 Public images | Implemented (re-encoded to WebP, no GIF per spec) | `crates/harmony-server/tests/` |
+| §5.14 `DELETE /vault` sensitive action | Implemented | `crates/harmony-server/tests/` |

@@ -39,6 +39,7 @@ mod keys;
 mod members;
 mod messages;
 mod mls;
+mod mls_check;
 pub(crate) use mls::COMMIT_BODY_LIMIT;
 mod model;
 pub mod perms;
@@ -48,6 +49,7 @@ mod readstate;
 mod reports;
 mod roles;
 mod scope;
+mod sensitive;
 mod state;
 pub mod testing;
 mod util;
@@ -63,7 +65,9 @@ pub use events::{
 };
 pub use handle::ChatHandle;
 pub use ids::{b64u, now_ms, ulid};
+pub use mls_check::MlsPolicy;
 pub use scope::scope_id;
+pub use sensitive::{ChatSensitive, CoreSensitive, HeaderSensitive};
 pub use state::{ChatServices, ChatState};
 
 use crate::{
