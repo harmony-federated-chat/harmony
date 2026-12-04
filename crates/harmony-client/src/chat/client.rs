@@ -1220,6 +1220,44 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
+    /// Who reacted with the reaction `tag` (from [`crate::chat::Reaction::tag`]): the actors'
+    /// FIDs, sorted, at most 1000.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn list_reactors(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        tag: &str,
+    ) -> ChatResult<Vec<String>> {
+        let host = self.on(channel_id);
+        let path = format!("/channels/{channel_id}/messages/{message_id}/reactions/{tag}");
+        let mut out: Vec<String> = Vec::new();
+        let mut after: Option<String> = None;
+        while out.len() < 1000 {
+            let query: Vec<(&str, String)> = after
+                .iter()
+                .map(|a| ("after", a.clone()))
+                .chain([("limit", "100".to_owned())])
+                .collect();
+            let page = host.api.call(Method::GET, &path, &query, None).await?;
+            out.extend(
+                page["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i["fid"].as_str().map(str::to_owned)),
+            );
+            match page["next"].as_str() {
+                Some(next) => after = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// Removes this actor's reaction.
     ///
     /// # Errors
