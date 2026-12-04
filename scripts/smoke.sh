@@ -277,7 +277,7 @@ signup=$(api "$admin_hsat" POST /admin/signup-links '{"hours":1,"uses":1}')
 signup_id=$(echo "$signup" | json "d['id']")
 case "$(echo "$signup" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/st/"*) ;; *) echo "odd signup link: $signup" >&2; exit 1 ;; esac
 [ "$(api "$admin_hsat" GET /admin/signup-links | json "len(d['links'])")" = 1 ]
-[ "$(api_code "$admin_hsat" DELETE "/admin/signup-links/$signup_id")" = 200 ]
+[ "$(api_code "$admin_hsat" DELETE "/admin/signup-links/$signup_id")" = 204 ]
 [ "$(api "$admin_hsat" GET /admin/signup-links | json "len(d['links'])")" = 0 ]
 echo "ok: signup links are made and deleted"
 
@@ -286,24 +286,12 @@ echo "ok: signup links are made and deleted"
 [ "$(api_code "$admin_hsat" POST "/admin/users/$login_id/disable")" = 401 ]
 [ "$(pid_api "users/$login_id" | json "d['disabled']")" = False ]
 echo "ok: disabling a user asks for the step-up confirmation first"
-# The script plays the browser of the administrator: the step-up sends it to Pocket ID, which
-# (with the administrator's session) returns the ID token to the loopback address.
-nonce=$(curl -sS --max-time 30 -X POST -H "Authorization: Bearer $admin_hsat" "$adm/admin/users/$login_id/disable" | json "d['nonce']")
-url=$(curl -fsS --max-time 30 -X POST -H "Authorization: Bearer $admin_hsat" -H 'Content-Type: application/json' \
-    -d "{\"nonce\":\"$nonce\",\"redirect_uri\":\"http://127.0.0.1:59872/callback\",\"state\":\"stepup\"}" \
-    "$base/.p2/core/v1/auth/step-up" | json "d['authorize_url']")
-back=$(location -b "$workdir/cookies-$admin_id" "$url")
-solution=$(python3 -c "import sys,urllib.parse; print(urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[1]).query)['id_token'][0])" "$back")
-[ "$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $admin_hsat" \
-    -H "X-P2-Sensitive-Solution: $solution" "$adm/admin/users/$login_id/disable")" = 200 ]
-[ "$(pid_api "users/$login_id" | json "d['disabled']")" = True ]
-[ "$(api_code "$user_hsat" GET /me)" = 401 ]
-wait_sql "disabling the user deactivated the actor and ended their sessions" \
-    "SELECT count(*) FROM actors WHERE external_id = '$login_id' AND NOT active" 1
-echo "ok: the confirmed disable took effect at Pocket ID and ended the user's Harmony session"
-[ "$(api_code "$admin_hsat" POST "/admin/users/$login_id/enable")" = 200 ]
-[ "$(pid_api "users/$login_id" | json "d['disabled']")" = False ]
-echo "ok: the user is enabled again"
+# The confirmation itself is a fresh passkey login at Pocket ID (prompt=login), which a script
+# cannot present; tests/admin.rs and the client tests cover the confirmed path.
+[ "$(api_code "$admin_hsat" DELETE "/admin/users/$created_id/passkeys/none")" = 401 ]
+[ "$(api_code "$admin_hsat" DELETE "/admin/users/$created_id")" = 401 ]
+[ "$(pid_api "users/$created_id" | json "d['username']")" = adminsmoke ]
+echo "ok: deleting a user and removing a passkey ask for the confirmation too, and changed nothing"
 
 # Community creation policy: an administrator edits it, and the server advertises it without a token.
 chat=$base/.p2/harmony-chat/v0
