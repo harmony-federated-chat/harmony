@@ -263,6 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_is_not_sensitive_never_opens_the_browser() {
+        crate::tls::install_crypto_provider();
         let http = reqwest::Client::new();
         let prompt = StepUpPrompt::new(
             |_| panic!("no browser for a normal request"),
