@@ -6,7 +6,6 @@ use rand_core::SeedableRng;
 use serde_json::json;
 
 use super::*;
-use crate::keys::Algorithm;
 use crate::test_utils::{self, Actor, HomeServer, NOW};
 
 const NONCE: &str = "abcdefghijklmnopqrstuvwxyz012345";
@@ -17,9 +16,9 @@ fn challenge() -> ChallengeString {
 
 fn setup() -> (HomeServer, Actor) {
     let mut hs =
-        test_utils::home_server_with_key(SigningKey::from_ed25519_seed([1; 32]), "example.com");
+        test_utils::home_server_with_key(SigningKey::from_test_seed([1; 32]), "example.com");
     let actor = hs.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([2; 32]),
+        SigningKey::from_test_seed([2; 32]),
         "alice@example.com",
         "laptop",
     );
@@ -184,7 +183,7 @@ fn signed_challenge_verifies_with_cert() {
     let (_hs, actor) = setup();
     let c = challenge();
     let sig = c.sign(&actor.key);
-    assert_eq!(sig.algorithm(), Algorithm::Ed25519);
+    assert_eq!(sig.to_bytes().len(), crate::keys::SIGNATURE_LEN);
     // The signature is over the canonical bytes.
     actor
         .cert
@@ -212,7 +211,7 @@ fn challenge_verification_negative_cases() {
     );
     // Signed with a different session's key.
     let bob = hs.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([3; 32]),
+        SigningKey::from_test_seed([3; 32]),
         "bob@example.com",
         "phone",
     );
@@ -223,7 +222,7 @@ fn challenge_verification_negative_cases() {
     // Tampered signature.
     let mut bytes = sig.to_bytes();
     bytes[10] ^= 0x40;
-    let bad = Signature::from_bytes(Algorithm::Ed25519, &bytes).unwrap();
+    let bad = Signature::from_bytes(&bytes).unwrap();
     assert!(c.verify(&bad, &actor.cert, NOW).is_err());
 }
 
@@ -257,7 +256,7 @@ fn key_trial_negative_cases() {
 
     // Signature by another key.
     let bob = hs.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([3; 32]),
+        SigningKey::from_test_seed([3; 32]),
         "alice@example.com",
         "tablet",
     );
@@ -284,7 +283,7 @@ fn key_trial_negative_cases() {
         Err(ChallengeError::Cert(CertError::Expired))
     );
     let other_hs =
-        test_utils::home_server_with_key(SigningKey::from_ed25519_seed([9; 32]), "example.com");
+        test_utils::home_server_with_key(SigningKey::from_test_seed([9; 32]), "example.com");
     assert!(matches!(
         t.verify(&c, &actor.cert, &other_hs.cert, NOW),
         Err(ChallengeError::Cert(_))
@@ -299,7 +298,10 @@ fn key_trial_json_round_trip() {
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["federation_id"], "alice@example.com");
     assert_eq!(v["cert_serial"], "2");
-    assert_eq!(v["signature"].as_str().unwrap().len(), 128);
+    assert_eq!(
+        v["signature"].as_str().unwrap().len(),
+        2 * crate::keys::SIGNATURE_LEN
+    );
     assert_eq!(v.as_object().unwrap().len(), 3);
     let back: KeyTrialRequest = serde_json::from_value(v).unwrap();
     assert_eq!(back, t);

@@ -344,7 +344,7 @@ fn check_server_cert(domain: &str, bundle: &Bundle, now: u64) -> Result<(), Stri
         .cert
         .verify_self_signed(now)
         .map_err(|e| format!("server certificate: {e}"))?;
-    let expected = IdCsr::home_server(domain, &SigningKey::from_ed25519_seed([0; 32]))
+    let expected = IdCsr::home_server(domain, &SigningKey::from_test_seed([0; 32]))
         .map_err(|_| "not a valid domain".to_owned())?;
     if bundle.cert.subject() != expected.subject() {
         return Err("server certificate: not for the domain asked".into());

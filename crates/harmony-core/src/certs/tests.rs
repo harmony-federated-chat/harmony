@@ -20,7 +20,7 @@ use crate::test_utils::{self, Actor, HomeServer, NOW};
 const DAY: u64 = 24 * 3600;
 
 fn hs_key() -> SigningKey {
-    SigningKey::from_ed25519_seed([1; 32])
+    SigningKey::from_test_seed([1; 32])
 }
 
 fn hs() -> HomeServer {
@@ -29,7 +29,7 @@ fn hs() -> HomeServer {
 
 fn actor(hs: &mut HomeServer) -> Actor {
     hs.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([2; 32]),
+        SigningKey::from_test_seed([2; 32]),
         "xenia@example.com",
         "laptop-1",
     )
@@ -87,7 +87,7 @@ fn set_bc(tbs: &mut TbsCertificate, ca: bool, path_len: Option<u8>) {
 // §4.1: an ID-CSR is a PKCS #10 request signed with the entity's identity key.
 #[test]
 fn actor_csr_roundtrip() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "laptop-1".parse().unwrap(),
@@ -157,7 +157,7 @@ fn name_encoding_order_and_types() {
 // §4.4 (MUST): actor: CA false or omitted, no keyCertSign, digitalSignature OR contentCommitment.
 #[test]
 fn csr_actor_capability_rules() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let subject = pdn("cn=xenia,UID=xenia@example.com,uniqueIdentifier=s1,dc=example,dc=com");
     let mk = |bc, ku| {
         IdCsr::new(
@@ -275,7 +275,7 @@ fn csr_home_server_capability_rules() {
 // §4.4 applies on receipt too: a correctly signed CSR with bad capabilities is refused.
 #[test]
 fn csr_from_der_enforces_capabilities() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let subject = pdn("cn=xenia,UID=xenia@example.com,uniqueIdentifier=s1,dc=example,dc=com");
     let bad = Capabilities {
         basic_constraints: Some(BasicConstraints {
@@ -291,7 +291,7 @@ fn csr_from_der_enforces_capabilities() {
 // §4.1: the CSR is signed with the entity's private identity key (proof of possession).
 #[test]
 fn csr_signature_must_verify() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
@@ -308,7 +308,7 @@ fn csr_signature_must_verify() {
     der[pos + 1] = b'2';
     assert_eq!(IdCsr::from_der(&der), Err(CertError::InvalidSignature));
     // Signed by a different key than the one in the request.
-    let other = SigningKey::from_ed25519_seed([9; 32]);
+    let other = SigningKey::from_test_seed([9; 32]);
     let mut req = CertReq::from_der(csr.as_der()).unwrap();
     let sig = other.sign(&req.info.to_der().unwrap());
     req.signature = der::asn1::BitString::from_bytes(&sig.to_bytes()).unwrap();
@@ -320,7 +320,7 @@ fn csr_signature_must_verify() {
 
 #[test]
 fn csr_rejects_malformed_input() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
@@ -450,7 +450,7 @@ fn signature_must_match() {
     let c = IdCert::from_der(&der).unwrap();
     assert_eq!(c.verify(&h.cert, NOW), Err(CertError::InvalidSignature));
     // Self-signed certificate with a foreign signature.
-    let evil = SigningKey::from_ed25519_seed([66; 32]);
+    let evil = SigningKey::from_test_seed([66; 32]);
     let forged = tamper(&h.cert, &evil, |_| {}).unwrap();
     assert_eq!(
         forged.verify_self_signed(NOW),
@@ -465,14 +465,14 @@ fn wrong_issuer_is_refused() {
     let a = actor(&mut h);
     // Same domain, different key (a rogue server).
     let rogue =
-        test_utils::home_server_with_key(SigningKey::from_ed25519_seed([5; 32]), "example.com");
+        test_utils::home_server_with_key(SigningKey::from_test_seed([5; 32]), "example.com");
     assert_eq!(
         a.cert.verify(&rogue.cert, NOW),
         Err(CertError::IssuerMismatch)
     );
     // Another domain.
     let other =
-        test_utils::home_server_with_key(SigningKey::from_ed25519_seed([6; 32]), "example.org");
+        test_utils::home_server_with_key(SigningKey::from_test_seed([6; 32]), "example.org");
     assert_eq!(
         a.cert.verify(&other.cert, NOW),
         Err(CertError::IssuerMismatch)
@@ -486,7 +486,7 @@ fn wrong_issuer_is_refused() {
     assert_eq!(h.cert.verify(&h.cert, NOW), Err(CertError::NotSelfSigned));
     assert_eq!(a.cert.verify_self_signed(NOW), Err(CertError::WrongKind));
     // Same names, key identifiers stripped, wrong key: the signature check catches it.
-    let rogue_key = SigningKey::from_ed25519_seed([5; 32]);
+    let rogue_key = SigningKey::from_test_seed([5; 32]);
     let stripped = tamper(&a.cert, &rogue_key, |t| {
         t.extensions
             .as_mut()
@@ -506,6 +506,8 @@ trait ExtExt {
 impl ExtExt for Extension {
     fn extn_critical_or_basic(&self) -> bool {
         self.critical
+            || self.extn_id == ext::ALT_PUBLIC_KEY_OID
+            || self.extn_id == ext::ALT_SIGNATURE_ALGORITHM_OID
     }
 }
 
@@ -517,7 +519,7 @@ fn issue_bounds_validity_by_issuer() {
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
-        &SigningKey::from_ed25519_seed([2; 32]),
+        &SigningKey::from_test_seed([2; 32]),
     )
     .unwrap();
     let hv = h.cert.validity();
@@ -587,7 +589,7 @@ fn issue_requires_matching_domain_components() {
     let csr = IdCsr::actor(
         &"xenia@example.org".parse().unwrap(),
         "s1".parse().unwrap(),
-        &SigningKey::from_ed25519_seed([2; 32]),
+        &SigningKey::from_test_seed([2; 32]),
     )
     .unwrap();
     let v = ValidityPeriod {
@@ -603,7 +605,7 @@ fn issue_requires_matching_domain_components() {
 #[test]
 fn issue_argument_checks() {
     let h = hs();
-    let a_key = SigningKey::from_ed25519_seed([2; 32]);
+    let a_key = SigningKey::from_test_seed([2; 32]);
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
@@ -664,7 +666,7 @@ fn serial_numbers() {
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
-        &SigningKey::from_ed25519_seed([2; 32]),
+        &SigningKey::from_test_seed([2; 32]),
     )
     .unwrap();
     let v = ValidityPeriod {
@@ -688,20 +690,20 @@ fn renewal_detection() {
     let mut h = hs();
     let old = actor(&mut h);
     let renewed = h.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([2; 32]),
+        SigningKey::from_test_seed([2; 32]),
         "xenia@example.com",
         "laptop-1",
     );
     assert!(renewed.cert.renews(&old.cert));
     assert!(!old.cert.renews(&old.cert), "same serial is not a renewal");
     let other_key = h.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([3; 32]),
+        SigningKey::from_test_seed([3; 32]),
         "xenia@example.com",
         "laptop-1",
     );
     assert!(!other_key.cert.renews(&old.cert));
     let other_session = h.issue_actor_with_key(
-        SigningKey::from_ed25519_seed([2; 32]),
+        SigningKey::from_test_seed([2; 32]),
         "xenia@example.com",
         "laptop-2",
     );
@@ -715,7 +717,7 @@ fn time_encoding() {
     let csr = IdCsr::actor(
         &"xenia@example.com".parse().unwrap(),
         "s1".parse().unwrap(),
-        &SigningKey::from_ed25519_seed([2; 32]),
+        &SigningKey::from_test_seed([2; 32]),
     )
     .unwrap();
     // Server certificate valid beyond 2050.
@@ -1111,7 +1113,7 @@ fn home_server_subject_with_actor_attribute_is_refused() {
 // §3.3 "MAY have other attributes".
 #[test]
 fn additional_attributes_survive() {
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let subject = pdn("cn=xenia,UID=xenia@example.com,uniqueIdentifier=s1,dc=example,dc=com")
         .with_attribute("o", "Example")
         .unwrap()
@@ -1216,4 +1218,133 @@ mod golden {
             30 * DAY
         );
     }
+}
+
+// ------------------------------------------------------------------ hybrid signatures
+
+/// Re-encodes `tbs` with a given Ed25519 signature (and nothing else touched).
+fn assemble(tbs: TbsCertificate, ed_sig: &[u8]) -> Vec<u8> {
+    x509_cert::Certificate {
+        signature_algorithm: tbs.signature.clone(),
+        tbs_certificate: tbs,
+        signature: der::asn1::BitString::from_bytes(ed_sig).unwrap(),
+    }
+    .to_der()
+    .unwrap()
+}
+
+fn alt_signature_of(tbs: &TbsCertificate) -> Vec<u8> {
+    let e = tbs
+        .extensions
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.extn_id == ext::ALT_SIGNATURE_VALUE_OID)
+        .unwrap();
+    let bits: der::asn1::BitString = Decode::from_der(e.extn_value.as_bytes()).unwrap();
+    bits.as_bytes().unwrap().to_vec()
+}
+
+#[test]
+fn a_certificate_carries_the_ml_dsa_key_and_signature_as_extensions() {
+    let mut h = hs();
+    let a = actor(&mut h);
+    let tbs = &a.cert.raw().tbs_certificate;
+    // The subject key and the signature stay plain Ed25519 (core §4.2).
+    assert_eq!(
+        tbs.subject_public_key_info.algorithm.oid,
+        crate::keys::ED25519_OID
+    );
+    assert_eq!(tbs.signature.oid, crate::keys::ED25519_OID);
+    assert_eq!(a.cert.raw().signature.as_bytes().unwrap().len(), 64);
+    assert_eq!(alt_signature_of(tbs).len(), 4627);
+    assert!(a.cert.as_der().len() < 9000, "{}", a.cert.as_der().len());
+}
+
+#[test]
+fn an_ed25519_only_certificate_is_rejected() {
+    let mut h = hs();
+    let a = actor(&mut h);
+    // Strip all three alternative-signature extensions; the Ed25519 signature is still valid.
+    let r = tamper(&a.cert, &h.key, |t| {
+        t.extensions.as_mut().unwrap().retain(|e| {
+            ![
+                ext::ALT_PUBLIC_KEY_OID,
+                ext::ALT_SIGNATURE_ALGORITHM_OID,
+                ext::ALT_SIGNATURE_VALUE_OID,
+            ]
+            .contains(&e.extn_id)
+        });
+    });
+    assert_eq!(r, Err(CertError::MissingPostQuantumPart));
+}
+
+#[test]
+fn a_certificate_with_only_a_valid_ed25519_signature_is_rejected() {
+    let mut h = hs();
+    let a = actor(&mut h);
+    // Corrupt the ML-DSA signature, then sign the whole TBS with the real Ed25519 key.
+    let mut tbs = a.cert.raw().tbs_certificate.clone();
+    for e in tbs.extensions.as_mut().unwrap() {
+        if e.extn_id == ext::ALT_SIGNATURE_VALUE_OID {
+            let mut sig = alt_signature_of(&a.cert.raw().tbs_certificate);
+            sig[100] ^= 1;
+            *e = ext::alt_signature_extension(&sig).unwrap();
+        }
+    }
+    let ed = h.key.sign_ed25519(&tbs.to_der().unwrap());
+    let forged = IdCert::from_der(&assemble(tbs, &ed)).unwrap();
+    assert_eq!(
+        forged.verify(&h.cert, NOW + 1),
+        Err(CertError::InvalidSignature)
+    );
+}
+
+#[test]
+fn a_certificate_with_only_a_valid_ml_dsa_signature_is_rejected() {
+    let mut h = hs();
+    let a = actor(&mut h);
+    // Keep the ML-DSA signature, break the Ed25519 one.
+    let mut ed = a.cert.raw().signature.as_bytes().unwrap().to_vec();
+    ed[3] ^= 1;
+    let forged = IdCert::from_der(&assemble(a.cert.raw().tbs_certificate.clone(), &ed)).unwrap();
+    assert_eq!(
+        forged.verify(&h.cert, NOW + 1),
+        Err(CertError::InvalidSignature)
+    );
+}
+
+#[test]
+fn a_certificate_whose_ml_dsa_signature_is_by_another_key_is_rejected() {
+    let mut h = hs();
+    let a = actor(&mut h);
+    // Same Ed25519 key as the home server, other ML-DSA key.
+    let rogue = SigningKey::from_test_seed([42; 32]);
+    let forged = tamper(&a.cert, &rogue, |_| {}).unwrap();
+    assert_eq!(
+        forged.verify(&h.cert, NOW + 1),
+        Err(CertError::InvalidSignature)
+    );
+}
+
+#[test]
+fn a_csr_needs_both_proofs_of_possession() {
+    let key = SigningKey::from_test_seed([2; 32]);
+    let csr = IdCsr::actor(
+        &"xenia@example.com".parse().unwrap(),
+        "laptop-1".parse().unwrap(),
+        &key,
+    )
+    .unwrap();
+    let der = csr.as_der().to_vec();
+    // Flip a byte inside the ML-DSA signature (last 4 KB of the request is mostly it).
+    let mut bad_ml = der.clone();
+    let i = der.len() - 200;
+    bad_ml[i] ^= 1;
+    assert!(IdCsr::from_der(&bad_ml).is_err());
+    // Ed25519 signature is the last 64 bytes.
+    let mut bad_ed = der.clone();
+    let n = der.len();
+    bad_ed[n - 5] ^= 1;
+    assert!(IdCsr::from_der(&bad_ed).is_err());
 }

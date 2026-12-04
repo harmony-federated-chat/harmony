@@ -331,8 +331,8 @@ fn close_codes_match_the_spec_table() {
 fn invalidation_is_signed_by_the_revoked_key() {
     use crate::keys::SigningKey;
     use crate::test_utils;
-    let mut hs = test_utils::home_server_with_key(SigningKey::from_ed25519_seed([1; 32]), "a.test");
-    let actor = hs.issue_actor_with_key(SigningKey::from_ed25519_seed([2; 32]), "al@a.test", "s1");
+    let mut hs = test_utils::home_server_with_key(SigningKey::from_test_seed([1; 32]), "a.test");
+    let actor = hs.issue_actor_with_key(SigningKey::from_test_seed([2; 32]), "al@a.test", "s1");
     let serial = u64::from(2u8);
     let event = ActorCertificateInvalidation::sign(&actor.key, serial, test_utils::NOW + 5);
     assert_eq!(event.serial, serial);
@@ -344,7 +344,7 @@ fn invalidation_is_signed_by_the_revoked_key() {
 
     // Another key, another time or another serial do not verify.
     let forged = ActorCertificateInvalidation::sign(
-        &SigningKey::from_ed25519_seed([3; 32]),
+        &SigningKey::from_test_seed([3; 32]),
         serial,
         test_utils::NOW + 5,
     );
@@ -361,7 +361,7 @@ fn invalidation_is_signed_by_the_revoked_key() {
 #[test]
 fn invalidation_signature_survives_the_wire() {
     use crate::keys::SigningKey;
-    let key = SigningKey::from_ed25519_seed([2; 32]);
+    let key = SigningKey::from_test_seed([2; 32]);
     let event = ActorCertificateInvalidation::sign(&key, 7, 100);
     let back: ActorCertificateInvalidation =
         serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();

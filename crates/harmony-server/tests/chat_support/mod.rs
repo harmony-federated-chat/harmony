@@ -139,7 +139,7 @@ impl World {
         let fid = format!("u{}@{domain}", random_hex(12));
         let token = format!("tok-{}", random_hex(16));
         let session = format!("s{}", random_hex(6));
-        let key = Arc::new(SigningKey::from_ed25519_seed(rand::random()));
+        let key = Arc::new(SigningKey::from_test_seed(rand::random()));
         let serial = "7".to_owned();
         self.tokens.insert(&token, &fid, &session);
         self.certs.insert(
@@ -161,7 +161,7 @@ impl World {
     pub fn device_of(&self, user: &User) -> User {
         let token = format!("tok-{}", random_hex(16));
         let session = format!("s{}", random_hex(6));
-        let key = Arc::new(SigningKey::from_ed25519_seed(rand::random()));
+        let key = Arc::new(SigningKey::from_test_seed(rand::random()));
         self.tokens.insert(&token, &user.fid, &session);
         self.certs.insert(
             &user.fid,

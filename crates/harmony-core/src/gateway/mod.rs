@@ -411,8 +411,7 @@ impl ActorCertificateInvalidation {
         let bytes = crate::encoding::hex_decode(&self.signature)
             .ok_or(InvalidationError::SignatureEncoding)?;
         let key = cert.public_key();
-        let signature = Signature::from_bytes(key.algorithm(), &bytes)
-            .map_err(|_| InvalidationError::Signature)?;
+        let signature = Signature::from_bytes(&bytes).map_err(|_| InvalidationError::Signature)?;
         key.verify(
             Self::signing_string(self.invalid_since, self.serial).as_bytes(),
             &signature,

@@ -527,7 +527,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// A new MLS signature key and credential (§4.2.4, §4.4.7).
     fn rotate_mls_key(&mut self) -> Result<(), E2eeError> {
         let seed = Zeroizing::new(self.random::<32>()?);
-        let key = SigningKey::from_ed25519_seed(*seed);
+        let key = SigningKey::from_test_seed(*seed);
         let public = key.verifying_key().as_bytes().to_vec();
         self.storage.put(&signer_key(&public), seed.as_ref())?;
         self.device.credential =
@@ -546,7 +546,7 @@ impl<S: Storage> E2eeEngine<S> {
             .as_slice()
             .try_into()
             .map_err(|_| E2eeError::malformed("MLS signer seed"))?;
-        Ok(MlsSigner(SigningKey::from_ed25519_seed(arr)))
+        Ok(MlsSigner(SigningKey::from_test_seed(arr)))
     }
 
     fn credential_with_key(&self) -> Result<CredentialWithKey, E2eeError> {

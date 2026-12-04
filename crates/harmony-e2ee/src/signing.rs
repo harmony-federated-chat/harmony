@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn sign_and_verify_canonical_form() {
-        let key = SigningKey::from_ed25519_seed([3; 32]);
+        let key = SigningKey::from_test_seed([3; 32]);
         let v = serde_json::json!({ "b": 1, "a": "x" });
         let sig = sign_jcs(&key, &v).unwrap();
         // Field order does not matter: JCS sorts.

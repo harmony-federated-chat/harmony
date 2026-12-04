@@ -21,7 +21,17 @@ use x509_cert::ext::pkix::{
 };
 
 use super::{CertError, EntityKind};
-use crate::keys::VerifyingKey;
+use spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned};
+
+use crate::keys::{Algorithm, VerifyingKey};
+
+/// `subjectAltPublicKeyInfo` (ITU-T X.509 §9.8.2): the ML-DSA-87 half of the subject key.
+pub const ALT_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.72");
+/// `altSignatureAlgorithm` (ITU-T X.509 §9.8.3).
+pub const ALT_SIGNATURE_ALGORITHM_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.73");
+/// `altSignatureValue` (ITU-T X.509 §9.8.4): the ML-DSA-87 signature, made over the
+/// `TBSCertificate` (or `CertificationRequestInfo`) without this extension.
+pub const ALT_SIGNATURE_VALUE_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.74");
 
 /// The `basicConstraints` extension (RFC 5280 §4.2.1.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +185,12 @@ pub(super) struct Parsed {
     pub caps: Capabilities,
     pub subject_key_id: Option<Vec<u8>>,
     pub authority_key_id: Option<Vec<u8>>,
+    /// The ML-DSA half of the subject key.
+    pub alt_key: Option<SubjectPublicKeyInfoOwned>,
+    /// The algorithm of the alternative signature.
+    pub alt_signature_algorithm: Option<AlgorithmIdentifierOwned>,
+    /// The alternative signature bytes.
+    pub alt_signature: Option<Vec<u8>>,
 }
 
 fn decode_exact<T>(bytes: &[u8], what: &'static str) -> Result<T, CertError>
@@ -202,6 +218,9 @@ pub(super) fn parse(exts: &[Extension]) -> Result<Parsed, CertError> {
         },
         subject_key_id: None,
         authority_key_id: None,
+        alt_key: None,
+        alt_signature_algorithm: None,
+        alt_signature: None,
     };
     for e in exts {
         if seen.contains(&e.extn_id) {
@@ -230,6 +249,30 @@ pub(super) fn parse(exts: &[Extension]) -> Result<Parsed, CertError> {
         } else if e.extn_id == AuthorityKeyIdentifier::OID {
             let aki: AuthorityKeyIdentifier = decode_exact(bytes, "authorityKeyIdentifier")?;
             p.authority_key_id = aki.key_identifier.map(|k| k.as_bytes().to_vec());
+        } else if e.extn_id == ALT_PUBLIC_KEY_OID {
+            if e.critical {
+                return Err(CertError::Profile("alternative key must not be critical"));
+            }
+            p.alt_key = Some(decode_exact(bytes, "subjectAltPublicKeyInfo")?);
+        } else if e.extn_id == ALT_SIGNATURE_ALGORITHM_OID {
+            if e.critical {
+                return Err(CertError::Profile(
+                    "alternative signature must not be critical",
+                ));
+            }
+            p.alt_signature_algorithm = Some(decode_exact(bytes, "altSignatureAlgorithm")?);
+        } else if e.extn_id == ALT_SIGNATURE_VALUE_OID {
+            if e.critical {
+                return Err(CertError::Profile(
+                    "alternative signature must not be critical",
+                ));
+            }
+            let bits: der::asn1::BitString = decode_exact(bytes, "altSignatureValue")?;
+            p.alt_signature = Some(
+                bits.as_bytes()
+                    .ok_or(CertError::MalformedExtension("altSignatureValue"))?
+                    .to_vec(),
+            );
         } else if e.critical {
             return Err(CertError::UnknownCriticalExtension);
         }
@@ -270,7 +313,7 @@ pub(super) fn capability_extensions(caps: Capabilities) -> Result<Vec<Extension>
 /// A key identifier: the leftmost 160 bits of the SHA-256 hash of the public
 /// key bits (RFC 7093 §2, method 1).
 pub(super) fn key_identifier(key: &VerifyingKey) -> Vec<u8> {
-    Sha256::digest(key.as_bytes())[..20].to_vec()
+    Sha256::digest(key.ed25519_bytes())[..20].to_vec()
 }
 
 pub(super) fn subject_key_id_extension(id: &[u8]) -> Result<Extension, CertError> {
@@ -288,4 +331,47 @@ pub(super) fn authority_key_id_extension(id: &[u8]) -> Result<Extension, CertErr
         authority_cert_serial_number: None,
     };
     extension(AuthorityKeyIdentifier::OID, false, &v)
+}
+
+/// `subjectAltPublicKeyInfo` and `altSignatureAlgorithm` for `key` (non-critical).
+pub(super) fn alt_key_extensions(key: &VerifyingKey) -> Result<Vec<Extension>, CertError> {
+    Ok(vec![
+        extension(ALT_PUBLIC_KEY_OID, false, &key.to_ml_dsa_spki())?,
+        extension(
+            ALT_SIGNATURE_ALGORITHM_OID,
+            false,
+            &Algorithm::MlDsa87.identifier(),
+        )?,
+    ])
+}
+
+/// `altSignatureValue` carrying `signature`.
+pub(super) fn alt_signature_extension(signature: &[u8]) -> Result<Extension, CertError> {
+    extension(
+        ALT_SIGNATURE_VALUE_OID,
+        false,
+        &der::asn1::BitString::from_bytes(signature)?,
+    )
+}
+
+/// The extensions without `altSignatureValue`: what the ML-DSA signature covers.
+pub(super) fn without_alt_signature(exts: &[Extension]) -> Vec<Extension> {
+    exts.iter()
+        .filter(|e| e.extn_id != ALT_SIGNATURE_VALUE_OID)
+        .cloned()
+        .collect()
+}
+
+/// The post-quantum half found in an extension list: its key and signature.
+/// Checks that all three extensions are there and name ML-DSA-87.
+pub(super) fn require_alt(p: &Parsed) -> Result<(&SubjectPublicKeyInfoOwned, &[u8]), CertError> {
+    let (Some(key), Some(alg), Some(sig)) =
+        (&p.alt_key, &p.alt_signature_algorithm, &p.alt_signature)
+    else {
+        return Err(CertError::MissingPostQuantumPart);
+    };
+    if Algorithm::from_identifier(alg)? != Algorithm::MlDsa87 {
+        return Err(CertError::Key(crate::keys::KeyError::UnsupportedAlgorithm));
+    }
+    Ok((key, sig))
 }

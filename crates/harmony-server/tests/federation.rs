@@ -90,7 +90,7 @@ async fn bad_key_trials_are_refused() {
     // Signed with another key.
     let (_, challenge) = b.challenge().await;
     let mut forged = fed_support::Actor {
-        key: SigningKey::generate_ed25519(&mut rand::rngs::OsRng),
+        key: SigningKey::generate(&mut rand::rngs::OsRng),
         ..a.actor("mallory").await
     };
     forged.fid = alice.fid.clone();

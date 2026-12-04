@@ -108,7 +108,7 @@ async fn enroll(args: &Args) -> Result<Value, String> {
         .map_err(|e| format!("--fid: {e}"))?;
     let dir = PathBuf::from(option(args, "dir")?);
     let server = option(args, "server")?.trim_end_matches('/');
-    let key = SigningKey::generate_ed25519(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let session_id: SessionId = format!("p{:08x}", rand::random::<u32>())
         .parse()
         .map_err(|e| format!("{e:?}"))?;
