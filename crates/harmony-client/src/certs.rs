@@ -301,7 +301,7 @@ async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
         .bytes()
         .await
         .map_err(|e| e.without_url().to_string())?;
-    if bytes.len() > 256 * 1024 {
+    if bytes.len() > 1024 * 1024 {
         return Err("answer too large".into());
     }
     serde_json::from_slice(&bytes)

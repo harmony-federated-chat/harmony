@@ -26,7 +26,7 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 /// Longest wait for another server.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest accepted answer.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// An ID-Cert with the cache validity information that came with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
