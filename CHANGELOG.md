@@ -86,6 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   responses 1 MiB. Existing Ed25519-only server and device keys are refused (no migration).
 - `harmony_core::keys::verify_ed25519_only` for reading foreign Ed25519-only polyproto peers;
   `interop/polyproto-rs` test crate and `make interop` (29 tests against polyproto-rs 0.22.0-alpha.3).
+- Desktop: colour emoji (bundled Twemoji 14, CC-BY 4.0); image previews and attachment save/open;
+  reaction tooltips list who reacted; `@name` mentions with suggestions, highlighting and badges;
+  the member list follows presence live, also after reconnects; leaving or removal updates the
+  sidebar at once; open channels catch up after a reconnect or join. SDK: `ChatClient::list_reactors`.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -95,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Desktop: sending a message no longer scrolls the timeline to the top; choosing Offline sends
+  `invisible`.
 - Members show online after creating or joining a community: focusing a community sends its
   presence.
 - A device can join a group by welcome even when another member's session has ended; this caused
