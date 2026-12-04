@@ -1348,3 +1348,10 @@ fn a_csr_needs_both_proofs_of_possession() {
     bad_ed[n - 5] ^= 1;
     assert!(IdCsr::from_der(&bad_ed).is_err());
 }
+
+#[test]
+fn a_certificate_names_its_domain() {
+    let mut server = hs();
+    assert_eq!(server.cert.domain(), "example.com");
+    assert_eq!(actor(&mut server).cert.domain(), "example.com");
+}

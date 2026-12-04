@@ -80,6 +80,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) home_domain: String,
     home_tokens: Arc<dyn TokenSource>,
     server_urls: StdMutex<HashMap<String, String>>,
+    /// Where service discovery found the chat provider of a domain. Wins over `server_urls`.
+    chat_urls: StdMutex<HashMap<String, String>>,
     engine: Arc<Mutex<E2eeEngine<S>>>,
     me: DeviceRef,
     resolver: Arc<dyn CertResolver + Send + Sync>,
@@ -107,6 +109,7 @@ impl<S: ClientStorage> Registry<S> {
             home_domain,
             home_tokens,
             server_urls: StdMutex::new(server_urls),
+            chat_urls: StdMutex::default(),
             engine,
             me,
             resolver,
@@ -163,6 +166,120 @@ impl<S: ClientStorage> Registry<S> {
             .unwrap_or_else(|| format!("https://{domain}"))
     }
 
+    /// The URL to connect to for the chat host `domain`: where discovery found it, else the
+    /// server of that domain.
+    fn chat_url(&self, domain: &str) -> String {
+        self.chat_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(domain)
+            .cloned()
+            .unwrap_or_else(|| self.server_url(domain))
+    }
+
+    /// The domain of the server at `url`, and whether this client already knows how to reach it
+    /// (its address book maps the domain, or `url` is just `https://<domain>`). A server that
+    /// is not known that way is asked for its self-signed server certificate (core §5.2, §6.7).
+    async fn domain_at(&self, url: &str, peer_domain: &str) -> ChatResult<(String, bool)> {
+        let wanted = url.trim_end_matches('/');
+        let known: Vec<(String, String)> = {
+            let book = self
+                .server_urls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            book.iter().map(|(d, u)| (d.clone(), u.clone())).collect()
+        };
+        let domains = known
+            .iter()
+            .map(|(d, _)| d.as_str())
+            .chain([self.home_domain.as_str(), peer_domain]);
+        for domain in domains {
+            let default = format!("https://{domain}");
+            let mapped = known.iter().any(|(d, u)| d == domain && u == wanted);
+            if mapped || wanted == default {
+                return Ok((domain.to_owned(), true));
+            }
+        }
+        let fetch = async {
+            let response = self
+                .http
+                .get(format!("{wanted}/.p2/core/v1/idcert/server"))
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            if !response.status().is_success() {
+                return Err(format!("answered {}", response.status()));
+            }
+            let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+            let pem = body["idCert"].as_str().ok_or("no idCert")?;
+            let cert = harmony_core::certs::IdCert::from_pem(pem).map_err(|e| e.to_string())?;
+            cert.verify_self_signed(super::now_ms() / 1000)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(cert.domain())
+        };
+        fetch
+            .await
+            .map(|domain| (domain, false))
+            .map_err(|e| ChatError::Transport(format!("server certificate of {wanted}: {e}")))
+    }
+
+    /// The connection to the server that provides the chat service for `fid` (core §7.2):
+    /// asks the actor's home server where they use [`super::SERVICE`] and connects there. The
+    /// home server is found by `https://<domain>` or the address book
+    /// ([`Registry::set_server_url`]). The primary provider is used.
+    ///
+    /// # Errors
+    ///
+    /// "cannot receive DMs" if the lookup fails, the actor offers no chat provider, or the
+    /// provider cannot be reached.
+    pub(crate) async fn chat_provider_of(self: &Arc<Self>, fid: &str) -> ChatResult<Arc<Inner<S>>> {
+        let cannot = |why: String| ChatError::protocol(format!("{fid} cannot receive DMs: {why}"));
+        let domain = fid
+            .rsplit_once('@')
+            .map(|(_, d)| d)
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| ChatError::protocol(format!("{fid:?} is not a FID")))?;
+        let actor: harmony_core::fid::Fid = fid
+            .parse()
+            .map_err(|e| ChatError::protocol(format!("{fid:?} is not a FID: {e}")))?;
+        let service: harmony_core::services::ServiceName = super::SERVICE
+            .parse()
+            .map_err(|_| ChatError::protocol("the chat service name"))?;
+        let found =
+            crate::services::discover(&self.http, &self.server_url(domain), &actor, Some(&service))
+                .await
+                .map_err(|e| {
+                    cannot(format!(
+                        "looking up their {} provider failed: {e}",
+                        super::SERVICE
+                    ))
+                })?;
+        let provider = found
+            .first()
+            .ok_or_else(|| cannot(format!("no {} provider is registered", super::SERVICE)))?;
+        let (host, known) = self
+            .domain_at(provider.url.as_str(), domain)
+            .await
+            .map_err(|e| {
+                cannot(format!(
+                    "their {} provider is unreachable: {e}",
+                    super::SERVICE
+                ))
+            })?;
+        if !known && self.connected(&host).is_none() {
+            self.chat_urls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(host.clone(), provider.url.as_str().to_owned());
+        }
+        self.host(&host).await.map_err(|e| {
+            cannot(format!(
+                "their {} provider is unreachable: {e}",
+                super::SERVICE
+            ))
+        })
+    }
+
     /// Sets the URL of the server of `domain`, for hosts that are not `https://<domain>`.
     pub(crate) fn set_server_url(&self, domain: &str, url: &str) {
         self.server_urls
@@ -216,7 +333,7 @@ impl<S: ClientStorage> Registry<S> {
         if let Some(h) = self.connected(domain) {
             return Ok(h);
         }
-        let server_url = self.server_url(domain);
+        let server_url = self.chat_url(domain);
         let tokens: Arc<dyn TokenSource> = Arc::new(FsatSource {
             federation: FederationClient::new(self.http.clone()),
             server_url: server_url.clone(),
