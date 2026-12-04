@@ -155,7 +155,7 @@ async fn a_dm_across_servers_arrives_by_inbox_and_works() {
     // Bob learns about it through his inbox and lists it, hosted on a.test.
     expect_dm(&bob_c, &dm.id).await;
     assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, dm.id);
-    assert!(bob_c.list_inbox().await.unwrap().is_empty());
+    assert_eq!(bob_c.list_inbox().await.unwrap().len(), 0);
     alice_c.send_text(&dm.id, "hi bob").await.unwrap();
     expect_text(&mut bob_ev, "hi bob").await;
     bob_c.send_text(&dm.id, "hi alice").await.unwrap();
