@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{bad_field, check_email, check_name};
 use crate::{
     error::ApiError,
-    idp::pocket_admin::{
-        PocketAdmin, PocketPasskey, PocketSignupToken, PocketUser, UserFields,
-    },
+    idp::pocket_admin::{PocketAdmin, PocketPasskey, PocketSignupToken, PocketUser, UserFields},
 };
 
 #[derive(Serialize)]
@@ -199,9 +197,7 @@ pub struct LinkBody {
 impl LinkBody {
     pub fn minutes(&self) -> Result<Option<u64>, ApiError> {
         match self.minutes {
-            Some(m) if !(1..=1440).contains(&m) => {
-                Err(bad_field("minutes", "must be 1 to 1440"))
-            }
+            Some(m) if !(1..=1440).contains(&m) => Err(bad_field("minutes", "must be 1 to 1440")),
             other => Ok(other),
         }
     }

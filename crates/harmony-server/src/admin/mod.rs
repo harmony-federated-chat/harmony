@@ -33,7 +33,14 @@ use axum::{
 use harmony_core::fid::Fid;
 use uuid::Uuid;
 
-use self::{dto::*, limit::Limiter};
+use self::{
+    dto::{
+        LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList, ProfileBody,
+        RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto, SignupLinkList,
+        UserDetailDto, UserDto, UserListDto,
+    },
+    limit::Limiter,
+};
 use crate::{
     AppState,
     auth::{AuthSession, end_actor_sessions, sensitive_session, terminate_gateway_sessions},
@@ -76,6 +83,10 @@ pub const ROUTES: &[(&str, &str)] = &[
 ];
 
 /// The extension, to mount with the others.
+///
+/// # Panics
+///
+/// Never in practice: the methods of [`ROUTES`] are valid.
 #[must_use]
 pub fn extension() -> Extension {
     let router = Router::new()
@@ -133,15 +144,18 @@ impl From<AdminError> for ApiError {
     fn from(err: AdminError) -> Self {
         match err {
             AdminError::NotFound => ApiError::new(ErrorCode::NotFound).detail("no such user"),
-            AdminError::Rejected { status: 409, message } => {
-                ApiError::new(ErrorCode::Conflict).detail(message)
-            }
-            AdminError::Rejected { status: 400 | 422, message } => {
-                ApiError::new(ErrorCode::ValidationFailed).detail(message)
-            }
+            AdminError::Rejected {
+                status: 409,
+                message,
+            } => ApiError::new(ErrorCode::Conflict).detail(message),
+            AdminError::Rejected {
+                status: 400 | 422,
+                message,
+            } => ApiError::new(ErrorCode::ValidationFailed).detail(message),
             AdminError::Rejected { status, message } => {
                 tracing::warn!(status, "Pocket ID refused an admin request: {message}");
-                ApiError::new(ErrorCode::Unavailable).detail("the identity provider refused the request")
+                ApiError::new(ErrorCode::Unavailable)
+                    .detail("the identity provider refused the request")
             }
             AdminError::Unavailable(why) => {
                 tracing::warn!("Pocket ID unavailable: {why}");
@@ -174,10 +188,7 @@ async fn caller(
 }
 
 /// The pocket client for a server administrator; everybody else gets 403.
-async fn admin(
-    state: &AppState,
-    session: &AuthenticatedSession,
-) -> Result<PocketAdmin, ApiError> {
+async fn admin(state: &AppState, session: &AuthenticatedSession) -> Result<PocketAdmin, ApiError> {
     let pocket = pocket(state)?;
     match caller(state, &pocket, session).await {
         Ok((_, true)) => Ok(pocket),
@@ -211,7 +222,10 @@ fn not_yourself(session: &AuthenticatedSession, id: &str) -> Result<(), ApiError
 /// Ends every session of the person `sub` now: tokens revoked, certificates invalidated,
 /// gateway connections closed, chat devices retired.
 async fn end_sessions_of(state: &AppState, iss: &str, sub: &str) {
-    let fids = match SessionRepo::new(state.pool.clone()).fids_for_sub(iss, sub).await {
+    let fids = match SessionRepo::new(state.pool.clone())
+        .fids_for_sub(iss, sub)
+        .await
+    {
         Ok(fids) => fids,
         Err(err) => {
             tracing::error!(error = %err, "could not look up the sessions of a disabled user");
@@ -240,9 +254,9 @@ fn check_name(field: &str, value: &str) -> Result<(), ApiError> {
 
 fn check_email(value: &str) -> Result<(), ApiError> {
     let ok = value.len() <= 254
-        && value
-            .split_once('@')
-            .is_some_and(|(local, host)| !local.is_empty() && host.contains('.') && !value.contains(char::is_whitespace));
+        && value.split_once('@').is_some_and(|(local, host)| {
+            !local.is_empty() && host.contains('.') && !value.contains(char::is_whitespace)
+        });
     if ok {
         Ok(())
     } else {
@@ -311,7 +325,9 @@ async fn my_login_link(
     limiter.check(&session.actor_fid)?;
     let pocket = pocket(&state)?;
     let minutes = link_minutes(&body)?;
-    link_for(&pocket, &session.oidc_sub, minutes).await.map(Json)
+    link_for(&pocket, &session.oidc_sub, minutes)
+        .await
+        .map(Json)
 }
 
 /// The optional `{"minutes": n}` body of a link request.
@@ -320,7 +336,9 @@ fn link_minutes(body: &[u8]) -> Result<Option<u64>, ApiError> {
         return Ok(None);
     }
     serde_json::from_slice::<LinkBody>(body)
-        .map_err(|_| ApiError::new(ErrorCode::BadRequest).detail("the body is not valid JSON for this route"))?
+        .map_err(|_| {
+            ApiError::new(ErrorCode::BadRequest).detail("the body is not valid JSON for this route")
+        })?
         .minutes()
 }
 
@@ -379,7 +397,11 @@ async fn list_users(
     let pocket = admin(&state, &session).await?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let page = pocket
-        .list_users(query.search.as_deref(), query.page.unwrap_or(1).max(1), limit)
+        .list_users(
+            query.search.as_deref(),
+            query.page.unwrap_or(1).max(1),
+            limit,
+        )
         .await?;
     let subs: Vec<String> = page.users.iter().map(|u| u.id.clone()).collect();
     let seen = SessionRepo::new(state.pool.clone())
@@ -533,10 +555,13 @@ async fn remove_user_passkey(
 ) -> Result<StatusCode, ApiError> {
     let pocket = admin(&state, &session).await?;
     step_up(&state, &headers).await?;
-    pocket.delete_passkey(&id, &passkey).await.map_err(|err| match err {
-        AdminError::NotFound => ApiError::new(ErrorCode::NotFound).detail("no such passkey"),
-        other => other.into(),
-    })?;
+    pocket
+        .delete_passkey(&id, &passkey)
+        .await
+        .map_err(|err| match err {
+            AdminError::NotFound => ApiError::new(ErrorCode::NotFound).detail("no such passkey"),
+            other => other.into(),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -597,7 +622,9 @@ async fn create_signup_link(
     let pocket = admin(&state, &session).await?;
     limiter.check(&session.actor_fid)?;
     let (hours, uses) = body.validated()?;
-    let token = pocket.create_signup_token(&format!("{hours}h"), uses).await?;
+    let token = pocket
+        .create_signup_token(&format!("{hours}h"), uses)
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(SignupLinkDto::new(&token, &pocket)),
@@ -619,7 +646,12 @@ const LOGIN_CODES: &str = "emailOneTimeAccessAsUnauthenticatedEnabled";
 
 async fn settings_dto(pocket: &PocketAdmin) -> Result<SettingsDto, ApiError> {
     let settings = pocket.settings().await?;
-    let text = |key: &str| settings.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let text = |key: &str| {
+        settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
     Ok(SettingsDto {
         allow_signups: text(SIGNUPS).to_owned(),
         email_login_codes: text(LOGIN_CODES) == "true",
@@ -644,7 +676,10 @@ async fn patch_settings(
     let mut changes: Vec<(&str, &str)> = Vec::new();
     if let Some(mode) = body.allow_signups.as_deref() {
         if !matches!(mode, "disabled" | "withToken") {
-            return Err(bad_field("allow_signups", "must be \"disabled\" or \"withToken\""));
+            return Err(bad_field(
+                "allow_signups",
+                "must be \"disabled\" or \"withToken\"",
+            ));
         }
         changes.push((SIGNUPS, mode));
     }

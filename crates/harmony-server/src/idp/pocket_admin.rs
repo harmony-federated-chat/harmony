@@ -103,7 +103,9 @@ impl fmt::Display for AdminError {
         match self {
             Self::Unavailable(why) => write!(f, "Pocket ID unavailable: {why}"),
             Self::NotFound => f.write_str("not found at Pocket ID"),
-            Self::Rejected { status, message } => write!(f, "Pocket ID answered {status}: {message}"),
+            Self::Rejected { status, message } => {
+                write!(f, "Pocket ID answered {status}: {message}")
+            }
             Self::Unexpected(why) => write!(f, "unexpected answer from Pocket ID: {why}"),
         }
     }
@@ -316,11 +318,27 @@ impl PocketAdmin {
                 record[key] = value;
             }
         };
-        set(&mut record, "username", fields.username.clone().map(Value::from));
+        set(
+            &mut record,
+            "username",
+            fields.username.clone().map(Value::from),
+        );
         set(&mut record, "email", fields.email.clone().map(Value::from));
-        set(&mut record, "firstName", fields.first_name.clone().map(Value::from));
-        set(&mut record, "lastName", fields.last_name.clone().map(Value::from));
-        set(&mut record, "displayName", fields.display_name.clone().map(Value::from));
+        set(
+            &mut record,
+            "firstName",
+            fields.first_name.clone().map(Value::from),
+        );
+        set(
+            &mut record,
+            "lastName",
+            fields.last_name.clone().map(Value::from),
+        );
+        set(
+            &mut record,
+            "displayName",
+            fields.display_name.clone().map(Value::from),
+        );
         set(&mut record, "isAdmin", fields.is_admin.map(Value::from));
         set(&mut record, "disabled", fields.disabled.map(Value::from));
         self.typed(Method::PUT, &path, Some(&record)).await
@@ -504,7 +522,9 @@ impl PocketAdmin {
         }
         .await;
         if let Err(err) = result {
-            tracing::warn!("SCIM sync after an admin change not accepted ({err}); Pocket ID retries");
+            tracing::warn!(
+                "SCIM sync after an admin change not accepted ({err}); Pocket ID retries"
+            );
         }
     }
 }

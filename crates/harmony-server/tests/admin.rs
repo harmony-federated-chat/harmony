@@ -5,6 +5,8 @@
 //! Pocket ID and the real database. Runs only when `HARMONY_TEST_DATABASE_URL` points at a
 //! disposable Postgres.
 
+#![allow(clippy::assert_is_empty, clippy::await_holding_lock)]
+
 #[path = "fixtures/idp_keys.rs"]
 mod keys;
 
@@ -76,8 +78,16 @@ async fn list_users(
         .iter()
         .filter(|u| {
             search.is_empty()
-                || u["username"].as_str().unwrap().to_lowercase().contains(&search)
-                || u["email"].as_str().unwrap_or("").to_lowercase().contains(&search)
+                || u["username"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains(&search)
+                || u["email"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&search)
         })
         .cloned()
         .collect();
@@ -182,7 +192,9 @@ async fn list_passkeys(
 ) -> Result<Json<Value>, StatusCode> {
     keyed(&headers)?;
     let p = p.lock().unwrap();
-    Ok(Json(json!(p.passkeys.get(&id).cloned().unwrap_or_default())))
+    Ok(Json(json!(
+        p.passkeys.get(&id).cloned().unwrap_or_default()
+    )))
 }
 
 async fn delete_passkey(
@@ -206,7 +218,9 @@ async fn list_signup_tokens(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     keyed(&headers)?;
-    Ok(Json(json!({ "data": p.lock().unwrap().signup_tokens.clone() })))
+    Ok(Json(
+        json!({ "data": p.lock().unwrap().signup_tokens.clone() }),
+    ))
 }
 
 async fn create_signup_token(
@@ -232,7 +246,10 @@ async fn delete_signup_token(
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     keyed(&headers)?;
-    p.lock().unwrap().signup_tokens.retain(|t| t["id"] != id.as_str());
+    p.lock()
+        .unwrap()
+        .signup_tokens
+        .retain(|t| t["id"] != id.as_str());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -260,7 +277,10 @@ async fn put_settings(
     Ok(Json(json!({})))
 }
 
-async fn scim_provider(State(p): State<Shared>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+async fn scim_provider(
+    State(p): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
     keyed(&headers)?;
     let _ = p;
     Ok(Json(json!({ "id": "scim-1" })))
@@ -287,18 +307,33 @@ async fn start_pocket() -> (String, Shared) {
     }
     let app = Router::new()
         .route("/api/users", get(list_users).post(create_user))
-        .route("/api/users/{id}", get(get_user).put(put_user).delete(delete_user))
-        .route("/api/users/{id}/one-time-access-token", post(one_time_token))
+        .route(
+            "/api/users/{id}",
+            get(get_user).put(put_user).delete(delete_user),
+        )
+        .route(
+            "/api/users/{id}/one-time-access-token",
+            post(one_time_token),
+        )
         .route("/api/users/{id}/webauthn-credentials", get(list_passkeys))
         .route(
             "/api/users/{id}/webauthn-credentials/{passkey}",
             delete(delete_passkey),
         )
-        .route("/api/signup-tokens", get(list_signup_tokens).post(create_signup_token))
+        .route(
+            "/api/signup-tokens",
+            get(list_signup_tokens).post(create_signup_token),
+        )
         .route("/api/signup-tokens/{id}", delete(delete_signup_token))
         .route("/api/application-configuration/all", get(all_settings))
-        .route("/api/application-configuration", axum::routing::put(put_settings))
-        .route("/api/oidc/clients/harmony/scim-service-provider", get(scim_provider))
+        .route(
+            "/api/application-configuration",
+            axum::routing::put(put_settings),
+        )
+        .route(
+            "/api/oidc/clients/harmony/scim-service-provider",
+            get(scim_provider),
+        )
         .route("/api/scim/service-provider/{id}/sync", post(scim_sync))
         .with_state(shared.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,6 +363,7 @@ impl ActorLookup for AllActors {
 struct Env {
     url: String,
     idp: String,
+    tag: String,
     pool: PgPool,
     pocket: Shared,
     http: reqwest::Client,
@@ -369,8 +405,12 @@ async fn env() -> Option<Env> {
             user("alice", "alice", "alice@example.org", false),
             user("bob", "bob", "bob@example.org", false),
         ];
-        p.passkeys.insert("alice".into(), vec![passkey("pk-a1", "Laptop"), passkey("pk-a2", "Phone")]);
-        p.passkeys.insert("bob".into(), vec![passkey("pk-b1", "Only one")]);
+        p.passkeys.insert(
+            "alice".into(),
+            vec![passkey("pk-a1", "Laptop"), passkey("pk-a2", "Phone")],
+        );
+        p.passkeys
+            .insert("bob".into(), vec![passkey("pk-b1", "Only one")]);
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -403,8 +443,10 @@ async fn env() -> Option<Env> {
     }));
     let app = harmony_server::router(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tag = url.rsplit(':').next().unwrap().to_owned();
     Some(Env {
         url,
+        tag,
         idp,
         pool,
         pocket,
@@ -419,7 +461,9 @@ impl Env {
         let id = repo
             .create_pending_session(
                 &NewSession {
-                    actor_fid: &format!("{sub}@example.org"),
+                    // Unique per test environment: ending the sessions of one actor must not touch
+                    // the sessions other tests share this database for.
+                    actor_fid: &format!("{sub}-{}@example.org", self.tag),
                     iss: &self.idp,
                     sub,
                     sid: None,
@@ -456,10 +500,9 @@ impl Env {
         proof: Option<&str>,
         body: Option<Value>,
     ) -> (u16, Value) {
-        let mut request = self.http.request(
-            method.parse().unwrap(),
-            format!("{}{BASE}{path}", self.url),
-        );
+        let mut request = self
+            .http
+            .request(method.parse().unwrap(), format!("{}{BASE}{path}", self.url));
         if let Some(hsat) = hsat {
             request = request.bearer_auth(hsat);
         }
@@ -472,7 +515,10 @@ impl Env {
         let response = request.send().await.unwrap();
         let status = response.status().as_u16();
         let bytes = response.bytes().await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     async fn get(&self, path: &str, hsat: &str) -> (u16, Value) {
@@ -488,12 +534,18 @@ impl Env {
         sub: &str,
         body: Option<Value>,
     ) -> (u16, Value) {
-        let (status, challenge) = self.call(method, path, Some(hsat), None, body.clone()).await;
-        assert_eq!(status, 401, "{method} {path} must ask for the step-up: {challenge}");
+        let (status, challenge) = self
+            .call(method, path, Some(hsat), None, body.clone())
+            .await;
+        assert_eq!(
+            status, 401,
+            "{method} {path} must ask for the step-up: {challenge}"
+        );
         assert_eq!(challenge["type"], "sensitive_action_required");
         let nonce = challenge["nonce"].as_str().unwrap();
         let proof = self.proof(sub, nonce);
-        self.call(method, path, Some(hsat), Some(&proof), body).await
+        self.call(method, path, Some(hsat), Some(&proof), body)
+            .await
     }
 }
 
@@ -514,7 +566,10 @@ async fn the_admin_routes_are_for_administrators_only() {
         ("POST", "/admin/users/bob/login-link"),
         ("DELETE", "/admin/users/bob/passkeys/pk-b1"),
         ("DELETE", "/admin/users/bob/sessions"),
-        ("DELETE", "/admin/users/bob/sessions/00000000-0000-0000-0000-000000000000"),
+        (
+            "DELETE",
+            "/admin/users/bob/sessions/00000000-0000-0000-0000-000000000000",
+        ),
         ("GET", "/admin/signup-links"),
         ("POST", "/admin/signup-links"),
         ("DELETE", "/admin/signup-links/st-1"),
@@ -524,12 +579,16 @@ async fn the_admin_routes_are_for_administrators_only() {
     for (method, path) in routes {
         // Valid bodies, so that only the missing rights can be the reason for the answer.
         let body = Some(match (method, path) {
-            ("POST", "/admin/users") => json!({ "username": "x", "email": "x@example.org", "display_name": "X" }),
+            ("POST", "/admin/users") => {
+                json!({ "username": "x", "email": "x@example.org", "display_name": "X" })
+            }
             ("POST", "/admin/signup-links") => json!({ "hours": 1, "uses": 1 }),
             ("PATCH", "/admin/settings") => json!({ "allow_signups": "disabled" }),
             _ => json!({ "display_name": "Changed" }),
         });
-        let (status, _) = env.call(method, path, Some(&alice), None, body.clone()).await;
+        let (status, _) = env
+            .call(method, path, Some(&alice), None, body.clone())
+            .await;
         assert_eq!(status, 403, "{method} {path} for a plain user");
         let (status, _) = env.call(method, path, None, None, body).await;
         assert_eq!(status, 401, "{method} {path} without a session");
@@ -561,9 +620,22 @@ async fn users_are_listed_searched_and_show_their_last_sign_in() {
     let (status, list) = env.get("/admin/users", &boss).await;
     assert_eq!(status, 200);
     assert_eq!(list["total"], 4);
-    let alice = list["users"].as_array().unwrap().iter().find(|u| u["id"] == "alice").unwrap();
-    assert!(alice["last_seen_at"].as_u64().unwrap() > 0, "alice signed in");
-    let bob = list["users"].as_array().unwrap().iter().find(|u| u["id"] == "bob").unwrap();
+    let alice = list["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "alice")
+        .unwrap();
+    assert!(
+        alice["last_seen_at"].as_u64().unwrap() > 0,
+        "alice signed in"
+    );
+    let bob = list["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "bob")
+        .unwrap();
     assert!(bob["last_seen_at"].is_null(), "bob never signed in");
     let (_, found) = env.get("/admin/users?search=ali", &boss).await;
     assert_eq!(found["users"].as_array().unwrap().len(), 1);
@@ -587,13 +659,21 @@ async fn a_user_is_created_edited_and_a_sync_is_requested() {
     assert_eq!(status, 201, "{created}");
     assert_eq!(created["username"], "carol");
     assert_eq!(created["display_name"], "Carol C");
-    assert!(env.pocket.lock().unwrap().syncs > syncs, "the new user is pushed to Harmony");
+    assert!(
+        env.pocket.lock().unwrap().syncs > syncs,
+        "the new user is pushed to Harmony"
+    );
     let id = created["id"].as_str().unwrap();
 
     // Taken names and bad fields are refused before or by Pocket ID.
     let (status, _) = env
-        .call("POST", "/admin/users", Some(&boss), None,
-            Some(json!({ "username": "carol", "email": "x@example.org", "display_name": "X" })))
+        .call(
+            "POST",
+            "/admin/users",
+            Some(&boss),
+            None,
+            Some(json!({ "username": "carol", "email": "x@example.org", "display_name": "X" })),
+        )
         .await;
     assert_eq!(status, 409);
     for bad in [
@@ -601,13 +681,20 @@ async fn a_user_is_created_edited_and_a_sync_is_requested() {
         json!({ "username": "dave", "email": "nope", "display_name": "X" }),
         json!({ "username": "dave", "email": "d@example.org", "display_name": "" }),
     ] {
-        let (status, _) = env.call("POST", "/admin/users", Some(&boss), None, Some(bad)).await;
+        let (status, _) = env
+            .call("POST", "/admin/users", Some(&boss), None, Some(bad))
+            .await;
         assert_eq!(status, 422);
     }
 
     let (status, edited) = env
-        .call("PATCH", &format!("/admin/users/{id}"), Some(&boss), None,
-            Some(json!({ "display_name": "Carol Q", "email": "carol.q@example.org" })))
+        .call(
+            "PATCH",
+            &format!("/admin/users/{id}"),
+            Some(&boss),
+            None,
+            Some(json!({ "display_name": "Carol Q", "email": "carol.q@example.org" })),
+        )
         .await;
     assert_eq!(status, 200, "{edited}");
     assert_eq!(edited["display_name"], "Carol Q");
@@ -625,11 +712,19 @@ async fn disabling_needs_the_step_up_and_ends_the_users_sessions() {
     assert_eq!(status, 200);
     let syncs = env.pocket.lock().unwrap().syncs;
 
-    let (status, disabled) = env.sensitive("POST", "/admin/users/alice/disable", &boss, "boss", None).await;
+    let (status, disabled) = env
+        .sensitive("POST", "/admin/users/alice/disable", &boss, "boss", None)
+        .await;
     assert_eq!(status, 200, "{disabled}");
     assert_eq!(disabled["disabled"], true);
     assert_eq!(
-        env.pocket.lock().unwrap().users.iter().find(|u| u["id"] == "alice").unwrap()["disabled"],
+        env.pocket
+            .lock()
+            .unwrap()
+            .users
+            .iter()
+            .find(|u| u["id"] == "alice")
+            .unwrap()["disabled"],
         true
     );
     assert!(env.pocket.lock().unwrap().syncs > syncs);
@@ -638,14 +733,17 @@ async fn disabling_needs_the_step_up_and_ends_the_users_sessions() {
         let (status, _) = env.get("/me", token).await;
         assert_eq!(status, 401);
     }
-    let revoked: Option<chrono_free::Revoked> = sqlx::query_as("SELECT revoked_at IS NOT NULL AS revoked FROM sessions WHERE id = $1")
-        .bind(alice_session)
-        .fetch_optional(&env.pool)
-        .await
-        .unwrap();
+    let revoked: Option<chrono_free::Revoked> =
+        sqlx::query_as("SELECT revoked_at IS NOT NULL AS revoked FROM sessions WHERE id = $1")
+            .bind(alice_session)
+            .fetch_optional(&env.pool)
+            .await
+            .unwrap();
     assert!(revoked.unwrap().revoked);
 
-    let (status, enabled) = env.call("POST", "/admin/users/alice/enable", Some(&boss), None, None).await;
+    let (status, enabled) = env
+        .call("POST", "/admin/users/alice/enable", Some(&boss), None, None)
+        .await;
     assert_eq!(status, 200);
     assert_eq!(enabled["disabled"], false);
 }
@@ -661,7 +759,10 @@ mod chrono_free {
 async fn an_administrator_cannot_disable_or_delete_themselves() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;
-    for (method, path) in [("POST", "/admin/users/boss/disable"), ("DELETE", "/admin/users/boss")] {
+    for (method, path) in [
+        ("POST", "/admin/users/boss/disable"),
+        ("DELETE", "/admin/users/boss"),
+    ] {
         let (status, _) = env.call(method, path, Some(&boss), None, None).await;
         assert_eq!(status, 409, "{method} {path}");
     }
@@ -673,12 +774,16 @@ async fn deleting_a_user_needs_the_step_up() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;
     let (alice, _) = env.session("alice").await;
-    let (status, _) = env.sensitive("DELETE", "/admin/users/alice", &boss, "boss", None).await;
+    let (status, _) = env
+        .sensitive("DELETE", "/admin/users/alice", &boss, "boss", None)
+        .await;
     assert_eq!(status, 204);
     assert_eq!(env.pocket.lock().unwrap().deleted, vec!["alice".to_owned()]);
     let (status, _) = env.get("/me", &alice).await;
     assert_eq!(status, 401, "their sessions ended with the account");
-    let (status, _) = env.call("DELETE", "/admin/users/nobody", Some(&boss), None, None).await;
+    let (status, _) = env
+        .call("DELETE", "/admin/users/nobody", Some(&boss), None, None)
+        .await;
     assert_eq!(status, 404);
 }
 
@@ -686,26 +791,65 @@ async fn deleting_a_user_needs_the_step_up() {
 async fn one_time_login_links_are_made_and_rate_limited() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;
-    let (status, link) = env.call("POST", "/admin/users/alice/login-link", Some(&boss), None, None).await;
+    let (status, link) = env
+        .call(
+            "POST",
+            "/admin/users/alice/login-link",
+            Some(&boss),
+            None,
+            None,
+        )
+        .await;
     assert_eq!(status, 200, "{link}");
     let url = link["url"].as_str().unwrap();
     assert!(url.starts_with("http://pocket.example/lc/otp"), "{url}");
-    assert!(url.ends_with("alice-15m"), "default lifetime is 15 minutes: {url}");
+    assert!(
+        url.ends_with("alice-15m"),
+        "default lifetime is 15 minutes: {url}"
+    );
     assert!(link["expires_at"].as_u64().unwrap() > unix_now());
     let (_, custom) = env
-        .call("POST", "/admin/users/alice/login-link", Some(&boss), None, Some(json!({ "minutes": 60 })))
+        .call(
+            "POST",
+            "/admin/users/alice/login-link",
+            Some(&boss),
+            None,
+            Some(json!({ "minutes": 60 })),
+        )
         .await;
     assert!(custom["url"].as_str().unwrap().ends_with("alice-60m"));
     let (status, _) = env
-        .call("POST", "/admin/users/alice/login-link", Some(&boss), None, Some(json!({ "minutes": 0 })))
+        .call(
+            "POST",
+            "/admin/users/alice/login-link",
+            Some(&boss),
+            None,
+            Some(json!({ "minutes": 0 })),
+        )
         .await;
     assert_eq!(status, 422);
-    let (status, _) = env.call("POST", "/admin/users/nobody/login-link", Some(&boss), None, None).await;
+    let (status, _) = env
+        .call(
+            "POST",
+            "/admin/users/nobody/login-link",
+            Some(&boss),
+            None,
+            None,
+        )
+        .await;
     assert_eq!(status, 404);
 
     let mut limited = false;
     for _ in 0..15 {
-        let (status, _) = env.call("POST", "/admin/users/alice/login-link", Some(&boss), None, None).await;
+        let (status, _) = env
+            .call(
+                "POST",
+                "/admin/users/alice/login-link",
+                Some(&boss),
+                None,
+                None,
+            )
+            .await;
         if status == 429 {
             limited = true;
             break;
@@ -718,9 +862,14 @@ async fn one_time_login_links_are_made_and_rate_limited() {
 async fn everybody_gets_a_new_device_link_for_themselves() {
     let Some(env) = env().await else { return };
     let (alice, _) = env.session("alice").await;
-    let (status, link) = env.call("POST", "/me/login-link", Some(&alice), None, None).await;
+    let (status, link) = env
+        .call("POST", "/me/login-link", Some(&alice), None, None)
+        .await;
     assert_eq!(status, 200, "{link}");
-    assert!(link["url"].as_str().unwrap().ends_with("alice-15m"), "for alice, not for somebody else");
+    assert!(
+        link["url"].as_str().unwrap().ends_with("alice-15m"),
+        "for alice, not for somebody else"
+    );
     assert!(link["token"].as_str().unwrap().starts_with("otp"));
     let (status, _) = env.call("POST", "/me/login-link", None, None, None).await;
     assert_eq!(status, 401);
@@ -739,14 +888,22 @@ async fn passkeys_are_listed_and_removed_with_the_step_up_but_never_the_last_of_
     assert_eq!(me["passkeys"].as_array().unwrap().len(), 2);
 
     // Not somebody else's, and not the last one.
-    let (status, _) = env.call("DELETE", "/me/passkeys/pk-b1", Some(&alice), None, None).await;
+    let (status, _) = env
+        .call("DELETE", "/me/passkeys/pk-b1", Some(&alice), None, None)
+        .await;
     assert_eq!(status, 404);
-    let (status, body) = env.call("DELETE", "/me/passkeys/pk-b1", Some(&bob), None, None).await;
+    let (status, body) = env
+        .call("DELETE", "/me/passkeys/pk-b1", Some(&bob), None, None)
+        .await;
     assert_eq!(status, 409, "{body}");
 
-    let (status, _) = env.sensitive("DELETE", "/me/passkeys/pk-a1", &alice, "alice", None).await;
+    let (status, _) = env
+        .sensitive("DELETE", "/me/passkeys/pk-a1", &alice, "alice", None)
+        .await;
     assert_eq!(status, 204);
-    let (status, _) = env.call("DELETE", "/me/passkeys/pk-a2", Some(&alice), None, None).await;
+    let (status, _) = env
+        .call("DELETE", "/me/passkeys/pk-a2", Some(&alice), None, None)
+        .await;
     assert_eq!(status, 409, "alice's last passkey stays");
     assert_eq!(env.pocket.lock().unwrap().passkeys["alice"].len(), 1);
 }
@@ -757,10 +914,29 @@ async fn an_administrator_removes_any_passkey_with_the_step_up() {
     let (boss, _) = env.session("boss").await;
     let (_, detail) = env.get("/admin/users/bob", &boss).await;
     assert_eq!(detail["passkeys"].as_array().unwrap().len(), 1);
-    let (status, _) = env.sensitive("DELETE", "/admin/users/bob/passkeys/pk-b1", &boss, "boss", None).await;
-    assert_eq!(status, 204, "a lost passkey: the administrator may remove the last one");
+    let (status, _) = env
+        .sensitive(
+            "DELETE",
+            "/admin/users/bob/passkeys/pk-b1",
+            &boss,
+            "boss",
+            None,
+        )
+        .await;
+    assert_eq!(
+        status, 204,
+        "a lost passkey: the administrator may remove the last one"
+    );
     assert!(env.pocket.lock().unwrap().passkeys["bob"].is_empty());
-    let (status, _) = env.call("DELETE", "/admin/users/bob/passkeys/pk-b1", Some(&boss), None, None).await;
+    let (status, _) = env
+        .call(
+            "DELETE",
+            "/admin/users/bob/passkeys/pk-b1",
+            Some(&boss),
+            None,
+            None,
+        )
+        .await;
     assert_eq!(status, 401, "challenge first");
 }
 
@@ -775,7 +951,13 @@ async fn sessions_of_a_user_are_listed_and_revoked_with_the_step_up() {
     assert_eq!(detail["user"]["username"], "alice");
 
     let (status, _) = env
-        .sensitive("DELETE", &format!("/admin/users/alice/sessions/{id1}"), &boss, "boss", None)
+        .sensitive(
+            "DELETE",
+            &format!("/admin/users/alice/sessions/{id1}"),
+            &boss,
+            "boss",
+            None,
+        )
         .await;
     assert_eq!(status, 204);
     assert_eq!(env.get("/me", &alice1).await.0, 401);
@@ -783,11 +965,19 @@ async fn sessions_of_a_user_are_listed_and_revoked_with_the_step_up() {
     // A session of somebody else is not found under this user.
     let (_, other) = env.session("bob").await;
     let (status, _) = env
-        .sensitive("DELETE", &format!("/admin/users/alice/sessions/{other}"), &boss, "boss", None)
+        .sensitive(
+            "DELETE",
+            &format!("/admin/users/alice/sessions/{other}"),
+            &boss,
+            "boss",
+            None,
+        )
         .await;
     assert_eq!(status, 404);
 
-    let (status, all) = env.sensitive("DELETE", "/admin/users/alice/sessions", &boss, "boss", None).await;
+    let (status, all) = env
+        .sensitive("DELETE", "/admin/users/alice/sessions", &boss, "boss", None)
+        .await;
     assert_eq!(status, 200);
     assert_eq!(all["revoked"], 1);
     assert_eq!(env.get("/me", &alice2).await.0, 401);
@@ -798,20 +988,45 @@ async fn signup_links_are_made_listed_and_deleted() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;
     let (status, made) = env
-        .call("POST", "/admin/signup-links", Some(&boss), None, Some(json!({ "hours": 24, "uses": 3 })))
+        .call(
+            "POST",
+            "/admin/signup-links",
+            Some(&boss),
+            None,
+            Some(json!({ "hours": 24, "uses": 3 })),
+        )
         .await;
     assert_eq!(status, 201, "{made}");
-    assert!(made["url"].as_str().unwrap().starts_with("http://pocket.example/st/signup"));
+    assert!(
+        made["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://pocket.example/st/signup")
+    );
     assert_eq!(made["usage_limit"], 3);
     assert_eq!(env.pocket.lock().unwrap().signup_tokens[0]["ttl"], "24h");
     let (_, list) = env.get("/admin/signup-links", &boss).await;
     assert_eq!(list["links"].as_array().unwrap().len(), 1);
-    for bad in [json!({ "hours": 0, "uses": 1 }), json!({ "hours": 1, "uses": 0 }), json!({ "hours": 1000, "uses": 1 })] {
-        let (status, _) = env.call("POST", "/admin/signup-links", Some(&boss), None, Some(bad)).await;
+    for bad in [
+        json!({ "hours": 0, "uses": 1 }),
+        json!({ "hours": 1, "uses": 0 }),
+        json!({ "hours": 1000, "uses": 1 }),
+    ] {
+        let (status, _) = env
+            .call("POST", "/admin/signup-links", Some(&boss), None, Some(bad))
+            .await;
         assert_eq!(status, 422);
     }
     let id = made["id"].as_str().unwrap();
-    let (status, _) = env.call("DELETE", &format!("/admin/signup-links/{id}"), Some(&boss), None, None).await;
+    let (status, _) = env
+        .call(
+            "DELETE",
+            &format!("/admin/signup-links/{id}"),
+            Some(&boss),
+            None,
+            None,
+        )
+        .await;
     assert_eq!(status, 204);
     assert!(env.pocket.lock().unwrap().signup_tokens.is_empty());
 }
@@ -825,18 +1040,32 @@ async fn server_settings_are_read_and_changed() {
     assert_eq!(settings["email_login_codes"], true);
     assert_eq!(settings["smtp_configured"], false);
     let (status, changed) = env
-        .call("PATCH", "/admin/settings", Some(&boss), None,
-            Some(json!({ "allow_signups": "disabled", "email_login_codes": false })))
+        .call(
+            "PATCH",
+            "/admin/settings",
+            Some(&boss),
+            None,
+            Some(json!({ "allow_signups": "disabled", "email_login_codes": false })),
+        )
         .await;
     assert_eq!(status, 200, "{changed}");
     assert_eq!(changed["allow_signups"], "disabled");
     assert_eq!(changed["email_login_codes"], false);
     let p = env.pocket.lock().unwrap();
     assert_eq!(p.settings["allowUserSignups"], "disabled");
-    assert_eq!(p.settings["smtpHost"], "", "the other settings are sent back unchanged");
+    assert_eq!(
+        p.settings["smtpHost"], "",
+        "the other settings are sent back unchanged"
+    );
     drop(p);
     let (status, _) = env
-        .call("PATCH", "/admin/settings", Some(&boss), None, Some(json!({ "allow_signups": "everybody" })))
+        .call(
+            "PATCH",
+            "/admin/settings",
+            Some(&boss),
+            None,
+            Some(json!({ "allow_signups": "everybody" })),
+        )
         .await;
     assert_eq!(status, 422);
 }
@@ -846,8 +1075,13 @@ async fn everybody_edits_their_own_name_and_email() {
     let Some(env) = env().await else { return };
     let (alice, _) = env.session("alice").await;
     let (status, edited) = env
-        .call("PATCH", "/me", Some(&alice), None,
-            Some(json!({ "display_name": "Alice Liddell", "email": "alice@new.example.org" })))
+        .call(
+            "PATCH",
+            "/me",
+            Some(&alice),
+            None,
+            Some(json!({ "display_name": "Alice Liddell", "email": "alice@new.example.org" })),
+        )
         .await;
     assert_eq!(status, 200, "{edited}");
     assert_eq!(edited["display_name"], "Alice Liddell");
@@ -856,10 +1090,20 @@ async fn everybody_edits_their_own_name_and_email() {
     assert_eq!(stored["displayName"], "Alice Liddell");
     assert_eq!(stored["email"], "alice@new.example.org");
     assert_eq!(stored["username"], "alice", "the username is fixed");
-    assert_eq!(stored["isAdmin"], false, "a profile edit never changes the admin flag");
+    assert_eq!(
+        stored["isAdmin"], false,
+        "a profile edit never changes the admin flag"
+    );
     drop(p);
-    for bad in [json!({}), json!({ "display_name": "" }), json!({ "email": "nope" }), json!({ "display_name": "x".repeat(65) })] {
-        let (status, _) = env.call("PATCH", "/me", Some(&alice), None, Some(bad)).await;
+    for bad in [
+        json!({}),
+        json!({ "display_name": "" }),
+        json!({ "email": "nope" }),
+        json!({ "display_name": "x".repeat(65) }),
+    ] {
+        let (status, _) = env
+            .call("PATCH", "/me", Some(&alice), None, Some(bad))
+            .await;
         assert_eq!(status, 422);
     }
 }
