@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use super::{
     auth::{Caller, ChatAuth},
     certs::{ChatCerts, UnverifiableCerts},
+    sensitive::{ChatSensitive, CoreSensitive},
     error::{ChatError, ChatResult},
     events::{ChatEvent, ChatEvents, GatewayChatEvents},
     ids::now_ms,
@@ -28,6 +29,7 @@ pub struct ChatServices {
     pub(crate) auth: Arc<dyn ChatAuth>,
     pub(crate) events: Arc<dyn ChatEvents>,
     pub(crate) certs: Arc<dyn ChatCerts>,
+    pub(crate) sensitive: Arc<dyn ChatSensitive>,
     pub(crate) settings: ChatConfig,
 }
 
@@ -39,6 +41,7 @@ impl ChatServices {
             auth: Arc::new(RejectAll),
             events: Arc::new(GatewayChatEvents(state.gateway.hub().clone())),
             certs: Arc::new(UnverifiableCerts),
+            sensitive: Arc::new(CoreSensitive::new(state)),
             settings: state.config.chat.clone(),
         }
     }
@@ -61,6 +64,13 @@ impl ChatServices {
     #[must_use]
     pub fn with_certs(mut self, certs: Arc<dyn ChatCerts>) -> Self {
         self.certs = certs;
+        self
+    }
+
+    /// Replaces the sensitive action check (core §6.6); the default is the core one.
+    #[must_use]
+    pub fn with_sensitive(mut self, sensitive: Arc<dyn ChatSensitive>) -> Self {
+        self.sensitive = sensitive;
         self
     }
 
@@ -117,6 +127,7 @@ struct Inner {
     auth: Arc<dyn ChatAuth>,
     events: Arc<dyn ChatEvents>,
     certs: Arc<dyn ChatCerts>,
+    sensitive: Arc<dyn ChatSensitive>,
     settings: ChatConfig,
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
@@ -144,6 +155,7 @@ impl ChatState {
                 auth: services.auth,
                 events: services.events,
                 certs: services.certs,
+                sensitive: services.sensitive,
                 settings: services.settings,
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
@@ -170,6 +182,10 @@ impl ChatState {
 
     pub(crate) fn certs(&self) -> &dyn ChatCerts {
         &*self.inner.certs
+    }
+
+    pub(crate) fn sensitive(&self) -> &dyn ChatSensitive {
+        &*self.inner.sensitive
     }
 
     pub(crate) fn federation(&self) -> &crate::federation::Federation {

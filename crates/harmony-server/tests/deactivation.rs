@@ -84,7 +84,7 @@ impl Harness {
     }
 
     /// A user with an active session that has a chat device (and one device that has none).
-    async fn user_with_devices(&self) -> (String, String, Uuid) {
+    async fn user_with_devices(&self) -> (String, String, Uuid, String) {
         let name = format!("deact{}", Uuid::new_v4().simple());
         let body = json!({"schemas": [USER], "userName": name, "externalId": format!("ext-{name}"),
             "displayName": "D", "name": {"givenName": "G", "familyName": "F"},
@@ -125,7 +125,8 @@ impl Harness {
             repo.redeem_code(&code).await.unwrap(),
             CodeOutcome::Redeemed(_)
         ));
-        repo.set_token(session, Uuid::new_v4().as_bytes())
+        let token = format!("hsat_{}", Uuid::new_v4().simple());
+        repo.set_token(session, &harmony_server::auth::hash_secret(&token))
             .await
             .unwrap()
             .unwrap();
@@ -153,7 +154,7 @@ impl Harness {
             .await
             .unwrap();
         }
-        (id, fid, session)
+        (id, fid, session, token)
     }
 
     async fn assert_ended(&self, fid: &str, session: Uuid) {
@@ -184,7 +185,7 @@ impl Harness {
 #[tokio::test]
 async fn deactivating_through_scim_ends_sessions_and_retires_devices() {
     let Some(h) = harness().await else { return };
-    let (id, fid, session) = h.user_with_devices().await;
+    let (id, fid, session, _) = h.user_with_devices().await;
     let ops = json!({"schemas": [PATCH], "Operations": [{"op": "replace", "path": "active", "value": false}]});
     let (status, _) = h.scim(Method::PATCH, &format!("/Users/{id}"), Some(ops)).await;
     assert_eq!(status, StatusCode::OK);
@@ -194,7 +195,7 @@ async fn deactivating_through_scim_ends_sessions_and_retires_devices() {
 #[tokio::test]
 async fn deleting_through_scim_ends_sessions_and_retires_devices() {
     let Some(h) = harness().await else { return };
-    let (id, fid, session) = h.user_with_devices().await;
+    let (id, fid, session, _) = h.user_with_devices().await;
     let (status, _) = h.scim(Method::DELETE, &format!("/Users/{id}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     h.assert_ended(&fid, session).await;
@@ -203,7 +204,7 @@ async fn deleting_through_scim_ends_sessions_and_retires_devices() {
 #[tokio::test]
 async fn an_update_that_keeps_the_actor_active_ends_nothing() {
     let Some(h) = harness().await else { return };
-    let (id, fid, session) = h.user_with_devices().await;
+    let (id, fid, session, _) = h.user_with_devices().await;
     let ops = json!({"schemas": [PATCH], "Operations": [{"op": "replace", "path": "name.givenName", "value": "New"}]});
     let (status, _) = h.scim(Method::PATCH, &format!("/Users/{id}"), Some(ops)).await;
     assert_eq!(status, StatusCode::OK);
@@ -223,3 +224,42 @@ async fn an_update_that_keeps_the_actor_active_ends_nothing() {
     assert_eq!(retired, 0);
 }
 
+
+#[tokio::test]
+async fn deleting_the_vault_with_a_real_hsat_needs_the_core_challenge() {
+    let Some(h) = harness().await else { return };
+    let (_, _, _, token) = h.user_with_devices().await;
+    let request = |solution: Option<&str>| {
+        let mut r = Request::builder()
+            .method(Method::DELETE)
+            .uri("/.p2/harmony-chat/v0/vault")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(s) = solution {
+            r = r.header("X-P2-Sensitive-Solution", s);
+        }
+        r.body(Body::empty()).unwrap()
+    };
+    let response = h.router.clone().oneshot(request(None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["type"], "sensitive_action_required");
+    assert!(body["nonce"].as_str().is_some_and(|n| n.len() >= 32));
+    // A proof that is no ID token is refused, and the vault is not touched.
+    let response = h
+        .router
+        .clone()
+        .oneshot(request(Some("not-a-token")))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            response.status(),
+            StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{}",
+        response.status()
+    );
+}

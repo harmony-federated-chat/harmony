@@ -48,6 +48,7 @@ mod readstate;
 mod reports;
 mod roles;
 mod scope;
+mod sensitive;
 mod state;
 pub mod testing;
 mod util;
@@ -64,6 +65,7 @@ pub use events::{
 pub use handle::ChatHandle;
 pub use ids::{b64u, now_ms, ulid};
 pub use scope::scope_id;
+pub use sensitive::{ChatSensitive, CoreSensitive, HeaderSensitive};
 pub use state::{ChatServices, ChatState};
 
 use crate::{

@@ -327,8 +327,23 @@ async fn vault_records_wrappers_and_limits() {
     assert_eq!(status, StatusCode::OK);
     let (status, _) = w.delete(&alice, &format!("/vault/wrappers/{w1}")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = w.delete(&alice, "/vault").await;
+    // Deleting the vault is a sensitive action (core §6.6): without a proof, a challenge.
+    let (status, body) = w.delete(&alice, "/vault").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["type"], "sensitive_action_required");
+    let (status, _, _) = w
+        .raw(
+            Some(&alice),
+            "DELETE",
+            "/vault",
+            None,
+            Vec::new(),
+            &[("X-P2-Sensitive-Solution", "ok")],
+        )
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = w.get(&alice, "/vault").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the vault is gone");
 }
 
 /// A report with evidence needs a real certificate chain for the author.
