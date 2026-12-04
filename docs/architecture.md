@@ -157,6 +157,30 @@ writes what differs, so it is a no-op on later starts. It makes sure that:
   link (valid 7 days) to register a passkey. Find it with
   `podman compose logs harmony | grep "ADMIN SETUP"`.
 
+### Signup through an invite link
+
+A community invite or a personal DM link (`https://<host>/invite/<code>`) also creates accounts,
+unless the administrator turned it off with `HARMONY_ALLOW_INVITE_SIGNUPS=false`. The flow:
+
+1. The browser opens `GET /invite/<code>`, a server-rendered page (not the web client). For a valid
+   invite (not expired, uses left) it shows what the invite is for and, if signups are allowed,
+   a **Create an account** button.
+2. The button is a `POST /invite/<code>/signup`. The server checks the rate limits (5 per address
+   and 20 per invite and hour), then asks Pocket ID for a signup token: `POST /api/signup-tokens`
+   with the API key, `{"ttl": "900s", "usageLimit": 1}`. The token is single-use and expires
+   after 15 minutes at Pocket ID itself, so unused ones need no cleanup. The server records it in
+   `invite_signups`, and until it expires it holds one place of the invite's `max_uses`.
+3. The browser is redirected (303) to `<Pocket ID URL>/st/<token>`, Pocket ID's own signup page:
+   the person picks a username and email and registers a passkey there. Pocket ID has no way to
+   send the browser back to Harmony afterwards (the `redirect` parameter of `/st/` is dropped by
+   its signup page), so the invite page tells the person to return to the app.
+4. In the desktop app, the signed-out sign-in screen has **Join with an invite**. It reads the
+   invite without a session, shows **Create an account** (opens the invite page in the browser)
+   and **Sign in and join**. The sign-in is the normal OIDC login; the first one makes Pocket ID
+   push the new user to Harmony (the login-sync), and the app then accepts the invite it kept.
+
+Harmony never creates the account itself: Pocket ID does, and Harmony learns the user by SCIM.
+
 The client secret and the SCIM token are kept in the `idp_config` table and
 never logged. A client secret is only shown by Pocket ID once, so a missing or
 revoked stored secret is replaced by a new one.
