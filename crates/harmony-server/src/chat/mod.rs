@@ -28,6 +28,7 @@ mod auth;
 mod certs;
 mod channels;
 mod communities;
+pub mod creation;
 mod dms;
 pub mod envelope;
 mod error;
@@ -59,6 +60,7 @@ use axum::Router;
 
 pub use auth::{Caller, ChatAuth};
 pub use certs::{CertLookup, ChatCerts, StaticCerts, UnverifiableCerts};
+pub use creation::{NoAdmins, ServerAdmins};
 pub use error::{ChatCode, ChatError};
 pub use events::{
     ChatEvent, ChatEvents, GatewayChatEvents, NoEvents, RecordingEvents, SERVICE, Target,
@@ -82,6 +84,7 @@ pub const VERSION: &str = "0.1.0";
 
 /// Every route: method and path relative to [`BASE_PATH`]. Listed in the capabilities response.
 pub const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/server"),
     ("GET", "/actors/{fid}/profile"),
     ("PATCH", "/me/profile"),
     ("GET", "/me/spaces"),
@@ -185,6 +188,7 @@ pub const ROUTES: &[(&str, &str)] = &[
 
 fn routes() -> Router<ChatState> {
     Router::new()
+        .route("/server", axum::routing::get(creation::server_info))
         .merge(communities::routes())
         .merge(roles::routes())
         .merge(channels::routes())

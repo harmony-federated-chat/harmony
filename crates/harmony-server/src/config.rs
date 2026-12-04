@@ -152,6 +152,105 @@ pub struct ChatConfig {
     /// Whether accepting an invite without an account may start signup on this host (spec
     /// §10.1). The signup flow itself comes later. Default true.
     pub allow_invite_signups: bool,
+    /// Who may create communities on this server. An administrator can change it at runtime;
+    /// that override is kept in the database and wins over this value.
+    pub creation: CreationPolicy,
+}
+
+/// Which of this server's own users may create communities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalCreation {
+    /// Every local user.
+    #[default]
+    Everyone,
+    /// Only server administrators.
+    Admins,
+}
+
+impl LocalCreation {
+    /// The wire and configuration name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Everyone => "everyone",
+            Self::Admins => "admins",
+        }
+    }
+
+    /// Parses the wire and configuration name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "everyone" => Some(Self::Everyone),
+            "admins" => Some(Self::Admins),
+            _ => None,
+        }
+    }
+}
+
+/// Which actors of other servers (on FSATs) may create communities here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForeignCreation {
+    /// Nobody from other servers.
+    #[default]
+    Nobody,
+    /// Actors of every (allowed) server.
+    Everyone,
+    /// Actors of the servers on the allow list.
+    Allowlist,
+}
+
+impl ForeignCreation {
+    /// The wire and configuration name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nobody => "nobody",
+            Self::Everyone => "everyone",
+            Self::Allowlist => "allowlist",
+        }
+    }
+
+    /// Parses the wire and configuration name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "nobody" => Some(Self::Nobody),
+            "everyone" => Some(Self::Everyone),
+            "allowlist" => Some(Self::Allowlist),
+            _ => None,
+        }
+    }
+}
+
+/// Who may create communities on this server (chat spec §3.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreationPolicy {
+    /// This server's own users.
+    pub local: LocalCreation,
+    /// Actors of other servers.
+    pub foreign: ForeignCreation,
+    /// The domains `foreign = allowlist` admits, lowercase.
+    pub foreign_allow: Vec<String>,
+}
+
+impl CreationPolicy {
+    /// Whether an actor may create a community here. `admin` only matters for local actors;
+    /// `domain` is the home domain of a foreign actor.
+    #[must_use]
+    pub fn permits(&self, local: bool, admin: bool, domain: &str) -> bool {
+        if local {
+            return self.local == LocalCreation::Everyone || admin;
+        }
+        match self.foreign {
+            ForeignCreation::Nobody => false,
+            ForeignCreation::Everyone => true,
+            ForeignCreation::Allowlist => self
+                .foreign_allow
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(domain)),
+        }
+    }
 }
 
 impl Default for ChatConfig {
@@ -162,6 +261,7 @@ impl Default for ChatConfig {
             max_members: 10_000,
             local_communities_only: false,
             allow_invite_signups: true,
+            creation: CreationPolicy::default(),
         }
     }
 }
@@ -251,6 +351,9 @@ struct FileConfig {
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
+    community_creation_local: Option<String>,
+    community_creation_foreign: Option<String>,
+    community_creation_foreign_allow: Option<Vec<String>>,
     federation_allow: Option<Vec<String>>,
     federation_block: Option<Vec<String>>,
     federation_ca_file: Option<String>,
@@ -680,12 +783,60 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             self.file.allow_invite_signups,
             true,
         );
+        let local = match self.text(
+            "HARMONY_COMMUNITY_CREATION_LOCAL",
+            self.file.community_creation_local.as_ref(),
+        ) {
+            None => LocalCreation::Everyone,
+            Some(raw) => LocalCreation::parse(&raw).unwrap_or_else(|| {
+                self.problems.push(format!(
+                    "HARMONY_COMMUNITY_CREATION_LOCAL must be everyone or admins, got {raw:?}"
+                ));
+                LocalCreation::Everyone
+            }),
+        };
+        let foreign = match self.text(
+            "HARMONY_COMMUNITY_CREATION_FOREIGN",
+            self.file.community_creation_foreign.as_ref(),
+        ) {
+            None => ForeignCreation::Nobody,
+            Some(raw) => ForeignCreation::parse(&raw).unwrap_or_else(|| {
+                self.problems.push(format!(
+                    "HARMONY_COMMUNITY_CREATION_FOREIGN must be nobody, everyone or allowlist, got {raw:?}"
+                ));
+                ForeignCreation::Nobody
+            }),
+        };
+        let foreign_allow = match self.text("HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW", None) {
+            Some(raw) => raw
+                .split(',')
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+            None => self
+                .file
+                .community_creation_foreign_allow
+                .clone()
+                .unwrap_or_default(),
+        };
+        // The older switch stays: with it, nobody from other servers creates communities.
+        let foreign = if local_communities_only {
+            ForeignCreation::Nobody
+        } else {
+            foreign
+        };
+        let creation = CreationPolicy {
+            local,
+            foreign,
+            foreign_allow,
+        };
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
             local_communities_only,
             allow_invite_signups,
+            creation,
         }
     }
 

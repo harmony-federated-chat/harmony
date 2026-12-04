@@ -1,0 +1,790 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! User administration and account self-service (Harmony's own extension `harmony-admin`).
+//!
+//! The server proxies the Pocket ID admin API (see [`crate::idp::pocket_admin`]) with the API
+//! key it already holds, so clients never talk to Pocket ID's admin API. The routes live under
+//! [`BASE_PATH`]; `docs/admin-api.md` documents them.
+//!
+//! - `/me/...`: every signed-in user, for their own account.
+//! - `/admin/...`: server administrators only (403 for everybody else). A server administrator
+//!   is the user with the `ADMIN_EMAIL` address, or a Pocket ID administrator (its admin flag,
+//!   which a Pocket ID admin group grants).
+//! - Destructive actions (disable, delete, removing passkeys, revoking sessions) need the
+//!   sensitive action step-up of core §6.6 after the admin check, so a non-admin never gets a
+//!   challenge.
+//! - Changes happen at Pocket ID and reach Harmony through SCIM as ever; a sync is requested
+//!   right away, and the sessions of a disabled or deleted user are ended at once.
+//! - Links (one-time login, signup) are rate limited per signed-in user.
+
+mod dto;
+mod limit;
+
+use std::sync::Arc;
+
+use axum::{
+    Extension as AxumExtension, Json, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::{delete, get, post},
+};
+use harmony_core::fid::Fid;
+
+use crate::config::{ForeignCreation, LocalCreation};
+use uuid::Uuid;
+
+use self::{
+    dto::{
+        LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList, ProfileBody,
+        RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto, SignupLinkList,
+        UserDetailDto, UserDto, UserListDto,
+    },
+    limit::Limiter,
+};
+use crate::{
+    AppState,
+    auth::{AuthSession, end_actor_sessions, sensitive_session, terminate_gateway_sessions},
+    capabilities::{Capability, Endpoint, Extension},
+    error::{ApiError, ApiJson, ErrorCode, FieldError},
+    idp::pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
+    repo::sessions::{AuthenticatedSession, SessionRepo},
+};
+
+/// Base path of the extension.
+pub const BASE_PATH: &str = "/.p2/harmony-admin/v0";
+/// Namespace of the extension in the capabilities response.
+pub const SERVICE: &str = "harmony-admin";
+/// The extension's version.
+pub const VERSION: &str = "0.1.0";
+
+/// Every route: method and path relative to [`BASE_PATH`].
+pub const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/me"),
+    ("PATCH", "/me"),
+    ("POST", "/me/login-link"),
+    ("GET", "/me/passkeys"),
+    ("DELETE", "/me/passkeys/{id}"),
+    ("GET", "/admin/users"),
+    ("POST", "/admin/users"),
+    ("GET", "/admin/users/{id}"),
+    ("PATCH", "/admin/users/{id}"),
+    ("DELETE", "/admin/users/{id}"),
+    ("POST", "/admin/users/{id}/disable"),
+    ("POST", "/admin/users/{id}/enable"),
+    ("POST", "/admin/users/{id}/login-link"),
+    ("DELETE", "/admin/users/{id}/passkeys/{passkey}"),
+    ("DELETE", "/admin/users/{id}/sessions"),
+    ("DELETE", "/admin/users/{id}/sessions/{session}"),
+    ("GET", "/admin/signup-links"),
+    ("POST", "/admin/signup-links"),
+    ("DELETE", "/admin/signup-links/{id}"),
+    ("GET", "/admin/settings"),
+    ("PATCH", "/admin/settings"),
+];
+
+/// The extension, to mount with the others.
+///
+/// # Panics
+///
+/// Never in practice: the methods of [`ROUTES`] are valid.
+#[must_use]
+pub fn extension() -> Extension {
+    let router = Router::new()
+        .route("/me", get(me).patch(update_me))
+        .route("/me/login-link", post(my_login_link))
+        .route("/me/passkeys", get(my_passkeys))
+        .route("/me/passkeys/{id}", delete(remove_my_passkey))
+        .route("/admin/users", get(list_users).post(create_user))
+        .route(
+            "/admin/users/{id}",
+            get(user_detail).patch(update_user).delete(delete_user),
+        )
+        .route("/admin/users/{id}/disable", post(disable_user))
+        .route("/admin/users/{id}/enable", post(enable_user))
+        .route("/admin/users/{id}/login-link", post(user_login_link))
+        .route(
+            "/admin/users/{id}/passkeys/{passkey}",
+            delete(remove_user_passkey),
+        )
+        .route("/admin/users/{id}/sessions", delete(revoke_user_sessions))
+        .route(
+            "/admin/users/{id}/sessions/{session}",
+            delete(revoke_user_session),
+        )
+        .route(
+            "/admin/signup-links",
+            get(list_signup_links).post(create_signup_link),
+        )
+        .route("/admin/signup-links/{id}", delete(delete_signup_link))
+        .route("/admin/settings", get(get_settings).patch(patch_settings))
+        .layer(AxumExtension(Arc::new(Limiter::default())));
+    let mut extension = Extension::new(BASE_PATH, Capability::new(SERVICE, [VERSION]), router);
+    for (method, path) in ROUTES {
+        let method = axum::http::Method::from_bytes(method.as_bytes()).expect("a valid method");
+        extension = extension.endpoint(Endpoint::new(&method, format!("{BASE_PATH}{path}")));
+    }
+    extension
+}
+
+// ---------------------------------------------------------------- shared helpers
+
+fn pocket(state: &AppState) -> Result<PocketAdmin, ApiError> {
+    state
+        .config
+        .pocket_id
+        .as_ref()
+        .map(PocketAdmin::new)
+        .ok_or_else(|| {
+            ApiError::new(ErrorCode::NotConfigured)
+                .detail("user administration needs the bundled Pocket ID")
+        })
+}
+
+impl From<AdminError> for ApiError {
+    fn from(err: AdminError) -> Self {
+        match err {
+            AdminError::NotFound => ApiError::new(ErrorCode::NotFound).detail("no such user"),
+            AdminError::Rejected {
+                status: 409,
+                message,
+            } => ApiError::new(ErrorCode::Conflict).detail(message),
+            AdminError::Rejected {
+                status: 400 | 422,
+                message,
+            } => ApiError::new(ErrorCode::ValidationFailed).detail(message),
+            AdminError::Rejected { status, message } => {
+                tracing::warn!(status, "Pocket ID refused an admin request: {message}");
+                ApiError::new(ErrorCode::Unavailable)
+                    .detail("the identity provider refused the request")
+            }
+            AdminError::Unavailable(why) => {
+                tracing::warn!("Pocket ID unavailable: {why}");
+                ApiError::new(ErrorCode::Unavailable).detail("the identity provider is unavailable")
+            }
+            AdminError::Unexpected(why) => {
+                tracing::error!("{why}");
+                ApiError::new(ErrorCode::Internal)
+            }
+        }
+    }
+}
+
+/// The caller's Pocket ID record, and whether they are a server administrator.
+async fn caller(
+    state: &AppState,
+    pocket: &PocketAdmin,
+    session: &AuthenticatedSession,
+) -> Result<(PocketUser, bool), ApiError> {
+    let user = pocket.user(&session.oidc_sub).await?;
+    let admin_email = state
+        .config
+        .pocket_id
+        .as_ref()
+        .and_then(|p| p.admin_email.as_deref())
+        .filter(|e| !e.is_empty());
+    let is_admin = is_admin_user(admin_email, &user);
+    Ok((user, is_admin))
+}
+
+fn is_admin_user(admin_email: Option<&str>, user: &PocketUser) -> bool {
+    user.is_admin
+        || matches!((&user.email, admin_email), (Some(have), Some(want)) if have.eq_ignore_ascii_case(want))
+}
+
+/// Tells chat which local actors are server administrators: the actor's identity provider
+/// user is an administrator (or has the `ADMIN_EMAIL` address).
+pub struct PocketAdmins {
+    pool: sqlx::PgPool,
+    config: Arc<crate::Config>,
+}
+
+impl PocketAdmins {
+    /// For the server `state` belongs to.
+    #[must_use]
+    pub fn new(state: &AppState) -> Self {
+        Self {
+            pool: state.pool.clone(),
+            config: Arc::clone(&state.config),
+        }
+    }
+}
+
+impl crate::chat::ServerAdmins for PocketAdmins {
+    fn is_admin<'a>(&'a self, fid: &'a str) -> crate::gateway::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(pocket_config) = self.config.pocket_id.as_ref() else {
+                return false;
+            };
+            let localpart = fid.split('@').next().unwrap_or_default();
+            let Ok(Some(actor)) = crate::repo::ActorRepo::new(self.pool.clone())
+                .find_by_localpart(localpart)
+                .await
+            else {
+                return false;
+            };
+            match PocketAdmin::new(pocket_config)
+                .user(&actor.external_id)
+                .await
+            {
+                Ok(user) => is_admin_user(
+                    pocket_config
+                        .admin_email
+                        .as_deref()
+                        .filter(|e| !e.is_empty()),
+                    &user,
+                ),
+                Err(err) => {
+                    tracing::warn!("could not tell whether {fid} is an administrator: {err}");
+                    false
+                }
+            }
+        })
+    }
+}
+
+/// The pocket client for a server administrator; everybody else gets 403.
+async fn admin(state: &AppState, session: &AuthenticatedSession) -> Result<PocketAdmin, ApiError> {
+    let pocket = pocket(state)?;
+    match caller(state, &pocket, session).await {
+        Ok((_, true)) => Ok(pocket),
+        Ok((_, false)) => Err(forbidden()),
+        Err(err) if err.code() == ErrorCode::NotFound => Err(forbidden()),
+        Err(err) => Err(err),
+    }
+}
+
+fn forbidden() -> ApiError {
+    ApiError::new(ErrorCode::Forbidden).detail("this needs a server administrator")
+}
+
+/// The core §6.6 step-up for the session of `headers`.
+async fn step_up(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    sensitive_session(state, headers)
+        .await
+        .map(drop)
+        .map_err(crate::auth::SensitiveRejection::into_api_error)
+}
+
+fn not_yourself(session: &AuthenticatedSession, id: &str) -> Result<(), ApiError> {
+    if session.oidc_sub == id {
+        Err(ApiError::new(ErrorCode::Conflict)
+            .detail("you cannot do this to your own account; ask another administrator"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Ends every session of the person `sub` now: tokens revoked, certificates invalidated,
+/// gateway connections closed, chat devices retired.
+async fn end_sessions_of(state: &AppState, iss: &str, sub: &str) {
+    let fids = match SessionRepo::new(state.pool.clone())
+        .fids_for_sub(iss, sub)
+        .await
+    {
+        Ok(fids) => fids,
+        Err(err) => {
+            tracing::error!(error = %err, "could not look up the sessions of a disabled user");
+            return;
+        }
+    };
+    for fid in fids {
+        if let Ok(fid) = fid.parse::<Fid>() {
+            end_actor_sessions(state, &fid).await;
+        }
+    }
+}
+
+fn bad_field(field: &str, message: &str) -> ApiError {
+    ApiError::validation(vec![FieldError::new(field, message)])
+}
+
+fn check_name(field: &str, value: &str) -> Result<(), ApiError> {
+    let chars = value.trim().chars().count();
+    if (1..=64).contains(&chars) {
+        Ok(())
+    } else {
+        Err(bad_field(field, "must be 1 to 64 characters"))
+    }
+}
+
+fn check_email(value: &str) -> Result<(), ApiError> {
+    let ok = value.len() <= 254
+        && value.split_once('@').is_some_and(|(local, host)| {
+            !local.is_empty() && host.contains('.') && !value.contains(char::is_whitespace)
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(bad_field("email", "must be an email address"))
+    }
+}
+
+fn check_username(value: &str) -> Result<(), ApiError> {
+    let ok = (1..=32).contains(&value.len())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value.ends_with(|c: char| c.is_ascii_alphanumeric());
+    if ok {
+        Ok(())
+    } else {
+        Err(bad_field(
+            "username",
+            "1 to 32 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit",
+        ))
+    }
+}
+
+async fn user_dto(state: &AppState, iss: &str, user: &PocketUser) -> Result<UserDto, ApiError> {
+    let seen = SessionRepo::new(state.pool.clone())
+        .last_seen_by_sub(iss, std::slice::from_ref(&user.id))
+        .await?;
+    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)))
+}
+
+// ---------------------------------------------------------------- own account
+
+async fn me(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> Result<Json<MeDto>, ApiError> {
+    let pocket = pocket(&state)?;
+    let (user, is_admin) = caller(&state, &pocket, &session).await?;
+    let passkeys = pocket.passkeys(&user.id).await?;
+    Ok(Json(MeDto {
+        user: UserDto::new(&user, None),
+        is_admin,
+        passkeys: passkeys.iter().map(PasskeyDto::from).collect(),
+    }))
+}
+
+async fn update_me(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    ApiJson(body): ApiJson<ProfileBody>,
+) -> Result<Json<UserDto>, ApiError> {
+    let pocket = pocket(&state)?;
+    let fields = body.into_fields()?;
+    let user = pocket.update_user(&session.oidc_sub, &fields).await?;
+    pocket.sync_scim().await;
+    Ok(Json(UserDto::new(&user, None)))
+}
+
+async fn my_login_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+    body: Bytes,
+) -> Result<Json<LinkDto>, ApiError> {
+    limiter.check(&session.actor_fid)?;
+    let pocket = pocket(&state)?;
+    let minutes = link_minutes(&body)?;
+    link_for(&pocket, &session.oidc_sub, minutes)
+        .await
+        .map(Json)
+}
+
+/// The optional `{"minutes": n}` body of a link request.
+fn link_minutes(body: &[u8]) -> Result<Option<u64>, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice::<LinkBody>(body)
+        .map_err(|_| {
+            ApiError::new(ErrorCode::BadRequest).detail("the body is not valid JSON for this route")
+        })?
+        .minutes()
+}
+
+async fn link_for(
+    pocket: &PocketAdmin,
+    id: &str,
+    minutes: Option<u64>,
+) -> Result<LinkDto, ApiError> {
+    let minutes = minutes.unwrap_or(15);
+    let token = pocket.one_time_token(id, &format!("{minutes}m")).await?;
+    Ok(LinkDto {
+        url: pocket.login_link(&token),
+        token,
+        expires_at: crate::auth::unix_now() + minutes * 60,
+    })
+}
+
+async fn my_passkeys(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> Result<Json<PasskeyList>, ApiError> {
+    let pocket = pocket(&state)?;
+    let passkeys = pocket.passkeys(&session.oidc_sub).await?;
+    Ok(Json(PasskeyList {
+        passkeys: passkeys.iter().map(PasskeyDto::from).collect(),
+    }))
+}
+
+async fn remove_my_passkey(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let pocket = pocket(&state)?;
+    let passkeys = pocket.passkeys(&session.oidc_sub).await?;
+    if !passkeys.iter().any(|p| p.id == id) {
+        return Err(ApiError::new(ErrorCode::NotFound).detail("no such passkey"));
+    }
+    if passkeys.len() < 2 {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("this is your only passkey; add another one first"));
+    }
+    step_up(&state, &headers).await?;
+    pocket.delete_passkey(&session.oidc_sub, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- users
+
+async fn list_users(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<UserListDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let page = pocket
+        .list_users(
+            query.search.as_deref(),
+            query.page.unwrap_or(1).max(1),
+            limit,
+        )
+        .await?;
+    let subs: Vec<String> = page.users.iter().map(|u| u.id.clone()).collect();
+    let seen = SessionRepo::new(state.pool.clone())
+        .last_seen_by_sub(&session.oidc_iss, &subs)
+        .await?;
+    let users = page
+        .users
+        .iter()
+        .map(|u| UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at)))
+        .collect();
+    Ok(Json(UserListDto {
+        users,
+        total: page.total,
+        page: page.page,
+        pages: page.pages,
+    }))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    ApiJson(body): ApiJson<NewUserBody>,
+) -> Result<(StatusCode, Json<UserDto>), ApiError> {
+    let pocket = admin(&state, &session).await?;
+    check_username(&body.username)?;
+    check_email(&body.email)?;
+    check_name("display_name", &body.display_name)?;
+    let user = pocket
+        .create_user(&UserFields {
+            username: Some(body.username),
+            email: Some(body.email),
+            first_name: Some(body.display_name.clone()),
+            display_name: Some(body.display_name),
+            is_admin: Some(body.is_admin),
+            ..UserFields::default()
+        })
+        .await?;
+    pocket.sync_scim().await;
+    Ok((StatusCode::CREATED, Json(UserDto::new(&user, None))))
+}
+
+async fn user_detail(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<Json<UserDetailDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let user = pocket.user(&id).await?;
+    let passkeys = pocket.passkeys(&id).await?;
+    let sessions = SessionRepo::new(state.pool.clone())
+        .list_for_sub(&session.oidc_iss, &id)
+        .await?;
+    Ok(Json(UserDetailDto {
+        user: user_dto(&state, &session.oidc_iss, &user).await?,
+        passkeys: passkeys.iter().map(PasskeyDto::from).collect(),
+        sessions,
+    }))
+}
+
+async fn update_user(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ProfileBody>,
+) -> Result<Json<UserDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let fields = body.into_fields()?;
+    let user = pocket.update_user(&id, &fields).await?;
+    pocket.sync_scim().await;
+    Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
+}
+
+async fn disable_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<Json<UserDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    not_yourself(&session, &id)?;
+    pocket.user(&id).await?;
+    step_up(&state, &headers).await?;
+    let user = pocket
+        .update_user(
+            &id,
+            &UserFields {
+                disabled: Some(true),
+                ..UserFields::default()
+            },
+        )
+        .await?;
+    end_sessions_of(&state, &session.oidc_iss, &id).await;
+    pocket.sync_scim().await;
+    Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
+}
+
+async fn enable_user(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<Json<UserDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let user = pocket
+        .update_user(
+            &id,
+            &UserFields {
+                disabled: Some(false),
+                ..UserFields::default()
+            },
+        )
+        .await?;
+    pocket.sync_scim().await;
+    Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    not_yourself(&session, &id)?;
+    pocket.user(&id).await?;
+    step_up(&state, &headers).await?;
+    // Sessions first: once the user is gone nothing maps their sessions back to them.
+    end_sessions_of(&state, &session.oidc_iss, &id).await;
+    pocket.delete_user(&id).await?;
+    pocket.sync_scim().await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user_login_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<LinkDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    limiter.check(&session.actor_fid)?;
+    let minutes = link_minutes(&body)?;
+    link_for(&pocket, &id, minutes).await.map(Json)
+}
+
+async fn remove_user_passkey(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path((id, passkey)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    step_up(&state, &headers).await?;
+    pocket
+        .delete_passkey(&id, &passkey)
+        .await
+        .map_err(|err| match err {
+            AdminError::NotFound => ApiError::new(ErrorCode::NotFound).detail("no such passkey"),
+            other => other.into(),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_user_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<Json<RevokedDto>, ApiError> {
+    admin(&state, &session).await?;
+    step_up(&state, &headers).await?;
+    let repo = SessionRepo::new(state.pool.clone());
+    let count = repo.list_for_sub(&session.oidc_iss, &id).await?.len();
+    end_sessions_of(&state, &session.oidc_iss, &id).await;
+    Ok(Json(RevokedDto { revoked: count }))
+}
+
+async fn revoke_user_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthSession(session): AuthSession,
+    Path((id, record)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    admin(&state, &session).await?;
+    let not_found = || ApiError::new(ErrorCode::NotFound).detail("no such session");
+    let record: Uuid = record.parse().map_err(|_| not_found())?;
+    step_up(&state, &headers).await?;
+    let revoked = SessionRepo::new(state.pool.clone())
+        .revoke_for_sub(&session.oidc_iss, &id, record)
+        .await?
+        .ok_or_else(not_found)?;
+    terminate_gateway_sessions(&state, &[revoked]).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------- signup links and settings
+
+async fn list_signup_links(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> Result<Json<SignupLinkList>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let tokens = pocket.signup_tokens().await?;
+    Ok(Json(SignupLinkList {
+        links: tokens
+            .iter()
+            .map(|t| SignupLinkDto::new(t, &pocket))
+            .collect(),
+    }))
+}
+
+async fn create_signup_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+    ApiJson(body): ApiJson<SignupLinkBody>,
+) -> Result<(StatusCode, Json<SignupLinkDto>), ApiError> {
+    let pocket = admin(&state, &session).await?;
+    limiter.check(&session.actor_fid)?;
+    let (hours, uses) = body.validated()?;
+    let token = pocket
+        .create_signup_token(&format!("{hours}h"), uses)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SignupLinkDto::new(&token, &pocket)),
+    ))
+}
+
+async fn delete_signup_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    pocket.delete_signup_token(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+const SIGNUPS: &str = "allowUserSignups";
+const LOGIN_CODES: &str = "emailOneTimeAccessAsUnauthenticatedEnabled";
+
+async fn settings_dto(state: &AppState, pocket: &PocketAdmin) -> Result<SettingsDto, ApiError> {
+    let policy = crate::chat::creation::current(&state.pool, &state.config.chat.creation).await?;
+    let settings = pocket.settings().await?;
+    let text = |key: &str| {
+        settings
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    Ok(SettingsDto {
+        community_creation: crate::chat::creation::policy_json(&policy),
+        allow_signups: text(SIGNUPS).to_owned(),
+        email_login_codes: text(LOGIN_CODES) == "true",
+        smtp_configured: !text("smtpHost").is_empty(),
+    })
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> Result<Json<SettingsDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    settings_dto(&state, &pocket).await.map(Json)
+}
+
+async fn patch_settings(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    ApiJson(body): ApiJson<SettingsPatch>,
+) -> Result<Json<SettingsDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let mut changes: Vec<(&str, &str)> = Vec::new();
+    if let Some(mode) = body.allow_signups.as_deref() {
+        if !matches!(mode, "disabled" | "withToken") {
+            return Err(bad_field(
+                "allow_signups",
+                "must be \"disabled\" or \"withToken\"",
+            ));
+        }
+        changes.push((SIGNUPS, mode));
+    }
+    if let Some(on) = body.email_login_codes {
+        changes.push((LOGIN_CODES, if on { "true" } else { "false" }));
+    }
+    if !changes.is_empty() {
+        pocket.update_settings(&changes).await?;
+    }
+    if let Some(change) = body.community_creation {
+        let mut policy =
+            crate::chat::creation::current(&state.pool, &state.config.chat.creation).await?;
+        if let Some(local) = change.local {
+            policy.local = LocalCreation::parse(&local).ok_or_else(|| {
+                bad_field(
+                    "community_creation.local",
+                    "must be \"everyone\" or \"admins\"",
+                )
+            })?;
+        }
+        if let Some(foreign) = change.foreign {
+            policy.foreign = ForeignCreation::parse(&foreign).ok_or_else(|| {
+                bad_field(
+                    "community_creation.foreign",
+                    "must be \"nobody\", \"everyone\" or \"allowlist\"",
+                )
+            })?;
+        }
+        if let Some(allow) = change.foreign_allow {
+            policy.foreign_allow = allow
+                .iter()
+                .map(|d| d.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect();
+            if policy
+                .foreign_allow
+                .iter()
+                .any(|d| d.contains(['/', ' ', '@']))
+            {
+                return Err(bad_field(
+                    "community_creation.foreign_allow",
+                    "must be domain names",
+                ));
+            }
+        }
+        crate::chat::creation::store(&state.pool, &policy).await?;
+    }
+    settings_dto(&state, &pocket).await.map(Json)
+}

@@ -5,6 +5,8 @@
 //! records (core §6.4.1), sensitive action challenges (§6.6) and back-channel
 //! logout replay protection. Secrets arrive here already hashed.
 
+mod admin;
+
 use harmony_core::auth::SessionRecord;
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;

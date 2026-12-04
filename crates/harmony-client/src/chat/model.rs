@@ -457,3 +457,49 @@ pub struct VaultStatus {
     /// Number of backup records on the provider.
     pub record_count: u64,
 }
+
+/// Who may create communities on a host, as `GET /server` advertises it (chat spec §3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CreationPolicy {
+    /// `everyone` or `admins`: the host's own users.
+    #[serde(default)]
+    pub local: String,
+    /// `nobody`, `allowlist` or `everyone`: actors of other servers.
+    #[serde(default)]
+    pub foreign: String,
+    /// The domains `allowlist` admits.
+    #[serde(default)]
+    pub foreign_allow: Vec<String>,
+}
+
+impl CreationPolicy {
+    /// Why an actor of `home_domain` cannot create communities on this host, if the policy says
+    /// so. `None` means the policy allows it, or depends on the actor's rights on the host (a
+    /// local actor with `local = admins` is decided by the server).
+    #[must_use]
+    pub fn foreign_refusal(&self, home_domain: &str) -> Option<String> {
+        match self.foreign.as_str() {
+            "everyone" => None,
+            "allowlist"
+                if self
+                    .foreign_allow
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(home_domain)) =>
+            {
+                None
+            }
+            "allowlist" => Some(
+                "This server only hosts communities for some other servers, not yours.".to_owned(),
+            ),
+            _ => Some("This server doesn't host communities for other servers.".to_owned()),
+        }
+    }
+}
+
+/// The answer of `GET /server`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ServerInfo {
+    /// Who may create communities.
+    #[serde(default)]
+    pub community_creation: CreationPolicy,
+}

@@ -27,7 +27,7 @@ use super::inner::{ClientStorage, Inner, chat_namespace};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
-    NewChannel, NewInvite, NewRole, Paged, Profile, ReadState, Role, Space,
+    NewChannel, NewInvite, NewRole, Paged, Profile, ReadState, Role, ServerInfo, Space,
 };
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 
@@ -339,6 +339,59 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         self.inner.remember_view(&view);
+        Ok(view)
+    }
+
+    /// What the host of `domain` says about itself: who may create communities there. Needs no
+    /// account on that host, but connects to it (an FSAT for a foreign host).
+    ///
+    /// # Errors
+    ///
+    /// If the host cannot be reached.
+    pub async fn server_info_on(&self, domain: &str) -> ChatResult<ServerInfo> {
+        self.registry
+            .host(domain)
+            .await?
+            .api
+            .typed(Method::GET, "/server", &[], None)
+            .await
+    }
+
+    /// Creates a community on `domain` (chat spec §3.1: any host the creator has an account or
+    /// an FSAT on). For a foreign host the actor gets an FSAT first and the host's advertised
+    /// policy is checked before anything is sent.
+    ///
+    /// # Errors
+    ///
+    /// `COMMUNITY_CREATION_RESTRICTED` when the policy refuses (also decided locally from the
+    /// advertised policy), if the host cannot be reached, or any API error.
+    pub async fn create_community_on(&self, domain: &str, name: &str) -> ChatResult<CommunityView> {
+        let host = self.registry.host(domain).await?;
+        if !host.home {
+            let info: ServerInfo = host.api.typed(Method::GET, "/server", &[], None).await?;
+            if let Some(reason) = info
+                .community_creation
+                .foreign_refusal(&self.registry.home_domain)
+            {
+                return Err(ChatError::Api {
+                    status: 403,
+                    code: ChatErrorCode::CommunityCreationRestricted,
+                    message: reason,
+                    details: serde_json::Value::Null,
+                    retry_after: None,
+                });
+            }
+        }
+        let view: CommunityView = host
+            .api
+            .typed(
+                Method::POST,
+                "/communities",
+                &[],
+                Some(&json!({ "name": name })),
+            )
+            .await?;
+        host.remember_view(&view);
         Ok(view)
     }
 

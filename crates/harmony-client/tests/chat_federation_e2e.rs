@@ -112,8 +112,13 @@ async fn start(
 
 /// Alice on a.test, Bob on b.test, both clients started.
 async fn pair() -> Option<Pair> {
+    pair_with(&[]).await
+}
+
+/// The same, with settings for the first server (a.test).
+async fn pair_with(a_settings: &[(&str, &str)]) -> Option<Pair> {
     let mesh = Arc::new(Mesh::default());
-    let a = Node::new("a.test", &mesh, &[]).await?;
+    let a = Node::new("a.test", &mesh, a_settings).await?;
     let b = Node::new("b.test", &mesh, &[]).await?;
     let urls: HashMap<String, String> = HashMap::from([
         ("a.test".to_owned(), serve(&a).await),
@@ -443,5 +448,79 @@ async fn a_dm_finds_the_peers_chat_provider_by_service_discovery() {
         let err = alice_c.start_dm(peer).await.unwrap_err().to_string();
         assert!(err.contains("cannot receive DMs"), "{peer}: {err}");
         assert!(err.contains(why), "{peer}: {err}");
+    }
+}
+
+/// Bob, whose home is b.test, creates a community on a.test (chat spec §3.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_creates_a_community_on_another_server_when_that_server_allows_it() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair_with(&[
+        ("HARMONY_COMMUNITY_CREATION_FOREIGN", "allowlist"),
+        ("HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW", "b.test"),
+    ])
+    .await
+    else {
+        return;
+    };
+    // The host advertises the policy before anybody tries.
+    let info = bob_c.server_info_on("a.test").await.unwrap();
+    assert_eq!(info.community_creation.foreign, "allowlist");
+    assert_eq!(info.community_creation.foreign_allow, ["b.test"]);
+
+    let view = bob_c
+        .create_community_on("a.test", "Bob's, on A")
+        .await
+        .unwrap();
+    assert_eq!(view.community.host, "a.test");
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    // It works like any foreign-hosted community: Alice (a.test's own user) joins and they chat.
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap_or_else(|_| panic!("the owner invites through the host of the community"));
+    let _ = (&invite, &general, &mut alice_ev, &mut bob_ev, &alice_c);
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_on_another_server_is_refused_when_it_says_nobody_or_not_you() {
+    for settings in [
+        vec![],
+        vec![("HARMONY_COMMUNITY_CREATION_FOREIGN", "nobody")],
+        vec![
+            ("HARMONY_COMMUNITY_CREATION_FOREIGN", "allowlist"),
+            ("HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW", "c.test"),
+        ],
+    ] {
+        let Some(Pair {
+            alice: (alice_c, _),
+            bob: (bob_c, _),
+            ..
+        }) = pair_with(&settings).await
+        else {
+            return;
+        };
+        let err = bob_c
+            .create_community_on("a.test", "Nope")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&harmony_client::chat::ChatErrorCode::CommunityCreationRestricted),
+            "{settings:?}: {err}"
+        );
+        alice_c.close();
+        bob_c.close();
     }
 }

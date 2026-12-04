@@ -47,6 +47,8 @@ pub enum ChatErrorCode {
     RateLimited,
     /// `UNSUPPORTED`.
     Unsupported,
+    /// `COMMUNITY_CREATION_RESTRICTED`: the host does not let this actor create communities.
+    CommunityCreationRestricted,
     /// A code this client does not know.
     Other(String),
 }
@@ -57,6 +59,7 @@ impl ChatErrorCode {
     pub fn parse(code: &str) -> Self {
         match code {
             "VALIDATION_FAILED" => Self::ValidationFailed,
+            "COMMUNITY_CREATION_RESTRICTED" => Self::CommunityCreationRestricted,
             "SIGNATURE_INVALID" => Self::SignatureInvalid,
             "INVALID_COMMIT" => Self::InvalidCommit,
             "LIMIT_REACHED" => Self::LimitReached,

@@ -235,6 +235,76 @@ echo "ok: a user created at Pocket ID signed in at once, with no manual sync"
 [ "$(psql_harmony "SELECT count(*) FROM actors WHERE external_id = '$fresh_id' AND active" | tr -d '[:space:]')" = 1 ]
 echo "ok: the on-demand sync created the actor"
 
+# Administration and account self-service (harmony-admin): the server proxies the Pocket ID admin
+# API. The administrator and a plain user sign in the way a script can.
+admin_id=$(pid_api users | json "[u['id'] for u in d['data'] if u['email'] == '$ADMIN_EMAIL'][0]")
+browser_login "$admin_id"
+admin_hsat=$hsat
+browser_login "$login_id"
+user_hsat=$hsat
+adm=$base/.p2/harmony-admin/v0
+api() { # hsat, method, path, [json]
+    curl -sS --max-time 30 -X "$2" -H "Authorization: Bearer $1" -H 'Content-Type: application/json' ${4:+-d "$4"} "$adm$3"
+}
+api_code() { # hsat, method, path, [json]
+    curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X "$2" -H "Authorization: Bearer $1" -H 'Content-Type: application/json' ${4:+-d "$4"} "$adm$3"
+}
+[ "$(api "$user_hsat" GET /me | json "d['is_admin']")" = False ]
+[ "$(api_code "$user_hsat" GET /admin/users)" = 403 ]
+[ "$(api_code "$user_hsat" POST /admin/signup-links '{"hours":1,"uses":1}')" = 403 ]
+echo "ok: a plain user has no administration (403) but can read their own account"
+[ "$(api "$admin_hsat" GET /me | json "d['is_admin']")" = True ]
+[ "$(api "$admin_hsat" GET '/admin/users?search=loginsmoke' | json "d['total']")" = 1 ]
+echo "ok: the administrator lists and searches users"
+
+created=$(api "$admin_hsat" POST /admin/users '{"username":"adminsmoke","email":"adminsmoke@example.org","display_name":"Admin Smoke"}')
+created_id=$(echo "$created" | json "d['id']")
+[ "$(pid_api "users/$created_id" | json "d['username']")" = adminsmoke ]
+wait_sql "a user created by the administrator became an actor through SCIM" \
+    "SELECT count(*) FROM actors WHERE external_id = '$created_id' AND active" 1
+api "$admin_hsat" PATCH "/admin/users/$created_id" '{"display_name":"Admin Smoke 2"}' >/dev/null
+[ "$(pid_api "users/$created_id" | json "d['displayName']")" = "Admin Smoke 2" ]
+echo "ok: the administrator edited the user at Pocket ID"
+
+link=$(api "$admin_hsat" POST "/admin/users/$created_id/login-link" '{"minutes":5}')
+case "$(echo "$link" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/lc/"*) ;; *) echo "odd login link: $link" >&2; exit 1 ;; esac
+link_token=$(echo "$link" | json "d['token']")
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$link_token")" = 200 ]
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$link_token")" != 200 ]
+echo "ok: the one-time login link of a user works once"
+own=$(api "$user_hsat" POST /me/login-link '{}')
+case "$(echo "$own" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/lc/"*) ;; *) echo "odd own link: $own" >&2; exit 1 ;; esac
+echo "ok: a user makes a one-time link for a new device"
+
+signup=$(api "$admin_hsat" POST /admin/signup-links '{"hours":1,"uses":1}')
+signup_id=$(echo "$signup" | json "d['id']")
+case "$(echo "$signup" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/st/"*) ;; *) echo "odd signup link: $signup" >&2; exit 1 ;; esac
+[ "$(api "$admin_hsat" GET /admin/signup-links | json "len(d['links'])")" = 1 ]
+[ "$(api_code "$admin_hsat" DELETE "/admin/signup-links/$signup_id")" = 204 ]
+[ "$(api "$admin_hsat" GET /admin/signup-links | json "len(d['links'])")" = 0 ]
+echo "ok: signup links are made and deleted"
+
+# Destructive actions are sensitive (core section 6.6): without the confirmation the server
+# answers with a challenge and changes nothing.
+[ "$(api_code "$admin_hsat" POST "/admin/users/$login_id/disable")" = 401 ]
+[ "$(pid_api "users/$login_id" | json "d['disabled']")" = False ]
+echo "ok: disabling a user asks for the step-up confirmation first"
+# The confirmation itself is a fresh passkey login at Pocket ID (prompt=login), which a script
+# cannot present; tests/admin.rs and the client tests cover the confirmed path.
+[ "$(api_code "$admin_hsat" DELETE "/admin/users/$created_id/passkeys/none")" = 401 ]
+[ "$(api_code "$admin_hsat" DELETE "/admin/users/$created_id")" = 401 ]
+[ "$(pid_api "users/$created_id" | json "d['username']")" = adminsmoke ]
+echo "ok: deleting a user and removing a passkey ask for the confirmation too, and changed nothing"
+
+# Community creation policy: an administrator edits it, and the server advertises it without a token.
+chat=$base/.p2/harmony-chat/v0
+[ "$(fetch "$chat/server" | json "d['community_creation']['foreign']")" = nobody ]
+api "$admin_hsat" PATCH /admin/settings '{"community_creation":{"local":"admins","foreign":"allowlist","foreign_allow":["b.example"]}}' >/dev/null
+[ "$(fetch "$chat/server" | json "d['community_creation']['local']")" = admins ]
+[ "$(fetch "$chat/server" | json "d['community_creation']['foreign_allow'][0]")" = b.example ]
+api "$admin_hsat" PATCH /admin/settings '{"community_creation":{"local":"everyone","foreign":"nobody","foreign_allow":[]}}' >/dev/null
+echo "ok: the community creation policy is edited by an administrator and advertised"
+
 # Signup through an invite link, against the real Pocket ID. Pocket ID needs a passkey for the
 # last step of a signup, which a script cannot present; the account is made through the same
 # signup token without it, and the session cookie it gives is the browser's.

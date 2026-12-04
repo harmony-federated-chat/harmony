@@ -118,6 +118,7 @@ pub struct World {
     pub events: Arc<RecordingEvents>,
     pub tokens: Arc<StaticTokens>,
     pub certs: Arc<StaticCerts>,
+    pub admins: Arc<harmony_server::chat::testing::StaticAdmins>,
     pub pool: PgPool,
     pub handle: harmony_server::chat::ChatHandle,
     pub dir: tempfile::TempDir,
@@ -181,6 +182,12 @@ impl World {
             .await
             .unwrap();
         harmony_server::db::migrate(&pool).await.unwrap();
+        // A runtime override of the creation policy (set by the administration tests) would
+        // win over the configuration these tests build.
+        sqlx::query("DELETE FROM server_meta WHERE key = 'community_creation_policy'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut config: Config = {
             let vars = [
@@ -204,10 +211,12 @@ impl World {
         let events = Arc::new(RecordingEvents::default());
         let tokens = Arc::new(StaticTokens::default());
         let certs = Arc::new(StaticCerts::default());
+        let admins = Arc::new(harmony_server::chat::testing::StaticAdmins::default());
         let services = ChatServices::new(&state)
             .with_auth(tokens.clone())
             .with_events(events.clone())
             .with_certs(certs.clone())
+            .with_admins(admins.clone())
             .with_sensitive(Arc::new(HeaderSensitive))
             .with_mls_policy(policy)
             .with_settings(settings);
@@ -219,6 +228,7 @@ impl World {
             events,
             tokens,
             certs,
+            admins,
             pool,
             handle,
             dir,

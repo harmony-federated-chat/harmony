@@ -8,6 +8,7 @@ pub mod idp;
 
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
 
+pub mod admin;
 pub mod auth;
 pub mod capabilities;
 pub mod chat;

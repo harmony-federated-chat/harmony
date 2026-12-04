@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         drop(handle.spawn_sweeper(CHAT_SWEEP_PERIOD));
     }
     extensions.push(chat);
+    extensions.push(crate::admin::extension());
     router_with(state, extensions)
 }
 

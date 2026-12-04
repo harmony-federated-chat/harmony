@@ -36,6 +36,7 @@ pub enum ChatCode {
     Unsupported,
     Internal,
     Unavailable,
+    CommunityCreationRestricted,
 }
 
 impl ChatCode {
@@ -64,6 +65,7 @@ impl ChatCode {
             Self::Unsupported => "UNSUPPORTED",
             Self::Internal => "INTERNAL",
             Self::Unavailable => "UNAVAILABLE",
+            Self::CommunityCreationRestricted => "COMMUNITY_CREATION_RESTRICTED",
         }
     }
 
@@ -76,7 +78,10 @@ impl ChatCode {
             | Self::InvalidCommit
             | Self::LimitReached => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::MissingPermission | Self::Banned | Self::RoleHierarchy => StatusCode::FORBIDDEN,
+            Self::MissingPermission
+            | Self::Banned
+            | Self::RoleHierarchy
+            | Self::CommunityCreationRestricted => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::StaleEpoch
             | Self::GroupPending

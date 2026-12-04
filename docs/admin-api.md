@@ -1,0 +1,87 @@
+# Administration and account API (`harmony-admin`)
+
+Harmony's own extension, not a polyproto one. It lets a signed-in user look after their own
+sign-in methods, and lets server administrators look after the people of the server. The server
+proxies the Pocket ID admin API with the API key it already holds (`HARMONY_POCKET_ID_API_KEY`),
+so clients never see that key or Pocket ID's admin API.
+
+- Base path: `/.p2/harmony-admin/v0`. The extension is listed in the capabilities response of
+  core §5.7 under the service `harmony-admin`, with every route below.
+- Auth: an HSAT of the home server, `Authorization: Bearer <hsat>`. Foreign (FSAT) callers get 401.
+- Errors: the usual `{ "error": { "code", "message", ... } }`. 401 without a token, 403 where a
+  route needs an administrator, 400 for invalid fields (`details.field`), 404 for unknown objects,
+  429 when links are made too fast, 502 when Pocket ID cannot be reached.
+- Pocket ID is the source of truth. Changes are made there; Harmony learns of them through SCIM as
+  before, and every change asks Pocket ID to sync at once. Users whose account is disabled or
+  deleted lose their Harmony sessions immediately (and their gateway connections).
+
+## Who is an administrator
+
+A server administrator is the user with the `ADMIN_EMAIL` address, or any user Pocket ID marks
+as an administrator (for example through an admin group). The check is made against Pocket ID on
+every request, so a change of rights applies at once. Everybody else gets 403 on `/admin/...`
+and on nothing else.
+
+## Sensitive actions
+
+Routes marked "step-up" are sensitive actions of core §6.6. The first request answers 401 with a
+challenge; the client has the user confirm at the identity provider (a browser, with their
+passkey), then repeats the request with the proof in `X-P2-Sensitive-Solution`. The admin check
+comes first, so a non-admin never gets a challenge. `harmony-client` does this in
+`login::AccountClient` through a `StepUpPrompt`.
+
+## Own account (every signed-in user)
+
+| Route | Meaning |
+|---|---|
+| `GET /me` | `{ user, is_admin, passkeys: [{ id, name, created_at }] }` |
+| `PATCH /me` | `{ display_name?, email? }` Changes the own name and email. The username stays. |
+| `POST /me/login-link` | `{ minutes? }` (1 to 1440, default 15). `{ url, token, expires_at }`: a one-time link that signs in at the identity provider, for a new device (the app shows it as a QR code) or for adding and renaming passkeys, which Pocket ID's admin API cannot do on a user's behalf. Rate limited. |
+| `GET /me/passkeys` | `{ passkeys: [...] }` |
+| `DELETE /me/passkeys/{id}` | Step-up. Refused with 400 for the last passkey. |
+
+## Administration (server administrators)
+
+| Route | Meaning |
+|---|---|
+| `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, disabled, last_seen_at` (from Harmony's sessions). |
+| `POST /admin/users` | `{ username, email, display_name, is_admin? }` creates the user. 201 with the user. |
+| `GET /admin/users/{id}` | `{ user, passkeys, sessions }` (the Harmony sessions, as in core §6.7 records). |
+| `PATCH /admin/users/{id}` | `{ display_name?, email? }` |
+| `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
+| `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
+| `POST /admin/users/{id}/enable` | Enables it again. |
+| `POST /admin/users/{id}/login-link` | `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |
+| `DELETE /admin/users/{id}/passkeys/{passkey}` | Step-up. |
+| `DELETE /admin/users/{id}/sessions` | Step-up. Ends every Harmony session of the user: `{ revoked }`. |
+| `DELETE /admin/users/{id}/sessions/{session}` | Step-up. Ends one. |
+| `GET /admin/signup-links` | `{ links: [{ id, url, expires_at, usage_limit, usage_count }] }` |
+| `POST /admin/signup-links` | `{ hours, uses }` (1 to 720, 1 to 100). 201. The link is `{pocket id}/st/{token}`. Rate limited. |
+| `DELETE /admin/signup-links/{id}` | 204. |
+| `GET /admin/settings` | `{ community_creation, allow_signups, email_login_codes, smtp_configured }` |
+| `PATCH /admin/settings` | `{ community_creation?: { local?, foreign?, foreign_allow? }, allow_signups?, email_login_codes? }` |
+
+`allow_signups` is `disabled` or `withToken`. `community_creation` is the policy of harmony-chat
+§3.1: `local` is `everyone` or `admins`, `foreign` is `nobody`, `allowlist` or `everyone`, and
+`foreign_allow` lists the domains `allowlist` admits. It is stored in the database and wins over
+the `HARMONY_COMMUNITY_CREATION_*` configuration ([configuration.md](configuration.md)).
+
+Link creation (login links and signup links) is limited to 10 per minute per signed-in user.
+
+## Pocket ID endpoints used
+
+All with `X-API-KEY`, verified against Pocket ID v2.19:
+
+| Purpose | Pocket ID |
+|---|---|
+| list, read users | `GET /api/users`, `GET /api/users/{id}` |
+| create, edit, delete | `POST /api/users`, `PUT /api/users/{id}` (the server reads the user, merges the change and sends the whole object), `DELETE /api/users/{id}` |
+| one-time login link | `POST /api/users/{id}/one-time-access-token` (link: `{public url}/lc/{token}`) |
+| passkeys | `GET /api/users/{id}/webauthn-credentials`, `DELETE /api/users/{id}/webauthn-credentials/{id}` (rename is not possible with an API key) |
+| signup links | `GET`, `POST /api/signup-tokens`, `DELETE /api/signup-tokens/{id}` |
+| settings | `GET /api/application-configuration/all`, `PUT /api/application-configuration` |
+| sync after a change | `POST /api/scim/service-provider/{id}/sync` |
+
+The startup setup of the identity provider (architecture.md) sets `allowUserSignups` to
+`withToken`. An administrator's change of `allow_signups` therefore lasts until the next restart
+of the server.

@@ -4,6 +4,7 @@
 //! Identity provider integration. Harmony is a confidential OIDC client and a
 //! SCIM service provider of its identity provider (polyproto core sections 6.1 and 6.2).
 
+pub mod pocket_admin;
 pub mod pocket_id;
 
 /// Path of the OIDC redirect URI, below the server's public URL. Core 6.1 does

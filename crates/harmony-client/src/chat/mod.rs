@@ -42,9 +42,9 @@ pub use message::{
     Mentions, Message, MessageBody, MessageContent, MessageDraft, Pending, Reaction,
 };
 pub use model::{
-    Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
-    NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready, Report,
-    Role, Space, VaultStatus,
+    Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
+    Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready,
+    Report, Role, ServerInfo, Space, VaultStatus,
 };
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]

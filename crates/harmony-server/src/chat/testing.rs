@@ -53,3 +53,31 @@ impl SessionAuthenticator for StaticTokens {
         Box::pin(async move { found.ok_or(AuthError::Invalid) })
     }
 }
+
+/// A list of server administrators by FID.
+#[derive(Debug, Default)]
+pub struct StaticAdmins {
+    fids: Mutex<Vec<String>>,
+}
+
+impl StaticAdmins {
+    /// Makes `fid` a server administrator.
+    pub fn insert(&self, fid: &str) {
+        self.fids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fid.to_owned());
+    }
+}
+
+impl super::creation::ServerAdmins for StaticAdmins {
+    fn is_admin<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, bool> {
+        let found = self
+            .fids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|f| f == fid);
+        Box::pin(async move { found })
+    }
+}

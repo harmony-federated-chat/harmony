@@ -33,6 +33,7 @@ pub struct ChatServices {
     pub(crate) sensitive: Arc<dyn ChatSensitive>,
     pub(crate) mls: MlsPolicy,
     pub(crate) settings: ChatConfig,
+    pub(crate) admins: Arc<dyn super::creation::ServerAdmins>,
 }
 
 impl ChatServices {
@@ -46,7 +47,15 @@ impl ChatServices {
             sensitive: Arc::new(CoreSensitive::new(state)),
             mls: MlsPolicy::Strict,
             settings: state.config.chat.clone(),
+            admins: Arc::new(crate::admin::PocketAdmins::new(state)),
         }
+    }
+
+    /// Replaces how server administrators are told (tests list them by FID).
+    #[must_use]
+    pub fn with_admins(mut self, admins: Arc<dyn super::creation::ServerAdmins>) -> Self {
+        self.admins = admins;
+        self
     }
 
     /// Replaces the token authentication (`router()` wires the HSAT and FSAT authenticator).
@@ -140,6 +149,7 @@ struct Inner {
     sensitive: Arc<dyn ChatSensitive>,
     validator: Option<Validator>,
     settings: ChatConfig,
+    admins: Arc<dyn super::creation::ServerAdmins>,
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
     federation: Arc<crate::federation::Federation>,
@@ -169,6 +179,7 @@ impl ChatState {
                 sensitive: services.sensitive,
                 validator: (services.mls == MlsPolicy::Strict).then(new_validator),
                 settings: services.settings,
+                admins: services.admins,
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
                 federation: Arc::clone(&state.federation),
@@ -182,6 +193,15 @@ impl ChatState {
 
     pub(crate) fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    pub(crate) fn admins(&self) -> &Arc<dyn super::creation::ServerAdmins> {
+        &self.inner.admins
+    }
+
+    /// The policy in force for community creation.
+    pub(crate) async fn creation_policy(&self) -> ChatResult<crate::config::CreationPolicy> {
+        Ok(super::creation::current(self.pool(), &self.settings().creation).await?)
     }
 
     pub(crate) fn settings(&self) -> &ChatConfig {

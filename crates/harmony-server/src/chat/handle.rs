@@ -178,7 +178,13 @@ impl ChatHandle {
                 dms.push(channel.json(state.host(), Some(&recipients)));
             }
         }
+        let policy = state.creation_policy().await?;
+        let can_create = super::creation::permits(&policy, state.admins(), caller).await;
         let mut ready = json!({
+            "server": {
+                "community_creation": super::creation::policy_json(&policy),
+                "can_create_community": can_create,
+            },
             "fid": caller.fid, "session_id": caller.session, "communities": communities,
             "dms": dms, "read_states": readstate::all_read_states(state, &caller.fid).await?,
             "groups": mls::entitled_groups(state, caller, None).await?, "presences": presences,
