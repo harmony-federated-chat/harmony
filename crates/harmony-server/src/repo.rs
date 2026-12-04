@@ -12,11 +12,15 @@ use sqlx::PgPool;
 
 mod actors;
 mod groups;
+mod services;
 
 pub use actors::{
     Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
 };
 pub use groups::{Group, GroupData, GroupRepo};
+pub use services::{
+    AddError, KeyBackupRepo, MAX_BACKUPS_PER_ACTOR, MAX_SERVICES_PER_ACTOR, Promotion, ServiceRepo,
+};
 
 /// Access to the `server_meta` key-value table.
 #[derive(Clone, Debug)]

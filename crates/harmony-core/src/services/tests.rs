@@ -57,7 +57,12 @@ fn a_service_entry_round_trips_as_json() {
         serde_json::to_string(&service).unwrap(),
         r#"{"service":"harmony-chat","url":"https://a.test","primary":true}"#
     );
-    assert!(serde_json::from_str::<Service>(r#"{"service":"X","url":"https://a.test","primary":false}"#).is_err());
+    assert!(
+        serde_json::from_str::<Service>(
+            r#"{"service":"X","url":"https://a.test","primary":false}"#
+        )
+        .is_err()
+    );
 }
 
 fn backup() -> KeyBackup {
