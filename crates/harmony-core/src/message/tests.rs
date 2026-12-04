@@ -41,6 +41,10 @@ impl World {
         )
     }
 
+    fn cache_with(&self, key: &SigningKey, before: u64, after: u64) -> CacheValidity {
+        CacheValidity::sign(self.alice.cert.serial(), before, after, None, key)
+    }
+
     /// A cache window around both the signing and evaluation times.
     fn good_cache(&self) -> CacheValidity {
         self.cache(NOW, NOW + 3600 * 12, None)
@@ -749,4 +753,55 @@ fn status_of_an_expired_cert_is_rejected() {
     let v = certificate_status(&w.alice.cert, &w.hs.cert, Some(&cache), late);
     assert_eq!(v.state, VerificationState::Rejected);
     assert!(matches!(v.reason, Reason::ActorCert(_)));
+}
+
+// Hybrid signatures: a message signature needs both parts (core §9.4 with ML-DSA added).
+#[test]
+fn a_message_signature_with_only_one_valid_part_is_rejected() {
+    let w = world();
+    let good = sign_message(&w.alice.key, b"hello");
+    let other = sign_message(&SigningKey::from_test_seed([77; 32]), b"hello");
+    // Valid Ed25519 part, ML-DSA part of another key.
+    let only_ed = Signature::from_parts(&good.ed25519_bytes(), other.ml_dsa_bytes()).unwrap();
+    // Valid ML-DSA part, Ed25519 part of another key.
+    let only_ml = Signature::from_parts(&other.ed25519_bytes(), good.ml_dsa_bytes()).unwrap();
+    for bad in [only_ed, only_ml] {
+        let v = w.verify(
+            b"hello",
+            &bad,
+            Some(&w.good_cache()),
+            Purpose::NewAction,
+            SIGNED_AT,
+            SIGNED_AT,
+        );
+        assert_eq!(v.state, VerificationState::Rejected);
+    }
+    let v = w.verify(
+        b"hello",
+        &good,
+        Some(&w.good_cache()),
+        Purpose::NewAction,
+        SIGNED_AT,
+        SIGNED_AT,
+    );
+    assert_eq!(v.state, VerificationState::CurrentVerified);
+}
+
+#[test]
+fn cache_validity_with_only_one_valid_part_is_rejected() {
+    let w = world();
+    let cv = w.cache(NOW, NOW + 100, None);
+    cv.verify(&w.alice.cert, &w.hs.cert).unwrap();
+    let other = SigningKey::from_test_seed([77; 32]);
+    let alien = w.cache_with(&other, NOW, NOW + 100).signature;
+    let good = Signature::from_bytes(&cv.signature).unwrap();
+    let alien = Signature::from_bytes(&alien).unwrap();
+    for bad in [
+        Signature::from_parts(&good.ed25519_bytes(), alien.ml_dsa_bytes()).unwrap(),
+        Signature::from_parts(&alien.ed25519_bytes(), good.ml_dsa_bytes()).unwrap(),
+    ] {
+        let mut t = cv.clone();
+        t.signature = bad.to_bytes();
+        assert!(t.verify(&w.alice.cert, &w.hs.cert).is_err());
+    }
 }

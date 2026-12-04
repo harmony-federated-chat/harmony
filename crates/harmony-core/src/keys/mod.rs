@@ -298,6 +298,39 @@ impl fmt::Debug for SigningKey {
     }
 }
 
+/// A plain Ed25519 signing key, for protocols whose cipher suite fixes Ed25519 and has no
+/// hybrid signature: the MLS leaf signatures of ciphersuite `0x004F`. Everything that stands on
+/// its own signs with a [`SigningKey`] instead; the MLS key is bound to a hybrid identity key by
+/// the `harmony_idcert` credential.
+#[derive(Clone)]
+pub struct Ed25519Key(ed25519_dalek::SigningKey);
+
+impl Ed25519Key {
+    /// Builds a key from its 32-byte seed.
+    #[must_use]
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(&seed))
+    }
+
+    /// The public key (32 bytes).
+    #[must_use]
+    pub fn public_bytes(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+
+    /// Signs `message` (64 bytes, RFC 8032).
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> [u8; ED25519_SIGNATURE_LEN] {
+        self.0.sign(message).to_bytes()
+    }
+}
+
+impl fmt::Debug for Ed25519Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ed25519Key").finish_non_exhaustive()
+    }
+}
+
 /// A public identity key: Ed25519 and ML-DSA-87 together.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct VerifyingKey {

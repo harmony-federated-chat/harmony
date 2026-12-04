@@ -331,3 +331,22 @@ fn key_trial_json_rejects_malformed() {
     missing.as_object_mut().unwrap().remove("cert_serial");
     assert!(serde_json::from_value::<KeyTrialRequest>(missing).is_err());
 }
+
+// §4.6 with hybrid keys: the key trial needs both signature parts.
+#[test]
+fn key_trial_with_only_one_valid_part_is_rejected() {
+    let (hs, actor) = setup();
+    let c = challenge();
+    let good = c.sign(&actor.key);
+    let other = c.sign(&SigningKey::from_test_seed([77; 32]));
+    let only_ed = Signature::from_parts(&good.ed25519_bytes(), other.ml_dsa_bytes()).unwrap();
+    let only_ml = Signature::from_parts(&other.ed25519_bytes(), good.ml_dsa_bytes()).unwrap();
+    for bad in [only_ed, only_ml] {
+        let mut t = trial(&c, &actor);
+        t.signature = bad.to_bytes();
+        assert!(t.verify(&c, &actor.cert, &hs.cert, NOW).is_err());
+    }
+    trial(&c, &actor)
+        .verify(&c, &actor.cert, &hs.cert, NOW)
+        .unwrap();
+}

@@ -6,7 +6,7 @@
 //! network layer sends and receives it.
 
 use harmony_core::certs::IdCert;
-use harmony_core::keys::SigningKey;
+use harmony_core::keys::{Ed25519Key, SigningKey};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     Capabilities, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions, GroupId,
@@ -527,8 +527,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// A new MLS signature key and credential (§4.2.4, §4.4.7).
     fn rotate_mls_key(&mut self) -> Result<(), E2eeError> {
         let seed = Zeroizing::new(self.random::<32>()?);
-        let key = SigningKey::from_test_seed(*seed);
-        let public = key.verifying_key().as_bytes().to_vec();
+        let public = Ed25519Key::from_seed(*seed).public_bytes().to_vec();
         self.storage.put(&signer_key(&public), seed.as_ref())?;
         self.device.credential =
             HarmonyCredential::issue(&self.identity, &self.cert, &public, self.now_ms())?;
@@ -546,7 +545,7 @@ impl<S: Storage> E2eeEngine<S> {
             .as_slice()
             .try_into()
             .map_err(|_| E2eeError::malformed("MLS signer seed"))?;
-        Ok(MlsSigner(SigningKey::from_test_seed(arr)))
+        Ok(MlsSigner(Ed25519Key::from_seed(arr)))
     }
 
     fn credential_with_key(&self) -> Result<CredentialWithKey, E2eeError> {
