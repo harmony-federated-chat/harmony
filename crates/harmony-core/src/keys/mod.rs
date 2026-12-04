@@ -331,6 +331,31 @@ impl fmt::Debug for Ed25519Key {
     }
 }
 
+/// Verifies a plain Ed25519 signature (RFC 8032) with a bare public key, the way an
+/// Ed25519-only polyproto peer would. For reading foreign peers (interop tests, tools); Harmony
+/// itself accepts only hybrid signatures, see [`VerifyingKey::verify`]. Uses the strict variant,
+/// like the hybrid path.
+///
+/// # Errors
+///
+/// [`KeyError::InvalidPublicKey`] or [`KeyError::MalformedSignature`] for wrong lengths or an
+/// invalid point, [`KeyError::VerificationFailed`] if the signature does not verify.
+pub fn verify_ed25519_only(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), KeyError> {
+    let key: [u8; 32] = public_key
+        .try_into()
+        .map_err(|_| KeyError::InvalidPublicKey)?;
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| KeyError::InvalidPublicKey)?;
+    let sig = ed25519_dalek::Signature::from_slice(signature)
+        .map_err(|_| KeyError::MalformedSignature)?;
+    key.verify_strict(message, &sig)
+        .map_err(|_| KeyError::VerificationFailed)
+}
+
 /// A public identity key: Ed25519 and ML-DSA-87 together.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct VerifyingKey {
