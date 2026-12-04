@@ -125,6 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   self-service (new-device link and QR code, passkeys, profile). Community creation policy
   (`HARMONY_COMMUNITY_CREATION_LOCAL`, `_FOREIGN`, `_FOREIGN_ALLOW`) and choosing the host when
   creating a community.
+- Portability: the desktop opens files and links through the `open` crate, finds folders through
+  `dirs`, uses the native keychains on macOS and Windows, and `make check` cross-checks the clients
+  for Windows (`make check-windows`). See `docs/portability.md`.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
