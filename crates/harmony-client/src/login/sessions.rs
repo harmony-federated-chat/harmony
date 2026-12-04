@@ -3,6 +3,7 @@
 
 use harmony_core::auth::{LOGOUT_PATH, RevokedCount, SESSIONS_PATH, SessionList, SessionRecord};
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::stepup::{StepUpPrompt, ensure_success, run_sensitive};
 use super::{Hsat, LoginError, base, check};
 
@@ -84,6 +85,7 @@ impl SessionsClient {
     /// # Errors
     ///
     /// Fails if the user does not confirm, the server refuses or is unreachable.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn revoke_others(&self, prompt: &StepUpPrompt) -> Result<usize, LoginError> {
         let url = format!("{}{SESSIONS_PATH}?keep_current=true", self.base);
         let (status, body) = run_sensitive(&self.http, &self.base, &self.hsat, prompt, |proof| {

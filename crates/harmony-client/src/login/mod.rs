@@ -25,6 +25,7 @@ mod loopback;
 mod pending;
 mod renew;
 mod sessions;
+#[cfg(not(target_arch = "wasm32"))]
 mod stepup;
 
 pub use enroll::{Enrollment, enroll};
@@ -33,6 +34,7 @@ pub use loopback::LoopbackLogin;
 pub use pending::{LoginOutcome, PendingLogin};
 pub use renew::renew_cert;
 pub use sessions::SessionsClient;
+#[cfg(not(target_arch = "wasm32"))]
 pub use stepup::{StepUpLogin, StepUpPrompt, ensure_success, parse_challenge, run_sensitive};
 
 use std::fmt;

@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }
-harmony-e2ee = { path = "../harmony-e2ee" }
+harmony-e2ee = { path = "../harmony-e2ee", features = ["recovery-code"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

@@ -641,3 +641,149 @@ async fn a_restarted_client_still_decrypts() {
     bob.stop();
     carol.c().close();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_code_restores_the_key_backup_on_a_new_device() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    let (_, general) = community(&one).await;
+    for text in ["first", "second"] {
+        one.c()
+            .send_message(
+                &general,
+                &MessageDraft {
+                    text: text.into(),
+                    ..MessageDraft::default()
+                },
+            )
+            .await
+            .unwrap();
+        one.expect_text(&general, text).await;
+    }
+    // No vault until the user asks for a recovery code (spec Q2: opt-in).
+    assert!(!one.c().vault_status().await.unwrap().exists);
+    let code = one.c().vault_create_recovery_code().await.unwrap();
+    assert!(code.len() >= 25, "{code}");
+    let status = one.c().vault_status().await.unwrap();
+    assert!(status.exists && status.has_recovery_code && status.this_device_holds_key);
+    let uploaded = one.c().vault_upload().await.unwrap();
+    assert!(uploaded >= 1, "the keys of this device are in the vault");
+    assert_eq!(one.c().vault_status().await.unwrap().record_count, 1);
+
+    // A second device with the code gets the keys back; a wrong code gets nothing.
+    let mut two = w.device(&fid).await;
+    let err = two
+        .c()
+        .vault_restore_with_recovery_code("AAAAA-AAAAA-AAAAA-AAAAA-AAAAA")
+        .await;
+    assert!(err.is_err(), "a wrong code opens nothing");
+    let restored = two.c().vault_restore_with_recovery_code(&code).await.unwrap();
+    assert!(restored >= 1, "{restored} keys restored");
+    one.stop();
+    two.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reported_message_reaches_the_moderators_with_its_evidence() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice
+        .c()
+        .send_message(
+            &general,
+            &MessageDraft {
+                text: "buy my stuff".into(),
+                ..MessageDraft::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seen = bob.expect_text(&general, "buy my stuff").await;
+
+    let report = bob
+        .c()
+        .report_message(&general, &seen.id, "spam", Some("an advert"))
+        .await
+        .unwrap();
+    assert_eq!(report.reason, "spam");
+    assert_eq!(report.reporter, bob_fid);
+    // Only people with the permission see reports.
+    assert!(bob.c().list_reports(&community_id, None).await.is_err());
+    let listed = alice.c().list_reports(&community_id, Some("open")).await.unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].id, report.id);
+    let done = alice
+        .c()
+        .resolve_report(&report.id, true, Some("removed"))
+        .await
+        .unwrap();
+    assert_eq!(done.status, "resolved");
+    assert_eq!(done.note.as_deref(), Some("removed"));
+    assert!(
+        alice
+            .c()
+            .list_reports(&community_id, Some("open"))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    // A made-up reason is refused by the server; nothing to report is an error here.
+    assert!(
+        bob.c()
+            .report_message(&general, &seen.id, "nonsense", None)
+            .await
+            .is_err()
+    );
+    alice.stop();
+    bob.stop();
+}
+
+/// A valid 1x1 PNG.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f,
+    0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_images_become_avatars_and_community_icons() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut alice = w.device(&fid).await;
+    let (community_id, _) = community(&alice).await;
+
+    let id = alice.c().upload_image(PNG, "image/png").await.unwrap();
+    assert_eq!(alice.c().download_image(&id).await.unwrap(), PNG);
+    let profile = alice.c().set_avatar(Some(&id)).await.unwrap();
+    assert_eq!(profile.avatar.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        alice.c().get_profile(&fid).await.unwrap().avatar.as_deref(),
+        Some(id.as_str())
+    );
+    let community = alice
+        .c()
+        .set_community_icon(&community_id, Some(&id))
+        .await
+        .unwrap();
+    assert_eq!(community.icon.as_deref(), Some(id.as_str()));
+    assert!(alice.c().set_avatar(None).await.unwrap().avatar.is_none());
+
+    // The server decides what an image is: text named .png is refused, and so is a wrong type.
+    assert!(alice.c().upload_image(b"not an image", "image/png").await.is_err());
+    assert!(alice.c().upload_image(PNG, "image/jpeg").await.is_err());
+    alice.stop();
+}
