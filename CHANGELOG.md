@@ -72,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`--profile`, `--server`), invite links (including other servers), `--enrol` for scripted tests.
 - `harmony-client`: `HttpCertResolver`, `login::enroll`; welcomes and commits wait for
   certificates. Session records carry the `fid`. Chat housekeeping sweeps every 10 seconds.
-- `docs/testing-guide.md`; `make desktop-smoke`.
+- `docs/testing-guide.md`; `make desktop-smoke` and `make desktop-fed-smoke` (desktop backend
+  across two servers).
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
@@ -82,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Desktop: a `Ready` from another host no longer replaces the account's own communities and DMs.
 - An accepted MLS commit voids the group's other pending reconcile leases, so a stale lease no
   longer blocks the group for 30 seconds.
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
