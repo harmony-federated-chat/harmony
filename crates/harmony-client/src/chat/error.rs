@@ -116,6 +116,10 @@ pub enum ChatError {
     /// Something the caller waited for did not happen in time.
     #[error("timed out: {0}")]
     Timeout(String),
+    /// The server does not offer a usable `harmony-chat` (core §13.3, §13.4): the extension is
+    /// missing, in an incompatible version, or only yanked.
+    #[error("the server cannot be used for chat: {0}")]
+    Extension(#[from] harmony_core::extension::ExtensionError),
     /// The client was closed.
     #[error("the client is closed")]
     Closed,
