@@ -37,6 +37,7 @@ comes first, so a non-admin never gets a challenge. `harmony-client` does this i
 | `GET /me` | `{ user, is_admin, passkeys: [{ id, name, created_at }] }` |
 | `PATCH /me` | `{ display_name?, email? }` Changes the own name and email. The username stays. |
 | `POST /me/login-link` | `{ minutes? }` (1 to 1440, default 15). `{ url, token, expires_at }`: a one-time link that signs in at the identity provider, for a new device (the app shows it as a QR code) or for adding and renaming passkeys, which Pocket ID's admin API cannot do on a user's behalf. Rate limited. |
+| `DELETE /me/login-link/{token}` | Cancels a link made above by using the token up (Pocket ID cannot delete one). `204`, also for a token that is already used or expired. Rate limited. |
 | `GET /me/passkeys` | `{ passkeys: [...] }` |
 | `DELETE /me/passkeys/{id}` | Step-up. Refused with 400 for the last passkey. |
 

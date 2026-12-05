@@ -375,6 +375,33 @@ impl PocketAdmin {
             .ok_or_else(|| AdminError::Unexpected("one-time-access-token has no token".into()))
     }
 
+    /// Uses a one-time login token up, so that nobody can sign in with it any more. Pocket ID has
+    /// no call that deletes one. An unknown token (used, expired) counts as done.
+    ///
+    /// # Errors
+    ///
+    /// See [`AdminError`].
+    pub async fn redeem_one_time_token(&self, token: &str) -> Result<(), AdminError> {
+        match self
+            .call(
+                Method::POST,
+                &format!("/api/one-time-access-token/{}", percent(token)),
+                None,
+            )
+            .await
+        {
+            Ok(_)
+            | Err(
+                AdminError::NotFound
+                | AdminError::Rejected {
+                    status: 400 | 401 | 403,
+                    ..
+                },
+            ) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// The passkeys of a user.
     ///
     /// # Errors
