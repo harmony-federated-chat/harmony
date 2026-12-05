@@ -686,6 +686,44 @@ takes exactly that key, with XChaCha20-Poly1305 and `keyData` = base64url(nonce 
 of the PKCS #8 hybrid key), associated data `harmony-core.v0 key backup:<fid>:<serial>`. A client
 without chat passes any other 32-byte key. The server stores ciphertext only.
 
+## §6.9 Automated actors and §6.10 device authorization
+
+§6.9 has no routes yet ("TODO: provide APIs"), so these are Harmony's choices.
+
+- **A bot is an account.** An `actors` row (external ID `bot:<uuid>`, hidden from SCIM listings)
+  plus a `bots` row naming the owner, so ID-Certs, services, the gateway and the chat extension
+  work unchanged. The owner picks the FID localpart; a deleted bot's account is a tombstone and
+  its FID is never reused. Limits: 25 bots per owner, 10 live keys per bot, 50 live sessions per
+  bot (a newer login ends the oldest).
+- **Owner routes** are in `harmony-admin` ([admin-api.md](admin-api.md)): `/me/bots`. Making
+  and deleting a bot and adding or revoking a key are sensitive actions (§6.6), and the person
+  gets no challenge for somebody else's bot. Bots cannot call them (403).
+- **API key = the long-lived opaque token of §6.9**, `bsat_` plus 32 random bytes, stored as a
+  SHA-256 hash, shown once. `POST /.p2/core/v1/bot/token` with `Authorization: Bearer bsat_...`
+  (optional `{ "client_hint" }`) returns the usual token response: a *session* token (HSAT format) of a new
+  session with `oidc_iss = harmony:bot`. The bot then enrols its own key and gets its first ID-Cert
+  through the initial allowance, as every session does, so MLS and signed writes work as for
+  any device. Failed exchanges are limited to 20 per address per 10 minutes.
+  Revoking a key or deleting the bot ends every session the key made.
+- **No step-up for bots.** A bot session has no identity provider login, so it cannot do
+  sensitive actions: it cannot rotate to a new key (it logs in again for a new session instead),
+  make bots, or approve devices. Same-key certificate renewal (§9.1) works.
+- **Device flow, approval on a trusted device.** Instead of the spec's visit to a verification
+  URI with an OIDC login, the person approves on a device that is already signed in, which
+  Henrik chose as a second option next to the login-link flow. Routes under
+  `/.p2/core/v1/device/`: `authorize` (public; `{ client_hint? }`), `token` (`{ device_code }`),
+  and for signed-in devices `preview`, `approve` (sensitive action) and `deny`, each with
+  `{ user_code }`. Polling answers HTTP 400 `{ "error": ... }` with the four values of the spec's
+  table, and a token response when approved. User codes are `XXXX-XXXX` from a 26 character alphabet
+  without vowels and look-alikes (about 3.4e10 codes), valid 10 minutes, unique among the waiting
+  ones; wrong codes are limited to 10 per person per 5 minutes; 20 starts per address per 10
+  minutes; 5000 waiting at most. The device code is stored hashed and single use; polling faster
+  than the interval answers `slow_down` and adds 5 seconds. The approved session copies the
+  approving session's identity provider subject and scopes (so a back-channel logout of the
+  person also ends it) and is a pending session record (§4.2.1); the device then follows the
+  normal initial ID-Cert flow. `GET /device` is the verification page (it says where to enter
+  the code). Bots cannot approve.
+
 ## Interop with polyproto-rs
 
 Tests: `interop/polyproto-rs/` (`make interop`), against `polyproto =0.22.0-alpha.3` (2026-11-19,

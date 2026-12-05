@@ -40,6 +40,21 @@ comes first, so a non-admin never gets a challenge. `harmony-client` does this i
 | `GET /me/passkeys` | `{ passkeys: [...] }` |
 | `DELETE /me/passkeys/{id}` | Step-up. Refused with 400 for the last passkey. |
 
+## Own bots (every signed-in person, not bots)
+
+Automated actors of core §6.9; see [spec-notes.md](spec-notes.md). Routes marked "step-up" are
+sensitive actions. Another person's bot answers 404 before any challenge.
+
+| Route | Meaning |
+|---|---|
+| `GET /me/bots` | `{ bots: [{ id, username, fid, name, created_at, keys: [{ id, name, hint, created_at, last_used_at }] }] }` |
+| `POST /me/bots` | Step-up. `{ username, name? }` makes the account and its first key. 201 `{ bot, secret }`; `secret` (`bsat_...`) is shown only now. 409 if the username is taken (also by a deleted bot) or 25 bots exist, 422 for a bad username. |
+| `DELETE /me/bots/{id}` | Step-up. Deletes the bot, revokes its keys and ends its sessions. 204. |
+| `POST /me/bots/{id}/keys` | Step-up. `{ name? }`. 201 `{ key, secret }`. 409 at 10 keys. |
+| `DELETE /me/bots/{id}/keys/{key}` | Step-up. Revokes the key and ends the sessions it made. 204. |
+
+A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not this extension).
+
 ## Administration (server administrators)
 
 | Route | Meaning |
