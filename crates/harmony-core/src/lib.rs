@@ -13,6 +13,7 @@ pub mod fid;
 pub mod gateway;
 pub mod keys;
 pub mod message;
+pub mod migration;
 pub mod namespace;
 pub mod pkce;
 pub mod services;
