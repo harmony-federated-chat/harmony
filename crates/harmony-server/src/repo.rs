@@ -13,6 +13,7 @@ use sqlx::PgPool;
 mod actors;
 mod groups;
 mod migration;
+mod personas;
 mod services;
 
 pub use actors::{
@@ -20,6 +21,7 @@ pub use actors::{
 };
 pub use groups::{Group, GroupData, GroupRepo};
 pub use migration::{AccountRepo, Grant, GrantRepo, RawrRepo, Redirect, RedirectRepo, Resource};
+pub use personas::{CreateError as PersonaCreateError, PersonaRepo, PersonaRow};
 pub use services::{
     AddError, KeyBackupRepo, MAX_BACKUPS_PER_ACTOR, MAX_SERVICES_PER_ACTOR, Promotion, ServiceRepo,
 };

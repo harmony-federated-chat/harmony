@@ -71,6 +71,8 @@ pub struct MemberRow {
     pub nick: Option<String>,
     pub joined_at: i64,
     pub roles: Vec<String>,
+    /// The persona certificate the member presents here (core §8, spec §2.6), if any.
+    pub persona: Option<Json<Value>>,
 }
 
 impl MemberRow {
@@ -80,17 +82,18 @@ impl MemberRow {
         json!({
             "community_id": community_id, "fid": self.fid, "nick": self.nick,
             "roles": self.roles, "joined_at": self.joined_at,
+            "persona": self.persona.as_ref().map(|p| &p.0),
         })
     }
 }
 
 /// Selects members with their roles; append a `WHERE` on `m.` columns.
-pub const MEMBER_SELECT: &str = "SELECT m.fid, m.nick, m.joined_at, \
+pub const MEMBER_SELECT: &str = "SELECT m.fid, m.nick, m.joined_at, m.persona, \
     COALESCE(array_agg(r.role_id) FILTER (WHERE r.role_id IS NOT NULL), '{}') AS roles \
     FROM chat_members m LEFT JOIN chat_member_roles r \
       ON r.community_id = m.community_id AND r.fid = m.fid";
 /// The group-by that goes with [`MEMBER_SELECT`].
-pub const MEMBER_GROUP: &str = "GROUP BY m.fid, m.nick, m.joined_at";
+pub const MEMBER_GROUP: &str = "GROUP BY m.fid, m.nick, m.joined_at, m.persona";
 
 /// Column list of `chat_channels` as [`ChannelRow`] reads it.
 pub const CHANNEL_COLS: &str = "id, community_id, type AS kind, name, topic, parent_id, position, \

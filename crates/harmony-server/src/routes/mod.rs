@@ -21,6 +21,7 @@ mod invite_page;
 mod keymaterial;
 mod migration;
 mod rawr;
+mod personas;
 mod services;
 mod web;
 

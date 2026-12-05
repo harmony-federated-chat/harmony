@@ -134,6 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Desktop: sign in with a one-time code from another device; "Add another device" in Settings →
   Account with a warning, confirm-before-show and cancel (`DELETE /me/login-link/{token}`); the QR
   code opens Pocket ID's passkey setup on a phone.
+- Personas (core §3.4, §8): persona IDs and references, secret-guarded persona data routes,
+  hybrid-signed persona certificates, per-community personas in chat, SDK client and a Personas
+  section in desktop Settings. `FED_IMAGE` override for parallel `fed-smoke` runs.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

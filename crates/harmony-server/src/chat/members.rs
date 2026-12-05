@@ -34,6 +34,10 @@ pub(crate) fn routes() -> Router<ChatState> {
             axum::routing::delete(leave),
         )
         .route(
+            "/communities/{id}/members/@me/persona",
+            put(set_persona).delete(clear_persona),
+        )
+        .route(
             "/communities/{id}/members/{fid}",
             get(show).patch(update).delete(kick),
         )
@@ -353,4 +357,95 @@ async fn unban(
         return Err(ChatError::not_found());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Largest accepted age or lead of a persona certificate's `issued_at` (spec §5.4).
+const PERSONA_SKEW_SECS: i64 = 5 * 60;
+
+/// `PUT /communities/{id}/members/@me/persona` (spec §5.4): present a persona here. The body is
+/// a persona certificate (core §8) the caller signed for `chat:<community id>`; the host checks
+/// it against the signing session's ID-Cert like an envelope signature.
+async fn set_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ChatJson(cert): ChatJson<harmony_core::persona::PersonaCert>,
+) -> ChatResult<Json<Value>> {
+    access::community_access(&state, &caller.fid, &id).await?;
+    let st = cert.statement();
+    if st.fid().to_string() != caller.fid {
+        return Err(ChatError::validation("statement", "fid is not the caller"));
+    }
+    if st.scope() != format!("chat:{id}") {
+        return Err(ChatError::validation(
+            "statement",
+            "scope must be chat:<community id>",
+        ));
+    }
+    let now = now_ms() / 1000;
+    let issued = i64::try_from(st.issued_at()).unwrap_or(i64::MAX);
+    if (issued - now).abs() > PERSONA_SKEW_SECS {
+        return Err(ChatError::validation(
+            "statement",
+            "issued_at is not current",
+        ));
+    }
+    let key = match state
+        .certs()
+        .lookup(&caller.fid, st.session_id().as_str(), st.cert_serial())
+        .await
+    {
+        super::certs::CertLookup::Verified(key) => key,
+        super::certs::CertLookup::Unverifiable => {
+            return Err(ChatError::new(
+                super::error::ChatCode::CertUnverifiable,
+                "the certificate cannot be verified right now",
+            ));
+        }
+        super::certs::CertLookup::Rejected => {
+            return Err(ChatError::new(
+                super::error::ChatCode::SignatureInvalid,
+                "unknown or revoked certificate",
+            ));
+        }
+    };
+    cert.verify_key(&key).map_err(|_| {
+        ChatError::new(
+            super::error::ChatCode::SignatureInvalid,
+            "the signature does not verify",
+        )
+    })?;
+    store_persona(&state, &id, &caller.fid, serde_json::to_value(&cert).ok()).await
+}
+
+/// `DELETE /communities/{id}/members/@me/persona`: back to the root identity.
+async fn clear_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ChatResult<Json<Value>> {
+    access::community_access(&state, &caller.fid, &id).await?;
+    store_persona(&state, &id, &caller.fid, None).await
+}
+
+async fn store_persona(
+    state: &ChatState,
+    id: &str,
+    fid: &str,
+    persona: Option<Value>,
+) -> ChatResult<Json<Value>> {
+    sqlx::query("UPDATE chat_members SET persona = $3 WHERE community_id = $1 AND fid = $2")
+        .bind(id)
+        .bind(fid)
+        .bind(persona)
+        .execute(state.pool())
+        .await?;
+    let member = access::member(state.pool(), id, fid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let members = access::member_fids(state.pool(), id).await?;
+    state
+        .publish(&members, "member.update", member.json(id))
+        .await;
+    Ok(Json(member.json(id)))
 }

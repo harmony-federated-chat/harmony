@@ -563,6 +563,47 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
+    /// Presents a persona in a community with a certificate the caller signed for it
+    /// ([`crate::personas::community_cert`]). The host verifies it against the signing
+    /// session's ID-Cert.
+    ///
+    /// # Errors
+    ///
+    /// `SIGNATURE_INVALID` for a certificate the host cannot verify, and other API errors.
+    pub async fn set_member_persona(
+        &self,
+        community_id: &str,
+        cert: &harmony_core::persona::PersonaCert,
+    ) -> ChatResult<Member> {
+        let host = self.on(community_id);
+        let body = json_of(cert)?;
+        host.api
+            .typed(
+                Method::PUT,
+                &format!("/communities/{community_id}/members/@me/persona"),
+                &[],
+                Some(&body),
+            )
+            .await
+    }
+
+    /// Goes back to the root identity in a community.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn clear_member_persona(&self, community_id: &str) -> ChatResult<Member> {
+        let host = self.on(community_id);
+        host.api
+            .typed(
+                Method::DELETE,
+                &format!("/communities/{community_id}/members/@me/persona"),
+                &[],
+                None,
+            )
+            .await
+    }
+
     /// Kicks a member.
     ///
     /// # Errors
