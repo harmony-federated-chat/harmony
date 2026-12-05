@@ -11,6 +11,7 @@ pub mod federation;
 pub mod gateway;
 pub mod keybackup;
 pub mod login;
+pub mod personas;
 pub mod seal;
 pub mod services;
 #[cfg(not(target_arch = "wasm32"))]

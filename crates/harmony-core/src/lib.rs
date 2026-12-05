@@ -15,6 +15,7 @@ pub mod gateway;
 pub mod keys;
 pub mod message;
 pub mod namespace;
+pub mod persona;
 pub mod pkce;
 pub mod services;
 pub mod session_id;
