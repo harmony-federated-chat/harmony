@@ -44,7 +44,6 @@ Conformance status against polyproto core v1.0-beta.16.
 | §9.2 Early revocation | Implemented (op 4 only on an actor-signed notice) | `crates/harmony-server/tests/federation.rs` |
 | §9.3 Server certificate changes | Implemented | `crates/harmony-server/tests/gateway.rs`, `server_identity.rs` |
 | §9.7 Freshness | Implemented | `crates/harmony-server/tests/federation.rs` |
-| §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was
 implemented are listed in [spec-notes.md](spec-notes.md).
