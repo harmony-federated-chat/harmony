@@ -74,3 +74,6 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §13.3 Versioning and yanking | Implemented | `crates/harmony-server/tests/extensions.rs`, core `extension/tests.rs` |
 | Core §13.4 Dependencies | Implemented (core-namespace dependencies not checked) | same |
 | Core §13.5 Extension routes | Implemented (base paths validated, no overlap) | same |
+| Core §3.4 Persona identifiers | Implemented | core `persona` tests |
+| Core §8.1 Persona model | Partial (signed persona statements; the spec defines no persona certificates) | `crates/harmony-server/tests/chat_personas.rs` |
+| Core §8.2 Persona data | Implemented (secret-guarded) | `crates/harmony-server/tests/personas.rs` |
