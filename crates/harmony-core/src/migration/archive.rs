@@ -44,7 +44,7 @@ pub enum ArchiveError {
     Name(String),
 }
 
-/// One RawR resource in an export.
+/// One `RawR` resource in an export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawrFile {
     /// The resource ID with the extension if one is known.
