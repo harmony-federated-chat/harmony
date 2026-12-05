@@ -123,7 +123,11 @@ impl MigrationHooks for MessageStore {
         only: &'a [u64],
     ) -> BoxFuture<'a, Result<Vec<IdCert>, ApiError>> {
         Box::pin(async move {
-            let all = self.repo.pending(owner, only, usize::MAX >> 1).await.map_err(|e| db(&e))?;
+            let all = self
+                .repo
+                .pending(owner, only, usize::MAX >> 1)
+                .await
+                .map_err(|e| db(&e))?;
             let mut certs: Vec<IdCert> = Vec::new();
             for message in all {
                 if !certs.iter().any(|c| c.serial() == message.cert.serial()) {
@@ -140,7 +144,12 @@ impl MigrationHooks for MessageStore {
         only: &'a [u64],
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<StoredMessage>, ApiError>> {
-        Box::pin(async move { self.repo.pending(owner, only, limit).await.map_err(|e| db(&e)) })
+        Box::pin(async move {
+            self.repo
+                .pending(owner, only, limit)
+                .await
+                .map_err(|e| db(&e))
+        })
     }
 
     fn originals<'a>(
@@ -232,7 +241,13 @@ impl MigrationHooks for MessageStore {
                 for message in &batch.messages {
                     let fresh = self
                         .repo
-                        .insert(owner, cert, &message.id, &message.signature, &message.content)
+                        .insert(
+                            owner,
+                            cert,
+                            &message.id,
+                            &message.signature,
+                            &message.content,
+                        )
                         .await
                         .map_err(|e| db(&e))?;
                     if fresh {

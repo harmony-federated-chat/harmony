@@ -234,7 +234,8 @@ async fn discover(
 ) -> Result<Response, ApiError> {
     let fid = local_fid(&state, &fid)?;
     // A confirmed redirect answers for the actor (core §12.2.1).
-    if let Some(response) = super::migration::redirect_response(&state, &fid, service.as_deref()).await?
+    if let Some(response) =
+        super::migration::redirect_response(&state, &fid, service.as_deref()).await?
     {
         return Ok(response);
     }

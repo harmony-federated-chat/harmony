@@ -65,6 +65,12 @@ pub fn router(state: AppState) -> Router {
             .with_certs(certs),
     );
     handle.install(&state.gateway);
+    state
+        .migration
+        .register(crate::chat::migration::ChatMigration::new(
+            handle.clone(),
+            state.pool.clone(),
+        ));
     // Expired leases, unattached uploads and stale requests are swept every few seconds. Some
     // tests build the router outside a runtime; they need no housekeeping.
     if tokio::runtime::Handle::try_current().is_ok() {

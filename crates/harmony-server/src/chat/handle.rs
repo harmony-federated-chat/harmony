@@ -69,6 +69,15 @@ impl ChatHandle {
         self.state.device_retired(fid, session).await
     }
 
+    /// Re-evaluates the groups of an actor after its memberships or devices changed.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn reconcile_actor(&self, fid: &str) -> ChatResult<()> {
+        super::scope::reconcile_actor(&self.state, fid).await
+    }
+
     /// Handles a command (`op` 1) of the service channel: `focus` and `presence.set`. An
     /// error becomes a Command Error (§6.2) with the code of the error.
     ///

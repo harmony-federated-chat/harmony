@@ -103,7 +103,11 @@ impl RedirectRepo {
     /// # Errors
     ///
     /// The database error.
-    pub async fn confirm_source(&self, source: &str, target: &str) -> Result<Redirect, sqlx::Error> {
+    pub async fn confirm_source(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> Result<Redirect, sqlx::Error> {
         let row = sqlx::query(
             "INSERT INTO redirects (source_fid, target_fid, source_confirmed) VALUES ($1, $2, true) \
              ON CONFLICT (source_fid) DO UPDATE SET source_confirmed = true, \
@@ -281,12 +285,14 @@ impl GrantRepo {
     ///
     /// The database error.
     pub async fn committed(&self, old: &str, new: &str, now: u64) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE resign_grants SET last_commit_at = $3 WHERE old_fid = $1 AND new_fid = $2")
-            .bind(old)
-            .bind(new)
-            .bind(i64::try_from(now).unwrap_or(i64::MAX))
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE resign_grants SET last_commit_at = $3 WHERE old_fid = $1 AND new_fid = $2",
+        )
+        .bind(old)
+        .bind(new)
+        .bind(i64::try_from(now).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

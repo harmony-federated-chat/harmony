@@ -123,7 +123,9 @@ async fn upload(
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map_or("application/octet-stream", |t| t.split(';').next().unwrap_or("").trim())
+        .map_or("application/octet-stream", |t| {
+            t.split(';').next().unwrap_or("").trim()
+        })
         .to_ascii_lowercase();
     let private = headers
         .get("x-p2-resource-private")
@@ -216,7 +218,10 @@ async fn download(
             "public, max-age=3600"
         }),
     );
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(
         "content-security-policy",
         HeaderValue::from_static("default-src 'none'; sandbox"),

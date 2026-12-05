@@ -138,6 +138,18 @@ impl CertResolver {
             .map(|e| e.bundle.cert.clone())
     }
 
+    /// The target of the confirmed redirect from `fid` at its home server, if any.
+    ///
+    /// # Errors
+    ///
+    /// The peer error if the home server cannot be reached.
+    pub async fn redirect_of(&self, fid: &Fid) -> Result<Option<Fid>, PeerError> {
+        if !self.policy.permits(fid.domain()) {
+            return Ok(None);
+        }
+        self.peers().redirect_of(fid).await
+    }
+
     /// Whether `fid` is a valid actor at its home server right now: the server is reachable
     /// and lists at least one active ID-Cert for it (core §12.2.1: redirection targets MUST be
     /// valid actors with reachable home servers).

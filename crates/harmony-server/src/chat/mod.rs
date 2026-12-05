@@ -39,6 +39,7 @@ mod invites;
 mod keys;
 mod members;
 mod messages;
+pub mod migration;
 mod mls;
 mod mls_check;
 pub(crate) use mls::COMMIT_BODY_LIMIT;
@@ -85,6 +86,7 @@ pub const VERSION: &str = "0.1.0";
 /// Every route: method and path relative to [`BASE_PATH`]. Listed in the capabilities response.
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/server"),
+    ("POST", "/migration/memberships"),
     ("GET", "/actors/{fid}/profile"),
     ("PATCH", "/me/profile"),
     ("GET", "/me/spaces"),
@@ -199,6 +201,7 @@ fn routes() -> Router<ChatState> {
         .merge(messages::routes())
         .merge(attachments::routes())
         .merge(readstate::routes())
+        .merge(migration::routes())
         .merge(keys::routes())
         .merge(mls::routes())
         .merge(vault::routes())

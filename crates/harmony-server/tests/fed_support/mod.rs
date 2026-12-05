@@ -148,7 +148,7 @@ impl ActorLookup for EveryoneActive {
 }
 
 /// The real session authorization, with the sensitive action check replaced by a header.
-struct HeaderSensitive(harmony_server::identity::SharedAuthorizer);
+struct HeaderSensitive(harmony_server::identity::SharedAuthorizer, bool);
 
 impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
     fn authorize<'a>(
@@ -163,7 +163,7 @@ impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
         &'a self,
         request: harmony_server::identity::SensitiveActionRequest<'a>,
     ) -> BoxFuture<'a, Result<(), harmony_server::ApiError>> {
-        let ok = request.headers.contains_key("x-sensitive-action");
+        let ok = self.1 || request.headers.contains_key("x-sensitive-action");
         Box::pin(async move {
             if ok {
                 Ok(())
@@ -217,7 +217,7 @@ impl Node {
     /// A server for `domain` in a fresh schema of the test database, or `None`
     /// (skip) without `HARMONY_TEST_DATABASE_URL`.
     pub async fn new(domain: &str, mesh: &Arc<Mesh>, extra: &[(&str, &str)]) -> Option<Self> {
-        Self::build(domain, mesh, extra, false).await
+        Self::build(domain, mesh, extra, false, false).await
     }
 
     /// Like [`Node::new`], but a request passes the sensitive action check (§6.6) when it has
@@ -227,7 +227,17 @@ impl Node {
         mesh: &Arc<Mesh>,
         extra: &[(&str, &str)],
     ) -> Option<Self> {
-        Self::build(domain, mesh, extra, true).await
+        Self::build(domain, mesh, extra, true, false).await
+    }
+
+    /// Like [`Node::with_header_sensitive`], but every sensitive action passes (for SDK tests
+    /// that cannot run an `IdP`).
+    pub async fn with_open_sensitive(
+        domain: &str,
+        mesh: &Arc<Mesh>,
+        extra: &[(&str, &str)],
+    ) -> Option<Self> {
+        Self::build(domain, mesh, extra, true, true).await
     }
 
     async fn build(
@@ -235,6 +245,7 @@ impl Node {
         mesh: &Arc<Mesh>,
         extra: &[(&str, &str)],
         header_sensitive: bool,
+        open_sensitive: bool,
     ) -> Option<Self> {
         let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
             eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
@@ -291,7 +302,8 @@ impl Node {
             .with_peers(mesh.clone());
         if header_sensitive {
             let inner = state.issuance.clone();
-            state = state.with_issuance_authorizer(Arc::new(HeaderSensitive(inner)));
+            state =
+                state.with_issuance_authorizer(Arc::new(HeaderSensitive(inner, open_sensitive)));
         }
         state.auth.set_actor_lookup(Arc::new(EveryoneActive));
         let router = harmony_server::router(state.clone());

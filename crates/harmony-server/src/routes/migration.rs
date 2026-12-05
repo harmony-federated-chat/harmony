@@ -106,7 +106,8 @@ fn invalid(field: &str, why: impl std::fmt::Display) -> ApiError {
 }
 
 fn parse_fid(field: &str, raw: &str) -> Result<Fid, ApiError> {
-    raw.parse().map_err(|_| invalid(field, "not a federation ID"))
+    raw.parse()
+        .map_err(|_| invalid(field, "not a federation ID"))
 }
 
 /// The actor behind an HSAT or an FSAT: a migration call may come from an actor of another
@@ -274,8 +275,9 @@ async fn redirect_complete(
         .await?
         .is_none_or(|r| r.target != target.to_string())
     {
-        return Err(ApiError::new(ErrorCode::Conflict)
-            .detail("request the redirect to this target first"));
+        return Err(
+            ApiError::new(ErrorCode::Conflict).detail("request the redirect to this target first")
+        );
     }
     let certs: Vec<IdCert> = state
         .actor_certs()
@@ -368,10 +370,8 @@ async fn redirect_status(
     } else {
         None
     };
-    row.map(|r| {
-        Json(json!({ "source": r.source, "target": r.target, "permanent": r.permanent }))
-    })
-    .ok_or_else(|| ApiError::new(ErrorCode::NotFound).detail("no redirect"))
+    row.map(|r| Json(json!({ "source": r.source, "target": r.target, "permanent": r.permanent })))
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound).detail("no redirect"))
 }
 
 /// The 307 or 308 answer for requests about a redirected actor (§12.2.1), or `None`.
@@ -460,7 +460,10 @@ async fn grant_request(
     let only: Vec<u64> = body
         .serials
         .iter()
-        .map(|s| s.parse().map_err(|_| invalid("serials", "must be decimal numbers")))
+        .map(|s| {
+            s.parse()
+                .map_err(|_| invalid("serials", "must be decimal numbers"))
+        })
         .collect::<Result<_, _>>()?;
     let certs = signing_certs(&state, &old, &only).await?;
     if certs.is_empty() {
@@ -475,7 +478,10 @@ async fn grant_request(
         .start(
             &old.to_string(),
             &new.to_string(),
-            &keys.iter().map(|k| k.as_str().to_owned()).collect::<Vec<_>>(),
+            &keys
+                .iter()
+                .map(|k| k.as_str().to_owned())
+                .collect::<Vec<_>>(),
             &serials,
         )
         .await?;
@@ -706,7 +712,10 @@ async fn resign_commit(
     if config.resign_body_limit > 0 && body.len() > config.resign_body_limit {
         return Ok(with_limit_header(
             ApiError::new(ErrorCode::PayloadTooLarge)
-                .detail(format!("at most {} bytes per request", config.resign_body_limit))
+                .detail(format!(
+                    "at most {} bytes per request",
+                    config.resign_body_limit
+                ))
                 .into_response(),
             config.resign_body_limit,
         ));
@@ -744,7 +753,9 @@ async fn resign_commit(
     let mut originals: HashMap<String, (usize, StoredMessage)> = HashMap::new();
     for (index, hook) in hooks.iter().enumerate() {
         for message in hook.originals(&old, &ids).await? {
-            originals.entry(message.id.clone()).or_insert((index, message));
+            originals
+                .entry(message.id.clone())
+                .or_insert((index, message));
         }
     }
     let allowed: HashSet<&str> = grant.allowed_keys.iter().map(String::as_str).collect();
@@ -880,7 +891,10 @@ async fn export(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     let name = export_file_name(&fid, &digits(20));
     let mut response = bytes.into_response();
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
     if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -901,19 +915,16 @@ async fn import(
     if body.len() > config.import_max_bytes {
         return Err(ApiError::new(ErrorCode::PayloadTooLarge));
     }
-    let archive = ExportArchive::from_tar_gz(&body, config.import_max_bytes).map_err(|e| {
-        match e {
+    let archive =
+        ExportArchive::from_tar_gz(&body, config.import_max_bytes).map_err(|e| match e {
             harmony_core::migration::ArchiveError::TooLarge => {
                 ApiError::new(ErrorCode::PayloadTooLarge)
             }
             other => invalid("body", other),
-        }
-    })?;
+        })?;
     let mut checked: Vec<(IdCert, MessageBatch)> = Vec::new();
     for batch in &archive.messages {
-        let cert = batch
-            .verify()
-            .map_err(|e| invalid("messages.p2mb", e))?;
+        let cert = batch.verify().map_err(|e| invalid("messages.p2mb", e))?;
         cert_is_valid(&state, &fid, &cert)
             .await
             .map_err(|why| invalid("messages.p2mb", why))?;
@@ -949,7 +960,9 @@ async fn import(
             skipped.push(stem);
         }
     }
-    Ok(Json(json!({ "messages": messages, "rawr": rawr, "skipped": skipped })))
+    Ok(Json(
+        json!({ "messages": messages, "rawr": rawr, "skipped": skipped }),
+    ))
 }
 
 /// `DELETE /account`: deletes the actor's account on this server (§12.5 step 5). A sensitive

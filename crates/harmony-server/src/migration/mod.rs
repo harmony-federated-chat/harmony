@@ -104,7 +104,10 @@ pub trait MigrationHooks: Send + Sync + 'static {
     }
 
     /// Every message `owner` sent that this extension can export (§12.7 `messages.p2mb`).
-    fn export<'a>(&'a self, _owner: &'a Fid) -> BoxFuture<'a, Result<Vec<StoredMessage>, ApiError>> {
+    fn export<'a>(
+        &'a self,
+        _owner: &'a Fid,
+    ) -> BoxFuture<'a, Result<Vec<StoredMessage>, ApiError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
