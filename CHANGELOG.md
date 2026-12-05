@@ -137,6 +137,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Personas (core §3.4, §8): persona IDs and references, secret-guarded persona data routes,
   hybrid-signed persona certificates, per-community personas in chat, SDK client and a Personas
   section in desktop Settings. `FED_IMAGE` override for parallel `fed-smoke` runs.
+- Bots (core §6.9): automated actors with API keys, made and deleted by their owner with step-up,
+  signing in to the gateway and chat like any device; Settings → Bots in the desktop.
+- Device authorization flow (core §6.10): a new device shows a code and QR code, a signed-in device
+  approves it in Settings → Approve a sign-in; "Sign in with another device" on the sign-in screen.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

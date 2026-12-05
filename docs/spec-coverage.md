@@ -77,3 +77,5 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §3.4 Persona identifiers | Implemented | core `persona` tests |
 | Core §8.1 Persona model | Partial (signed persona statements; the spec defines no persona certificates) | `crates/harmony-server/tests/chat_personas.rs` |
 | Core §8.2 Persona data | Implemented (secret-guarded) | `crates/harmony-server/tests/personas.rs` |
+| Core §6.9 Automated Actor Authentication | Implemented (Harmony's own routes; the spec leaves them open) | `crates/harmony-server/tests/bots.rs`, `crates/harmony-client/tests/bots_devices_e2e.rs` |
+| Core §6.10 Input Constrained Device Authentication | Implemented (approval on a signed-in device) | same |
