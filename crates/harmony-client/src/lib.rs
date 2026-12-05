@@ -6,6 +6,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod certs;
 pub mod chat;
+pub mod extensions;
 pub mod federation;
 pub mod gateway;
 pub mod keybackup;

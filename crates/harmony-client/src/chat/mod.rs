@@ -54,6 +54,31 @@ pub use storage::Persist;
 /// The gateway service name of the extension (spec §6.1).
 pub const SERVICE: &str = "harmony-chat";
 
+/// The versions of the extension this client speaks (core §13.4 syntax). Below major 1 the
+/// minor version is breaking too, so this is `0.1`.
+pub const SUPPORTED_VERSIONS: &str = "0.1";
+
+/// Checks that the server at `server_url` offers a `harmony-chat` this client speaks, and
+/// returns the version to use.
+///
+/// # Errors
+///
+/// [`ChatError::Extension`] if it does not, [`ChatError::Transport`] or
+/// [`ChatError::Protocol`] if its capabilities cannot be read.
+pub async fn check_server(
+    http: &reqwest::Client,
+    server_url: &str,
+) -> ChatResult<harmony_core::extension::Version> {
+    let found = crate::extensions::fetch(http, server_url)
+        .await
+        .map_err(|e| match e {
+            crate::login::LoginError::Protocol(m) => ChatError::protocol(m),
+            other => ChatError::Transport(other.to_string()),
+        })?;
+    let wanted = SUPPORTED_VERSIONS.parse().expect("a valid requirement");
+    Ok(found.negotiate(SERVICE, &wanted)?)
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
