@@ -49,6 +49,7 @@ struct Pocket {
     syncs: usize,
     next: u32,
     deleted: Vec<String>,
+    redeemed: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Pocket>>;
@@ -253,6 +254,11 @@ async fn delete_signup_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn redeem_token(State(p): State<Shared>, Path(token): Path<String>) -> StatusCode {
+    p.lock().unwrap().redeemed.push(token);
+    StatusCode::OK
+}
+
 async fn all_settings(
     State(p): State<Shared>,
     headers: HeaderMap,
@@ -315,6 +321,7 @@ async fn start_pocket() -> (String, Shared) {
             "/api/users/{id}/one-time-access-token",
             post(one_time_token),
         )
+        .route("/api/one-time-access-token/{token}", post(redeem_token))
         .route("/api/users/{id}/webauthn-credentials", get(list_passkeys))
         .route(
             "/api/users/{id}/webauthn-credentials/{passkey}",
@@ -1184,4 +1191,35 @@ async fn who_may_create_communities_is_a_server_setting() {
         .execute(&env.pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_device_link_can_be_cancelled_by_using_it_up() {
+    let Some(env) = env().await else { return };
+    let (alice, _) = env.session("alice").await;
+    let (_, link) = env
+        .call("POST", "/me/login-link", Some(&alice), None, None)
+        .await;
+    let token = link["token"].as_str().unwrap().to_owned();
+    let (status, _) = env
+        .call(
+            "DELETE",
+            &format!("/me/login-link/{token}"),
+            Some(&alice),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(env.pocket.lock().unwrap().redeemed, vec![token.clone()]);
+    let (status, _) = env
+        .call(
+            "DELETE",
+            &format!("/me/login-link/{token}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 401);
 }

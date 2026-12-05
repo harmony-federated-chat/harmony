@@ -46,7 +46,7 @@ use self::{
 use crate::{
     AppState,
     auth::{AuthSession, end_actor_sessions, sensitive_session, terminate_gateway_sessions},
-    capabilities::{Capability, Endpoint, Extension},
+    capabilities::{Endpoint, Extension},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     idp::pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
     repo::sessions::{AuthenticatedSession, SessionRepo},
@@ -64,6 +64,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/me"),
     ("PATCH", "/me"),
     ("POST", "/me/login-link"),
+    ("DELETE", "/me/login-link/{token}"),
     ("GET", "/me/passkeys"),
     ("DELETE", "/me/passkeys/{id}"),
     ("GET", "/admin/users"),
@@ -94,6 +95,7 @@ pub fn extension() -> Extension {
     let router = Router::new()
         .route("/me", get(me).patch(update_me))
         .route("/me/login-link", post(my_login_link))
+        .route("/me/login-link/{token}", delete(cancel_login_link))
         .route("/me/passkeys", get(my_passkeys))
         .route("/me/passkeys/{id}", delete(remove_my_passkey))
         .route("/admin/users", get(list_users).post(create_user))
@@ -120,7 +122,7 @@ pub fn extension() -> Extension {
         .route("/admin/signup-links/{id}", delete(delete_signup_link))
         .route("/admin/settings", get(get_settings).patch(patch_settings))
         .layer(AxumExtension(Arc::new(Limiter::default())));
-    let mut extension = Extension::new(BASE_PATH, Capability::new(SERVICE, [VERSION]), router);
+    let mut extension = Extension::versioned(SERVICE, VERSION, BASE_PATH, router);
     for (method, path) in ROUTES {
         let method = axum::http::Method::from_bytes(method.as_bytes()).expect("a valid method");
         extension = extension.endpoint(Endpoint::new(&method, format!("{BASE_PATH}{path}")));
@@ -385,6 +387,19 @@ async fn my_login_link(
     link_for(&pocket, &session.oidc_sub, minutes)
         .await
         .map(Json)
+}
+
+/// Cancels a one-time link by using it up: Pocket ID cannot delete a token, but a token it has
+/// redeemed is gone. Whoever holds the token can do this, so no further check is needed.
+async fn cancel_login_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+    Path(token): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    limiter.check(&session.actor_fid)?;
+    pocket(&state)?.redeem_one_time_token(&token).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The optional `{"minutes": n}` body of a link request.
