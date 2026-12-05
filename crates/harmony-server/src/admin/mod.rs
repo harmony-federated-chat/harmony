@@ -46,7 +46,7 @@ use self::{
 use crate::{
     AppState,
     auth::{AuthSession, end_actor_sessions, sensitive_session, terminate_gateway_sessions},
-    capabilities::{Capability, Endpoint, Extension},
+    capabilities::{Endpoint, Extension},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     idp::pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
     repo::sessions::{AuthenticatedSession, SessionRepo},
@@ -120,7 +120,7 @@ pub fn extension() -> Extension {
         .route("/admin/signup-links/{id}", delete(delete_signup_link))
         .route("/admin/settings", get(get_settings).patch(patch_settings))
         .layer(AxumExtension(Arc::new(Limiter::default())));
-    let mut extension = Extension::new(BASE_PATH, Capability::new(SERVICE, [VERSION]), router);
+    let mut extension = Extension::versioned(SERVICE, VERSION, BASE_PATH, router);
     for (method, path) in ROUTES {
         let method = axum::http::Method::from_bytes(method.as_bytes()).expect("a valid method");
         extension = extension.endpoint(Endpoint::new(&method, format!("{BASE_PATH}{path}")));
