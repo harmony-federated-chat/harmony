@@ -20,8 +20,8 @@ mod idcert;
 mod invite_page;
 mod keymaterial;
 mod migration;
-mod rawr;
 mod personas;
+mod rawr;
 mod services;
 mod web;
 
