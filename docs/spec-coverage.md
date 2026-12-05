@@ -44,7 +44,6 @@ Conformance status against polyproto core v1.0-beta.16.
 | §9.2 Early revocation | Implemented (op 4 only on an actor-signed notice) | `crates/harmony-server/tests/federation.rs` |
 | §9.3 Server certificate changes | Implemented | `crates/harmony-server/tests/gateway.rs`, `server_identity.rs` |
 | §9.7 Freshness | Implemented | `crates/harmony-server/tests/federation.rs` |
-| §13.5 Extension routes | Partial (extensions mount under `/.p2/`) | `crates/harmony-server/tests/` |
 
 Places where the specification is ambiguous and the stricter reading was
 implemented are listed in [spec-notes.md](spec-notes.md).
@@ -72,3 +71,6 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Chat §2.7, §5.7 Invite kinds (`dm`), `/me/invites`, signup via invite | Implemented | `crates/harmony-server/tests/invite_signup.rs`, `chat_dm_invites.rs`, `chat_federation_e2e.rs` |
 | Chat §3.1 Creation policy, `GET /server`, creating on another host | Implemented | `crates/harmony-server/tests/chat_communities.rs`, `chat_federation_e2e.rs` |
 | Chat §6.3.1 `ready.server` | Implemented | `crates/harmony-server/tests/` |
+| Core §13.3 Versioning and yanking | Implemented | `crates/harmony-server/tests/extensions.rs`, core `extension/tests.rs` |
+| Core §13.4 Dependencies | Implemented (core-namespace dependencies not checked) | same |
+| Core §13.5 Extension routes | Implemented (base paths validated, no overlap) | same |

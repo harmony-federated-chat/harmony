@@ -34,6 +34,7 @@ use axum::{
 use crate::{
     AppState,
     capabilities::{CORE_BASE_PATH, Capabilities, Extension},
+    extensions::ExtensionRegistry,
     gateway, http,
 };
 
@@ -75,12 +76,17 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Builds the HTTP router with an explicit list of extensions.
+///
+/// # Panics
+///
+/// If the extensions do not form a valid set (see [`ExtensionRegistry::new`]), because that is
+/// a programming error found at startup.
 pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
     let mut capabilities = Capabilities::default();
     core::register(&mut capabilities);
     gateway::register(&mut capabilities);
 
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route(
@@ -95,13 +101,10 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         .nest(CORE_BASE_PATH, core::routes(&state))
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
-    for extension in extensions {
-        capabilities.register_capability(extension.capability);
-        for endpoint in extension.endpoints {
-            capabilities.register_endpoint(endpoint);
-        }
-        app = app.nest(&extension.base_path, extension.router);
-    }
+    // Extensions are checked and mounted through the registry (core §13).
+    let registry =
+        ExtensionRegistry::new(extensions).unwrap_or_else(|e| panic!("invalid extension set: {e}"));
+    let app = registry.mount(app, &mut capabilities);
 
     let config = Arc::clone(&state.config);
     let web = web::service(&config.web_dir);

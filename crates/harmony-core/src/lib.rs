@@ -10,6 +10,7 @@ pub mod challenge;
 pub mod device_auth;
 pub mod dn;
 mod encoding;
+pub mod extension;
 pub mod fid;
 pub mod gateway;
 pub mod keys;
