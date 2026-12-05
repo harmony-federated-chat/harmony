@@ -247,6 +247,22 @@ impl AccountClient {
         .await
     }
 
+    /// Cancels a link of [`Self::login_link`] by using its token up. Fine for one that is already
+    /// used or expired.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server refuses (rate limit) or is unreachable.
+    pub async fn cancel_login_link(&self, token: &str) -> Result<(), LoginError> {
+        self.plain::<Value>(
+            Method::DELETE,
+            &format!("/me/login-link/{}", enc(token)),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
     /// The own passkeys.
     ///
     /// # Errors

@@ -65,6 +65,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/me"),
     ("PATCH", "/me"),
     ("POST", "/me/login-link"),
+    ("DELETE", "/me/login-link/{token}"),
     ("GET", "/me/passkeys"),
     ("DELETE", "/me/passkeys/{id}"),
     ("GET", "/me/bots"),
@@ -100,6 +101,7 @@ pub fn extension() -> Extension {
     let router = Router::new()
         .route("/me", get(me).patch(update_me))
         .route("/me/login-link", post(my_login_link))
+        .route("/me/login-link/{token}", delete(cancel_login_link))
         .route("/me/passkeys", get(my_passkeys))
         .route("/me/passkeys/{id}", delete(remove_my_passkey))
         .route("/me/bots", get(bots::list).post(bots::create))
@@ -395,6 +397,19 @@ async fn my_login_link(
     link_for(&pocket, &session.oidc_sub, minutes)
         .await
         .map(Json)
+}
+
+/// Cancels a one-time link by using it up: Pocket ID cannot delete a token, but a token it has
+/// redeemed is gone. Whoever holds the token can do this, so no further check is needed.
+async fn cancel_login_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+    Path(token): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    limiter.check(&session.actor_fid)?;
+    pocket(&state)?.redeem_one_time_token(&token).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The optional `{"minutes": n}` body of a link request.

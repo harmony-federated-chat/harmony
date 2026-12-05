@@ -31,6 +31,7 @@ mod device;
 mod enroll;
 #[cfg(not(target_arch = "wasm32"))]
 mod loopback;
+mod onetime;
 mod pending;
 mod renew;
 mod sessions;
@@ -49,6 +50,7 @@ pub use device::{DeviceApprover, DeviceLogin, DevicePoll};
 pub use enroll::{Enrollment, enroll};
 #[cfg(not(target_arch = "wasm32"))]
 pub use loopback::LoopbackLogin;
+pub use onetime::{OneTimeError, OneTimeInput, idp_origin, link_to_open, parse_one_time};
 pub use pending::{LoginOutcome, PendingLogin};
 pub use renew::renew_cert;
 pub use sessions::SessionsClient;
