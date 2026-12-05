@@ -55,7 +55,7 @@ async fn reads_extensions_versions_yanks_and_dependencies() {
         json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4"]}),
     ))
     .await;
-    let found = extensions::fetch(&reqwest::Client::new(), &url)
+    let found = extensions::fetch(&harmony_client::tls::http_client().unwrap(), &url)
         .await
         .unwrap();
     let chat = found.extension("harmony-chat").unwrap();
@@ -73,7 +73,7 @@ async fn negotiates_the_highest_fitting_version() {
         json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4", "0.2.0"]}),
     ))
     .await;
-    let found = extensions::fetch(&reqwest::Client::new(), &url)
+    let found = extensions::fetch(&harmony_client::tls::http_client().unwrap(), &url)
         .await
         .unwrap();
     assert_eq!(
