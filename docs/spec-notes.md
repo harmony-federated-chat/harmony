@@ -19,6 +19,39 @@ reads them. Where the text allows several readings, the stricter one is used.
 - **Case-insensitive.** Input may use upper case; it is normalised to lowercase
   on parsing so that equality and the text form are canonical.
 
+## §3.4 and §8 Personas
+
+The spec gives the persona ID syntax and the idea (§8.1, §8.2) but no certificates, routes or
+data format; §8 itself says it is "not at all considered finished". Harmony's reading
+(`harmony_core::persona`, routes in `routes/personas.rs`):
+
+- **Persona IDs.** `^[a-z0-9._%+-]{1,20}$`, case-insensitive on input like FIDs. The regex in §3.4
+  starts with `\b` and has no `^`; as for FIDs the whole string is matched. `root` is the actor,
+  is never stored and is refused for creation, deletion and certificates. `@actor@host` equals
+  `@root:actor@host`; parsing `@<pid>:<fid>` takes an `@` before the first `:` to mean the sugar
+  form, because a port in the FID also contains a `:`.
+- **No persona keys, no persona ID-Certs.** §8.1 says the root identity is in every ID-Cert and
+  the actor's keys sign for all personas. So Harmony issues no X.509 certificate per persona.
+  A *persona certificate* is instead a signed statement ("this actor's session presents persona
+  `pid` in `scope` with this profile at `issued_at`"), signed with the session's hybrid key and
+  judged through the ID-Cert chain exactly like a message (§9.4, §9.5): it verifies on any
+  server that can resolve the actor's ID-Cert, and not with another actor's or server's chain.
+  `scope` stops a certificate given to one context from working in another.
+- **Persona data (§8.2).** Display name (1 to 32 characters), bio (up to 256), avatar (an opaque
+  reference, a public image of the chat provider), stored by the home server in `personas`. The
+  home server keeps a SHA-256 hash of each persona's secret (32 random bytes, base64url). It
+  answers `GET /.p2/core/v1/personas/{fid}/{pid}` with the secret in `X-Persona-Secret` only;
+  a wrong secret, a missing header, an unknown persona and `root` give the same 404. At most
+  20 personas per actor. The secret is shown at creation and on rotation only. As the spec says,
+  it hides personas from guessing and harvesting, nothing more.
+- **Own routes.** `/me/personas` (list, create), `/me/personas/{pid}` (patch, delete) and
+  `/me/personas/{pid}/secret` (rotate), with an HSAT. Not sensitive actions.
+- **Chat.** A member shows a persona per community with a persona certificate for scope
+  `chat:<community id>` (harmony-chat §2.6, §5.4). The certificate carries the display data, so
+  the host and other members need no secret. Messages are unchanged: they stay signed by the
+  session key and attributed to the FID, and clients show the persona's name for that member.
+  The root identity stays visible in member details; bans and roles apply to it.
+
 ## §3.2 Session IDs
 
 - The sentence "Session IDs are 1-32 characters long and." is cut off. Harmony

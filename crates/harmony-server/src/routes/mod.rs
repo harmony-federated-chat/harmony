@@ -19,6 +19,7 @@ mod health;
 mod idcert;
 mod invite_page;
 mod keymaterial;
+mod personas;
 mod services;
 mod web;
 

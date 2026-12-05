@@ -139,6 +139,10 @@ pub struct Member {
     /// Join time (ms).
     #[serde(default)]
     pub joined_at: u64,
+    /// The persona the member presents here (core §8): a certificate its owner signed for this
+    /// community. Verify it before showing its name and avatar.
+    #[serde(default)]
+    pub persona: Option<harmony_core::persona::PersonaCert>,
 }
 
 /// A ban (§2.6).
