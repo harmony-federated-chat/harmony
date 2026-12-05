@@ -380,7 +380,8 @@ impl ActorRepo {
         count: i64,
     ) -> Result<(i64, Vec<Actor>), ListError> {
         let where_clause = |builder: &mut QueryBuilder<'_, Postgres>| -> Result<(), ListError> {
-            builder.push(" FROM actors WHERE deleted_at IS NULL");
+            // Automated actors are not the identity provider's users.
+            builder.push(" FROM actors WHERE deleted_at IS NULL AND external_id NOT LIKE 'bot:%'");
             if let Some(filter) = filter {
                 builder.push(" AND (");
                 push_sql(filter, &user_column, builder).map_err(ListError::Filter)?;

@@ -51,7 +51,7 @@ struct Subject {
     invite: Invite,
 }
 
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -66,7 +66,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn html(status: StatusCode, title: &str, body: &str) -> Response {
+pub(super) fn html(status: StatusCode, title: &str, body: &str) -> Response {
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -205,7 +205,7 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
 }
 
 /// The caller's address: the peer, or the forwarded one when the peer is a proxy next to us.
-fn client_ip(request: &Request) -> String {
+pub(super) fn client_ip(request: &Request) -> String {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
