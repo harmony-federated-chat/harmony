@@ -44,4 +44,5 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
 uuid = { version = "1", features = ["v4"] }
 tower = { version = "0.5", features = ["util"] }
+jsonwebtoken = "9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

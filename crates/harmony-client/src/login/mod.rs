@@ -18,10 +18,16 @@
 //! - [`AccountClient`] is the account self-service and user administration (native only).
 //! - [`renew_cert`] renews the session's ID-Cert with the same key (§9.1).
 //! - [`run_sensitive`] runs a request that may need the user to confirm at the `IdP` (§6.6).
+//! - [`bot_login`] trades an automated actor's API key for a session (§6.9).
+//! - [`DeviceLogin`] and [`DeviceApprover`] are the device authorization flow (§6.10).
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod account;
+#[cfg(not(target_arch = "wasm32"))]
+mod automation;
+#[cfg(not(target_arch = "wasm32"))]
+mod device;
 mod enroll;
 #[cfg(not(target_arch = "wasm32"))]
 mod loopback;
@@ -36,6 +42,10 @@ pub use account::{
     AccessLink, AccountClient, AccountUser, Me, Passkey, ServerSettings, SignupLink, UserDetail,
     UserList,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};
+#[cfg(not(target_arch = "wasm32"))]
+pub use device::{DeviceApprover, DeviceLogin, DevicePoll};
 pub use enroll::{Enrollment, enroll};
 #[cfg(not(target_arch = "wasm32"))]
 pub use loopback::LoopbackLogin;
