@@ -28,7 +28,7 @@ fn statement(actor: &Actor, scope: &str, name: &str) -> PersonaStatement {
         actor.fid.clone(),
         "work".parse::<PersonaId>().unwrap(),
         actor.session_id.clone(),
-        actor.cert.serial().clone(),
+        actor.cert.serial(),
         scope,
         PersonaProfile::new(Some(name.into()), None, None).unwrap(),
         now_secs(),

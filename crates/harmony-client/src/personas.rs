@@ -109,7 +109,7 @@ pub fn community_cert(
         fid.clone(),
         pid.clone(),
         session.clone(),
-        serial.clone(),
+        serial,
         &format!("chat:{community_id}"),
         profile,
         issued_at,

@@ -140,6 +140,7 @@ async fn create(
 }
 
 #[derive(Deserialize)]
+#[allow(clippy::option_option)]
 struct UpdateBody {
     #[serde(default, deserialize_with = "present")]
     display_name: Option<Option<String>>,
@@ -150,6 +151,7 @@ struct UpdateBody {
 }
 
 /// Distinguishes an absent field from an explicit `null`.
+#[allow(clippy::option_option)]
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(d).map(Some)
 }

@@ -409,7 +409,7 @@ impl PersonaStatement {
         fid: Fid,
         pid: PersonaId,
         session_id: SessionId,
-        cert_serial: Serial,
+        cert_serial: &Serial,
         scope: &str,
         profile: PersonaProfile,
         issued_at: u64,
