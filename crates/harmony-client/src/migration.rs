@@ -72,7 +72,7 @@ pub fn resign_archive(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{MigrationClient, Page, RawrRef};
+pub use native::{MigrationClient, Page, RawrRef, new_export_name};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -100,6 +100,7 @@ mod native {
     }
 
     fn ensure(status: u16, body: &[u8]) -> Result<(), LoginError> {
+        use std::fmt::Write as _;
         if (200..300).contains(&status) {
             return Ok(());
         }
@@ -107,14 +108,30 @@ mod native {
         let mut detail = value["detail"].as_str().unwrap_or_default().to_owned();
         if let Some(errors) = value["errors"].as_array() {
             for e in errors {
-                detail.push_str(&format!(
+                let _ = write!(
+                    detail,
                     " [{}: {}]",
                     e["field"].as_str().unwrap_or(""),
                     e["message"].as_str().unwrap_or("")
-                ));
+                );
             }
         }
         Err(LoginError::Server { status, detail })
+    }
+
+    /// A new name for a downloaded export: the form of core §12.7 (`export`, 20 random digits,
+    /// the account), with `.tar.gz`.
+    #[must_use]
+    pub fn new_export_name(fid: &Fid) -> String {
+        use rand::Rng as _;
+        let mut rng = rand::rngs::OsRng;
+        let digits: String = (0..20)
+            .map(|_| char::from(b'0' + rng.gen_range(0..10u8)))
+            .collect();
+        format!(
+            "{}.tar.gz",
+            harmony_core::migration::export_file_name(fid, &digits)
+        )
     }
 
     /// A page of messages to re-sign, with the server's limits.
@@ -285,12 +302,10 @@ mod native {
             // Only the keys the server asked about.
             let wanted: Vec<String> = start["keys"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
             let chosen: Vec<(Serial, &SigningKey)> = keys
                 .iter()
                 .filter(|(s, _)| wanted.contains(&s.to_decimal()))
@@ -549,7 +564,7 @@ mod native {
         ///
         /// # Errors
         ///
-        /// 404 if the server has no RawR, 413 if it is too large.
+        /// 404 if the server has no `RawR`, 413 if it is too large.
         pub async fn upload(
             &self,
             data: Vec<u8>,

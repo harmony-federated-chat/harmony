@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Migrations (core §12) between two servers in one process: redirects, re-signing with grants
-//! and limits, RawR, export, import and deletion. Needs `HARMONY_TEST_DATABASE_URL`.
+//! and limits, `RawR`, export, import and deletion. Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(clippy::too_many_lines)]
 
 mod fed_support;
 

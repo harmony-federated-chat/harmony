@@ -697,6 +697,71 @@ async fn cert_is_valid(state: &AppState, fid: &Fid, cert: &IdCert) -> Result<(),
     }
 }
 
+/// The messages a commit may store and the reasons for the others.
+async fn vet(
+    state: &AppState,
+    new: &Fid,
+    grant: &crate::repo::Grant,
+    batches: &[MessageBatch],
+    originals: &HashMap<String, (usize, StoredMessage)>,
+) -> (Vec<FieldError>, Vec<(usize, ResignedMessage)>) {
+    let allowed: HashSet<&str> = grant.allowed_keys.iter().map(String::as_str).collect();
+    let mut rejected: Vec<FieldError> = Vec::new();
+    let mut accepted: Vec<(usize, ResignedMessage)> = Vec::new();
+    for batch in batches {
+        let ids = || batch.messages.iter().map(|m| m.id.clone());
+        let fail = |rejected: &mut Vec<FieldError>, why: String| {
+            rejected.extend(ids().map(|id| FieldError::new(id, why.clone())));
+        };
+        let cert = match batch.verify() {
+            Ok(cert) => cert,
+            Err(err) => {
+                fail(&mut rejected, err.to_string());
+                continue;
+            }
+        };
+        if !allowed.contains(ResigningKey::of(cert.public_key()).as_str()) {
+            fail(&mut rejected, "the key is not on the allowed list".into());
+            continue;
+        }
+        if let Err(why) = cert_is_valid(state, new, &cert).await {
+            fail(&mut rejected, why);
+            continue;
+        }
+        for message in &batch.messages {
+            let Some((index, original)) = originals.get(&message.id) else {
+                rejected.push(FieldError::new(&message.id, "no such message to re-sign"));
+                continue;
+            };
+            let covered = serial_u64(&original.cert)
+                .and_then(|n| i64::try_from(n).ok())
+                .is_some_and(|n| grant.serials.contains(&n));
+            if !covered {
+                rejected.push(FieldError::new(
+                    &message.id,
+                    "the grant does not cover the old certificate",
+                ));
+            } else if !ownership_only_change(&original.content, &message.content) {
+                rejected.push(FieldError::new(
+                    &message.id,
+                    "more than the owner and signature fields changed",
+                ));
+            } else {
+                accepted.push((
+                    *index,
+                    ResignedMessage {
+                        id: message.id.clone(),
+                        cert: cert.clone(),
+                        signature: message.signature.clone(),
+                        content: message.content.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    (rejected, accepted)
+}
+
 /// `POST /resign/{old}`: the new actor commits batches it re-signed. Everything is checked
 /// first; one failure rejects the request (listing the message identifiers), and nothing is
 /// stored.
@@ -758,60 +823,7 @@ async fn resign_commit(
                 .or_insert((index, message));
         }
     }
-    let allowed: HashSet<&str> = grant.allowed_keys.iter().map(String::as_str).collect();
-    let mut rejected: Vec<FieldError> = Vec::new();
-    let mut accepted: Vec<(usize, ResignedMessage)> = Vec::new();
-    for batch in &batches {
-        let ids = || batch.messages.iter().map(|m| m.id.clone());
-        let fail = |rejected: &mut Vec<FieldError>, why: String| {
-            rejected.extend(ids().map(|id| FieldError::new(id, why.clone())));
-        };
-        let cert = match batch.verify() {
-            Ok(cert) => cert,
-            Err(err) => {
-                fail(&mut rejected, err.to_string());
-                continue;
-            }
-        };
-        if !allowed.contains(ResigningKey::of(cert.public_key()).as_str()) {
-            fail(&mut rejected, "the key is not on the allowed list".into());
-            continue;
-        }
-        if let Err(why) = cert_is_valid(&state, &new, &cert).await {
-            fail(&mut rejected, why);
-            continue;
-        }
-        for message in &batch.messages {
-            let Some((index, original)) = originals.get(&message.id) else {
-                rejected.push(FieldError::new(&message.id, "no such message to re-sign"));
-                continue;
-            };
-            let covered = serial_u64(&original.cert)
-                .and_then(|n| i64::try_from(n).ok())
-                .is_some_and(|n| grant.serials.contains(&n));
-            if !covered {
-                rejected.push(FieldError::new(
-                    &message.id,
-                    "the grant does not cover the old certificate",
-                ));
-            } else if !ownership_only_change(&original.content, &message.content) {
-                rejected.push(FieldError::new(
-                    &message.id,
-                    "more than the owner and signature fields changed",
-                ));
-            } else {
-                accepted.push((
-                    *index,
-                    ResignedMessage {
-                        id: message.id.clone(),
-                        cert: cert.clone(),
-                        signature: message.signature.clone(),
-                        content: message.content.clone(),
-                    },
-                ));
-            }
-        }
-    }
+    let (rejected, accepted) = vet(&state, &new, &grant, &batches, &originals).await;
     if !rejected.is_empty() {
         return Err(ApiError::validation(rejected));
     }

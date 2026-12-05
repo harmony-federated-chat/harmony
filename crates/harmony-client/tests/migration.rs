@@ -5,6 +5,8 @@
 //! `b.test` with a redirect, re-signed messages, an export and an import, while a third actor
 //! still verifies the old messages. Needs `HARMONY_TEST_DATABASE_URL`.
 
+#![allow(clippy::assert_is_empty)]
+
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;
 

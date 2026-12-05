@@ -111,7 +111,7 @@ pub struct Config {
     pub migration: MigrationConfig,
 }
 
-/// Migration settings (core §12): the limits a server imposes on re-signing (§12.4.2), and RawR.
+/// Migration settings (core §12): the limits a server imposes on re-signing (§12.4.2), and `RawR`.
 #[derive(Clone, Debug)]
 pub struct MigrationConfig {
     /// How long a re-signing grant lasts after its key trials passed (§12.3 `expires`).
@@ -122,9 +122,9 @@ pub struct MigrationConfig {
     pub resign_body_limit: usize,
     /// The most messages one re-signing query returns.
     pub resign_page: usize,
-    /// Whether the server implements RawR (§12.6). Without it the routes answer 404.
+    /// Whether the server implements `RawR` (§12.6). Without it the routes answer 404.
     pub rawr_enabled: bool,
-    /// The largest RawR resource, in bytes.
+    /// The largest `RawR` resource, in bytes.
     pub rawr_max_bytes: usize,
     /// The largest accepted import archive (compressed), and the most it may unpack to.
     pub import_max_bytes: usize,
@@ -133,7 +133,7 @@ pub struct MigrationConfig {
 impl Default for MigrationConfig {
     fn default() -> Self {
         Self {
-            resign_window: Duration::from_secs(7 * 24 * 3600),
+            resign_window: Duration::from_hours(7 * 24),
             resign_interval_secs: 0,
             resign_body_limit: 4 * 1024 * 1024,
             resign_page: 200,

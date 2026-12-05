@@ -182,8 +182,7 @@ async fn download(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or_default();
+            .map_or("", str::trim);
         Some(
             state
                 .tokens
