@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod chat;
 pub mod config;
 mod error;
+pub mod extensions;
 pub mod federation;
 pub mod gateway;
 mod http;

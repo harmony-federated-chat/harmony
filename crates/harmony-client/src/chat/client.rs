@@ -164,6 +164,9 @@ impl<S: ClientStorage> ChatClient<S> {
         storage: S,
         resolver: Arc<dyn CertResolver + Send + Sync>,
     ) -> ChatResult<(Self, ChatEvents)> {
+        // Refuse a server without a compatible harmony-chat before touching any credentials.
+        let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        super::check_server(&http, &config.server_url).await?;
         let (key, cert) = tokens.identity()?;
         let clock = || super::now_ms();
         let engine = if storage.get("device")?.is_some() {
@@ -200,7 +203,6 @@ impl<S: ClientStorage> ChatClient<S> {
         gateway_config.services = vec![super::SERVICE.to_owned()];
         let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
-        let http = crate::tls::http_client().map_err(ChatError::Transport)?;
         // The home server is at `server_url`, whatever its domain: service discovery for
         // an actor of the home domain asks it.
         let mut server_urls = config.server_urls;

@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Portability: the desktop opens files and links through the `open` crate, finds folders through
   `dirs`, uses the native keychains on macOS and Windows, and `make check` cross-checks the clients
   for Windows (`make check-windows`). See `docs/portability.md`.
+- Extensions framework (core §13): registry with semver versions, yanking, dependencies and route
+  mounting; chat and admin run on it. SDK: extension and capability discovery; the chat client
+  refuses servers without a compatible `harmony-chat`.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).

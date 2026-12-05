@@ -9,6 +9,7 @@ pub mod certs;
 pub mod challenge;
 pub mod dn;
 mod encoding;
+pub mod extension;
 pub mod fid;
 pub mod gateway;
 pub mod keys;

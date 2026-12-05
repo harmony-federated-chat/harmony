@@ -74,7 +74,7 @@ pub use state::{ChatServices, ChatState, RateLimiter};
 
 use crate::{
     AppState,
-    capabilities::{Capability, Endpoint, Extension},
+    capabilities::{Endpoint, Extension},
 };
 
 /// Base path of the extension (spec §1.2).
@@ -209,9 +209,10 @@ fn routes() -> Router<ChatState> {
 #[must_use]
 pub fn extension_with_handle(state: &AppState, services: ChatServices) -> (Extension, ChatHandle) {
     let chat = ChatState::new(state, services);
-    let mut extension = Extension::new(
+    let mut extension = Extension::versioned(
+        SERVICE,
+        VERSION,
         BASE_PATH,
-        Capability::new(SERVICE, [VERSION]),
         routes().with_state(chat.clone()),
     );
     for (method, path) in ROUTES {
