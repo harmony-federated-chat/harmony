@@ -316,6 +316,22 @@ impl ActorCertRepo {
             .collect())
     }
 
+    /// Every certificate the server stored for an actor, expired and invalidated ones too
+    /// (the data export of core §12.7), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn all_of(&self, fid: &Fid) -> Result<Vec<StoredCert>, IdentityError> {
+        let rows = sqlx::query(
+            "SELECT cert_der, initial, invalidated_at FROM id_certs WHERE fid = $1 ORDER BY serial",
+        )
+        .bind(fid.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(stored).collect()
+    }
+
     /// Whether any certificate exists for the session.
     ///
     /// # Errors

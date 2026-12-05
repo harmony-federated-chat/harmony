@@ -40,7 +40,9 @@ pub fn apply(router: Router, config: &Config) -> Router {
                 .unwrap_or(usize::MAX)
                 .saturating_add(1024),
         )
-        .max(crate::chat::COMMIT_BODY_LIMIT);
+        .max(crate::chat::COMMIT_BODY_LIMIT)
+        .max(config.migration.import_max_bytes.saturating_add(1024))
+        .max(config.migration.rawr_max_bytes.saturating_add(1024));
     router
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
         .layer(

@@ -21,7 +21,9 @@ mod health;
 mod idcert;
 mod invite_page;
 mod keymaterial;
+mod migration;
 mod personas;
+mod rawr;
 mod services;
 mod web;
 
@@ -66,6 +68,12 @@ pub fn router(state: AppState) -> Router {
             .with_certs(certs),
     );
     handle.install(&state.gateway);
+    state
+        .migration
+        .register(crate::chat::migration::ChatMigration::new(
+            handle.clone(),
+            state.pool.clone(),
+        ));
     // Expired leases, unattached uploads and stale requests are swept every few seconds. Some
     // tests build the router outside a runtime; they need no housekeeping.
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -85,6 +93,9 @@ pub fn router(state: AppState) -> Router {
 pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
     let mut capabilities = Capabilities::default();
     core::register(&mut capabilities);
+    if state.config.migration.rawr_enabled {
+        rawr::register(&mut capabilities);
+    }
     gateway::register(&mut capabilities);
 
     let app = Router::new()
@@ -100,6 +111,8 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         // What the device flow's verification URI shows (core §6.10).
         .route("/device", get(device::page))
         .nest(CORE_BASE_PATH, core::routes(&state))
+        // RawR lives beside the versioned API: `<server_url>/.p2/core/resource/<id>` (§12.6).
+        .nest(harmony_core::migration::RESOURCE_PATH, rawr::routes())
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
     // Extensions are checked and mounted through the registry (core §13).

@@ -74,6 +74,12 @@ pub trait Peers: Send + Sync + 'static {
         fid: &'a Fid,
         at: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>>;
+
+    /// The target of the confirmed redirect from `fid` at its home server (core §12.2.1,
+    /// `GET /redirect/{fid}`), if there is one.
+    fn redirect_of<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
+        Box::pin(async { Err(PeerError::Unreachable("not supported".into())) })
+    }
 }
 
 /// Reaches nobody. Used when the HTTP client cannot be built.
@@ -252,6 +258,21 @@ impl Peers for HttpPeers {
                 .iter()
                 .map(parse_bundle)
                 .collect()
+        })
+    }
+
+    fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
+        Box::pin(async move {
+            let base = self.api_base(fid.domain()).await?;
+            match self.get_json(&format!("{base}/redirect/{fid}")).await {
+                Ok(value) => value["target"]
+                    .as_str()
+                    .and_then(|t| t.parse().ok())
+                    .map(Some)
+                    .ok_or_else(|| PeerError::Invalid("no target".into())),
+                Err(PeerError::NotFound) => Ok(None),
+                Err(other) => Err(other),
+            }
         })
     }
 }

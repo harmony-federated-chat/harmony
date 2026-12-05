@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::{Extension, Json, Router, routing::get};
 
-use super::{bot_token, device, federation, idcert, keymaterial, personas, services};
+use super::{bot_token, device, federation, idcert, keymaterial, migration, personas, services};
 use crate::{
     AppState,
     capabilities::{
@@ -30,6 +30,7 @@ pub fn register(capabilities: &mut Capabilities) {
     services::register(capabilities);
     personas::register(capabilities);
     keymaterial::register(capabilities);
+    migration::register(capabilities);
     scim::register(capabilities);
 }
 
@@ -52,6 +53,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .merge(services::routes())
         .merge(personas::routes())
         .merge(keymaterial::routes())
+        .merge(migration::routes())
 }
 
 async fn capabilities(

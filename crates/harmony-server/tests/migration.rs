@@ -1,0 +1,1121 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Migrations (core §12) between two servers in one process: redirects, re-signing with grants
+//! and limits, `RawR`, export, import and deletion. Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(clippy::too_many_lines)]
+
+mod fed_support;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use fed_support::{Actor, BASE, Mesh, Node, fsat};
+use harmony_core::{
+    challenge::{ChallengeString, KeyTrialRequest},
+    migration::{
+        AccessProperties, BatchMessage, ExportArchive, MessageBatch, ResigningKey, resign_batch,
+    },
+};
+use harmony_server::{identity::now_secs, migration::MessageRepo};
+use serde_json::{Value, json};
+
+const SENSITIVE: (&str, &str) = ("x-sensitive-action", "1");
+
+async fn pair(extra: &[(&str, &str)]) -> Option<(Node, Node)> {
+    let mesh = Arc::new(Mesh::default());
+    let a = Node::with_header_sensitive("a.test", &mesh, extra).await?;
+    let b = Node::with_header_sensitive("b.test", &mesh, extra).await?;
+    Some((a, b))
+}
+
+/// The trials answering `challenge` as `actor` (one per certificate, here one).
+fn trials(actor: &Actor, challenge: &str, server: &str) -> Value {
+    let parsed =
+        ChallengeString::parse_for_actor(challenge.as_bytes(), server, now_secs()).unwrap();
+    json!([KeyTrialRequest::new(
+        &parsed,
+        &actor.key,
+        actor.fid.clone(),
+        actor.cert.serial().clone()
+    )])
+}
+
+/// Stores `texts` as messages of `actor` on `host`, signed by its certificate.
+async fn seed(host: &Node, actor: &Actor, texts: &[&str]) -> Vec<BatchMessage> {
+    let repo = MessageRepo::new(host.pool.clone());
+    let mut out = Vec::new();
+    for (i, text) in texts.iter().enumerate() {
+        let message = BatchMessage::sign(
+            &format!("{}-{i}", actor.fid.local_name()),
+            json!({ "author": actor.fid.to_string(), "session_id": actor.session_id.to_string(),
+                    "cert_serial": actor.cert.serial().to_decimal(), "text": text }),
+            &actor.key,
+        )
+        .unwrap();
+        assert!(
+            repo.insert(
+                &actor.fid,
+                &actor.cert,
+                &message.id,
+                &message.signature,
+                &message.content
+            )
+            .await
+            .unwrap()
+        );
+        out.push(message);
+    }
+    out
+}
+
+async fn post_json(node: &Node, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    node.call("POST", &format!("{BASE}{path}"), Some(token), Some(body))
+        .await
+}
+
+/// Runs the redirect from `old` (on `host`) to `new` and the target's confirmation.
+async fn redirect(host: &Node, old: &Actor, new: &Actor, new_token: &str) {
+    let (s, body) = post_json(
+        host,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": new.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let challenge = body["challenge"].as_str().unwrap();
+    let (s, body) = host
+        .call(
+            "PUT",
+            &format!("{BASE}/redirect"),
+            Some(&old.hsat),
+            Some(json!({
+            "target": new.fid.to_string(), "challenge": challenge,
+            "trials": trials(old, challenge, "a.test") })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, body) = post_json(
+        host,
+        "/redirect/confirm",
+        new_token,
+        json!({ "source": old.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "active");
+}
+
+#[tokio::test]
+async fn a_redirect_needs_the_source_and_the_target_and_then_answers_307() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let discover = format!("{BASE}/services/discover/{}", old.fid);
+
+    // The source's trial alone does nothing.
+    let (s, body) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": new.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["keys"], json!([old.cert.serial().to_decimal()]));
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    let (s, body) = a.call("PUT", &format!("{BASE}/redirect"), Some(&old.hsat), Some(json!({
+        "target": new.fid.to_string(), "challenge": challenge, "trials": trials(&old, &challenge, "a.test") }))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "confirmedBySource");
+    let (s, _) = a.call("GET", &discover, None, None).await;
+    assert_ne!(s, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        a.call("GET", &format!("{BASE}/redirect/{}", old.fid), None, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A challenge is single use.
+    let (s, _) = a.call("PUT", &format!("{BASE}/redirect"), Some(&old.hsat), Some(json!({
+        "target": new.fid.to_string(), "challenge": challenge, "trials": trials(&old, &challenge, "a.test") }))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // The target confirms with an FSAT (§6.8).
+    let token = fsat(&a, &new).await;
+    let (s, body) = post_json(
+        &a,
+        "/redirect/confirm",
+        &token,
+        json!({ "source": old.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "active");
+    let (s, headers, _) = a.raw("GET", &discover, None, &[], Vec::new()).await;
+    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+    let location = headers["location"].to_str().unwrap();
+    assert!(
+        location.contains("b.test") && location.ends_with(&new.fid.to_string()),
+        "{location}"
+    );
+    let (s, body) = a
+        .call("GET", &format!("{BASE}/redirect/{}", old.fid), None, None)
+        .await;
+    assert_eq!(
+        (s, body["target"].clone()),
+        (StatusCode::OK, json!(new.fid.to_string()))
+    );
+    // The old certificates stay available, so old messages keep verifying.
+    assert_eq!(
+        a.call(
+            "GET",
+            &format!("{BASE}/idcert/actor/{}", old.fid),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Removing it ends the redirect.
+    assert_eq!(
+        a.call("DELETE", &format!("{BASE}/redirect"), Some(&old.hsat), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_ne!(
+        a.raw("GET", &discover, None, &[], Vec::new()).await.0,
+        StatusCode::TEMPORARY_REDIRECT
+    );
+}
+
+#[tokio::test]
+async fn the_target_may_confirm_first_and_a_wrong_target_never_redirects() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let other = b.actor("mallory").await;
+    let token = fsat(&a, &new).await;
+    let (s, body) = post_json(
+        &a,
+        "/redirect/confirm",
+        &token,
+        json!({ "source": old.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "confirmedByTarget");
+    // The source names another target: the earlier confirmation does not carry over.
+    let (_, body) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": other.fid.to_string() }),
+    )
+    .await;
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    let (_, body) = a.call("PUT", &format!("{BASE}/redirect"), Some(&old.hsat), Some(json!({
+        "target": other.fid.to_string(), "challenge": challenge, "trials": trials(&old, &challenge, "a.test") }))).await;
+    assert_eq!(body["status"], "confirmedBySource");
+    // A wrong key trial is refused.
+    let (_, body) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": new.fid.to_string() }),
+    )
+    .await;
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    let (s, _) = a.call("PUT", &format!("{BASE}/redirect"), Some(&old.hsat), Some(json!({
+        "target": new.fid.to_string(), "challenge": challenge, "trials": trials(&new, &challenge, "a.test") }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Targets must exist and be reachable.
+    let (s, _) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": "nobody@nowhere.test" }),
+    )
+    .await;
+    assert!(
+        s == StatusCode::SERVICE_UNAVAILABLE || s == StatusCode::UNPROCESSABLE_ENTITY,
+        "{s}"
+    );
+    let (s, _) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": old.fid.to_string() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// Grants `new` (an actor of `b`) the right to re-sign the messages of `old` on `a`.
+async fn grant(a: &Node, old: &Actor, new: &Actor, keys: Vec<ResigningKey>) -> (StatusCode, Value) {
+    let (s, body) = post_json(
+        a,
+        "/resign/grants",
+        &old.hsat,
+        json!({
+        "new": new.fid.to_string(), "allowedResigningKeys": keys }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["keys"], json!([old.cert.serial().to_decimal()]));
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    a.call("PUT", &format!("{BASE}/resign/grants"), Some(&old.hsat), Some(json!({
+        "new": new.fid.to_string(), "challenge": challenge, "trials": trials(old, &challenge, "a.test") }))).await
+}
+
+async fn fetch(
+    a: &Node,
+    token: &str,
+    old: &Actor,
+    query: &str,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let (s, h, bytes) = a
+        .raw(
+            "GET",
+            &format!("{BASE}/resign/{}{query}", old.fid),
+            Some(token),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    (s, h, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn commit(
+    a: &Node,
+    token: &str,
+    old: &Actor,
+    batches: &[MessageBatch],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let body = serde_json::to_vec(&json!({ "batches": batches })).unwrap();
+    let (s, h, bytes) = a
+        .raw(
+            "POST",
+            &format!("{BASE}/resign/{}", old.fid),
+            Some(token),
+            &[("content-type", "application/json")],
+            body,
+        )
+        .await;
+    (s, h, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn batches(value: &Value) -> Vec<MessageBatch> {
+    serde_json::from_value(value["batches"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn messages_move_to_a_new_actor_on_another_server_and_stay_verifiable() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let bob = b.actor("bob").await;
+    let originals = seed(&a, &old, &["one", "two", "three"]).await;
+    let new_token = fsat(&a, &new).await;
+
+    // Without a grant nothing is handed out.
+    assert_eq!(
+        fetch(&a, &new_token, &old, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let key = ResigningKey::of(new.cert.public_key());
+    // The grant is only active once the key trial passed.
+    let (s, body) = grant(&a, &old, &new, vec![key]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body["expires"].as_u64().unwrap() > now_secs());
+
+    // The new actor reads a batch (limited), checks the old signatures, re-signs and sends.
+    let (s, headers, body) = fetch(&a, &new_token, &old, "?limit=2").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(headers.contains_key("x-p2-return-body-size-limit"));
+    let first = batches(&body);
+    assert_eq!(first.iter().map(|b| b.messages.len()).sum::<usize>(), 2);
+    for batch in &first {
+        batch.verify().unwrap();
+    }
+    let resigned: Vec<MessageBatch> = first
+        .iter()
+        .map(|b| {
+            resign_batch(
+                b,
+                &new.cert,
+                &new.fid.to_string(),
+                new.session_id.as_str(),
+                &new.key,
+            )
+            .unwrap()
+        })
+        .collect();
+    let (s, _, body) = commit(&a, &new_token, &old, &resigned).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    // The rest follows; the first two are gone from the list.
+    let (_, _, body) = fetch(&a, &new_token, &old, "").await;
+    let rest = batches(&body);
+    assert_eq!(rest.iter().map(|b| b.messages.len()).sum::<usize>(), 1);
+    let (s, ..) = commit(
+        &a,
+        &new_token,
+        &old,
+        &rest
+            .iter()
+            .map(|b| {
+                resign_batch(
+                    b,
+                    &new.cert,
+                    &new.fid.to_string(),
+                    new.session_id.as_str(),
+                    &new.key,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        fetch(&a, &new_token, &old, "").await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    // Variants, not overwrites: the old actor's messages are still there, verbatim.
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT owner_fid, signature FROM migration_messages WHERE message_id = $1 ORDER BY row_id",
+    )
+    .bind(&originals[0].id)
+    .fetch_all(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(
+        stored[0],
+        (old.fid.to_string(), originals[0].signature.clone())
+    );
+    assert_eq!(stored[1].0, new.fid.to_string());
+
+    // Another actor still verifies the old messages: their certificate resolves at A's side
+    // from B, and the old signature holds.
+    let status = b
+        .state
+        .federation
+        .resolver
+        .actor_status(&old.fid, old.cert.serial(), true)
+        .await;
+    let harmony_server::federation::CertStatus::Current(resolved) = status else {
+        panic!("the old certificate is no longer current: {status:?}")
+    };
+    for message in &originals {
+        message.verify(resolved.cert.public_key()).unwrap();
+    }
+    let _ = bob;
+}
+
+#[tokio::test]
+async fn re_signing_refuses_what_the_grant_does_not_cover() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let evil = b.actor("evil").await;
+    seed(&a, &old, &["one", "two"]).await;
+    let new_token = fsat(&a, &new).await;
+    let evil_token = fsat(&a, &evil).await;
+
+    // Only the actor holding the key can grant: a trial by another key fails.
+    let (_, body) = post_json(&a, "/resign/grants", &old.hsat, json!({
+        "new": new.fid.to_string(), "allowedResigningKeys": [ResigningKey::of(new.cert.public_key())] })).await;
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    let (s, _) = a
+        .call(
+            "PUT",
+            &format!("{BASE}/resign/grants"),
+            Some(&old.hsat),
+            Some(json!({
+        "new": new.fid.to_string(), "challenge": challenge,
+        "trials": json!([KeyTrialRequest::new(
+            &ChallengeString::parse_for_actor(challenge.as_bytes(), "a.test", now_secs()).unwrap(),
+            &evil.key, old.fid.clone(), old.cert.serial().clone())]) })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(
+        fetch(&a, &new_token, &old, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (s, _) = grant(
+        &a,
+        &old,
+        &new,
+        vec![ResigningKey::of(new.cert.public_key())],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // Another actor gets nothing from the grant.
+    assert_eq!(
+        fetch(&a, &evil_token, &old, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (_, _, body) = fetch(&a, &new_token, &old, "").await;
+    let good = batches(&body);
+    let sign = |batch: &MessageBatch, actor: &Actor| {
+        resign_batch(
+            batch,
+            &actor.cert,
+            &actor.fid.to_string(),
+            actor.session_id.as_str(),
+            &actor.key,
+        )
+        .unwrap()
+    };
+    // A key that is not on the allowed list.
+    let (s, ..) = commit(&a, &evil_token, &old, &[sign(&good[0], &evil)]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Content changed beyond the ownership fields.
+    let mut tampered = sign(&good[0], &new);
+    tampered.messages[0].content["text"] = json!("rewritten");
+    tampered.messages[0] = BatchMessage::sign(
+        &tampered.messages[0].id,
+        tampered.messages[0].content.clone(),
+        &new.key,
+    )
+    .unwrap();
+    let (s, _, body) = commit(&a, &new_token, &old, &[tampered]).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // A signature that does not match.
+    let mut broken = sign(&good[0], &new);
+    broken.messages[1].signature = good[0].messages[1].signature.clone();
+    assert_eq!(
+        commit(&a, &new_token, &old, &[broken]).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // An id that is not the old actor's.
+    let mut stray = sign(&good[0], &new);
+    stray.messages[0].id = "nope".into();
+    assert_eq!(
+        commit(&a, &new_token, &old, &[stray]).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Nothing was applied by the failures.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM migration_messages WHERE owner_fid = $1")
+        .bind(new.fid.to_string())
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // After the window the grant is over; the old actor can also abort it.
+    sqlx::query("UPDATE resign_grants SET expires_at = 1")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&a, &new_token, &old, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        commit(&a, &new_token, &old, &[sign(&good[0], &new)])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (s, _) = grant(
+        &a,
+        &old,
+        &new,
+        vec![ResigningKey::of(new.cert.public_key())],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(fetch(&a, &new_token, &old, "").await.0, StatusCode::OK);
+    assert_eq!(
+        a.call(
+            "DELETE",
+            &format!("{BASE}/resign/grants/{}", new.fid),
+            Some(&old.hsat),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fetch(&a, &new_token, &old, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn the_server_limits_body_size_and_the_interval_between_batches() {
+    let Some((a, b)) = pair(&[
+        ("HARMONY_MIGRATION_RESIGN_INTERVAL_SECS", "30"),
+        ("HARMONY_MIGRATION_RESIGN_BODY_LIMIT", "20000"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    seed(&a, &old, &["one", "two"]).await;
+    let token = fsat(&a, &new).await;
+    grant(
+        &a,
+        &old,
+        &new,
+        vec![ResigningKey::of(new.cert.public_key())],
+    )
+    .await;
+    let (_, headers, body) = fetch(&a, &token, &old, "?limit=1").await;
+    assert_eq!(headers["x-p2-return-body-size-limit"], "20000");
+    let one = batches(&body);
+    let sign = |b: &MessageBatch| {
+        resign_batch(
+            b,
+            &new.cert,
+            &new.fid.to_string(),
+            new.session_id.as_str(),
+            &new.key,
+        )
+        .unwrap()
+    };
+    let (s, headers, _) = commit(&a, &token, &old, &[sign(&one[0])]).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(headers["retry-after"], "30");
+    // Too early: refused with the remaining wait.
+    let (_, _, body) = fetch(&a, &token, &old, "").await;
+    let (s, headers, _) = commit(&a, &token, &old, &[sign(&batches(&body)[0])]).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=30).contains(&wait));
+    // After the interval it goes through.
+    sqlx::query("UPDATE resign_grants SET last_commit_at = 1")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit(&a, &token, &old, &[sign(&batches(&body)[0])])
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    // A body over the limit is refused, and the limit is announced.
+    let big = json!({ "batches": [{ "id_cert": "x".repeat(30000), "messages": [] }] }).to_string();
+    let (s, headers, _) = a
+        .raw(
+            "POST",
+            &format!("{BASE}/resign/{}", old.fid),
+            Some(&token),
+            &[("content-type", "application/json")],
+            big.into_bytes(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(headers["x-p2-return-body-size-limit"], "20000");
+}
+
+#[tokio::test]
+async fn rawr_stores_resources_with_access_lists() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let bob = b.actor("bob").await;
+    let bob_token = fsat(&a, &bob).await;
+    let upload = |private: bool| {
+        let a = &a;
+        let token = alice.hsat.clone();
+        async move {
+            let mut headers = vec![("content-type", "image/png")];
+            if private {
+                headers.push(("x-p2-resource-private", "true"));
+            }
+            let (s, _, body) = a
+                .raw(
+                    "POST",
+                    "/.p2/core/resource",
+                    Some(&token),
+                    &headers,
+                    vec![7; 100],
+                )
+                .await;
+            assert_eq!(s, StatusCode::CREATED);
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let public = upload(false).await;
+    let id = public["id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 64);
+    assert!(
+        public["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/.p2/core/resource/{id}"))
+    );
+    let (s, headers, bytes) = a
+        .raw(
+            "GET",
+            &format!("/.p2/core/resource/{id}"),
+            None,
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!((s, bytes.len()), (StatusCode::OK, 100));
+    assert_eq!(headers["content-type"], "image/png");
+    // The same bytes get a different ID each time.
+    assert_ne!(upload(false).await["id"], public["id"]);
+
+    let private = upload(true).await;
+    let pid = private["id"].as_str().unwrap();
+    let path = format!("/.p2/core/resource/{pid}");
+    assert_eq!(
+        a.raw("GET", &path, None, &[], Vec::new()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        a.raw("GET", &path, Some(&bob_token), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        a.raw("GET", &path, Some(&alice.hsat), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // Allow a whole instance, then deny one actor of it.
+    let access = |props: AccessProperties| {
+        let a = &a;
+        let token = alice.hsat.clone();
+        let path = format!("{path}/access");
+        async move {
+            a.raw(
+                "PUT",
+                &path,
+                Some(&token),
+                &[("content-type", "application/json")],
+                serde_json::to_vec(&props).unwrap(),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        access(AccessProperties {
+            private: true,
+            allowlist: vec!["b.test".into()],
+            denylist: vec![]
+        })
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.raw("GET", &path, Some(&bob_token), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        access(AccessProperties {
+            private: true,
+            allowlist: vec!["b.test".into()],
+            denylist: vec![bob.fid.to_string()]
+        })
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.raw("GET", &path, Some(&bob_token), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    // Only the uploader changes or deletes it.
+    assert_eq!(
+        a.raw("DELETE", &path, Some(&bob_token), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        a.raw("DELETE", &path, Some(&alice.hsat), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.raw("GET", &path, Some(&alice.hsat), &[], Vec::new())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_rawr_answers_404() {
+    let Some((a, _b)) = pair(&[("HARMONY_RAWR_ENABLED", "false")]).await else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    assert_eq!(
+        a.raw(
+            "POST",
+            "/.p2/core/resource",
+            Some(&alice.hsat),
+            &[],
+            vec![1]
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        a.raw("GET", "/.p2/core/resource/abc", None, &[], Vec::new())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn export_import_moves_messages_and_resources_to_a_new_server() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let other = b.actor("carol").await;
+    seed(&a, &old, &["hello", "again"]).await;
+    let (s, _, bytes) = a
+        .raw(
+            "POST",
+            "/.p2/core/resource",
+            Some(&old.hsat),
+            &[("content-type", "image/png")],
+            vec![9; 50],
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let rawr_id = serde_json::from_slice::<Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Export is a sensitive action.
+    let (s, ..) = a
+        .raw(
+            "POST",
+            &format!("{BASE}/export"),
+            Some(&old.hsat),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, headers, bytes) = a
+        .raw(
+            "POST",
+            &format!("{BASE}/export"),
+            Some(&old.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/gzip");
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("alice@a.test")
+    );
+    let archive = ExportArchive::from_tar_gz(&bytes, 1 << 24).unwrap();
+    assert_eq!(
+        archive
+            .messages
+            .iter()
+            .map(|b| b.messages.len())
+            .sum::<usize>(),
+        2
+    );
+    assert_eq!(archive.rawr.len(), 1);
+    assert!(archive.rawr[0].name.starts_with(&rawr_id));
+    assert_eq!(archive.certs.len(), 1);
+    for batch in &archive.messages {
+        batch.verify().unwrap();
+    }
+
+    // The new actor re-signs on its own and imports into B.
+    let resigned = ExportArchive {
+        messages: archive
+            .messages
+            .iter()
+            .map(|b| {
+                resign_batch(
+                    b,
+                    &new.cert,
+                    &new.fid.to_string(),
+                    new.session_id.as_str(),
+                    &new.key,
+                )
+                .unwrap()
+            })
+            .collect(),
+        certs: vec![],
+        ..archive.clone()
+    };
+    let import = |token: String, archive: &ExportArchive| {
+        let b = &b;
+        let bytes = archive.to_tar_gz().unwrap();
+        async move {
+            b.raw(
+                "POST",
+                &format!("{BASE}/import"),
+                Some(&token),
+                &[("content-type", "application/gzip")],
+                bytes,
+            )
+            .await
+        }
+    };
+    let (s, _, body) = import(new.hsat.clone(), &resigned).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let report: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (report["messages"].clone(), report["rawr"].clone()),
+        (json!(2), json!(1))
+    );
+    let have: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM migration_messages WHERE owner_fid = $1")
+            .bind(new.fid.to_string())
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+    assert_eq!(have, 2);
+    // The resource keeps its ID on the new server.
+    let (s, _, data) = b
+        .raw(
+            "GET",
+            &format!("/.p2/core/resource/{rawr_id}"),
+            None,
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!((s, data), (StatusCode::OK, vec![9; 50]));
+    // Importing again changes nothing (ids collide, so they are skipped).
+    let (_, _, body) = import(new.hsat.clone(), &resigned).await;
+    let again: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (again["messages"].clone(), again["rawr"].clone()),
+        (json!(0), json!(0))
+    );
+    assert_eq!(again["skipped"].as_array().unwrap().len(), 3);
+
+    // The new server refuses what it cannot verify: the unchanged export (old certificate),
+    // somebody else's certificate and a tampered message.
+    assert_eq!(
+        import(new.hsat.clone(), &archive).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        import(other.hsat.clone(), &resigned).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut tampered = resigned.clone();
+    tampered.messages[0].messages[0].content["text"] = json!("forged");
+    assert_eq!(
+        import(new.hsat.clone(), &tampered).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        b.raw(
+            "POST",
+            &format!("{BASE}/import"),
+            Some(&new.hsat),
+            &[],
+            b"not an archive".to_vec()
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_account_is_sensitive_ends_sessions_and_erases_data() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    seed(&a, &old, &["bye"]).await;
+    let (_, _, bytes) = a
+        .raw(
+            "POST",
+            "/.p2/core/resource",
+            Some(&old.hsat),
+            &[("content-type", "text/plain")],
+            b"x".to_vec(),
+        )
+        .await;
+    let rid = serde_json::from_slice::<Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = fsat(&a, &new).await;
+    redirect(&a, &old, &new, &token).await;
+
+    let path = format!("{BASE}/account");
+    assert_eq!(
+        a.call("DELETE", &path, Some(&old.hsat), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (s, ..) = a
+        .raw("DELETE", &path, Some(&old.hsat), &[SENSITIVE], Vec::new())
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // The token is dead, the data gone, the redirect permanent.
+    assert_eq!(
+        a.call("GET", &format!("{BASE}/sessions"), Some(&old.hsat), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM migration_messages WHERE owner_fid = $1")
+        .bind(old.fid.to_string())
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(
+        a.raw(
+            "GET",
+            &format!("/.p2/core/resource/{rid}"),
+            None,
+            &[],
+            Vec::new()
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (s, headers, _) = a
+        .raw(
+            "GET",
+            &format!("{BASE}/services/discover/{}", old.fid),
+            None,
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::PERMANENT_REDIRECT);
+    assert!(
+        headers["location"]
+            .to_str()
+            .unwrap()
+            .contains("alice2@b.test")
+    );
+    // Old certificates stay, so what the actor signed elsewhere keeps verifying.
+    // (§9.7.2: asked for a time when they were valid, they are still listed.)
+    let at = old.cert.validity().not_before;
+    let (s, body) = a
+        .call(
+            "GET",
+            &format!("{BASE}/idcert/actor/{}?timestamp={at}", old.fid),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+const CHAT: &str = "/.p2/harmony-chat/v0";
+
+#[tokio::test]
+async fn chat_memberships_follow_a_confirmed_redirect_and_deleted_accounts_leave() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let new_token = fsat(&a, &new).await;
+    let (s, community) = a
+        .call(
+            "POST",
+            &format!("{CHAT}/communities"),
+            Some(&old.hsat),
+            Some(json!({ "name": "Home" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{community}");
+    let id = community["community"]["id"].as_str().unwrap().to_owned();
+    let take = |token: String| {
+        let a = &a;
+        let from = old.fid.to_string();
+        async move {
+            a.call(
+                "POST",
+                &format!("{CHAT}/migration/memberships"),
+                Some(&token),
+                Some(json!({ "from": from })),
+            )
+            .await
+        }
+    };
+    // Without a confirmed redirect the host refuses.
+    assert_eq!(take(new_token.clone()).await.0, StatusCode::FORBIDDEN);
+    redirect(&a, &old, &new, &new_token).await;
+    let (s, body) = take(new_token.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!([id]));
+    let owner: String = sqlx::query_scalar("SELECT owner FROM chat_communities WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, new.fid.to_string());
+    let members: Vec<String> =
+        sqlx::query_scalar("SELECT fid FROM chat_members WHERE community_id = $1")
+            .bind(&id)
+            .fetch_all(&a.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        members,
+        vec![new.fid.to_string()],
+        "the old actor keeps no membership"
+    );
+    // Roles moved along (the owner had the default role set).
+    let roles: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_member_roles WHERE community_id = $1 AND fid = $2",
+    )
+    .bind(&id)
+    .bind(old.fid.to_string())
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!(roles, 0);
+    // Nothing is left to move the second time.
+    assert_eq!(take(new_token).await.1["communities"], json!([]));
+}
