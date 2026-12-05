@@ -22,7 +22,6 @@ struct Env {
     router: Router,
     pool: PgPool,
     authorizer: Arc<FakeAuthorizer>,
-    state: harmony_server::AppState,
 }
 
 async fn env() -> Option<Env> {
@@ -38,7 +37,6 @@ async fn env() -> Option<Env> {
         router: harmony_server::router(state.clone()),
         pool,
         authorizer,
-        state,
     })
 }
 

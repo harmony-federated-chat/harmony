@@ -4,6 +4,8 @@
 //! The personas client against a real server (core §3.4, §8). Needs
 //! `HARMONY_TEST_DATABASE_URL`.
 
+#![allow(clippy::assert_is_empty)]
+
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;
 
