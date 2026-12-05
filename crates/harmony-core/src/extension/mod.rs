@@ -8,7 +8,7 @@
 //! [`negotiate`] picks the highest version that fits and says why none does, which is what a
 //! client needs before it uses an extension a server advertises.
 //!
-//! Pre-release versions order below their release (SemVer §11) but never satisfy a
+//! Pre-release versions order below their release (Semantic Versioning §11) but never satisfy a
 //! requirement, because the §13.4 syntax cannot ask for one. Build metadata is accepted and
 //! dropped.
 
@@ -127,8 +127,7 @@ impl FromStr for Version {
         else {
             return Err(invalid(s));
         };
-        let (Some(major), Some(minor), Some(patch)) =
-            (number(major), number(minor), number(patch))
+        let (Some(major), Some(minor), Some(patch)) = (number(major), number(minor), number(patch))
         else {
             return Err(invalid(s));
         };
@@ -180,7 +179,7 @@ impl PartialOrd for Version {
     }
 }
 
-/// SemVer §11: numeric identifiers compare as numbers and sort below alphanumeric ones; a
+/// Semantic Versioning §11: numeric identifiers compare as numbers and sort below alphanumeric ones; a
 /// longer list wins when all shared identifiers are equal.
 fn cmp_pre(a: &[String], b: &[String]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
@@ -234,7 +233,10 @@ impl VersionReq {
 
     /// The highest version among `versions` that satisfies the requirement (§13.4: "the highest
     /// possible version number that fulfills the requirements SHOULD be selected").
-    pub fn select<'a>(&self, versions: impl IntoIterator<Item = &'a Version>) -> Option<&'a Version> {
+    pub fn select<'a>(
+        &self,
+        versions: impl IntoIterator<Item = &'a Version>,
+    ) -> Option<&'a Version> {
         versions.into_iter().filter(|v| self.matches(v)).max()
     }
 }

@@ -32,6 +32,7 @@ async fn serve(capabilities: Value) -> String {
     url
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn caps(chat: Value) -> Value {
     json!({
         "capabilities": [
@@ -50,8 +51,13 @@ fn req(s: &str) -> VersionReq {
 
 #[tokio::test]
 async fn reads_extensions_versions_yanks_and_dependencies() {
-    let url = serve(caps(json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4"]}))).await;
-    let found = extensions::fetch(&reqwest::Client::new(), &url).await.unwrap();
+    let url = serve(caps(
+        json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4"]}),
+    ))
+    .await;
+    let found = extensions::fetch(&reqwest::Client::new(), &url)
+        .await
+        .unwrap();
     let chat = found.extension("harmony-chat").unwrap();
     assert_eq!(chat.versions, ["0.1.0", "0.1.4"]);
     assert!(found.extension("missing").is_none());
@@ -63,9 +69,17 @@ async fn reads_extensions_versions_yanks_and_dependencies() {
 
 #[tokio::test]
 async fn negotiates_the_highest_fitting_version() {
-    let url = serve(caps(json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4", "0.2.0"]}))).await;
-    let found = extensions::fetch(&reqwest::Client::new(), &url).await.unwrap();
-    assert_eq!(found.negotiate("harmony-chat", &req("0.1")).unwrap(), "0.1.4".parse::<Version>().unwrap());
+    let url = serve(caps(
+        json!({"namespace": "harmony-chat", "versions": ["0.1.0", "0.1.4", "0.2.0"]}),
+    ))
+    .await;
+    let found = extensions::fetch(&reqwest::Client::new(), &url)
+        .await
+        .unwrap();
+    assert_eq!(
+        found.negotiate("harmony-chat", &req("0.1")).unwrap(),
+        "0.1.4".parse::<Version>().unwrap()
+    );
     assert!(matches!(
         found.negotiate("harmony-chat", &req("1")),
         Err(ExtensionError::IncompatibleVersion { .. })
@@ -110,7 +124,13 @@ impl CertResolver for NoCerts {
 
 async fn start(url: &str) -> ChatError {
     let config = ChatClientConfig::new(url).unwrap();
-    match ChatClient::start(config, Arc::new(NoTokens), MemoryStore::new(), Arc::new(NoCerts)).await
+    match ChatClient::start(
+        config,
+        Arc::new(NoTokens),
+        MemoryStore::new(),
+        Arc::new(NoCerts),
+    )
+    .await
     {
         Ok(_) => panic!("the client started"),
         Err(e) => e,
@@ -120,7 +140,10 @@ async fn start(url: &str) -> ChatError {
 #[tokio::test]
 async fn chat_refuses_a_server_without_harmony_chat() {
     let mut body = caps(json!({"namespace": "other", "versions": ["1.0.0"]}));
-    body["capabilities"].as_array_mut().unwrap().retain(|c| c["namespace"] != "app");
+    body["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c["namespace"] != "app");
     let err = start(&serve(body).await).await;
     assert!(
         matches!(err, ChatError::Extension(ExtensionError::Missing { .. })),
@@ -130,10 +153,16 @@ async fn chat_refuses_a_server_without_harmony_chat() {
 
 #[tokio::test]
 async fn chat_refuses_an_incompatible_major_version() {
-    let url = serve(caps(json!({"namespace": "harmony-chat", "versions": ["1.0.0"]}))).await;
+    let url = serve(caps(
+        json!({"namespace": "harmony-chat", "versions": ["1.0.0"]}),
+    ))
+    .await;
     let err = start(&url).await;
     assert!(
-        matches!(err, ChatError::Extension(ExtensionError::IncompatibleVersion { .. })),
+        matches!(
+            err,
+            ChatError::Extension(ExtensionError::IncompatibleVersion { .. })
+        ),
         "{err:?}"
     );
 }

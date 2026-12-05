@@ -74,6 +74,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Builds the HTTP router with an explicit list of extensions.
+///
+/// # Panics
+///
+/// If the extensions do not form a valid set (see [`ExtensionRegistry::new`]), because that is
+/// a programming error found at startup.
 pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
     let mut capabilities = Capabilities::default();
     core::register(&mut capabilities);
@@ -93,8 +98,8 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
     // Extensions are checked and mounted through the registry (core §13).
-    let registry = ExtensionRegistry::new(extensions)
-        .unwrap_or_else(|e| panic!("invalid extension set: {e}"));
+    let registry =
+        ExtensionRegistry::new(extensions).unwrap_or_else(|e| panic!("invalid extension set: {e}"));
     let app = registry.mount(app, &mut capabilities);
 
     let config = Arc::clone(&state.config);

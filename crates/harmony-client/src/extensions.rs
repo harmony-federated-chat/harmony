@@ -99,11 +99,22 @@ impl ServerCapabilities {
     /// [`ExtensionError::Missing`] if the server lacks the extension,
     /// [`ExtensionError::IncompatibleVersion`] if no offered version fits, and
     /// [`ExtensionError::Yanked`] if only a yanked one does.
-    pub fn negotiate(&self, namespace: &str, wanted: &VersionReq) -> Result<Version, ExtensionError> {
-        let info = self.extension(namespace).ok_or_else(|| ExtensionError::Missing {
-            namespace: namespace.to_owned(),
-        })?;
-        negotiate(namespace, wanted, versions(&info.versions), versions(&info.yanked))
+    pub fn negotiate(
+        &self,
+        namespace: &str,
+        wanted: &VersionReq,
+    ) -> Result<Version, ExtensionError> {
+        let info = self
+            .extension(namespace)
+            .ok_or_else(|| ExtensionError::Missing {
+                namespace: namespace.to_owned(),
+            })?;
+        negotiate(
+            namespace,
+            wanted,
+            versions(&info.versions),
+            versions(&info.yanked),
+        )
     }
 }
 
@@ -113,7 +124,10 @@ impl ServerCapabilities {
 ///
 /// [`LoginError::InvalidUrl`], transport errors, [`LoginError::Server`] for a non-success
 /// status and [`LoginError::Protocol`] for an answer that is not a capabilities response.
-pub async fn fetch(http: &reqwest::Client, server_url: &str) -> Result<ServerCapabilities, LoginError> {
+pub async fn fetch(
+    http: &reqwest::Client,
+    server_url: &str,
+) -> Result<ServerCapabilities, LoginError> {
     let base = crate::login::base(server_url)?;
     let response = http.get(format!("{base}{CAPABILITIES}")).send().await?;
     let status = response.status().as_u16();

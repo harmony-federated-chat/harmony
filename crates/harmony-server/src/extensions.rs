@@ -84,12 +84,39 @@ pub enum RegistryError {
 impl std::fmt::Display for RegistryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DuplicateVersion { namespace, version } => write!(f, "extension {namespace} {version} is registered twice"),
-            Self::PathConflict { first, second } => write!(f, "extension base paths {first} and {second} overlap"),
-            Self::MissingDependency { extension, dependency } => write!(f, "{extension} depends on {dependency}, which is not registered"),
-            Self::UnsatisfiedDependency { extension, dependency, wanted, available } => write!(f, "{extension} needs {dependency} {wanted}, only {available:?} is registered"),
-            Self::YankedDependency { extension, dependency, wanted } => write!(f, "{extension} needs {dependency} {wanted}, which only fits yanked versions"),
-            Self::Cycle { namespace } => write!(f, "extension {namespace} takes part in a dependency cycle"),
+            Self::DuplicateVersion { namespace, version } => {
+                write!(f, "extension {namespace} {version} is registered twice")
+            }
+            Self::PathConflict { first, second } => {
+                write!(f, "extension base paths {first} and {second} overlap")
+            }
+            Self::MissingDependency {
+                extension,
+                dependency,
+            } => write!(
+                f,
+                "{extension} depends on {dependency}, which is not registered"
+            ),
+            Self::UnsatisfiedDependency {
+                extension,
+                dependency,
+                wanted,
+                available,
+            } => write!(
+                f,
+                "{extension} needs {dependency} {wanted}, only {available:?} is registered"
+            ),
+            Self::YankedDependency {
+                extension,
+                dependency,
+                wanted,
+            } => write!(
+                f,
+                "{extension} needs {dependency} {wanted}, which only fits yanked versions"
+            ),
+            Self::Cycle { namespace } => {
+                write!(f, "extension {namespace} takes part in a dependency cycle")
+            }
         }
     }
 }
@@ -108,7 +135,13 @@ impl ExtensionRegistry {
     ///
     /// The first [`RegistryError`] found.
     pub fn new(extensions: Vec<Extension>) -> Result<Self, RegistryError> {
-        let label = |e: &Extension| format!("{} {}", e.capability.namespace, e.capability.versions.join(","));
+        let label = |e: &Extension| {
+            format!(
+                "{} {}",
+                e.capability.namespace,
+                e.capability.versions.join(",")
+            )
+        };
 
         let mut seen = HashSet::new();
         for e in &extensions {
@@ -154,7 +187,10 @@ impl ExtensionRegistry {
                         dependency: namespace.clone(),
                     });
                 };
-                if versions.iter().any(|(v, yanked)| !yanked && wanted.matches(v)) {
+                if versions
+                    .iter()
+                    .any(|(v, yanked)| !yanked && wanted.matches(v))
+                {
                     continue;
                 }
                 return Err(if versions.iter().any(|(v, _)| wanted.matches(v)) {
@@ -174,38 +210,7 @@ impl ExtensionRegistry {
             }
         }
 
-        // Cycles between namespaces: repeatedly drop namespaces nothing remains to wait for.
-        let mut waits: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for e in &extensions {
-            let entry = waits.entry(&e.capability.namespace).or_default();
-            for (dep, _) in &e.dependencies {
-                if dep != CORE_NAMESPACE {
-                    entry.insert(dep);
-                }
-            }
-        }
-        loop {
-            let done: Vec<&str> = waits
-                .iter()
-                .filter(|(_, deps)| deps.is_empty())
-                .map(|(ns, _)| *ns)
-                .collect();
-            if done.is_empty() {
-                break;
-            }
-            for ns in done {
-                waits.remove(ns);
-                for deps in waits.values_mut() {
-                    deps.remove(ns);
-                }
-            }
-        }
-        if let Some(namespace) = waits.keys().min() {
-            return Err(RegistryError::Cycle {
-                namespace: (*namespace).to_owned(),
-            });
-        }
-
+        check_cycles(&extensions)?;
         Ok(Self { extensions })
     }
 
@@ -258,8 +263,11 @@ impl ExtensionRegistry {
 
     /// Mounts every extension's routes on `app` and lists capabilities and endpoints in
     /// `capabilities`.
-    #[must_use]
-    pub fn mount(self, mut app: Router<AppState>, capabilities: &mut Capabilities) -> Router<AppState> {
+    pub fn mount(
+        self,
+        mut app: Router<AppState>,
+        capabilities: &mut Capabilities,
+    ) -> Router<AppState> {
         for capability in self.capabilities() {
             capabilities.register_capability(capability);
         }
@@ -275,4 +283,40 @@ impl ExtensionRegistry {
         }
         app
     }
+}
+
+/// Cycles between namespaces: repeatedly drop namespaces nothing remains to wait for.
+fn check_cycles(extensions: &[Extension]) -> Result<(), RegistryError> {
+    let mut waits: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for e in extensions {
+        let entry = waits.entry(&e.capability.namespace).or_default();
+        for (dep, _) in &e.dependencies {
+            if dep != CORE_NAMESPACE {
+                entry.insert(dep);
+            }
+        }
+    }
+    loop {
+        let done: Vec<&str> = waits
+            .iter()
+            .filter(|(_, deps)| deps.is_empty())
+            .map(|(ns, _)| *ns)
+            .collect();
+        if done.is_empty() {
+            break;
+        }
+        for ns in done {
+            waits.remove(ns);
+            for deps in waits.values_mut() {
+                deps.remove(ns);
+            }
+        }
+    }
+    if let Some(namespace) = waits.keys().min() {
+        return Err(RegistryError::Cycle {
+            namespace: (*namespace).to_owned(),
+        });
+    }
+
+    Ok(())
 }

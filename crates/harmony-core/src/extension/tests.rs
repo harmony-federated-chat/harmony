@@ -22,7 +22,9 @@ fn parses_and_prints_semver() {
 
 #[test]
 fn rejects_malformed_versions() {
-    for bad in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.x", "-1.0.0", "1.0.0-", "1.0.0-01", " 1.0.0"] {
+    for bad in [
+        "", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.x", "-1.0.0", "1.0.0-", "1.0.0-01", " 1.0.0",
+    ] {
         assert!(bad.parse::<Version>().is_err(), "{bad:?} must not parse");
     }
 }
@@ -30,8 +32,18 @@ fn rejects_malformed_versions() {
 #[test]
 fn orders_by_semver_precedence() {
     let ordered = [
-        "0.9.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2",
-        "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.1.0", "2.0.0",
+        "0.9.0",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.0.1",
+        "1.1.0",
+        "2.0.0",
     ];
     for pair in ordered.windows(2) {
         assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
@@ -77,7 +89,13 @@ fn requirement_roundtrips_and_rejects_garbage() {
 
 #[test]
 fn selects_the_highest_matching_version() {
-    let all = [v("1.0.0"), v("1.2.0"), v("1.1.5"), v("2.0.0"), v("1.3.0-rc.1")];
+    let all = [
+        v("1.0.0"),
+        v("1.2.0"),
+        v("1.1.5"),
+        v("2.0.0"),
+        v("1.3.0-rc.1"),
+    ];
     assert_eq!(req("1").select(all.iter()), Some(&v("1.2.0")));
     assert_eq!(req("1.1").select(all.iter()), Some(&v("1.1.5")));
     assert_eq!(req("3").select(all.iter()), None);
@@ -87,13 +105,28 @@ fn selects_the_highest_matching_version() {
 fn negotiation_explains_failures() {
     let offer = ["1.0.0", "1.1.0"];
     let yanked = ["1.2.0"];
-    let ok = super::negotiate("x", &req("1"), offer.iter().map(|s| v(s)), yanked.iter().map(|s| v(s)));
+    let ok = super::negotiate(
+        "x",
+        &req("1"),
+        offer.iter().map(|s| v(s)),
+        yanked.iter().map(|s| v(s)),
+    );
     assert_eq!(ok.unwrap(), v("1.1.0"));
     // Only a yanked version fits.
-    let err = super::negotiate("x", &req("1.2"), offer.iter().map(|s| v(s)), yanked.iter().map(|s| v(s)));
+    let err = super::negotiate(
+        "x",
+        &req("1.2"),
+        offer.iter().map(|s| v(s)),
+        yanked.iter().map(|s| v(s)),
+    );
     assert!(matches!(err, Err(ExtensionError::Yanked { .. })), "{err:?}");
     // Nothing fits: the major differs.
-    let err = super::negotiate("x", &req("2"), offer.iter().map(|s| v(s)), yanked.iter().map(|s| v(s)));
+    let err = super::negotiate(
+        "x",
+        &req("2"),
+        offer.iter().map(|s| v(s)),
+        yanked.iter().map(|s| v(s)),
+    );
     match err {
         Err(ExtensionError::IncompatibleVersion { available, .. }) => {
             assert_eq!(available, ["1.0.0", "1.1.0"]);

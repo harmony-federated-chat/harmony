@@ -75,7 +75,7 @@ pub async fn check_server(
             crate::login::LoginError::Protocol(m) => ChatError::protocol(m),
             other => ChatError::Transport(other.to_string()),
         })?;
-    let wanted = SUPPORTED_VERSIONS.parse().expect("a valid requirement");
+    let wanted = SUPPORTED_VERSIONS.parse()?;
     Ok(found.negotiate(SERVICE, &wanted)?)
 }
 

@@ -64,7 +64,12 @@ async fn capability(router: &Router, namespace: &str) -> serde_json::Value {
 
 #[test]
 fn accepts_independent_extensions_and_two_versions_of_one() {
-    build(vec![ext("alpha", "1.0.0"), ext("beta", "0.3.1"), ext("alpha", "2.0.0")]).unwrap();
+    build(vec![
+        ext("alpha", "1.0.0"),
+        ext("beta", "0.3.1"),
+        ext("alpha", "2.0.0"),
+    ])
+    .unwrap();
 }
 
 #[test]
@@ -72,7 +77,10 @@ fn rejects_the_same_version_twice() {
     let mut second = ext("alpha", "1.0.0");
     second.set_base_path("/.p2/alpha/other");
     let err = build(vec![ext("alpha", "1.0.0"), second]).err().unwrap();
-    assert!(matches!(err, RegistryError::DuplicateVersion { .. }), "{err:?}");
+    assert!(
+        matches!(err, RegistryError::DuplicateVersion { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -86,8 +94,13 @@ fn rejects_clashing_base_paths() {
 
 #[test]
 fn a_dependency_must_be_registered_and_fit() {
-    let missing = build(vec![ext("app", "1.0.0").depends_on("base", "1")]).err().unwrap();
-    assert!(matches!(missing, RegistryError::MissingDependency { .. }), "{missing:?}");
+    let missing = build(vec![ext("app", "1.0.0").depends_on("base", "1")])
+        .err()
+        .unwrap();
+    assert!(
+        matches!(missing, RegistryError::MissingDependency { .. }),
+        "{missing:?}"
+    );
 
     let wrong_major = build(vec![
         ext("base", "2.0.0"),
@@ -95,7 +108,10 @@ fn a_dependency_must_be_registered_and_fit() {
     ])
     .err()
     .unwrap();
-    assert!(matches!(wrong_major, RegistryError::UnsatisfiedDependency { .. }), "{wrong_major:?}");
+    assert!(
+        matches!(wrong_major, RegistryError::UnsatisfiedDependency { .. }),
+        "{wrong_major:?}"
+    );
 
     // `1.1` needs minor 1; 1.0.x does not do.
     let too_old = build(vec![
@@ -104,11 +120,16 @@ fn a_dependency_must_be_registered_and_fit() {
     ])
     .err()
     .unwrap();
-    assert!(matches!(too_old, RegistryError::UnsatisfiedDependency { .. }));
+    assert!(matches!(
+        too_old,
+        RegistryError::UnsatisfiedDependency { .. }
+    ));
 
     build(vec![
         ext("base", "1.1.4"),
-        ext("app", "1.0.0").depends_on("base", "1.1").depends_on("base", "1"),
+        ext("app", "1.0.0")
+            .depends_on("base", "1.1")
+            .depends_on("base", "1"),
     ])
     .unwrap();
 }
@@ -121,7 +142,10 @@ fn a_dependency_on_a_yanked_version_alone_is_refused() {
     ])
     .err()
     .unwrap();
-    assert!(matches!(err, RegistryError::YankedDependency { .. }), "{err:?}");
+    assert!(
+        matches!(err, RegistryError::YankedDependency { .. }),
+        "{err:?}"
+    );
     // A newer, unyanked version fixes it.
     build(vec![
         ext("base", "1.0.0").yanked(),
@@ -140,7 +164,9 @@ fn dependency_cycles_are_refused() {
     .err()
     .unwrap();
     assert!(matches!(err, RegistryError::Cycle { .. }), "{err:?}");
-    let own = build(vec![ext("a", "1.0.0").depends_on("a", "1")]).err().unwrap();
+    let own = build(vec![ext("a", "1.0.0").depends_on("a", "1")])
+        .err()
+        .unwrap();
     assert!(matches!(own, RegistryError::Cycle { .. }));
 }
 
@@ -158,7 +184,10 @@ async fn a_sample_extension_mounts_and_advertises_its_versions_and_dependencies(
         ext("app", "0.1.0").depends_on("base", "1.2"),
     ]);
     // Route mounting through the registry.
-    assert_eq!(get_path(&app, "/.p2/base/v1.2.0/ping").await.0, StatusCode::OK);
+    assert_eq!(
+        get_path(&app, "/.p2/base/v1.2.0/ping").await.0,
+        StatusCode::OK
+    );
     let (status, body) = get_path(&app, "/.p2/app/v0.1.0/ping").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "app 0.1.0"));
 
@@ -183,7 +212,10 @@ async fn yanked_versions_are_advertised_apart_but_stay_mounted() {
     assert_eq!(base["versions"], serde_json::json!(["1.1.0"]));
     assert_eq!(base["yanked"], serde_json::json!(["1.0.0"]));
     // Yanking only deprecates: clients that already use it keep working (§13.3.1).
-    assert_eq!(get_path(&app, "/.p2/base/v1-old/ping").await.0, StatusCode::OK);
+    assert_eq!(
+        get_path(&app, "/.p2/base/v1-old/ping").await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -195,6 +227,12 @@ async fn chat_and_admin_are_advertised_through_the_registry_at_their_old_paths()
     let admin = capability(&app, "harmony-admin").await;
     assert_eq!(admin["versions"], serde_json::json!(["0.1.0"]));
     // Unauthenticated: the route exists (401), it is not a 404.
-    assert_eq!(get_path(&app, "/.p2/harmony-chat/v0/communities").await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(get_path(&app, "/.p2/harmony-admin/v0/admin/users").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        get_path(&app, "/.p2/harmony-chat/v0/communities").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_path(&app, "/.p2/harmony-admin/v0/admin/users").await.0,
+        StatusCode::UNAUTHORIZED
+    );
 }
