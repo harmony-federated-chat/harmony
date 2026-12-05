@@ -95,7 +95,7 @@ async fn a_foreign_members_persona_certificate_verifies_on_the_host() {
         ),
         (
             PersonaCert::sign(&alice.key, statement(&alice, "chat:other", "Alice")).unwrap(),
-            (StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED"),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
         ),
     ] {
         let (status, body) = b
