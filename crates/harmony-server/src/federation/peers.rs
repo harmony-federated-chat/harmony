@@ -75,6 +75,13 @@ pub trait Peers: Send + Sync + 'static {
         at: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>>;
 
+    /// The `https://.../.p2/core/v1` base of the server serving `domain` (core §5.2: the
+    /// `.well-known` document, else the domain itself). Used to point a client at another
+    /// server, for example in a redirect's `Location` (§12.2.1).
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(async move { Ok(format!("https://{domain}/.p2/core/v1")) })
+    }
+
     /// The target of the confirmed redirect from `fid` at its home server (core §12.2.1,
     /// `GET /redirect/{fid}`), if there is one.
     fn redirect_of<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
@@ -148,7 +155,7 @@ impl HttpPeers {
 
     /// The `https://.../.p2/core/v1` base of the server serving `domain`
     /// (core §5.2): what its `.well-known` document says, else the domain itself.
-    async fn api_base(&self, domain: &str) -> Result<String, PeerError> {
+    async fn discover_api_base(&self, domain: &str) -> Result<String, PeerError> {
         if let Some((base, at)) = self
             .discovered
             .lock()
@@ -232,9 +239,13 @@ pub fn parse_bundle(value: &Value) -> Result<CertBundle, PeerError> {
 }
 
 impl Peers for HttpPeers {
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(self.discover_api_base(domain))
+    }
+
     fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
         Box::pin(async move {
-            let base = self.api_base(domain).await?;
+            let base = self.discover_api_base(domain).await?;
             let value = self.get_json(&format!("{base}/idcert/server")).await?;
             parse_bundle(&value)
         })
@@ -246,7 +257,7 @@ impl Peers for HttpPeers {
         at: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
-            let base = self.api_base(fid.domain()).await?;
+            let base = self.discover_api_base(fid.domain()).await?;
             let url = match at {
                 Some(at) => format!("{base}/idcert/actor/{fid}?timestamp={at}"),
                 None => format!("{base}/idcert/actor/{fid}"),
@@ -263,7 +274,7 @@ impl Peers for HttpPeers {
 
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
-            let base = self.api_base(fid.domain()).await?;
+            let base = self.discover_api_base(fid.domain()).await?;
             match self.get_json(&format!("{base}/redirect/{fid}")).await {
                 Ok(value) => value["target"]
                     .as_str()

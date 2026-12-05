@@ -150,6 +150,19 @@ impl CertResolver {
         self.peers().redirect_of(fid).await
     }
 
+    /// The API base URL of `domain` (core §5.2), for pointing a client at that server. If the
+    /// server's discovery cannot be read, or the policy forbids the domain, the plain
+    /// `https://<domain>/.p2/core/v1`.
+    pub async fn api_base(&self, domain: &str) -> String {
+        if self.policy.permits(domain) {
+            match self.peers().api_base(domain).await {
+                Ok(base) => return base,
+                Err(err) => tracing::debug!(domain, error = %err, "discovery failed"),
+            }
+        }
+        format!("https://{domain}/.p2/core/v1")
+    }
+
     /// Whether `fid` is a valid actor at its home server right now: the server is reachable
     /// and lists at least one active ID-Cert for it (core §12.2.1: redirection targets MUST be
     /// valid actors with reachable home servers).

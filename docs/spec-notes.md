@@ -779,7 +779,9 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 - **Redirects (§12.2.1).** One redirect per source, valid for one target; naming a new target
   resets both confirmations. 307 is answered for `GET /services/discover/{fid}[/{service}]`, the
   one route that is "information about the redirection source". ID-Cert routes are not
-  redirected, because other actors need the old certificates to verify old messages (§9.6). After
+  redirected, because other actors need the old certificates to verify old messages (§9.6). The
+  `Location` for a foreign target is its API base as that server publishes it (`.well-known`,
+  §5.2; else `https://<domain>/.p2/core/v1`) followed by `/services/discover/{target}[/{service}]`. After
   account deletion the redirect stays and answers 308 (the spec allows 308 or removal).
 - **Key trials.** The challenge is a §4.6 challenge string, single use whatever the outcome; the
   trial body members are those of §6.8. A missing or wrong signature for any listed key is 403.
@@ -811,7 +813,10 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 - **Account deletion.** `DELETE /account` is a sensitive action: stored messages of the account,
   RawR, services, key backups and grants are erased, sessions end, the actor is deleted, a
   confirmed redirect turns permanent. ID-Certs stay so earlier signatures keep verifying
-  (§9.7.2). The identity provider's own user is not touched.
+  (§9.7.2). The person's user at the bundled Pocket ID is deleted first, through the admin API
+  (a failure there, other than "no such user", answers 503 and erases nothing, so the request can
+  be repeated); otherwise they could sign in again and would get a fresh account. Chat communities
+  the account owned go to their oldest admin, else oldest member (harmony-chat §3.5).
 - **RawR (§12.6).** The id is `hex(SHA-256(nonce || SHA-256(content)))` with a 32-byte random
   nonce, so equal content gets different ids. Private resources are readable by the uploader and
   the allow list; the deny list wins, and anonymous readers match neither list. An unreadable
