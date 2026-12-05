@@ -18,6 +18,7 @@ pub mod federation;
 pub mod gateway;
 mod http;
 pub mod identity;
+pub mod migration;
 pub mod repo;
 mod routes;
 pub mod scim;
@@ -28,7 +29,9 @@ pub mod telemetry;
 pub mod tls;
 
 pub use capabilities::{Capability, Endpoint, Extension};
-pub use config::{ChatConfig, Config, ConfigError, FederationConfig, LogFormat};
+pub use config::{
+    ChatConfig, Config, ConfigError, FederationConfig, LogFormat, MigrationConfig,
+};
 pub use error::{ApiError, ApiJson, ErrorCode, FieldError};
 pub use routes::{builtin_extensions, router, router_with};
 pub use state::AppState;

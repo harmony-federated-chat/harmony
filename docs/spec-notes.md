@@ -686,6 +686,74 @@ takes exactly that key, with XChaCha20-Poly1305 and `keyData` = base64url(nonce 
 of the PKCS #8 hybrid key), associated data `harmony-core.v0 key backup:<fid>:<serial>`. A client
 without chat passes any other 32-byte key. The server stores ciphertext only.
 
+## §12 Migrations
+
+The pinned spec fixes the behaviour but names no routes (the API documentation does, and is not
+pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
+
+| Method and path | Who | Purpose |
+|---|---|---|
+| `POST /redirect` `{target}` | source (HSAT) | Starts a redirect; answers `{challenge, keys}` (the serials of the source's active ID-Certs). The target must be a valid actor (an active ID-Cert at its reachable home server), else 422 or 503. |
+| `PUT /redirect` `{target, challenge, trials}` | source | Completes the key trial for every listed key; status `confirmedBySource` or `active`. |
+| `POST /redirect/confirm` `{source}` | target (HSAT or FSAT) | The target's confirmation; the FSAT key trial of §6.8 is the proof. Any order of the two steps works. |
+| `GET /redirect/{fid}` | public | `{source, target, permanent}` once both confirmed, else 404. |
+| `DELETE /redirect` | source | Ends it. |
+| `POST /resign/grants` `{new, allowedResigningKeys, serials?}` | old actor (HSAT or FSAT) | Lists the old certificates that signed re-signable messages and a challenge. |
+| `PUT /resign/grants` `{new, challenge, trials}` | old actor | Key trial for each; the grant is active and answers `{expires}`. `DELETE /resign/grants/{new}` aborts. |
+| `GET /resign/{old}[?limit&serial]` | new actor | Batches of not yet re-signed messages (204 if none); `X-P2-Return-Body-Size-Limit`. |
+| `POST /resign/{old}` `{batches}` | new actor | Commits re-signed batches; 204 with `Retry-After`. |
+| `POST /export`, `POST /import`, `DELETE /account` | actor (HSAT) | §12.5 and §12.7. |
+| `POST /.p2/core/resource`, `GET\|DELETE /.p2/core/resource/{id}`, `PUT .../{id}/access` | actor / reader | RawR (§12.6). |
+
+- **Redirects (§12.2.1).** One redirect per source, valid for one target; naming a new target
+  resets both confirmations. 307 is answered for `GET /services/discover/{fid}[/{service}]`, the
+  one route that is "information about the redirection source". ID-Cert routes are not
+  redirected, because other actors need the old certificates to verify old messages (§9.6). After
+  account deletion the redirect stays and answers 308 (the spec allows 308 or removal).
+- **Key trials.** The challenge is a §4.6 challenge string, single use whatever the outcome; the
+  trial body members are those of §6.8. A missing or wrong signature for any listed key is 403.
+- **Re-signing (§12.3).** The "list of keys to verify" is every certificate that signed a
+  re-signable message of the old actor (a server cannot know more). `allowedResigningKeys` are
+  lowercase hex SHA-256 fingerprints of the hybrid public key, so a grant stays small. The new
+  actor may be of another server: it authenticates with an FSAT, and its certificate is checked
+  with its home server (fresh). The server verifies per batch: signatures, the new certificate
+  (valid, of the caller, issued by its home server), the key on the allowed list, the old
+  certificate covered by the grant, and that only `author`, `session_id` and `cert_serial`
+  changed. One failure rejects the whole request with 422 listing message ids, and stores nothing.
+  A re-signed message is a new row beside the original (variant, not overwrite). Limits:
+  `HARMONY_MIGRATION_RESIGN_WINDOW_SECS` (the `expires` time, 7 days), `..._RESIGN_INTERVAL_SECS`
+  (`Retry-After`, 0 = none; a batch sent too early gets 429 with the remaining wait) and
+  `..._RESIGN_BODY_LIMIT` (`X-P2-Return-Body-Size-Limit`, 413 over it, 0 = none).
+- **Who stores messages.** Core has none. `harmony_server::migration::MigrationHooks` (the
+  `ServiceHooks` pattern) is what an extension implements for pending messages, applying
+  variants, export, import, erasing and "redirect confirmed". The built-in `MessageStore`
+  (`migration_messages`) holds what actors import, and is exported and re-signable like any
+  other. The batch message has an `id` member besides `signature` and `content` (the spec says
+  "at least").
+- **Export and import (§12.7).** The archive is `.tar.gz` with `messages.p2mb`, `rawr/` with
+  `access_properties.p2al`, `certs/NNNNNN.pem` and `crypt_certs.p2epk`; the download is named
+  `export<20 digits>-<fid>` (Content-Disposition). Export is a sensitive action: it takes the
+  actor's data and encrypted key material out. Import is not: the server verifies every batch
+  (signatures, and a valid certificate of the caller) before it stores anything, skips ids it
+  has, and ignores `certs/` and `crypt_certs.p2epk` (they belong to the old actor). Unpacked
+  size is capped (`HARMONY_MIGRATION_IMPORT_MAX_BYTES`, 256 MiB).
+- **Account deletion.** `DELETE /account` is a sensitive action: stored messages of the account,
+  RawR, services, key backups and grants are erased, sessions end, the actor is deleted, a
+  confirmed redirect turns permanent. ID-Certs stay so earlier signatures keep verifying
+  (§9.7.2). The identity provider's own user is not touched.
+- **RawR (§12.6).** The id is `hex(SHA-256(nonce || SHA-256(content)))` with a 32-byte random
+  nonce, so equal content gets different ids. Private resources are readable by the uploader and
+  the allow list; the deny list wins, and anonymous readers match neither list. An unreadable
+  resource is a 404. Content is served with `nosniff`, a sandbox CSP and only known media types
+  (anything else is `application/octet-stream`), since the origin also serves the API. Disabled
+  with `HARMONY_RAWR_ENABLED=false` (then 404 everywhere, as §12.6 requires).
+
+*Chat.* Chat messages are E2EE envelopes stored by the community host (harmony-chat §8): they are
+"dynamic" resources (§12.5), so they are not moved with the account; they stay, signed by the old
+actor's certificates, and keep verifying through the old certificates, which the old home server
+keeps serving. A migrated actor's memberships move through `POST /migration/memberships` of
+harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing chat envelopes.
+
 ## Interop with polyproto-rs
 
 Tests: `interop/polyproto-rs/` (`make interop`), against `polyproto =0.22.0-alpha.3` (2026-11-19,

@@ -107,6 +107,41 @@ pub struct Config {
     pub chat: ChatConfig,
     /// Federation controls and outbound certificate fetching.
     pub federation: FederationConfig,
+    /// Migrations (core §12).
+    pub migration: MigrationConfig,
+}
+
+/// Migration settings (core §12): the limits a server imposes on re-signing (§12.4.2), and RawR.
+#[derive(Clone, Debug)]
+pub struct MigrationConfig {
+    /// How long a re-signing grant lasts after its key trials passed (§12.3 `expires`).
+    pub resign_window: Duration,
+    /// Seconds a client must wait between re-signed batches (§12.4.2.2); 0 means none.
+    pub resign_interval_secs: u16,
+    /// The largest HTTP body of re-signed messages, in bytes (§12.4.2.1); 0 means none.
+    pub resign_body_limit: usize,
+    /// The most messages one re-signing query returns.
+    pub resign_page: usize,
+    /// Whether the server implements RawR (§12.6). Without it the routes answer 404.
+    pub rawr_enabled: bool,
+    /// The largest RawR resource, in bytes.
+    pub rawr_max_bytes: usize,
+    /// The largest accepted import archive (compressed), and the most it may unpack to.
+    pub import_max_bytes: usize,
+}
+
+impl Default for MigrationConfig {
+    fn default() -> Self {
+        Self {
+            resign_window: Duration::from_secs(7 * 24 * 3600),
+            resign_interval_secs: 0,
+            resign_body_limit: 4 * 1024 * 1024,
+            resign_page: 200,
+            rawr_enabled: true,
+            rawr_max_bytes: 16 * 1024 * 1024,
+            import_max_bytes: 256 * 1024 * 1024,
+        }
+    }
 }
 
 /// Federation settings: which servers may federate with this one, and how
@@ -358,6 +393,12 @@ struct FileConfig {
     federation_block: Option<Vec<String>>,
     federation_ca_file: Option<String>,
     federation_recheck_secs: Option<u64>,
+    migration_resign_window_secs: Option<u64>,
+    migration_resign_interval_secs: Option<u64>,
+    migration_resign_body_limit: Option<u64>,
+    rawr_enabled: Option<bool>,
+    rawr_max_bytes: Option<u64>,
+    migration_import_max_bytes: Option<u64>,
 }
 
 /// Reads settings with env priority over the file and collects problems.
@@ -593,6 +634,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         let identity = self.identity();
         let chat = self.chat();
         let federation = self.federation();
+        let migration = self.migration();
 
         Config {
             listen,
@@ -612,6 +654,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             identity,
             chat,
             federation,
+            migration,
         }
     }
 
@@ -856,6 +899,63 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 }
 
 impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    fn migration(&mut self) -> MigrationConfig {
+        let d = MigrationConfig::default();
+        let window = self.number(
+            "HARMONY_MIGRATION_RESIGN_WINDOW_SECS",
+            self.file.migration_resign_window_secs,
+            d.resign_window.as_secs(),
+        );
+        // Zero is meaningful for these two ("no limit"), which `number` refuses.
+        let zero_ok = |this: &mut Self, env: &str, file: Option<u64>, default: u64| -> u64 {
+            match (this.lookup)(env).filter(|v| !v.is_empty()) {
+                Some(raw) => raw.parse().unwrap_or_else(|_| {
+                    this.problems
+                        .push(format!("{env} must be a whole number, got {raw:?}"));
+                    default
+                }),
+                None => file.unwrap_or(default),
+            }
+        };
+        let interval = zero_ok(
+            self,
+            "HARMONY_MIGRATION_RESIGN_INTERVAL_SECS",
+            self.file.migration_resign_interval_secs,
+            0,
+        );
+        if interval > u64::from(u16::MAX) {
+            self.problems.push(format!(
+                "HARMONY_MIGRATION_RESIGN_INTERVAL_SECS must be at most {} (a 16-bit number, core §12.4.2.2)",
+                u16::MAX
+            ));
+        }
+        let body_limit = zero_ok(
+            self,
+            "HARMONY_MIGRATION_RESIGN_BODY_LIMIT",
+            self.file.migration_resign_body_limit,
+            d.resign_body_limit as u64,
+        );
+        let rawr_max = self.number(
+            "HARMONY_RAWR_MAX_BYTES",
+            self.file.rawr_max_bytes,
+            d.rawr_max_bytes as u64,
+        );
+        let import_max = self.number(
+            "HARMONY_MIGRATION_IMPORT_MAX_BYTES",
+            self.file.migration_import_max_bytes,
+            d.import_max_bytes as u64,
+        );
+        MigrationConfig {
+            resign_window: Duration::from_secs(window),
+            resign_interval_secs: u16::try_from(interval).unwrap_or(u16::MAX),
+            resign_body_limit: usize::try_from(body_limit).unwrap_or(usize::MAX),
+            resign_page: d.resign_page,
+            rawr_enabled: self.flag("HARMONY_RAWR_ENABLED", self.file.rawr_enabled, true),
+            rawr_max_bytes: usize::try_from(rawr_max).unwrap_or(usize::MAX),
+            import_max_bytes: usize::try_from(import_max).unwrap_or(usize::MAX),
+        }
+    }
+
     fn federation(&mut self) -> FederationConfig {
         let allow = self.domain_list(
             "HARMONY_FEDERATION_ALLOW",

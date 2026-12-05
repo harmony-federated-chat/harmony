@@ -43,6 +43,8 @@ pub struct AppState {
     pub signup: Option<Arc<dyn SignupIssuer>>,
     /// Rate limits of the signup start.
     pub signup_limits: Arc<crate::chat::RateLimiter>,
+    /// The extensions that store messages, for migrations (core §12).
+    pub migration: Arc<crate::migration::Migration>,
 }
 
 impl AppState {
@@ -84,6 +86,8 @@ impl AppState {
         let config = Arc::new(config);
         // HSATs and session records decide who may be issued an ID-Cert.
         let issuance = SessionIssuance::new(Arc::clone(&config), pool.clone(), Arc::clone(&auth));
+        let migration = Arc::new(crate::migration::Migration::default());
+        migration.register(Arc::new(crate::migration::MessageStore::new(pool.clone())));
         Self {
             config,
             pool,
@@ -95,6 +99,7 @@ impl AppState {
             tokens,
             signup,
             signup_limits: Arc::new(crate::chat::RateLimiter::default()),
+            migration,
         }
     }
 

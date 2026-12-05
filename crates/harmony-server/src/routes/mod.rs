@@ -19,6 +19,8 @@ mod health;
 mod idcert;
 mod invite_page;
 mod keymaterial;
+mod migration;
+mod rawr;
 mod services;
 mod web;
 
@@ -76,6 +78,9 @@ pub fn router(state: AppState) -> Router {
 pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
     let mut capabilities = Capabilities::default();
     core::register(&mut capabilities);
+    if state.config.migration.rawr_enabled {
+        rawr::register(&mut capabilities);
+    }
     gateway::register(&mut capabilities);
 
     let mut app = Router::new()
@@ -89,6 +94,8 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         .route("/invite/{code}", get(invite_page::page))
         .route("/invite/{code}/signup", post(invite_page::signup))
         .nest(CORE_BASE_PATH, core::routes(&state))
+        // RawR lives beside the versioned API: `<server_url>/.p2/core/resource/<id>` (§12.6).
+        .nest(harmony_core::migration::RESOURCE_PATH, rawr::routes())
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
     for extension in extensions {

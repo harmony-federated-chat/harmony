@@ -147,6 +147,44 @@ impl ActorLookup for EveryoneActive {
     }
 }
 
+/// The real session authorization, with the sensitive action check replaced by a header.
+struct HeaderSensitive(harmony_server::identity::SharedAuthorizer);
+
+impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
+    fn authorize<'a>(
+        &'a self,
+        headers: &'a axum::http::HeaderMap,
+    ) -> BoxFuture<'a, Result<harmony_server::identity::IssuanceDecision, harmony_server::ApiError>>
+    {
+        self.0.authorize(headers)
+    }
+
+    fn sensitive_action<'a>(
+        &'a self,
+        request: harmony_server::identity::SensitiveActionRequest<'a>,
+    ) -> BoxFuture<'a, Result<(), harmony_server::ApiError>> {
+        let ok = request.headers.contains_key("x-sensitive-action");
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(harmony_server::ApiError::new(
+                    harmony_server::ErrorCode::Unauthorized,
+                ))
+            }
+        })
+    }
+
+    fn commit_initial<'a>(
+        &'a self,
+        grant: &'a harmony_server::identity::InitialGrant,
+        session: &'a SessionId,
+        serial: &'a Serial,
+    ) -> BoxFuture<'a, Result<(), harmony_server::ApiError>> {
+        self.0.commit_initial(grant, session, serial)
+    }
+}
+
 /// One server: its state, router and database schema.
 pub struct Node {
     pub domain: String,
@@ -179,6 +217,25 @@ impl Node {
     /// A server for `domain` in a fresh schema of the test database, or `None`
     /// (skip) without `HARMONY_TEST_DATABASE_URL`.
     pub async fn new(domain: &str, mesh: &Arc<Mesh>, extra: &[(&str, &str)]) -> Option<Self> {
+        Self::build(domain, mesh, extra, false).await
+    }
+
+    /// Like [`Node::new`], but a request passes the sensitive action check (§6.6) when it has
+    /// the header `x-sensitive-action`, instead of needing a real `IdP` proof.
+    pub async fn with_header_sensitive(
+        domain: &str,
+        mesh: &Arc<Mesh>,
+        extra: &[(&str, &str)],
+    ) -> Option<Self> {
+        Self::build(domain, mesh, extra, true).await
+    }
+
+    async fn build(
+        domain: &str,
+        mesh: &Arc<Mesh>,
+        extra: &[(&str, &str)],
+        header_sensitive: bool,
+    ) -> Option<Self> {
         let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
             eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
             return None;
@@ -229,9 +286,13 @@ impl Node {
             domain,
             config.identity.clone(),
         ));
-        let state = AppState::new(config, pool.clone())
+        let mut state = AppState::new(config, pool.clone())
             .with_identity(identity.clone())
             .with_peers(mesh.clone());
+        if header_sensitive {
+            let inner = state.issuance.clone();
+            state = state.with_issuance_authorizer(Arc::new(HeaderSensitive(inner)));
+        }
         state.auth.set_actor_lookup(Arc::new(EveryoneActive));
         let router = harmony_server::router(state.clone());
         mesh.register(domain, router.clone());
@@ -277,6 +338,36 @@ impl Node {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Sends a request with any headers and body; returns status, headers and the raw body.
+    pub async fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut request = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap();
+        (status, headers, bytes.to_vec())
     }
 
     /// A local actor with an HSAT and an ID-Cert for a new session.

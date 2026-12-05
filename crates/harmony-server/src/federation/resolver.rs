@@ -138,6 +138,24 @@ impl CertResolver {
             .map(|e| e.bundle.cert.clone())
     }
 
+    /// Whether `fid` is a valid actor at its home server right now: the server is reachable
+    /// and lists at least one active ID-Cert for it (core §12.2.1: redirection targets MUST be
+    /// valid actors with reachable home servers).
+    ///
+    /// # Errors
+    ///
+    /// The peer error if the home server cannot be reached or answers nonsense.
+    pub async fn actor_has_certs(&self, fid: &Fid) -> Result<bool, PeerError> {
+        if !self.policy.permits(fid.domain()) {
+            return Ok(false);
+        }
+        match self.peers().actor_certs(fid, None).await {
+            Ok(certs) => Ok(!certs.is_empty()),
+            Err(PeerError::NotFound) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     /// The status of the ID-Cert `serial` of `fid`. With `fresh`, the cache is
     /// bypassed and the home server asked (§6.8: a key trial checks with the
     /// home server); without it, a cache entry is used while the information

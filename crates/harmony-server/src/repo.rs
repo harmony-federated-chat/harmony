@@ -12,12 +12,16 @@ use sqlx::PgPool;
 
 mod actors;
 mod groups;
+mod migration;
 mod services;
 
 pub use actors::{
     Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
 };
 pub use groups::{Group, GroupData, GroupRepo};
+pub use migration::{
+    AccountRepo, Grant, GrantRepo, RawrRepo, Redirect, RedirectRepo, Resource,
+};
 pub use services::{
     AddError, KeyBackupRepo, MAX_BACKUPS_PER_ACTOR, MAX_SERVICES_PER_ACTOR, Promotion, ServiceRepo,
 };
