@@ -18,6 +18,7 @@
 //!   right away, and the sessions of a disabled or deleted user are ended at once.
 //! - Links (one-time login, signup) are rate limited per signed-in user.
 
+mod bots;
 mod dto;
 mod limit;
 
@@ -67,6 +68,11 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/me/login-link/{token}"),
     ("GET", "/me/passkeys"),
     ("DELETE", "/me/passkeys/{id}"),
+    ("GET", "/me/bots"),
+    ("POST", "/me/bots"),
+    ("DELETE", "/me/bots/{id}"),
+    ("POST", "/me/bots/{id}/keys"),
+    ("DELETE", "/me/bots/{id}/keys/{key}"),
     ("GET", "/admin/users"),
     ("POST", "/admin/users"),
     ("GET", "/admin/users/{id}"),
@@ -98,6 +104,10 @@ pub fn extension() -> Extension {
         .route("/me/login-link/{token}", delete(cancel_login_link))
         .route("/me/passkeys", get(my_passkeys))
         .route("/me/passkeys/{id}", delete(remove_my_passkey))
+        .route("/me/bots", get(bots::list).post(bots::create))
+        .route("/me/bots/{id}", delete(bots::delete))
+        .route("/me/bots/{id}/keys", post(bots::add_key))
+        .route("/me/bots/{id}/keys/{key}", delete(bots::delete_key))
         .route("/admin/users", get(list_users).post(create_user))
         .route(
             "/admin/users/{id}",

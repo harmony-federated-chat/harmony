@@ -12,7 +12,9 @@
 //! `/.p2/` and `/.well-known/` never fall back to the web client.
 
 mod auth;
+mod bot_token;
 mod core;
+mod device;
 mod discovery;
 mod federation;
 mod health;
@@ -95,6 +97,8 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         // Invite links open in a browser: a server-rendered page, not the web client.
         .route("/invite/{code}", get(invite_page::page))
         .route("/invite/{code}/signup", post(invite_page::signup))
+        // What the device flow's verification URI shows (core §6.10).
+        .route("/device", get(device::page))
         .nest(CORE_BASE_PATH, core::routes(&state))
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));

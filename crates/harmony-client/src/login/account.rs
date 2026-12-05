@@ -148,7 +148,7 @@ impl AccountClient {
         request
     }
 
-    async fn plain<T: DeserializeOwned>(
+    pub(super) async fn plain<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -171,8 +171,19 @@ impl AccountClient {
         method: Method,
         path: &str,
     ) -> Result<T, LoginError> {
+        self.sensitive_with(prompt, method, path, None).await
+    }
+
+    /// [`Self::sensitive`] with a JSON body.
+    pub(super) async fn sensitive_with<T: DeserializeOwned>(
+        &self,
+        prompt: &StepUpPrompt,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, LoginError> {
         let (status, body) = run_sensitive(&self.http, &self.base, &self.hsat, prompt, |proof| {
-            let mut request = self.request(method.clone(), path, None);
+            let mut request = self.request(method.clone(), path, body);
             if let Some(proof) = proof {
                 request = request.header(harmony_core::auth::SENSITIVE_SOLUTION_HEADER, proof);
             }

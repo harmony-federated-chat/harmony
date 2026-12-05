@@ -7,6 +7,7 @@ pub mod auth;
 pub mod canonical_json;
 pub mod certs;
 pub mod challenge;
+pub mod device_auth;
 pub mod dn;
 mod encoding;
 pub mod extension;

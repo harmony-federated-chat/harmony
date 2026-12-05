@@ -11,6 +11,8 @@ pub mod sessions;
 use sqlx::PgPool;
 
 mod actors;
+mod bots;
+mod device;
 mod groups;
 mod personas;
 mod services;
@@ -18,6 +20,11 @@ mod services;
 pub use actors::{
     Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
 };
+pub use bots::{
+    BOT_ISS, BotRepo, BotRow, CreateError, KeyOwner, KeyRow, MAX_BOTS_PER_OWNER, MAX_KEYS_PER_BOT,
+    MAX_SESSIONS_PER_BOT, NewKey,
+};
+pub use device::{Approval, DeviceRepo, MAX_PENDING, PendingDevice, Poll};
 pub use groups::{Group, GroupData, GroupRepo};
 pub use personas::{CreateError as PersonaCreateError, PersonaRepo, PersonaRow};
 pub use services::{
