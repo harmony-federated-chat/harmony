@@ -5,6 +5,8 @@
 //! the device authorization flow (§6.10), against a fake identity provider and the real
 //! database. Runs only when `HARMONY_TEST_DATABASE_URL` points at a disposable Postgres.
 
+#![allow(clippy::assert_is_empty)]
+
 #[path = "fixtures/idp_keys.rs"]
 mod keys;
 

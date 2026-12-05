@@ -340,13 +340,12 @@ pub async fn page(Query(query): Query<PageQuery>) -> Response {
         .user_code
         .as_deref()
         .and_then(normalize_user_code)
-        .map(|code| {
+        .map_or_else(String::new, |code| {
             format!(
                 "<p>Your code is <strong><code>{}</code></strong>.</p>",
                 escape(&code)
             )
-        })
-        .unwrap_or_default();
+        });
     html(
         StatusCode::OK,
         "Sign in another device",

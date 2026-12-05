@@ -124,7 +124,7 @@ fn label(name: Option<&str>, field: &str, default: &str) -> Result<String, ApiEr
 /// A key with its secret, ready to store.
 struct Secret {
     id: Uuid,
-    secret: String,
+    value: String,
     hash: Vec<u8>,
     hint: String,
 }
@@ -135,7 +135,7 @@ fn new_secret() -> Secret {
         id: Uuid::new_v4(),
         hash: hash_secret(&secret),
         hint: secret.chars().skip(secret.chars().count() - 4).collect(),
-        secret,
+        value: secret,
     }
 }
 
@@ -211,7 +211,7 @@ pub async fn create(
         StatusCode::CREATED,
         Json(Created {
             bot: bot_dto(bot, keys, &state.config.domain),
-            secret: secret.secret,
+            secret: secret.value,
         }),
     ))
 }
@@ -266,7 +266,7 @@ pub async fn add_key(
         StatusCode::CREATED,
         Json(KeyCreated {
             key: key_dto(key),
-            secret: secret.secret,
+            secret: secret.value,
         }),
     ))
 }
