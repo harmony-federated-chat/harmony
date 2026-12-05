@@ -137,7 +137,9 @@ async fn a_bot_joins_a_community_and_exchanges_decrypted_messages_with_a_person(
         .unwrap();
 
     // The bot: key -> session -> ID-Cert, no identity provider anywhere.
-    let outcome = bot_login(&http, &url, &secret, Some("test bot")).await.unwrap();
+    let outcome = bot_login(&http, &url, &secret, Some("test bot"))
+        .await
+        .unwrap();
     let bot_fid = format!("{username}@a.test");
     assert_eq!(outcome.session.fid.as_deref(), Some(bot_fid.as_str()));
     let enrolled = enroll(&http, &url, &outcome.hsat, &bot_fid).await.unwrap();
@@ -167,9 +169,14 @@ async fn a_bot_joins_a_community_and_exchanges_decrypted_messages_with_a_person(
             let mut config = ChatClientConfig::new(&urls["a.test"]).unwrap();
             config.host = "a.test".to_owned();
             config.server_urls = urls;
-            ChatClient::start(config, Arc::new(source), MemoryStore::new(), Arc::new(directory))
-                .await
-                .unwrap()
+            ChatClient::start(
+                config,
+                Arc::new(source),
+                MemoryStore::new(),
+                Arc::new(directory),
+            )
+            .await
+            .unwrap()
         }
     };
     let (alice_c, mut alice_ev) = start(StaticTokenSource::new(
@@ -243,14 +250,22 @@ async fn idp_token(
     State(idp): State<Idp>,
     axum::Form(form): axum::Form<HashMap<String, String>>,
 ) -> Json<Value> {
-    let nonce = idp.nonces.lock().unwrap().get(&form["code"]).cloned().unwrap();
+    let nonce = idp
+        .nonces
+        .lock()
+        .unwrap()
+        .get(&form["code"])
+        .cloned()
+        .unwrap();
     let now = harmony_server::auth::unix_now();
     let id_token = idp_keys::sign(&json!({
         "iss": idp.base, "aud": "harmony", "sub": idp.sub, "nonce": nonce,
         "iat": now, "exp": now + 300, "auth_time": now
     }));
-    Json(json!({ "access_token": "x", "id_token": id_token, "token_type": "Bearer",
-        "scope": "openid" }))
+    Json(
+        json!({ "access_token": "x", "id_token": id_token, "token_type": "Bearer",
+        "scope": "openid" }),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,7 +320,12 @@ async fn a_new_device_shows_a_code_gets_approved_and_receives_a_session() {
         .await
         .unwrap();
     assert_eq!(device.codes.user_code.len(), 9);
-    assert!(device.codes.verification_uri_complete.contains(&device.codes.user_code));
+    assert!(
+        device
+            .codes
+            .verification_uri_complete
+            .contains(&device.codes.user_code)
+    );
     assert!(matches!(device.poll().await.unwrap(), DevicePoll::Pending));
 
     // The signed-in device sees what it approves and confirms with the step-up.
@@ -330,8 +350,14 @@ async fn a_new_device_shows_a_code_gets_approved_and_receives_a_session() {
 
     // The new device collects its session (after its polling interval) and uses it.
     let outcome = device.complete(Duration::from_secs(60)).await.unwrap();
-    assert_eq!(outcome.session.fid.as_deref(), Some(alice.fid.to_string().as_str()));
-    assert_eq!(outcome.session.client_hint.as_deref(), Some("Living room TV"));
+    assert_eq!(
+        outcome.session.fid.as_deref(),
+        Some(alice.fid.to_string().as_str())
+    );
+    assert_eq!(
+        outcome.session.client_hint.as_deref(),
+        Some("Living room TV")
+    );
     let enrolled = enroll(&http, &url, &outcome.hsat, &alice.fid.to_string())
         .await
         .unwrap();
@@ -347,5 +373,8 @@ async fn a_new_device_shows_a_code_gets_approved_and_receives_a_session() {
     let mut denied = DeviceLogin::start(&http, &url, None).await.unwrap();
     approver.deny(&denied.codes.user_code).await.unwrap();
     let err = denied.poll().await.unwrap_err();
-    assert!(matches!(err, harmony_client::login::LoginError::Denied(_)), "{err:?}");
+    assert!(
+        matches!(err, harmony_client::login::LoginError::Denied(_)),
+        "{err:?}"
+    );
 }

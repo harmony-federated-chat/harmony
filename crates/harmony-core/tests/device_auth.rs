@@ -22,7 +22,9 @@ fn a_user_code_is_eight_unambiguous_characters_in_two_groups() {
         assert_eq!(code.len(), 9, "{code}");
         assert_eq!(code.as_bytes()[4], b'-');
         assert!(
-            code.chars().filter(|c| *c != '-').all(|c| USER_CODE_ALPHABET.contains(c)),
+            code.chars()
+                .filter(|c| *c != '-')
+                .all(|c| USER_CODE_ALPHABET.contains(c)),
             "{code}"
         );
     }
@@ -42,9 +44,18 @@ fn user_codes_are_random() {
 
 #[test]
 fn typed_codes_are_normalised() {
-    assert_eq!(normalize_user_code("bcdf-ghjk").as_deref(), Some("BCDF-GHJK"));
-    assert_eq!(normalize_user_code(" bcdf ghjk ").as_deref(), Some("BCDF-GHJK"));
-    assert_eq!(normalize_user_code("BCDFGHJK").as_deref(), Some("BCDF-GHJK"));
+    assert_eq!(
+        normalize_user_code("bcdf-ghjk").as_deref(),
+        Some("BCDF-GHJK")
+    );
+    assert_eq!(
+        normalize_user_code(" bcdf ghjk ").as_deref(),
+        Some("BCDF-GHJK")
+    );
+    assert_eq!(
+        normalize_user_code("BCDFGHJK").as_deref(),
+        Some("BCDF-GHJK")
+    );
     assert_eq!(normalize_user_code("BCDF-GHJ"), None);
     assert_eq!(normalize_user_code("BCDF-GHJKM"), None);
     assert_eq!(normalize_user_code("BCDF-GHJ0"), None);

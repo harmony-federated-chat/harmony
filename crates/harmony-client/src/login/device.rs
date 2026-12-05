@@ -20,7 +20,9 @@ use harmony_core::{
 };
 use tokio::time::Instant;
 
-use super::{Hsat, LoginError, LoginOutcome, StepUpPrompt, base, check, ensure_success, run_sensitive};
+use super::{
+    Hsat, LoginError, LoginOutcome, StepUpPrompt, base, check, ensure_success, run_sensitive,
+};
 
 /// What one poll found.
 #[derive(Debug)]
@@ -113,7 +115,10 @@ impl DeviceLogin {
                 Some(DeviceError::AccessDenied) => {
                     Err(LoginError::Denied("the sign-in was denied".into()))
                 }
-                None => Err(LoginError::Protocol(format!("unknown error {}", body.error))),
+                None => Err(LoginError::Protocol(format!(
+                    "unknown error {}",
+                    body.error
+                ))),
             };
         }
         let body: TokenResponse = check(response)

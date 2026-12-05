@@ -86,7 +86,9 @@ async fn env() -> Option<Env> {
     })
     .unwrap();
     let state = AppState::new(config, pool.clone());
-    state.auth.set_actor_lookup(Arc::new(Accounts(pool.clone())));
+    state
+        .auth
+        .set_actor_lookup(Arc::new(Accounts(pool.clone())));
     assert!(state.auth.set_idp(IdpSettings {
         endpoints: OidcEndpoints {
             issuer: idp.clone(),
@@ -202,7 +204,10 @@ impl Env {
         let (status, challenge) = self
             .call(method, path, Some(&person.hsat), None, body.clone())
             .await;
-        assert_eq!(status, 401, "{method} {path} asks for the step-up: {challenge}");
+        assert_eq!(
+            status, 401,
+            "{method} {path} asks for the step-up: {challenge}"
+        );
         assert_eq!(challenge["type"], "sensitive_action_required");
         let proof = self.proof(&person.sub, challenge["nonce"].as_str().unwrap());
         self.call(method, path, Some(&person.hsat), Some(&proof), body)
@@ -251,7 +256,13 @@ async fn creating_a_bot_needs_the_step_up_and_shows_the_key_once() {
     assert!(secret.starts_with("bsat_"), "{secret}");
 
     let (status, list) = env
-        .call("GET", &format!("{ADMIN}/me/bots"), Some(&alice.hsat), None, None)
+        .call(
+            "GET",
+            &format!("{ADMIN}/me/bots"),
+            Some(&alice.hsat),
+            None,
+            None,
+        )
         .await;
     assert_eq!(status, 200);
     let bots = list["bots"].as_array().unwrap();
@@ -262,7 +273,10 @@ async fn creating_a_bot_needs_the_step_up_and_shows_the_key_once() {
     let keys = bots[0]["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0]["hint"], &secret[secret.len() - 4..]);
-    assert!(!list.to_string().contains(&secret), "the secret is never listed again");
+    assert!(
+        !list.to_string().contains(&secret),
+        "the secret is never listed again"
+    );
 
     // The username is taken for good, and malformed ones are refused.
     let (status, _) = env
@@ -285,7 +299,9 @@ async fn creating_a_bot_needs_the_step_up_and_shows_the_key_once() {
         .await;
     assert_eq!(status, 422, "a bad username is refused before the step-up");
     // Without a session nothing works.
-    let (status, _) = env.call("GET", &format!("{ADMIN}/me/bots"), None, None, None).await;
+    let (status, _) = env
+        .call("GET", &format!("{ADMIN}/me/bots"), None, None, None)
+        .await;
     assert_eq!(status, 401);
 }
 
@@ -338,7 +354,10 @@ async fn revoking_a_key_ends_its_sessions_and_other_keys_stay() {
     assert_ne!(first, second);
     let (_, a) = env.bot_login(&first).await;
     let (_, b) = env.bot_login(&second).await;
-    let (a, b) = (a["access_token"].as_str().unwrap(), b["access_token"].as_str().unwrap());
+    let (a, b) = (
+        a["access_token"].as_str().unwrap(),
+        b["access_token"].as_str().unwrap(),
+    );
 
     let (status, _) = env
         .sensitive(
@@ -351,12 +370,22 @@ async fn revoking_a_key_ends_its_sessions_and_other_keys_stay() {
     assert_eq!(status, 204);
     let (status, _) = env.bot_login(&second).await;
     assert_eq!(status, 401, "a revoked key cannot log in");
-    let (status, _) = env.call("GET", &format!("{CORE}/sessions"), Some(b), None, None).await;
+    let (status, _) = env
+        .call("GET", &format!("{CORE}/sessions"), Some(b), None, None)
+        .await;
     assert_eq!(status, 401, "its sessions ended");
-    let (status, _) = env.call("GET", &format!("{CORE}/sessions"), Some(a), None, None).await;
+    let (status, _) = env
+        .call("GET", &format!("{CORE}/sessions"), Some(a), None, None)
+        .await;
     assert_eq!(status, 200, "the other key's sessions did not");
     let (_, list) = env
-        .call("GET", &format!("{ADMIN}/me/bots"), Some(&alice.hsat), None, None)
+        .call(
+            "GET",
+            &format!("{ADMIN}/me/bots"),
+            Some(&alice.hsat),
+            None,
+            None,
+        )
         .await;
     assert_eq!(list["bots"][0]["keys"].as_array().unwrap().len(), 1);
 }
@@ -372,22 +401,38 @@ async fn deleting_a_bot_needs_the_step_up_and_ends_everything_for_good() {
 
     // Another person cannot see or delete it.
     let (status, _) = env
-        .call("DELETE", &format!("{ADMIN}/me/bots/{id}"), Some(&bob.hsat), None, None)
+        .call(
+            "DELETE",
+            &format!("{ADMIN}/me/bots/{id}"),
+            Some(&bob.hsat),
+            None,
+            None,
+        )
         .await;
     assert_eq!(status, 404, "no challenge for somebody else's bot");
-    let (status, _) = env.call("GET", &format!("{CORE}/sessions"), Some(hsat), None, None).await;
+    let (status, _) = env
+        .call("GET", &format!("{CORE}/sessions"), Some(hsat), None, None)
+        .await;
     assert_eq!(status, 200);
 
     let (status, _) = env
         .sensitive("DELETE", &format!("{ADMIN}/me/bots/{id}"), &alice, None)
         .await;
     assert_eq!(status, 204);
-    let (status, _) = env.call("GET", &format!("{CORE}/sessions"), Some(hsat), None, None).await;
+    let (status, _) = env
+        .call("GET", &format!("{CORE}/sessions"), Some(hsat), None, None)
+        .await;
     assert_eq!(status, 401, "its session ended");
     let (status, _) = env.bot_login(&secret).await;
     assert_eq!(status, 401, "its key stopped working");
     let (_, list) = env
-        .call("GET", &format!("{ADMIN}/me/bots"), Some(&alice.hsat), None, None)
+        .call(
+            "GET",
+            &format!("{ADMIN}/me/bots"),
+            Some(&alice.hsat),
+            None,
+            None,
+        )
         .await;
     assert!(list["bots"].as_array().unwrap().is_empty());
     // The FID is never given out again.
@@ -411,9 +456,21 @@ async fn bots_cannot_manage_bots_or_approve_devices() {
     let hsat = token["access_token"].as_str().unwrap();
     for (method, path, body) in [
         ("GET", format!("{ADMIN}/me/bots"), None),
-        ("POST", format!("{ADMIN}/me/bots"), Some(json!({ "username": "x1", "name": "x" }))),
-        ("POST", format!("{CORE}/device/preview"), Some(json!({ "user_code": "BCDF-GHJK" }))),
-        ("POST", format!("{CORE}/device/approve"), Some(json!({ "user_code": "BCDF-GHJK" }))),
+        (
+            "POST",
+            format!("{ADMIN}/me/bots"),
+            Some(json!({ "username": "x1", "name": "x" })),
+        ),
+        (
+            "POST",
+            format!("{CORE}/device/preview"),
+            Some(json!({ "user_code": "BCDF-GHJK" })),
+        ),
+        (
+            "POST",
+            format!("{CORE}/device/approve"),
+            Some(json!({ "user_code": "BCDF-GHJK" })),
+        ),
     ] {
         let (status, _) = env.call(method, &path, Some(hsat), None, body).await;
         assert_eq!(status, 403, "{method} {path}");
@@ -425,7 +482,13 @@ async fn bots_cannot_manage_bots_or_approve_devices() {
 async fn start_device(env: &Env, hint: Option<&str>) -> Value {
     let body = hint.map(|h| json!({ "client_hint": h }));
     let (status, started) = env
-        .call("POST", &format!("{CORE}/device/authorize"), None, None, body)
+        .call(
+            "POST",
+            &format!("{CORE}/device/authorize"),
+            None,
+            None,
+            body,
+        )
         .await;
     assert_eq!(status, 200, "{started}");
     started
@@ -468,7 +531,10 @@ async fn a_device_gets_its_session_once_a_signed_in_device_approves() {
     assert!(started["interval"].as_u64().unwrap() >= 5);
 
     let (status, pending) = poll(&env, device_code).await;
-    assert_eq!((status, pending["error"].as_str()), (400, Some("authorization_pending")));
+    assert_eq!(
+        (status, pending["error"].as_str()),
+        (400, Some("authorization_pending"))
+    );
     // Polling again at once is too fast.
     let (status, slow) = poll(&env, device_code).await;
     assert_eq!((status, slow["error"].as_str()), (400, Some("slow_down")));
@@ -508,12 +574,19 @@ async fn a_device_gets_its_session_once_a_signed_in_device_approves() {
         .call("GET", &format!("{CORE}/sessions"), Some(hsat), None, None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2, "the TV and the approver");
+    assert_eq!(
+        sessions["sessions"].as_array().unwrap().len(),
+        2,
+        "the TV and the approver"
+    );
 
     // A device code is single use.
     allow_poll(&env, device_code).await;
     let (status, again) = poll(&env, device_code).await;
-    assert_eq!((status, again["error"].as_str()), (400, Some("expired_token")));
+    assert_eq!(
+        (status, again["error"].as_str()),
+        (400, Some("expired_token"))
+    );
     // And so is the user code.
     let (status, _) = env
         .call(
@@ -548,7 +621,10 @@ async fn denied_expired_and_unknown_codes_end_the_flow() {
     assert_eq!(status, 204);
     allow_poll(&env, device_code).await;
     let (status, denied) = poll(&env, device_code).await;
-    assert_eq!((status, denied["error"].as_str()), (400, Some("access_denied")));
+    assert_eq!(
+        (status, denied["error"].as_str()),
+        (400, Some("access_denied"))
+    );
 
     let started = start_device(&env, None).await;
     let device_code = started["device_code"].as_str().unwrap();
@@ -558,7 +634,10 @@ async fn denied_expired_and_unknown_codes_end_the_flow() {
         .await
         .unwrap();
     let (status, expired) = poll(&env, device_code).await;
-    assert_eq!((status, expired["error"].as_str()), (400, Some("expired_token")));
+    assert_eq!(
+        (status, expired["error"].as_str()),
+        (400, Some("expired_token"))
+    );
     // An expired code cannot be approved.
     let (status, _) = env
         .sensitive(
@@ -571,7 +650,10 @@ async fn denied_expired_and_unknown_codes_end_the_flow() {
     assert_eq!(status, 404);
 
     let (status, unknown) = poll(&env, "dev_unknown").await;
-    assert_eq!((status, unknown["error"].as_str()), (400, Some("expired_token")));
+    assert_eq!(
+        (status, unknown["error"].as_str()),
+        (400, Some("expired_token"))
+    );
 }
 
 #[tokio::test]

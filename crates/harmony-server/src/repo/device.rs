@@ -75,9 +75,11 @@ impl DeviceRepo {
         ttl_secs: i64,
         interval: i32,
     ) -> Result<Option<Uuid>, sqlx::Error> {
-        sqlx::query("DELETE FROM device_authorizations WHERE expires_at < now() - interval '1 hour'")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM device_authorizations WHERE expires_at < now() - interval '1 hour'",
+        )
+        .execute(&self.pool)
+        .await?;
         // Expired codes free their user code at once.
         sqlx::query(
             "DELETE FROM device_authorizations WHERE status = 'pending' AND expires_at < now()",
@@ -117,7 +119,10 @@ impl DeviceRepo {
     /// # Errors
     ///
     /// The database error.
-    pub async fn find_pending(&self, user_code: &str) -> Result<Option<PendingDevice>, sqlx::Error> {
+    pub async fn find_pending(
+        &self,
+        user_code: &str,
+    ) -> Result<Option<PendingDevice>, sqlx::Error> {
         let row = sqlx::query(
             "SELECT id, client_hint, EXTRACT(EPOCH FROM expires_at - now())::bigint AS left \
              FROM device_authorizations \
@@ -215,7 +220,9 @@ impl DeviceRepo {
         .bind(device_code_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(row) = row else { return Ok(Poll::Expired) };
+        let Some(row) = row else {
+            return Ok(Poll::Expired);
+        };
         let id: Uuid = row.try_get("id")?;
         let status: String = row.try_get("status")?;
         let collected: bool = row.try_get("collected")?;
@@ -241,10 +248,12 @@ impl DeviceRepo {
         let outcome = match status.as_str() {
             "denied" => Poll::Denied,
             "approved" => {
-                sqlx::query("UPDATE device_authorizations SET token_issued_at = now() WHERE id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE device_authorizations SET token_issued_at = now() WHERE id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
                 match row.try_get::<Option<Uuid>, _>("session_id")? {
                     Some(session) => Poll::Approved(session),
                     None => Poll::Expired,

@@ -113,7 +113,10 @@ fn label(name: Option<&str>, field: &str, default: &str) -> Result<String, ApiEr
     let name = name.map_or(default, str::trim);
     let name = if name.is_empty() { default } else { name };
     if name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return Err(bad_field(field, "at most 64 characters, without control characters"));
+        return Err(bad_field(
+            field,
+            "at most 64 characters, without control characters",
+        ));
     }
     Ok(name.to_owned())
 }
@@ -149,9 +152,7 @@ impl Secret {
 
 fn create_error(err: CreateError, what: &str) -> ApiError {
     match err {
-        CreateError::Taken => {
-            ApiError::new(ErrorCode::Conflict).detail("this username is taken")
-        }
+        CreateError::Taken => ApiError::new(ErrorCode::Conflict).detail("this username is taken"),
         CreateError::Limit => ApiError::new(ErrorCode::Conflict)
             .detail(format!("the limit of {what} is reached; delete one first")),
         CreateError::Db(err) => err.into(),
@@ -192,9 +193,15 @@ pub async fn create(
     let secret = new_secret();
     let id = Uuid::new_v4();
     let repo = BotRepo::new(state.pool.clone());
-    repo.create(id, &session.actor_fid, &username, &name, &secret.stored("default"))
-        .await
-        .map_err(|err| create_error(err, "bots"))?;
+    repo.create(
+        id,
+        &session.actor_fid,
+        &username,
+        &name,
+        &secret.stored("default"),
+    )
+    .await
+    .map_err(|err| create_error(err, "bots"))?;
     let bot = repo
         .get(&session.actor_fid, id)
         .await?
@@ -218,7 +225,9 @@ pub async fn delete(
     people_only(&session)?;
     let id = parse_id(&id)?;
     let repo = BotRepo::new(state.pool.clone());
-    repo.get(&session.actor_fid, id).await?.ok_or_else(not_found)?;
+    repo.get(&session.actor_fid, id)
+        .await?
+        .ok_or_else(not_found)?;
     step_up(&state, &headers).await?;
     let ended = repo
         .delete(&session.actor_fid, id)
@@ -239,7 +248,9 @@ pub async fn add_key(
     let id = parse_id(&id)?;
     let name = label(body.name.as_deref(), "name", "key")?;
     let repo = BotRepo::new(state.pool.clone());
-    repo.get(&session.actor_fid, id).await?.ok_or_else(not_found)?;
+    repo.get(&session.actor_fid, id)
+        .await?
+        .ok_or_else(not_found)?;
     step_up(&state, &headers).await?;
     let secret = new_secret();
     repo.add_key(id, &secret.stored(&name))
@@ -269,7 +280,9 @@ pub async fn delete_key(
     people_only(&session)?;
     let (id, key) = (parse_id(&id)?, parse_id(&key)?);
     let repo = BotRepo::new(state.pool.clone());
-    repo.get(&session.actor_fid, id).await?.ok_or_else(not_found)?;
+    repo.get(&session.actor_fid, id)
+        .await?
+        .ok_or_else(not_found)?;
     step_up(&state, &headers).await?;
     let ended = repo
         .revoke_key(id, key)

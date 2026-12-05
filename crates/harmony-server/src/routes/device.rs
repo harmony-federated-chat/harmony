@@ -87,7 +87,10 @@ struct Window(Mutex<HashMap<String, VecDeque<Instant>>>);
 
 impl Window {
     fn count(&self, key: &str, window: Duration) -> usize {
-        let mut map = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
         map.get_mut(key).map_or(0, |q| {
@@ -232,8 +235,7 @@ async fn token(
 /// Only people sign in new devices; a bot has no one to approve for.
 fn people_only(session: &AuthenticatedSession) -> Result<(), ApiError> {
     if session.oidc_iss == BOT_ISS {
-        Err(ApiError::new(ErrorCode::Forbidden)
-            .detail("an automated actor cannot sign in devices"))
+        Err(ApiError::new(ErrorCode::Forbidden).detail("an automated actor cannot sign in devices"))
     } else {
         Ok(())
     }
@@ -251,7 +253,11 @@ async fn find(
         return Err(rate_limited("wrong codes"));
     }
     let found = match normalize_user_code(typed) {
-        Some(code) => DeviceRepo::new(state.pool.clone()).find_pending(&code).await?,
+        Some(code) => {
+            DeviceRepo::new(state.pool.clone())
+                .find_pending(&code)
+                .await?
+        }
         None => None,
     };
     found.ok_or_else(|| {
