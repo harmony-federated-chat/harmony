@@ -141,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   signing in to the gateway and chat like any device; Settings → Bots in the desktop.
 - Device authorization flow (core §6.10): a new device shows a code and QR code, a signed-in device
   approves it in Settings → Approve a sign-in; "Sign in with another device" on the sign-in screen.
+- Migrations (core §12): redirects (307/308), re-signing with grants and limits, RawR resources,
+  data export, import and account deletion, SDK `MigrationClient`; chat memberships move after a
+  redirect and chat data is erased on deletion. Desktop: "Export my data" and "Delete my account"
+  with step-up.
 - Harmony chat extension specification v0.1.0 draft (`docs/spec/harmony-chat.md`).
 - Server: automatic Pocket ID setup on start (OIDC client `harmony`, SCIM provider,
   invite-only signups, email login codes, first-admin setup link).
