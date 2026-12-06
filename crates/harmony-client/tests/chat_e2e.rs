@@ -154,6 +154,8 @@ struct World {
     directory: Directory,
     /// The first device of each actor, which approves the next ones.
     approvers: HashMap<String, ChatClient<FileStore>>,
+    /// The server's database, for labelling sessions as the home server would.
+    pool: sqlx::PgPool,
     data: tempfile::TempDir,
     _attachments: tempfile::TempDir,
 }
@@ -193,7 +195,7 @@ impl World {
             tokens.clone(),
             Arc::new(StaticServices::new([harmony_server::chat::SERVICE])),
         );
-        let state = AppState::new(config, pool).with_gateway(gateway);
+        let state = AppState::new(config, pool.clone()).with_gateway(gateway);
         let mut settings = state.config.chat.clone();
         settings.storage_dir = attachments.path().to_path_buf();
         let services = ChatServices::new(&state)
@@ -218,6 +220,7 @@ impl World {
             certs,
             directory,
             approvers: HashMap::new(),
+            pool,
             data: tempfile::tempdir().unwrap(),
             _attachments: attachments,
         })
@@ -240,6 +243,8 @@ impl World {
                 self.approvers.insert(fid.to_owned(), dev.c().clone());
             }
             Some(first) => {
+                let first = first.clone();
+                compare_codes(&first, &mut dev).await;
                 first.approve_device(&dev.session, &prompt()).await.unwrap();
                 let session = dev.session.clone();
                 dev.expect(|e| {
@@ -256,6 +261,27 @@ impl World {
     /// chat client with file storage. The first device of an actor approves itself.
     async fn unapproved_device(&mut self, fid: &str) -> Dev {
         let session = format!("s{}", hex(6));
+        self.unapproved_device_as(fid, session).await
+    }
+
+    /// Records how `session` signed in, as the home server's sign-in does (§4.2.7): `method`,
+    /// and the session that let it in.
+    async fn label(&self, fid: &str, session: &str, method: &str, approver: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, session_id, sign_in_method, \
+             sign_in_approver) VALUES (gen_random_uuid(), $1, 'test', $1, $2, $3, \
+             (SELECT id FROM sessions WHERE actor_fid = $1 AND session_id = $4 LIMIT 1))",
+        )
+        .bind(fid)
+        .bind(session)
+        .bind(method)
+        .bind(approver)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn unapproved_device_as(&mut self, fid: &str, session: String) -> Dev {
         let (key, cert) = self.home.issue(fid, &session);
         let token = format!("tok-{}", hex(16));
         self.tokens.insert(&token, fid, &session);
@@ -931,7 +957,10 @@ async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
         "no vault key by device sync"
     );
 
-    // (b) Alice approves it on her device: it joins the groups and reads.
+    // (b) Alice compares the codes and approves it on her device: it joins the groups and
+    // reads.
+    let approver = alice.c().clone();
+    compare_codes(&approver, &mut minted).await;
     alice
         .c()
         .approve_device(&minted.session, &prompt())
@@ -950,6 +979,123 @@ async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
     assert_eq!(minted.texts(&general).await, ["before", "secret"]);
     bob.c().send_text(&general, "after").await.unwrap();
     minted.expect_text(&general, "after").await;
+}
+
+/// Both devices show the comparison code for `new` (§4.2.7); the test is the user who checks
+/// that they match.
+async fn compare_codes(approver: &ChatClient<FileStore>, new: &mut Dev) -> String {
+    let shown = approver.start_verification(&new.session).await.unwrap();
+    let session = new.session.clone();
+    let own = new
+        .expect(|e| match e {
+            Event::VerificationCode { session_id, code } if *session_id == session => {
+                Some(code.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(shown, own, "both devices show the same code");
+    shown
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_devices_show_the_same_code_and_approving_needs_it() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let alice = w.device(&fid).await;
+    let mut two = w.unapproved_device(&fid).await;
+    assert!(
+        alice
+            .c()
+            .approve_device(&two.session, &prompt())
+            .await
+            .is_err(),
+        "no approval before the codes were compared"
+    );
+    let code = compare_codes(alice.c(), &mut two).await;
+    assert_eq!(code.len(), 6);
+    alice
+        .c()
+        .approve_device(&two.session, &prompt())
+        .await
+        .unwrap();
+    let session = two.session.clone();
+    two.expect(|e| {
+        matches!(e, Event::DeviceApproved { session_id } if *session_id == session).then_some(())
+    })
+    .await;
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+}
+
+/// The home server labels a session it made itself "signed in with your new-device link":
+/// without the link's secret, which the server never saw, nothing approves it. The device that
+/// was given the link proves it and is approved without a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_labelled_sign_in_without_the_link_secret_is_not_approved() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut alice = w.device(&fid).await;
+    w.label(&fid, &alice.session, "browser", None).await;
+    let secret = alice.c().new_device_link_secret();
+
+    let forged_session = format!("s{}", hex(6));
+    w.label(
+        &fid,
+        &forged_session,
+        "new_device_link",
+        Some(&alice.session),
+    )
+    .await;
+    let forged = w.unapproved_device_as(&fid, forged_session.clone()).await;
+    let notice = alice
+        .expect(|e| match e {
+            Event::NewSignIn(s) if s.session_id == forged_session => Some(s.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(notice.sign_in_method, "new_device_link");
+    assert_eq!(
+        notice.approver_session.as_deref(),
+        Some(alice.session.as_str())
+    );
+    // A proof made with another secret does not count either.
+    forged
+        .c()
+        .request_approval(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        forged.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting,
+        "labels alone approve nothing"
+    );
+
+    let real_session = format!("s{}", hex(6));
+    w.label(&fid, &real_session, "new_device_link", Some(&alice.session))
+        .await;
+    let mut real = w.unapproved_device_as(&fid, real_session.clone()).await;
+    real.c().request_approval(Some(&secret)).await.unwrap();
+    real.expect(|e| {
+        matches!(e, Event::DeviceApproved { session_id } if *session_id == real_session)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        real.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    assert_eq!(
+        forged.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

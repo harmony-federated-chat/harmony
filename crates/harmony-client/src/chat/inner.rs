@@ -61,8 +61,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pending: StdMutex<Vec<Value>>,
     /// This device waits for approval (§4.2.7).
     pub(crate) waiting: std::sync::atomic::AtomicBool,
-    /// When the user last let a device in from here (an implied approval, §4.2.7).
-    pub(crate) implied: StdMutex<Option<Instant>>,
+    /// Link secrets and comparison codes of device approval (§4.2.7).
+    pub(crate) pairing: StdMutex<super::approval::Pairing>,
     /// What the host last said about this session's continuity mode (core §11.3).
     continuity: StdMutex<harmony_core::continuity::ContinuityState>,
 }
@@ -135,7 +135,7 @@ impl<S: ClientStorage> Inner<S> {
             history_asked: StdMutex::default(),
             pending: StdMutex::default(),
             waiting: std::sync::atomic::AtomicBool::new(false),
-            implied: StdMutex::default(),
+            pairing: StdMutex::default(),
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
         }
     }
@@ -457,9 +457,12 @@ impl<S: ClientStorage> Inner<S> {
                 self.emit(Event::DeviceAdded {
                     session_id: data["session_id"].as_str().unwrap_or_default().to_owned(),
                 });
-                self.on_device_add(data).await
+                self.on_device_add(data);
+                Ok(())
             }
             "device.approved" if self.home => self.on_device_approved(data).await,
+            "device.request" if self.home => self.on_device_request(data).await,
+            "device.verify" if self.home => self.on_device_verify(data).await,
             "device.reset" if self.home => {
                 // Another device started fresh: this one may no longer be approved.
                 if data["session_id"].as_str() != Some(self.me.session_id.as_str()) {
@@ -533,6 +536,10 @@ impl<S: ClientStorage> Inner<S> {
         self.emit(Event::Ready(Box::new(ready)));
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);
+            // Offer a commitment, so that an approved device can compare codes with this one.
+            if let Err(err) = self.request_approval(None).await {
+                tracing::warn!(%err, "offering this device for approval failed");
+            }
         }
         Ok(())
     }

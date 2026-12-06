@@ -352,11 +352,26 @@ async fn devices(
     .bind(&fid)
     .fetch_all(state.pool())
     .await?;
-    Ok(Json(json!({
-        "items": rows.iter().map(|(s, h, k, a)| json!({
-            "session_id": s, "client_hint": h, "keeper": k, "approved": a,
-        })).collect::<Vec<_>>(),
-    })))
+    let mut items = Vec::with_capacity(rows.len());
+    for (s, h, k, a) in &rows {
+        let mut item = json!({ "session_id": s, "client_hint": h, "keeper": k, "approved": a });
+        // A device waiting for approval: how and when it signed in, and what it offers for
+        // the comparison code (spec §4.2.7).
+        if !a {
+            let more = super::approvals::device_add_event(&state, &fid, s).await?;
+            for field in [
+                "sign_in_method",
+                "signed_in_at",
+                "approver_session",
+                "commitment",
+                "link_proof",
+            ] {
+                item[field] = more[field].clone();
+            }
+        }
+        items.push(item);
+    }
+    Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Deserialize)]

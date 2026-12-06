@@ -29,6 +29,7 @@ mod error;
 pub mod group_ext;
 pub mod history;
 pub mod host;
+pub mod pairing;
 mod provider;
 pub mod resolver;
 pub mod signing;

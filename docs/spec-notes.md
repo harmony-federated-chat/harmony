@@ -777,7 +777,12 @@ vault key and history. Harmony adds approval statements on top of core rather th
 - **Sign-in labels are the server's word.** `sign_in_method` (browser, device flow, new-device
   link, administrator link) is recorded by the server: a session made while a login link was
   outstanding is attributed to the link (an administrator's link wins). Clients show it as
-  information and use it for implied approvals only within 20 minutes of the user's own action.
+  information only: the server can give a session it made the same labels.
+- **Binding by what the server never sees.** An approval names a key the user checked: a
+  six-digit code both devices show (commit-then-reveal nonces, so neither the server nor a
+  device can grind keys to a matching code), or a proof over the new device's key made with a
+  secret from the new-device link's fragment (no prompt). Typing a short code into a MAC would
+  not do: whoever relays the MAC could try every code offline.
 - **Email notices.** Pocket ID sends a sign-in email when SMTP is configured; Harmony sets its
   `emailLoginNotificationMode` to `always` at bootstrap.
 - **Bots.** Bot sessions follow the same rules: a bot's first session is its root, a second

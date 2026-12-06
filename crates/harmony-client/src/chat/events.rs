@@ -195,6 +195,16 @@ pub enum Event {
     /// Another session of this actor signed in: the new-sign-in notice and, if it is not
     /// approved, the approval prompt.
     NewSignIn(SignIn),
+    /// The comparison code for a device waiting for approval (§4.2.7). On the waiting device
+    /// itself (`session_id` is this session): the code to show while an approved device
+    /// compares it. The approving device gets the same code from
+    /// [`ChatClient::start_verification`](super::ChatClient::start_verification).
+    VerificationCode {
+        /// The waiting device's session.
+        session_id: String,
+        /// Six digits.
+        code: String,
+    },
     /// An actor started fresh (a new approval root): devices it had before are no longer
     /// approved. For this actor, another device did it.
     DevicesReset {

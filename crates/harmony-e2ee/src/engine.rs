@@ -2218,6 +2218,23 @@ impl<S: Storage> E2eeEngine<S> {
         via: &str,
         resolver: &dyn CertResolver,
     ) -> Result<ApprovalStatement, E2eeError> {
+        let key = self.session_key(session_id, resolver)?;
+        self.approve_device(session_id, &key, via)
+    }
+
+    /// The identity key of the newest valid ID-Cert of another session of this actor, as the
+    /// resolver finds it (the home server's certificate chain is checked): the key a link proof
+    /// or a comparison code is checked against, and then approved.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::CertPending`] while the certificates are fetched;
+    /// [`E2eeError::InvalidCredential`] if the session has no valid certificate.
+    pub fn session_key(
+        &self,
+        session_id: &str,
+        resolver: &dyn CertResolver,
+    ) -> Result<VerifyingKey, E2eeError> {
         let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
         let fid: harmony_core::fid::Fid =
             self.device.fid.parse().map_err(|_| invalid("own fid"))?;
@@ -2244,7 +2261,34 @@ impl<S: Storage> E2eeEngine<S> {
             .filter(|c| c.verify(&certs.home_server, at).is_ok())
             .max_by_key(|c| c.validity().not_before)
             .ok_or_else(|| invalid("no valid cert"))?;
-        self.approve_device(session_id, cert.public_key(), via)
+        Ok(cert.public_key().clone())
+    }
+
+    /// This device's proof that it was given the new-device link with `secret` (§4.2.7).
+    #[must_use]
+    pub fn own_link_proof(&self, secret: &[u8; crate::pairing::SECRET_LEN]) -> [u8; 32] {
+        crate::pairing::link_proof(
+            secret,
+            &self.device.fid,
+            &self.device.session_id,
+            &self.identity_key(),
+        )
+    }
+
+    /// The comparison code this device shows while it waits for approval (§4.2.7).
+    #[must_use]
+    pub fn own_verification_code(
+        &self,
+        device_nonce: &[u8; crate::pairing::SECRET_LEN],
+        approver_nonce: &[u8; crate::pairing::SECRET_LEN],
+    ) -> String {
+        crate::pairing::verification_code(
+            &self.device.fid,
+            &self.device.session_id,
+            &self.identity_key(),
+            device_nonce,
+            approver_nonce,
+        )
     }
 
     /// Approves the vault approver key, so that the vault key (recovery code, passkey) can

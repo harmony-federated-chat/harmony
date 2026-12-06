@@ -45,6 +45,8 @@ pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/approvals/{fid}", get(served))
         .route("/me/approvals", post(publish))
+        .route("/me/approvals/request", post(request))
+        .route("/me/approvals/verify", post(verify))
 }
 
 /// The stored statements of a local actor, oldest first.
@@ -93,19 +95,142 @@ async fn publish(
 ) -> Result<Json<Value>, Response> {
     caller.own().map_err(IntoResponse::into_response)?;
     let parsed = parse(&caller, &body).map_err(IntoResponse::into_response)?;
-    // An approval from the prompt and starting fresh need the person, not only the device
-    // (core §6.6).
-    if body.reset
-        || parsed
-            .iter()
-            .any(|s| s.kind == ApprovalKind::Device && s.via == "prompt")
-    {
+    // Approving a device and starting fresh need the person, not only the device (core §6.6),
+    // unless the person let that device in from this session moments ago (device flow,
+    // new-device link), as this server's own records say.
+    let mut sensitive = body.reset;
+    for st in parsed.iter().filter(|s| {
+        s.kind == ApprovalKind::Device
+            && matches!(s.via.as_str(), "prompt" | "device_flow" | "new_device_link")
+    }) {
+        if !let_in_by(&state, &caller, st)
+            .await
+            .map_err(IntoResponse::into_response)?
+        {
+            sensitive = true;
+        }
+    }
+    if sensitive {
         state.sensitive().check(&headers).await?;
     }
     store(&state, &caller, parsed, body.reset)
         .await
         .map(Json)
         .map_err(IntoResponse::into_response)
+}
+
+/// Whether the session `st` approves signed in through a device flow or new-device link that
+/// the caller's session approved or made.
+async fn let_in_by(state: &ChatState, caller: &Caller, st: &ApprovalStatement) -> ChatResult<bool> {
+    let Some(session) = &st.session_id else {
+        return Ok(false);
+    };
+    if st.via != "device_flow" && st.via != "new_device_link" {
+        return Ok(false);
+    }
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM sessions s JOIN sessions a ON a.id = s.sign_in_approver \
+         WHERE s.actor_fid = $1 AND s.session_id = $2 AND s.sign_in_method = $3 \
+         AND a.session_id = $4 AND a.revoked_at IS NULL LIMIT 1",
+    )
+    .bind(&caller.fid)
+    .bind(session)
+    .bind(&st.via)
+    .bind(&caller.session)
+    .fetch_optional(state.pool())
+    .await?;
+    Ok(found.is_some())
+}
+
+#[derive(Deserialize)]
+struct RequestBody {
+    commitment: String,
+    #[serde(default)]
+    link_proof: Option<String>,
+}
+
+/// Base64url of at most 64 bytes: what the pairing values are.
+fn pairing_value(field: &str, v: &str) -> ChatResult<()> {
+    if v.is_empty()
+        || v.len() > 88
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ChatError::validation(field, "base64url, at most 64 bytes"));
+    }
+    Ok(())
+}
+
+/// `POST /me/approvals/request`: a device waiting for approval offers its commitment (and a
+/// link proof) to the actor's other devices (`device.request`).
+async fn request(
+    State(state): State<ChatState>,
+    caller: Caller,
+    ChatJson(body): ChatJson<RequestBody>,
+) -> ChatResult<Json<Value>> {
+    caller.own()?;
+    pairing_value("commitment", &body.commitment)?;
+    if let Some(p) = &body.link_proof {
+        pairing_value("link_proof", p)?;
+    }
+    sqlx::query(
+        "UPDATE chat_devices SET pairing_commitment = $3, pairing_link_proof = $4 \
+         WHERE fid = $1 AND session_id = $2",
+    )
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .bind(&body.commitment)
+    .bind(&body.link_proof)
+    .execute(state.pool())
+    .await?;
+    state
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "device.request",
+            json!({
+                "session_id": caller.session,
+                "commitment": body.commitment,
+                "link_proof": body.link_proof,
+            }),
+        )
+        .await;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    session_id: String,
+    stage: String,
+    value: String,
+}
+
+/// `POST /me/approvals/verify`: one step of the comparison code between two devices of the
+/// actor (`device.verify`): the approver's nonce, or the new device's revealed nonce.
+async fn verify(
+    State(state): State<ChatState>,
+    caller: Caller,
+    ChatJson(body): ChatJson<VerifyBody>,
+) -> ChatResult<Json<Value>> {
+    caller.own()?;
+    if body.stage != "nonce" && body.stage != "reveal" {
+        return Err(ChatError::validation("stage", "nonce or reveal"));
+    }
+    pairing_value("value", &body.value)?;
+    let session = util::text("session_id", &body.session_id, 1, 128)?;
+    state
+        .publish(
+            std::slice::from_ref(&caller.fid),
+            "device.verify",
+            json!({
+                "from": caller.session,
+                "session_id": session,
+                "stage": body.stage,
+                "value": body.value,
+            }),
+        )
+        .await;
+    Ok(Json(json!({})))
 }
 
 fn parse(caller: &Caller, body: &PublishBody) -> ChatResult<Vec<ApprovalStatement>> {
@@ -296,16 +421,19 @@ pub(crate) async fn device_add_event(
     .fetch_optional(state.pool())
     .await?;
     let (hint, method, approver, at) = row.unwrap_or((None, None, None, now_ms()));
-    let is_approved: bool =
-        sqlx::query_scalar("SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2")
-            .bind(fid)
-            .bind(session)
-            .fetch_optional(state.pool())
-            .await?
-            .unwrap_or(false);
+    let device: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT approved, pairing_commitment, pairing_link_proof FROM chat_devices \
+         WHERE fid = $1 AND session_id = $2",
+    )
+    .bind(fid)
+    .bind(session)
+    .fetch_optional(state.pool())
+    .await?;
+    let (is_approved, commitment, link_proof) = device.unwrap_or((false, None, None));
     Ok(json!({
         "session_id": session, "client_hint": hint,
         "sign_in_method": method.unwrap_or_else(|| "browser".to_owned()),
         "approver_session": approver, "signed_in_at": at, "approved": is_approved,
+        "commitment": commitment, "link_proof": link_proof,
     }))
 }

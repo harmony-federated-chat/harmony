@@ -159,6 +159,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/mls/devices/{fid}"),
     ("GET", "/approvals/{fid}"),
     ("POST", "/me/approvals"),
+    ("POST", "/me/approvals/request"),
+    ("POST", "/me/approvals/verify"),
     ("PATCH", "/me/devices/{session_id}"),
     ("POST", "/me/devices/{session_id}/retire"),
     ("GET", "/mls/groups"),
