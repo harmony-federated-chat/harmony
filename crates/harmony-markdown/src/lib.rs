@@ -153,6 +153,8 @@ fn walk_inlines(c: &[Inline], m: &mut Mentions) {
     }
 }
 
+pub use block::code_ranges;
+
 /// Whether `target` is a valid link target: `http`, `https` or `harmony`, at most 2048 bytes,
 /// with no whitespace, control or bidirectional control characters (spec §2.9.6.5).
 #[must_use]

@@ -51,6 +51,75 @@ fn is_blank(l: &str) -> bool {
     l.chars().all(|c| c == ' ' || c == '\t')
 }
 
+/// Byte ranges of `text` that are code (fenced blocks and inline code spans), for composers that
+/// must leave code alone (for example when turning `@name` into `<@fid>`). It follows the block
+/// and code span rules of the spec but ignores quotes and list items, so it is an approximation
+/// of [`parse`](crate::parse). `text` must use `LF` line ends.
+#[must_use]
+pub fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let norm = text;
+    let mut starts = vec![];
+    let mut lines = vec![];
+    let mut at = 0;
+    for l in norm.split('\n') {
+        starts.push(at);
+        lines.push(l);
+        at += l.len() + 1;
+    }
+    let fences = fence_lines(&lines);
+    let mut out = vec![];
+    // Runs of ordinary lines (inline code spans do not cross blank lines or fences).
+    let mut seg: Option<(usize, usize)> = None;
+    let flush = |seg: &mut Option<(usize, usize)>, out: &mut Vec<std::ops::Range<usize>>| {
+        if let Some((a, b)) = seg.take() {
+            inline_code_ranges(&norm[a..b], a, out);
+        }
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        let fence = fence_open(lines[i]).and_then(|(n, _)| fence_close(&fences, i, n));
+        if let Some(close) = fence {
+            flush(&mut seg, &mut out);
+            out.push(starts[i]..(starts[close] + lines[close].len()).min(norm.len()));
+            i = close + 1;
+        } else if is_blank(lines[i]) {
+            flush(&mut seg, &mut out);
+            i += 1;
+        } else {
+            let end = starts[i] + lines[i].len();
+            seg = Some((seg.map_or(starts[i], |s| s.0), end));
+            i += 1;
+        }
+    }
+    flush(&mut seg, &mut out);
+    out
+}
+
+fn inline_code_ranges(src: &str, base: usize, out: &mut Vec<std::ops::Range<usize>>) {
+    let bytes = src.as_bytes();
+    let mut runs: Vec<(usize, usize)> = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let n = bytes[i..].iter().take_while(|c| **c == b'`').count();
+            runs.push((i, n));
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    let mut k = 0;
+    while k < runs.len() {
+        let (start, n) = runs[k];
+        if let Some(j) = (k + 1..runs.len()).find(|j| runs[*j].1 == n) {
+            out.push(base + start..base + runs[j].0 + n);
+            k = j + 1;
+        } else {
+            k += 1;
+        }
+    }
+}
+
 struct Parser {
     count: usize,
 }

@@ -276,3 +276,13 @@ fn input_over_the_limit_keeps_its_tail_as_text() {
     let expected = input.replacen("**a**", "a", 1).replace('\n', "");
     assert_eq!(doc.to_plain_text().replace('\n', ""), expected);
 }
+
+#[test]
+fn code_ranges_cover_fences_and_spans() {
+    let s = "a `b` c\n```\nx\n```\n``d`e`` f `g";
+    let found: Vec<&str> = harmony_markdown::code_ranges(s)
+        .into_iter()
+        .map(|r| &s[r])
+        .collect();
+    assert_eq!(found, ["`b`", "```\nx\n```", "``d`e``"]);
+}
