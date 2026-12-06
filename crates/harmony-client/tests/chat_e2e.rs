@@ -1515,7 +1515,10 @@ async fn roles_are_repositioned() {
         .await
         .unwrap();
     assert_eq!(by_position(&after)[..2], ["High", "Low"]);
-    assert_eq!(by_position(&alice.c().list_roles(&id).await.unwrap())[..2], ["High", "Low"]);
+    assert_eq!(
+        by_position(&alice.c().list_roles(&id).await.unwrap())[..2],
+        ["High", "Low"]
+    );
     // Duplicate positions and @everyone are refused.
     assert!(
         alice
