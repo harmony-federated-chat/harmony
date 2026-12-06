@@ -149,6 +149,14 @@ impl Peers for Tracked {
         })
     }
 
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.api_base(domain).await;
+            self.note(domain, &result);
+            result
+        })
+    }
+
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.redirect_of(fid).await;
@@ -331,6 +339,19 @@ impl CertResolver {
             return Ok(None);
         }
         self.peers().redirect_of(fid).await
+    }
+
+    /// The API base URL of `domain` (core §5.2), for pointing a client at that server. If the
+    /// server's discovery cannot be read, or the policy forbids the domain, the plain
+    /// `https://<domain>/.p2/core/v1`.
+    pub async fn api_base(&self, domain: &str) -> String {
+        if self.policy.permits(domain) {
+            match self.peers().api_base(domain).await {
+                Ok(base) => return base,
+                Err(err) => tracing::debug!(domain, error = %err, "discovery failed"),
+            }
+        }
+        format!("https://{domain}/.p2/core/v1")
     }
 
     /// Whether `fid` is a valid actor at its home server right now: the server is reachable

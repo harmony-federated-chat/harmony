@@ -148,6 +148,8 @@ pub enum Target {
 #[derive(Debug, Default)]
 pub struct RecordingEvents {
     log: Mutex<Vec<(Target, ChatEvent)>>,
+    /// Devices whose gateway connection is "down": events to them are not recorded.
+    unreachable: Mutex<Vec<(String, String)>>,
 }
 
 impl RecordingEvents {
@@ -173,6 +175,18 @@ impl RecordingEvents {
             })
             .map(|(_, e)| e)
             .collect()
+    }
+
+    /// Makes a device unreachable (or reachable again), as when its gateway is not connected.
+    pub fn set_unreachable(&self, fid: &str, session: &str, down: bool) {
+        let mut list = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|(f, s)| (f.as_str(), s.as_str()) != (fid, session));
+        if down {
+            list.push((fid.to_owned(), session.to_owned()));
+        }
     }
 
     /// Forgets everything recorded.
@@ -205,8 +219,16 @@ impl ChatEvents for RecordingEvents {
         session: &'a str,
         event: &'a ChatEvent,
     ) -> BoxFuture<'a, bool> {
-        self.push(Target::Session(fid.to_owned(), session.to_owned()), event);
-        Box::pin(async { true })
+        let down = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(f, s)| (f.as_str(), s.as_str()) == (fid, session));
+        if !down {
+            self.push(Target::Session(fid.to_owned(), session.to_owned()), event);
+        }
+        Box::pin(async move { !down })
     }
 }
 

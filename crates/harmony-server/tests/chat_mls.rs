@@ -721,3 +721,32 @@ async fn reconcile_leases_go_to_devices_that_joined_not_to_ones_with_a_pending_w
     w.handle.subscribe(&bob.fid, &bob.session).await.unwrap();
     assert!(reconcile_lease(&w, &newer).is_none(), "it has not joined");
 }
+
+#[tokio::test]
+async fn a_group_lost_because_the_device_was_offline_is_asked_for_when_it_connects() {
+    let w = world!();
+    let alice = w.user();
+    // The device has called the API but its gateway connection is not up yet (a client that
+    // creates a community right after starting): the group_needed event reaches nobody.
+    w.get(&alice, "/mls/welcomes").await;
+    w.events.set_unreachable(&alice.fid, &alice.session, true);
+    let view = w.community(&alice, "Club").await;
+    assert!(w.group_lease(&alice).is_none(), "nobody could be asked");
+    let id = view["community"]["id"].as_str().unwrap();
+    let (_, groups) = w
+        .get(&alice, &format!("/mls/groups?community_id={id}"))
+        .await;
+    assert_eq!(groups["items"], json!([]), "no group yet");
+
+    // The gateway comes up and the device subscribes: the host asks again.
+    w.events.set_unreachable(&alice.fid, &alice.session, false);
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    let gid = w.make_group(&alice).await;
+    let (_, groups) = w
+        .get(&alice, &format!("/mls/groups?community_id={id}"))
+        .await;
+    assert_eq!(groups["items"][0]["group"]["group_id"], gid);
+}
