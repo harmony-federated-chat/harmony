@@ -999,3 +999,97 @@ async fn a_profile_and_a_persona_of_an_actor_of_another_server_can_be_viewed() {
     alice_c.close();
     bob_c.close();
 }
+
+/// Joining or starting a DM as a persona puts the certificate in the request, so the other
+/// side never sees the member without it (harmony-chat §2.11.6).
+#[tokio::test]
+async fn joining_and_starting_a_dm_as_a_persona_shows_no_root_profile_first() {
+    use harmony_client::personas::{community_cert, dm_cert};
+    use harmony_core::persona::{PersonaId, PersonaProfile};
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        actors: (alice, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (alice_c.device().fid.clone(), bob_c.device().fid.clone());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pid: PersonaId = "work".parse().unwrap();
+    let profile = PersonaProfile::new(Some("Bob (work)".into()), None, None, None).unwrap();
+
+    let view = alice_c.create_community("Home turf").await.unwrap();
+    let id = view.community.id.clone();
+    let invite = alice_c
+        .create_invite(&id, &NewInvite::default())
+        .await
+        .unwrap();
+    let sign = |scope: &str| {
+        let id = scope.strip_prefix("chat:").unwrap_or_default();
+        community_cert(
+            &bob.key,
+            &bob.fid,
+            &bob.session_id,
+            bob.cert.serial(),
+            &pid,
+            profile.clone(),
+            id,
+            now,
+        )
+        .map_err(|e| e.to_string())
+    };
+    bob_c
+        .accept_invite_as(Some("a.test"), &invite.code, Some(&sign))
+        .await
+        .unwrap();
+    // The first time the owner sees Bob, he is the persona.
+    let member = alice_c.get_member(&id, &bob_fid).await.unwrap();
+    let shown = member.persona.expect("joined with the persona");
+    assert_eq!(
+        alice_c
+            .verify_persona(&shown, &format!("chat:{id}"))
+            .await
+            .unwrap(),
+        profile
+    );
+
+    // A DM Alice starts, as a persona of hers.
+    let a_profile = PersonaProfile::new(Some("Alice (play)".into()), None, None, None).unwrap();
+    let sign_dm = |scope: &str| {
+        let id = scope.strip_prefix("dm:").unwrap_or_default();
+        dm_cert(
+            &alice.key,
+            &alice.fid,
+            &alice.session_id,
+            alice.cert.serial(),
+            &"play".parse().unwrap(),
+            a_profile.clone(),
+            id,
+            now,
+        )
+        .map_err(|e| e.to_string())
+    };
+    let dm = alice_c
+        .start_dm_with(&bob_fid, Some(&sign_dm))
+        .await
+        .unwrap();
+    expect_dm(&bob_c, &dm.id).await;
+    let theirs = bob_c.all_dms().await.unwrap();
+    let cert = theirs
+        .iter()
+        .find(|c| c.id == dm.id)
+        .and_then(|c| c.personas.get(&alice_fid))
+        .expect("the DM has Alice's persona from the start");
+    assert_eq!(
+        bob_c
+            .verify_persona(cert, &format!("dm:{}", dm.id))
+            .await
+            .unwrap(),
+        a_profile
+    );
+}

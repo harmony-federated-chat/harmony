@@ -302,3 +302,136 @@ async fn a_foreign_participant_presents_a_persona_in_a_dm() {
         "{cleared}"
     );
 }
+
+/// A persona travels with the join request, so nobody ever sees the member without it
+/// (harmony-chat §2.11.6): the host checks it before the member exists and the first
+/// `member.add` already carries it.
+#[tokio::test]
+async fn a_member_joins_with_the_persona_in_the_request() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let bob = b.actor("bob").await;
+    let alice = a.actor("alice").await;
+    let (_, view) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/communities"),
+            Some(&bob.hsat),
+            Some(json!({ "name": "Club" })),
+        )
+        .await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let (_, invite) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/communities/{id}/invites"),
+            Some(&bob.hsat),
+            Some(json!({})),
+        )
+        .await;
+    let accept = format!("{CHAT}/invites/{}/accept", invite["code"].as_str().unwrap());
+    let token = fsat(&b, &alice).await;
+    let scope = format!("chat:{id}");
+
+    // A bad certificate refuses the join and leaves no member and no used invite behind.
+    let stranger = harmony_core::keys::SigningKey::generate(&mut rand::rngs::OsRng);
+    for cert in [
+        PersonaCert::sign(&stranger, statement(&alice, &scope, "Eve")).unwrap(),
+        PersonaCert::sign(&alice.key, statement(&alice, "chat:other", "Alice")).unwrap(),
+    ] {
+        let (status, body) = b
+            .call(
+                "POST",
+                &accept,
+                Some(&token),
+                Some(json!({ "persona": cert })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (_, members) = b
+        .call(
+            "GET",
+            &format!("{CHAT}/communities/{id}/members"),
+            Some(&bob.hsat),
+            None,
+        )
+        .await;
+    assert_eq!(members["items"].as_array().unwrap().len(), 1, "{members}");
+
+    let cert = PersonaCert::sign(&alice.key, statement(&alice, &scope, "Alice at work")).unwrap();
+    let (status, joined) = b
+        .call(
+            "POST",
+            &accept,
+            Some(&token),
+            Some(json!({ "persona": cert })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["member"]["persona"], serde_json::to_value(&cert).unwrap());
+    // The first time the other member's list has her, the persona is on her.
+    let (_, members) = b
+        .call(
+            "GET",
+            &format!("{CHAT}/communities/{id}/members"),
+            Some(&bob.hsat),
+            None,
+        )
+        .await;
+    let she = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["fid"] == alice.fid.to_string())
+        .unwrap();
+    assert_eq!(she["persona"], serde_json::to_value(&cert).unwrap());
+}
+
+/// A DM can be created with the creator's persona; the creator names the DM's ID so the
+/// certificate can be scoped to it (harmony-chat §2.11.5).
+#[tokio::test]
+async fn a_dm_is_created_with_the_creators_persona() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let bob = b.actor("bob").await;
+    let alice = a.actor("alice").await;
+    let cid = harmony_server::chat::ulid();
+    let scope = format!("dm:{cid}");
+    let cert = PersonaCert::sign(&bob.key, statement(&bob, &scope, "Bob the bard")).unwrap();
+    // Somebody else's scope is refused, and no DM is made.
+    let wrong = PersonaCert::sign(&bob.key, statement(&bob, "dm:other", "Bob")).unwrap();
+    let (status, body) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/dms"),
+            Some(&bob.hsat),
+            Some(json!({ "recipients": [alice.fid.to_string()], "id": cid, "persona": wrong })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, dm) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/dms"),
+            Some(&bob.hsat),
+            Some(json!({ "recipients": [alice.fid.to_string()], "id": cid, "persona": cert })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{dm}");
+    assert_eq!(dm["id"], cid.as_str());
+    assert_eq!(
+        dm["personas"][bob.fid.to_string()],
+        serde_json::to_value(&cert).unwrap()
+    );
+}

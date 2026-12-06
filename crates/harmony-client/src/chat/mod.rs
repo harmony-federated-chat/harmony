@@ -49,7 +49,7 @@ pub use model::{
     Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready,
     Report, Role, ServerInfo, Space, VaultStatus,
 };
-pub use profiles::PersonaRejected;
+pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

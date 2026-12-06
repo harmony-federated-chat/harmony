@@ -43,6 +43,10 @@ pub(crate) fn routes() -> Router<ChatState> {
 struct CreateBody {
     recipients: Vec<String>,
     name: Option<String>,
+    /// The channel ID the creator proposes (a ULID), so that `persona` can be scoped to it.
+    id: Option<String>,
+    /// The creator's persona in the new DM (spec §2.11.5); needs `id`.
+    persona: Option<harmony_core::persona::PersonaCert>,
 }
 
 async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, Vec<String>)> {
@@ -118,7 +122,26 @@ async fn create(
         return Err(ChatError::limit("group DM participants"));
     }
     let name = util::optional_text("name", body.name.as_deref(), 100)?;
-    let id = ulid();
+    let id = match (&body.id, &body.persona) {
+        (Some(id), _) => {
+            if id.len() != 26 || !id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+                return Err(ChatError::validation("id", "must be a ULID"));
+            }
+            id.clone()
+        }
+        (None, Some(_)) => {
+            return Err(ChatError::validation("persona", "needs the DM's id"));
+        }
+        (None, None) => ulid(),
+    };
+    if body.id.is_some()
+        && access::channel(state.pool(), &id).await?.is_some()
+    {
+        return Err(ChatError::validation("id", "is already in use"));
+    }
+    if let Some(cert) = &body.persona {
+        super::members::check_persona_cert(&state, &caller.fid, &format!("dm:{id}"), cert).await?;
+    }
     let kind = if others.len() == 1 { "dm" } else { "group_dm" };
     // A `dm` carries a pair key: the unique index makes two concurrent creations of the same
     // pair resolve to one channel.
@@ -158,9 +181,18 @@ async fn create(
         return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
     }
     for fid in others.iter().chain(std::iter::once(&caller.fid)) {
-        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
+        // The creator's persona is there from the first moment the others see the DM.
+        let persona = (fid == &caller.fid)
+            .then(|| {
+                body.persona
+                    .as_ref()
+                    .and_then(|c| serde_json::to_value(c).ok())
+            })
+            .flatten();
+        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3)")
             .bind(&id)
             .bind(fid)
+            .bind(persona)
             .execute(&mut *tx)
             .await?;
     }
