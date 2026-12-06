@@ -141,9 +141,11 @@ async fn candidates(
     } else {
         sqlx::query_as(
             "SELECT fid, session_id FROM chat_devices \
-             WHERE fid = ANY($1) AND NOT retired ORDER BY keeper DESC, last_seen DESC",
+             WHERE fid = ANY($1) AND NOT retired AND (approved OR NOT $2) \
+             ORDER BY keeper DESC, last_seen DESC",
         )
         .bind(fids)
+        .bind(state.approvals_enforced())
         .fetch_all(state.pool())
         .await?
     };
@@ -280,10 +282,26 @@ pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<
     devices_of(state, &fids).await
 }
 
-/// The active devices of some actors.
+/// The active devices of some actors that may receive key material: approved ones (spec
+/// §4.2.7), or all when approval is not enforced.
 pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired",
+        "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired \
+         AND (approved OR NOT $2)",
+    )
+    .bind(fids)
+    .bind(state.approvals_enforced())
+    .fetch_all(state.pool())
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Devices that existed before approvals and are not approved yet: they keep the leaves they
+/// have, but are added nowhere new (spec §4.2.7, migration).
+async fn legacy_devices(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired \
+         AND legacy AND NOT approved",
     )
     .bind(fids)
     .fetch_all(state.pool())
@@ -327,7 +345,12 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     .into_iter()
     .filter(|d| current.contains(d))
     .collect();
-    let mut removes: Vec<&Device> = current.difference(&desired).collect();
+    let fids: Vec<String> = current.iter().map(|d| d.0.clone()).collect();
+    let legacy = legacy_devices(state, &fids).await?;
+    let mut removes: Vec<&Device> = current
+        .difference(&desired)
+        .filter(|d| !legacy.contains(*d))
+        .collect();
     let extra: Vec<&Device> = reported.iter().filter(|d| !removes.contains(d)).collect();
     removes.extend(extra);
     let rotate = adds.is_empty()

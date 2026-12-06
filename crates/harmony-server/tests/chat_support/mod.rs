@@ -160,6 +160,11 @@ impl World {
         Self::build_with(false, MlsPolicy::Strict, |_| {}).await
     }
 
+    /// A world with opaque MLS objects that enforces device approval (§4.2.7) like production.
+    pub async fn approving() -> Option<Self> {
+        Self::build_full(false, MlsPolicy::Trusting, true, |_| {}).await
+    }
+
     async fn build(exclusive: bool, adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
         Self::build_with(exclusive, MlsPolicy::Trusting, adjust).await
     }
@@ -167,6 +172,16 @@ impl World {
     async fn build_with(
         exclusive: bool,
         policy: MlsPolicy,
+        adjust: impl FnOnce(&mut ChatConfig),
+    ) -> Option<Self> {
+        // Opaque-blob worlds test the delivery service, not approvals; strict ones are real.
+        Self::build_full(exclusive, policy, policy == MlsPolicy::Strict, adjust).await
+    }
+
+    async fn build_full(
+        exclusive: bool,
+        policy: MlsPolicy,
+        approvals: bool,
         adjust: impl FnOnce(&mut ChatConfig),
     ) -> Option<Self> {
         let guard = if exclusive {
@@ -219,6 +234,7 @@ impl World {
             .with_admins(admins.clone())
             .with_sensitive(Arc::new(HeaderSensitive))
             .with_mls_policy(policy)
+            .with_device_approval(approvals)
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         let app = harmony_server::router_with(state, vec![extension]);

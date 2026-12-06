@@ -34,6 +34,7 @@ pub struct ChatServices {
     pub(crate) mls: MlsPolicy,
     pub(crate) settings: ChatConfig,
     pub(crate) admins: Arc<dyn super::creation::ServerAdmins>,
+    pub(crate) device_approval: bool,
 }
 
 impl ChatServices {
@@ -48,7 +49,16 @@ impl ChatServices {
             mls: MlsPolicy::Strict,
             settings: state.config.chat.clone(),
             admins: Arc::new(crate::admin::PocketAdmins::new(state)),
+            device_approval: true,
         }
+    }
+
+    /// Whether only approved devices (spec §4.2.7) are in `D(g)`. On by default; tests of the
+    /// delivery service with made-up MLS objects turn it off.
+    #[must_use]
+    pub fn with_device_approval(mut self, on: bool) -> Self {
+        self.device_approval = on;
+        self
     }
 
     /// Replaces how server administrators are told (tests list them by FID).
@@ -153,6 +163,7 @@ struct Inner {
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
     federation: Arc<crate::federation::Federation>,
+    device_approval: bool,
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -183,6 +194,7 @@ impl ChatState {
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
                 federation: Arc::clone(&state.federation),
+                device_approval: services.device_approval,
             }),
         }
     }
@@ -233,6 +245,11 @@ impl ChatState {
         &self.inner.presence
     }
 
+    /// Whether device approval (spec §4.2.7) decides `D(g)`.
+    pub(crate) fn approvals_enforced(&self) -> bool {
+        self.inner.device_approval
+    }
+
     pub(crate) fn limiter(&self) -> &RateLimiter {
         &self.inner.limiter
     }
@@ -278,11 +295,11 @@ impl ChatState {
     /// actor is announced to the actor's other devices (`device.add`, spec §6.3.4).
     pub(crate) async fn touch_device(&self, caller: &Caller) -> ChatResult<()> {
         let now = now_ms();
-        let (retired, inserted): (bool, bool) = sqlx::query_as(
+        let (retired, inserted, approved, checked_at): (bool, bool, bool, i64) = sqlx::query_as(
             "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
              VALUES ($1, $2, $3, $3) \
              ON CONFLICT (fid, session_id) DO UPDATE SET last_seen = EXCLUDED.last_seen \
-             RETURNING retired, (xmax = 0)",
+             RETURNING retired, (xmax = 0), approved, approval_checked_at",
         )
         .bind(&caller.fid)
         .bind(&caller.session)
@@ -293,12 +310,18 @@ impl ChatState {
             return Err(ChatError::unauthorized());
         }
         if inserted && caller.local {
-            self.publish(
-                std::slice::from_ref(&caller.fid),
-                "device.add",
-                serde_json::json!({ "session_id": caller.session, "client_hint": null }),
-            )
-            .await;
+            // Statements may name the session before its first chat request.
+            super::approvals::recompute(self, &caller.fid).await?;
+            let data =
+                super::approvals::device_add_event(self, &caller.fid, &caller.session).await?;
+            self.publish(std::slice::from_ref(&caller.fid), "device.add", data)
+                .await;
+        } else if !caller.local
+            && !approved
+            && self.approvals_enforced()
+            && now - checked_at > super::approvals::FOREIGN_RECHECK_MS
+        {
+            super::approvals::check_foreign(self, &caller.fid).await?;
         }
         Ok(())
     }

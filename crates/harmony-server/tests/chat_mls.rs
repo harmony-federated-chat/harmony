@@ -535,7 +535,8 @@ async fn expired_group_leases_are_reissued_by_the_sweep() {
         .with_auth(w.tokens.clone())
         .with_events(w.events.clone())
         .with_certs(w.certs.clone())
-        .with_mls_policy(harmony_server::chat::MlsPolicy::Trusting);
+        .with_mls_policy(harmony_server::chat::MlsPolicy::Trusting)
+        .with_device_approval(false);
     let (_, handle) = harmony_server::chat::extension_with_handle(&state, services);
     handle.sweep().await.unwrap();
     assert_ne!(
@@ -569,7 +570,8 @@ async fn the_sweeper_task_reissues_expired_leases_on_its_own() {
         .with_auth(w.tokens.clone())
         .with_events(w.events.clone())
         .with_certs(w.certs.clone())
-        .with_mls_policy(harmony_server::chat::MlsPolicy::Trusting);
+        .with_mls_policy(harmony_server::chat::MlsPolicy::Trusting)
+        .with_device_approval(false);
     let (_, handle) = harmony_server::chat::extension_with_handle(&state, services);
     let sweeper = handle.spawn_sweeper(std::time::Duration::from_millis(50));
     let mut reissued = false;

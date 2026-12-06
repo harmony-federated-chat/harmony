@@ -87,6 +87,12 @@ pub trait Peers: Send + Sync + 'static {
     fn redirect_of<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async { Err(PeerError::Unreachable("not supported".into())) })
     }
+
+    /// The device approval statements of `fid` at its provider (harmony-chat §5.10.7,
+    /// `GET /.p2/harmony-chat/v0/approvals/{fid}`), as the JSON answer.
+    fn device_approvals<'a>(&'a self, _fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
+        Box::pin(async { Err(PeerError::Unreachable("not supported".into())) })
+    }
 }
 
 /// Reaches nobody. Used when the HTTP client cannot be built.
@@ -269,6 +275,17 @@ impl Peers for HttpPeers {
                 .iter()
                 .map(parse_bundle)
                 .collect()
+        })
+    }
+
+    fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
+        Box::pin(async move {
+            // The chat extension sits next to the core routes (`.../.p2/core/v1`).
+            let base = self.discover_api_base(&fid.host()).await?;
+            let chat = base
+                .strip_suffix("/core/v1")
+                .map_or_else(|| base.clone(), |p| format!("{p}/harmony-chat/v0"));
+            self.get_json(&format!("{chat}/approvals/{fid}")).await
         })
     }
 

@@ -376,7 +376,7 @@ impl BotRepo {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, oidc_scopes, \
-             client_hint) VALUES ($1, $2, $3, $4, '', $5)",
+             client_hint, sign_in_method) VALUES ($1, $2, $3, $4, '', $5, 'bot')",
         )
         .bind(id)
         .bind(fid)

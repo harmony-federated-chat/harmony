@@ -23,6 +23,7 @@
 )]
 
 mod access;
+mod approvals;
 mod attachments;
 mod auth;
 mod certs;
@@ -156,6 +157,10 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/mls/key-packages/count"),
     ("POST", "/mls/key-packages/claim"),
     ("GET", "/mls/devices/{fid}"),
+    ("GET", "/approvals/{fid}"),
+    ("POST", "/me/approvals"),
+    ("POST", "/me/approvals/request"),
+    ("POST", "/me/approvals/verify"),
     ("PATCH", "/me/devices/{session_id}"),
     ("POST", "/me/devices/{session_id}/retire"),
     ("GET", "/mls/groups"),
@@ -204,6 +209,7 @@ fn routes() -> Router<ChatState> {
         .merge(readstate::routes())
         .merge(migration::routes())
         .merge(keys::routes())
+        .merge(approvals::routes())
         .merge(mls::routes())
         .merge(vault::routes())
         .merge(reports::routes())

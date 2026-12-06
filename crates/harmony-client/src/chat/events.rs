@@ -4,6 +4,7 @@
 //! High-level events of the chat client. MLS housekeeping (welcomes, commits, leases, history
 //! requests) is consumed by the client and never shows up here.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::message::Message;
@@ -182,6 +183,33 @@ pub enum Event {
     GroupLeft {
         /// The group (b64u).
         group_id: String,
+    },
+    /// This device waits for approval (§4.2.7): it gets no keys until an approved device of
+    /// the actor approves it, or the user enters the recovery code or starts fresh.
+    ApprovalNeeded,
+    /// A device of this actor was approved (this device, or another one).
+    DeviceApproved {
+        /// Its session.
+        session_id: String,
+    },
+    /// Another session of this actor signed in: the new-sign-in notice and, if it is not
+    /// approved, the approval prompt.
+    NewSignIn(SignIn),
+    /// The comparison code for a device waiting for approval (§4.2.7). On the waiting device
+    /// itself (`session_id` is this session): the code to show while an approved device
+    /// compares it. The approving device gets the same code from
+    /// [`ChatClient::start_verification`](super::ChatClient::start_verification).
+    VerificationCode {
+        /// The waiting device's session.
+        session_id: String,
+        /// Six digits.
+        code: String,
+    },
+    /// An actor started fresh (a new approval root): devices it had before are no longer
+    /// approved. For this actor, another device did it.
+    DevicesReset {
+        /// The actor.
+        fid: String,
     },
     /// A device of this actor appeared on the provider.
     DeviceAdded {
@@ -362,4 +390,30 @@ mod tests {
         assert_eq!(translate_plain("mls.commit", &json!({})), None);
         assert_eq!(translate_plain("typing.start", &json!({ "x": 1 })), None);
     }
+}
+
+/// A session of this actor, as the new-sign-in notice shows it (§4.2.7).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SignIn {
+    /// The session.
+    pub session_id: String,
+    /// What the device called itself at sign-in.
+    #[serde(default)]
+    pub client_hint: Option<String>,
+    /// How it signed in: `browser`, `device_flow`, `new_device_link`, `admin_link`, `bot`.
+    #[serde(default = "browser")]
+    pub sign_in_method: String,
+    /// The session that let it in (device flow, new-device link), if any.
+    #[serde(default)]
+    pub approver_session: Option<String>,
+    /// When it signed in (ms).
+    #[serde(default)]
+    pub signed_in_at: u64,
+    /// Whether it is approved.
+    #[serde(default)]
+    pub approved: bool,
+}
+
+fn browser() -> String {
+    "browser".to_owned()
 }

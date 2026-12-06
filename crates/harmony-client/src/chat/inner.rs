@@ -59,6 +59,10 @@ pub(crate) struct Inner<S: ClientStorage> {
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
     pending: StdMutex<Vec<Value>>,
+    /// This device waits for approval (§4.2.7).
+    pub(crate) waiting: std::sync::atomic::AtomicBool,
+    /// Link secrets and comparison codes of device approval (§4.2.7).
+    pub(crate) pairing: StdMutex<super::approval::Pairing>,
     /// What the host last said about this session's continuity mode (core §11.3).
     continuity: StdMutex<harmony_core::continuity::ContinuityState>,
 }
@@ -130,6 +134,8 @@ impl<S: ClientStorage> Inner<S> {
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
             pending: StdMutex::default(),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            pairing: StdMutex::default(),
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
         }
     }
@@ -141,6 +147,10 @@ impl<S: ClientStorage> Inner<S> {
     /// New keys arrived: tell the application and retry the messages announced as pending.
     pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
+        let resets = self.engine.lock().await.take_approval_resets();
+        for fid in resets.unwrap_or_default() {
+            self.emit(Event::DevicesReset { fid });
+        }
         let waiting = std::mem::take(
             &mut *self
                 .pending
@@ -443,6 +453,26 @@ impl<S: ClientStorage> Inner<S> {
             }
             "mls.key_packages_low" if self.home => self.ensure_key_packages().await,
             "history.request" => self.on_history_request(data).await,
+            "device.add" if self.home => {
+                self.emit(Event::DeviceAdded {
+                    session_id: data["session_id"].as_str().unwrap_or_default().to_owned(),
+                });
+                self.on_device_add(data);
+                Ok(())
+            }
+            "device.approved" if self.home => self.on_device_approved(data).await,
+            "device.request" if self.home => self.on_device_request(data).await,
+            "device.verify" if self.home => self.on_device_verify(data).await,
+            "device.reset" if self.home => {
+                // Another device started fresh: this one may no longer be approved.
+                if data["session_id"].as_str() != Some(self.me.session_id.as_str()) {
+                    self.set_waiting(true);
+                }
+                self.emit(Event::DevicesReset {
+                    fid: self.me.fid.clone(),
+                });
+                Ok(())
+            }
             "history.update" => Ok(()),
             _ => {
                 match name {
@@ -504,6 +534,13 @@ impl<S: ClientStorage> Inner<S> {
             tracing::warn!(%err, "resynchronising the encryption state failed");
         }
         self.emit(Event::Ready(Box::new(ready)));
+        if self.home && self.is_waiting() {
+            self.emit(Event::ApprovalNeeded);
+            // Offer a commitment, so that an approved device can compare codes with this one.
+            if let Err(err) = self.request_approval(None).await {
+                tracing::warn!(%err, "offering this device for approval failed");
+            }
+        }
         Ok(())
     }
 
@@ -629,16 +666,20 @@ impl<S: ClientStorage> Inner<S> {
         Ok(out)
     }
 
-    /// Gives a resolver that fetches over the network a moment to find the certificates of a
-    /// device about to be added: a commit skips devices whose certificates are unknown, and
+    /// Gives a resolver that fetches over the network a moment to find the certificates and
+    /// approvals of a device about to be added: a commit skips devices whose certificates are unknown, and
     /// the host would only offer them again after the lease ran out.
     async fn await_cert(&self, device: &DeviceRef) {
         let (Ok(fid), Ok(session)) = (device.fid.parse(), device.session_id.parse()) else {
             return;
         };
         for _ in 0..40 {
+            // Its certificates, and its actor's approval statements (§4.2.7).
             if !matches!(
                 self.resolver.session_certs(&fid, &session),
+                harmony_e2ee::Lookup::Pending
+            ) && !matches!(
+                self.resolver.approvals(&fid, &session),
                 harmony_e2ee::Lookup::Pending
             ) {
                 return;

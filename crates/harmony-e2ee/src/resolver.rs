@@ -46,6 +46,16 @@ impl SessionCerts {
 pub trait CertResolver {
     /// The certificates of `(fid, session_id)`.
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts>;
+
+    /// The device approval statements of `fid` (§4.2.7), from the actor's provider. Asked
+    /// when `session_id` must be approved; an implementation that caches fetches again when
+    /// its copy does not name `session_id` and is more than a few seconds old, so that a
+    /// device approved a moment ago is seen. The engine verifies the statements itself.
+    fn approvals(
+        &self,
+        fid: &Fid,
+        session_id: &SessionId,
+    ) -> Lookup<Vec<crate::approval::ApprovalStatement>>;
 }
 
 /// The current time, injected so the engine never reads a clock itself.

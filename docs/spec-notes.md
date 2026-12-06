@@ -772,6 +772,37 @@ without chat passes any other 32-byte key. The server stores ciphertext only.
   normal initial ID-Cert flow. `GET /device` is the verification page (it says where to enter
   the code). Bots cannot approve.
 
+## harmony-chat §4.2.7 Device approval
+
+Core lets a home server issue sessions for its actors (§6.4.1) and offers no way for an actor's
+devices to say which sessions they trust. Without one, a server administrator who signs in as a
+user (a one-time login link, a session made in the database) receives that user's device sync,
+vault key and history. Harmony adds approval statements on top of core rather than changing it:
+
+- **Session forgery stays possible; approval forgery does not.** The server still issues valid
+  ID-Certs for any session, and core clients still accept them for core purposes. Only the chat
+  E2EE layer asks for an approval chain, signed by keys the server never holds (device identity
+  keys, the vault approver key derived from the vault key).
+- **Newest root wins.** A user who lost every device and the recovery code must be able to start
+  over, so a newer root replaces the old tree. Members pin roots, refuse older ones and surface
+  newer ones as a reset. A malicious server can therefore still take over an account, but not
+  silently: every device of the user and every contact sees the reset.
+- **The step-up is the identity provider's.** "Approve" and "start fresh" are core §6.6 sensitive
+  actions, which protect against someone at an unlocked device, not against the server.
+- **Sign-in labels are the server's word.** `sign_in_method` (browser, device flow, new-device
+  link, administrator link) is recorded by the server: a session made while a login link was
+  outstanding is attributed to the link (an administrator's link wins). Clients show it as
+  information only: the server can give a session it made the same labels.
+- **Binding by what the server never sees.** An approval names a key the user checked: a
+  six-digit code both devices show (commit-then-reveal nonces, so neither the server nor a
+  device can grind keys to a matching code), or a proof over the new device's key made with a
+  secret from the new-device link's fragment (no prompt). Typing a short code into a MAC would
+  not do: whoever relays the MAC could try every code offline.
+- **Email notices.** Pocket ID sends a sign-in email when SMTP is configured; Harmony sets its
+  `emailLoginNotificationMode` to `always` at bootstrap.
+- **Bots.** Bot sessions follow the same rules: a bot's first session is its root, a second
+  session needs approval by the first (or the bot's vault).
+
 ## §12 Migrations
 
 The pinned spec fixes the behaviour but names no routes (the API documentation does, and is not

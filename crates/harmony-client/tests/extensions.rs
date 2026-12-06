@@ -120,6 +120,14 @@ impl CertResolver for NoCerts {
     fn session_certs(&self, _: &Fid, _: &SessionId) -> Lookup<SessionCerts> {
         Lookup::NotFound
     }
+
+    fn approvals(
+        &self,
+        _: &Fid,
+        _: &SessionId,
+    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        Lookup::NotFound
+    }
 }
 
 async fn start(url: &str) -> ChatError {

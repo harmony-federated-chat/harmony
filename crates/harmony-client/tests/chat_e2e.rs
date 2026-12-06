@@ -19,17 +19,23 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatEvents, Event, FileStore, Message, MessageContent,
     MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
 };
+use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
+use harmony_e2ee::ApprovalStatus;
+use harmony_e2ee::approval::ApprovalStatement;
 use harmony_e2ee::signing::serial_to_uint64s;
 use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
-use harmony_server::chat::{CertLookup, ChatServices, StaticCerts, testing::StaticTokens};
+use harmony_server::chat::{
+    CertLookup, ChatSensitive, ChatServices, StaticCerts, testing::StaticTokens,
+};
 use harmony_server::gateway::{GatewayState, StaticServices};
 use harmony_server::{AppState, Config};
 
@@ -38,10 +44,20 @@ const WAIT: Duration = Duration::from_secs(30);
 
 // ---- certificates -------------------------------------------------------------
 
+/// Certificates the test registered; approval statements (§4.2.7) come from the server.
 #[derive(Default, Clone)]
-struct Directory(Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+struct Directory(
+    Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
+    Arc<std::sync::OnceLock<HttpCertResolver>>,
+);
 
 impl CertResolver for Directory {
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+        self.1
+            .get()
+            .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0
@@ -112,12 +128,34 @@ impl HomeServer {
 
 // ---- the world --------------------------------------------------------------------
 
+/// Every sensitive action passes: the SDK's step-up against an identity provider is tested
+/// elsewhere.
+struct OpenSensitive;
+
+impl ChatSensitive for OpenSensitive {
+    fn check<'a>(
+        &'a self,
+        _: &'a axum::http::HeaderMap,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), axum::response::Response>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn prompt() -> StepUpPrompt {
+    StepUpPrompt::new(|_| panic!("no step-up expected"), Duration::from_secs(5))
+}
+
 struct World {
     url: String,
     home: HomeServer,
     tokens: Arc<StaticTokens>,
     certs: Arc<StaticCerts>,
     directory: Directory,
+    /// The first device of each actor, which approves the next ones.
+    approvers: HashMap<String, ChatClient<FileStore>>,
+    /// The server's database, for labelling sessions as the home server would.
+    pool: sqlx::PgPool,
     data: tempfile::TempDir,
     _attachments: tempfile::TempDir,
 }
@@ -157,12 +195,13 @@ impl World {
             tokens.clone(),
             Arc::new(StaticServices::new([harmony_server::chat::SERVICE])),
         );
-        let state = AppState::new(config, pool).with_gateway(gateway);
+        let state = AppState::new(config, pool.clone()).with_gateway(gateway);
         let mut settings = state.config.chat.clone();
         settings.storage_dir = attachments.path().to_path_buf();
         let services = ChatServices::new(&state)
             .with_auth(tokens.clone())
             .with_certs(certs.clone())
+            .with_sensitive(Arc::new(OpenSensitive))
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         handle.install(&state.gateway);
@@ -170,12 +209,18 @@ impl World {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = Directory::default();
+        let _ = directory
+            .1
+            .set(HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url));
         Some(Self {
             url,
             home: HomeServer::new(DOMAIN),
             tokens,
             certs,
-            directory: Directory::default(),
+            directory,
+            approvers: HashMap::new(),
+            pool,
             data: tempfile::tempdir().unwrap(),
             _attachments: attachments,
         })
@@ -185,9 +230,58 @@ impl World {
         format!("u{}@{DOMAIN}", hex(12))
     }
 
-    /// A new device of `fid`: certificate, token, and a running chat client with file storage.
+    /// A new device of `fid`, approved by the actor's first device (§4.2.7).
     async fn device(&mut self, fid: &str) -> Dev {
+        let mut dev = self.unapproved_device(fid).await;
+        match self.approvers.get(fid) {
+            None => {
+                assert_eq!(
+                    dev.c().approval_status().await.unwrap(),
+                    ApprovalStatus::Approved,
+                    "the first device approves itself"
+                );
+                self.approvers.insert(fid.to_owned(), dev.c().clone());
+            }
+            Some(first) => {
+                let first = first.clone();
+                compare_codes(&first, &mut dev).await;
+                first.approve_device(&dev.session, &prompt()).await.unwrap();
+                let session = dev.session.clone();
+                dev.expect(|e| {
+                    matches!(e, Event::DeviceApproved { session_id } if *session_id == session)
+                        .then_some(())
+                })
+                .await;
+            }
+        }
+        dev
+    }
+
+    /// A new device of `fid` that no other device approved: certificate, token, and a running
+    /// chat client with file storage. The first device of an actor approves itself.
+    async fn unapproved_device(&mut self, fid: &str) -> Dev {
         let session = format!("s{}", hex(6));
+        self.unapproved_device_as(fid, session).await
+    }
+
+    /// Records how `session` signed in, as the home server's sign-in does (§4.2.7): `method`,
+    /// and the session that let it in.
+    async fn label(&self, fid: &str, session: &str, method: &str, approver: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, session_id, sign_in_method, \
+             sign_in_approver) VALUES (gen_random_uuid(), $1, 'test', $1, $2, $3, \
+             (SELECT id FROM sessions WHERE actor_fid = $1 AND session_id = $4 LIMIT 1))",
+        )
+        .bind(fid)
+        .bind(session)
+        .bind(method)
+        .bind(approver)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn unapproved_device_as(&mut self, fid: &str, session: String) -> Dev {
         let (key, cert) = self.home.issue(fid, &session);
         let token = format!("tok-{}", hex(16));
         self.tokens.insert(&token, fid, &session);
@@ -800,4 +894,244 @@ async fn public_images_become_avatars_and_community_icons() {
     );
     assert!(alice.c().upload_image(PNG, "image/jpeg").await.is_err());
     alice.stop();
+}
+
+/// Whether nothing on the channel is readable to `dev`.
+async fn reads_nothing(dev: &Dev, channel: &str) -> bool {
+    let page = dev
+        .c()
+        .list_messages(channel, &MessageQuery::default())
+        .await
+        .unwrap();
+    !page.items.is_empty()
+        && page
+            .items
+            .iter()
+            .all(|m| !matches!(m.content, MessageContent::Ready(_)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    alice.c().vault_create_recovery_code().await.unwrap();
+
+    // (a) The home server signs in as alice (an administrator's login link, a minted
+    // session): the session gets nothing to decrypt with.
+    let mut minted = w.unapproved_device(&alice_fid).await;
+    assert_eq!(
+        minted.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
+    minted
+        .expect(|e| matches!(e, Event::ApprovalNeeded).then_some(()))
+        .await;
+    let session = minted.session.clone();
+    let notice = alice
+        .expect(|e| match e {
+            Event::NewSignIn(s) if s.session_id == session => Some(s.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(!notice.approved, "{notice:?}");
+    bob.c().send_text(&general, "secret").await.unwrap();
+    alice.expect_text(&general, "secret").await;
+    // Long enough for leases, welcomes, device sync and history requests to have happened.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(reads_nothing(&minted, &general).await, "no message keys");
+    assert!(
+        !minted
+            .c()
+            .vault_status()
+            .await
+            .unwrap()
+            .this_device_holds_key,
+        "no vault key by device sync"
+    );
+
+    // (b) Alice compares the codes and approves it on her device: it joins the groups and
+    // reads.
+    let approver = alice.c().clone();
+    compare_codes(&approver, &mut minted).await;
+    alice
+        .c()
+        .approve_device(&minted.session, &prompt())
+        .await
+        .unwrap();
+    minted
+        .expect(|e| {
+            matches!(e, Event::DeviceApproved { session_id } if *session_id == session)
+                .then_some(())
+        })
+        .await;
+    assert_eq!(
+        minted.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    assert_eq!(minted.texts(&general).await, ["before", "secret"]);
+    bob.c().send_text(&general, "after").await.unwrap();
+    minted.expect_text(&general, "after").await;
+}
+
+/// Both devices show the comparison code for `new` (§4.2.7); the test is the user who checks
+/// that they match.
+async fn compare_codes(approver: &ChatClient<FileStore>, new: &mut Dev) -> String {
+    let shown = approver.start_verification(&new.session).await.unwrap();
+    let session = new.session.clone();
+    let own = new
+        .expect(|e| match e {
+            Event::VerificationCode { session_id, code } if *session_id == session => {
+                Some(code.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(shown, own, "both devices show the same code");
+    shown
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_devices_show_the_same_code_and_approving_needs_it() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let alice = w.device(&fid).await;
+    let mut two = w.unapproved_device(&fid).await;
+    assert!(
+        alice
+            .c()
+            .approve_device(&two.session, &prompt())
+            .await
+            .is_err(),
+        "no approval before the codes were compared"
+    );
+    let code = compare_codes(alice.c(), &mut two).await;
+    assert_eq!(code.len(), 6);
+    alice
+        .c()
+        .approve_device(&two.session, &prompt())
+        .await
+        .unwrap();
+    let session = two.session.clone();
+    two.expect(|e| {
+        matches!(e, Event::DeviceApproved { session_id } if *session_id == session).then_some(())
+    })
+    .await;
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+}
+
+/// The home server labels a session it made itself "signed in with your new-device link":
+/// without the link's secret, which the server never saw, nothing approves it. The device that
+/// was given the link proves it and is approved without a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_labelled_sign_in_without_the_link_secret_is_not_approved() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut alice = w.device(&fid).await;
+    w.label(&fid, &alice.session, "browser", None).await;
+    let secret = alice.c().new_device_link_secret();
+
+    let forged_session = format!("s{}", hex(6));
+    w.label(
+        &fid,
+        &forged_session,
+        "new_device_link",
+        Some(&alice.session),
+    )
+    .await;
+    let forged = w.unapproved_device_as(&fid, forged_session.clone()).await;
+    let notice = alice
+        .expect(|e| match e {
+            Event::NewSignIn(s) if s.session_id == forged_session => Some(s.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(notice.sign_in_method, "new_device_link");
+    assert_eq!(
+        notice.approver_session.as_deref(),
+        Some(alice.session.as_str())
+    );
+    // A proof made with another secret does not count either.
+    forged
+        .c()
+        .request_approval(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        forged.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting,
+        "labels alone approve nothing"
+    );
+
+    let real_session = format!("s{}", hex(6));
+    w.label(&fid, &real_session, "new_device_link", Some(&alice.session))
+        .await;
+    let mut real = w.unapproved_device_as(&fid, real_session.clone()).await;
+    real.c().request_approval(Some(&secret)).await.unwrap();
+    real.expect(|e| {
+        matches!(e, Event::DeviceApproved { session_id } if *session_id == real_session)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        real.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    assert_eq!(
+        forged.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (fid, bob_fid) = (w.actor(), w.actor());
+    let mut one = w.device(&fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&one).await;
+    join(&one, &community_id, &bob).await;
+    one.c().send_text(&general, "first").await.unwrap();
+    bob.expect_text(&general, "first").await;
+    let code = one.c().vault_create_recovery_code().await.unwrap();
+    one.c().vault_upload().await.unwrap();
+    one.stop();
+
+    // (c) The only device is gone; a new one approves itself with the recovery code.
+    let mut two = w.unapproved_device(&fid).await;
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
+    assert!(
+        two.c()
+            .approve_with_recovery_code("AAAAA-AAAAA-AAAAA-AAAAA-AAAAA")
+            .await
+            .is_err(),
+        "a wrong code approves nothing"
+    );
+    two.c().approve_with_recovery_code(&code).await.unwrap();
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    bob.c().send_text(&general, "welcome back").await.unwrap();
+    two.expect_text(&general, "welcome back").await;
 }

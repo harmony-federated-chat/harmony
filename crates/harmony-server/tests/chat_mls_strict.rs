@@ -97,7 +97,23 @@ impl Pki {
 }
 
 impl Member {
+    /// The device's root approval statement (§4.2.7): each test actor has one device.
+    fn root(&self) -> harmony_e2ee::approval::ApprovalStatement {
+        self.engine.approval_root("first_device").unwrap()
+    }
+
     async fn upload(&mut self, w: &World, count: usize) -> (StatusCode, Value) {
+        let (status, body) = w
+            .post(
+                &self.user,
+                "/me/approvals",
+                json!({ "statements": [self.root()] }),
+            )
+            .await;
+        assert!(
+            status == StatusCode::OK || status == StatusCode::CONFLICT,
+            "{body}"
+        );
         let up = self.engine.key_package_batch(count, true).unwrap();
         w.post(
             &self.user,
@@ -364,12 +380,17 @@ async fn commits_are_read_by_the_host_and_forgeries_are_refused() {
 }
 
 /// The certificates the engine's own checks need, taken from what the test registered.
-struct Directory(std::collections::HashMap<(String, String), SessionCerts>);
+struct Directory(
+    std::collections::HashMap<(String, String), SessionCerts>,
+    std::collections::HashMap<String, Vec<harmony_e2ee::approval::ApprovalStatement>>,
+);
 
 impl Directory {
     fn of(pki: &Pki, a: &Member, b: &Member) -> Self {
         let mut map = std::collections::HashMap::new();
+        let mut roots = std::collections::HashMap::new();
         for m in [a, b] {
+            roots.insert(m.user.fid.clone(), vec![m.root()]);
             map.insert(
                 (m.user.fid.clone(), m.user.session.clone()),
                 SessionCerts {
@@ -379,11 +400,22 @@ impl Directory {
                 },
             );
         }
-        Self(map)
+        Self(map, roots)
     }
 }
 
 impl CertResolver for Directory {
+    fn approvals(
+        &self,
+        fid: &Fid,
+        _: &SessionId,
+    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        self.1
+            .get(&fid.to_string())
+            .cloned()
+            .map_or(Lookup::NotFound, Lookup::Found)
+    }
+
     fn session_certs(&self, fid: &Fid, session: &SessionId) -> Lookup<SessionCerts> {
         self.0
             .get(&(fid.to_string(), session.to_string()))

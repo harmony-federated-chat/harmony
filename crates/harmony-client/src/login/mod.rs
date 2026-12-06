@@ -40,8 +40,8 @@ mod stepup;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use account::{
-    AccessLink, AccountClient, AccountUser, Me, Passkey, ServerSettings, SignupLink, UserDetail,
-    UserList,
+    AccessLink, AccountClient, AccountUser, AdminLoginLink, Me, Passkey, ServerSettings,
+    SignupLink, UserDetail, UserList,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};

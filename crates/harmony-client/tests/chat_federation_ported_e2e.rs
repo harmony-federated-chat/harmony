@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use fed_support::{Actor, Mesh, Node};
+use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatEvents, Event, NewInvite, StaticTokenSource,
 };
@@ -29,10 +30,38 @@ use harmony_server::repo::ServiceRepo;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Certificates the test registered; approval statements (harmony-chat §4.2.7) come from the
+/// chat servers.
 #[derive(Default, Clone)]
-struct Directory(Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+struct Directory(
+    Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
+    Arc<std::sync::OnceLock<HttpCertResolver>>,
+);
+
+impl Directory {
+    /// Fetches approvals from the chat servers at `urls` (by host).
+    fn new(urls: &HashMap<String, String>) -> Self {
+        let dir = Self::default();
+        let resolver = HttpCertResolver::new(reqwest::Client::new());
+        for (host, url) in urls {
+            resolver.set_server(host, url);
+        }
+        let _ = dir.1.set(resolver);
+        dir
+    }
+}
 
 impl CertResolver for Directory {
+    fn approvals(
+        &self,
+        fid: &Fid,
+        session_id: &SessionId,
+    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        self.1
+            .get()
+            .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0
@@ -125,7 +154,7 @@ async fn pair() -> Option<(Pair, Directory, HashMap<String, String>, Actor)> {
     assert_eq!(alice.fid.to_string(), "alice@a.test:8443");
     register_chat(&alice, &urls[A], &a).await;
     register_chat(&bob, &urls[B], &b).await;
-    let directory = Directory::default();
+    let directory = Directory::new(&urls);
     for (node, actor) in [(&a, &alice), (&b, &bob)] {
         directory.0.write().unwrap().insert(
             (actor.fid.to_string(), actor.session_id.to_string()),

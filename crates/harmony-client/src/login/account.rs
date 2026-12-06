@@ -57,6 +57,26 @@ pub struct AccessLink {
     pub expires_at: u64,
 }
 
+/// A login link a server administrator made for the caller (`GET /me/login-links`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AdminLoginLink {
+    /// `admin`.
+    pub kind: String,
+    /// The administrator's FID.
+    pub created_by: String,
+    /// UNIX seconds.
+    pub created_at: u64,
+    /// UNIX seconds.
+    pub expires_at: u64,
+    /// The session record that signed in while it was outstanding, if any.
+    pub session_record: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AdminLoginLinks {
+    items: Vec<AdminLoginLink>,
+}
+
 /// One page of users.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct UserList {
@@ -245,6 +265,17 @@ impl AccountClient {
             Some(json!({ "minutes": minutes })),
         )
         .await
+    }
+
+    /// The login links administrators made for the caller in the last 30 days, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server refuses or is unreachable.
+    pub async fn admin_login_links(&self) -> Result<Vec<AdminLoginLink>, LoginError> {
+        self.plain::<AdminLoginLinks>(Method::GET, "/me/login-links", None)
+            .await
+            .map(|l| l.items)
     }
 
     /// Cancels a link of [`Self::login_link`] by using its token up. Fine for one that is already

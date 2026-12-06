@@ -182,12 +182,27 @@ impl Api {
         path: &str,
         prompt: &StepUpPrompt,
     ) -> ChatResult<Value> {
+        self.sensitive_with(method, path, None, prompt).await
+    }
+
+    /// [`Api::sensitive`] with a JSON body.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn sensitive_with(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<&Value>,
+        prompt: &StepUpPrompt,
+    ) -> ChatResult<Value> {
         let hsat = Hsat::new(self.tokens.token().await?);
         let (status, body) = run_sensitive(&self.http, &self.server, &hsat, prompt, |proof| {
             let mut request = self
                 .http
                 .request(method.clone(), format!("{}{path}", self.base))
                 .bearer_auth(hsat.expose());
+            if let Some(json) = json {
+                request = request.json(json);
+            }
             if let Some(proof) = proof {
                 request = request.header(SENSITIVE_SOLUTION_HEADER, proof);
             }

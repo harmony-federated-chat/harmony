@@ -31,6 +31,8 @@ pub struct Approval<'a> {
     pub sub: &'a str,
     /// The scopes of the approving session.
     pub scopes: &'a str,
+    /// The approving session record: the new session counts as signed in by it.
+    pub approver: Uuid,
 }
 
 /// What a poll finds.
@@ -164,8 +166,8 @@ impl DeviceRepo {
         let Some(hint) = hint else { return Ok(None) };
         let session = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, oidc_scopes, client_hint) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, oidc_scopes, client_hint, \
+             sign_in_method, sign_in_approver) VALUES ($1, $2, $3, $4, $5, $6, 'device_flow', $7)",
         )
         .bind(session)
         .bind(approval.fid)
@@ -173,6 +175,7 @@ impl DeviceRepo {
         .bind(approval.sub)
         .bind(approval.scopes)
         .bind(hint)
+        .bind(approval.approver)
         .execute(&mut *tx)
         .await?;
         sqlx::query(

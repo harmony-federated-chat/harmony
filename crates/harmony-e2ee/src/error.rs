@@ -40,6 +40,9 @@ pub enum E2eeError {
     /// A limit of §7 would be exceeded.
     #[error("limit exceeded: {0}")]
     Limit(String),
+    /// The device has no valid approval chain (§4.2.7).
+    #[error("device not approved: {0}")]
+    NotApproved(String),
     /// The vault is missing or locked.
     #[error("vault unavailable")]
     VaultUnavailable,

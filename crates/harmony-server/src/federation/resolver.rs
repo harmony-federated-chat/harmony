@@ -164,6 +164,17 @@ impl Peers for Tracked {
             result
         })
     }
+
+    fn device_approvals<'a>(
+        &'a self,
+        fid: &'a Fid,
+    ) -> BoxFuture<'a, Result<serde_json::Value, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.device_approvals(fid).await;
+            self.note(&fid.host(), &result);
+            result
+        })
+    }
 }
 
 /// What a point-in-time request (§9.7.2) returned: the cache validity information with the
@@ -296,7 +307,8 @@ impl CertResolver {
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = peers;
     }
 
-    fn peers(&self) -> Arc<dyn Peers> {
+    /// How other servers are reached.
+    pub(crate) fn peers(&self) -> Arc<dyn Peers> {
         Arc::new(Tracked {
             inner: Arc::clone(&self.peers.read().unwrap_or_else(PoisonError::into_inner)),
             reach: self.reach(),

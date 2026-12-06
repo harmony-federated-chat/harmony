@@ -213,6 +213,23 @@ impl HarmonyCredential {
         now_ms: u64,
         allow_revoked: bool,
     ) -> Result<DeviceId, E2eeError> {
+        self.validate_key(leaf_signature_key, resolver, now_ms, allow_revoked)
+            .map(|(device, _)| device)
+    }
+
+    /// Like [`HarmonyCredential::validate_with`], and also returns the session's identity key,
+    /// the key a device approval (§4.2.7) must name.
+    ///
+    /// # Errors
+    ///
+    /// As for [`HarmonyCredential::validate`].
+    pub fn validate_key(
+        &self,
+        leaf_signature_key: &[u8],
+        resolver: &dyn CertResolver,
+        now_ms: u64,
+        allow_revoked: bool,
+    ) -> Result<(DeviceId, harmony_core::keys::VerifyingKey), E2eeError> {
         let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
         let device = self.device()?;
         // Rule 4: the credential names the leaf's key.
@@ -253,6 +270,6 @@ impl HarmonyCredential {
         if certs.revoked_at.is_some() && !allow_revoked {
             return Err(invalid("session revoked"));
         }
-        Ok(device)
+        Ok((device, cert.public_key().clone()))
     }
 }

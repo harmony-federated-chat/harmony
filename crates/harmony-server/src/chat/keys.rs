@@ -122,7 +122,9 @@ async fn upload(
         .await?;
     }
     tx.commit().await?;
-    ensure_personal_group(&state, &caller).await?;
+    if device_approved(&state, &caller).await? {
+        ensure_personal_group(&state, &caller).await?;
+    }
     scope::reconcile_actor(&state, &caller.fid).await?;
     Ok(Json(
         json!({ "count": unused(&state, &caller.fid, &caller.session).await? }),
@@ -179,6 +181,21 @@ async fn check_key_packages(
             super::error::ChatCode::InvalidCommit => bad(e.message().to_owned()),
             _ => e,
         })
+}
+
+/// Whether the caller's device may receive key material (approved, or approval not enforced).
+async fn device_approved(state: &ChatState, caller: &Caller) -> ChatResult<bool> {
+    if !state.approvals_enforced() {
+        return Ok(true);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2")
+            .bind(&caller.fid)
+            .bind(&caller.session)
+            .fetch_optional(state.pool())
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// Asks the first device of an actor to create the personal group (spec §4.3.7).
@@ -263,10 +280,12 @@ async fn claim(
     )?;
     let devices: Vec<String> = sqlx::query_scalar(
         "SELECT d.session_id FROM chat_devices d WHERE d.fid = $1 AND NOT d.retired \
+         AND (d.approved OR NOT $2) \
          AND EXISTS (SELECT 1 FROM chat_key_packages k WHERE k.fid = d.fid AND k.session_id = d.session_id) \
          ORDER BY d.session_id",
     )
     .bind(&target)
+    .bind(state.approvals_enforced())
     .fetch_all(state.pool())
     .await?;
     let wanted: Option<BTreeSet<&String>> = body.session_ids.as_ref().map(|s| s.iter().collect());
@@ -324,15 +343,35 @@ async fn devices(
     if !fid.ends_with(&format!("@{}", state.config().domain)) {
         return Err(ChatError::not_found());
     }
-    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT session_id, client_hint, keeper FROM chat_devices WHERE fid = $1 AND NOT retired ORDER BY session_id",
+    let rows: Vec<(String, Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT d.session_id, COALESCE(d.client_hint, \
+           (SELECT s.client_hint FROM sessions s WHERE s.actor_fid = d.fid AND s.session_id = d.session_id \
+            ORDER BY s.issued_at DESC LIMIT 1)), d.keeper, d.approved \
+         FROM chat_devices d WHERE d.fid = $1 AND NOT d.retired ORDER BY d.session_id",
     )
     .bind(&fid)
     .fetch_all(state.pool())
     .await?;
-    Ok(Json(json!({
-        "items": rows.iter().map(|(s, h, k)| json!({ "session_id": s, "client_hint": h, "keeper": k })).collect::<Vec<_>>(),
-    })))
+    let mut items = Vec::with_capacity(rows.len());
+    for (s, h, k, a) in &rows {
+        let mut item = json!({ "session_id": s, "client_hint": h, "keeper": k, "approved": a });
+        // A device waiting for approval: how and when it signed in, and what it offers for
+        // the comparison code (spec §4.2.7).
+        if !a {
+            let more = super::approvals::device_add_event(&state, &fid, s).await?;
+            for field in [
+                "sign_in_method",
+                "signed_in_at",
+                "approver_session",
+                "commitment",
+                "link_proof",
+            ] {
+                item[field] = more[field].clone();
+            }
+        }
+        items.push(item);
+    }
+    Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Deserialize)]
