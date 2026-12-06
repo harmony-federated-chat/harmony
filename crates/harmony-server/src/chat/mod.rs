@@ -37,6 +37,7 @@ mod dms;
 pub mod envelope;
 mod error;
 mod events;
+mod expressions;
 mod handle;
 mod ids;
 mod invites;
@@ -50,6 +51,7 @@ pub(crate) use mls::COMMIT_BODY_LIMIT;
 mod model;
 mod moderation;
 pub mod perms;
+mod pins;
 mod presence;
 mod profile;
 mod readstate;
@@ -218,6 +220,17 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/vault/records"),
     ("GET", "/vault/records"),
     ("DELETE", "/vault"),
+    ("GET", "/communities/{id}/emoji"),
+    ("POST", "/communities/{id}/emoji"),
+    ("PATCH", "/communities/{id}/emoji/{eid}"),
+    ("DELETE", "/communities/{id}/emoji/{eid}"),
+    ("GET", "/communities/{id}/stickers"),
+    ("POST", "/communities/{id}/stickers"),
+    ("PATCH", "/communities/{id}/stickers/{sid}"),
+    ("DELETE", "/communities/{id}/stickers/{sid}"),
+    ("GET", "/channels/{cid}/pins"),
+    ("PUT", "/channels/{cid}/pins/{mid}"),
+    ("DELETE", "/channels/{cid}/pins/{mid}"),
 ];
 
 fn routes() -> Router<ChatState> {
@@ -243,6 +256,8 @@ fn routes() -> Router<ChatState> {
         .merge(reports::routes())
         .merge(audit::routes())
         .merge(moderation::routes())
+        .merge(expressions::routes())
+        .merge(pins::routes())
 }
 
 /// The extension and the handle the gateway glue needs.

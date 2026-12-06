@@ -1541,3 +1541,157 @@ async fn roles_are_repositioned() {
     );
     alice.stop();
 }
+
+// ---- custom emoji, stickers and pins (chat spec v0.2 §2.16, §2.17) -----------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emoji_stickers_and_pins_work_end_to_end() {
+    use harmony_client::chat::ChatErrorCode;
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (id, general) = community(&alice).await;
+    join(&alice, &id, &bob).await;
+
+    // Only people with MANAGE_EXPRESSIONS add emoji; the owner does, and everyone hears of it.
+    let err = bob
+        .c()
+        .create_emoji(&id, "party", PNG, "image/png")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+    let emoji = alice
+        .c()
+        .create_emoji(&id, "party", PNG, "image/png")
+        .await
+        .unwrap();
+    assert_eq!(emoji.token(), format!("<:party:{}>", emoji.id));
+    let wanted = emoji.id.clone();
+    bob.expect(move |e| matches!(e, Event::EmojiCreated(m) if m.id == wanted).then_some(()))
+        .await;
+    assert_eq!(bob.c().list_emoji(&id).await.unwrap(), vec![emoji.clone()]);
+    // The image is public, and comes from the community's host.
+    let bytes = bob.c().download_image_for(&id, &emoji.id).await.unwrap();
+    assert_eq!(&bytes[8..12], b"WEBP");
+
+    // Text with the emoji, and a reaction with it, travel encrypted.
+    let text = format!("hello {} world", emoji.token());
+    let sent = alice.c().send_text(&general, &text).await.unwrap();
+    bob.expect_text(&general, &text).await;
+    let token = emoji.token();
+    bob.c()
+        .add_reaction(&general, &sent.id, &token)
+        .await
+        .unwrap();
+    let t = token.clone();
+    alice
+        .expect(move |e| match e {
+            Event::ReactionAdded { emoji: Some(x), .. } if *x == t => Some(()),
+            _ => None,
+        })
+        .await;
+    let page = alice
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    let reactions = &page
+        .items
+        .iter()
+        .find(|m| m.id == sent.id)
+        .unwrap()
+        .reactions;
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].emoji.as_deref(), Some(token.as_str()));
+
+    // Renaming keeps the reactions together: the tag counts the id only.
+    let renamed = alice
+        .c()
+        .rename_emoji(&id, &emoji.id, "party_two")
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "party_two");
+    bob.c()
+        .remove_reaction(&general, &sent.id, &renamed.token())
+        .await
+        .unwrap();
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(
+        page.items
+            .iter()
+            .find(|m| m.id == sent.id)
+            .unwrap()
+            .reactions
+            .is_empty()
+    );
+
+    // A sticker is a message with the sticker's id and no text.
+    let sticker = alice
+        .c()
+        .create_sticker(&id, "wave", Some("A friendly wave"), PNG, "image/png")
+        .await
+        .unwrap();
+    assert_eq!(sticker.description.as_deref(), Some("A friendly wave"));
+    let st = alice
+        .c()
+        .send_message(
+            &general,
+            &MessageDraft {
+                sticker: Some(sticker.id.clone()),
+                ..MessageDraft::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sid = st.id.clone();
+    let got = bob
+        .expect(move |e| match e {
+            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.id == sid => Some(m.clone()),
+            _ => None,
+        })
+        .await;
+    let MessageContent::Ready(body) = &got.content else {
+        panic!("not readable: {:?}", got.content);
+    };
+    assert_eq!(body.sticker.as_deref(), Some(sticker.id.as_str()));
+    assert_eq!(body.text, "");
+
+    // Pins: PIN_MESSAGES is needed; then everyone sees them, live and in the list.
+    let err = bob.c().pin_message(&general, &sent.id).await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+    let pin = alice.c().pin_message(&general, &sent.id).await.unwrap();
+    assert_eq!(pin.pinned_by, alice_fid);
+    let mid = sent.id.clone();
+    bob.expect(move |e| matches!(e, Event::PinAdded(p) if p.message_id == mid).then_some(()))
+        .await;
+    let pins = bob.c().list_pins(&general).await.unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].pinned_by, alice_fid);
+    assert_eq!(pins[0].message.text(), Some(text.as_str()));
+    alice.c().unpin_message(&general, &sent.id).await.unwrap();
+    let mid = sent.id.clone();
+    bob.expect(move |e| {
+        matches!(e, Event::PinRemoved { message_id, .. } if *message_id == mid).then_some(())
+    })
+    .await;
+    assert!(bob.c().list_pins(&general).await.unwrap().is_empty());
+
+    // Deleting an emoji and a sticker removes their images.
+    alice.c().delete_emoji(&id, &emoji.id).await.unwrap();
+    alice.c().delete_sticker(&id, &sticker.id).await.unwrap();
+    let wanted = emoji.id.clone();
+    bob.expect(move |e| matches!(e, Event::EmojiDeleted { id, .. } if *id == wanted).then_some(()))
+        .await;
+    assert!(bob.c().download_image_for(&id, &emoji.id).await.is_err());
+    assert!(bob.c().list_emoji(&id).await.unwrap().is_empty());
+    assert!(bob.c().list_stickers(&id).await.unwrap().is_empty());
+    alice.stop();
+    bob.stop();
+}

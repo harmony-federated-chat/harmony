@@ -36,6 +36,8 @@ pub struct MessageDraft {
     pub mentions: Mentions,
     /// Send without notifying mentioned members.
     pub silent: bool,
+    /// A sticker of the community to send (§2.16); the message is shown as the sticker.
+    pub sticker: Option<String>,
 }
 
 impl MessageDraft {
@@ -77,6 +79,8 @@ pub struct MessageBody {
     pub silent: bool,
     /// How the signatures were judged.
     pub verification: Verification,
+    /// The sticker this message is (§2.16), by id.
+    pub sticker: Option<String>,
 }
 
 /// The state of a message on this device.
@@ -181,6 +185,7 @@ pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody
         mentions: serde_json::from_value(body["mentions"].clone()).unwrap_or_default(),
         silent: body["silent"].as_bool().unwrap_or(false),
         verification,
+        sticker: body["sticker"].as_str().map(str::to_owned),
     }
 }
 
@@ -198,6 +203,20 @@ pub(crate) fn content_from(decrypted: &Decrypted) -> MessageContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sticker_is_part_of_the_body() {
+        let body = body_from(
+            &serde_json::json!({ "text": "", "sticker": "01JE9B10" }),
+            Verification::CurrentVerified,
+        );
+        assert_eq!(body.sticker.as_deref(), Some("01JE9B10"));
+        let plain = body_from(
+            &serde_json::json!({ "text": "x", "sticker": null }),
+            Verification::CurrentVerified,
+        );
+        assert_eq!(plain.sticker, None);
+    }
 
     #[test]
     fn bodies_parse_with_defaults() {

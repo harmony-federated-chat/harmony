@@ -530,6 +530,11 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// fit 1024 px and encodes it as lossless WebP. Nothing of the original container survives, so
 /// EXIF, GPS and text chunks are gone, and anything that does not decode is rejected.
 fn reencode(bytes: &[u8]) -> ChatResult<Vec<u8>> {
+    reencode_to(bytes, MAX_IMAGE_SIDE)
+}
+
+/// [`reencode`] to fit `max_side` pixels instead of the public image limit.
+pub(crate) fn reencode_to(bytes: &[u8], max_side: u32) -> ChatResult<Vec<u8>> {
     use image::{ImageDecoder, ImageEncoder, codecs::webp::WebPEncoder};
     let bad = |why: &str| ChatError::validation("body", why.to_owned());
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -549,12 +554,8 @@ fn reencode(bytes: &[u8]) -> ChatResult<Vec<u8>> {
     if let Some(orientation) = orientation {
         img.apply_orientation(orientation);
     }
-    if img.width() > MAX_IMAGE_SIDE || img.height() > MAX_IMAGE_SIDE {
-        img = img.resize(
-            MAX_IMAGE_SIDE,
-            MAX_IMAGE_SIDE,
-            image::imageops::FilterType::Lanczos3,
-        );
+    if img.width() > max_side || img.height() > max_side {
+        img = img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3);
     }
     let mut out = Vec::new();
     let encoded = if img.color().has_alpha() {
@@ -579,7 +580,7 @@ fn reencode(bytes: &[u8]) -> ChatResult<Vec<u8>> {
 }
 
 /// The content type of an image, judged by magic bytes (spec §5.12).
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {

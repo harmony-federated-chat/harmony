@@ -1371,6 +1371,10 @@ impl<S: ClientStorage> ChatClient<S> {
             "attachments": draft.attachments, "embeds": [], "silent": draft.silent,
             "mentions": draft.mentions,
         });
+        let mut body = body;
+        if let Some(sticker) = &draft.sticker {
+            body["sticker"] = json!(sticker);
+        }
         let hints = (!draft.silent).then(|| MentionHints {
             users: draft.mentions.users.clone(),
             roles: draft.mentions.roles.clone(),
@@ -1540,12 +1544,11 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
-        let tag = host.engine.lock().await.reaction_tag(
-            &target,
-            &Emoji {
-                unicode: emoji.to_owned(),
-            },
-        )?;
+        let tag = host
+            .engine
+            .lock()
+            .await
+            .reaction_tag(&target, &Emoji::parse(emoji))?;
         host.api
             .call(
                 Method::DELETE,
