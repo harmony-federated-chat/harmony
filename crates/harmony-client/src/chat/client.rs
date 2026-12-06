@@ -1039,12 +1039,42 @@ impl<S: ClientStorage> ChatClient<S> {
     // ---- DMs -------------------------------------------------------------------
 
     /// Starts a DM (one recipient) or group DM (several). Returns the existing DM if there is
-    /// one.
+    /// one. Everyone who is not in it yet gets a message request (§3.3.1) from this actor
+    /// through their provider.
     ///
     /// # Errors
     ///
     /// On any API error.
     pub async fn create_dm(&self, recipients: &[&str], name: Option<&str>) -> ChatResult<Channel> {
+        self.create_dm_with(recipients, name, None).await
+    }
+
+    /// Like [`ChatClient::create_dm`], with a first message sealed into the requests (§4.3.8)
+    /// and sent into the DM.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn create_dm_with(
+        &self,
+        recipients: &[&str],
+        name: Option<&str>,
+        first: Option<&str>,
+    ) -> ChatResult<Channel> {
+        let c = self.create_dm_raw(recipients, name).await?;
+        self.announce_first(&c, first).await?;
+        if let Some(text) = first {
+            self.send_text(&c.id, text).await?;
+        }
+        Ok(c)
+    }
+
+    /// `POST /dms` without telling the recipients' providers.
+    pub(crate) async fn create_dm_raw(
+        &self,
+        recipients: &[&str],
+        name: Option<&str>,
+    ) -> ChatResult<Channel> {
         let mut body = json!({ "recipients": recipients });
         if let Some(n) = name {
             body["name"] = json!(n);
@@ -1083,14 +1113,22 @@ impl<S: ClientStorage> ChatClient<S> {
     /// On any API error.
     pub async fn add_dm_recipient(&self, channel_id: &str, fid: &str) -> ChatResult<Channel> {
         let host = self.on(channel_id);
-        host.api
+        let channel: Channel = host
+            .api
             .typed(
                 Method::PUT,
                 &format!("/dms/{channel_id}/recipients/{fid}"),
                 &[],
                 None,
             )
-            .await
+            .await?;
+        // Adding someone is a request for them (§3.3.1).
+        if channel.pending_recipients.iter().any(|f| f == fid) {
+            let mut only_them = channel.clone();
+            only_them.pending_recipients = vec![fid.to_owned()];
+            self.announce_pending(&only_them).await?;
+        }
+        Ok(channel)
     }
 
     /// Removes a participant from a group DM, or leaves it (own FID).

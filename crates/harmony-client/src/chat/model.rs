@@ -121,6 +121,12 @@ pub struct Channel {
     /// Creation time (ms).
     #[serde(default)]
     pub created_at: u64,
+    /// DMs: the actor has not accepted this DM yet, it is a message request (§3.3.1).
+    #[serde(default)]
+    pub request: bool,
+    /// DMs: the participants who have not accepted yet (§3.3.1).
+    #[serde(default)]
+    pub pending_recipients: Vec<String>,
 }
 
 /// A member (§2.6).

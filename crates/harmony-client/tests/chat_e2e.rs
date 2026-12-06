@@ -633,15 +633,34 @@ async fn direct_messages_between_two_actors() {
     let (alice_fid, carol_fid) = (w.actor(), w.actor());
     let mut alice = w.device(&alice_fid).await;
     let mut carol = w.device(&carol_fid).await;
-    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
-    carol
-        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
+    // A DM from someone new is a request (spec §3.3.1): carol sees it with the sealed first
+    // message, and her devices join the DM only when she accepts.
+    let dm = alice
+        .c()
+        .create_dm_with(&[&carol_fid], None, Some("hello carol"))
+        .await
+        .unwrap();
+    let request = carol
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
+        })
         .await;
+    assert_eq!(request.from, alice_fid);
+    let first = request.message.expect("sealed first message");
+    assert_eq!(first.text, "hello carol");
+    assert!(first.signature_checked);
+    assert!(carol.c().all_dms().await.unwrap().is_empty(), "not in the DM list yet");
+    assert_eq!(carol.c().list_dm_requests().await.unwrap().len(), 1);
+    let accepted = carol.c().accept_dm_request(&request.id).await.unwrap();
+    assert!(!accepted.is_request());
+    assert!(carol.c().list_dm_requests().await.unwrap().is_empty());
+    assert_eq!(carol.texts(&dm.id).await, ["hello carol"]);
     alice.c().send_text(&dm.id, "psst").await.unwrap();
     carol.expect_text(&dm.id, "psst").await;
     carol.c().send_text(&dm.id, "yes?").await.unwrap();
     alice.expect_text(&dm.id, "yes?").await;
-    assert_eq!(carol.texts(&dm.id).await, ["psst", "yes?"]);
+    assert_eq!(carol.texts(&dm.id).await, ["hello carol", "psst", "yes?"]);
     assert_eq!(alice.c().list_dms(Some(&carol_fid)).await.unwrap().len(), 1);
     alice.stop();
     carol.stop();
@@ -1146,4 +1165,50 @@ async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
     );
     bob.c().send_text(&general, "welcome back").await.unwrap();
     two.expect_text(&general, "welcome back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_and_blocked_requests_stay_quiet_and_settings_skip_the_list() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, eve_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut eve = w.device(&eve_fid).await;
+    let dm = alice
+        .c()
+        .create_dm_with(&[&bob_fid], None, Some("hi"))
+        .await
+        .unwrap();
+    let request = bob
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    bob.c().ignore_dm_request(&request.id, true).await.unwrap();
+    let listed = bob.c().list_dm_requests().await.unwrap();
+    assert!(listed[0].ignored);
+    // Alice is only told the DM waits.
+    let mine = alice.c().list_dms(None).await.unwrap();
+    assert!(mine[0].is_request());
+    // Bob lets everyone through: a new sender skips the list.
+    bob.c().set_dm_from("anyone").await.unwrap();
+    let dm2 = eve.c()
+        .create_dm_with(&[&bob_fid], None, Some("yo"))
+        .await
+        .unwrap();
+    bob.expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm2.id).then_some(()))
+        .await;
+    assert_eq!(bob.c().all_dms().await.unwrap().len(), 1);
+    // Blocking removes the request and reports it.
+    bob.c()
+        .block_dm_request(&request.id, Some("spam"))
+        .await
+        .unwrap();
+    assert!(bob.c().list_dm_requests().await.unwrap().is_empty());
+    alice.stop();
+    bob.stop();
+    eve.stop();
 }

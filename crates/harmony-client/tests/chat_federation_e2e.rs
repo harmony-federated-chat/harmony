@@ -203,6 +203,23 @@ async fn expect_dm(client: &ChatClient<MemoryStore>, id: &str) {
     assert!(found.is_ok(), "the DM {id} never showed up");
 }
 
+/// Accepts the message request for `dm_id` once it arrives in the inbox of `client`.
+async fn accept_request(client: &ChatClient<MemoryStore>, dm_id: &str) {
+    let request = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(list) = client.list_dm_requests().await
+                && let Some(r) = list.into_iter().find(|r| r.channel_id == dm_id)
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the request never arrived");
+    client.accept_dm_request(&request.id).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dm_across_servers_arrives_by_inbox_and_works() {
     let Some(Pair {
@@ -218,7 +235,8 @@ async fn a_dm_across_servers_arrives_by_inbox_and_works() {
     assert_eq!(dm.host, "a.test");
     // Starting again finds the same DM.
     assert_eq!(alice_c.start_dm("bob@b.test").await.unwrap().id, dm.id);
-    // Bob learns about it through his inbox and lists it, hosted on a.test.
+    // Bob learns about it through his inbox as a request, and lists the DM once he accepts it.
+    accept_request(&bob_c, &dm.id).await;
     expect_dm(&bob_c, &dm.id).await;
     assert_eq!(bob_c.start_dm("alice@a.test").await.unwrap().id, dm.id);
     assert_eq!(bob_c.list_inbox().await.unwrap().len(), 0);
@@ -660,6 +678,7 @@ async fn a_dm_finds_the_peers_chat_provider_by_service_discovery() {
 
     let dm = alice_c.start_dm("bob@b.test").await.unwrap();
     assert_eq!(dm.kind, "dm");
+    accept_request(&bob_c, &dm.id).await;
     expect_dm(&bob_c, &dm.id).await;
 
     for (peer, why) in [
@@ -850,4 +869,71 @@ async fn members_on_another_server_refuse_an_unapproved_device() {
     for c in [&alice_c, &bob_c, &honest_c, &forced_c] {
         c.close();
     }
+}
+
+/// A request from server A to server B (spec §3.3.1): B's provider applies B's rules, the first
+/// message arrives sealed to Bob's request key, nothing is joined before accept, and after
+/// accept both read each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_across_servers_waits_for_accept_then_both_read() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    // Bob's client published its request key when it connected.
+    bob_c.ensure_request_key().await.unwrap();
+    let dm = alice_c
+        .start_dm_with("bob@b.test", Some("hello from a.test"))
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(list) = bob_c.list_dm_requests().await
+                && let Some(r) = list.into_iter().find(|r| r.channel_id == dm.id)
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the request never arrived");
+    assert_eq!(request.from, "alice@a.test");
+    assert_eq!(request.host, "a.test");
+    let first = request.message.clone().expect("sealed first message");
+    assert_eq!(first.text, "hello from a.test");
+    assert!(first.signature_checked);
+    // Not in Bob's DM list, and nothing readable on a.test for Bob yet.
+    assert!(bob_c.all_dms().await.unwrap().is_empty());
+    // Alice's side is waiting.
+    assert!(alice_c.start_dm("bob@b.test").await.unwrap().is_request());
+    // B's rules are B's: Alice's server cannot push the item past them. Bob accepts.
+    bob_c.accept_dm_request(&request.id).await.unwrap();
+    expect_dm(&bob_c, &dm.id).await;
+    // The first message was sent before Bob's devices were in the group: he gets its key as
+    // history and reads it.
+    let read = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(page) = bob_c
+                .list_messages(&dm.id, &harmony_client::chat::MessageQuery::default())
+                .await
+                && page.items.iter().any(|m| m.text() == Some("hello from a.test"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    assert!(read.is_ok(), "Bob never read the first message");
+    bob_c.send_text(&dm.id, "hi alice").await.unwrap();
+    expect_text(&mut alice_ev, "hi alice").await;
+    alice_c.send_text(&dm.id, "second").await.unwrap();
+    expect_text(&mut bob_ev, "second").await;
+    alice_c.close();
+    bob_c.close();
 }

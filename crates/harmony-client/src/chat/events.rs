@@ -96,6 +96,9 @@ pub enum Event {
     },
     /// A DM was created.
     DmCreated(Channel),
+    /// Somebody asked to message this actor (spec §3.3.1). It stays in the requests list until
+    /// accepted, ignored or blocked.
+    DmRequest(super::dm_request::DmRequest),
     /// A DM changed.
     DmUpdated(Channel),
     /// This actor was removed from a DM.
