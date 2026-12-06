@@ -29,16 +29,20 @@ make fed-up        # or: scripts/fed.sh up
 
 The first start builds the server image and creates `.fed/` (gitignored) with
 the CA (`ca.pem`, `ca-key.pem`), a certificate for each host and the generated
-secrets. It needs host port **443** for the proxy. Rootless Podman may refuse
+secrets. By default the proxy uses host port **443**. Rootless Podman may refuse
 that; either allow it once (`sudo sysctl net.ipv4.ip_unprivileged_port_start=443`)
-or pick another port with `FED_HTTPS_PORT=8443 make fed-up`. With another port,
-scripts and `curl --connect-to` work, but a browser cannot complete a login,
-because the servers' public URLs have no port.
+or pick another port with `FED_HTTPS_PORT=8443 make fed-up`. With another port the
+servers are named with it, as core §3.1 allows: `a.localhost:8443` and
+`b.localhost:8443`, FIDs like `alice@a.localhost:8443`, public URLs
+`https://a.localhost:8443`. The proxy listens on that port inside the container
+network too (next to 443), so servers, browsers and the desktop app all use the same
+address; no setting in the client is needed. See "Ported server names" in
+`docs/configuration.md`.
 
 | What | Where |
 |---|---|
-| Server A | `https://a.localhost` |
-| Server B | `https://b.localhost` |
+| Server A | `https://a.localhost` (`https://a.localhost:8443` with `FED_HTTPS_PORT=8443`) |
+| Server B | `https://b.localhost` (`https://b.localhost:8443`) |
 | Pocket ID of A / B | `http://localhost:1411` / `http://localhost:1412` (`POCKET_ID_A_PORT`, `POCKET_ID_B_PORT`) |
 | The test CA | `.fed/ca.pem` |
 | Administrator setup links | `scripts/fed.sh logs | grep 'ADMIN SETUP'` (one per server; register a passkey at each Pocket ID) |
@@ -73,7 +77,7 @@ Everything that talks to `https://a.localhost` must trust `.fed/ca.pem`.
   use them yet, so a live gateway against the test stack needs a connector that
   does (open item).
 - **curl.** `curl --cacert .fed/ca.pem https://a.localhost/readyz`
-  (or `--connect-to a.localhost:443:127.0.0.1:PORT` if the proxy is not on 443).
+  (`*.localhost` resolves to 127.0.0.1 by itself; otherwise `--connect-to a.localhost:PORT:127.0.0.1:PORT`).
 - **The servers.** `HARMONY_FEDERATION_CA_FILE` (set to `/fed/ca.pem` in the
   compose file); see `docs/configuration.md`.
 
