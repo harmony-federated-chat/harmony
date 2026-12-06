@@ -18,13 +18,14 @@ use serde_json::{Value, json};
 
 use super::{
     access::{self, ChannelAccess},
+    audit,
     auth::{Caller, ChatJson},
     envelope::{
         EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, Verified, validate, verify_outer,
     },
     error::{ChatCode, ChatError, ChatResult},
     ids::{now_ms, ulid},
-    perms, scope,
+    moderation, perms, scope,
     state::ChatState,
     util::Page,
 };
@@ -274,7 +275,7 @@ async fn edits(
 }
 
 /// Spec §5.9.2 steps 2 and 3: group, epoch, roster and the outer signature.
-async fn check_envelope(
+pub(crate) async fn check_envelope(
     state: &ChatState,
     caller: &Caller,
     access: &ChannelAccess,
@@ -535,8 +536,11 @@ async fn send(
     )
     .await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    // Timeout, slow mode and host rules (spec §5.9.2 step 4a).
+    moderation::check_send(&state, &access, &caller, &req).await?;
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
+    moderation::claim(&state, &access, &caller).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let mentioned = match &req.mention_hints {
         Some(hints) => resolve_mentions(&state, &access, &caller.fid, hints, &viewers).await?,
@@ -585,6 +589,9 @@ async fn edit(
     }
     let verified = check_envelope(&state, &caller, &access, &req, false).await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    if let Some(community) = &access.community {
+        moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
+    }
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
     let row = insert(&state, &cid, &req, &[], verified).await?;
@@ -656,6 +663,9 @@ async fn react(
         if distinct >= MAX_REACTION_TAGS {
             return Err(ChatError::limit("reactions per message"));
         }
+    }
+    if let Some(community) = &access.community {
+        moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
     }
     state
         .limiter()
@@ -816,13 +826,33 @@ async fn remove(
     State(state): State<ChatState>,
     caller: Caller,
     Path((cid, mid)): Path<(String, String)>,
+    Query(q): Query<audit::ReasonQuery>,
 ) -> ChatResult<StatusCode> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     let row = fetch_one(&state, &cid, &mid, access.history_floor()).await?;
-    if row.author != caller.fid {
+    let moderated = row.author != caller.fid;
+    if moderated {
         access.require(perms::MANAGE_MESSAGES)?;
     }
-    delete_messages(&state, &access.channel, &[mid]).await?;
+    let reason = q.checked()?;
+    delete_messages(&state, &access.channel, &[mid.clone()]).await?;
+    // Only another member's message counts as moderation; its content is never recorded.
+    if let (true, Some(community_id)) = (moderated, &access.channel.community_id) {
+        audit::record(
+            &state,
+            community_id,
+            audit::Entry {
+                actor: &caller.fid,
+                action: "message.delete",
+                target_type: "message",
+                target_id: Some(&mid),
+                channel_id: Some(&cid),
+                changes: Some(json!({ "author": row.author })),
+                reason: reason.as_deref(),
+            },
+        )
+        .await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -215,6 +215,8 @@ pub struct ChatConfig {
     /// Who may create communities on this server. An administrator can change it at runtime;
     /// that override is kept in the database and wins over this value.
     pub creation: CreationPolicy,
+    /// Days the audit log keeps its entries (spec §2.11). Default 90, at least 7.
+    pub audit_retention_days: u32,
 }
 
 /// Which of this server's own users may create communities.
@@ -322,6 +324,7 @@ impl Default for ChatConfig {
             local_communities_only: false,
             allow_invite_signups: true,
             creation: CreationPolicy::default(),
+            audit_retention_days: 90,
         }
     }
 }
@@ -889,6 +892,17 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             foreign,
             foreign_allow,
         };
+        let mut audit_retention_days = u32::try_from(self.number(
+            "HARMONY_CHAT_AUDIT_RETENTION_DAYS",
+            None,
+            u64::from(defaults.audit_retention_days),
+        ))
+        .unwrap_or(u32::MAX);
+        if audit_retention_days < 7 {
+            self.problems
+                .push("HARMONY_CHAT_AUDIT_RETENTION_DAYS must be at least 7".to_owned());
+            audit_retention_days = defaults.audit_retention_days;
+        }
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
@@ -896,6 +910,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             local_communities_only,
             allow_invite_signups,
             creation,
+            audit_retention_days,
         }
     }
 

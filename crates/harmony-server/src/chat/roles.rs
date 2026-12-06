@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     access::{self, CommunityAccess},
+    audit::{self, Diff, Entry},
     auth::{Caller, ChatJson},
     error::{ChatError, ChatResult},
     ids::ulid,
@@ -132,6 +133,19 @@ async fn create(
         .ok_or_else(ChatError::not_found)?;
     let members = access::member_fids(state.pool(), &id).await?;
     state.publish(&members, "role.create", role.json()).await;
+    audit::record(
+        &state,
+        &id,
+        Entry {
+            actor: &caller.fid,
+            action: "role.create",
+            target_type: "role",
+            target_id: Some(&role_id),
+            changes: Some(json!({ "name": role.name })),
+            ..Entry::default()
+        },
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(role.json())))
 }
 
@@ -179,6 +193,7 @@ async fn update(
     // anyone with MANAGE_ROLES except that nobody may rename it.
     check_below(&access, &role)?;
     let before = util::visibility(&state, &role.community_id).await?;
+    let old = role.clone();
     if let Some(name) = &body.name {
         if is_everyone {
             return Err(ChatError::validation("name", "@everyone cannot be renamed"));
@@ -215,6 +230,27 @@ async fn update(
     state.publish(&members, "role.update", role.json()).await;
     util::emit_visibility_diff(&state, &role.community_id, &before, &BTreeSet::new()).await?;
     scope::reconcile_community(&state, &role.community_id).await?;
+    let mut diff = Diff::default();
+    diff.field("name", old.name, role.name.clone());
+    diff.field("color", old.color, role.color);
+    diff.field("permissions", old.permissions.to_string(), role.permissions.to_string());
+    diff.field("hoist", old.hoist, role.hoist);
+    diff.field("mentionable", old.mentionable, role.mentionable);
+    if let Some(changes) = diff.into_value() {
+        audit::record(
+            &state,
+            &role.community_id,
+            Entry {
+                actor: &caller.fid,
+                action: "role.update",
+                target_type: "role",
+                target_id: Some(&rid),
+                changes: Some(changes),
+                ..Entry::default()
+            },
+        )
+        .await?;
+    }
     Ok(Json(role.json()))
 }
 
@@ -265,6 +301,19 @@ async fn delete(
     scope::refresh_community(&state, &community_id).await?;
     util::emit_visibility_diff(&state, &community_id, &before, &changed).await?;
     scope::reconcile_community(&state, &community_id).await?;
+    audit::record(
+        &state,
+        &community_id,
+        Entry {
+            actor: &caller.fid,
+            action: "role.delete",
+            target_type: "role",
+            target_id: Some(&rid),
+            changes: Some(json!({ "name": role.name })),
+            ..Entry::default()
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

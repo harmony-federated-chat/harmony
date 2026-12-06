@@ -97,7 +97,8 @@ pub const MEMBER_GROUP: &str = "GROUP BY m.fid, m.nick, m.joined_at, m.persona";
 
 /// Column list of `chat_channels` as [`ChannelRow`] reads it.
 pub const CHANNEL_COLS: &str = "id, community_id, type AS kind, name, topic, parent_id, position, \
-    overwrites, inherit_overwrites, group_id, scope_id, last_message_id, owner, icon, created_at";
+    overwrites, inherit_overwrites, group_id, scope_id, last_message_id, owner, icon, created_at, \
+    slowmode_seconds";
 
 /// `chat_channels`.
 #[derive(Clone, Debug, FromRow)]
@@ -118,6 +119,7 @@ pub struct ChannelRow {
     pub owner: Option<String>,
     pub icon: Option<String>,
     pub created_at: i64,
+    pub slowmode_seconds: i32,
 }
 
 impl ChannelRow {
@@ -131,6 +133,7 @@ impl ChannelRow {
             "inherit_overwrites": self.inherit_overwrites, "group_id": self.group_id,
             "last_message_id": self.last_message_id, "recipients": recipients,
             "owner": self.owner, "icon": self.icon, "created_at": self.created_at,
+            "slowmode_seconds": self.slowmode_seconds,
         })
     }
 

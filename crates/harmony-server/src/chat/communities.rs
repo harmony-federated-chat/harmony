@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     access::{self, CommunityAccess},
+    audit,
     auth::{Caller, ChatJson},
     error::{ChatError, ChatResult},
     ids::{now_ms, ulid},
@@ -199,6 +200,7 @@ async fn update(
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_COMMUNITY)?;
     let mut community = access.community.clone();
+    let old = access.community.clone();
     if let Some(name) = &body.name {
         community.name = util::text("name", name, 1, 100)?;
     }
@@ -242,6 +244,30 @@ async fn update(
     state
         .publish(&members, "community.update", json.clone())
         .await;
+    let mut diff = audit::Diff::default();
+    diff.field("name", old.name, community.name.clone());
+    diff.field("description", old.description, community.description.clone());
+    diff.field("icon", old.icon, community.icon.clone());
+    diff.field(
+        "federation_policy",
+        old.federation_policy.0,
+        community.federation_policy.0.clone(),
+    );
+    if let Some(changes) = diff.into_value() {
+        audit::record(
+            &state,
+            &id,
+            audit::Entry {
+                actor: &caller.fid,
+                action: "community.update",
+                target_type: "community",
+                target_id: Some(&id),
+                changes: Some(changes),
+                ..audit::Entry::default()
+            },
+        )
+        .await?;
+    }
     Ok(Json(json))
 }
 
@@ -322,12 +348,25 @@ async fn transfer(
         .execute(state.pool())
         .await?;
     let mut community = access.community;
-    community.owner = new_owner;
+    let old_owner = std::mem::replace(&mut community.owner, new_owner.clone());
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
     let members = access::member_fids(state.pool(), &id).await?;
     state
         .publish(&members, "community.update", json.clone())
         .await;
+    audit::record(
+        &state,
+        &id,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "community.transfer",
+            target_type: "community",
+            target_id: Some(&id),
+            changes: Some(json!({ "owner": { "old": old_owner, "new": new_owner } })),
+            ..audit::Entry::default()
+        },
+    )
+    .await?;
     Ok(Json(json))
 }
