@@ -335,6 +335,56 @@ async fn a_reader_on_another_server_shows_read_receipts() {
     bob_c.close();
 }
 
+/// Bob opted out on his home server before he ever used a.test: when his client opens the
+/// connection to a.test it tells that host too, so a.test does not share his reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opt_out_follows_the_user_to_a_host_used_later() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    bob_c.set_read_receipts(false).await.unwrap();
+    let view = alice_c.create_community("Quiet").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = alice_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    bob_c.focus(Some(&view.community.id));
+    let post = alice_c.send_text(&general, "hush").await.unwrap();
+    expect_text(&mut bob_ev, "hush").await;
+    bob_c.mark_read(&general, &post.id).await.unwrap();
+    // Alice reads too (shared), so a receipt she sees from Bob would have arrived by now.
+    alice_c.mark_read(&general, &post.id).await.unwrap();
+    expect_event(&mut bob_ev, |e| match e {
+        Event::ReadReceipt { fid, .. } if fid == "alice@a.test" => Some(()),
+        _ => None,
+    })
+    .await;
+    let positions = alice_c.read_positions(&general, 100).await.unwrap();
+    assert!(
+        positions.iter().all(|p| p.fid != "bob@b.test"),
+        "{positions:?}"
+    );
+    let _ = &mut alice_ev;
+    alice_c.close();
+    bob_c.close();
+}
+
 /// Both start a DM on their own host before either sees the other's inbox item: the one with
 /// the smaller id (created first) is the DM, and both clients settle on it (spec §3.3).
 #[tokio::test(flavor = "multi_thread")]

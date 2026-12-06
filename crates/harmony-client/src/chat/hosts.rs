@@ -24,6 +24,7 @@ use super::inner::{ClientStorage, Inner};
 use crate::federation::FederationClient;
 use crate::gateway::transport::BoxFuture;
 use crate::gateway::{GatewayClient, GatewayClientConfig};
+use reqwest::Method;
 
 /// The credentials for a host that is not the home server: an FSAT, renewed by a new key
 /// trial shortly before it expires.
@@ -384,7 +385,35 @@ impl<S: ClientStorage> Registry<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(domain.to_owned(), Arc::clone(&inner));
         tokio::spawn(Arc::clone(&inner).run(events));
+        self.carry_read_receipt_opt_out(&inner).await;
         Ok(inner)
+    }
+
+    /// A host that has not heard from this actor defaults to sharing read positions, so one
+    /// the user turned off at home is turned off here too (spec §2.10.1, "Per host"). Best
+    /// effort: a host that refuses just keeps its default.
+    async fn carry_read_receipt_opt_out(&self, new: &Arc<Inner<S>>) {
+        let Some(home) = self.connected(&self.home_domain) else {
+            return;
+        };
+        let Ok(prefs) = home
+            .api
+            .typed::<super::model::ReadReceiptPrefs>(Method::GET, "/me/read-receipts", &[], None)
+            .await
+        else {
+            return;
+        };
+        if !prefs.send {
+            let _ = new
+                .api
+                .call(
+                    Method::PUT,
+                    "/me/read-receipts",
+                    &[],
+                    Some(&serde_json::json!({ "send": false })),
+                )
+                .await;
+        }
     }
 }
 
