@@ -1544,10 +1544,11 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
-        let tag = host.engine.lock().await.reaction_tag(
-            &target,
-            &Emoji::parse(emoji),
-        )?;
+        let tag = host
+            .engine
+            .lock()
+            .await
+            .reaction_tag(&target, &Emoji::parse(emoji))?;
         host.api
             .call(
                 Method::DELETE,

@@ -557,26 +557,10 @@ mod tests {
     #[test]
     fn reaction_tags_equal_for_equal_emoji() {
         let ck = [9u8; 32];
-        let a = reaction_tag(
-            &ck,
-            &Emoji::Unicode("👍".into()),
-        )
-        .unwrap();
-        let b = reaction_tag(
-            &ck,
-            &Emoji::Unicode("👍".into()),
-        )
-        .unwrap();
-        let c = reaction_tag(
-            &ck,
-            &Emoji::Unicode("🎉".into()),
-        )
-        .unwrap();
-        let d = reaction_tag(
-            &[8u8; 32],
-            &Emoji::Unicode("👍".into()),
-        )
-        .unwrap();
+        let a = reaction_tag(&ck, &Emoji::Unicode("👍".into())).unwrap();
+        let b = reaction_tag(&ck, &Emoji::Unicode("👍".into())).unwrap();
+        let c = reaction_tag(&ck, &Emoji::Unicode("🎉".into())).unwrap();
+        let d = reaction_tag(&[8u8; 32], &Emoji::Unicode("👍".into())).unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
@@ -601,12 +585,23 @@ mod tests {
             serde_json::to_value(Emoji::parse("👍")).unwrap(),
             serde_json::json!({ "unicode": "👍" })
         );
-        assert_eq!(Emoji::from_body(&serde_json::json!({ "unicode": "🎉" })), Some(Emoji::parse("🎉")));
-        assert_eq!(Emoji::from_body(&serde_json::json!({ "custom": { "id": "X1", "name": "ab" } })).map(|e| e.token()), Some("<:ab:X1>".to_owned()));
+        assert_eq!(
+            Emoji::from_body(&serde_json::json!({ "unicode": "🎉" })),
+            Some(Emoji::parse("🎉"))
+        );
+        assert_eq!(
+            Emoji::from_body(&serde_json::json!({ "custom": { "id": "X1", "name": "ab" } }))
+                .map(|e| e.token()),
+            Some("<:ab:X1>".to_owned())
+        );
         assert_eq!(Emoji::from_body(&serde_json::json!({ "other": 1 })), None);
         // Things that are not tokens stay Unicode text.
         for text in ["<:x>", "<::id>", "<:name:>", "<:a:b:c>", ":party:", "plain"] {
-            assert_eq!(Emoji::parse(text), Emoji::Unicode(text.to_owned()), "{text}");
+            assert_eq!(
+                Emoji::parse(text),
+                Emoji::Unicode(text.to_owned()),
+                "{text}"
+            );
         }
     }
 

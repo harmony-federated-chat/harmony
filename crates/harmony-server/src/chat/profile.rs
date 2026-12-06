@@ -555,11 +555,7 @@ pub(crate) fn reencode_to(bytes: &[u8], max_side: u32) -> ChatResult<Vec<u8>> {
         img.apply_orientation(orientation);
     }
     if img.width() > max_side || img.height() > max_side {
-        img = img.resize(
-            max_side,
-            max_side,
-            image::imageops::FilterType::Lanczos3,
-        );
+        img = img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3);
     }
     let mut out = Vec::new();
     let encoded = if img.color().has_alpha() {

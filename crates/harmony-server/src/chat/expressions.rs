@@ -5,6 +5,8 @@
 //! (`chat_images`, under the emoji's own id), their names are plaintext. What members send with
 //! them stays inside the encrypted content, so nothing here sees a message.
 
+#![allow(clippy::too_many_arguments)]
+
 use axum::{
     Json, Router,
     body::Bytes,
@@ -127,7 +129,8 @@ impl Row {
     }
 }
 
-const COLS: &str = "id, community_id, name, description, animated, mime, size, created_by, created_at";
+const COLS: &str =
+    "id, community_id, name, description, animated, mime, size, created_by, created_at";
 
 fn select(kind: Kind) -> String {
     // Emoji have no description column.
@@ -308,13 +311,19 @@ async fn create(
     access.require(perms::MANAGE_EXPRESSIONS)?;
     let name = name(q.name.as_deref().unwrap_or_default())?;
     let description = match kind {
-        Kind::Sticker => util::optional_text("description", q.description.as_deref(), MAX_DESCRIPTION)?,
+        Kind::Sticker => {
+            util::optional_text("description", q.description.as_deref(), MAX_DESCRIPTION)?
+        }
         Kind::Emoji => None,
     };
     if body.len() > kind.max_bytes() {
         return Err(ChatError::new(
             ChatCode::PayloadTooLarge,
-            format!("{} must be at most {} KiB", kind.noun(), kind.max_bytes() / 1024),
+            format!(
+                "{} must be at most {} KiB",
+                kind.noun(),
+                kind.max_bytes() / 1024
+            ),
         ));
     }
     let declared = headers
@@ -328,8 +337,8 @@ async fn create(
             "does not match the image content",
         ));
     }
-    let side = kind.max_side();
-    let prepared = tokio::task::spawn_blocking(move || prepare(body.to_vec(), actual, side))
+    let max_side = kind.max_side();
+    let prepared = tokio::task::spawn_blocking(move || prepare(body.to_vec(), actual, max_side))
         .await
         .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))??;
 

@@ -1519,7 +1519,10 @@ async fn a_member_of_another_server_uses_emoji_stickers_and_pins() {
     })
     .await;
     // Alice's home server knows nothing of it: everything comes from the host of the community.
-    assert_eq!(alice_c.list_emoji(&community).await.unwrap(), vec![emoji.clone()]);
+    assert_eq!(
+        alice_c.list_emoji(&community).await.unwrap(),
+        vec![emoji.clone()]
+    );
     assert_eq!(alice_c.list_stickers(&community).await.unwrap().len(), 1);
     let image = alice_c
         .download_image_for(&community, &emoji.id)
@@ -1539,9 +1542,11 @@ async fn a_member_of_another_server_uses_emoji_stickers_and_pins() {
         .unwrap();
     let token = emoji.token();
     expect_event(&mut bob_ev, move |e| match e {
-        Event::ReactionAdded { emoji: Some(x), fid, .. } if *x == token && fid == "alice@a.test" => {
-            Some(())
-        }
+        Event::ReactionAdded {
+            emoji: Some(x),
+            fid,
+            ..
+        } if *x == token && fid == "alice@a.test" => Some(()),
         _ => None,
     })
     .await;
@@ -1570,7 +1575,8 @@ async fn a_member_of_another_server_uses_emoji_stickers_and_pins() {
     bob_c.pin_message(&general, &sent.id).await.unwrap();
     let mid = sent.id.clone();
     expect_event(&mut alice_ev, move |e| {
-        matches!(e, Event::PinAdded(p) if p.message_id == mid && p.pinned_by == "bob@b.test").then_some(())
+        matches!(e, Event::PinAdded(p) if p.message_id == mid && p.pinned_by == "bob@b.test")
+            .then_some(())
     })
     .await;
     let pins = alice_c.list_pins(&general).await.unwrap();

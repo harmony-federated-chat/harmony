@@ -7,12 +7,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::expressions::{CustomEmoji, PinRef, Sticker};
 use super::message::Message;
 use super::model::{
     Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Report, Role,
     Space,
 };
-use super::expressions::{CustomEmoji, PinRef, Sticker};
 use super::moderation::AuditEntry;
 
 /// Something that happened.
@@ -342,6 +342,7 @@ fn n(data: &Value, key: &str) -> u64 {
 /// Translates a dispatch that needs no decryption and no MLS handling. `None` for events the
 /// client handles itself (messages, MLS) and for malformed data.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
     Some(match name {
         "community.create" => Event::CommunityCreated(de(data)?),
@@ -495,14 +496,19 @@ mod tests {
         assert!(matches!(&e, Some(Event::EmojiCreated(m)) if m.name == "party" && m.id == "E1"));
         assert_eq!(
             translate_plain("emoji.delete", &json!({ "community_id": "C1", "id": "E1" })),
-            Some(Event::EmojiDeleted { community_id: "C1".into(), id: "E1".into() })
+            Some(Event::EmojiDeleted {
+                community_id: "C1".into(),
+                id: "E1".into()
+            })
         );
         let e = translate_plain(
             "sticker.update",
             &json!({ "id": "S1", "community_id": "C1", "name": "wave", "description": "Hi",
                      "animated": true, "mime": "image/gif", "size": 10, "created_by": "a@x.org", "created_at": 1 }),
         );
-        assert!(matches!(&e, Some(Event::StickerUpdated(s)) if s.description.as_deref() == Some("Hi") && s.animated));
+        assert!(
+            matches!(&e, Some(Event::StickerUpdated(s)) if s.description.as_deref() == Some("Hi") && s.animated)
+        );
         let e = translate_plain(
             "pin.add",
             &json!({ "channel_id": "c", "message_id": "m", "pinned_by": "a@x.org", "pinned_at": 5 }),
@@ -517,8 +523,15 @@ mod tests {
             }))
         );
         assert_eq!(
-            translate_plain("pin.remove", &json!({ "channel_id": "c", "message_id": "m", "by": "b@x.org" })),
-            Some(Event::PinRemoved { channel_id: "c".into(), message_id: "m".into(), by: "b@x.org".into() })
+            translate_plain(
+                "pin.remove",
+                &json!({ "channel_id": "c", "message_id": "m", "by": "b@x.org" })
+            ),
+            Some(Event::PinRemoved {
+                channel_id: "c".into(),
+                message_id: "m".into(),
+                by: "b@x.org".into()
+            })
         );
     }
 

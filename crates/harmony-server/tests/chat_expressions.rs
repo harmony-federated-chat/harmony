@@ -4,7 +4,13 @@
 //! Custom emoji, stickers and pins (chat spec v0.2 §2.16, §2.17, §5.16). Needs
 //! `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::too_many_lines, clippy::similar_names, clippy::doc_markdown)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::many_single_char_names,
+    clippy::assert_is_empty
+)]
 
 mod chat_support;
 
@@ -80,7 +86,10 @@ async fn upload(
             &[],
         )
         .await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn escaped(text: &str) -> String {
@@ -176,7 +185,10 @@ async fn emoji_are_made_listed_renamed_and_deleted_by_those_who_may() {
     assert_eq!(w.events.for_actor(&carol.fid, "emoji.update").len(), 1);
     // Names are unique.
     let (s, b) = emoji(&w, &bob, &c, "party_2").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
     assert_eq!(b["details"]["field"], "name");
 
     // Delete: the image goes with it.
@@ -195,10 +207,16 @@ async fn emoji_are_made_listed_renamed_and_deleted_by_those_who_may() {
 
     // The audit log names what happened.
     let (_, log) = w
-        .get(&alice, &format!("/communities/{id}/audit-log?action=emoji."))
+        .get(
+            &alice,
+            &format!("/communities/{id}/audit-log?action=emoji."),
+        )
         .await;
     let items = log["items"].as_array().unwrap();
-    let actions: Vec<&str> = items.iter().map(|i| i["action"].as_str().unwrap()).collect();
+    let actions: Vec<&str> = items
+        .iter()
+        .map(|i| i["action"].as_str().unwrap())
+        .collect();
     assert_eq!(actions, ["emoji.delete", "emoji.update", "emoji.create"]);
     assert_eq!(items[0]["actor"], bob.fid);
     assert_eq!(items[0]["target_type"], "emoji");
@@ -211,7 +229,15 @@ async fn names_images_and_sizes_are_checked() {
     let w = world!();
     let alice = w.user();
     let c = club(&w, &alice, &[]).await;
-    for bad in ["a", "Party", "has space", "dash-ed", "ü", &"x".repeat(33), ""] {
+    for bad in [
+        "a",
+        "Party",
+        "has space",
+        "dash-ed",
+        "ü",
+        &"x".repeat(33),
+        "",
+    ] {
         let (s, b) = emoji(&w, &alice, &c, bad).await;
         assert_eq!(
             (s, code(&b)),
@@ -225,10 +251,31 @@ async fn names_images_and_sizes_are_checked() {
     }
     // The declared type must match the bytes; garbage and unsupported types are refused.
     let (s, b) = upload(&w, &alice, &c, "emoji", "name=lie", "image/gif", png(8)).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
-    let (s, _) = upload(&w, &alice, &c, "emoji", "name=junk", "image/png", vec![1; 64]).await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
+    let (s, _) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=junk",
+        "image/png",
+        vec![1; 64],
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _) = upload(&w, &alice, &c, "emoji", "name=svg", "image/svg+xml", b"<svg/>".to_vec()).await;
+    let (s, _) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=svg",
+        "image/svg+xml",
+        b"<svg/>".to_vec(),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = upload(&w, &alice, &c, "emoji", "", "image/png", png(8)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "a name is required");
@@ -236,7 +283,10 @@ async fn names_images_and_sizes_are_checked() {
     let mut big = png(8);
     big.resize(300 * 1024, 0);
     let (s, b) = upload(&w, &alice, &c, "emoji", "name=big", "image/png", big).await;
-    assert_eq!((s, code(&b)), (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE")
+    );
     // A big picture is scaled down to fit 256 px.
     let (s, e) = upload(&w, &alice, &c, "emoji", "name=large", "image/png", png(900)).await;
     assert_eq!(s, StatusCode::CREATED, "{e}");
@@ -254,9 +304,21 @@ async fn animated_images_are_kept_and_counted_apart_from_static_ones() {
     let alice = w.user();
     let c = club(&w, &alice, &[]).await;
     // A GIF with several frames is animated and stays a GIF.
-    let (s, e) = upload(&w, &alice, &c, "emoji", "name=spin", "image/gif", gif(3, 32)).await;
+    let (s, e) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=spin",
+        "image/gif",
+        gif(3, 32),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{e}");
-    assert_eq!((e["animated"].clone(), e["mime"].clone()), (json!(true), json!("image/gif")));
+    assert_eq!(
+        (e["animated"].clone(), e["mime"].clone()),
+        (json!(true), json!("image/gif"))
+    );
     let eid = e["id"].as_str().unwrap();
     let (_, headers, bytes) = w
         .raw(None, "GET", &format!("/images/{eid}"), None, vec![], &[])
@@ -264,11 +326,32 @@ async fn animated_images_are_kept_and_counted_apart_from_static_ones() {
     assert_eq!(headers["content-type"], "image/gif");
     assert!(bytes.starts_with(b"GIF8"));
     // A one-frame GIF is just a picture.
-    let (s, e) = upload(&w, &alice, &c, "emoji", "name=still", "image/gif", gif(1, 32)).await;
+    let (s, e) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=still",
+        "image/gif",
+        gif(1, 32),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{e}");
-    assert_eq!((e["animated"].clone(), e["mime"].clone()), (json!(false), json!("image/webp")));
+    assert_eq!(
+        (e["animated"].clone(), e["mime"].clone()),
+        (json!(false), json!("image/webp"))
+    );
     // An animated one must already fit 256 px.
-    let (s, _) = upload(&w, &alice, &c, "emoji", "name=huge", "image/gif", gif(2, 300)).await;
+    let (s, _) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=huge",
+        "image/gif",
+        gif(2, 300),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // 50 static and 50 animated each: fill the table, then one more of each kind fails.
@@ -289,9 +372,26 @@ async fn animated_images_are_kept_and_counted_apart_from_static_ones() {
     }
     // 50 static now (49 + "still"... plus the 32-char/others from before): count them.
     let (s, b) = emoji(&w, &alice, &c, "one_more").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
-    let (s, b) = upload(&w, &alice, &c, "emoji", "name=spin_more", "image/gif", gif(2, 16)).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
+    let (s, b) = upload(
+        &w,
+        &alice,
+        &c,
+        "emoji",
+        "name=spin_more",
+        "image/gif",
+        gif(2, 16),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
 }
 
 #[tokio::test]
@@ -327,7 +427,10 @@ async fn stickers_work_like_emoji_with_their_own_limits() {
     let (s, _) = emoji(&w, &alice, &c, "wave").await;
     assert_eq!(s, StatusCode::CREATED);
     let (s, b) = upload(&w, &alice, &c, "stickers", "name=wave", "image/png", png(8)).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
     // Rename and describe, list, delete.
     let (s, r) = w
         .patch(
@@ -354,8 +457,21 @@ async fn stickers_work_like_emoji_with_their_own_limits() {
         .await
         .unwrap();
     }
-    let (s, b) = upload(&w, &alice, &c, "stickers", "name=extra", "image/png", png(8)).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
+    let (s, b) = upload(
+        &w,
+        &alice,
+        &c,
+        "stickers",
+        "name=extra",
+        "image/png",
+        png(8),
+    )
+    .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
     // Over 512 KiB.
     let mut big = png(8);
     big.resize(600 * 1024, 0);
@@ -369,7 +485,10 @@ async fn stickers_work_like_emoji_with_their_own_limits() {
         .raw(None, "GET", &format!("/images/{sid}"), None, vec![], &[])
         .await;
     let (_, log) = w
-        .get(&alice, &format!("/communities/{id}/audit-log?action=sticker."))
+        .get(
+            &alice,
+            &format!("/communities/{id}/audit-log?action=sticker."),
+        )
         .await;
     assert_eq!(log["items"].as_array().unwrap().len(), 3);
 }
@@ -385,7 +504,14 @@ async fn deleting_a_community_deletes_its_images() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     for v in [&e, &st] {
         let (s, _, _) = w
-            .raw(None, "GET", &format!("/images/{}", v["id"].as_str().unwrap()), None, vec![], &[])
+            .raw(
+                None,
+                "GET",
+                &format!("/images/{}", v["id"].as_str().unwrap()),
+                None,
+                vec![],
+                &[],
+            )
             .await;
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
@@ -450,13 +576,20 @@ async fn pins_need_permission_have_a_limit_and_send_events() {
 
     // Not a message of this channel, or not a message at all.
     let (s, b) = w
-        .put(&carol, &format!("/channels/{cid}/pins/{}", harmony_server::chat::ulid()), json!({}))
+        .put(
+            &carol,
+            &format!("/channels/{cid}/pins/{}", harmony_server::chat::ulid()),
+            json!({}),
+        )
         .await;
     assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
 
     // The audit log records pins in communities.
     let (_, log) = w
-        .get(&alice, &format!("/communities/{}/audit-log?action=message.", c.id))
+        .get(
+            &alice,
+            &format!("/communities/{}/audit-log?action=message.", c.id),
+        )
         .await;
     let items = log["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
@@ -478,7 +611,9 @@ async fn pins_need_permission_have_a_limit_and_send_events() {
     let (s, _) = w.delete(&carol, &pin).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(w.events.for_actor(&bob.fid, "pin.remove").is_empty());
-    let (s, b) = w.delete(&alice, &format!("/channels/{cid}/pins/{m1}")).await;
+    let (s, b) = w
+        .delete(&alice, &format!("/channels/{cid}/pins/{m1}"))
+        .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "the owner may unpin: {b}");
     // Strangers see nothing.
     let eve = w.user();
@@ -515,18 +650,30 @@ async fn a_channel_holds_fifty_pins_and_deleting_a_message_unpins_it() {
     }
     let first = ids[0].clone();
     for (i, m) in ids.iter().take(50).enumerate() {
-        let (s, b) = w.put(&alice, &format!("/channels/{cid}/pins/{m}"), json!({})).await;
+        let (s, b) = w
+            .put(&alice, &format!("/channels/{cid}/pins/{m}"), json!({}))
+            .await;
         assert_eq!(s, StatusCode::OK, "{i}: {b}");
     }
     let extra = ids[50].clone();
-    let (s, b) = w.put(&alice, &format!("/channels/{cid}/pins/{extra}"), json!({})).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
+    let (s, b) = w
+        .put(&alice, &format!("/channels/{cid}/pins/{extra}"), json!({}))
+        .await;
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
     // Deleting a pinned message takes its pin away and frees a place.
-    let (s, _) = w.delete(&bob, &format!("/channels/{cid}/messages/{first}")).await;
+    let (s, _) = w
+        .delete(&bob, &format!("/channels/{cid}/messages/{first}"))
+        .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, list) = w.get(&alice, &format!("/channels/{cid}/pins")).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 49);
-    let (s, _) = w.put(&alice, &format!("/channels/{cid}/pins/{extra}"), json!({})).await;
+    let (s, _) = w
+        .put(&alice, &format!("/channels/{cid}/pins/{extra}"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK);
 }
 
@@ -534,7 +681,9 @@ async fn a_channel_holds_fifty_pins_and_deleting_a_message_unpins_it() {
 async fn every_participant_of_a_dm_can_pin_and_nobody_else_sees_them() {
     let w = world!();
     let (alice, bob, eve) = (w.user(), w.user(), w.user());
-    let (s, d) = w.post(&alice, "/dms", json!({ "recipients": [bob.fid] })).await;
+    let (s, d) = w
+        .post(&alice, "/dms", json!({ "recipients": [bob.fid] }))
+        .await;
     assert!(s.is_success(), "{d}");
     let cid = d["id"].as_str().unwrap().to_owned();
     let (s, b) = w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await;
@@ -548,7 +697,9 @@ async fn every_participant_of_a_dm_can_pin_and_nobody_else_sees_them() {
 
     w.events.clear();
     // Alice pins Bob's message, no permission needed beyond being in the DM.
-    let (s, p) = w.put(&alice, &format!("/channels/{cid}/pins/{mid}"), json!({})).await;
+    let (s, p) = w
+        .put(&alice, &format!("/channels/{cid}/pins/{mid}"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::OK, "{p}");
     assert_eq!(w.events.for_actor(&bob.fid, "pin.add").len(), 1);
     let (_, list) = w.get(&bob, &format!("/channels/{cid}/pins")).await;
@@ -556,7 +707,9 @@ async fn every_participant_of_a_dm_can_pin_and_nobody_else_sees_them() {
     // A DM has no audit log, and strangers cannot touch it.
     let (s, _) = w.get(&eve, &format!("/channels/{cid}/pins")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, _) = w.put(&eve, &format!("/channels/{cid}/pins/{mid}"), json!({})).await;
+    let (s, _) = w
+        .put(&eve, &format!("/channels/{cid}/pins/{mid}"), json!({}))
+        .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = w.delete(&bob, &format!("/channels/{cid}/pins/{mid}")).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -571,7 +724,12 @@ async fn a_member_from_another_server_uses_emoji_and_pins_like_anyone() {
     let (bob, carol) = (w.user_on("other.example"), w.user_on("third.example"));
     let c = club(&w, &alice, &[&bob, &carol]).await;
     let role = w
-        .role(&alice, &c.id, "Curators", perms::MANAGE_EXPRESSIONS | perms::PIN_MESSAGES)
+        .role(
+            &alice,
+            &c.id,
+            "Curators",
+            perms::MANAGE_EXPRESSIONS | perms::PIN_MESSAGES,
+        )
         .await;
     w.give_role(&alice, &c.id, &bob, &[&role]).await;
     // The foreign curator makes an emoji and a sticker, and pins; it is attributed to their FID.
@@ -581,16 +739,35 @@ async fn a_member_from_another_server_uses_emoji_and_pins_like_anyone() {
     let (s, st) = upload(&w, &bob, &c, "stickers", "name=hi", "image/png", png(40)).await;
     assert_eq!(s, StatusCode::CREATED, "{st}");
     let m = say(&w, &c, &carol).await;
-    let (s, p) = w.put(&bob, &format!("/channels/{}/pins/{m}", c.general), json!({})).await;
+    let (s, p) = w
+        .put(
+            &bob,
+            &format!("/channels/{}/pins/{m}", c.general),
+            json!({}),
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{p}");
     assert_eq!(p["pinned_by"], bob.fid);
     // The other foreign member (no rights) reads all of it, and may not change it.
     let (s, list) = w.get(&carol, &format!("/communities/{}/emoji", c.id)).await;
-    assert_eq!((s, list["items"].as_array().unwrap().len()), (StatusCode::OK, 1));
-    let (s, list) = w.get(&carol, &format!("/communities/{}/stickers", c.id)).await;
-    assert_eq!((s, list["items"].as_array().unwrap().len()), (StatusCode::OK, 1));
-    let (s, list) = w.get(&carol, &format!("/channels/{}/pins", c.general)).await;
-    assert_eq!((s, list["items"].as_array().unwrap().len()), (StatusCode::OK, 1));
+    assert_eq!(
+        (s, list["items"].as_array().unwrap().len()),
+        (StatusCode::OK, 1)
+    );
+    let (s, list) = w
+        .get(&carol, &format!("/communities/{}/stickers", c.id))
+        .await;
+    assert_eq!(
+        (s, list["items"].as_array().unwrap().len()),
+        (StatusCode::OK, 1)
+    );
+    let (s, list) = w
+        .get(&carol, &format!("/channels/{}/pins", c.general))
+        .await;
+    assert_eq!(
+        (s, list["items"].as_array().unwrap().len()),
+        (StatusCode::OK, 1)
+    );
     let (s, b) = emoji(&w, &carol, &c, "mine").await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"));
     assert_eq!(w.events.for_actor(&carol.fid, "emoji.create").len(), 1);

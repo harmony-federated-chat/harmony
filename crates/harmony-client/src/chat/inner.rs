@@ -1219,9 +1219,7 @@ impl<S: ClientStorage> Inner<S> {
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let env: Envelope = parse(&data["envelope"], "reaction")?;
         let emoji = match self.decrypt(&env).await {
-            Decrypted::Ready(r) => {
-                Emoji::from_body(&r.payload.body["emoji"]).map(|e| e.token())
-            }
+            Decrypted::Ready(r) => Emoji::from_body(&r.payload.body["emoji"]).map(|e| e.token()),
             _ => None,
         };
         self.emit(Event::ReactionAdded {

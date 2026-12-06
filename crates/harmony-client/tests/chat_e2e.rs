@@ -1582,7 +1582,10 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
     let sent = alice.c().send_text(&general, &text).await.unwrap();
     bob.expect_text(&general, &text).await;
     let token = emoji.token();
-    bob.c().add_reaction(&general, &sent.id, &token).await.unwrap();
+    bob.c()
+        .add_reaction(&general, &sent.id, &token)
+        .await
+        .unwrap();
     let t = token.clone();
     alice
         .expect(move |e| match e {
@@ -1595,7 +1598,12 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
         .list_messages(&general, &MessageQuery::default())
         .await
         .unwrap();
-    let reactions = &page.items.iter().find(|m| m.id == sent.id).unwrap().reactions;
+    let reactions = &page
+        .items
+        .iter()
+        .find(|m| m.id == sent.id)
+        .unwrap()
+        .reactions;
     assert_eq!(reactions.len(), 1);
     assert_eq!(reactions[0].emoji.as_deref(), Some(token.as_str()));
 
@@ -1615,7 +1623,14 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
         .list_messages(&general, &MessageQuery::default())
         .await
         .unwrap();
-    assert!(page.items.iter().find(|m| m.id == sent.id).unwrap().reactions.is_empty());
+    assert!(
+        page.items
+            .iter()
+            .find(|m| m.id == sent.id)
+            .unwrap()
+            .reactions
+            .is_empty()
+    );
 
     // A sticker is a message with the sticker's id and no text.
     let sticker = alice
@@ -1638,9 +1653,7 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
     let sid = st.id.clone();
     let got = bob
         .expect(move |e| match e {
-            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.id == sid => {
-                Some(m.clone())
-            }
+            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.id == sid => Some(m.clone()),
             _ => None,
         })
         .await;
@@ -1664,8 +1677,10 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
     assert_eq!(pins[0].message.text(), Some(text.as_str()));
     alice.c().unpin_message(&general, &sent.id).await.unwrap();
     let mid = sent.id.clone();
-    bob.expect(move |e| matches!(e, Event::PinRemoved { message_id, .. } if *message_id == mid).then_some(()))
-        .await;
+    bob.expect(move |e| {
+        matches!(e, Event::PinRemoved { message_id, .. } if *message_id == mid).then_some(())
+    })
+    .await;
     assert!(bob.c().list_pins(&general).await.unwrap().is_empty());
 
     // Deleting an emoji and a sticker removes their images.

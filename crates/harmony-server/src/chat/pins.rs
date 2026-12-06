@@ -134,7 +134,8 @@ async fn pin(
     .map_err(|_| ChatError::not_found())?;
     tx.commit().await?;
 
-    let data = json!({ "channel_id": cid, "message_id": mid, "pinned_by": caller.fid, "pinned_at": at });
+    let data =
+        json!({ "channel_id": cid, "message_id": mid, "pinned_by": caller.fid, "pinned_at": at });
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     state.publish(&viewers, "pin.add", data.clone()).await;
     if let Some(community_id) = &access.channel.community_id {
