@@ -334,6 +334,47 @@ async fn an_actor_of_another_server_joins_and_chats() {
     bob_c.close();
 }
 
+/// Focus goes only to the server that hosts the community: Alice's home server does not know
+/// Bob's community and would answer the focus with "not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn focusing_a_community_of_another_server_raises_no_error() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, _bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Federated").await.unwrap();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    alice_c.focus(Some(&view.community.id));
+    // b.test answers the focus with who is online there; then give a.test time to answer too.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut presence = false;
+    while let Ok(Some(e)) = tokio::time::timeout_at(deadline, alice_ev.next_event()).await {
+        match e {
+            Event::CommandError {
+                command, message, ..
+            } => {
+                panic!("{command} failed: {message}");
+            }
+            Event::Presence(_) => presence = true,
+            _ => {}
+        }
+    }
+    assert!(presence, "b.test told Alice who is online");
+    alice_c.close();
+    bob_c.close();
+}
+
 /// Waits for an event `want` accepts.
 async fn expect_event<T>(events: &mut ChatEvents, mut want: impl FnMut(&Event) -> Option<T>) -> T {
     tokio::time::timeout(WAIT, async {

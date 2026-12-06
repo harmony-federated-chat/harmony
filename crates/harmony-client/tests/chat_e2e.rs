@@ -984,7 +984,19 @@ async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
 /// Both devices show the comparison code for `new` (§4.2.7); the test is the user who checks
 /// that they match.
 async fn compare_codes(approver: &ChatClient<FileStore>, new: &mut Dev) -> String {
-    let shown = approver.start_verification(&new.session).await.unwrap();
+    // The new device's request may still be on its way to the server.
+    let mut tries = 0;
+    let shown = loop {
+        match approver.start_verification(&new.session).await {
+            Ok(code) => break code,
+            Err(e) if tries < 50 => {
+                tries += 1;
+                let _ = e;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("start verification: {e}"),
+        }
+    };
     let session = new.session.clone();
     let own = new
         .expect(|e| match e {

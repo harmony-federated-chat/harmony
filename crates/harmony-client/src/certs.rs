@@ -294,14 +294,21 @@ async fn fetch(
     fid: &Fid,
     session: &SessionId,
 ) -> Result<Option<(SessionCerts, Duration)>, String> {
+    // The server certificate names the bare domain; the server is reached at the actor's
+    // host, `domain` or `domain:port` (core §3.1).
     let domain = fid.domain();
-    let base = shared
-        .servers
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(domain)
-        .cloned()
-        .unwrap_or_else(|| format!("https://{domain}"));
+    let host = fid.host();
+    let base = {
+        let servers = shared
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        servers
+            .get(&host)
+            .or_else(|| servers.get(domain))
+            .cloned()
+            .unwrap_or_else(|| format!("https://{host}"))
+    };
     let now = now_secs();
     let home = get_bundle(shared, &format!("{base}{CORE}/idcert/server"))
         .await?

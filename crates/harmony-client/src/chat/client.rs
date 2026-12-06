@@ -1582,8 +1582,27 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Focuses a community to receive its typing and presence events (`None` = none).
+    ///
+    /// Only the server that hosts the community hears of it; every other server is told no
+    /// community is focused (it does not know the community and would answer "not found").
     pub fn focus(&self, community_id: Option<&str>) {
-        self.command("focus", &json!({ "community_id": community_id }));
+        let owner = community_id.and_then(|id| self.registry.for_id(id));
+        let Some(owner) = owner else {
+            self.command("focus", &json!({ "community_id": community_id }));
+            return;
+        };
+        for host in self.registry.all() {
+            let focus = if Arc::ptr_eq(&host, &owner) {
+                community_id
+            } else {
+                None
+            };
+            host.gateway.send(GwEnvelope::new(
+                GatewayNamespace::Extension(chat_namespace()),
+                1,
+                Some(json!({ "t": "focus", "data": { "community_id": focus } })),
+            ));
+        }
     }
 
     /// The read states of all channels.

@@ -255,3 +255,28 @@ async fn an_unreachable_server_stays_open_not_unknown() {
         Lookup::Pending
     ));
 }
+
+/// A ported server name (core §3.1) is reached at `domain:port`, not at the bare domain: an
+/// actor of `example.org:8443` is fetched from the server registered for that host.
+#[tokio::test]
+async fn an_actor_of_a_ported_server_is_fetched_from_that_port() {
+    let f = Fixture::new();
+    let cert = f.actor("ada@example.org:8443", "s1", &f.home_key);
+    let (url, _stub) = serve(Stub {
+        server: f.server_bundle(),
+        actors: json!({ "certs": [bundle(&cert, &f.cache(&cert, &f.home_key, None))] }),
+        hits: AtomicUsize::new(0),
+    })
+    .await;
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, "http://127.0.0.1:1")
+        .with_server("example.org:8443", &url);
+    let (fid, session) = (
+        "ada@example.org:8443".parse().unwrap(),
+        "s1".parse().unwrap(),
+    );
+    let Lookup::Found(certs) = settled(&resolver, &fid, &session).await else {
+        panic!("not found");
+    };
+    assert_eq!(certs.certs[0].serial(), cert.serial());
+}
