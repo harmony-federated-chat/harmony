@@ -246,7 +246,11 @@ async fn update(
         .await;
     let mut diff = audit::Diff::default();
     diff.field("name", old.name, community.name.clone());
-    diff.field("description", old.description, community.description.clone());
+    diff.field(
+        "description",
+        old.description,
+        community.description.clone(),
+    );
     diff.field("icon", old.icon, community.icon.clone());
     diff.field(
         "federation_policy",

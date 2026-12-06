@@ -77,9 +77,12 @@ impl ContentRule {
     /// Whether a match files a report.
     #[must_use]
     pub fn flags(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|a| matches!(a, RuleAction::Flag | RuleAction::Timeout | RuleAction::Block))
+        self.actions.iter().any(|a| {
+            matches!(
+                a,
+                RuleAction::Flag | RuleAction::Timeout | RuleAction::Block
+            )
+        })
     }
 }
 
@@ -187,7 +190,10 @@ impl ContentRules {
             }
             compiled.push((rule.clone(), res));
         }
-        CompiledRules { rules: compiled, errors }
+        CompiledRules {
+            rules: compiled,
+            errors,
+        }
     }
 }
 
@@ -262,8 +268,19 @@ mod tests {
 
     #[test]
     fn keywords_match_whole_words_only_and_ignore_case() {
-        let c = rules(rule(RuleKind::Keyword, &["bad", "worse word"], &[RuleAction::Block]));
-        for hit in ["bad", "Bad.", "this is BAD!", "a worse word here", "(bad)", "x,bad"] {
+        let c = rules(rule(
+            RuleKind::Keyword,
+            &["bad", "worse word"],
+            &[RuleAction::Block],
+        ));
+        for hit in [
+            "bad",
+            "Bad.",
+            "this is BAD!",
+            "a worse word here",
+            "(bad)",
+            "x,bad",
+        ] {
             assert!(c.first_match(hit, &[]).is_some(), "{hit}");
         }
         for miss in ["badge", "abad", "bad_word", "worse words", "ba d", ""] {
@@ -281,7 +298,11 @@ mod tests {
 
     #[test]
     fn keywords_are_literal_not_patterns() {
-        let c = rules(rule(RuleKind::Keyword, &["a.b", "c+"], &[RuleAction::Block]));
+        let c = rules(rule(
+            RuleKind::Keyword,
+            &["a.b", "c+"],
+            &[RuleAction::Block],
+        ));
         assert!(c.first_match("see a.b now", &[]).is_some());
         assert!(c.first_match("see axb now", &[]).is_none());
         assert!(c.first_match("c+", &[]).is_some());
@@ -331,7 +352,10 @@ mod tests {
         let c = doc.compile();
         assert_eq!(c.errors().len(), 1);
         assert_eq!(c.errors()[0].0, "r1");
-        assert_eq!(c.first_match("fine", &[]).map(|r| r.id.as_str()), Some("r2"));
+        assert_eq!(
+            c.first_match("fine", &[]).map(|r| r.id.as_str()),
+            Some("r2")
+        );
     }
 
     #[test]
@@ -350,7 +374,11 @@ mod tests {
         // Nested counted repetition: huge to compile, so the size limit refuses it.
         let doc = ContentRules {
             version: 1,
-            rules: vec![rule(RuleKind::Regex, &[r"((a{100}){100}){100}"], &[RuleAction::Block])],
+            rules: vec![rule(
+                RuleKind::Regex,
+                &[r"((a{100}){100}){100}"],
+                &[RuleAction::Block],
+            )],
         };
         assert!(doc.validate().is_err());
         // Classic catastrophic backtracking is linear here.
@@ -393,8 +421,12 @@ mod tests {
         .unwrap();
         assert_eq!(doc.version, 1);
         assert!(!doc.rules[0].case_sensitive);
-        assert_eq!(doc.rules[0].actions, [RuleAction::Block, RuleAction::Timeout]);
-        let back: ContentRules = serde_json::from_value(serde_json::to_value(&doc).unwrap()).unwrap();
+        assert_eq!(
+            doc.rules[0].actions,
+            [RuleAction::Block, RuleAction::Timeout]
+        );
+        let back: ContentRules =
+            serde_json::from_value(serde_json::to_value(&doc).unwrap()).unwrap();
         assert_eq!(back, doc);
     }
 }

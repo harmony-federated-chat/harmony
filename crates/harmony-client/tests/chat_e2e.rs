@@ -1274,22 +1274,39 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
         .set_content_rules(&[general.clone()], &rules)
         .await
         .unwrap();
-    bob.expect(|e| matches!(e, Event::ContentRulesChanged { channel_id } if *channel_id == general).then_some(()))
-        .await;
+    bob.expect(|e| {
+        matches!(e, Event::ContentRulesChanged { channel_id } if *channel_id == general)
+            .then_some(())
+    })
+    .await;
     let seen = bob.c().content_rules(&general).await.unwrap().unwrap();
     assert_eq!(seen, rules);
-    let stored: String = sqlx::query_scalar("SELECT envelope::text FROM chat_automod_rules WHERE channel_id = $1")
-        .bind(&general)
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
-    assert!(!stored.contains("xyzzy-secret"), "the host stores ciphertext only");
+    let stored: String =
+        sqlx::query_scalar("SELECT envelope::text FROM chat_automod_rules WHERE channel_id = $1")
+            .bind(&general)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        !stored.contains("xyzzy-secret"),
+        "the host stores ciphertext only"
+    );
     // The sender's client checks before sending; a moderator's client reports what slips by.
     let compiled = seen.compile();
-    assert!(compiled.blocking_match("say XYZZY-SECRET now", &[]).is_some());
+    assert!(
+        compiled
+            .blocking_match("say XYZZY-SECRET now", &[])
+            .is_some()
+    );
     assert!(compiled.blocking_match("nothing here", &[]).is_none());
-    let sneaky = bob.c().send_text(&general, "say xyzzy-secret now").await.unwrap();
-    moderator.expect_text(&general, "say xyzzy-secret now").await;
+    let sneaky = bob
+        .c()
+        .send_text(&general, "say xyzzy-secret now")
+        .await
+        .unwrap();
+    moderator
+        .expect_text(&general, "say xyzzy-secret now")
+        .await;
     let first = moderator
         .c()
         .report_automod_match(&general, &sneaky.id, "No secret word")
@@ -1304,14 +1321,28 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
     assert_eq!(first.automod_rule.as_deref(), Some("No secret word"));
     let open = moderator.c().list_reports(&id, Some("open")).await.unwrap();
     assert_eq!(open.items.len(), 1);
-    moderator.c().resolve_report(&first.id, true, Some("warned")).await.unwrap();
-    alice.c().set_content_rules(&[general.clone()], &ContentRules::default()).await.unwrap();
+    moderator
+        .c()
+        .resolve_report(&first.id, true, Some("warned"))
+        .await
+        .unwrap();
+    alice
+        .c()
+        .set_content_rules(&[general.clone()], &ContentRules::default())
+        .await
+        .unwrap();
     assert!(bob.c().content_rules(&general).await.unwrap().is_none());
 
     // The audit log has all of it, newest first, and the owner heard of it live.
     let page = alice
         .c()
-        .audit_log(&id, &AuditQuery { limit: Some(100), ..AuditQuery::default() })
+        .audit_log(
+            &id,
+            &AuditQuery {
+                limit: Some(100),
+                ..AuditQuery::default()
+            },
+        )
         .await
         .unwrap();
     let actions: Vec<&str> = page.items.iter().map(|e| e.action.as_str()).collect();
@@ -1325,7 +1356,11 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
     ] {
         assert!(actions.contains(&wanted), "{wanted} in {actions:?}");
     }
-    let timeout = page.items.iter().find(|e| e.action == "member.timeout").unwrap();
+    let timeout = page
+        .items
+        .iter()
+        .find(|e| e.action == "member.timeout")
+        .unwrap();
     assert_eq!(timeout.actor, mod_fid);
     let live = alice
         .expect(|e| match e {
@@ -1337,10 +1372,21 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
     assert_eq!(live.reason.as_deref(), Some("warned"));
     let filtered = moderator
         .c()
-        .audit_log(&id, &AuditQuery { action: Some("member.".into()), ..AuditQuery::default() })
+        .audit_log(
+            &id,
+            &AuditQuery {
+                action: Some("member.".into()),
+                ..AuditQuery::default()
+            },
+        )
         .await
         .unwrap();
-    assert!(filtered.items.iter().all(|e| e.action.starts_with("member.")));
+    assert!(
+        filtered
+            .items
+            .iter()
+            .all(|e| e.action.starts_with("member."))
+    );
 }
 
 fn now_ms() -> i64 {

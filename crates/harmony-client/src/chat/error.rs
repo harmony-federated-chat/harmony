@@ -253,13 +253,15 @@ mod tests {
 
     #[test]
     fn moderation_codes_are_typed_and_slow_mode_carries_the_wait() {
-        let body = br#"{"error":{"code":"SLOWMODE","message":"wait","details":{"retry_after":12}}}"#;
+        let body =
+            br#"{"error":{"code":"SLOWMODE","message":"wait","details":{"retry_after":12}}}"#;
         let err = ChatError::from_response(429, None, body);
         assert_eq!(err.code(), Some(&ChatErrorCode::SlowMode));
         assert_eq!(err.retry_after_seconds(), Some(12));
         let err = ChatError::from_response(429, Some(7), body);
         assert_eq!(err.retry_after_seconds(), Some(7));
-        let body = br#"{"error":{"code":"MEMBER_TIMED_OUT","message":"no","details":{"until":99}}}"#;
+        let body =
+            br#"{"error":{"code":"MEMBER_TIMED_OUT","message":"no","details":{"until":99}}}"#;
         assert_eq!(
             ChatError::from_response(403, None, body).code(),
             Some(&ChatErrorCode::MemberTimedOut)

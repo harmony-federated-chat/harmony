@@ -452,8 +452,14 @@ mod tests {
         ));
         let report = json!({ "id": "r", "channel_id": "ch", "reporter": "a@x.org",
                              "reason": "spam", "status": "open" });
-        assert!(matches!(translate_plain("report.create", &report), Some(Event::ReportCreated(_))));
-        assert!(matches!(translate_plain("report.update", &report), Some(Event::ReportUpdated(_))));
+        assert!(matches!(
+            translate_plain("report.create", &report),
+            Some(Event::ReportCreated(_))
+        ));
+        assert!(matches!(
+            translate_plain("report.update", &report),
+            Some(Event::ReportUpdated(_))
+        ));
     }
 
     #[test]

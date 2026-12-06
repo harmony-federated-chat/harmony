@@ -92,7 +92,10 @@ struct UpdateBody {
 
 /// Spec §2.3: members can only be touched by actors whose highest role is above the target's;
 /// the owner cannot be targeted.
-pub(crate) fn check_target(access: &CommunityAccess, target: &super::model::MemberRow) -> ChatResult<()> {
+pub(crate) fn check_target(
+    access: &CommunityAccess,
+    target: &super::model::MemberRow,
+) -> ChatResult<()> {
     if target.fid == access.community.owner {
         return Err(ChatError::hierarchy().with("reason", "the owner cannot be targeted"));
     }

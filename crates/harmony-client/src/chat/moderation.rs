@@ -346,7 +346,9 @@ impl<S: ClientStorage> ChatClient<S> {
         let envelope: Envelope = serde_json::from_value(raw.clone())
             .map_err(|e| ChatError::protocol(format!("envelope: {e}")))?;
         match host.decrypt(&envelope).await {
-            Decrypted::Ready(r) => Ok(serde_json::from_value(r.payload.body["automod_rules"].clone()).ok()),
+            Decrypted::Ready(r) => {
+                Ok(serde_json::from_value(r.payload.body["automod_rules"].clone()).ok())
+            }
             _ => Ok(None),
         }
     }

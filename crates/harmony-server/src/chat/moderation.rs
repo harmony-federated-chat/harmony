@@ -163,8 +163,18 @@ async fn set_timeout(
         ));
     }
     let reason = util::optional_text("reason", body.reason.as_deref(), audit::MAX_REASON)?;
-    apply_timeout(&state, &id, &fid, Some(body.until), &caller.fid, reason.as_deref()).await?;
-    Ok(Json(json!({ "community_id": id, "fid": fid, "until": body.until })))
+    apply_timeout(
+        &state,
+        &id,
+        &fid,
+        Some(body.until),
+        &caller.fid,
+        reason.as_deref(),
+    )
+    .await?;
+    Ok(Json(
+        json!({ "community_id": id, "fid": fid, "until": body.until }),
+    ))
 }
 
 async fn clear_timeout(
@@ -230,7 +240,11 @@ fn exempt_from_slowmode(access: &ChannelAccess) -> bool {
 }
 
 /// How long `fid` still has to wait in a channel with slow mode, in whole seconds.
-async fn slowmode_wait(state: &ChatState, access: &ChannelAccess, fid: &str) -> ChatResult<Option<u64>> {
+async fn slowmode_wait(
+    state: &ChatState,
+    access: &ChannelAccess,
+    fid: &str,
+) -> ChatResult<Option<u64>> {
     let seconds = i64::from(access.channel.slowmode_seconds);
     if seconds == 0 || exempt_from_slowmode(access) {
         return Ok(None);
@@ -325,7 +339,11 @@ fn check_host_rules(raw: &Value) -> ChatResult<Value> {
         out["timeout_seconds"] = json!(number(raw, "timeout_seconds", 60, 2_419_200)?);
     }
     for list in ["exempt_roles", "exempt_channels"] {
-        let items = obj.get(list).and_then(Value::as_array).cloned().unwrap_or_default();
+        let items = obj
+            .get(list)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if items.len() > 250 || items.iter().any(|i| !i.is_string()) {
             return Err(bad(&format!("{list} must be a list of ids")));
         }
@@ -352,7 +370,9 @@ async fn get_host_rules(
     if !access.has(perms::MANAGE_COMMUNITY) {
         access.require(perms::MODERATE_REPORTS)?;
     }
-    Ok(Json(json!({ "host_rules": load_host_rules(&state, &id).await? })))
+    Ok(Json(
+        json!({ "host_rules": load_host_rules(&state, &id).await? }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -423,17 +443,26 @@ pub(crate) async fn check_message(
     if rules["enabled"] != true {
         return Ok(());
     }
-    let exempt_roles = rules["exempt_roles"].as_array().cloned().unwrap_or_default();
-    let exempt_channels = rules["exempt_channels"].as_array().cloned().unwrap_or_default();
+    let exempt_roles = rules["exempt_roles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let exempt_channels = rules["exempt_channels"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if community.has(perms::MANAGE_MESSAGES)
         || community.has(perms::MANAGE_COMMUNITY)
         || access.has(perms::MANAGE_MESSAGES)
         || has_role(community, &exempt_roles)
-        || exempt_channels.iter().any(|c| c == &Value::from(access.channel.id.clone()))
+        || exempt_channels
+            .iter()
+            .any(|c| c == &Value::from(access.channel.id.clone()))
     {
         return Ok(());
     }
-    let Some(violation) = evaluate(state, &rules, community, caller, req, &community_id).await? else {
+    let Some(violation) = evaluate(state, &rules, community, caller, req, &community_id).await?
+    else {
         return Ok(());
     };
     let actions: Vec<&str> = rules["actions"]
@@ -505,7 +534,9 @@ async fn evaluate(
     if let Some(max) = rules["mention_limit"]["max"].as_i64() {
         let count = hints.users.len() + hints.roles.len() + usize::from(hints.everyone);
         if i64::try_from(count).unwrap_or(i64::MAX) > max {
-            return Ok(Some(Violation { rule: "mention_limit" }));
+            return Ok(Some(Violation {
+                rule: "mention_limit",
+            }));
         }
     }
     if let Some(a) = rules.get("attachments").filter(|a| a.is_object()) {
@@ -524,7 +555,9 @@ async fn evaluate(
             _ => false,
         };
         if over_count || over_bytes {
-            return Ok(Some(Violation { rule: "attachments" }));
+            return Ok(Some(Violation {
+                rule: "attachments",
+            }));
         }
     }
     if let Some(n) = rules.get("new_member").filter(|n| n.is_object()) {
@@ -575,7 +608,11 @@ pub(crate) async fn check_send(
 }
 
 /// Takes the member's slow-mode slot just before the envelope is stored.
-pub(crate) async fn claim(state: &ChatState, access: &ChannelAccess, caller: &Caller) -> ChatResult<()> {
+pub(crate) async fn claim(
+    state: &ChatState,
+    access: &ChannelAccess,
+    caller: &Caller,
+) -> ChatResult<()> {
     if access.community.is_none() {
         return Ok(());
     }
@@ -634,7 +671,8 @@ async fn put_client_rules(
     if !req.attachment_ids.is_empty() {
         return Err(ChatError::validation("attachment_ids", "must be empty"));
     }
-    let mut envelope = serde_json::to_value(&req).map_err(|_| ChatError::validation("envelope", "unreadable"))?;
+    let mut envelope =
+        serde_json::to_value(&req).map_err(|_| ChatError::validation("envelope", "unreadable"))?;
     envelope["channel_id"] = json!(cid);
     let now = now_ms();
     sqlx::query(

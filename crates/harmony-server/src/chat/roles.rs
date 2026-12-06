@@ -233,7 +233,11 @@ async fn update(
     let mut diff = Diff::default();
     diff.field("name", old.name, role.name.clone());
     diff.field("color", old.color, role.color);
-    diff.field("permissions", old.permissions.to_string(), role.permissions.to_string());
+    diff.field(
+        "permissions",
+        old.permissions.to_string(),
+        role.permissions.to_string(),
+    );
     diff.field("hoist", old.hoist, role.hoist);
     diff.field("mentionable", old.mentionable, role.mentionable);
     if let Some(changes) = diff.into_value() {

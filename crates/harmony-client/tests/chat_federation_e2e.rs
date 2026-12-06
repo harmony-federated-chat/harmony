@@ -875,8 +875,14 @@ async fn a_moderator_of_another_server_acts_and_shows_up_in_the_audit_log() {
         .unwrap()
         .id
         .clone();
-    let invite = bob_c.create_invite(&id, &NewInvite::default()).await.unwrap();
-    alice_c.accept_invite_on("b.test", &invite.code).await.unwrap();
+    let invite = bob_c
+        .create_invite(&id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
     // MANAGE_CHANNELS | VIEW_AUDIT_LOG
     let bits: u64 = (1 << 8) | (1 << 17);
     let role = bob_c
@@ -898,10 +904,7 @@ async fn a_moderator_of_another_server_acts_and_shows_up_in_the_audit_log() {
         .unwrap();
     // She sets a slow mode, in a community on another server.
     alice_c.set_slowmode(&general, 10).await.unwrap();
-    let bob_view = bob_c
-        .audit_log(&id, &AuditQuery::default())
-        .await
-        .unwrap();
+    let bob_view = bob_c.audit_log(&id, &AuditQuery::default()).await.unwrap();
     let entry = bob_view
         .items
         .iter()
@@ -909,7 +912,10 @@ async fn a_moderator_of_another_server_acts_and_shows_up_in_the_audit_log() {
         .expect("the slow mode change is in the host's log");
     assert_eq!(entry.actor, "alice@a.test");
     assert_eq!(entry.channel_id.as_deref(), Some(general.as_str()));
-    assert_eq!(entry.changes.as_ref().unwrap()["slowmode_seconds"]["new"], 10);
+    assert_eq!(
+        entry.changes.as_ref().unwrap()["slowmode_seconds"]["new"],
+        10
+    );
     // Both hear of it live, and she can read the log herself.
     let live = expect_event(&mut bob_ev, |e| match e {
         Event::AuditEntryCreated(a) if a.action == "channel.update" => Some(a.clone()),
@@ -917,7 +923,10 @@ async fn a_moderator_of_another_server_acts_and_shows_up_in_the_audit_log() {
     })
     .await;
     assert_eq!(live.actor, "alice@a.test");
-    let own = alice_c.audit_log(&id, &AuditQuery::default()).await.unwrap();
+    let own = alice_c
+        .audit_log(&id, &AuditQuery::default())
+        .await
+        .unwrap();
     assert!(own.items.iter().any(|e| e.actor == "alice@a.test"));
     let _ = &mut alice_ev;
     alice_c.close();

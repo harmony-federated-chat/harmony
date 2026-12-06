@@ -84,7 +84,11 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
 
     // Community and role changes.
     let (s, _) = w
-        .patch(&alice, &format!("/communities/{id}"), json!({ "name": "Club 2" }))
+        .patch(
+            &alice,
+            &format!("/communities/{id}"),
+            json!({ "name": "Club 2" }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     let mods = w
@@ -92,11 +96,18 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
             &alice,
             id,
             "Mods",
-            perms::KICK_MEMBERS | perms::BAN_MEMBERS | perms::MANAGE_MESSAGES | perms::MODERATE_REPORTS,
+            perms::KICK_MEMBERS
+                | perms::BAN_MEMBERS
+                | perms::MANAGE_MESSAGES
+                | perms::MODERATE_REPORTS,
         )
         .await;
     let (s, _) = w
-        .patch(&alice, &format!("/roles/{mods}"), json!({ "name": "Moderators", "hoist": true }))
+        .patch(
+            &alice,
+            &format!("/roles/{mods}"),
+            json!({ "name": "Moderators", "hoist": true }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     w.give_role(&alice, id, &bob, &[&mods]).await;
@@ -139,19 +150,32 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
     assert_eq!(s, StatusCode::CREATED, "{msg}");
     let mid = msg["id"].as_str().unwrap().to_owned();
     let (s, _) = w
-        .delete(&bob, &format!("/channels/{}/messages/{mid}?reason=rude", c.general))
+        .delete(
+            &bob,
+            &format!("/channels/{}/messages/{mid}?reason=rude", c.general),
+        )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = say(&w, &c, &carol).await;
     assert_eq!(s, StatusCode::CREATED);
     // Deleting your own message is not a moderation action.
     let (_, own) = say(&w, &c, &carol).await;
-    w.delete(&carol, &format!("/channels/{}/messages/{}", c.general, own["id"].as_str().unwrap()))
-        .await;
+    w.delete(
+        &carol,
+        &format!(
+            "/channels/{}/messages/{}",
+            c.general,
+            own["id"].as_str().unwrap()
+        ),
+    )
+    .await;
     let dave = w.user();
     w.join(&alice, id, &dave).await;
     let (s, _) = w
-        .delete(&bob, &format!("/communities/{id}/members/{}?reason=spam", dave.fid))
+        .delete(
+            &bob,
+            &format!("/communities/{id}/members/{}?reason=spam", dave.fid),
+        )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = w
@@ -163,7 +187,10 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
         .await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = w
-        .delete(&bob, &format!("/communities/{id}/bans/{}?reason=appeal", carol.fid))
+        .delete(
+            &bob,
+            &format!("/communities/{id}/bans/{}?reason=appeal", carol.fid),
+        )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     // Nickname by a moderator, role removal, role and channel deletion.
@@ -208,11 +235,23 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
             "community.update",
         ]
     );
-    let by = |action: &str| items.iter().find(|i| i["action"] == action).unwrap().clone();
+    let by = |action: &str| {
+        items
+            .iter()
+            .find(|i| i["action"] == action)
+            .unwrap()
+            .clone()
+    };
     assert!(items.iter().all(|i| i["community_id"] == *id));
     assert_eq!(by("community.update")["actor"], alice.fid);
-    assert_eq!(by("community.update")["changes"]["name"], json!({ "old": "Club", "new": "Club 2" }));
-    assert_eq!(by("channel.update")["changes"]["slowmode_seconds"], json!({ "old": 0, "new": 30 }));
+    assert_eq!(
+        by("community.update")["changes"]["name"],
+        json!({ "old": "Club", "new": "Club 2" })
+    );
+    assert_eq!(
+        by("channel.update")["changes"]["slowmode_seconds"],
+        json!({ "old": 0, "new": 30 })
+    );
     assert_eq!(by("channel.update")["changes"]["topic"]["new"], "read them");
     assert_eq!(by("channel.update")["channel_id"], rules);
     assert_eq!(by("member.ban")["actor"], bob.fid);
@@ -223,16 +262,31 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
     assert_eq!(by("member.kick")["target_id"], dave.fid);
     assert_eq!(by("member.kick")["reason"], "spam");
     let del = by("message.delete");
-    assert_eq!((del["actor"].clone(), del["target_id"].clone()), (json!(bob.fid), json!(mid)));
+    assert_eq!(
+        (del["actor"].clone(), del["target_id"].clone()),
+        (json!(bob.fid), json!(mid))
+    );
     assert_eq!(del["changes"]["author"], carol.fid);
     assert_eq!(del["reason"], "rude");
     assert_eq!(del["channel_id"], c.general);
     // The log holds no message content, only ids.
-    assert!(!serde_json::to_string(&items).unwrap().contains("ciphertext"));
+    assert!(
+        !serde_json::to_string(&items)
+            .unwrap()
+            .contains("ciphertext")
+    );
 
     // Filters and pagination.
     let only_bob = log(&w, &alice, &c, &format!("&actor={}", bob.fid)).await;
-    assert_eq!(actions(&only_bob), ["member.unban", "member.ban", "member.kick", "message.delete"]);
+    assert_eq!(
+        actions(&only_bob),
+        [
+            "member.unban",
+            "member.ban",
+            "member.kick",
+            "message.delete"
+        ]
+    );
     let members = log(&w, &alice, &c, "&action=member.").await;
     assert_eq!(members.len(), 6);
     let exact = log(&w, &alice, &c, "&action=member.ban").await;
@@ -243,7 +297,10 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
     assert_eq!(page1["items"].as_array().unwrap().len(), 5);
     let next = page1["next"].as_str().unwrap();
     let (_, page2) = w
-        .get(&alice, &format!("/communities/{id}/audit-log?limit=100&before={next}"))
+        .get(
+            &alice,
+            &format!("/communities/{id}/audit-log?limit=100&before={next}"),
+        )
         .await;
     assert_eq!(page2["items"].as_array().unwrap().len(), 15);
     assert!(page2["next"].is_null());
@@ -253,7 +310,13 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
     let auditors = w.role(&alice, id, "Auditors", perms::VIEW_AUDIT_LOG).await;
     w.give_role(&alice, id, &bob, &[&auditors]).await;
     assert!(!log(&w, &bob, &c, "").await.is_empty());
-    let (s, _) = w.patch(&alice, &format!("/communities/{id}"), json!({ "description": "d" })).await;
+    let (s, _) = w
+        .patch(
+            &alice,
+            &format!("/communities/{id}"),
+            json!({ "description": "d" }),
+        )
+        .await;
     assert_eq!(s, StatusCode::OK);
     assert!(!w.events.for_actor(&alice.fid, "audit.create").is_empty());
     assert!(!w.events.for_actor(&bob.fid, "audit.create").is_empty());
@@ -267,11 +330,18 @@ async fn failed_actions_and_reads_leave_no_entries_and_old_entries_expire() {
     let c = club(&w, &alice, &[&bob]).await;
     // Refused: no permission.
     let (s, _) = w
-        .patch(&bob, &format!("/communities/{}", c.id), json!({ "name": "x" }))
+        .patch(
+            &bob,
+            &format!("/communities/{}", c.id),
+            json!({ "name": "x" }),
+        )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = w
-        .delete(&bob, &format!("/communities/{}/members/{}", c.id, alice.fid))
+        .delete(
+            &bob,
+            &format!("/communities/{}/members/{}", c.id, alice.fid),
+        )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let base = log(&w, &alice, &c, "").await.len();
@@ -308,29 +378,58 @@ async fn slow_mode_limits_each_member_and_moderators_bypass_it() {
     w.give_role(&alice, &c.id, &mod_, &[&manage]).await;
     for bad in [-1, 21_601] {
         let (s, body) = w
-            .patch(&alice, &format!("/channels/{}", c.general), json!({ "slowmode_seconds": bad }))
+            .patch(
+                &alice,
+                &format!("/channels/{}", c.general),
+                json!({ "slowmode_seconds": bad }),
+            )
             .await;
-        assert_eq!((s, code(&body)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"), "{bad}");
+        assert_eq!(
+            (s, code(&body)),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
+            "{bad}"
+        );
     }
     // Only MANAGE_CHANNELS sets it.
     let (s, _) = w
-        .patch(&bob, &format!("/channels/{}", c.general), json!({ "slowmode_seconds": 60 }))
+        .patch(
+            &bob,
+            &format!("/channels/{}", c.general),
+            json!({ "slowmode_seconds": 60 }),
+        )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, ch) = w
-        .patch(&alice, &format!("/channels/{}", c.general), json!({ "slowmode_seconds": 60 }))
+        .patch(
+            &alice,
+            &format!("/channels/{}", c.general),
+            json!({ "slowmode_seconds": 60 }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{ch}");
     assert_eq!(ch["slowmode_seconds"], 60);
     let (_, view) = w.get(&bob, &format!("/communities/{}", c.id)).await;
-    let general = view["channels"].as_array().unwrap().iter().find(|x| x["id"] == c.general).unwrap();
+    let general = view["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == c.general)
+        .unwrap();
     assert_eq!(general["slowmode_seconds"], 60);
     // A category has no slow mode.
     let (_, cat) = w
-        .post(&alice, &format!("/communities/{}/channels", c.id), json!({ "type": "category", "name": "Cat" }))
+        .post(
+            &alice,
+            &format!("/communities/{}/channels", c.id),
+            json!({ "type": "category", "name": "Cat" }),
+        )
         .await;
     let (s, _) = w
-        .patch(&alice, &format!("/channels/{}", cat["id"].as_str().unwrap()), json!({ "slowmode_seconds": 5 }))
+        .patch(
+            &alice,
+            &format!("/channels/{}", cat["id"].as_str().unwrap()),
+            json!({ "slowmode_seconds": 5 }),
+        )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
@@ -339,7 +438,11 @@ async fn slow_mode_limits_each_member_and_moderators_bypass_it() {
     let (s, first) = w.send_envelope(&bob, &c.general, &env).await;
     assert_eq!(s, StatusCode::CREATED, "{first}");
     let (s, body) = say(&w, &c, &bob).await;
-    assert_eq!((s, code(&body)), (StatusCode::TOO_MANY_REQUESTS, "SLOWMODE"), "{body}");
+    assert_eq!(
+        (s, code(&body)),
+        (StatusCode::TOO_MANY_REQUESTS, "SLOWMODE"),
+        "{body}"
+    );
     let wait = body["details"]["retry_after"].as_u64().unwrap();
     assert!((55..=60).contains(&wait), "{wait}");
     let (status, headers, _) = {
@@ -367,7 +470,11 @@ async fn slow_mode_limits_each_member_and_moderators_bypass_it() {
     let (s, body) = w
         .post(
             &bob,
-            &format!("/channels/{}/messages/{}/edits", c.general, first["id"].as_str().unwrap()),
+            &format!(
+                "/channels/{}/messages/{}/edits",
+                c.general,
+                first["id"].as_str().unwrap()
+            ),
             serde_json::to_value(&edit).unwrap(),
         )
         .await;
@@ -380,13 +487,21 @@ async fn slow_mode_limits_each_member_and_moderators_bypass_it() {
     }
     // Turning it off lifts the limit.
     let (s, _) = w
-        .patch(&alice, &format!("/channels/{}", c.general), json!({ "slowmode_seconds": 0 }))
+        .patch(
+            &alice,
+            &format!("/channels/{}", c.general),
+            json!({ "slowmode_seconds": 0 }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(say(&w, &c, &bob).await.0, StatusCode::CREATED);
     // With a short interval, the next message is accepted once it has passed.
     let (s, _) = w
-        .patch(&alice, &format!("/channels/{}", c.general), json!({ "slowmode_seconds": 2 }))
+        .patch(
+            &alice,
+            &format!("/channels/{}", c.general),
+            json!({ "slowmode_seconds": 2 }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
@@ -416,23 +531,37 @@ async fn timeouts_stop_posting_until_they_end() {
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
     let (s, set) = w
-        .put(&mod_, &path(&bob), json!({ "until": until, "reason": "cool off" }))
+        .put(
+            &mod_,
+            &path(&bob),
+            json!({ "until": until, "reason": "cool off" }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{set}");
     assert_eq!(set["until"], until);
     assert!(!w.events.for_actor(&bob.fid, "member.timeout").is_empty());
     // Bob cannot send, edit or react; reading and others are fine.
     let (s, body) = say(&w, &c, &bob).await;
-    assert_eq!((s, code(&body)), (StatusCode::FORBIDDEN, "MEMBER_TIMED_OUT"), "{body}");
+    assert_eq!(
+        (s, code(&body)),
+        (StatusCode::FORBIDDEN, "MEMBER_TIMED_OUT"),
+        "{body}"
+    );
     assert_eq!(body["details"]["until"], until);
     assert_eq!(say(&w, &c, &carol).await.0, StatusCode::CREATED);
-    let (s, _) = w.get(&bob, &format!("/channels/{}/messages", c.general)).await;
+    let (s, _) = w
+        .get(&bob, &format!("/channels/{}/messages", c.general))
+        .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, list) = w.get(&mod_, &format!("/communities/{}/timeouts", c.id)).await;
+    let (s, list) = w
+        .get(&mod_, &format!("/communities/{}/timeouts", c.id))
+        .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(list["items"][0]["fid"], bob.fid);
     assert_eq!(list["items"][0]["reason"], "cool off");
-    let (s, _) = w.get(&carol, &format!("/communities/{}/timeouts", c.id)).await;
+    let (s, _) = w
+        .get(&carol, &format!("/communities/{}/timeouts", c.id))
+        .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     // Clearing lifts it.
     let (s, _) = w.delete(&mod_, &path(&bob)).await;
@@ -480,10 +609,15 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
     let path = format!("/communities/{}/automod", c.id);
     // Defaults: off. Only MANAGE_COMMUNITY changes it; moderators can read it.
     let (s, rules) = w.get(&alice, &path).await;
-    assert_eq!((s, rules["host_rules"]["enabled"].clone()), (StatusCode::OK, json!(false)));
+    assert_eq!(
+        (s, rules["host_rules"]["enabled"].clone()),
+        (StatusCode::OK, json!(false))
+    );
     let (s, _) = w.get(&bob, &path).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = w.put(&bob, &path, json!({ "host_rules": { "enabled": true } })).await;
+    let (s, _) = w
+        .put(&bob, &path, json!({ "host_rules": { "enabled": true } }))
+        .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     for bad in [
         json!({ "enabled": true, "mention_limit": { "max": 0 } }),
@@ -493,9 +627,20 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
         json!({ "enabled": true, "timeout_seconds": 5, "actions": ["timeout"] }),
     ] {
         let (s, body) = w.put(&alice, &path, json!({ "host_rules": bad })).await;
-        assert_eq!((s, code(&body)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"), "{bad}");
+        assert_eq!(
+            (s, code(&body)),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
+            "{bad}"
+        );
     }
-    let mods = w.role(&alice, &c.id, "Mods", perms::MODERATE_REPORTS | perms::MANAGE_MESSAGES).await;
+    let mods = w
+        .role(
+            &alice,
+            &c.id,
+            "Mods",
+            perms::MODERATE_REPORTS | perms::MANAGE_MESSAGES,
+        )
+        .await;
     w.give_role(&alice, &c.id, &mod_, &[&mods]).await;
     let (s, saved) = w
         .put(
@@ -526,7 +671,11 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
     });
     w.sign(&bob, &c.general, &mut env);
     let (s, body) = w.send_envelope(&bob, &c.general, &env).await;
-    assert_eq!((s, code(&body)), (StatusCode::FORBIDDEN, "AUTOMOD_BLOCKED"), "{body}");
+    assert_eq!(
+        (s, code(&body)),
+        (StatusCode::FORBIDDEN, "AUTOMOD_BLOCKED"),
+        "{body}"
+    );
     assert_eq!(body["details"]["rule"], "mention_limit");
     env.mention_hints = Some(harmony_server::chat::envelope::MentionHints {
         users: vec![alice.fid.clone(), carol.fid.clone()],
@@ -534,11 +683,17 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
         everyone: false,
     });
     w.sign(&bob, &c.general, &mut env);
-    assert_eq!(w.send_envelope(&bob, &c.general, &env).await.0, StatusCode::CREATED);
+    assert_eq!(
+        w.send_envelope(&bob, &c.general, &env).await.0,
+        StatusCode::CREATED
+    );
     // The block was recorded for administrators and announced to moderators.
     let hits = log(&w, &alice, &c, "&action=automod.trigger").await;
     assert_eq!(hits.len(), 1);
-    assert_eq!((hits[0]["actor"].clone(), hits[0]["target_id"].clone()), (json!("system"), json!(bob.fid)));
+    assert_eq!(
+        (hits[0]["actor"].clone(), hits[0]["target_id"].clone()),
+        (json!("system"), json!(bob.fid))
+    );
     assert_eq!(hits[0]["changes"]["rule"], "mention_limit");
     assert_eq!(hits[0]["channel_id"], c.general);
     assert!(!w.events.for_actor(&mod_.fid, "automod.alert").is_empty());
@@ -548,29 +703,46 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
     assert_eq!(say(&w, &c, &bob).await.0, StatusCode::CREATED);
     assert_eq!(say(&w, &c, &bob).await.0, StatusCode::CREATED);
     let (s, body) = say(&w, &c, &bob).await;
-    assert_eq!((s, code(&body), body["details"]["rule"].clone()), (StatusCode::FORBIDDEN, "AUTOMOD_BLOCKED", json!("rate")));
+    assert_eq!(
+        (s, code(&body), body["details"]["rule"].clone()),
+        (StatusCode::FORBIDDEN, "AUTOMOD_BLOCKED", json!("rate"))
+    );
     // Moderators with MANAGE_MESSAGES and the owner are exempt.
     for _ in 0..4 {
         assert_eq!(say(&w, &c, &mod_).await.0, StatusCode::CREATED);
     }
 
     // Attachments: count and total size.
-    let (a1, a2) = (upload_slot(&w, &c, &carol, 600).await, upload_slot(&w, &c, &carol, 600).await);
+    let (a1, a2) = (
+        upload_slot(&w, &c, &carol, 600).await,
+        upload_slot(&w, &c, &carol, 600).await,
+    );
     let mut env = w.envelope(&carol, &c.general, &c.group, 0);
     env.attachment_ids = vec![a1.clone(), a2.clone()];
     w.sign(&carol, &c.general, &mut env);
     let (s, body) = w.send_envelope(&carol, &c.general, &env).await;
-    assert_eq!((s, body["details"]["rule"].clone()), (StatusCode::FORBIDDEN, json!("attachments")), "{body}");
+    assert_eq!(
+        (s, body["details"]["rule"].clone()),
+        (StatusCode::FORBIDDEN, json!("attachments")),
+        "{body}"
+    );
     let mut env = w.envelope(&carol, &c.general, &c.group, 0);
     env.attachment_ids = vec![a1];
     w.sign(&carol, &c.general, &mut env);
-    assert_eq!(w.send_envelope(&carol, &c.general, &env).await.0, StatusCode::CREATED);
+    assert_eq!(
+        w.send_envelope(&carol, &c.general, &env).await.0,
+        StatusCode::CREATED
+    );
     let big = upload_slot(&w, &c, &carol, 5000).await;
     let mut env = w.envelope(&carol, &c.general, &c.group, 0);
     env.attachment_ids = vec![big];
     w.sign(&carol, &c.general, &mut env);
     let (s, body) = w.send_envelope(&carol, &c.general, &env).await;
-    assert_eq!((s, body["details"]["rule"].clone()), (StatusCode::FORBIDDEN, json!("attachments")), "{body}");
+    assert_eq!(
+        (s, body["details"]["rule"].clone()),
+        (StatusCode::FORBIDDEN, json!("attachments")),
+        "{body}"
+    );
 
     // New members: no files and no @everyone for a while after joining; an exempt role skips it.
     let (s, _) = w
@@ -594,10 +766,17 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
     env.attachment_ids = vec![slot];
     w.sign(&dave, &c.general, &mut env);
     let (s, body) = w.send_envelope(&dave, &c.general, &env).await;
-    assert_eq!((s, body["details"]["rule"].clone()), (StatusCode::FORBIDDEN, json!("new_member")), "{body}");
+    assert_eq!(
+        (s, body["details"]["rule"].clone()),
+        (StatusCode::FORBIDDEN, json!("new_member")),
+        "{body}"
+    );
     // The timeout action also silenced him.
     let (s, body) = say(&w, &c, &dave).await;
-    assert_eq!((s, code(&body)), (StatusCode::FORBIDDEN, "MEMBER_TIMED_OUT"));
+    assert_eq!(
+        (s, code(&body)),
+        (StatusCode::FORBIDDEN, "MEMBER_TIMED_OUT")
+    );
     let t = &log(&w, &alice, &c, "&action=member.timeout").await[0];
     assert_eq!(t["actor"], "system");
     // Members who joined long ago are fine.
@@ -611,11 +790,20 @@ async fn host_rules_limit_mentions_rate_attachments_and_new_members() {
     let mut env = w.envelope(&carol, &c.general, &c.group, 0);
     env.attachment_ids = vec![slot];
     w.sign(&carol, &c.general, &mut env);
-    assert_eq!(w.send_envelope(&carol, &c.general, &env).await.0, StatusCode::CREATED);
+    assert_eq!(
+        w.send_envelope(&carol, &c.general, &env).await.0,
+        StatusCode::CREATED
+    );
     // Switching the rules off lets everything through.
-    let (s, _) = w.put(&alice, &path, json!({ "host_rules": { "enabled": false } })).await;
+    let (s, _) = w
+        .put(&alice, &path, json!({ "host_rules": { "enabled": false } }))
+        .await;
     assert_eq!(s, StatusCode::OK);
-    sqlx::query("DELETE FROM chat_member_timeouts WHERE community_id = $1").bind(&c.id).execute(&w.pool).await.unwrap();
+    sqlx::query("DELETE FROM chat_member_timeouts WHERE community_id = $1")
+        .bind(&c.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     assert_eq!(say(&w, &c, &dave).await.0, StatusCode::CREATED);
 }
 
@@ -641,9 +829,15 @@ async fn an_alert_only_rule_lets_the_message_through() {
         everyone: false,
     });
     w.sign(&bob, &c.general, &mut env);
-    assert_eq!(w.send_envelope(&bob, &c.general, &env).await.0, StatusCode::CREATED);
+    assert_eq!(
+        w.send_envelope(&bob, &c.general, &env).await.0,
+        StatusCode::CREATED
+    );
     assert_eq!(w.events.for_actor(&mod_.fid, "automod.alert").len(), 1);
-    assert_eq!(log(&w, &alice, &c, "&action=automod.trigger").await.len(), 1);
+    assert_eq!(
+        log(&w, &alice, &c, "&action=automod.trigger").await.len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -656,26 +850,40 @@ async fn encrypted_content_rules_are_stored_per_channel_for_managers_only() {
     assert_eq!((s, none["envelope"].clone()), (StatusCode::OK, Value::Null));
     // Sealed like a message: the host sees ciphertext only.
     let env = w.envelope(&alice, &c.general, &c.group, 0);
-    let (s, body) = w.put(&bob, &path, serde_json::to_value(&env).unwrap()).await;
+    let (s, body) = w
+        .put(&bob, &path, serde_json::to_value(&env).unwrap())
+        .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-    let (s, body) = w.put(&alice, &path, serde_json::to_value(&env).unwrap()).await;
+    let (s, body) = w
+        .put(&alice, &path, serde_json::to_value(&env).unwrap())
+        .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["envelope"]["ciphertext"], env.ciphertext);
     assert!(body["envelope"]["id"].is_null() || body["envelope"]["id"].is_string());
     let (_, read) = w.get(&carol, &path).await;
     assert_eq!(read["envelope"]["ciphertext"], env.ciphertext);
-    assert!(!w.events.for_actor(&bob.fid, "automod.rules_update").is_empty());
+    assert!(
+        !w.events
+            .for_actor(&bob.fid, "automod.rules_update")
+            .is_empty()
+    );
     // It is not a message.
-    let (_, msgs) = w.get(&bob, &format!("/channels/{}/messages", c.general)).await;
+    let (_, msgs) = w
+        .get(&bob, &format!("/channels/{}/messages", c.general))
+        .await;
     assert!(msgs["items"].as_array().unwrap().is_empty());
     // A forged author or signature is refused.
     let mut forged = w.envelope(&alice, &c.general, &c.group, 0);
     forged.signature = b64u(&[1u8; 64]);
-    let (s, _) = w.put(&alice, &path, serde_json::to_value(&forged).unwrap()).await;
+    let (s, _) = w
+        .put(&alice, &path, serde_json::to_value(&forged).unwrap())
+        .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     // Newer rules replace older ones; the change is logged without content.
     let env2 = w.envelope(&alice, &c.general, &c.group, 0);
-    let (s, _) = w.put(&alice, &path, serde_json::to_value(&env2).unwrap()).await;
+    let (s, _) = w
+        .put(&alice, &path, serde_json::to_value(&env2).unwrap())
+        .await;
     assert_eq!(s, StatusCode::OK);
     let (_, read) = w.get(&bob, &path).await;
     assert_eq!(read["envelope"]["ciphertext"], env2.ciphertext);
@@ -683,7 +891,11 @@ async fn encrypted_content_rules_are_stored_per_channel_for_managers_only() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["changes"]["client_rules"], true);
     assert_eq!(entries[0]["channel_id"], c.general);
-    assert!(!serde_json::to_string(&entries).unwrap().contains(&env2.ciphertext));
+    assert!(
+        !serde_json::to_string(&entries)
+            .unwrap()
+            .contains(&env2.ciphertext)
+    );
     // Removing them.
     let (s, _) = w.delete(&alice, &path).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -699,8 +911,19 @@ async fn automod_reports_are_kept_once_and_report_decisions_are_logged() {
     // Same set-up as the reports test of chat_misc: bob's message with a real certificate.
     let mut server = harmony_core::test_utils::home_server(&mut rand_core::OsRng, "example.org");
     let actor = server.issue_actor(&mut rand_core::OsRng, &bob.fid, &bob.session);
-    let serial = actor.cert.serial().as_be_bytes().iter().fold(0u128, |a, b| (a << 8) | u128::from(*b)).to_string();
-    w.certs.insert(&bob.fid, &bob.session, &serial, harmony_server::chat::CertLookup::Verified(actor.key.verifying_key()));
+    let serial = actor
+        .cert
+        .serial()
+        .as_be_bytes()
+        .iter()
+        .fold(0u128, |a, b| (a << 8) | u128::from(*b))
+        .to_string();
+    w.certs.insert(
+        &bob.fid,
+        &bob.session,
+        &serial,
+        harmony_server::chat::CertLookup::Verified(actor.key.verifying_key()),
+    );
     let mut env = w.envelope(&bob, &c.general, &c.group, 0);
     env.cert_serial.clone_from(&serial);
     w.sign_with(&actor.key, &c.general, &mut env);
@@ -711,25 +934,44 @@ async fn automod_reports_are_kept_once_and_report_decisions_are_logged() {
         "author": bob.fid, "session_id": bob.session, "cert_serial": serial,
         "client_ref": env.client_ref, "client_ts": env.client_ts, "body": { "text": "badword" },
     });
-    let inner = actor.key.sign(&harmony_core::canonical_json::to_vec(&payload).unwrap());
-    let plaintext = serde_json::to_vec(&json!({ "payload": payload, "signature": b64u(&inner.to_bytes()) })).unwrap();
-    let evidence = json!([{ "envelope": stored, "plaintext": b64u(&plaintext), "cert": actor.cert.to_pem() }]);
+    let inner = actor
+        .key
+        .sign(&harmony_core::canonical_json::to_vec(&payload).unwrap());
+    let plaintext =
+        serde_json::to_vec(&json!({ "payload": payload, "signature": b64u(&inner.to_bytes()) }))
+            .unwrap();
+    let evidence =
+        json!([{ "envelope": stored, "plaintext": b64u(&plaintext), "cert": actor.cert.to_pem() }]);
     let (s, first) = w
         .post(&carol, "/reports", json!({ "reason": "other", "comment": "auto", "automod_rule": "No badwords", "evidence": evidence }))
         .await;
     assert_eq!(s, StatusCode::CREATED, "{first}");
     assert_eq!(first["automod_rule"], "No badwords");
     let (s, again) = w
-        .post(&alice, "/reports", json!({ "reason": "other", "automod_rule": "No badwords", "evidence": evidence }))
+        .post(
+            &alice,
+            "/reports",
+            json!({ "reason": "other", "automod_rule": "No badwords", "evidence": evidence }),
+        )
         .await;
     assert_eq!((s, &again["id"]), (StatusCode::OK, &first["id"]), "{again}");
     // A person's report of the same message is separate.
-    let (s, manual) = w.post(&carol, "/reports", json!({ "reason": "spam", "evidence": evidence })).await;
+    let (s, manual) = w
+        .post(
+            &carol,
+            "/reports",
+            json!({ "reason": "spam", "evidence": evidence }),
+        )
+        .await;
     assert_eq!(s, StatusCode::CREATED);
     assert_ne!(manual["id"], first["id"]);
     // Resolving is in the audit log with the note as the reason.
     let (s, _) = w
-        .patch(&alice, &format!("/reports/{}", first["id"].as_str().unwrap()), json!({ "status": "dismissed", "note": "false alarm" }))
+        .patch(
+            &alice,
+            &format!("/reports/{}", first["id"].as_str().unwrap()),
+            json!({ "status": "dismissed", "note": "false alarm" }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     let e = &log(&w, &alice, &c, "&action=report.update").await[0];
@@ -739,7 +981,11 @@ async fn automod_reports_are_kept_once_and_report_decisions_are_logged() {
     assert_eq!(e["actor"], alice.fid);
     // Once closed, a new automod report for the message may be opened.
     let (s, third) = w
-        .post(&carol, "/reports", json!({ "reason": "other", "automod_rule": "No badwords", "evidence": evidence }))
+        .post(
+            &carol,
+            "/reports",
+            json!({ "reason": "other", "automod_rule": "No badwords", "evidence": evidence }),
+        )
         .await;
     assert_eq!(s, StatusCode::CREATED);
     assert_ne!(third["id"], first["id"]);
@@ -763,15 +1009,36 @@ async fn a_moderator_of_another_server_shows_up_in_the_audit_log_of_the_host() {
     let token = fsat(&b, &alice).await;
     let call = |method: &'static str, path: String, token: Option<String>, body: Option<Value>| {
         let b = &b;
-        async move { b.call(method, &format!("{CHAT}{path}"), token.as_deref(), body).await }
+        async move {
+            b.call(method, &format!("{CHAT}{path}"), token.as_deref(), body)
+                .await
+        }
     };
-    let (s, view) = call("POST", "/communities".into(), Some(bob.hsat.clone()), Some(json!({ "name": "Club" }))).await;
+    let (s, view) = call(
+        "POST",
+        "/communities".into(),
+        Some(bob.hsat.clone()),
+        Some(json!({ "name": "Club" })),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{view}");
     let id = view["community"]["id"].as_str().unwrap().to_owned();
-    let (_, invite) = call("POST", format!("/communities/{id}/invites"), Some(bob.hsat.clone()), Some(json!({}))).await;
+    let (_, invite) = call(
+        "POST",
+        format!("/communities/{id}/invites"),
+        Some(bob.hsat.clone()),
+        Some(json!({})),
+    )
+    .await;
     let code_ = invite["code"].as_str().unwrap().to_owned();
     for t in [&token, &carol.hsat] {
-        let (s, body) = call("POST", format!("/invites/{code_}/accept"), Some(t.clone()), Some(json!({}))).await;
+        let (s, body) = call(
+            "POST",
+            format!("/invites/{code_}/accept"),
+            Some(t.clone()),
+            Some(json!({})),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{body}");
     }
     let (s, role) = call(
@@ -800,14 +1067,31 @@ async fn a_moderator_of_another_server_shows_up_in_the_audit_log_of_the_host() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    let (s, list) = call("GET", format!("/communities/{id}/audit-log"), Some(bob.hsat.clone()), None).await;
+    let (s, list) = call(
+        "GET",
+        format!("/communities/{id}/audit-log"),
+        Some(bob.hsat.clone()),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{list}");
-    let ban = list["items"].as_array().unwrap().iter().find(|i| i["action"] == "member.ban").unwrap();
+    let ban = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "member.ban")
+        .unwrap();
     assert_eq!(ban["actor"], alice.fid.to_string());
     assert!(alice.fid.to_string().ends_with("@a.test"));
     assert_eq!(ban["target_id"], carol.fid.to_string());
     assert_eq!(ban["reason"], "spam");
     // She may read the log herself, since her role has the permission.
-    let (s, _) = call("GET", format!("/communities/{id}/audit-log"), Some(token), None).await;
+    let (s, _) = call(
+        "GET",
+        format!("/communities/{id}/audit-log"),
+        Some(token),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 }

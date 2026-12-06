@@ -476,7 +476,10 @@ impl Report {
         Some(EvidenceView {
             message_id: first["envelope"]["id"].as_str().map(str::to_owned),
             author: payload["author"].as_str()?.to_owned(),
-            text: payload["body"]["text"].as_str().unwrap_or_default().to_owned(),
+            text: payload["body"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         })
     }
 }

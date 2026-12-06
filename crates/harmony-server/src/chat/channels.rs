@@ -264,8 +264,16 @@ async fn update(
     let mut diff = audit::Diff::default();
     diff.field("name", old.name.clone(), channel.name.clone());
     diff.field("topic", old.topic.clone(), channel.topic.clone());
-    diff.field("parent_id", old.parent_id.clone(), channel.parent_id.clone());
-    diff.field("slowmode_seconds", old.slowmode_seconds, channel.slowmode_seconds);
+    diff.field(
+        "parent_id",
+        old.parent_id.clone(),
+        channel.parent_id.clone(),
+    );
+    diff.field(
+        "slowmode_seconds",
+        old.slowmode_seconds,
+        channel.slowmode_seconds,
+    );
     if let Some(changes) = diff.into_value() {
         audit::record(
             &state,
@@ -283,8 +291,16 @@ async fn update(
         .await?;
     }
     let mut diff = audit::Diff::default();
-    diff.field("overwrites", json!(old.overwrites.0), json!(channel.overwrites.0));
-    diff.field("inherit_overwrites", old.inherit_overwrites, channel.inherit_overwrites);
+    diff.field(
+        "overwrites",
+        json!(old.overwrites.0),
+        json!(channel.overwrites.0),
+    );
+    diff.field(
+        "inherit_overwrites",
+        old.inherit_overwrites,
+        channel.inherit_overwrites,
+    );
     if let Some(changes) = diff.into_value() {
         audit::record(
             &state,

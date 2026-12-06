@@ -24,8 +24,8 @@
 
 mod access;
 mod approvals;
-mod audit;
 mod attachments;
+mod audit;
 mod auth;
 mod certs;
 mod channels;

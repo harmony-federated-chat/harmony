@@ -65,7 +65,8 @@ impl Diff {
     pub fn field(&mut self, name: &str, old: impl Into<Value>, new: impl Into<Value>) {
         let (old, new) = (old.into(), new.into());
         if old != new {
-            self.0.insert(name.to_owned(), json!({ "old": old, "new": new }));
+            self.0
+                .insert(name.to_owned(), json!({ "old": old, "new": new }));
         }
     }
 
@@ -96,8 +97,7 @@ type Row = (
     Option<String>,
     i64,
 );
-const COLS: &str =
-    "id, community_id, actor, action, target_type, target_id, channel_id, changes, reason, created_at";
+const COLS: &str = "id, community_id, actor, action, target_type, target_id, channel_id, changes, reason, created_at";
 
 /// Members of `community_id` whose permissions include `bit`.
 pub(crate) async fn members_with(
