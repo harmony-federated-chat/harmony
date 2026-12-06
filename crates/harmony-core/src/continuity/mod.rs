@@ -131,6 +131,9 @@ impl Reachability {
 }
 
 /// What the foreign server knows about one session's ID-Cert right now.
+// The fields are independent observations that §11.2.2 combines in its table; folding them into
+// an enum would only invent states the spec does not have.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Facts {
     /// Valid cache information for the ID-Cert is at hand (or was just fetched).

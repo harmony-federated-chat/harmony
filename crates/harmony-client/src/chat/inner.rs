@@ -336,14 +336,14 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 GatewayEvent::Event(ServerPayload::Extension(env)) => self.on_extension(env).await,
                 GatewayEvent::Event(ServerPayload::ContinuityModeChange(change)) => {
-                    self.on_continuity(&change);
+                    self.on_continuity(change);
                 }
                 GatewayEvent::Event(ServerPayload::Resumed(events)) => {
                     for env in events {
                         match ServerPayload::from_envelope(env) {
                             Ok(ServerPayload::Extension(env)) => self.on_extension(env).await,
                             Ok(ServerPayload::ContinuityModeChange(change)) => {
-                                self.on_continuity(&change);
+                                self.on_continuity(change);
                             }
                             _ => {}
                         }
@@ -373,12 +373,12 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// A continuity mode change event of this host's gateway (core §11.3).
-    fn on_continuity(&self, change: &harmony_core::gateway::ContinuityModeChange) {
+    fn on_continuity(&self, change: harmony_core::gateway::ContinuityModeChange) {
         let mut state = *self
             .continuity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.apply(change);
+        state.apply(&change);
         self.set_continuity(state);
     }
 

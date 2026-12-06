@@ -220,7 +220,15 @@ async fn a_signed_invalidation_at_the_foreign_server_ends_the_session_at_once() 
         .await
         .unwrap();
     assert!(retired);
-    assert_eq!(b.key_trial(&alice).await.0, StatusCode::UNAUTHORIZED);
+    // A new key trial with the revoked cert gets no FSAT: the cert is known here, so it gets a
+    // baseline session (core §11.2.1), which grants no chat.
+    let (status, body) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["profile"], "baseline");
+    assert_eq!(
+        chat_ok(&b, body["access_token"].as_str().unwrap()).await,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -288,7 +296,10 @@ async fn revoking_the_session_at_the_home_server_ends_foreign_access_when_the_ca
     // B has not been told and still has valid cache information.
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert_eq!(chat_ok(&b, &token).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(b.key_trial(&alice).await.0, StatusCode::UNAUTHORIZED);
+    // The cert is known here and now invalid: a baseline session, not an FSAT (core §11.2.1).
+    let (status, body) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["profile"], "baseline");
 }
 
 #[tokio::test]

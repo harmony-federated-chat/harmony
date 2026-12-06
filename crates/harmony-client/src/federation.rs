@@ -202,6 +202,7 @@ impl FederationClient {
     ///
     /// [`FederationError::Server`] if the host refuses (the session is not in continuity mode,
     /// or the trial fails).
+    #[allow(clippy::too_many_arguments)]
     pub async fn upgrade_to_availability(
         &self,
         server_url: &str,

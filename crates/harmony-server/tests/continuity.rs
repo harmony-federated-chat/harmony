@@ -37,13 +37,18 @@ const CHAT: &str = "/.p2/harmony-chat/v0";
 /// The two servers. `a` hands out cache information that lasts a second, so a short wait ends
 /// it; `b` deems a home server unreachable after five failed requests, with no pause between them.
 async fn pair() -> Option<(Arc<Mesh>, Node, Node)> {
+    pair_with_attempts("5").await
+}
+
+/// `b` calls a home server unreachable after this many failed attempts.
+async fn pair_with_attempts(attempts: &str) -> Option<(Arc<Mesh>, Node, Node)> {
     let mesh = Arc::new(Mesh::default());
     let a = Node::new("a.test", &mesh, &[("HARMONY_CACHE_TTL_SECS", "1")]).await?;
     let b = Node::new(
         "b.test",
         &mesh,
         &[
-            ("HARMONY_CONTINUITY_ATTEMPTS", "5"),
+            ("HARMONY_CONTINUITY_ATTEMPTS", attempts),
             ("HARMONY_CONTINUITY_ATTEMPT_GAP_SECS", "0"),
         ],
     )
@@ -262,7 +267,7 @@ async fn trial_body(host: &Node, actor: &Actor) -> Value {
 #[tokio::test]
 async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_leaves_when_it_returns()
  {
-    let Some((mesh, a, b)) = pair().await else {
+    let Some((mesh, a, b)) = pair_with_attempts("8").await else {
         return;
     };
     let alice = a.actor("alice").await;
@@ -280,7 +285,10 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
         (status, code(&body)),
         (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
     );
-    // The second round does: restricted, and the session is told (opcode 13).
+    // More attempts do: restricted, and the session is told (opcode 13).
+    for _ in 0..8 {
+        b.state.federation.resolver.probe("a.test").await;
+    }
     assert_eq!(continuity::sweep(&b.state).await, 1);
     assert_eq!(
         next_mode(&mut events).await,
@@ -570,6 +578,14 @@ async fn a_revocation_downgrades_a_session_in_continuity_mode_to_baseline() {
         )
         .await;
     assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+    // The new actor's routes and everything else in migration still refuse a BSAT.
+    for (method, path) in [
+        ("GET", format!("{BASE}/resign/alice2@a.test")),
+        ("POST", format!("{BASE}/resign/alice2@a.test")),
+    ] {
+        let (status, _) = b.call(method, &path, Some(&bsat), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
     // The baseline session may open the gateway, and is told what it is first.
     let (_client, mut baseline_events) = connect(&url, &bsat).await;
     assert_eq!(

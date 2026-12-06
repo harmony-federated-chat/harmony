@@ -96,8 +96,7 @@ impl ChatCode {
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ContinuityRestricted => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable | Self::ContinuityRestricted => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }

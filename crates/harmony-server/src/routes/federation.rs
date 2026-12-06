@@ -226,6 +226,7 @@ async fn key_trial(
 }
 
 /// What a passed key trial earns.
+#[allow(clippy::large_enum_variant)]
 enum Accepted {
     /// The home server vouches for the certificate: an FSAT.
     Full(Resolved),

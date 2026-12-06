@@ -292,6 +292,7 @@ pub async fn resolve_pending(state: &AppState, applier: &dyn Applier) -> usize {
             return 0;
         }
     };
+    #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<(String, String), Vec<(OpenRecord, String, String)>> = BTreeMap::new();
     for (id, fid, serial, subject, subject_id, sent_at) in rows {
         groups.entry((fid.clone(), serial)).or_default().push((
@@ -309,10 +310,7 @@ pub async fn resolve_pending(state: &AppState, applier: &dyn Applier) -> usize {
             .iter()
             .map(|((_, _, t), ..)| u64::try_from(*t).unwrap_or(0))
             .collect();
-        loop {
-            let Some(&newest) = uncovered(&times, None).first() else {
-                break;
-            };
+        while let Some(&newest) = uncovered(&times, None).first() {
             let evidence = match state
                 .federation
                 .resolver

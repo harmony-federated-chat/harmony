@@ -207,8 +207,8 @@ fn only_restricted_upgrades_to_availability() {
 
 #[test]
 fn transitions_become_events() {
-    let ev = |a, b| ContinuityState::event(a, b);
     use ContinuityState::{In, Normal};
+    let ev = |a, b| ContinuityState::event(a, b);
     assert_eq!(
         ev(Normal, In(Restricted)),
         Some(ContinuityModeChange::Entered {
@@ -335,5 +335,5 @@ fn requests_cover_every_timestamp_with_few_windows() {
         vec![NOW + 7200, NOW + 100, NOW + 50, NOW + 5]
     );
     assert_eq!(uncovered(&times, Some(&wide)), vec![NOW + 7200]);
-    assert!(uncovered(&[], None).is_empty());
+    assert_eq!(uncovered(&[], None), Vec::<u64>::new());
 }
