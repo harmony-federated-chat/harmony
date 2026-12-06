@@ -149,6 +149,14 @@ impl Peers for Tracked {
         })
     }
 
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.api_base(domain).await;
+            self.note(domain, &result);
+            result
+        })
+    }
+
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.redirect_of(fid).await;
