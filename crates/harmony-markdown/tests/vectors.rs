@@ -64,7 +64,7 @@ impl Rng {
         self.0
     }
     fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+        usize::try_from(self.next() % n as u64).unwrap()
     }
 }
 
@@ -211,7 +211,7 @@ fn arbitrary_unicode_never_panics() {
     for _ in 0..2000 {
         let len = rng.below(200);
         let s: String = (0..len)
-            .filter_map(|_| char::from_u32(rng.below(0x11_0000) as u32))
+            .filter_map(|_| char::from_u32(u32::try_from(rng.below(0x11_0000)).unwrap()))
             .collect();
         check_bounds(&s, &parse(&s));
     }
@@ -236,9 +236,7 @@ fn pathological_input_is_fast_and_bounded() {
         "- ".repeat(big / 2),
         "- a\n".repeat(big / 4),
         format!("{}a", "  - a\n".repeat(big / 6)),
-        (0..200)
-            .map(|i| format!("{}- a\n", " ".repeat(i)))
-            .collect(),
+        (0..200).fold(String::new(), |acc, i| acc + &" ".repeat(i) + "- a\n"),
         "http://".repeat(big / 7),
         "<@".repeat(big / 2),
         "<".repeat(big),
