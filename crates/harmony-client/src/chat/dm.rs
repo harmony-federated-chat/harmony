@@ -409,6 +409,29 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
+    /// The existing one-to-one DM with `peer`, on this actor's server or the peer's, without
+    /// creating anything (§3.3). `None` for someone this actor has no DM with yet.
+    ///
+    /// # Errors
+    ///
+    /// If the peer offers no chat provider or it cannot be reached, or on any API error.
+    pub async fn find_dm(&self, peer: &str) -> ChatResult<Option<Channel>> {
+        let me = self.inner.me.fid.clone();
+        domain_of(peer)?;
+        let provider = self.registry.chat_provider_of(peer).await?;
+        let mut known = self.registry.dms_on(&self.inner, Some(peer)).await?;
+        if !provider.home {
+            known.extend(self.registry.dms_on(&provider, Some(&me)).await?);
+        }
+        let Some(found) = canonical_with(&known, &me, peer).cloned() else {
+            return Ok(None);
+        };
+        if !provider.home && found.host == provider.host {
+            self.registry.adopt(&provider, &found).await;
+        }
+        Ok(Some(found))
+    }
+
     /// All the DMs of this actor: those of the home server, those the space list names on
     /// other servers (their hosts are connected first), and those of any other connected
     /// host. One DM per pair of actors, see [`canonical_dms`].
