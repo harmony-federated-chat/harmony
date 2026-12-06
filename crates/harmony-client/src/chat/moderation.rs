@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Moderation calls of the chat client: the audit log (spec §2.11), slow mode (§2.12), member
-//! timeouts (§2.13) and auto-moderation (§2.14): host rules, and content rules stored
+//! Moderation calls of the chat client: the audit log (spec §2.12), slow mode (§2.13), member
+//! timeouts (§2.14) and auto-moderation (§2.15): host rules, and content rules stored
 //! encrypted in each channel.
 
 use harmony_e2ee::{Decrypted, EnvelopeDraft, content::Envelope};
@@ -16,10 +16,10 @@ use super::error::{ChatError, ChatResult};
 use super::inner::ClientStorage;
 use super::model::{Channel, Paged, Report};
 
-/// Longest slow mode in seconds (spec §2.12).
+/// Longest slow mode in seconds (spec §2.13).
 pub const MAX_SLOWMODE_SECONDS: u32 = 21_600;
 
-/// One entry of the audit log (spec §2.11).
+/// One entry of the audit log (spec §2.12).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct AuditEntry {
     /// ID; entries sort by it.
@@ -66,7 +66,7 @@ pub struct AuditQuery {
     pub target_id: Option<String>,
 }
 
-/// An active member timeout (spec §2.13).
+/// An active member timeout (spec §2.14).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MemberTimeout {
     /// The member.
@@ -81,7 +81,7 @@ pub struct MemberTimeout {
     pub reason: Option<String>,
 }
 
-/// The host rules of auto-moderation (spec §2.14a).
+/// The host rules of auto-moderation (spec §2.15a).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HostRules {
     /// Whether the rules apply.
@@ -280,7 +280,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     // ---- auto-moderation: host rules -----------------------------------------------------
 
-    /// The host rules of a community (spec §2.14a). Needs `MANAGE_COMMUNITY` or
+    /// The host rules of a community (spec §2.15a). Needs `MANAGE_COMMUNITY` or
     /// `MODERATE_REPORTS`.
     ///
     /// # Errors
@@ -327,7 +327,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     // ---- auto-moderation: content rules ----------------------------------------------------
 
-    /// The content rules of a channel (spec §2.14b), decrypted with the channel's keys.
+    /// The content rules of a channel (spec §2.15b), decrypted with the channel's keys.
     /// `None` if there are none, or this device cannot read them (it has no key for the epoch
     /// they were sealed in), in which case it does not enforce them.
     ///

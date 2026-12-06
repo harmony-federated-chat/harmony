@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The audit log (spec §2.11, §5.15): what moderators and administrators did in a community.
+//! The audit log (spec §2.12, §5.15): what moderators and administrators did in a community.
 //! Entries hold ids and plain metadata the host already has, never message content.
 
 use axum::{
@@ -23,9 +23,9 @@ use super::{
 };
 
 const DAY_MS: i64 = 86_400_000;
-/// Longest reason (spec §2.11).
+/// Longest reason (spec §2.12).
 pub const MAX_REASON: usize = 512;
-/// The actor of entries the host makes by itself (spec §2.11).
+/// The actor of entries the host makes by itself (spec §2.12).
 pub const SYSTEM: &str = "system";
 
 pub(crate) fn routes() -> Router<ChatState> {
@@ -154,7 +154,7 @@ pub(crate) async fn record(
     Ok(())
 }
 
-/// Deletes entries past the retention limit (spec §2.11). Housekeeping, run by the sweeper.
+/// Deletes entries past the retention limit (spec §2.12). Housekeeping, run by the sweeper.
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
     sqlx::query("DELETE FROM chat_audit_log WHERE created_at < $1")
         .bind(cutoff(state))

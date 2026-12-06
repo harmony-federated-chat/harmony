@@ -22,6 +22,9 @@ pub struct Community {
     /// Icon image ID.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Banner image ID (spec §2.11).
+    #[serde(default)]
+    pub banner: Option<String>,
     /// Owner.
     pub owner: String,
     /// Number of members.
@@ -118,10 +121,14 @@ pub struct Channel {
     /// Icon.
     #[serde(default)]
     pub icon: Option<String>,
+    /// DMs: the personas participants present here, by FID (spec §2.11.5). Verify each with
+    /// `ChatClient::verify_persona` before showing it.
+    #[serde(default)]
+    pub personas: std::collections::BTreeMap<String, harmony_core::persona::PersonaCert>,
     /// Creation time (ms).
     #[serde(default)]
     pub created_at: u64,
-    /// Slow mode in seconds (0 = off, §2.12); missing on hosts that predate v0.2.
+    /// Slow mode in seconds (0 = off, §2.13); missing on hosts that predate v0.2.
     #[serde(default)]
     pub slowmode_seconds: u32,
 }
@@ -321,6 +328,15 @@ pub struct Profile {
     /// Automated actor.
     #[serde(default)]
     pub bot: bool,
+    /// About text, plain (spec §2.11.1).
+    #[serde(default)]
+    pub bio: Option<String>,
+    /// Banner image ID (spec §2.11.1).
+    #[serde(default)]
+    pub banner: Option<String>,
+    /// When the account was made on its server (ms), if the server says (spec §2.11.1).
+    #[serde(default)]
+    pub created_at: Option<u64>,
 }
 
 /// A space-list entry (§5.2).
@@ -463,7 +479,7 @@ pub struct Report {
     /// A moderator's note on the resolution.
     #[serde(default)]
     pub note: Option<String>,
-    /// The content rule whose match a moderator's client reported (§2.14b), if automatic.
+    /// The content rule whose match a moderator's client reported (§2.15b), if automatic.
     #[serde(default)]
     pub automod_rule: Option<String>,
     /// Creation time (ms).

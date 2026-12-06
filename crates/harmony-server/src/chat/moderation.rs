@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Slow mode, member timeouts and auto-moderation (spec §2.12-§2.14, §5.15). The host enforces
+//! Slow mode, member timeouts and auto-moderation (spec §2.13-§2.15, §5.15). The host enforces
 //! what it can see: arrival times, member state and the cleartext metadata of envelopes. Rules
 //! on message text are the clients' business and the host only stores them, encrypted.
 
@@ -27,9 +27,9 @@ use super::{
     util,
 };
 
-/// Longest slow mode (spec §2.12).
+/// Longest slow mode (spec §2.13).
 pub const MAX_SLOWMODE: i64 = 21_600;
-/// Longest timeout (spec §2.13).
+/// Longest timeout (spec §2.14).
 const MAX_TIMEOUT_MS: i64 = 28 * 86_400_000;
 
 pub(crate) fn routes() -> Router<ChatState> {
@@ -52,7 +52,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         )
 }
 
-// ---- timeouts (§2.13) ---------------------------------------------------------------------
+// ---- timeouts (§2.14) ---------------------------------------------------------------------
 
 /// `MEMBER_TIMED_OUT` if `fid` is timed out in the community.
 pub(crate) async fn check_not_timed_out(
@@ -216,7 +216,7 @@ async fn list_timeouts(
     })))
 }
 
-// ---- slow mode (§2.12) -----------------------------------------------------------------------
+// ---- slow mode (§2.13) -----------------------------------------------------------------------
 
 /// The validated `slowmode_seconds` of a channel update.
 pub(crate) fn check_slowmode(channel_kind: &str, seconds: i64) -> ChatResult<i32> {
@@ -286,7 +286,7 @@ async fn reserve_slot(state: &ChatState, access: &ChannelAccess, fid: &str) -> C
     Err(ChatError::slow_mode(wait))
 }
 
-// ---- host rules (§2.14a) ---------------------------------------------------------------------
+// ---- host rules (§2.15a) ---------------------------------------------------------------------
 
 const ACTIONS: [&str; 3] = ["block", "alert", "timeout"];
 
@@ -427,7 +427,7 @@ fn has_role(access: &access::CommunityAccess, ids: &[Value]) -> bool {
         .any(|r| access.member.roles.iter().any(|m| m == r))
 }
 
-/// Checks a new `message` envelope against the community's host rules (spec §2.14a). Blocks with
+/// Checks a new `message` envelope against the community's host rules (spec §2.15a). Blocks with
 /// `AUTOMOD_BLOCKED`, and records and announces matches as the rules say.
 pub(crate) async fn check_message(
     state: &ChatState,
@@ -619,7 +619,7 @@ pub(crate) async fn claim(
     reserve_slot(state, access, &caller.fid).await
 }
 
-// ---- encrypted content rules (§2.14b) ---------------------------------------------------------
+// ---- encrypted content rules (§2.15b) ---------------------------------------------------------
 
 async fn rules_access(
     state: &ChatState,

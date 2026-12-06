@@ -119,7 +119,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
-    /// [`ChatClient::report_message`], optionally naming the content rule (spec §2.14b) whose
+    /// [`ChatClient::report_message`], optionally naming the content rule (spec §2.15b) whose
     /// match this report is about.
     pub(super) async fn report_message_with(
         &self,

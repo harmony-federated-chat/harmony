@@ -445,9 +445,6 @@ async fn unban(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Largest accepted age or lead of a persona certificate's `issued_at` (spec §5.4).
-const PERSONA_SKEW_SECS: i64 = 5 * 60;
-
 /// `PUT /communities/{id}/members/@me/persona` (spec §5.4): present a persona here. The body is
 /// a persona certificate (core §8) the caller signed for `chat:<community id>`; the host checks
 /// it against the signing session's ID-Cert like an envelope signature.
@@ -458,27 +455,35 @@ async fn set_persona(
     ChatJson(cert): ChatJson<harmony_core::persona::PersonaCert>,
 ) -> ChatResult<Json<Value>> {
     access::community_access(&state, &caller.fid, &id).await?;
+    check_persona_cert(&state, &caller.fid, &format!("chat:{id}"), &cert).await?;
+    store_persona(&state, &id, &caller.fid, serde_json::to_value(&cert).ok()).await
+}
+
+/// The checks the host makes of a persona certificate a participant puts in a community or DM
+/// (spec §5.4, §5.6, §2.11.4): `fid` is the caller's, the scope is `scope`, the time rules hold
+/// and the signature verifies against the ID-Cert the statement names.
+pub(super) async fn check_persona_cert(
+    state: &ChatState,
+    caller_fid: &str,
+    scope: &str,
+    cert: &harmony_core::persona::PersonaCert,
+) -> ChatResult<()> {
     let st = cert.statement();
-    if st.fid().to_string() != caller.fid {
+    if st.fid().to_string() != caller_fid {
         return Err(ChatError::validation("statement", "fid is not the caller"));
     }
-    if st.scope() != format!("chat:{id}") {
+    if st.scope() != scope {
         return Err(ChatError::validation(
             "statement",
-            "scope must be chat:<community id>",
+            format!("scope must be {scope}"),
         ));
     }
-    let now = now_ms() / 1000;
-    let issued = i64::try_from(st.issued_at()).unwrap_or(i64::MAX);
-    if (issued - now).abs() > PERSONA_SKEW_SECS {
-        return Err(ChatError::validation(
-            "statement",
-            "issued_at is not current",
-        ));
-    }
+    let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
+    st.check_validity(now)
+        .map_err(|e| ChatError::validation("statement", e.to_string()))?;
     let key = match state
         .certs()
-        .lookup(&caller.fid, st.session_id().as_str(), st.cert_serial())
+        .lookup(caller_fid, st.session_id().as_str(), st.cert_serial())
         .await
     {
         super::certs::CertLookup::Verified(key) => key,
@@ -500,8 +505,7 @@ async fn set_persona(
             super::error::ChatCode::SignatureInvalid,
             "the signature does not verify",
         )
-    })?;
-    store_persona(&state, &id, &caller.fid, serde_json::to_value(&cert).ok()).await
+    })
 }
 
 /// The member set or cleared a persona (spec §2.11).

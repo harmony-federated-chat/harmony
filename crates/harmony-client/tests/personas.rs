@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use fed_support::{Mesh, Node};
 use harmony_client::login::Hsat;
-use harmony_client::personas::{PersonasClient, community_cert, fetch};
+use harmony_client::personas::{PersonasClient, community_cert, dm_cert, fetch};
 use harmony_core::persona::{PersonaId, PersonaProfile, PersonaSecret};
 use serde_json::json;
 
@@ -33,7 +33,7 @@ async fn an_actor_manages_personas_and_others_read_them_with_the_secret() {
     let client = PersonasClient::new(http.clone(), &url, Hsat::new(alice.hsat.clone())).unwrap();
     assert!(client.list().await.unwrap().is_empty());
     let made = client
-        .create("work", Some("Alice (work)"), None, None)
+        .create("work", Some("Alice (work)"), None, None, None)
         .await
         .unwrap();
     let secret: PersonaSecret = made.secret.clone().unwrap().parse().unwrap();
@@ -74,11 +74,28 @@ async fn an_actor_manages_personas_and_others_read_them_with_the_secret() {
         &alice.session_id,
         alice.cert.serial(),
         &pid,
-        PersonaProfile::new(Some("Alice (work)".into()), None, None).unwrap(),
+        PersonaProfile::new(Some("Alice (work)".into()), None, None, None).unwrap(),
         "01ABC",
         1_800_000_000,
     )
     .unwrap();
     cert.verify_key(alice.cert.public_key()).unwrap();
     assert_eq!(cert.statement().scope(), "chat:01ABC");
+    // It lasts 14 days and says so.
+    assert_eq!(
+        cert.statement().expires_at() - cert.statement().issued_at(),
+        14 * 24 * 3600
+    );
+    let dm = dm_cert(
+        &alice.key,
+        &alice.fid,
+        &alice.session_id,
+        alice.cert.serial(),
+        &pid,
+        PersonaProfile::default(),
+        "01DM",
+        1_800_000_000,
+    )
+    .unwrap();
+    assert_eq!(dm.statement().scope(), "dm:01DM");
 }

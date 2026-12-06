@@ -47,13 +47,14 @@ fn row_of(row: &sqlx::postgres::PgRow) -> Result<PersonaRow, sqlx::Error> {
             row.try_get("display_name")?,
             row.try_get("bio")?,
             row.try_get("avatar")?,
+            row.try_get("banner")?,
         )
         .map_err(|e| sqlx::Error::Decode(e.to_string().into()))?,
         secret_hash: row.try_get("secret_hash")?,
     })
 }
 
-const COLS: &str = "pid, display_name, bio, avatar, secret_hash";
+const COLS: &str = "pid, display_name, bio, avatar, banner, secret_hash";
 
 impl PersonaRepo {
     /// Creates the repository.
@@ -120,14 +121,15 @@ impl PersonaRepo {
             return Err(CreateError::Full);
         }
         let inserted = sqlx::query(
-            "INSERT INTO personas (actor_fid, pid, display_name, bio, avatar, secret_hash) \
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+            "INSERT INTO personas (actor_fid, pid, display_name, bio, avatar, banner, secret_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
         )
         .bind(fid)
         .bind(pid)
         .bind(profile.display_name())
         .bind(profile.bio())
         .bind(profile.avatar())
+        .bind(profile.banner())
         .bind(secret_hash)
         .execute(&mut *tx)
         .await?
@@ -151,7 +153,7 @@ impl PersonaRepo {
         profile: &PersonaProfile,
     ) -> Result<bool, sqlx::Error> {
         Ok(sqlx::query(
-            "UPDATE personas SET display_name = $3, bio = $4, avatar = $5 \
+            "UPDATE personas SET display_name = $3, bio = $4, avatar = $5, banner = $6 \
              WHERE actor_fid = $1 AND pid = $2",
         )
         .bind(fid)
@@ -159,6 +161,7 @@ impl PersonaRepo {
         .bind(profile.display_name())
         .bind(profile.bio())
         .bind(profile.avatar())
+        .bind(profile.banner())
         .execute(&self.pool)
         .await?
         .rows_affected()

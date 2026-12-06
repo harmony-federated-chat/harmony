@@ -47,7 +47,7 @@ struct Evidence {
 struct CreateBody {
     reason: String,
     comment: Option<String>,
-    /// The content rule (spec §2.14b) whose match a moderator's client reports.
+    /// The content rule (spec §2.15b) whose match a moderator's client reports.
     automod_rule: Option<String>,
     evidence: Vec<Evidence>,
 }

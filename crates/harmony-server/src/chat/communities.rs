@@ -53,15 +53,15 @@ pub(crate) async fn full_view(state: &ChatState, access: &CommunityAccess) -> Ch
     }))
 }
 
-async fn check_icon(state: &ChatState, icon: Option<&str>) -> ChatResult<()> {
-    if let Some(icon) = icon {
+async fn check_image(field: &str, state: &ChatState, image: Option<&str>) -> ChatResult<()> {
+    if let Some(icon) = image {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
                 .bind(icon)
                 .fetch_one(state.pool())
                 .await?;
         if !exists {
-            return Err(ChatError::validation("icon", "unknown image"));
+            return Err(ChatError::validation(field, "unknown image"));
         }
     }
     Ok(())
@@ -77,7 +77,7 @@ async fn create(
         return Err(super::creation::refusal(&caller));
     }
     let name = util::text("name", &body.name, 1, 100)?;
-    check_icon(&state, body.icon.as_deref()).await?;
+    check_image("icon", &state, body.icon.as_deref()).await?;
     let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
         .bind(&caller.fid)
         .fetch_one(state.pool())
@@ -180,6 +180,8 @@ struct UpdateBody {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     icon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    banner: Option<Option<String>>,
     federation_policy: Option<FederationPolicy>,
 }
 
@@ -208,8 +210,12 @@ async fn update(
         community.description = util::optional_text("description", description.as_deref(), 1000)?;
     }
     if let Some(icon) = &body.icon {
-        check_icon(&state, icon.as_deref()).await?;
+        check_image("icon", &state, icon.as_deref()).await?;
         community.icon.clone_from(icon);
+    }
+    if let Some(banner) = &body.banner {
+        check_image("banner", &state, banner.as_deref()).await?;
+        community.banner.clone_from(banner);
     }
     if let Some(policy) = &body.federation_policy {
         if !matches!(policy.mode.as_str(), "open" | "blocklist" | "allowlist")
@@ -229,13 +235,14 @@ async fn update(
             sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
     }
     sqlx::query(
-        "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5 WHERE id = $1",
+        "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5, banner = $6 WHERE id = $1",
     )
         .bind(&id)
         .bind(&community.name)
         .bind(&community.description)
         .bind(&community.icon)
         .bind(&community.federation_policy)
+        .bind(&community.banner)
         .execute(state.pool())
         .await?;
     let count = access::member_count(state.pool(), &id).await?;

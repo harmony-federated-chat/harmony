@@ -30,6 +30,7 @@ mod inner;
 mod message;
 mod model;
 mod moderation;
+mod profiles;
 mod renew;
 mod storage;
 
@@ -59,6 +60,7 @@ pub use moderation::{
     AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
     MentionLimit, NewMemberRule, RateRule,
 };
+pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

@@ -33,17 +33,41 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/dms", get(list).post(create))
         .route("/dms/{cid}", patch(update))
         .route("/dms/{cid}/recipients/{fid}", put(add).delete(remove))
+        .route(
+            "/dms/{cid}/recipients/@me/persona",
+            put(set_persona).delete(clear_persona),
+        )
 }
 
 #[derive(Deserialize)]
 struct CreateBody {
     recipients: Vec<String>,
     name: Option<String>,
+    /// The channel ID the creator proposes (a ULID), so that `persona` can be scoped to it.
+    id: Option<String>,
+    /// The creator's persona in the new DM (spec §2.11.5); needs `id`.
+    persona: Option<harmony_core::persona::PersonaCert>,
 }
 
 async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, Vec<String>)> {
     let recipients = access::dm_recipients(state.pool(), &channel.id).await?;
-    Ok((channel.json(state.host(), Some(&recipients)), recipients))
+    let mut json = channel.json(state.host(), Some(&recipients));
+    // The personas the participants present here (spec §2.11.5); expired ones are left out.
+    let personas: Vec<(String, sqlx::types::Json<Value>)> = sqlx::query_as(
+        "SELECT fid, persona FROM chat_dm_recipients \
+         WHERE channel_id = $1 AND persona IS NOT NULL ORDER BY fid",
+    )
+    .bind(&channel.id)
+    .fetch_all(state.pool())
+    .await?;
+    let shown: serde_json::Map<String, Value> = personas
+        .into_iter()
+        .filter_map(|(fid, cert)| super::model::unexpired(&cert.0).map(|c| (fid, c.clone())))
+        .collect();
+    if !shown.is_empty() {
+        json["personas"] = Value::Object(shown);
+    }
+    Ok((json, recipients))
 }
 
 /// Asks the creating device to make the MLS group of a DM (spec §4.3.5).
@@ -98,7 +122,28 @@ async fn create(
         return Err(ChatError::limit("group DM participants"));
     }
     let name = util::optional_text("name", body.name.as_deref(), 100)?;
-    let id = ulid();
+    let id = match (&body.id, &body.persona) {
+        (Some(id), _) => {
+            if id.len() != 26
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            {
+                return Err(ChatError::validation("id", "must be a ULID"));
+            }
+            id.clone()
+        }
+        (None, Some(_)) => {
+            return Err(ChatError::validation("persona", "needs the DM's id"));
+        }
+        (None, None) => ulid(),
+    };
+    if body.id.is_some() && access::channel(state.pool(), &id).await?.is_some() {
+        return Err(ChatError::validation("id", "is already in use"));
+    }
+    if let Some(cert) = &body.persona {
+        super::members::check_persona_cert(&state, &caller.fid, &format!("dm:{id}"), cert).await?;
+    }
     let kind = if others.len() == 1 { "dm" } else { "group_dm" };
     // A `dm` carries a pair key: the unique index makes two concurrent creations of the same
     // pair resolve to one channel.
@@ -138,11 +183,22 @@ async fn create(
         return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
     }
     for fid in others.iter().chain(std::iter::once(&caller.fid)) {
-        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
-            .bind(&id)
-            .bind(fid)
-            .execute(&mut *tx)
-            .await?;
+        // The creator's persona is there from the first moment the others see the DM.
+        let persona = (fid == &caller.fid)
+            .then(|| {
+                body.persona
+                    .as_ref()
+                    .and_then(|c| serde_json::to_value(c).ok())
+            })
+            .flatten();
+        sqlx::query(
+            "INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3)",
+        )
+        .bind(&id)
+        .bind(fid)
+        .bind(persona)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     let channel = access::channel(state.pool(), &id)
@@ -342,4 +398,56 @@ async fn remove(
         scope::reconcile_group(&state, group).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /dms/{cid}/recipients/@me/persona` (spec §2.11.5, §5.6): present a persona in this DM
+/// with a certificate scoped to it. A participant of another server calls with its FSAT.
+async fn set_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+    ChatJson(cert): ChatJson<harmony_core::persona::PersonaCert>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if !access.channel.is_dm() {
+        return Err(ChatError::not_found());
+    }
+    super::members::check_persona_cert(&state, &caller.fid, &format!("dm:{cid}"), &cert).await?;
+    store_persona(
+        &state,
+        &access.channel,
+        &caller.fid,
+        serde_json::to_value(&cert).ok(),
+    )
+    .await
+}
+
+/// `DELETE /dms/{cid}/recipients/@me/persona`: back to the root identity in this DM.
+async fn clear_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if !access.channel.is_dm() {
+        return Err(ChatError::not_found());
+    }
+    store_persona(&state, &access.channel, &caller.fid, None).await
+}
+
+async fn store_persona(
+    state: &ChatState,
+    channel: &ChannelRow,
+    fid: &str,
+    persona: Option<Value>,
+) -> ChatResult<Json<Value>> {
+    sqlx::query("UPDATE chat_dm_recipients SET persona = $3 WHERE channel_id = $1 AND fid = $2")
+        .bind(&channel.id)
+        .bind(fid)
+        .bind(persona)
+        .execute(state.pool())
+        .await?;
+    let (json, recipients) = dm_json(state, channel).await?;
+    state.publish(&recipients, "dm.update", json.clone()).await;
+    Ok(Json(json))
 }

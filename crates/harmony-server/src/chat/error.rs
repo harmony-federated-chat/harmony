@@ -203,7 +203,7 @@ impl ChatError {
         err
     }
 
-    /// `SLOWMODE` (spec §2.12): `retry_after` whole seconds, also in `details`.
+    /// `SLOWMODE` (spec §2.13): `retry_after` whole seconds, also in `details`.
     #[must_use]
     pub fn slow_mode(retry_after: u64) -> Self {
         let mut err = Self::new(ChatCode::SlowMode, "slow mode: wait before sending again")

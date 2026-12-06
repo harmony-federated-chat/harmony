@@ -48,6 +48,14 @@ pub const MAX_DISPLAY_NAME: usize = 32;
 pub const MAX_BIO: usize = 256;
 /// Longest avatar reference, in characters.
 pub const MAX_AVATAR: usize = 64;
+/// Longest banner reference, in characters.
+pub const MAX_BANNER: usize = 64;
+/// How long a persona certificate lasts at most, in seconds (chat spec §2.11.4): 30 days.
+pub const MAX_LIFETIME_SECS: u64 = 30 * 24 * 3600;
+/// The lifetime clients give new persona certificates, in seconds: 14 days.
+pub const DEFAULT_LIFETIME_SECS: u64 = 14 * 24 * 3600;
+/// How far in the future an `issued_at` may lie, in seconds, to allow for clock differences.
+pub const ISSUED_SKEW_SECS: u64 = 5 * 60;
 /// Most personas one actor has besides the root.
 pub const MAX_PERSONAS: usize = 20;
 /// The `context` value of a persona statement.
@@ -81,6 +89,15 @@ pub enum PersonaError {
     /// The signature does not verify.
     #[error("the persona certificate's signature does not verify")]
     BadSignature,
+    /// The certificate's `expires_at` has passed.
+    #[error("the persona certificate has expired")]
+    Expired,
+    /// The certificate's `issued_at` is in the future.
+    #[error("the persona certificate is not valid yet")]
+    NotYetValid,
+    /// The certificate lasts longer than 30 days.
+    #[error("the persona certificate's lifetime is too long")]
+    LifetimeTooLong,
 }
 
 /// A persona ID: 1 to 20 characters of `[a-z0-9._%+-]` (core §3.4). Case-insensitive on input,
@@ -213,13 +230,14 @@ impl fmt::Display for PersonaRef {
     }
 }
 
-/// Persona data (core §8.2) as Harmony's chat shows it: display name, bio and avatar.
+/// Persona data (core §8.2) as Harmony's chat shows it: display name, bio, avatar and banner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawProfile")]
 pub struct PersonaProfile {
     display_name: Option<String>,
     bio: Option<String>,
     avatar: Option<String>,
+    banner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -230,13 +248,15 @@ struct RawProfile {
     bio: Option<String>,
     #[serde(default)]
     avatar: Option<String>,
+    #[serde(default)]
+    banner: Option<String>,
 }
 
 impl TryFrom<RawProfile> for PersonaProfile {
     type Error = PersonaError;
 
     fn try_from(raw: RawProfile) -> Result<Self, PersonaError> {
-        Self::new(raw.display_name, raw.bio, raw.avatar)
+        Self::new(raw.display_name, raw.bio, raw.avatar, raw.banner)
     }
 }
 
@@ -244,18 +264,25 @@ fn field(
     name: &'static str,
     value: Option<String>,
     max: usize,
+    newlines: bool,
 ) -> Result<Option<String>, PersonaError> {
     let Some(value) = value else { return Ok(None) };
     let value = value.trim();
-    if value.is_empty() || value.chars().count() > max || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value.chars().count() > max
+        || value
+            .chars()
+            .any(|c| c.is_control() && !(newlines && c == '\n'))
+    {
         return Err(PersonaError::BadProfile(name));
     }
     Ok(Some(value.to_owned()))
 }
 
 impl PersonaProfile {
-    /// Checks and trims the fields: the display name has 1 to 32 characters, the bio 1 to 256,
-    /// the avatar (an image reference of the provider) 1 to 64; `None` leaves a field unset.
+    /// Checks and trims the fields: the display name has 1 to 32 characters, the bio 1 to 256
+    /// (line breaks allowed), the avatar and the banner (image references of the provider) 1 to
+    /// 64; `None` leaves a field unset.
     ///
     /// # Errors
     ///
@@ -264,11 +291,13 @@ impl PersonaProfile {
         display_name: Option<String>,
         bio: Option<String>,
         avatar: Option<String>,
+        banner: Option<String>,
     ) -> Result<Self, PersonaError> {
         Ok(Self {
-            display_name: field("display_name", display_name, MAX_DISPLAY_NAME)?,
-            bio: field("bio", bio, MAX_BIO)?,
-            avatar: field("avatar", avatar, MAX_AVATAR)?,
+            display_name: field("display_name", display_name, MAX_DISPLAY_NAME, false)?,
+            bio: field("bio", bio, MAX_BIO, true)?,
+            avatar: field("avatar", avatar, MAX_AVATAR, false)?,
+            banner: field("banner", banner, MAX_BANNER, false)?,
         })
     }
 
@@ -288,6 +317,12 @@ impl PersonaProfile {
     #[must_use]
     pub fn avatar(&self) -> Option<&str> {
         self.avatar.as_deref()
+    }
+
+    /// The banner reference.
+    #[must_use]
+    pub fn banner(&self) -> Option<&str> {
+        self.banner.as_deref()
     }
 }
 
@@ -343,7 +378,7 @@ impl fmt::Debug for PersonaSecret {
 }
 
 /// What a [`PersonaCert`] says: the actor's session presents itself as `pid` in `scope`, with
-/// this profile, as of `issued_at` (UTC UNIX seconds).
+/// this profile, as of `issued_at` and until `expires_at` (UTC UNIX seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawStatement")]
 pub struct PersonaStatement {
@@ -355,6 +390,7 @@ pub struct PersonaStatement {
     scope: String,
     profile: PersonaProfile,
     issued_at: u64,
+    expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +403,7 @@ struct RawStatement {
     scope: String,
     profile: PersonaProfile,
     issued_at: u64,
+    expires_at: u64,
 }
 
 impl TryFrom<RawStatement> for PersonaStatement {
@@ -385,6 +422,9 @@ impl TryFrom<RawStatement> for PersonaStatement {
         if raw.scope.is_empty() || raw.scope.len() > 128 {
             return Err("malformed scope".to_owned());
         }
+        if raw.expires_at <= raw.issued_at {
+            return Err("expires_at is not after issued_at".to_owned());
+        }
         Ok(Self {
             context: raw.context,
             fid: raw.fid,
@@ -394,6 +434,7 @@ impl TryFrom<RawStatement> for PersonaStatement {
             scope: raw.scope,
             profile: raw.profile,
             issued_at: raw.issued_at,
+            expires_at: raw.expires_at,
         })
     }
 }
@@ -404,7 +445,9 @@ impl PersonaStatement {
     /// # Errors
     ///
     /// [`PersonaError::RootCert`] for the root persona, and [`PersonaError::BadProfile`] for an
-    /// empty or oversized `scope` (1 to 128 characters).
+    /// empty or oversized `scope` (1 to 128 characters) or an `expires_at` that is not after
+    /// `issued_at`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         fid: Fid,
         pid: PersonaId,
@@ -413,12 +456,16 @@ impl PersonaStatement {
         scope: &str,
         profile: PersonaProfile,
         issued_at: u64,
+        expires_at: u64,
     ) -> Result<Self, PersonaError> {
         if pid.is_root() {
             return Err(PersonaError::RootCert);
         }
         if scope.is_empty() || scope.len() > 128 {
             return Err(PersonaError::BadProfile("scope"));
+        }
+        if expires_at <= issued_at {
+            return Err(PersonaError::BadProfile("expires_at"));
         }
         Ok(Self {
             context: STATEMENT_CONTEXT.to_owned(),
@@ -429,6 +476,7 @@ impl PersonaStatement {
             scope: scope.to_owned(),
             profile,
             issued_at,
+            expires_at,
         })
     }
 
@@ -472,6 +520,38 @@ impl PersonaStatement {
     #[must_use]
     pub const fn issued_at(&self) -> u64 {
         self.issued_at
+    }
+
+    /// When it ends (UTC UNIX seconds).
+    #[must_use]
+    pub const fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// Checks the time rules of chat spec §2.11.4 at `now`: not issued in the future (beyond a
+    /// few minutes of clock difference), not expired, and not longer-lived than 30 days.
+    ///
+    /// # Errors
+    ///
+    /// [`PersonaError::NotYetValid`], [`PersonaError::Expired`] or
+    /// [`PersonaError::LifetimeTooLong`].
+    pub const fn check_validity(&self, now: u64) -> Result<(), PersonaError> {
+        if self.issued_at > now.saturating_add(ISSUED_SKEW_SECS) {
+            Err(PersonaError::NotYetValid)
+        } else if self.expires_at - self.issued_at > MAX_LIFETIME_SECS {
+            Err(PersonaError::LifetimeTooLong)
+        } else if self.expires_at <= now {
+            Err(PersonaError::Expired)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether half of the lifetime is spent (or all of it): time for a client to issue a new
+    /// certificate (§2.11.4).
+    #[must_use]
+    pub const fn due_for_renewal(&self, now: u64) -> bool {
+        now >= self.issued_at + (self.expires_at - self.issued_at) / 2
     }
 
     fn bytes(&self) -> Result<Vec<u8>, PersonaError> {

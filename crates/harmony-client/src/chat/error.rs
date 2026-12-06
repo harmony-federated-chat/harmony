@@ -47,11 +47,11 @@ pub enum ChatErrorCode {
     RateLimited,
     /// `UNSUPPORTED`.
     Unsupported,
-    /// `SLOWMODE`: the channel's slow mode (spec §2.12); wait `retry_after` seconds.
+    /// `SLOWMODE`: the channel's slow mode (spec §2.13); wait `retry_after` seconds.
     SlowMode,
-    /// `MEMBER_TIMED_OUT`: the member is timed out (§2.13); `details.until` says until when.
+    /// `MEMBER_TIMED_OUT`: the member is timed out (§2.14); `details.until` says until when.
     MemberTimedOut,
-    /// `AUTOMOD_BLOCKED`: a host auto-moderation rule refused the message (§2.14a); `details.rule`.
+    /// `AUTOMOD_BLOCKED`: a host auto-moderation rule refused the message (§2.15a); `details.rule`.
     AutomodBlocked,
     /// `COMMUNITY_CREATION_RESTRICTED`: the host does not let this actor create communities.
     CommunityCreationRestricted,
@@ -145,7 +145,7 @@ impl ChatError {
     }
 
     /// Seconds to wait before retrying, if the server said so: the `Retry-After` header, or
-    /// `details.retry_after` (slow mode, spec §2.12).
+    /// `details.retry_after` (slow mode, spec §2.13).
     #[must_use]
     pub fn retry_after_seconds(&self) -> Option<u64> {
         match self {

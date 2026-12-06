@@ -215,7 +215,7 @@ pub struct ChatConfig {
     /// Who may create communities on this server. An administrator can change it at runtime;
     /// that override is kept in the database and wins over this value.
     pub creation: CreationPolicy,
-    /// Days the audit log keeps its entries (spec §2.11). Default 90, at least 7.
+    /// Days the audit log keeps its entries (spec §2.12). Default 90, at least 7.
     pub audit_retention_days: u32,
 }
 

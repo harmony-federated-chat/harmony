@@ -1283,7 +1283,7 @@ async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
     two.expect_text(&general, "welcome back").await;
 }
 
-// ---- moderation (chat spec v0.2 §2.11-§2.14) ------------------------------------------------
+// ---- moderation (chat spec v0.2 §2.12-§2.15) ------------------------------------------------
 
 /// Owner, moderator and member in one community: slow mode with its error and wait, timeouts,
 /// host rules, the audit log with live entries, encrypted content rules and the automatic

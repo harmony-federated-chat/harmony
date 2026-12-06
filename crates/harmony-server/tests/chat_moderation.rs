@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Moderation (chat spec v0.2 §2.11-§2.14): the audit log, slow mode, member timeouts and the
+//! Moderation (chat spec v0.2 §2.12-§2.15): the audit log, slow mode, member timeouts and the
 //! host's auto-moderation rules, plus a moderator of another server acting in a community
 //! hosted here. Needs `HARMONY_TEST_DATABASE_URL`.
 

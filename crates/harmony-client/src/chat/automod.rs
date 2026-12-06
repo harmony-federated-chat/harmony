@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Content rules of auto-moderation (spec §2.14b): keyword and regular-expression rules that
+//! Content rules of auto-moderation (spec §2.15b): keyword and regular-expression rules that
 //! clients enforce, because the host cannot read message text. This module is pure: it
 //! validates, compiles and matches rules; storing them encrypted is [`super::ChatClient`]'s job.
 //!
@@ -11,7 +11,7 @@
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-/// Most rules in one document (spec §2.14b).
+/// Most rules in one document (spec §2.15b).
 pub const MAX_RULES: usize = 50;
 /// Most patterns in one rule.
 pub const MAX_PATTERNS: usize = 100;
@@ -138,7 +138,7 @@ fn build(rule: &ContentRule, pattern: &str) -> Result<Regex, String> {
 }
 
 impl ContentRules {
-    /// Checks the limits of spec §2.14b and that every pattern compiles.
+    /// Checks the limits of spec §2.15b and that every pattern compiles.
     ///
     /// # Errors
     ///
