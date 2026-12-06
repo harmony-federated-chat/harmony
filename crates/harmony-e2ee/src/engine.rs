@@ -2202,6 +2202,51 @@ impl<S: Storage> E2eeEngine<S> {
         )
     }
 
+    /// Approves another session of this actor by the key of its newest valid ID-Cert, as the
+    /// resolver finds it (the home server's certificate chain is checked).
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::CertPending`] while the certificates are fetched;
+    /// [`E2eeError::InvalidCredential`] if the session has no valid certificate.
+    pub fn approve_session(
+        &self,
+        session_id: &str,
+        via: &str,
+        resolver: &dyn CertResolver,
+    ) -> Result<ApprovalStatement, E2eeError> {
+        let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
+        let fid: harmony_core::fid::Fid = self
+            .device
+            .fid
+            .parse()
+            .map_err(|_| invalid("own fid"))?;
+        let session: harmony_core::session_id::SessionId =
+            session_id.parse().map_err(|_| invalid("session id"))?;
+        let certs = match resolver.session_certs(&fid, &session) {
+            Lookup::Found(c) => c,
+            Lookup::Pending => return Err(E2eeError::CertPending),
+            Lookup::NotFound => return Err(invalid("unknown session")),
+        };
+        if certs.revoked_at.is_some() {
+            return Err(invalid("session revoked"));
+        }
+        let at = self.now_ms() / 1000;
+        if certs.home_server.verify_self_signed(at).is_err()
+            || certs.home_server.subject().domain_components().join(".") != fid.domain()
+        {
+            return Err(invalid("home server cert invalid"));
+        }
+        let cert = certs
+            .certs
+            .iter()
+            .filter(|c| c.fid() == Some(&fid) && c.session_id() == Some(&session))
+            .filter(|c| c.verify(&certs.home_server, at).is_ok())
+            .max_by_key(|c| c.validity().not_before)
+            .ok_or_else(|| invalid("no valid cert"))?;
+        self.approve_device(session_id, cert.public_key(), via)
+    }
+
     /// Approves the vault approver key, so that the vault key (recovery code, passkey) can
     /// approve devices when no approved device is left.
     ///

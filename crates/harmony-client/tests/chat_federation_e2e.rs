@@ -25,15 +25,51 @@ use harmony_client::chat::{
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
-use harmony_e2ee::{CertResolver, Lookup, MemoryStore, SessionCerts};
+use harmony_client::certs::HttpCertResolver;
+use harmony_e2ee::approval::ApprovalStatement;
+use harmony_e2ee::{ApprovalStatus, CertResolver, Lookup, MemoryStore, SessionCerts};
 use harmony_server::repo::ServiceRepo;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Certificates the test registered; approval statements (§4.2.7) come from the providers.
 #[derive(Default, Clone)]
-struct Directory(Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+struct Directory(
+    Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
+    Arc<std::sync::OnceLock<HttpCertResolver>>,
+);
+
+impl Directory {
+    /// Fetches approvals from the chat servers at `urls` (by domain).
+    fn new(urls: &HashMap<String, String>) -> Self {
+        let dir = Self::default();
+        let resolver = HttpCertResolver::new(reqwest::Client::new());
+        for (domain, url) in urls {
+            resolver.set_server(domain, url);
+        }
+        let _ = dir.1.set(resolver);
+        dir
+    }
+
+    fn add(&self, node: &Node, actor: &Actor) {
+        self.0.write().unwrap().insert(
+            (actor.fid.to_string(), actor.session_id.to_string()),
+            SessionCerts {
+                home_server: node.identity.cert(),
+                certs: vec![actor.cert.clone()],
+                revoked_at: None,
+            },
+        );
+    }
+}
 
 impl CertResolver for Directory {
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+        self.1
+            .get()
+            .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0
@@ -87,8 +123,10 @@ type Client = (ChatClient<MemoryStore>, ChatEvents);
 struct Pair {
     alice: Client,
     bob: Client,
+    directory: Directory,
+    urls: HashMap<String, String>,
     // The servers stay alive for the test.
-    _nodes: (Node, Node),
+    nodes: (Node, Node),
 }
 
 async fn start(
@@ -129,21 +167,16 @@ async fn pair_with(a_settings: &[(&str, &str)]) -> Option<Pair> {
     // accounts made through SCIM; these test actors are made without one.
     register_chat(&alice, &urls["a.test"], &a).await;
     register_chat(&bob, &urls["b.test"], &b).await;
-    let directory = Directory::default();
+    let directory = Directory::new(&urls);
     for (node, actor) in [(&a, &alice), (&b, &bob)] {
-        directory.0.write().unwrap().insert(
-            (actor.fid.to_string(), actor.session_id.to_string()),
-            SessionCerts {
-                home_server: node.identity.cert(),
-                certs: vec![actor.cert.clone()],
-                revoked_at: None,
-            },
-        );
+        directory.add(node, actor);
     }
     Some(Pair {
         alice: start("a.test", &alice, &urls, &directory).await,
         bob: start("b.test", &bob, &urls, &directory).await,
-        _nodes: (a, b),
+        directory,
+        urls,
+        nodes: (a, b),
     })
 }
 
@@ -413,16 +446,12 @@ async fn a_dm_finds_the_peers_chat_provider_by_service_discovery() {
     register_service(&erin, "harmony-chat", "http://127.0.0.1:1", &b).await;
     register_service(&dave, "voice", &b_url, &b).await;
 
-    let directory = Directory::default();
+    let directory = Directory::new(&HashMap::from([
+        ("a.test".to_owned(), a_url.clone()),
+        ("b.test".to_owned(), b_url.clone()),
+    ]));
     for (node, actor) in [(&a, &alice), (&b, &bob)] {
-        directory.0.write().unwrap().insert(
-            (actor.fid.to_string(), actor.session_id.to_string()),
-            SessionCerts {
-                home_server: node.identity.cert(),
-                certs: vec![actor.cert.clone()],
-                revoked_at: None,
-            },
-        );
+        directory.add(node, actor);
     }
     let (alice_c, _events) = start("a.test", &alice, &urls, &directory).await;
     let (bob_c, _bob_events) = start(
@@ -522,5 +551,103 @@ async fn creating_on_another_server_is_refused_when_it_says_nobody_or_not_you() 
         );
         alice_c.close();
         bob_c.close();
+    }
+}
+
+/// (d) A session the provider a.test made for alice, which none of her devices approved:
+/// b.test asks a.test and keeps it out of `D(g)`; and where a host lets it in anyway, bob's
+/// device refuses to add it (§4.2.7).
+#[tokio::test(flavor = "multi_thread")]
+async fn members_on_another_server_refuse_an_unapproved_device() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        directory,
+        urls,
+        nodes: (a, b),
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Federated").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    bob_c.send_text(&general, "welcome").await.unwrap();
+    expect_text(&mut alice_ev, "welcome").await;
+
+    // An honest host: b.test asks a.test, which has no approval for the session.
+    let honest = a.actor("alice").await;
+    directory.add(&a, &honest);
+    let (honest_c, _honest_ev) = start("a.test", &honest, &urls, &directory).await;
+    assert_eq!(honest_c.approval_status().await.unwrap(), ApprovalStatus::Waiting);
+    honest_c.connect_host("b.test").await.unwrap();
+    let flag = |session: String| {
+        let pool = b.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT approved FROM chat_devices WHERE fid = 'alice@a.test' AND session_id = $1",
+            )
+            .bind(session)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while flag(honest.session_id.to_string()).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "b.test never saw the device");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(flag(honest.session_id.to_string()).await, Some(false));
+
+    // A host that skips the check: bob's device still refuses to add the session.
+    let forced = a.actor("alice").await;
+    directory.add(&a, &forced);
+    sqlx::query(
+        "INSERT INTO chat_devices (fid, session_id, last_seen, created_at, approved, \
+         approval_checked_at) VALUES ('alice@a.test', $1, 0, 0, true, $2)",
+    )
+    .bind(forced.session_id.to_string())
+    .bind(i64::MAX / 2)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let (forced_c, _forced_ev) = start("a.test", &forced, &urls, &directory).await;
+    forced_c.connect_host("b.test").await.unwrap();
+    bob_c.send_text(&general, "not for them").await.unwrap();
+    expect_text(&mut alice_ev, "not for them").await;
+    // Long enough for the lease that lists the device to have been answered.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for session in [&honest.session_id, &forced.session_id] {
+        let welcomes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM chat_welcomes WHERE session_id = $1")
+                .bind(session.to_string())
+                .fetch_one(&b.pool)
+                .await
+                .unwrap();
+        let member: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM chat_group_members WHERE session_id = $1")
+                .bind(session.to_string())
+                .fetch_one(&b.pool)
+                .await
+                .unwrap();
+        assert_eq!((welcomes, member), (0, 0), "{session} got into a group");
+    }
+    let _ = &mut bob_ev;
+    for c in [&alice_c, &bob_c, &honest_c, &forced_c] {
+        c.close();
     }
 }

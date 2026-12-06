@@ -195,7 +195,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     // ---- vault -------------------------------------------------------------------
 
-    async fn vault_info(&self) -> ChatResult<Option<VaultInfo>> {
+    pub(crate) async fn vault_info(&self) -> ChatResult<Option<VaultInfo>> {
         match self
             .api()
             .typed::<VaultInfo>(Method::GET, "/vault", &[], None)
@@ -276,6 +276,10 @@ impl<S: ClientStorage> ChatClient<S> {
                         &json!({ "vault_id": info.vault_id, "wrappers": [] }),
                     )
                     .await?;
+                // The vault key can approve devices from now on (§4.2.7).
+                let current = super::approval::statements(self.api(), &self.inner.me.fid).await?;
+                let engine = self.engine().lock().await;
+                super::approval::register_vault(self.api(), &engine, &current).await;
                 Ok(())
             }
         }

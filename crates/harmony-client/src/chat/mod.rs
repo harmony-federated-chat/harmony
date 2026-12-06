@@ -17,6 +17,7 @@
 )]
 
 mod account;
+mod approval;
 mod auth;
 mod client;
 mod dm;
@@ -35,7 +36,7 @@ pub use auth::{StaticTokenSource, TokenSource};
 pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
 pub use dm::{InboxItem, canonical_dms};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
-pub use events::{Event, translate_plain};
+pub use events::{Event, SignIn, translate_plain};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
 pub use message::{

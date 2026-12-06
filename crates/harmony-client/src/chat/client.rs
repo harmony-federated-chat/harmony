@@ -196,6 +196,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
         let mut engine = engine;
         super::inner::top_up_key_packages(&api, &mut engine).await?;
+        let approval = super::approval::settle(&api, &engine, &*resolver).await?;
         let me = engine.device();
         let token = tokens.token().await?;
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
@@ -220,6 +221,7 @@ impl<S: ClientStorage> ChatClient<S> {
             http,
         );
         let inner = registry.add_home(api, gateway, gateway_events);
+        inner.set_waiting(approval != harmony_e2ee::ApprovalStatus::Approved);
         Ok((Self { inner, registry }, ChatEvents { rx }))
     }
 

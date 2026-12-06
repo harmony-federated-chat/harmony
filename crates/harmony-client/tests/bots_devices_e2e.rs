@@ -44,10 +44,34 @@ use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// Certificates the test registered; approval statements (§4.2.7) come from the server.
 #[derive(Default, Clone)]
-struct Directory(Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+struct Directory(
+    Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
+    Arc<std::sync::OnceLock<harmony_client::certs::HttpCertResolver>>,
+);
+
+impl Directory {
+    /// Fetches approvals from the chat server of `domain` at `url`.
+    fn serve_approvals(&self, domain: &str, url: &str) {
+        let _ = self.1.set(
+            harmony_client::certs::HttpCertResolver::new(reqwest::Client::new())
+                .with_server(domain, url),
+        );
+    }
+}
 
 impl CertResolver for Directory {
+    fn approvals(
+        &self,
+        fid: &Fid,
+        session_id: &SessionId,
+    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        self.1
+            .get()
+            .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0
@@ -147,6 +171,7 @@ async fn a_bot_joins_a_community_and_exchanges_decrypted_messages_with_a_person(
     assert!(bot_login(&http, &url, "bsat_wrong", None).await.is_err());
 
     let directory = Directory::default();
+    directory.serve_approvals("a.test", &url);
     directory.0.write().unwrap().insert(
         (alice.fid.to_string(), alice.session_id.to_string()),
         SessionCerts {
