@@ -19,6 +19,7 @@
 //!   in-memory implementation that can be exported and imported as bytes.
 
 pub mod app_message;
+pub mod approval;
 pub mod attachment;
 mod b64;
 pub mod content;
@@ -38,7 +39,7 @@ pub mod wire;
 
 pub use b64::B64;
 pub use engine::{
-    AppMessageOutcome, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine, EnvelopeDraft,
+    AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine, EnvelopeDraft,
     GroupMember, Joined, ReadyContent, ReconcileOutcome, Verification,
 };
 pub use error::E2eeError;
@@ -83,6 +84,12 @@ pub mod labels {
     pub const CTX_APP: &str = "harmony-chat.v0.app";
     /// `context` of a vault record (§4.9.1).
     pub const CTX_VAULT_RECORD: &str = "harmony-chat.v0.vault-record";
+    /// `context` of a device approval statement (§4.2.7).
+    pub const CTX_APPROVAL: &str = "harmony-chat.v0.device-approval";
+    /// HKDF info of the Ed25519 seed of the vault approver key (§4.2.7).
+    pub const APPROVAL_VAULT_ED25519: &[u8] = b"harmony-chat.v0 approval ed25519";
+    /// HKDF info of the ML-DSA seed of the vault approver key (§4.2.7).
+    pub const APPROVAL_VAULT_ML_DSA: &[u8] = b"harmony-chat.v0 approval ml-dsa";
     /// The channel name used for keys of the personal group (§4.6.1).
     pub const PERSONAL_CHANNEL: &str = "personal";
 }

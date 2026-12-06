@@ -6,7 +6,9 @@
 //! network layer sends and receives it.
 
 use harmony_core::certs::IdCert;
-use harmony_core::keys::{Ed25519Key, SigningKey};
+use std::collections::HashMap;
+
+use harmony_core::keys::{Ed25519Key, SigningKey, VerifyingKey};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     Capabilities, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions, GroupId,
@@ -23,6 +25,7 @@ use zeroize::Zeroizing;
 use crate::app_message::{
     AppBody, MAX_KEYS_PER_MESSAGE, MAX_TARGETED_PER_EPOCH, SharedKey, SyncKey, VaultKeyShare,
 };
+use crate::approval::{ApprovalKind, ApprovalSet, ApprovalStatement, vault_approver_key};
 use crate::attachment::{FileKey, encrypt_file};
 use crate::content::{
     Emoji, Envelope, EnvelopeKind, Evidence, MentionHints, Payload, SignedContent, open_content,
@@ -68,6 +71,17 @@ pub struct GroupMember {
     pub device: Option<DeviceRef>,
     /// The leaf's MLS signature key.
     pub signature_key: B64,
+}
+
+/// Where this device stands in its actor's approval tree (§4.2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    /// The actor has no root yet: this is its first device, or none was migrated.
+    NoRoot,
+    /// Approved: the device may receive key material.
+    Approved,
+    /// Not approved yet: waiting for another device, the recovery code or the passkey.
+    Waiting,
 }
 
 /// Result of [`E2eeEngine::reconcile`].
@@ -346,6 +360,8 @@ pub struct E2eeEngine<S: Storage> {
     device: DeviceRecord,
     identity: SigningKey,
     cert: IdCert,
+    /// Evaluated approval statements by actor, keyed by a digest of the statements (§4.2.7).
+    approval_cache: std::sync::Mutex<HashMap<String, ([u8; 32], Option<ApprovalSet>)>>,
 }
 
 impl<S: Storage> std::fmt::Debug for E2eeEngine<S> {
@@ -408,6 +424,7 @@ impl<S: Storage> E2eeEngine<S> {
             },
             identity: identity.identity_key,
             cert: identity.cert,
+            approval_cache: std::sync::Mutex::default(),
         };
         engine.rotate_mls_key()?;
         Ok(engine)
@@ -434,6 +451,7 @@ impl<S: Storage> E2eeEngine<S> {
             device,
             identity,
             cert,
+            approval_cache: std::sync::Mutex::default(),
         })
     }
 
@@ -626,7 +644,7 @@ impl<S: Storage> E2eeEngine<S> {
         };
         let kp = validate_kp_in(kp_in, &self.crypto)?;
         let leaf = kp.leaf_node();
-        let device = self.validate_leaf(leaf, resolver)?;
+        let device = self.validate_new_leaf(leaf, resolver)?;
         if device_ref(&device) != *expected {
             return Err(E2eeError::InvalidCredential(
                 "key package names another device".into(),
@@ -1263,7 +1281,7 @@ impl<S: Storage> E2eeEngine<S> {
                     return Err(E2eeError::Profile("proposal type not allowed".into()));
                 }
                 if let openmls::prelude::Proposal::Add(a) = p.proposal() {
-                    self.validate_leaf(a.key_package().leaf_node(), resolver)?;
+                    self.validate_new_leaf(a.key_package().leaf_node(), resolver)?;
                 }
                 if let openmls::prelude::Proposal::Update(u) = p.proposal() {
                     self.validate_leaf(u.leaf_node(), resolver)?;
@@ -1283,17 +1301,22 @@ impl<S: Storage> E2eeEngine<S> {
             return Err(E2eeError::Profile(format!("proposal {bad:?} not allowed")));
         }
         let mut new_devices = Vec::new();
+        // Leaves the group gains must be approved devices (§4.2.7); leaves of members that
+        // update themselves were checked when they joined.
         for add in staged.add_proposals() {
-            let d = self.validate_leaf(add.add_proposal().key_package().leaf_node(), resolver)?;
+            let d =
+                self.validate_new_leaf(add.add_proposal().key_package().leaf_node(), resolver)?;
             new_devices.push(device_ref(&d));
         }
         for upd in staged.update_proposals() {
             self.validate_leaf(upd.update_proposal().leaf_node(), resolver)?;
         }
         if let Some(leaf) = staged.update_path_leaf_node() {
-            let d = self.validate_leaf(leaf, resolver)?;
             if sender == Sender::NewMemberCommit {
+                let d = self.validate_new_leaf(leaf, resolver)?;
                 new_devices.push(device_ref(&d));
+            } else {
+                self.validate_leaf(leaf, resolver)?;
             }
         }
         let removed = staged.self_removed();
@@ -2117,6 +2140,274 @@ impl<S: Storage> E2eeEngine<S> {
     pub fn identity_backup_key(&self) -> Result<[u8; 32], E2eeError> {
         let (_, vk) = self.vault_key32()?;
         Ok(*vault::identity_backup_key(&vk))
+    }
+}
+
+// ----- device approval (§4.2.7) ----------------------------------------------
+
+const PIN_PREFIX: &str = "approval-pin/";
+const RESET_PREFIX: &str = "approval-reset/";
+
+#[derive(Serialize, Deserialize)]
+struct Pin {
+    root: B64,
+    issued_at: u64,
+}
+
+impl<S: Storage> E2eeEngine<S> {
+    /// The session's identity key: the key approvals of this device name.
+    #[must_use]
+    pub fn identity_key(&self) -> VerifyingKey {
+        self.identity.verifying_key()
+    }
+
+    /// The root statement for this device as the actor's first device, or for a fresh start
+    /// (`via` `reset`) when no approved device and no recovery code are left.
+    ///
+    /// # Errors
+    ///
+    /// If signing fails.
+    pub fn approval_root(&self, via: &str) -> Result<ApprovalStatement, E2eeError> {
+        ApprovalStatement::sign(
+            &self.identity,
+            &self.device.fid,
+            ApprovalKind::Root,
+            Some(&self.device.session_id),
+            &self.identity.verifying_key(),
+            via,
+            self.now_ms(),
+        )
+    }
+
+    /// Approves another session of this actor whose identity key is `subject`. The caller has
+    /// checked that `subject` is the key of the session's certificate.
+    ///
+    /// # Errors
+    ///
+    /// If signing fails.
+    pub fn approve_device(
+        &self,
+        session_id: &str,
+        subject: &VerifyingKey,
+        via: &str,
+    ) -> Result<ApprovalStatement, E2eeError> {
+        ApprovalStatement::sign(
+            &self.identity,
+            &self.device.fid,
+            ApprovalKind::Device,
+            Some(session_id),
+            subject,
+            via,
+            self.now_ms(),
+        )
+    }
+
+    /// Approves the vault approver key, so that the vault key (recovery code, passkey) can
+    /// approve devices when no approved device is left.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without the vault key.
+    pub fn approve_vault_key(&self) -> Result<ApprovalStatement, E2eeError> {
+        let (_, vk) = self.vault_key32()?;
+        ApprovalStatement::sign(
+            &self.identity,
+            &self.device.fid,
+            ApprovalKind::Vault,
+            None,
+            &vault_approver_key(&vk).verifying_key(),
+            "vault",
+            self.now_ms(),
+        )
+    }
+
+    /// The fingerprint of the vault approver key, if this device holds the vault key.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn vault_approver(&self) -> Result<Option<[u8; 32]>, E2eeError> {
+        Ok(match self.vault_key32() {
+            Ok((_, vk)) => Some(vault_approver_key(&vk).verifying_key().fingerprint()),
+            Err(E2eeError::VaultUnavailable) => None,
+            Err(e) => return Err(e),
+        })
+    }
+
+    /// This device approves itself with the vault approver key, after unlocking the vault with
+    /// the recovery code or a passkey.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::VaultUnavailable`] without the vault key.
+    pub fn approve_self_with_vault(&self, via: &str) -> Result<ApprovalStatement, E2eeError> {
+        let (_, vk) = self.vault_key32()?;
+        ApprovalStatement::sign(
+            &vault_approver_key(&vk),
+            &self.device.fid,
+            ApprovalKind::Device,
+            Some(&self.device.session_id),
+            &self.identity.verifying_key(),
+            via,
+            self.now_ms(),
+        )
+    }
+
+    /// The statements that migrate an actor whose devices predate approvals: a root for this
+    /// device and an approval for every other device in its personal group (devices the
+    /// actor already trusted with its keys).
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::CertPending`] while a member's certificate is being fetched.
+    pub fn migration_statements(
+        &self,
+        resolver: &dyn CertResolver,
+    ) -> Result<Vec<ApprovalStatement>, E2eeError> {
+        let mut out = vec![self.approval_root("migration")?];
+        let Some(gid) = self.device.personal_group.clone() else {
+            return Ok(out);
+        };
+        let Ok(group) = self.active_group(&gid) else {
+            return Ok(out);
+        };
+        let own = group.own_leaf_index();
+        for m in group.members().filter(|m| m.index != own) {
+            let cred = HarmonyCredential::from_mls(&m.credential)?;
+            let (device, key) = match cred.validate_key(&m.signature_key, resolver, self.now_ms(), false) {
+                Ok(found) => found,
+                Err(E2eeError::CertPending) => return Err(E2eeError::CertPending),
+                Err(_) => continue,
+            };
+            if device.fid.to_string() != self.device.fid {
+                continue;
+            }
+            out.push(self.approve_device(&device.session_id.to_string(), &key, "migration")?);
+        }
+        Ok(out)
+    }
+
+    /// Where this device stands, given its actor's statements.
+    #[must_use]
+    pub fn own_approval(&self, statements: &[ApprovalStatement]) -> ApprovalStatus {
+        match ApprovalSet::evaluate(&self.device.fid, statements) {
+            None => ApprovalStatus::NoRoot,
+            Some(set) if set.is_device_approved(&self.device.session_id, &self.identity_key()) => {
+                ApprovalStatus::Approved
+            }
+            Some(_) => ApprovalStatus::Waiting,
+        }
+    }
+
+    /// Actors whose root changed (a reset, §4.2.7) since the last call. Each is reported once.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn take_approval_resets(&self) -> Result<Vec<String>, E2eeError> {
+        let mut out = Vec::new();
+        for (key, _) in self.storage.scan(RESET_PREFIX)? {
+            self.storage.delete(&key)?;
+            out.push(key[RESET_PREFIX.len()..].to_owned());
+        }
+        Ok(out)
+    }
+
+    /// Checks that the device with identity key `key` is approved (§4.2.7): its actor's
+    /// statements have a root not older than the one this device pinned, and a chain from it
+    /// to the device.
+    fn check_approved(
+        &self,
+        device: &DeviceId,
+        key: &VerifyingKey,
+        resolver: &dyn CertResolver,
+    ) -> Result<(), E2eeError> {
+        let fid = device.fid.to_string();
+        let statements = match resolver.approvals(&device.fid, &device.session_id) {
+            Lookup::Found(s) => s,
+            Lookup::Pending => return Err(E2eeError::CertPending),
+            Lookup::NotFound => Vec::new(),
+        };
+        let set = self.evaluated(&fid, &statements)?;
+        let Some(set) = set else {
+            return Err(E2eeError::NotApproved(format!("{fid} has no approved devices")));
+        };
+        self.pin(&fid, &set)?;
+        if set.is_device_approved(&device.session_id.to_string(), key) {
+            Ok(())
+        } else {
+            Err(E2eeError::NotApproved(format!(
+                "{fid}/{} has no approval chain",
+                device.session_id
+            )))
+        }
+    }
+
+    fn evaluated(
+        &self,
+        fid: &str,
+        statements: &[ApprovalStatement],
+    ) -> Result<Option<ApprovalSet>, E2eeError> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for st in statements {
+            h.update(st.signature.as_slice());
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        let mut cache = self
+            .approval_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((d, set)) = cache.get(fid)
+            && *d == digest
+        {
+            return Ok(set.clone());
+        }
+        let set = ApprovalSet::evaluate(fid, statements);
+        cache.insert(fid.to_owned(), (digest, set.clone()));
+        Ok(set)
+    }
+
+    /// Pins the actor's root on first sight. A newer root replaces the pin and is reported as
+    /// a reset; an older one is refused (a server cannot roll a reset back).
+    fn pin(&self, fid: &str, set: &ApprovalSet) -> Result<(), E2eeError> {
+        let key = format!("{PIN_PREFIX}{fid}");
+        if let Some(raw) = self.storage.get(&key)? {
+            let pin: Pin = serde_json::from_slice(&raw)?;
+            if pin.root.as_slice() == set.root {
+                return Ok(());
+            }
+            if set.root_issued_at <= pin.issued_at {
+                return Err(E2eeError::NotApproved(format!(
+                    "{fid} presents an older root than the one seen before"
+                )));
+            }
+            self.storage
+                .put(&format!("{RESET_PREFIX}{fid}"), set.root.as_slice())?;
+        }
+        let pin = Pin {
+            root: B64(set.root.to_vec()),
+            issued_at: set.root_issued_at,
+        };
+        self.storage.put(&key, &serde_json::to_vec(&pin)?)?;
+        Ok(())
+    }
+
+    /// Validates a leaf a group gains (an `Add`, or the joiner of an external commit): the
+    /// credential (§4.2.4) and the device's approval (§4.2.7).
+    fn validate_new_leaf(
+        &self,
+        leaf: &LeafNode,
+        resolver: &dyn CertResolver,
+    ) -> Result<DeviceId, E2eeError> {
+        let (device, key) = HarmonyCredential::from_mls(leaf.credential())?.validate_key(
+            leaf.signature_key().as_slice(),
+            resolver,
+            self.now_ms(),
+            false,
+        )?;
+        self.check_approved(&device, &key, resolver)?;
+        Ok(device)
     }
 }
 

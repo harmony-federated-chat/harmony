@@ -15,6 +15,7 @@ use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
+use harmony_e2ee::approval::ApprovalStatement;
 use harmony_e2ee::content::Envelope;
 use harmony_e2ee::host::HostValidator;
 use harmony_e2ee::wire::{
@@ -57,11 +58,24 @@ impl Clock for TestClock {
     }
 }
 
-/// Certificate directory shared by everyone.
+/// Approval statements by actor, as their providers serve them (§4.2.7).
+pub type Approvals = Arc<RwLock<HashMap<String, Vec<ApprovalStatement>>>>;
+
+/// Certificate directory shared by everyone, and the approval statements of every actor.
 #[derive(Default, Clone)]
-pub struct TestResolver(pub Arc<RwLock<HashMap<(String, String), SessionCerts>>>);
+pub struct TestResolver(
+    pub Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
+    pub Approvals,
+);
 
 impl CertResolver for TestResolver {
+    fn approvals(&self, fid: &Fid, _session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+        match self.1.read().unwrap().get(&fid.to_string()) {
+            Some(s) => Lookup::Found(s.clone()),
+            None => Lookup::NotFound,
+        }
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0
@@ -76,6 +90,14 @@ impl CertResolver for TestResolver {
 }
 
 impl TestResolver {
+    /// Publishes a statement on the actor's provider.
+    pub fn publish(&self, st: ApprovalStatement) {
+        self.1.write().unwrap().entry(st.fid.clone()).or_default().push(st);
+    }
+
+    pub fn statements(&self, fid: &str) -> Vec<ApprovalStatement> {
+        self.1.read().unwrap().get(fid).cloned().unwrap_or_default()
+    }
     pub fn revoke(&self, d: &DeviceRef, at_ms: u64) {
         self.0
             .write()
@@ -288,6 +310,8 @@ pub struct World {
     pub host: Host,
     pub devs: BTreeMap<DeviceRef, Dev>,
     pub identities: HashMap<DeviceRef, (SigningKey, IdCert)>,
+    /// Devices [`World::add_device`] approved, in order.
+    pub approved_devices: Vec<DeviceRef>,
 }
 
 pub fn dref(fid: &str, session: &str) -> DeviceRef {
@@ -304,6 +328,7 @@ impl World {
             host: Host::default(),
             devs: BTreeMap::new(),
             identities: HashMap::new(),
+            approved_devices: Vec::new(),
         }
     }
 
@@ -333,8 +358,37 @@ impl World {
         (key, cert)
     }
 
-    /// A new device with certificate, engine and uploaded key packages.
+    /// A new device with certificate, engine and uploaded key packages, approved (§4.2.7):
+    /// the actor's first device is the root, later ones are approved by the first.
     pub fn add_device(&mut self, fid: &str, session: &str) -> DeviceRef {
+        let d = self.add_unapproved_device(fid, session);
+        let first = self
+            .approved_devices
+            .iter()
+            .find(|r| r.fid == fid && self.devs.contains_key(*r))
+            .cloned();
+        let st = match first {
+            None => self.engine(&d).approval_root("first_device").unwrap(),
+            Some(approver) => {
+                let subject = self.engine(&d).identity_key();
+                self.engine(&approver)
+                    .approve_device(&d.session_id, &subject, "prompt")
+                    .unwrap()
+            }
+        };
+        self.resolver.publish(st);
+        self.approved_devices.push(d.clone());
+        d
+    }
+
+    /// The device's approval status, from its actor's published statements.
+    pub fn status(&mut self, d: &DeviceRef) -> harmony_e2ee::ApprovalStatus {
+        let statements = self.resolver.statements(&d.fid);
+        self.engine(d).own_approval(&statements)
+    }
+
+    /// A new device that no other device of the actor approved yet.
+    pub fn add_unapproved_device(&mut self, fid: &str, session: &str) -> DeviceRef {
         let d = dref(fid, session);
         let (key, cert) = self.issue(fid, session);
         self.identities
