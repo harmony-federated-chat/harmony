@@ -1480,7 +1480,7 @@ async fn roles_are_repositioned() {
         return;
     };
     let alice_fid = w.actor();
-    let alice = w.device(&alice_fid).await;
+    let mut alice = w.device(&alice_fid).await;
     let (id, _) = community(&alice).await;
     let mut ids = Vec::new();
     for name in ["Low", "High"] {
@@ -1520,7 +1520,7 @@ async fn roles_are_repositioned() {
     assert!(
         alice
             .c()
-            .reposition_roles(&id, &[(ids[0].clone(), high)])
+            .reposition_roles(&id, &[(ids[0].clone(), low)])
             .await
             .is_err()
     );
