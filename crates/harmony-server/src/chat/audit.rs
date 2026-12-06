@@ -71,7 +71,7 @@ impl Diff {
     }
 
     pub fn into_value(self) -> Option<Value> {
-        (!self.0.is_empty()).then(|| Value::Object(self.0))
+        (!self.0.is_empty()).then_some(Value::Object(self.0))
     }
 }
 

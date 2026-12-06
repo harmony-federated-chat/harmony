@@ -835,7 +835,7 @@ async fn remove(
         access.require(perms::MANAGE_MESSAGES)?;
     }
     let reason = q.checked()?;
-    delete_messages(&state, &access.channel, &[mid.clone()]).await?;
+    delete_messages(&state, &access.channel, std::slice::from_ref(&mid)).await?;
     // Only another member's message counts as moderation; its content is never recorded.
     if let (true, Some(community_id)) = (moderated, &access.channel.community_id) {
         audit::record(

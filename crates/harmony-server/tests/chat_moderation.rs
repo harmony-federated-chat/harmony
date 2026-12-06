@@ -22,6 +22,8 @@ use chat_support::{User, World, code};
 use harmony_server::chat::{b64u, now_ms, perms};
 use serde_json::{Value, json};
 
+const CHAT: &str = "/.p2/harmony-chat/v0";
+
 /// A community with an owner and one MLS group so members can send.
 struct Club {
     id: String,
@@ -304,7 +306,7 @@ async fn the_audit_log_records_moderation_and_admin_actions() {
         .await;
     assert_eq!(page2["items"].as_array().unwrap().len(), 15);
     assert!(page2["next"].is_null());
-    assert_eq!(page2["items"][0]["id"].as_str().unwrap() < next, true);
+    assert!(page2["items"][0]["id"].as_str().unwrap() < next);
 
     // A role with bit 17 reads the log; live events go to those who can.
     let auditors = w.role(&alice, id, "Auditors", perms::VIEW_AUDIT_LOG).await;
@@ -1001,7 +1003,6 @@ async fn a_moderator_of_another_server_shows_up_in_the_audit_log_of_the_host() {
     let Some(b) = Node::new("b.test", &mesh, &[]).await else {
         return;
     };
-    const CHAT: &str = "/.p2/harmony-chat/v0";
     let tag = format!("{:x}", rand::random::<u32>());
     let bob = b.actor(&format!("bob{tag}")).await; // owner, local to the host B
     let carol = b.actor(&format!("carol{tag}")).await;

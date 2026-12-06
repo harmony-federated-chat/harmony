@@ -241,7 +241,7 @@ async fn create(
     let automod_rule = util::optional_text("automod_rule", body.automod_rule.as_deref(), 100)?;
     if let (Some(_), Some(community)) = (&automod_rule, &community_id) {
         // One open automod report per message, however many moderators' clients saw it.
-        let message = checked.first().map(|m| m.id.clone()).unwrap_or_default();
+        let message = checked.first().map_or_else(String::new, |m| m.id.clone());
         let open: Option<ReportRow> = sqlx::query_as(&format!(
             "SELECT {REPORT_COLS} FROM chat_reports WHERE community_id = $1 AND status = 'open' \
              AND automod_rule IS NOT NULL AND evidence -> 0 -> 'envelope' ->> 'id' = $2 LIMIT 1"

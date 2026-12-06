@@ -899,7 +899,12 @@ async fn a_moderator_of_another_server_acts_and_shows_up_in_the_audit_log() {
         .await
         .unwrap();
     bob_c
-        .update_member(&id, "alice@a.test", None, Some(&[role.id.clone()]))
+        .update_member(
+            &id,
+            "alice@a.test",
+            None,
+            Some(std::slice::from_ref(&role.id)),
+        )
         .await
         .unwrap();
     // She sets a slow mode, in a community on another server.

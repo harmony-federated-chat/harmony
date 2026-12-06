@@ -1191,7 +1191,7 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
         .unwrap();
     alice
         .c()
-        .update_member(&id, &mod_fid, None, Some(&[role.id.clone()]))
+        .update_member(&id, &mod_fid, None, Some(std::slice::from_ref(&role.id)))
         .await
         .unwrap();
     // Members cannot read the log; the moderator can.
@@ -1271,7 +1271,7 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
     };
     alice
         .c()
-        .set_content_rules(&[general.clone()], &rules)
+        .set_content_rules(std::slice::from_ref(&general), &rules)
         .await
         .unwrap();
     bob.expect(|e| {
@@ -1328,7 +1328,7 @@ async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
         .unwrap();
     alice
         .c()
-        .set_content_rules(&[general.clone()], &ContentRules::default())
+        .set_content_rules(std::slice::from_ref(&general), &ContentRules::default())
         .await
         .unwrap();
     assert!(bob.c().content_rules(&general).await.unwrap().is_none());
