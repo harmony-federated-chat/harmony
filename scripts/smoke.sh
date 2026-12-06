@@ -28,6 +28,7 @@ HARMONY_PORT=$HARMONY_PORT
 POCKET_ID_PORT=$POCKET_ID_PORT
 POCKET_ID_APP_URL=http://localhost:$POCKET_ID_PORT
 EOT
+[ -z "${HARMONY_IMAGE:-}" ] || echo "HARMONY_IMAGE=$HARMONY_IMAGE" >> "$envfile"
 
 PODMAN=${PODMAN:-podman}
 compose() { $COMPOSE -p "$PROJECT" --env-file "$envfile" "$@"; }
