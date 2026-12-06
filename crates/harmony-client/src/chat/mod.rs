@@ -54,6 +54,7 @@ pub use model::{
     Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready,
     Report, Role, ServerInfo, Space, VaultStatus,
 };
+pub use model::EvidenceView;
 pub use moderation::{
     AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
     MentionLimit, NewMemberRule, RateRule,

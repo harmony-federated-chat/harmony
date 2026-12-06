@@ -823,6 +823,10 @@ async fn a_reported_message_reaches_the_moderators_with_its_evidence() {
         .unwrap();
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].id, report.id);
+    let view = listed.items[0].evidence_view().expect("evidence reads");
+    assert_eq!(view.text, "buy my stuff");
+    assert_eq!(view.author, alice_fid);
+    assert_eq!(view.message_id.as_deref(), Some(seen.id.as_str()));
     let done = alice
         .c()
         .resolve_report(&report.id, true, Some("removed"))

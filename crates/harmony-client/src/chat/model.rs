@@ -452,6 +452,35 @@ pub struct Report {
     pub evidence: serde_json::Value,
 }
 
+/// The reported message as the evidence of a report shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceView {
+    /// The message's ID.
+    pub message_id: Option<String>,
+    /// Who wrote it.
+    pub author: String,
+    /// What it said (empty for a message without text).
+    pub text: String,
+}
+
+impl Report {
+    /// The first piece of evidence, read: its author and text come from the signed plaintext
+    /// the reporter's client attached. `None` if there is none or it does not parse. The
+    /// signatures are not checked here; the host checked them when it took the report.
+    #[must_use]
+    pub fn evidence_view(&self) -> Option<EvidenceView> {
+        let first = self.evidence.as_array()?.first()?;
+        let plain = harmony_e2ee::B64::decode(first.get("plaintext")?.as_str()?)?;
+        let signed: Value = serde_json::from_slice(&plain).ok()?;
+        let payload = signed.get("payload")?;
+        Some(EvidenceView {
+            message_id: first["envelope"]["id"].as_str().map(str::to_owned),
+            author: payload["author"].as_str()?.to_owned(),
+            text: payload["body"]["text"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+}
+
 /// What this actor's key backup (the vault, §4.9) looks like.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
