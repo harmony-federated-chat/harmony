@@ -265,6 +265,22 @@ impl<S: ClientStorage> ChatClient<S> {
             .unwrap_or_else(|| Arc::clone(&self.inner))
     }
 
+    /// Asks `host` to let this session send messages while the home server cannot be reached
+    /// (core §11.2.3: the availability profile). Only works after the host reported
+    /// [`Event::ContinuityChanged`] into continuity mode. The messages are sent marked as
+    /// unverified until the home server is back.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatError`] if the host is not connected or refuses.
+    pub async fn enable_availability(&self, host: &str) -> ChatResult<()> {
+        let inner = self
+            .registry
+            .connected(host)
+            .ok_or_else(|| ChatError::protocol("not connected to that host"))?;
+        inner.api.upgrade_availability(host).await
+    }
+
     /// Disconnects and stops the client; the event stream ends.
     pub fn close(&self) {
         for host in self.registry.all() {

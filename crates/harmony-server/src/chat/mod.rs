@@ -30,6 +30,7 @@ mod certs;
 mod channels;
 mod communities;
 pub mod creation;
+mod degraded;
 mod dms;
 pub mod envelope;
 mod error;

@@ -851,6 +851,55 @@ actor's certificates, and keep verifying through the old certificates, which the
 keeps serving. A migrated actor's memberships move through `POST /migration/memberships` of
 harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing chat envelopes.
 
+## §10.7.10 and §11 Continuity
+
+- **When a home server is unreachable (§11.2.2).** Per home server domain, a failed request to it
+  is an attempt; attempts less than `HARMONY_CONTINUITY_ATTEMPT_GAP_SECS` (60) after the last
+  counted one do not count; three counted attempts make it unreachable, one answer resets the
+  count (`harmony_core::continuity::Reachability`). Every request to a home server, a key trial
+  or cache refresh included, is an attempt. A background task re-evaluates all foreign sessions
+  (`federation::continuity::sweep`) and probes at least every `HARMONY_CONTINUITY_PROBE_SECS`
+  (300). The spec's TODO (a server could just claim a home server is down) is not solved;
+  it only reads what this server itself observed.
+- **State machine.** `ContinuityState::next` is the table of §11.2.2/§11.2.3: normal to restricted
+  when the cache information ran out and the home server is unreachable; restricted and
+  availability back to normal when cache information is valid; to baseline when the certificate
+  expired or was revoked or the FSAT expired. A revocation notice (§9.2) that reaches a session in
+  continuity mode downgrades it instead of ending it; without continuity mode it still ends the
+  session as before. The downgrade invalidates the FSAT, the gateway connection stays.
+- **Mode change events (opcode 13).** Sent on every transition through the hub (so they are in the
+  replay buffer), first after the Identify ACK on a fresh connection (`Greeter`), and on resume
+  after the replayed events as a new event: the replayed set is not re-numbered, so "part of
+  the replayed set" is read as "delivered with them". The optional `reason: "recovered"` of
+  `left` (§11.2.1 names it, §10.7.10 has no such member) is sent only when a baseline
+  session ends, which also closes its connection with 4003.
+- **BSAT.** `fbsat_` and 32 random bytes (`bsat_` is taken by bot keys). It is issued by
+  `POST /session/auth` instead of an FSAT when the home server cannot vouch for the certificate
+  (unreachable, revoked or expired) and this server holds a copy of it from an earlier key trial
+  (`foreign_certs`); the answer has `"profile": "baseline"`. The signature is checked against the
+  copy without judging its validity (`KeyTrialRequest::verify_key_proof`). Only the gateway and
+  the old-actor re-signing routes accept it; chat and everything else answer 401. It ends when
+  the certificate validates normally again (`left`, `recovered`), when a new FSAT is issued, or
+  after 30 days. "Known" means a stored copy from an earlier key trial: content signed with a
+  certificate is not enough, since a copy is needed to check the key.
+- **Availability upgrade.** `POST /session/upgrade` with the FSAT as bearer and a key trial body
+  (`challenge` from `GET /session/auth`, `signature`, `federation_id`, `cert_serial`) for the
+  session's own certificate, checked against the copy. Allowed only in restricted (the call is
+  repeatable in availability). A session in availability stays there until normal or baseline.
+- **Degraded messages (§11.2.3, §11.4).** Under availability, chat accepts a message whose
+  author's status is unverifiable but whose certificate copy is valid now and belongs to the
+  session. It is stored with `verification = degradedContinuity` and a row in
+  `continuity_resolutions` (certificate serial, send time = acceptance time in seconds) in the
+  same transaction. Resolution asks the home server for a point-in-time window covering the
+  newest send time, applies it to every record it covers, and repeats for the rest. The
+  window's signature and coverage are checked; `invalidatedAt <= sent` gives `revoked`, else
+  `currentVerified`; no evidence leaves the message degraded, and it is retried at every probe.
+  Viewers hear of it with the chat event `message.verification` (the spec asks services to
+  define one); clients also learn it when they read the message.
+- **Not built.** Relaying degraded messages to other servers (chat has no relaying), the
+  availability profile for extensions other than chat, and baseline re-signing of chat envelopes
+  (see §12).
+
 ## Interop with polyproto-rs
 
 Tests: `interop/polyproto-rs/` (`make interop`), against `polyproto =0.22.0-alpha.3` (2026-11-19,

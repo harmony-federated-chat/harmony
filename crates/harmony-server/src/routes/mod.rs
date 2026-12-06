@@ -78,6 +78,12 @@ pub fn router(state: AppState) -> Router {
     // tests build the router outside a runtime; they need no housekeeping.
     if tokio::runtime::Handle::try_current().is_ok() {
         drop(handle.spawn_sweeper(CHAT_SWEEP_PERIOD));
+        // Continuity (core §11): sessions of actors whose home server is down, and the messages
+        // accepted meanwhile.
+        drop(crate::federation::continuity::spawn(
+            &state,
+            std::sync::Arc::new(crate::federation::continuity::ChatApplier(handle.clone())),
+        ));
     }
     extensions.push(chat);
     extensions.push(crate::admin::extension());

@@ -127,6 +127,7 @@ struct Pair {
     urls: HashMap<String, String>,
     // The servers stay alive for the test.
     nodes: (Node, Node),
+    mesh: Arc<Mesh>,
 }
 
 async fn start(
@@ -155,9 +156,14 @@ async fn pair() -> Option<Pair> {
 
 /// The same, with settings for the first server (a.test).
 async fn pair_with(a_settings: &[(&str, &str)]) -> Option<Pair> {
+    pair_full(a_settings, &[]).await
+}
+
+/// The same, with settings for both servers.
+async fn pair_full(a_settings: &[(&str, &str)], b_settings: &[(&str, &str)]) -> Option<Pair> {
     let mesh = Arc::new(Mesh::default());
     let a = Node::new("a.test", &mesh, a_settings).await?;
-    let b = Node::new("b.test", &mesh, &[]).await?;
+    let b = Node::new("b.test", &mesh, b_settings).await?;
     let urls: HashMap<String, String> = HashMap::from([
         ("a.test".to_owned(), serve(&a).await),
         ("b.test".to_owned(), serve(&b).await),
@@ -177,6 +183,7 @@ async fn pair_with(a_settings: &[(&str, &str)]) -> Option<Pair> {
         directory,
         urls,
         nodes: (a, b),
+        mesh,
     })
 }
 
@@ -323,6 +330,130 @@ async fn an_actor_of_another_server_joins_and_chats() {
         .await
         .unwrap();
     expect_text(&mut bob_ev, "hello from a.test").await;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// Waits for an event `want` accepts.
+async fn expect_event<T>(events: &mut ChatEvents, mut want: impl FnMut(&Event) -> Option<T>) -> T {
+    tokio::time::timeout(WAIT, async {
+        while let Some(e) = events.next_event().await {
+            if let Some(found) = want(&e) {
+                return Some(found);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the event came in time")
+    .expect("the event stream ended")
+}
+
+/// The home server of Alice goes down while she is in Bob's community on b.test: b.test tells
+/// her client it is read-only for her (core §11.3), she lets it send messages anyway (§11.2.3),
+/// Bob sees them as unverified, and when a.test is back the host resolves them (§11.4) and the
+/// clients hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_server_outage_is_reported_and_degraded_messages_resolve() {
+    use harmony_client::chat::HostVerification;
+    use harmony_core::continuity::ContinuityState;
+    use harmony_core::gateway::ContinuityProfile;
+    use harmony_server::federation::continuity::{self, ChatApplier};
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        mesh,
+        nodes: (_a, b),
+    }) = pair_full(
+        &[("HARMONY_CACHE_TTL_SECS", "1")],
+        &[
+            ("HARMONY_CONTINUITY_ATTEMPTS", "5"),
+            ("HARMONY_CONTINUITY_ATTEMPT_GAP_SECS", "0"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Outage").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    bob_c.send_text(&general, "before").await.unwrap();
+    expect_text(&mut alice_ev, "before").await;
+    alice_c.send_text(&general, "hi").await.unwrap();
+    expect_text(&mut bob_ev, "hi").await;
+
+    mesh.set_down("a.test", true);
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    for _ in 0..3 {
+        continuity::sweep(&b.state).await;
+    }
+    let restricted = ContinuityState::In(ContinuityProfile::Restricted);
+    expect_event(&mut alice_ev, |e| match e {
+        Event::ContinuityChanged { host, state } if host == "b.test" && *state == restricted => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    // Read-only: sending is refused until she asks for the availability profile.
+    assert!(alice_c.send_text(&general, "nope").await.is_err());
+    alice_c.enable_availability("b.test").await.unwrap();
+    alice_c.send_text(&general, "from the dark").await.unwrap();
+    let degraded = expect_event(&mut bob_ev, |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m)
+            if m.text() == Some("from the dark") =>
+        {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(degraded.host_verification, HostVerification::Degraded);
+
+    mesh.set_down("a.test", false);
+    let (_ext, handle) = harmony_server::chat::extension_with_handle(
+        &b.state,
+        harmony_server::chat::ChatServices::new(&b.state),
+    );
+    assert_eq!(
+        continuity::resolve_pending(&b.state, &ChatApplier(handle)).await,
+        1
+    );
+    let id = degraded.id.clone();
+    let resolved = expect_event(&mut bob_ev, |e| match e {
+        Event::MessageVerified {
+            message_id,
+            verification,
+            ..
+        } if *message_id == id => Some(*verification),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved, HostVerification::Current);
+    continuity::sweep(&b.state).await;
+    expect_event(&mut alice_ev, |e| match e {
+        Event::ContinuityChanged { host, state }
+            if host == "b.test" && *state == ContinuityState::Normal =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
     alice_c.close();
     bob_c.close();
 }
@@ -565,6 +696,7 @@ async fn members_on_another_server_refuse_an_unapproved_device() {
         directory,
         urls,
         nodes: (a, b),
+        ..
     }) = pair().await
     else {
         return;

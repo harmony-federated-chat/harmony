@@ -33,6 +33,23 @@ pub enum Event {
     },
     /// The initial state after (re)subscribing. Rebuild everything from it.
     Ready(Box<Ready>),
+    /// A host's continuity mode changed (core §11.3): the actor's home server cannot be reached
+    /// from `host`, which therefore limits this session. `Normal` means everything works again.
+    ContinuityChanged {
+        /// The host's domain.
+        host: String,
+        /// The state now.
+        state: harmony_core::continuity::ContinuityState,
+    },
+    /// The host reclassified a message it had accepted as degraded (core §11.4).
+    MessageVerified {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        message_id: String,
+        /// The final state.
+        verification: super::message::HostVerification,
+    },
     /// A community was created or joined.
     CommunityCreated(CommunityView),
     /// A community changed.

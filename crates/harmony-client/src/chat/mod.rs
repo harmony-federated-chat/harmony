@@ -40,7 +40,8 @@ pub use events::{Event, SignIn, translate_plain};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
 pub use message::{
-    Mentions, Message, MessageBody, MessageContent, MessageDraft, Pending, Reaction,
+    HostVerification, Mentions, Message, MessageBody, MessageContent, MessageDraft, Pending,
+    Reaction,
 };
 pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,

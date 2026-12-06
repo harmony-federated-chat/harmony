@@ -51,7 +51,6 @@ impl AppState {
     /// Creates the state.
     #[must_use]
     pub fn new(config: Config, pool: PgPool) -> Self {
-        // HSATs and FSATs authenticate gateway connections. BSATs are not issued.
         let auth = AuthRuntime::default();
         auth.set_actor_lookup(Arc::new(ScimActorLookup::new(
             pool.clone(),
@@ -77,12 +76,27 @@ impl AppState {
             Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
             federation.fsat.clone(),
         ));
+        // The gateway also accepts baseline tokens, so that a baseline session hears of continuity
+        // mode changes (core §6.4); no other route does.
+        let gateway_tokens = Arc::new(
+            TokenAuthenticator::new(
+                Arc::new(HsatAuthenticator::new(pool.clone(), Arc::clone(&auth))),
+                federation.fsat.clone(),
+            )
+            .with_baseline(federation.bsat.clone()),
+        );
         let gateway = GatewayState::new(
             config.gateway.clone(),
-            tokens.clone(),
+            gateway_tokens,
             Arc::new(StaticServices::new([crate::chat::SERVICE])),
         )
-        .with_greeter(Arc::new(CertChangeGreeter::new(pool.clone())));
+        .with_greeter(Arc::new(
+            crate::federation::continuity::ContinuityGreeter::new(
+                Arc::new(CertChangeGreeter::new(pool.clone())),
+                federation.sessions.clone(),
+                Arc::clone(&federation.resolver),
+            ),
+        ));
         let config = Arc::new(config);
         // HSATs and session records decide who may be issued an ID-Cert.
         let issuance = SessionIssuance::new(Arc::clone(&config), pool.clone(), Arc::clone(&auth));

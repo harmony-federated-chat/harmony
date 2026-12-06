@@ -30,6 +30,28 @@ pub(crate) struct Api {
 }
 
 impl Api {
+    /// Asks the host (whose domain is `host_domain`) to upgrade this session to the availability
+    /// profile (core §11.2.3) with a key trial.
+    pub(crate) async fn upgrade_availability(&self, host_domain: &str) -> ChatResult<()> {
+        let token = self.tokens.token().await?;
+        let (key, cert) = self.tokens.identity()?;
+        let fid = cert
+            .fid()
+            .ok_or_else(|| ChatError::protocol("the certificate has no FID"))?;
+        crate::federation::FederationClient::new(self.http.clone())
+            .upgrade_to_availability(
+                &self.server,
+                host_domain,
+                &crate::federation::Fsat::new(token),
+                fid,
+                cert.serial(),
+                &key,
+                super::now_ms() / 1000,
+            )
+            .await
+            .map_err(|e| ChatError::Transport(format!("upgrading the session: {e}")))
+    }
+
     pub(crate) fn new(server_url: &str, tokens: Arc<dyn TokenSource>) -> ChatResult<Self> {
         let server = server_url.trim_end_matches('/');
         let url = reqwest::Url::parse(server)
