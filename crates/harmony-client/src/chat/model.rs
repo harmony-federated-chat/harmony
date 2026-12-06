@@ -411,6 +411,11 @@ pub struct Ready {
     /// Own profile (provider only).
     #[serde(default)]
     pub profile: Option<Profile>,
+    /// Whether this ready came from the account's home server, not from a community host on
+    /// another server. Set by the client: a foreign session carries the home session id, so the
+    /// fields above cannot tell them apart.
+    #[serde(skip)]
+    pub is_home: bool,
 }
 
 /// Settings of a new channel.

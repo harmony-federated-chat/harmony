@@ -523,7 +523,8 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
-        let ready: Ready = parse(data, "ready")?;
+        let mut ready: Ready = parse(data, "ready")?;
+        ready.is_home = self.home;
         for view in &ready.communities {
             self.remember_view(view);
         }

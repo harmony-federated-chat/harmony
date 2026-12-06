@@ -342,7 +342,12 @@ impl Dev {
         .await
         .unwrap();
         // The first thing a device gets is its state.
-        wait_event(&mut events, |e| matches!(e, Event::Ready(_)).then_some(())).await;
+        let is_home = wait_event(&mut events, |e| match e {
+            Event::Ready(r) => Some(r.is_home),
+            _ => None,
+        })
+        .await;
+        assert!(is_home, "the first ready comes from the home server");
         self.client = Some(client);
         self.events = Some(events);
     }
