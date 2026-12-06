@@ -33,3 +33,13 @@ yanked version (`Extension::yanked`) stays mounted: yanking only deprecates (§1
 (`Missing`, `IncompatibleVersion`, `Yanked`). `ChatClient::start` calls `chat::check_server`
 first and fails with `ChatError::Extension` unless the server offers `harmony-chat` `0.1.x`.
 Versions and requirements live in `harmony_core::extension` (`Version`, `VersionReq`).
+
+## Continuity (core §11)
+
+The continuity profiles are look-up tables an extension may extend, never narrow (§11.2). The
+server has `harmony_core::continuity::Operation` for the core operations. An extension that
+stores things for foreign actors decides which of its writes are "non-sensitive" (§11.2.3), and
+how it marks what it accepted that way (`degradedContinuity`). To resolve such records it writes
+a row in `continuity_resolutions` in the same transaction as the content and implements
+`federation::continuity::Applier` for the outcome; `harmony-chat` does this for messages (see
+its §9.3 and docs/spec-notes.md).
