@@ -840,6 +840,34 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
+    /// Sets the positions of some roles (§5.5: 1 is the lowest; `@everyone` stays at 0). Every
+    /// position must stay unique in the community. Returns all roles afterwards.
+    ///
+    /// # Errors
+    ///
+    /// On any API error, such as a role at or above the caller's own highest role.
+    pub async fn reposition_roles(
+        &self,
+        community_id: &str,
+        positions: &[(String, i32)],
+    ) -> ChatResult<Vec<Role>> {
+        let host = self.on(community_id);
+        let body: Vec<Value> = positions
+            .iter()
+            .map(|(id, position)| json!({ "id": id, "position": position }))
+            .collect();
+        let page: Paged<Role> = host
+            .api
+            .typed(
+                Method::PUT,
+                &format!("/communities/{community_id}/roles/positions"),
+                &[],
+                Some(&Value::Array(body)),
+            )
+            .await?;
+        Ok(page.items)
+    }
+
     /// Deletes a role.
     ///
     /// # Errors

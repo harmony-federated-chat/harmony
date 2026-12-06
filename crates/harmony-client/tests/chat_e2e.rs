@@ -1471,3 +1471,65 @@ async fn ignored_and_blocked_requests_stay_quiet_and_settings_skip_the_list() {
     bob.stop();
     eve.stop();
 }
+
+/// Roles can be moved in the hierarchy; the host keeps positions unique and `@everyone` at 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_are_repositioned() {
+    use harmony_client::chat::NewRole;
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (id, _) = community(&alice).await;
+    let mut ids = Vec::new();
+    for name in ["Low", "High"] {
+        let r = alice
+            .c()
+            .create_role(
+                &id,
+                &NewRole {
+                    name: name.into(),
+                    ..NewRole::default()
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(r.id);
+    }
+    let by_position = |roles: &[harmony_client::chat::Role]| {
+        let mut r: Vec<_> = roles.iter().filter(|r| r.position > 0).collect();
+        r.sort_by_key(|r| std::cmp::Reverse(r.position));
+        r.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+    };
+    let before = alice.c().list_roles(&id).await.unwrap();
+    // New roles go to position 1, so "High" was made last and sits lowest.
+    let (low, high) = (
+        before.iter().find(|r| r.id == ids[0]).unwrap().position,
+        before.iter().find(|r| r.id == ids[1]).unwrap().position,
+    );
+    assert!(high < low);
+    let after = alice
+        .c()
+        .reposition_roles(&id, &[(ids[0].clone(), high), (ids[1].clone(), low)])
+        .await
+        .unwrap();
+    assert_eq!(by_position(&after)[..2], ["High", "Low"]);
+    assert_eq!(by_position(&alice.c().list_roles(&id).await.unwrap())[..2], ["High", "Low"]);
+    // Duplicate positions and @everyone are refused.
+    assert!(
+        alice
+            .c()
+            .reposition_roles(&id, &[(ids[0].clone(), high)])
+            .await
+            .is_err()
+    );
+    assert!(
+        alice
+            .c()
+            .reposition_roles(&id, &[(id.clone(), 5)])
+            .await
+            .is_err()
+    );
+    alice.stop();
+}
