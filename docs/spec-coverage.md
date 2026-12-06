@@ -81,3 +81,4 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §6.10 Input Constrained Device Authentication | Implemented (approval on a signed-in device) | same |
 | Core §12.2–§12.7 Migrations | Implemented (Harmony-defined routes, see spec-notes) | `crates/harmony-server/tests/migration.rs`, `crates/harmony-client/tests/migration.rs` |
 | Chat §8 Migration routes | Partial (memberships move; envelopes are not re-signed or exported) | same |
+| Core §10.7.10 opcode 13, §11 Continuity | Implemented for chat (profiles, mode changes, §11.4 resolution); relaying degraded messages and non-chat availability not built | `crates/harmony-server/tests/continuity.rs`, `chat_federation_e2e` |
