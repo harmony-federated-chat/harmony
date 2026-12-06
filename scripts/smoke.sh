@@ -34,6 +34,7 @@ compose() { $COMPOSE -p "$PROJECT" --env-file "$envfile" "$@"; }
 
 cleanup() {
     status=$?
+    [ -n "${watchdog:-}" ] && kill "$watchdog" 2>/dev/null || true
     if [ "$status" -ne 0 ]; then
         echo "smoke test failed; container logs follow" >&2
         compose logs --tail 40 >&2 || true
@@ -62,6 +63,12 @@ wait_for() { # description, url
     echo "ok: $1"
 }
 
+# A stack of an earlier run with the same project name would keep its volumes, and Pocket ID
+# cannot decrypt them with the new key (it crash-loops). Start from nothing.
+compose down -v --remove-orphans >/dev/null 2>&1 || true
+# A watchdog: whatever hangs, the run ends with an error instead of waiting for ever.
+( sleep "${SMOKE_MAX_SECS:-1800}"; echo "smoke test exceeded ${SMOKE_MAX_SECS:-1800}s; giving up" >&2; kill -TERM $$ ) &
+watchdog=$!
 compose up -d --build
 
 base=http://localhost:$HARMONY_PORT

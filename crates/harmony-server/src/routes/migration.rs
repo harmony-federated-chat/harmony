@@ -984,17 +984,18 @@ async fn import(
 }
 
 /// Deletes the Pocket ID user behind `fid` through the admin API, if Pocket ID is configured. The
-/// user is the account row's external ID, else the subject of the actor's person sessions (bot
-/// sessions carry no user). A user Pocket ID does not know is fine.
+/// user is the account row's external ID and the subjects of the actor's sessions issued by Pocket ID. A user Pocket ID does not know is fine.
 async fn delete_pocket_user(state: &AppState, fid: &Fid) -> Result<(), ApiError> {
     let Some(config) = state.config.pocket_id.as_ref() else {
         return Ok(());
     };
+    // Only subjects of Pocket ID itself (its issuer is its public URL): another identity
+    // provider's subject must never be taken for a Pocket ID user.
     let mut subjects: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT oidc_sub FROM sessions WHERE actor_fid = $1 AND oidc_iss <> $2",
+        "SELECT DISTINCT oidc_sub FROM sessions WHERE actor_fid = $1 AND rtrim(oidc_iss, '/') = $2",
     )
     .bind(fid.to_string())
-    .bind(crate::repo::BOT_ISS)
+    .bind(config.public_url.trim_end_matches('/'))
     .fetch_all(&state.pool)
     .await?;
     if let Some(actor) = state.actors().find_by_localpart(fid.local_name()).await?

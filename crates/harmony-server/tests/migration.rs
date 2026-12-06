@@ -1360,6 +1360,7 @@ async fn deleting_an_account_deletes_the_pocket_id_user_too() {
     let (url, log) = fake_pocket(204).await;
     let Some((a, _b)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
         ("HARMONY_POCKET_ID_API_KEY", "key"),
     ])
     .await
@@ -1367,6 +1368,25 @@ async fn deleting_an_account_deletes_the_pocket_id_user_too() {
         return;
     };
     let old = a.actor("alice").await;
+    harmony_server::repo::sessions::SessionRepo::new(a.pool.clone())
+        .create_pending_session(
+            &harmony_server::repo::sessions::NewSession {
+                actor_fid: &old.fid.to_string(),
+                iss: "https://other-idp.test",
+                sub: "someone-else",
+                sid: None,
+                scopes: "",
+                client_hint: None,
+            },
+            &harmony_server::repo::sessions::NewCode {
+                code_hash: b"x",
+                redirect_uri: "http://127.0.0.1/cb",
+                code_challenge: "x",
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
     let (s, ..) = a
         .raw(
             "DELETE",
@@ -1377,7 +1397,8 @@ async fn deleting_an_account_deletes_the_pocket_id_user_too() {
         )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    // The test session's subject is the localpart.
+    // The test session's subject is the localpart; a subject of another identity provider is
+    // not a Pocket ID user and is left alone.
     assert_eq!(*log.lock().unwrap(), vec!["alice".to_owned()]);
 }
 
@@ -1398,6 +1419,7 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
     let (url, log) = fake_pocket(503).await;
     let Some((a, _b)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
         ("HARMONY_POCKET_ID_API_KEY", "key"),
     ])
     .await
@@ -1422,6 +1444,7 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
     let (url, log) = fake_pocket(404).await;
     let Some((c, _d)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
         ("HARMONY_POCKET_ID_API_KEY", "key"),
     ])
     .await
