@@ -109,10 +109,7 @@ impl FromRequestParts<ChatState> for Caller {
         let caller = Self {
             fid: key.fid.to_string(),
             session: key.session.to_string(),
-            local: key
-                .fid
-                .domain()
-                .eq_ignore_ascii_case(&state.config().domain),
+            local: key.fid.host().eq_ignore_ascii_case(&state.config().domain),
             continuity,
         };
         state.touch_device(&caller).await?;

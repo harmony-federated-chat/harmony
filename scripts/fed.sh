@@ -13,7 +13,8 @@
 #   scripts/fed.sh env       print the settings other scripts need (FED_DIR, ports, ...)
 #
 # Settings (environment): FED_DIR (default <repo>/.fed), FED_PROJECT (compose project,
-# default harmony-fed), FED_HTTPS_PORT (host port of the proxy, default 443),
+# default harmony-fed), FED_HTTPS_PORT (host port of the proxy, default 443; another port
+# becomes part of the servers' names: a.localhost:8443, alice@a.localhost:8443),
 # POCKET_ID_A_PORT / POCKET_ID_B_PORT (default 1411 / 1412), FED_CACHE_TTL_SECS (home
 # server cache validity, default 3600), FED_ALLOW_A/B and FED_BLOCK_A/B (server-wide
 # federation lists), COMPOSE (default: "$PODMAN compose").
@@ -32,6 +33,14 @@ export POCKET_ID_B_PORT=${POCKET_ID_B_PORT:-1412}
 export FED_CACHE_TTL_SECS=${FED_CACHE_TTL_SECS:-3600}
 export FED_ALLOW_A=${FED_ALLOW_A:-} FED_ALLOW_B=${FED_ALLOW_B:-}
 export FED_BLOCK_A=${FED_BLOCK_A:-} FED_BLOCK_B=${FED_BLOCK_B:-}
+export FED_IMAGE=${FED_IMAGE:-localhost/harmony-server:fed}
+# Without host port 443 the servers are named with the port (a.localhost:8443); the proxy also
+# listens on it inside the network (on 444 when the port is 443: Caddy cannot bind 443 twice).
+if [ "$FED_HTTPS_PORT" = 443 ]; then
+    export FED_PORT_SUFFIX= FED_EXTRA_PORT=444
+else
+    export FED_PORT_SUFFIX=:$FED_HTTPS_PORT FED_EXTRA_PORT=$FED_HTTPS_PORT
+fi
 FILE=$ROOT/deploy/federation/compose.yaml
 
 compose() { $COMPOSE -p "$FED_PROJECT" -f "$FILE" --env-file "$FED_DIR/env" "$@"; }
@@ -79,7 +88,7 @@ EOT
     {
         cat "$FED_DIR/secrets.env"
         for v in FED_DIR FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS \
-            FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B; do
+            FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B FED_PORT_SUFFIX FED_EXTRA_PORT FED_IMAGE; do
             echo "$v=${!v}"
         done
     } > "$FED_DIR/env"
@@ -93,7 +102,7 @@ case "${1:-}" in
         compose up -d --build
         cat <<EOT
 
-Two servers are starting: https://a.localhost and https://b.localhost
+Two servers are starting: https://a.localhost$FED_PORT_SUFFIX and https://b.localhost$FED_PORT_SUFFIX
 (Pocket ID: http://localhost:$POCKET_ID_A_PORT and http://localhost:$POCKET_ID_B_PORT).
 Trust this CA in your browser or desktop app:  $FED_DIR/ca.pem
 Setup links for the administrators:  scripts/fed.sh logs | grep 'ADMIN SETUP'
@@ -131,7 +140,7 @@ EOT
         compose "$@"
         ;;
     *)
-        sed -n '5,22p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '5,23p' "$0" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac

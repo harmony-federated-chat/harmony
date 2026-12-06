@@ -132,11 +132,11 @@ impl ChallengeString {
     /// # Errors
     ///
     /// [`ChallengeError::InvalidServer`] unless `requesting_server` is a
-    /// lowercase domain name, and [`ChallengeError::NonceLength`] or
+    /// lowercase domain name with an optional port, and [`ChallengeError::NonceLength`] or
     /// [`ChallengeError::NonceChar`] unless the nonce is 32 to 256 printable
     /// ASCII characters without spaces.
     pub fn new(requesting_server: &str, nonce: &str, expires: u64) -> Result<Self, ChallengeError> {
-        crate::fid::validate_domain(requesting_server).map_err(ChallengeError::InvalidServer)?;
+        crate::fid::validate_host(requesting_server).map_err(ChallengeError::InvalidServer)?;
         if let Some(c) = nonce.chars().find(|c| !c.is_ascii_graphic()) {
             return Err(ChallengeError::NonceChar(c));
         }

@@ -95,7 +95,7 @@ pub async fn facts_for(resolver: &CertResolver, s: &ForeignSession) -> Facts {
     };
     Facts {
         cache_valid: matches!(status, CertStatus::Current(_)),
-        home_unreachable: resolver.home_unreachable(s.fid.domain()),
+        home_unreachable: resolver.home_unreachable(&s.fid.host()),
         cert_expired: matches!(status, CertStatus::Rejected),
         cert_revoked: matches!(status, CertStatus::Revoked),
         session_valid: s.expires_at > now,

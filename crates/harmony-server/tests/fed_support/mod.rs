@@ -118,7 +118,7 @@ impl Peers for Mesh {
                 Some(at) => format!("/idcert/actor/{fid}?timestamp={at}"),
                 None => format!("/idcert/actor/{fid}"),
             };
-            let value = self.get(fid.domain(), &path).await?;
+            let value = self.get(&fid.host(), &path).await?;
             value["certs"]
                 .as_array()
                 .unwrap()

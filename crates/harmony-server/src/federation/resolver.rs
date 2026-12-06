@@ -144,7 +144,7 @@ impl Peers for Tracked {
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.actor_certs(fid, at).await;
-            self.note(fid.domain(), &result);
+            self.note(&fid.host(), &result);
             result
         })
     }
@@ -152,7 +152,7 @@ impl Peers for Tracked {
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.redirect_of(fid).await;
-            self.note(fid.domain(), &result);
+            self.note(&fid.host(), &result);
             result
         })
     }
@@ -263,7 +263,7 @@ impl CertResolver {
             return Err(PeerError::Invalid("server not allowed".into()));
         }
         let now = now_secs();
-        let homes = self.home_certs(fid.domain(), now).await?;
+        let homes = self.home_certs(&fid.host(), now).await?;
         let bundles = self.peers().actor_certs(fid, Some(at)).await?;
         let bundle = bundles
             .into_iter()
@@ -394,7 +394,7 @@ impl CertResolver {
         serial: &Serial,
         now: u64,
     ) -> Result<ActorEntry, PeerError> {
-        let homes = self.home_certs(fid.domain(), now).await?;
+        let homes = self.home_certs(&fid.host(), now).await?;
         let peers = self.peers();
         let pick = |bundles: Vec<CertBundle>| {
             bundles.into_iter().find(|b| {

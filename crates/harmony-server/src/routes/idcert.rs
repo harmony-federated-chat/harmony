@@ -151,7 +151,7 @@ pub(super) fn local_fid(state: &AppState, raw: &str) -> Result<Fid, ApiError> {
     let fid: Fid = raw.parse().map_err(|_| {
         ApiError::validation(vec![FieldError::new("fid", "not a valid federation ID")])
     })?;
-    if fid.domain() != state.config.domain {
+    if !fid.host().eq_ignore_ascii_case(&state.config.domain) {
         return Err(ApiError::new(ErrorCode::NotFound)
             .detail("this server does not serve actors of that domain"));
     }
@@ -226,7 +226,7 @@ fn parse_csr(state: &AppState, body: &CsrRequest) -> Result<ActorCsr, ApiError> 
             "must carry a federation ID and a session ID".into(),
         ));
     };
-    if fid.domain() != state.config.domain {
+    if !fid.host().eq_ignore_ascii_case(&state.config.domain) {
         return Err(invalid(format!(
             "the federation ID must be in {}",
             state.config.domain

@@ -207,7 +207,7 @@ impl FsatRepo {
         )
         .bind(id)
         .bind(new.fid.to_string())
-        .bind(new.fid.domain())
+        .bind(new.fid.host())
         .bind(new.session_id.as_str())
         .bind(new.cert_serial)
         .bind(new.token_hash)
@@ -493,7 +493,7 @@ impl SessionAuthenticator for FsatAuthenticator {
                 // The cache information ran out and the home server is deemed unreachable: the
                 // session is honoured under the restricted profile, or availability if it was
                 // upgraded (§11.2.2).
-                CertStatus::Unavailable if self.resolver.home_unreachable(found.fid.domain()) => {
+                CertStatus::Unavailable if self.resolver.home_unreachable(&found.fid.host()) => {
                     Ok(session(Some(
                         found.continuity.unwrap_or(ContinuityProfile::Restricted),
                     )))
