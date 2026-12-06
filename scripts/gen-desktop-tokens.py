@@ -5,7 +5,7 @@
 
 The desktop's two `Tokens` values (dark, light) come from here; `theme.rs` has a unit test that
 reads tokens.json again and fails if the generated file is out of date. Run after editing the JSON:
-  python3 scripts/gen-desktop-tokens.py
+  python3 scripts/gen-desktop-tokens.py && cargo fmt --all
 """
 
 import json
