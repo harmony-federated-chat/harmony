@@ -63,6 +63,9 @@ pub struct ForeignSession {
     pub session_id: SessionId,
     /// When the token expires (UNIX seconds).
     pub expires_at: u64,
+    /// `true` if the host could not check the certificate with the home server and gave a
+    /// baseline token (BSAT, core §11.2.1): it only allows migrating content, not chatting.
+    pub baseline: bool,
 }
 
 /// Why a federation call failed.
@@ -125,6 +128,8 @@ struct TrialAnswer {
     access_token: String,
     session_id: SessionId,
     expires_at: u64,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// Federation calls of an actor's client.
@@ -185,7 +190,49 @@ impl FederationClient {
             token: Fsat::new(answer.access_token),
             session_id: answer.session_id,
             expires_at: answer.expires_at,
+            baseline: answer.profile.as_deref() == Some("baseline"),
         })
+    }
+
+    /// Asks the host to upgrade the session `fsat` from the restricted to the availability
+    /// profile (core §11.2.3), which lets it send messages while the home server is down. The
+    /// key trial is run against the host's copy of the certificate.
+    ///
+    /// # Errors
+    ///
+    /// [`FederationError::Server`] if the host refuses (the session is not in continuity mode,
+    /// or the trial fails).
+    pub async fn upgrade_to_availability(
+        &self,
+        server_url: &str,
+        host_domain: &str,
+        fsat: &Fsat,
+        fid: &Fid,
+        cert_serial: &Serial,
+        key: &SigningKey,
+        now: u64,
+    ) -> Result<(), FederationError> {
+        let base = base(server_url)?;
+        let response = self
+            .http
+            .get(format!("{base}{CORE}/session/auth"))
+            .send()
+            .await?;
+        let text = check(response).await?.bytes().await?;
+        let challenge = ChallengeString::parse_for_actor(&text, host_domain, now)?;
+        let trial = KeyTrialRequest::new(&challenge, key, fid.clone(), cert_serial.clone());
+        let mut body =
+            serde_json::to_value(&trial).map_err(|e| FederationError::Protocol(e.to_string()))?;
+        body["challenge"] = json!(String::from_utf8_lossy(&challenge.to_canonical_vec()));
+        let response = self
+            .http
+            .post(format!("{base}{CORE}/session/upgrade"))
+            .bearer_auth(fsat.expose())
+            .json(&body)
+            .send()
+            .await?;
+        check(response).await?;
+        Ok(())
     }
 
     /// Tells the server at `server_url` that the ID-Cert `serial` of `fid`
