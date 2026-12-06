@@ -189,6 +189,7 @@ ok "B rejects the revoked session once its cache information ran out (TTL ${TTL}
 # B knows the certificate, so it may give a baseline token (core 11.2.1); that is no FSAT and
 # grants no chat.
 if revoked_token=$(probe fsat --server "$(url b)" --domain b.localhost --dir /work/alice1 2>/dev/null | json "d['access_token']"); then
+    case "$revoked_token" in fbsat_*) ;; *) die "B gave the revoked certificate a token that is no baseline token" ;; esac
     [ "$(code -H "Authorization: Bearer $revoked_token" "$chat/communities")" = 401 ] \
         || die "B gave the revoked certificate a token that opens chat"
 fi
