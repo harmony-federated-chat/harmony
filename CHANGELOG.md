@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Moderation (chat spec §2.12–2.15, v0.2): audit log with `VIEW_AUDIT_LOG`, per-channel slow mode,
+  member timeouts, host auto-moderation on metadata (mentions, rate, attachments, new members),
+  encrypted keyword rules enforced by members' apps, and a desktop moderation screen for reports,
+  the audit log, rules and slow mode.
 - Visible read receipts in DMs, group DMs and community channels (chat spec §2.10.1, v0.2), with a
   one-way opt-out (global and per DM): the `read.update` event and `GET /channels/{cid}/read-positions`.
 - Profile pages and personas (chat spec §2.11, v0.2): bio, banner, community banners, account
