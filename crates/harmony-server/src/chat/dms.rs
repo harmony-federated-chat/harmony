@@ -33,6 +33,10 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/dms", get(list).post(create))
         .route("/dms/{cid}", patch(update))
         .route("/dms/{cid}/recipients/{fid}", put(add).delete(remove))
+        .route(
+            "/dms/{cid}/recipients/@me/persona",
+            put(set_persona).delete(clear_persona),
+        )
 }
 
 #[derive(Deserialize)]
@@ -43,7 +47,23 @@ struct CreateBody {
 
 async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, Vec<String>)> {
     let recipients = access::dm_recipients(state.pool(), &channel.id).await?;
-    Ok((channel.json(state.host(), Some(&recipients)), recipients))
+    let mut json = channel.json(state.host(), Some(&recipients));
+    // The personas the participants present here (spec §2.11.5); expired ones are left out.
+    let personas: Vec<(String, sqlx::types::Json<Value>)> = sqlx::query_as(
+        "SELECT fid, persona FROM chat_dm_recipients \
+         WHERE channel_id = $1 AND persona IS NOT NULL ORDER BY fid",
+    )
+    .bind(&channel.id)
+    .fetch_all(state.pool())
+    .await?;
+    let shown: serde_json::Map<String, Value> = personas
+        .into_iter()
+        .filter_map(|(fid, cert)| super::model::unexpired(&cert.0).map(|c| (fid, c.clone())))
+        .collect();
+    if !shown.is_empty() {
+        json["personas"] = Value::Object(shown);
+    }
+    Ok((json, recipients))
 }
 
 /// Asks the creating device to make the MLS group of a DM (spec §4.3.5).
@@ -342,4 +362,50 @@ async fn remove(
         scope::reconcile_group(&state, group).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /dms/{cid}/recipients/@me/persona` (spec §2.11.5, §5.6): present a persona in this DM
+/// with a certificate scoped to it. A participant of another server calls with its FSAT.
+async fn set_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+    ChatJson(cert): ChatJson<harmony_core::persona::PersonaCert>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if !access.channel.is_dm() {
+        return Err(ChatError::not_found());
+    }
+    super::members::check_persona_cert(&state, &caller.fid, &format!("dm:{cid}"), &cert).await?;
+    store_persona(&state, &access.channel, &caller.fid, serde_json::to_value(&cert).ok()).await
+}
+
+/// `DELETE /dms/{cid}/recipients/@me/persona`: back to the root identity in this DM.
+async fn clear_persona(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if !access.channel.is_dm() {
+        return Err(ChatError::not_found());
+    }
+    store_persona(&state, &access.channel, &caller.fid, None).await
+}
+
+async fn store_persona(
+    state: &ChatState,
+    channel: &ChannelRow,
+    fid: &str,
+    persona: Option<Value>,
+) -> ChatResult<Json<Value>> {
+    sqlx::query("UPDATE chat_dm_recipients SET persona = $3 WHERE channel_id = $1 AND fid = $2")
+        .bind(&channel.id)
+        .bind(fid)
+        .bind(persona)
+        .execute(state.pool())
+        .await?;
+    let (json, recipients) = dm_json(state, channel).await?;
+    state.publish(&recipients, "dm.update", json.clone()).await;
+    Ok(Json(json))
 }

@@ -5,7 +5,7 @@
 //! Harmony's reading is in `docs/spec-notes.md`.
 //!
 //! - `GET    /me/personas`: the caller's personas (HSAT).
-//! - `POST   /me/personas`: create one: `{ pid, display_name?, bio?, avatar? }`; the answer
+//! - `POST   /me/personas`: create one: `{ pid, display_name?, bio?, avatar?, banner? }`; the answer
 //!   carries its `secret`, which is shown only here and on rotation.
 //! - `PATCH  /me/personas/{pid}`: replace the profile fields that are present (`null` clears).
 //! - `DELETE /me/personas/{pid}`: delete it; the ID is free again.
@@ -78,7 +78,25 @@ fn profile_json(row: &PersonaRow) -> Value {
         "display_name": row.profile.display_name(),
         "bio": row.profile.bio(),
         "avatar": row.profile.avatar(),
+        "banner": row.profile.banner(),
     })
+}
+
+/// An avatar or banner of a persona is a public image of the chat provider (chat spec §2.11.3):
+/// it must exist there.
+async fn check_images(state: &AppState, profile: &PersonaProfile) -> Result<(), ApiError> {
+    for (field, id) in [("avatar", profile.avatar()), ("banner", profile.banner())] {
+        let Some(id) = id else { continue };
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&state.pool)
+                .await?;
+        if !exists {
+            return Err(invalid(field, "unknown image"));
+        }
+    }
+    Ok(())
 }
 
 fn new_secret() -> PersonaSecret {
@@ -104,6 +122,8 @@ struct CreateBody {
     bio: Option<String>,
     #[serde(default)]
     avatar: Option<String>,
+    #[serde(default)]
+    banner: Option<String>,
 }
 
 async fn create(
@@ -113,8 +133,9 @@ async fn create(
 ) -> Result<Response, ApiError> {
     let (fid, _) = caller(&state, &headers).await?;
     let pid = pid(&body.pid)?;
-    let profile = PersonaProfile::new(body.display_name, body.bio, body.avatar)
+    let profile = PersonaProfile::new(body.display_name, body.bio, body.avatar, body.banner)
         .map_err(|e| invalid("profile", e))?;
+    check_images(&state, &profile).await?;
     let secret = new_secret();
     match PersonaRepo::new(state.pool.clone())
         .create(&fid.to_string(), pid.as_str(), &profile, &secret.hash())
@@ -134,6 +155,7 @@ async fn create(
         "display_name": profile.display_name(),
         "bio": profile.bio(),
         "avatar": profile.avatar(),
+        "banner": profile.banner(),
     });
     out["secret"] = json!(secret.expose());
     Ok((StatusCode::CREATED, Json(out)).into_response())
@@ -148,6 +170,8 @@ struct UpdateBody {
     bio: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     avatar: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    banner: Option<Option<String>>,
 }
 
 /// Distinguishes an absent field from an explicit `null`.
@@ -175,8 +199,10 @@ async fn update(
         pick(body.display_name, current.profile.display_name()),
         pick(body.bio, current.profile.bio()),
         pick(body.avatar, current.profile.avatar()),
+        pick(body.banner, current.profile.banner()),
     )
     .map_err(|e| invalid("profile", e))?;
+    check_images(&state, &profile).await?;
     repo.set_profile(&key, pid.as_str(), &profile).await?;
     Ok(Json(profile_json(&PersonaRow {
         pid: current.pid,

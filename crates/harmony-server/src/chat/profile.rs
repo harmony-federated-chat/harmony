@@ -51,17 +51,41 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/inbox/{key}", post(post_inbox).delete(delete_inbox))
 }
 
-/// The stored chat profile: its own name (not the account's), picture and bot flag.
-async fn stored_profile(
-    state: &ChatState,
-    fid: &str,
-) -> ChatResult<(Option<String>, Option<String>, bool)> {
-    let row: Option<(Option<String>, Option<String>, bool)> =
-        sqlx::query_as("SELECT display_name, avatar, bot FROM chat_profiles WHERE fid = $1")
-            .bind(fid)
-            .fetch_optional(state.pool())
-            .await?;
-    Ok(row.unwrap_or((None, None, false)))
+/// Longest `bio`, in characters (spec §2.11.1).
+const MAX_BIO: usize = 256;
+
+/// The stored chat profile: its own name (not the account's), picture, bio, banner and bot flag.
+#[derive(Default)]
+struct Stored {
+    display_name: Option<String>,
+    avatar: Option<String>,
+    bio: Option<String>,
+    banner: Option<String>,
+    bot: bool,
+}
+
+async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT display_name, avatar, bio, banner, bot FROM chat_profiles WHERE fid = $1",
+    )
+    .bind(fid)
+    .fetch_optional(state.pool())
+    .await?;
+    Ok(row.map_or_else(Stored::default, |(display_name, avatar, bio, banner, bot)| {
+        Stored {
+            display_name,
+            avatar,
+            bio,
+            banner,
+            bot,
+        }
+    }))
 }
 
 /// The name of a local actor's account, as the identity provider last pushed it (SCIM).
@@ -80,19 +104,22 @@ async fn account_name(state: &ChatState, fid: &str) -> ChatResult<Option<String>
 
 /// The name shown for a local actor: its chat name, else its account's name.
 pub(crate) async fn display_name(state: &ChatState, fid: &str) -> ChatResult<Option<String>> {
-    match stored_profile(state, fid).await?.0 {
+    match stored_profile(state, fid).await?.display_name {
         Some(name) => Ok(Some(name)),
         None => account_name(state, fid).await,
     }
 }
 
 pub(crate) async fn profile_value(state: &ChatState, fid: &str) -> ChatResult<Value> {
-    let (display_name, avatar, bot) = stored_profile(state, fid).await?;
-    let display_name = match display_name {
+    let stored = stored_profile(state, fid).await?;
+    let display_name = match stored.display_name {
         Some(name) => Some(name),
         None => account_name(state, fid).await?,
     };
-    Ok(json!({ "fid": fid, "display_name": display_name, "avatar": avatar, "bot": bot }))
+    Ok(json!({
+        "fid": fid, "display_name": display_name, "avatar": stored.avatar, "bot": stored.bot,
+        "bio": stored.bio, "banner": stored.banner,
+    }))
 }
 
 fn is_local(state: &ChatState, fid: &str) -> bool {
@@ -117,6 +144,38 @@ struct ProfileBody {
     display_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     avatar: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    bio: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    banner: Option<Option<String>>,
+}
+
+/// A public image of this provider must exist (spec §2.11.1).
+async fn check_image(state: &ChatState, field: &str, id: &str) -> ChatResult<()> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+            .bind(id)
+            .fetch_one(state.pool())
+            .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ChatError::validation(field, "unknown image"))
+    }
+}
+
+/// A bio: 1 to 256 characters, line breaks allowed, no other control characters; empty clears.
+fn check_bio(value: Option<&str>) -> ChatResult<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(ChatError::validation(
+            "bio",
+            "must not contain control characters",
+        ));
+    }
+    util::text("bio", value, 1, MAX_BIO).map(Some)
 }
 
 async fn update_profile(
@@ -127,30 +186,36 @@ async fn update_profile(
     caller.own()?;
     // The stored values: the account's name is shown in place of a missing chat name, but is
     // not copied into the chat profile.
-    let (mut display_name, mut avatar, _) = stored_profile(&state, &caller.fid).await?;
+    let mut stored = stored_profile(&state, &caller.fid).await?;
     if let Some(name) = &body.display_name {
-        display_name = util::optional_text("display_name", name.as_deref(), 32)?;
+        stored.display_name = util::optional_text("display_name", name.as_deref(), 32)?;
     }
     if let Some(a) = &body.avatar {
         if let Some(id) = a {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                    .bind(id)
-                    .fetch_one(state.pool())
-                    .await?;
-            if !exists {
-                return Err(ChatError::validation("avatar", "unknown image"));
-            }
+            check_image(&state, "avatar", id).await?;
         }
-        avatar.clone_from(a);
+        stored.avatar.clone_from(a);
+    }
+    if let Some(b) = &body.banner {
+        if let Some(id) = b {
+            check_image(&state, "banner", id).await?;
+        }
+        stored.banner.clone_from(b);
+    }
+    if let Some(bio) = &body.bio {
+        stored.bio = check_bio(bio.as_deref())?;
     }
     sqlx::query(
-        "INSERT INTO chat_profiles (fid, display_name, avatar) VALUES ($1, $2, $3) \
-         ON CONFLICT (fid) DO UPDATE SET display_name = EXCLUDED.display_name, avatar = EXCLUDED.avatar",
+        "INSERT INTO chat_profiles (fid, display_name, avatar, bio, banner) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (fid) DO UPDATE SET display_name = EXCLUDED.display_name, \
+         avatar = EXCLUDED.avatar, bio = EXCLUDED.bio, banner = EXCLUDED.banner",
     )
     .bind(&caller.fid)
-    .bind(&display_name)
-    .bind(&avatar)
+    .bind(&stored.display_name)
+    .bind(&stored.avatar)
+    .bind(&stored.bio)
+    .bind(&stored.banner)
     .execute(state.pool())
     .await?;
     let profile = profile_value(&state, &caller.fid).await?;

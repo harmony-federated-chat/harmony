@@ -236,3 +236,48 @@ async fn own_routes_need_a_login_and_the_cap_holds() {
     }
     assert_eq!(env.create("t-p5", "extra").await.0, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn a_persona_has_a_banner_and_its_pictures_must_exist_as_chat_images() {
+    let Some(env) = env().await else { return };
+    let fid = env.actor("t-p9").await;
+    let image = harmony_server::chat::ulid();
+    sqlx::query(
+        "INSERT INTO chat_images (id, owner, content_type, data, created_at) \
+         VALUES ($1, $2, 'image/webp', $3, 0)",
+    )
+    .bind(&image)
+    .bind(fid.to_string())
+    .bind(vec![1u8, 2, 3])
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // An avatar or banner that is no chat image is refused, on create and on edit.
+    let unknown = harmony_server::chat::ulid();
+    for field in ["avatar", "banner"] {
+        let body = json!({ "pid": "work", field: unknown });
+        let (status, _) = env.call("POST", ME, Some("t-p9"), false, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+    }
+    let body = json!({ "pid": "work", "display_name": "Work", "bio": "a\nb", "avatar": image, "banner": image });
+    let (status, made) = env.call("POST", ME, Some("t-p9"), false, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["banner"], image.as_str());
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    let path = format!("{ME}/work");
+    let (status, _) = env
+        .call("PATCH", &path, Some("t-p9"), false, Some(json!({ "banner": unknown })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, edited) = env
+        .call("PATCH", &path, Some("t-p9"), false, Some(json!({ "banner": null })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert!(edited["banner"].is_null());
+    assert_eq!(edited["avatar"], image.as_str());
+    assert_eq!(edited["bio"], "a\nb");
+    let (_, shown) = env.show(&fid, "work", Some(&secret)).await;
+    assert!(shown["banner"].is_null());
+    assert_eq!(shown["avatar"], image.as_str());
+}

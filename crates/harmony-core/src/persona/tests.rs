@@ -66,14 +66,35 @@ fn bad_references_are_refused() {
 
 #[test]
 fn profiles_are_checked() {
-    assert!(PersonaProfile::new(Some("Work me".into()), Some("hi".into()), None).is_ok());
-    assert!(PersonaProfile::new(None, None, None).is_ok());
-    assert!(PersonaProfile::new(Some(String::new()), None, None).is_err());
-    assert!(PersonaProfile::new(Some("x".repeat(33)), None, None).is_err());
-    assert!(PersonaProfile::new(None, Some("x".repeat(257)), None).is_err());
-    assert!(PersonaProfile::new(None, None, Some("x".repeat(65))).is_err());
-    let trimmed = PersonaProfile::new(Some("  Alice ".into()), None, None).unwrap();
+    assert!(PersonaProfile::new(Some("Work me".into()), Some("hi".into()), None, None).is_ok());
+    assert!(PersonaProfile::new(None, None, None, None).is_ok());
+    assert!(PersonaProfile::new(Some(String::new()), None, None, None).is_err());
+    assert!(PersonaProfile::new(Some("x".repeat(33)), None, None, None).is_err());
+    assert!(PersonaProfile::new(None, Some("x".repeat(257)), None, None).is_err());
+    assert!(PersonaProfile::new(None, None, Some("x".repeat(65)), None).is_err());
+    assert!(PersonaProfile::new(None, None, None, Some("x".repeat(65))).is_err());
+    let trimmed = PersonaProfile::new(Some("  Alice ".into()), None, None, None).unwrap();
     assert_eq!(trimmed.display_name(), Some("Alice"));
+}
+
+#[test]
+fn a_profile_carries_a_banner_and_a_bio_with_line_breaks() {
+    let p = PersonaProfile::new(
+        Some("Alice".into()),
+        Some("line one\nline two".into()),
+        Some("avatar1".into()),
+        Some("banner1".into()),
+    )
+    .unwrap();
+    assert_eq!(p.banner(), Some("banner1"));
+    assert_eq!(p.bio(), Some("line one\nline two"));
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["banner"], "banner1");
+    let back: PersonaProfile = serde_json::from_value(json).unwrap();
+    assert_eq!(back, p);
+    // Other control characters are still refused, in the bio and elsewhere.
+    assert!(PersonaProfile::new(None, Some("a\u{7}b".into()), None, None).is_err());
+    assert!(PersonaProfile::new(Some("a\nb".into()), None, None, None).is_err());
 }
 
 #[test]
@@ -122,8 +143,15 @@ impl World {
             "laptop".parse().unwrap(),
             self.alice.cert.serial(),
             scope,
-            PersonaProfile::new(Some("Alice at work".into()), None, Some("img1".into())).unwrap(),
+            PersonaProfile::new(
+                Some("Alice at work".into()),
+                None,
+                Some("img1".into()),
+                Some("img2".into()),
+            )
+            .unwrap(),
             NOW + 10,
+            NOW + 10 + DEFAULT_LIFETIME_SECS,
         )
         .unwrap()
     }
@@ -212,6 +240,7 @@ fn the_root_persona_has_no_cert_and_wire_form_roundtrips() {
         "chat:abc",
         PersonaProfile::default(),
         NOW,
+        NOW + 60,
     );
     assert!(root.is_err());
     let cert = PersonaCert::sign(&w.alice.key, w.statement("chat:abc")).unwrap();
@@ -220,4 +249,75 @@ fn the_root_persona_has_no_cert_and_wire_form_roundtrips() {
     assert_eq!(back, cert);
     back.verify_key(&w.alice.key.verifying_key()).unwrap();
     assert!(serde_json::from_str::<PersonaCert>(&text.replace("\"work\"", "\"root\"")).is_err());
+}
+
+#[test]
+fn the_lifetime_of_a_cert_is_checked() {
+    let w = world("example.com", 1);
+    let st = w.statement("chat:abc");
+    assert_eq!(st.issued_at(), NOW + 10);
+    assert_eq!(st.expires_at(), NOW + 10 + DEFAULT_LIFETIME_SECS);
+    // Within its lifetime (and when "now" is a little before issuing: clock skew).
+    assert!(st.check_validity(NOW + 20).is_ok());
+    assert!(st.check_validity(NOW + 10 - ISSUED_SKEW_SECS).is_ok());
+    // Not yet valid, expired, and a lifetime over the limit.
+    assert_eq!(
+        st.check_validity(NOW + 10 - ISSUED_SKEW_SECS - 1),
+        Err(PersonaError::NotYetValid)
+    );
+    assert_eq!(
+        st.check_validity(st.expires_at()),
+        Err(PersonaError::Expired)
+    );
+    let long = PersonaStatement::new(
+        w.fid.clone(),
+        pid("work"),
+        "laptop".parse().unwrap(),
+        w.alice.cert.serial(),
+        "dm:abc",
+        PersonaProfile::default(),
+        NOW,
+        NOW + MAX_LIFETIME_SECS + 1,
+    )
+    .unwrap();
+    assert_eq!(long.check_validity(NOW), Err(PersonaError::LifetimeTooLong));
+    // A certificate that ends before it starts cannot be made.
+    assert!(
+        PersonaStatement::new(
+            w.fid.clone(),
+            pid("work"),
+            "laptop".parse().unwrap(),
+            w.alice.cert.serial(),
+            "dm:abc",
+            PersonaProfile::default(),
+            NOW,
+            NOW,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_expiry_is_signed_and_required() {
+    let w = world("example.com", 1);
+    let cert = PersonaCert::sign(&w.alice.key, w.statement("dm:abc")).unwrap();
+    let key = w.alice.key.verifying_key();
+    let mut json = serde_json::to_value(&cert).unwrap();
+    json["statement"]["expires_at"] = (NOW + 999_999_999).into();
+    let stretched: PersonaCert = serde_json::from_value(json).unwrap();
+    assert!(stretched.verify_key(&key).is_err());
+    let mut json = serde_json::to_value(&cert).unwrap();
+    json["statement"].as_object_mut().unwrap().remove("expires_at");
+    assert!(serde_json::from_value::<PersonaCert>(json).is_err());
+}
+
+#[test]
+fn a_half_spent_cert_is_due_for_renewal() {
+    let w = world("example.com", 1);
+    let st = w.statement("chat:abc");
+    let (from, to) = (st.issued_at(), st.expires_at());
+    assert!(!st.due_for_renewal(from));
+    assert!(!st.due_for_renewal(from + (to - from) / 2 - 1));
+    assert!(st.due_for_renewal(from + (to - from) / 2));
+    assert!(st.due_for_renewal(to + 5));
 }

@@ -15,6 +15,7 @@ pub struct CommunityRow {
     pub name: String,
     pub description: Option<String>,
     pub icon: Option<String>,
+    pub banner: Option<String>,
     pub owner: String,
     pub created_at: i64,
     pub federation_policy: Json<Value>,
@@ -26,7 +27,8 @@ impl CommunityRow {
     pub fn json(&self, host: &str, member_count: i64) -> Value {
         json!({
             "id": self.id, "host": host, "name": self.name, "description": self.description,
-            "icon": self.icon, "owner": self.owner, "member_count": member_count,
+            "icon": self.icon, "banner": self.banner, "owner": self.owner,
+            "member_count": member_count,
             "created_at": self.created_at, "federation_policy": self.federation_policy.0,
         })
     }
@@ -82,9 +84,18 @@ impl MemberRow {
         json!({
             "community_id": community_id, "fid": self.fid, "nick": self.nick,
             "roles": self.roles, "joined_at": self.joined_at,
-            "persona": self.persona.as_ref().map(|p| &p.0),
+            "persona": self.persona.as_ref().and_then(|p| unexpired(&p.0)),
         })
     }
+}
+
+/// A persona certificate that has not run out (spec §2.11.4): hosts do not hand out an expired
+/// one, so the member shows as the root identity.
+#[must_use]
+pub fn unexpired(cert: &Value) -> Option<&Value> {
+    let now = u64::try_from(super::ids::now_ms() / 1000).unwrap_or(0);
+    let expires = cert["statement"]["expires_at"].as_u64()?;
+    (expires > now).then_some(cert)
 }
 
 /// Selects members with their roles; append a `WHERE` on `m.` columns.

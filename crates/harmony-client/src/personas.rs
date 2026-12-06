@@ -9,12 +9,14 @@
 //!   carries the secret, shown once), edit, delete and rotate the secret.
 //! - [`community_cert`] signs the certificate that presents a persona in a chat community
 //!   (harmony-chat §5.4); the chat client sends it with `ChatClient::set_member_persona`.
+//!   [`dm_cert`] does the same for a DM (§2.11.5).
 
 use harmony_core::certs::Serial;
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::persona::{
-    PersonaCert, PersonaError, PersonaId, PersonaProfile, PersonaSecret, PersonaStatement,
+    DEFAULT_LIFETIME_SECS, PersonaCert, PersonaError, PersonaId, PersonaProfile, PersonaSecret,
+    PersonaStatement,
 };
 use harmony_core::session_id::SessionId;
 use serde::Deserialize;
@@ -37,9 +39,28 @@ pub struct Persona {
     /// Avatar reference (a public image of the chat provider).
     #[serde(default)]
     pub avatar: Option<String>,
+    /// Banner reference (a public image of the chat provider).
+    #[serde(default)]
+    pub banner: Option<String>,
     /// The secret that lets others read the persona; the server never shows it again.
     #[serde(default)]
     pub secret: Option<String>,
+}
+
+impl Persona {
+    /// The profile a certificate of this persona carries.
+    ///
+    /// # Errors
+    ///
+    /// If a field is not valid for a certificate.
+    pub fn profile(&self) -> Result<PersonaProfile, PersonaError> {
+        PersonaProfile::new(
+            self.display_name.clone(),
+            self.bio.clone(),
+            self.avatar.clone(),
+            self.banner.clone(),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,7 +110,8 @@ pub async fn fetch(
 
 /// Signs the certificate that presents persona `pid` in the chat community `community_id`
 /// (scope `chat:<id>`), with the session key and ID-Cert named by `session` and `serial`.
-/// `issued_at` is the current UNIX time in seconds; the host accepts it within five minutes.
+/// `issued_at` is the current UNIX time in seconds; the certificate lasts the default 14 days
+/// (chat spec §2.11.4).
 ///
 /// # Errors
 ///
@@ -105,14 +127,67 @@ pub fn community_cert(
     community_id: &str,
     issued_at: u64,
 ) -> Result<PersonaCert, PersonaError> {
+    scoped_cert(
+        key,
+        fid,
+        session,
+        serial,
+        pid,
+        profile,
+        &format!("chat:{community_id}"),
+        issued_at,
+    )
+}
+
+/// Like [`community_cert`], for the DM `channel_id` (scope `dm:<id>`, chat spec §2.11.5).
+///
+/// # Errors
+///
+/// For the root persona, which has no certificate.
+#[allow(clippy::too_many_arguments)]
+pub fn dm_cert(
+    key: &SigningKey,
+    fid: &Fid,
+    session: &SessionId,
+    serial: &Serial,
+    pid: &PersonaId,
+    profile: PersonaProfile,
+    channel_id: &str,
+    issued_at: u64,
+) -> Result<PersonaCert, PersonaError> {
+    scoped_cert(
+        key,
+        fid,
+        session,
+        serial,
+        pid,
+        profile,
+        &format!("dm:{channel_id}"),
+        issued_at,
+    )
+}
+
+/// A certificate for `scope` that lasts [`DEFAULT_LIFETIME_SECS`].
+#[allow(clippy::too_many_arguments)]
+fn scoped_cert(
+    key: &SigningKey,
+    fid: &Fid,
+    session: &SessionId,
+    serial: &Serial,
+    pid: &PersonaId,
+    profile: PersonaProfile,
+    scope: &str,
+    issued_at: u64,
+) -> Result<PersonaCert, PersonaError> {
     let statement = PersonaStatement::new(
         fid.clone(),
         pid.clone(),
         session.clone(),
         serial,
-        &format!("chat:{community_id}"),
+        scope,
         profile,
         issued_at,
+        issued_at + DEFAULT_LIFETIME_SECS,
     )?;
     PersonaCert::sign(key, statement)
 }
@@ -199,9 +274,12 @@ mod native {
             display_name: Option<&str>,
             bio: Option<&str>,
             avatar: Option<&str>,
+            banner: Option<&str>,
         ) -> Result<Persona, LoginError> {
-            let body =
-                json!({ "pid": pid, "display_name": display_name, "bio": bio, "avatar": avatar });
+            let body = json!({
+                "pid": pid, "display_name": display_name, "bio": bio, "avatar": avatar,
+                "banner": banner,
+            });
             let (status, bytes) = self.call(Method::POST, "", Some(&body)).await?;
             ensure(status, &bytes)?;
             parse(&bytes)

@@ -24,14 +24,31 @@ fn now_secs() -> u64 {
 }
 
 fn statement(actor: &Actor, scope: &str, name: &str) -> PersonaStatement {
+    statement_at(actor, scope, name, now_secs(), now_secs() + 14 * 24 * 3600)
+}
+
+fn statement_at(
+    actor: &Actor,
+    scope: &str,
+    name: &str,
+    issued: u64,
+    expires: u64,
+) -> PersonaStatement {
     PersonaStatement::new(
         actor.fid.clone(),
         "work".parse::<PersonaId>().unwrap(),
         actor.session_id.clone(),
         actor.cert.serial(),
         scope,
-        PersonaProfile::new(Some(name.into()), None, None).unwrap(),
-        now_secs(),
+        PersonaProfile::new(
+            Some(name.into()),
+            Some("Works on things".into()),
+            None,
+            Some("banner1".into()),
+        )
+        .unwrap(),
+        issued,
+        expires,
     )
     .unwrap()
 }
@@ -136,7 +153,152 @@ async fn a_foreign_members_persona_certificate_verifies_on_the_host() {
         Some("Alice at work")
     );
 
+    // The full profile travels in the certificate, banner included.
+    assert_eq!(shown.statement().profile().banner(), Some("banner1"));
+    assert_eq!(shown.statement().profile().bio(), Some("Works on things"));
+
+    // A certificate that already ended, or that lasts longer than 30 days, is refused.
+    let now = now_secs();
+    for (issued, expires) in [(now - 3600, now - 60), (now, now + 31 * 24 * 3600)] {
+        let cert = PersonaCert::sign(
+            &alice.key,
+            statement_at(&alice, &scope, "Alice", issued, expires),
+        )
+        .unwrap();
+        let (status, body) = b
+            .call(
+                "PUT",
+                &path,
+                Some(&token),
+                Some(serde_json::to_value(&cert).unwrap()),
+            )
+            .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
+            "{body}"
+        );
+    }
+
+    // A stored certificate that has run out is not handed out any more.
+    sqlx_expire(&b, &id, &alice.fid.to_string()).await;
+    let (_, seen) = b
+        .call(
+            "GET",
+            &format!("{CHAT}/communities/{id}/members/{}", alice.fid),
+            Some(&bob.hsat),
+            None,
+        )
+        .await;
+    assert!(seen["persona"].is_null(), "{seen}");
+
     let (status, cleared) = b.call("DELETE", &path, Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{cleared}");
     assert!(cleared["persona"].is_null());
+}
+
+/// Rewrites the stored certificate of a member so that it ended a minute ago.
+async fn sqlx_expire(node: &Node, community: &str, fid: &str) {
+    sqlx::query(
+        "UPDATE chat_members SET persona = jsonb_set(persona, '{statement,expires_at}', to_jsonb($3::bigint)) \
+         WHERE community_id = $1 AND fid = $2",
+    )
+    .bind(community)
+    .bind(fid)
+    .bind(i64::try_from(now_secs()).unwrap() - 60)
+    .execute(&node.pool)
+    .await
+    .unwrap();
+}
+
+/// A DM is hosted by the creator's provider; a participant of another server presents a
+/// persona in it with a certificate scoped to the DM (harmony-chat §2.11.5).
+#[tokio::test]
+async fn a_foreign_participant_presents_a_persona_in_a_dm() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let bob = b.actor("bob").await;
+    let alice = a.actor("alice").await;
+    let (status, dm) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/dms"),
+            Some(&bob.hsat),
+            Some(json!({ "recipients": [alice.fid.to_string()] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{dm}");
+    let cid = dm["id"].as_str().unwrap().to_owned();
+    let token = fsat(&b, &alice).await;
+    let path = format!("{CHAT}/dms/{cid}/recipients/@me/persona");
+    let scope = format!("dm:{cid}");
+    assert!(dm["personas"].is_null() || dm["personas"].as_object().unwrap().is_empty());
+
+    // A certificate for a community scope, or somebody else's key, does not do.
+    let stranger = harmony_core::keys::SigningKey::generate(&mut rand::rngs::OsRng);
+    for (cert, want) in [
+        (
+            PersonaCert::sign(&alice.key, statement(&alice, "chat:other", "Alice")).unwrap(),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
+        ),
+        (
+            PersonaCert::sign(&stranger, statement(&alice, &scope, "Eve")).unwrap(),
+            (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"),
+        ),
+    ] {
+        let (status, body) = b
+            .call(
+                "PUT",
+                &path,
+                Some(&token),
+                Some(serde_json::to_value(&cert).unwrap()),
+            )
+            .await;
+        assert_eq!((status, code(&body)), want, "{body}");
+    }
+
+    let cert = PersonaCert::sign(&alice.key, statement(&alice, &scope, "Alice at work")).unwrap();
+    let (status, channel) = b
+        .call(
+            "PUT",
+            &path,
+            Some(&token),
+            Some(serde_json::to_value(&cert).unwrap()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{channel}");
+    // The other participant gets the certificate with the channel and can verify it itself.
+    let (_, list) = b
+        .call("GET", &format!("{CHAT}/dms"), Some(&bob.hsat), None)
+        .await;
+    let shown: PersonaCert =
+        serde_json::from_value(list["items"][0]["personas"][alice.fid.to_string()].clone())
+            .unwrap();
+    assert_eq!(shown, cert);
+    shown.verify_key(alice.cert.public_key()).unwrap();
+
+    // Only a participant can set one.
+    let outsider = b.actor("carol").await;
+    let (status, _) = b
+        .call(
+            "PUT",
+            &path,
+            Some(&outsider.hsat),
+            Some(serde_json::to_value(&cert).unwrap()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, cleared) = b.call("DELETE", &path, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(
+        cleared["personas"].is_null()
+            || cleared["personas"][alice.fid.to_string()].is_null(),
+        "{cleared}"
+    );
 }
