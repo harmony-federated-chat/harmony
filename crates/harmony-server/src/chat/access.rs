@@ -88,13 +88,46 @@ pub(crate) async fn channels(pool: &PgPool, community_id: &str) -> ChatResult<Ve
     .await?)
 }
 
+/// The participants of a DM that have accepted it (spec §3.3.1): those who take part in its
+/// MLS group, see its events and may read and write.
 pub(crate) async fn dm_recipients(pool: &PgPool, channel_id: &str) -> ChatResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT fid FROM chat_dm_recipients WHERE channel_id = $1 AND accepted ORDER BY fid",
+    )
+    .bind(channel_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// All participants of a DM, those that have not accepted yet included.
+pub(crate) async fn dm_all_recipients(pool: &PgPool, channel_id: &str) -> ChatResult<Vec<String>> {
     Ok(
         sqlx::query_scalar("SELECT fid FROM chat_dm_recipients WHERE channel_id = $1 ORDER BY fid")
             .bind(channel_id)
             .fetch_all(pool)
             .await?,
     )
+}
+
+/// The participants of a DM that have not accepted it yet (spec §3.3.1).
+pub(crate) async fn dm_pending(pool: &PgPool, channel_id: &str) -> ChatResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT fid FROM chat_dm_recipients WHERE channel_id = $1 AND NOT accepted ORDER BY fid",
+    )
+    .bind(channel_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Whether anyone in the DM has not accepted yet: the DM is still a message request, so
+/// nothing that needs both sides (read receipts, typing, presence) applies (spec §3.3.1).
+pub(crate) async fn dm_is_request(pool: &PgPool, channel_id: &str) -> ChatResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_dm_recipients WHERE channel_id = $1 AND NOT accepted)",
+    )
+    .bind(channel_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// What the effective overwrite list of `channel` is (spec §2.5.3): the category's if inherited.

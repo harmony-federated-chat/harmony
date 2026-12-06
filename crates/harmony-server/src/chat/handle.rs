@@ -49,6 +49,17 @@ impl ChatHandle {
         scope::reconcile_actor(&self.state, fid).await
     }
 
+    /// Whether the DM `channel_id` is still a message request: somebody in it has not accepted
+    /// (spec §3.3.1). Features that need both sides to take part (read receipts, typing,
+    /// presence) do not apply to such a DM.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn dm_is_request(&self, channel_id: &str) -> ChatResult<bool> {
+        access::dm_is_request(self.state.pool(), channel_id).await
+    }
+
     /// Call when the device leaves the service channel or its connection expired.
     ///
     /// # Errors
@@ -181,7 +192,7 @@ impl ChatHandle {
             }
         }
         let dm_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id",
+            "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 AND accepted ORDER BY channel_id",
         )
         .bind(&caller.fid)
         .fetch_all(state.pool())

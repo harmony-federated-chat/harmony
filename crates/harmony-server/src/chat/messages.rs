@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     access::{self, ChannelAccess},
     auth::{Caller, ChatJson},
+    dm_requests,
     envelope::{
         EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, Verified, validate, verify_outer,
     },
@@ -535,6 +536,7 @@ async fn send(
     )
     .await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    dm_requests::check_request_limit(&state, &access.channel, &caller.fid).await?;
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;

@@ -132,7 +132,7 @@ pub(crate) async fn entitled_groups(
         "SELECT {GROUP_COLS} FROM chat_groups g WHERE ($2::text IS NULL OR g.community_id = $2) AND ( \
            g.fid = $1 \
            OR g.community_id IN (SELECT community_id FROM chat_members WHERE fid = $1) \
-           OR g.channel_id IN (SELECT channel_id FROM chat_dm_recipients WHERE fid = $1) \
+           OR g.channel_id IN (SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 AND accepted) \
            OR EXISTS (SELECT 1 FROM chat_group_members m WHERE m.group_id = g.group_id AND m.fid = $1)) \
          ORDER BY g.created_at"
     ))

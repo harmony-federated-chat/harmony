@@ -215,6 +215,12 @@ pub struct ChatConfig {
     /// Who may create communities on this server. An administrator can change it at runtime;
     /// that override is kept in the database and wins over this value.
     pub creation: CreationPolicy,
+    /// DM requests (spec §3.3.1) one sender actor may post per hour. Default 30.
+    pub dm_request_per_sender_hour: u32,
+    /// DM requests per hour from one other server. Default 300.
+    pub dm_request_per_server_hour: u32,
+    /// Pending requests (inbox items) one actor keeps; further ones are dropped. Default 500.
+    pub dm_requests_pending_max: u32,
 }
 
 /// Which of this server's own users may create communities.
@@ -322,6 +328,9 @@ impl Default for ChatConfig {
             local_communities_only: false,
             allow_invite_signups: true,
             creation: CreationPolicy::default(),
+            dm_request_per_sender_hour: 30,
+            dm_request_per_server_hour: 300,
+            dm_requests_pending_max: 500,
         }
     }
 }
@@ -889,6 +898,21 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             foreign,
             foreign_allow,
         };
+        let dm_request_per_sender_hour = self.number(
+            "HARMONY_CHAT_DM_REQUESTS_PER_SENDER_HOUR",
+            None,
+            u64::from(defaults.dm_request_per_sender_hour),
+        );
+        let dm_request_per_server_hour = self.number(
+            "HARMONY_CHAT_DM_REQUESTS_PER_SERVER_HOUR",
+            None,
+            u64::from(defaults.dm_request_per_server_hour),
+        );
+        let dm_requests_pending_max = self.number(
+            "HARMONY_CHAT_DM_REQUESTS_PENDING_MAX",
+            None,
+            u64::from(defaults.dm_requests_pending_max),
+        );
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
@@ -896,6 +920,11 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             local_communities_only,
             allow_invite_signups,
             creation,
+            dm_request_per_sender_hour: u32::try_from(dm_request_per_sender_hour)
+                .unwrap_or(u32::MAX),
+            dm_request_per_server_hour: u32::try_from(dm_request_per_server_hour)
+                .unwrap_or(u32::MAX),
+            dm_requests_pending_max: u32::try_from(dm_requests_pending_max).unwrap_or(u32::MAX),
         }
     }
 

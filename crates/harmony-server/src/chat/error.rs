@@ -38,6 +38,7 @@ pub enum ChatCode {
     Unavailable,
     CommunityCreationRestricted,
     ContinuityRestricted,
+    DmRequestPending,
 }
 
 impl ChatCode {
@@ -68,6 +69,7 @@ impl ChatCode {
             Self::Unavailable => "UNAVAILABLE",
             Self::CommunityCreationRestricted => "COMMUNITY_CREATION_RESTRICTED",
             Self::ContinuityRestricted => "CONTINUITY_RESTRICTED",
+            Self::DmRequestPending => "DM_REQUEST_PENDING",
         }
     }
 
@@ -89,7 +91,8 @@ impl ChatCode {
             | Self::GroupPending
             | Self::CommitConflict
             | Self::NotEntitled
-            | Self::AlreadyExists => StatusCode::CONFLICT,
+            | Self::AlreadyExists
+            | Self::DmRequestPending => StatusCode::CONFLICT,
             Self::InviteInvalid => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CertUnverifiable => StatusCode::UNPROCESSABLE_ENTITY,
