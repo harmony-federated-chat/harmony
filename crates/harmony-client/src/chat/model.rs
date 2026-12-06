@@ -282,6 +282,28 @@ pub struct ReadState {
     pub mention_count: u64,
 }
 
+/// Where another actor stopped reading a channel (§2.10.1, v0.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReadPosition {
+    /// Who.
+    pub fid: String,
+    /// Last message they read.
+    pub last_read_id: String,
+    /// When the position last moved forward (ms), if the host knows.
+    #[serde(default)]
+    pub read_at: Option<u64>,
+}
+
+/// The read receipt settings of this actor on one host (§2.10.1, v0.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReadReceiptPrefs {
+    /// Whether this actor's read positions are shared (default on).
+    pub send: bool,
+    /// Per-DM overrides, by DM id.
+    #[serde(default)]
+    pub overrides: std::collections::BTreeMap<String, bool>,
+}
+
 /// A profile (§2.8).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Profile {
