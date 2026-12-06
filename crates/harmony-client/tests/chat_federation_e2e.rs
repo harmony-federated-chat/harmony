@@ -128,6 +128,8 @@ struct Pair {
     // The servers stay alive for the test.
     nodes: (Node, Node),
     mesh: Arc<Mesh>,
+    /// Alice (a.test) and Bob (b.test) as the servers made them, with their session keys.
+    actors: (Actor, Actor),
 }
 
 async fn start(
@@ -184,6 +186,7 @@ async fn pair_full(a_settings: &[(&str, &str)], b_settings: &[(&str, &str)]) -> 
         urls,
         nodes: (a, b),
         mesh,
+        actors: (alice, bob),
     })
 }
 
@@ -850,4 +853,143 @@ async fn members_on_another_server_refuse_an_unapproved_device() {
     for c in [&alice_c, &bob_c, &honest_c, &forced_c] {
         c.close();
     }
+}
+
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f,
+    0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Bob (b.test) has a profile with a bio and a banner and a persona; Alice (a.test) views them:
+/// the profile comes from b.test, the persona from the certificate in the member list of her
+/// own community and in a DM she hosts, verified against Bob's real ID-Cert (spec §2.11).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_and_a_persona_of_an_actor_of_another_server_can_be_viewed() {
+    use harmony_client::personas::{community_cert, dm_cert};
+    use harmony_core::persona::{PersonaId, PersonaProfile};
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let bob_fid = bob_c.device().fid.clone();
+
+    // The profile of an actor of another server, with bio and banner, from its own server.
+    let banner = bob_c.upload_image(PNG, "image/png").await.unwrap();
+    bob_c.set_bio(Some("Hello\nI am Bob")).await.unwrap();
+    bob_c.set_banner(Some(&banner)).await.unwrap();
+    let profile = alice_c.get_profile(&bob_fid).await.unwrap();
+    assert_eq!(profile.bio.as_deref(), Some("Hello\nI am Bob"));
+    assert_eq!(profile.banner.as_deref(), Some(banner.as_str()));
+    assert!(!profile.bot);
+
+    // Alice's community on a.test; Bob joins from b.test.
+    let view = alice_c.create_community("Home turf").await.unwrap();
+    let id = view.community.id.clone();
+    let invite = alice_c
+        .create_invite(&id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    // A community has a banner too.
+    let community_banner = alice_c.upload_image(PNG, "image/png").await.unwrap();
+    let updated = alice_c
+        .set_community_banner(&id, Some(&community_banner))
+        .await
+        .unwrap();
+    assert_eq!(updated.banner.as_deref(), Some(community_banner.as_str()));
+
+    // Bob presents a persona with its own profile.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pid: PersonaId = "work".parse().unwrap();
+    let persona = PersonaProfile::new(
+        Some("Bob (work)".into()),
+        Some("Plans things".into()),
+        None,
+        Some(banner.clone()),
+    )
+    .unwrap();
+    let cert = community_cert(
+        &bob.key,
+        &bob.fid,
+        &bob.session_id,
+        bob.cert.serial(),
+        &pid,
+        persona.clone(),
+        &id,
+        now,
+    )
+    .unwrap();
+    bob_c.set_member_persona(&id, &cert).await.unwrap();
+
+    let member = alice_c.get_member(&id, &bob_fid).await.unwrap();
+    let shown = member.persona.expect("the member presents a persona");
+    let scope = format!("chat:{id}");
+    assert_eq!(alice_c.verify_persona(&shown, &scope).await.unwrap(), persona);
+    // Not in another community, not when altered.
+    assert_eq!(
+        alice_c.verify_persona(&shown, "chat:other").await,
+        Err(harmony_client::chat::PersonaRejected::WrongScope)
+    );
+    let mut altered = serde_json::to_value(&shown).unwrap();
+    altered["statement"]["profile"]["display_name"] = "Eve".into();
+    let altered: harmony_core::persona::PersonaCert = serde_json::from_value(altered).unwrap();
+    assert_eq!(
+        alice_c.verify_persona(&altered, &scope).await,
+        Err(harmony_client::chat::PersonaRejected::BadSignature)
+    );
+
+    // In a DM that Alice hosts.
+    let dm = alice_c.start_dm(&bob_fid).await.unwrap();
+    expect_dm(&bob_c, &dm.id).await;
+    let cert = dm_cert(
+        &bob.key,
+        &bob.fid,
+        &bob.session_id,
+        bob.cert.serial(),
+        &pid,
+        persona.clone(),
+        &dm.id,
+        now,
+    )
+    .unwrap();
+    let channel = bob_c.set_dm_persona(&dm.id, &cert).await.unwrap();
+    assert!(channel.personas.contains_key(&bob_fid));
+    let seen = alice_c
+        .all_dms()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == dm.id)
+        .unwrap();
+    let shown = seen.personas.get(&bob_fid).expect("Alice sees Bob's DM persona");
+    assert_eq!(
+        alice_c
+            .verify_persona(shown, &format!("dm:{}", dm.id))
+            .await
+            .unwrap(),
+        persona
+    );
+    // The DM's certificate does not do in the community.
+    assert_eq!(
+        alice_c.verify_persona(shown, &scope).await,
+        Err(harmony_client::chat::PersonaRejected::WrongScope)
+    );
+    let cleared = bob_c.clear_dm_persona(&dm.id).await.unwrap();
+    assert!(cleared.personas.is_empty());
+    alice_c.close();
+    bob_c.close();
 }

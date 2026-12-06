@@ -249,6 +249,10 @@ impl<S: ClientStorage> ChatClient<S> {
         &self.inner.api
     }
 
+    pub(super) fn resolver(&self) -> &(dyn CertResolver + Send + Sync) {
+        &*self.inner.resolver
+    }
+
     pub(super) fn engine(&self) -> &tokio::sync::Mutex<E2eeEngine<S>> {
         &self.inner.engine
     }

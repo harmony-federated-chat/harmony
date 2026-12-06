@@ -104,6 +104,34 @@ impl RenewingTokenSource {
             .clone()
     }
 
+    /// Signs a persona certificate (chat spec §2.11.4) with this session's key and its current
+    /// ID-Cert: presents persona `pid` of `fid` in `scope` (`chat:<id>` or `dm:<id>`).
+    ///
+    /// # Errors
+    ///
+    /// For the root persona, an unusable scope or a profile that does not fit.
+    pub fn sign_persona(
+        &self,
+        fid: &harmony_core::fid::Fid,
+        session: &harmony_core::session_id::SessionId,
+        pid: &harmony_core::persona::PersonaId,
+        profile: harmony_core::persona::PersonaProfile,
+        scope: &str,
+    ) -> Result<harmony_core::persona::PersonaCert, harmony_core::persona::PersonaError> {
+        let issued_at = now();
+        let statement = harmony_core::persona::PersonaStatement::new(
+            fid.clone(),
+            pid.clone(),
+            session.clone(),
+            self.cert().serial(),
+            scope,
+            profile,
+            issued_at,
+            issued_at + harmony_core::persona::DEFAULT_LIFETIME_SECS,
+        )?;
+        harmony_core::persona::PersonaCert::sign(&self.key, statement)
+    }
+
     /// Renews the certificate now if it is past half its life. Returns the new one.
     ///
     /// # Errors
