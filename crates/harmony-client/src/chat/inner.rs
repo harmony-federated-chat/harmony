@@ -1000,8 +1000,7 @@ impl<S: ClientStorage> Inner<S> {
             AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
                 self.keys_updated().await;
             }
-            AppMessageOutcome::RequestKey { .. } => {}
-            AppMessageOutcome::Ignored => {}
+            AppMessageOutcome::RequestKey { .. } | AppMessageOutcome::Ignored => {}
         }
         let _ = self
             .api

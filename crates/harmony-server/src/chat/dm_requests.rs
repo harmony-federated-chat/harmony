@@ -188,7 +188,10 @@ fn check_sealed(request: &Value) -> ChatResult<()> {
     }
     // The limit counts bytes of the sealed request, base64url inflates by a third.
     if (kem.len() + ct.len()) * 3 / 4 > MAX_SEALED {
-        return Err(ChatError::validation("request", "the sealed request is too large"));
+        return Err(ChatError::validation(
+            "request",
+            "the sealed request is too large",
+        ));
     }
     if obj.len() != 3 {
         return Err(bad());
@@ -214,7 +217,10 @@ pub(crate) async fn deliver(
     }
     let channel_type = body.channel_type.as_deref().unwrap_or("dm");
     if !matches!(channel_type, "dm" | "group_dm") {
-        return Err(ChatError::validation("channel_type", "must be dm or group_dm"));
+        return Err(ChatError::validation(
+            "channel_type",
+            "must be dm or group_dm",
+        ));
     }
     if let Some(request) = &body.request {
         check_sealed(request)?;
@@ -295,7 +301,15 @@ pub(crate) async fn deliver(
     .execute(state.pool())
     .await?;
     let item = item_json(
-        state, &id, &caller.fid, kind, &body.host, &body.channel_id, channel_type, now, false,
+        state,
+        &id,
+        &caller.fid,
+        kind,
+        &body.host,
+        &body.channel_id,
+        channel_type,
+        now,
+        false,
         request.as_ref(),
     )
     .await?;
@@ -328,8 +342,7 @@ pub(crate) async fn item_json(
     // recipient's client never has to ask the sender's server about a request.
     if is_local(state, from) {
         let p = profile::profile_value(state, from).await?;
-        item["from_profile"] =
-            json!({ "display_name": p["display_name"], "avatar": p["avatar"] });
+        item["from_profile"] = json!({ "display_name": p["display_name"], "avatar": p["avatar"] });
     }
     Ok(item)
 }
@@ -391,15 +404,14 @@ async fn report_item(
     ChatJson(body): ChatJson<ReportBody>,
 ) -> ChatResult<StatusCode> {
     caller.own()?;
-    let row: Option<(String, String, String, String, String, i64, Option<Value>)> =
-        sqlx::query_as(
-            "SELECT from_fid, kind, host, channel_id, channel_type, created_at, request \
+    let row: Option<(String, String, String, String, String, i64, Option<Value>)> = sqlx::query_as(
+        "SELECT from_fid, kind, host, channel_id, channel_type, created_at, request \
              FROM chat_inbox WHERE id = $1 AND fid = $2",
-        )
-        .bind(&id)
-        .bind(&caller.fid)
-        .fetch_optional(state.pool())
-        .await?;
+    )
+    .bind(&id)
+    .bind(&caller.fid)
+    .fetch_optional(state.pool())
+    .await?;
     let (from, kind, host, channel_id, channel_type, at, request) =
         row.ok_or_else(ChatError::not_found)?;
     let note = util::optional_text("note", body.note.as_deref(), 1000)?;
@@ -483,10 +495,11 @@ async fn put_community(
     ChatJson(body): ChatJson<CommunityBody>,
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
-    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_communities WHERE id = $1)")
-        .bind(&id)
-        .fetch_one(state.pool())
-        .await?;
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_communities WHERE id = $1)")
+            .bind(&id)
+            .fetch_one(state.pool())
+            .await?;
     if !known {
         return Err(ChatError::not_found());
     }
@@ -613,5 +626,7 @@ async fn get_request_key(
             .bind(&fid)
             .fetch_optional(state.pool())
             .await?;
-    Ok(Json(json!({ "statement": statement.ok_or_else(ChatError::not_found)? })))
+    Ok(Json(
+        json!({ "statement": statement.ok_or_else(ChatError::not_found)? }),
+    ))
 }

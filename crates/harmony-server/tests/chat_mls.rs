@@ -613,9 +613,16 @@ async fn dm_groups_are_created_then_reconciled_with_the_other_devices() {
     assert_eq!(lease.unwrap()["channel_id"], dm["id"]);
     let gid = w.make_group(&alice).await;
     // Bob's devices are added when he accepts, not before (spec §3.3.1).
-    assert!(reconcile_lease(&w, &alice).is_none(), "nothing to add while bob is a request");
+    assert!(
+        reconcile_lease(&w, &alice).is_none(),
+        "nothing to add while bob is a request"
+    );
     let (status, _) = w
-        .post(&bob, &format!("/dms/{}/accept", dm["id"].as_str().unwrap()), json!({}))
+        .post(
+            &bob,
+            &format!("/dms/{}/accept", dm["id"].as_str().unwrap()),
+            json!({}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let reconcile = reconcile_lease(&w, &alice).expect("a reconcile lease that adds bob");

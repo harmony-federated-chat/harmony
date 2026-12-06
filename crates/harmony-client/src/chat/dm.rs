@@ -289,9 +289,7 @@ impl<S: ClientStorage> ChatClient<S> {
             // Where discovery knows nothing, an actor of this server has its provider here.
             let provider = match self.registry.chat_provider_of(peer).await {
                 Ok(p) => p,
-                Err(_) if domain_of(peer)? == self.registry.home_domain => {
-                    Arc::clone(&self.inner)
-                }
+                Err(_) if domain_of(peer)? == self.registry.home_domain => Arc::clone(&self.inner),
                 Err(e) => return Err(e),
             };
             let request = self

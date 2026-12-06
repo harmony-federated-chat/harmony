@@ -4,7 +4,12 @@
 //! DM message requests (spec §3.3.1, §4.3.8, §5.6, §5.13): the recipient's devices join the DM
 //! only on accept, the provider decides who skips the list, and the request key is published.
 
-#![allow(clippy::too_many_lines, clippy::doc_markdown, clippy::assert_is_empty)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::doc_markdown,
+    clippy::assert_is_empty,
+    clippy::items_after_statements
+)]
 
 mod chat_support;
 
@@ -49,7 +54,10 @@ async fn new_dm(w: &World, from: &User, to: &User) -> Value {
     let (status, dm) = w
         .post(from, "/dms", json!({ "recipients": [to.fid] }))
         .await;
-    assert!(status == StatusCode::CREATED || status == StatusCode::OK, "{dm}");
+    assert!(
+        status == StatusCode::CREATED || status == StatusCode::OK,
+        "{dm}"
+    );
     dm
 }
 
@@ -72,10 +80,10 @@ async fn the_recipient_joins_the_dm_only_on_accept() {
     // The host adds only alice's devices, not bob's.
     w.make_group(&alice).await;
     assert!(
-        w.events
-            .all()
-            .iter()
-            .all(|(_, e)| e.name != "mls.reconcile" || e.data["add"].as_array().is_none_or(|a| a.iter().all(|d| d["fid"] != bob.fid))),
+        w.events.all().iter().all(|(_, e)| e.name != "mls.reconcile"
+            || e.data["add"]
+                .as_array()
+                .is_none_or(|a| a.iter().all(|d| d["fid"] != bob.fid))),
         "no lease adds bob"
     );
 
@@ -86,10 +94,20 @@ async fn the_recipient_joins_the_dm_only_on_accept() {
     let (status, _) = w.get(&bob, &format!("/channels/{cid}/messages")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = w
-        .put(&bob, &format!("/channels/{cid}/read"), json!({ "message_id": ulid() }))
+        .put(
+            &bob,
+            &format!("/channels/{cid}/read"),
+            json!({ "message_id": ulid() }),
+        )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "no read state while a request");
-    let (status, _) = w.post(&bob, &format!("/channels/{cid}/typing"), json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "no read state while a request"
+    );
+    let (status, _) = w
+        .post(&bob, &format!("/channels/{cid}/typing"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no typing while a request");
     // Alice sees it as waiting.
     let (_, mine) = w.get(&alice, "/dms").await;
@@ -97,7 +115,9 @@ async fn the_recipient_joins_the_dm_only_on_accept() {
 
     // Someone else cannot accept; bob can, twice.
     let carol = w.user();
-    let (status, _) = w.post(&carol, &format!("/dms/{cid}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&carol, &format!("/dms/{cid}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, accepted) = w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
@@ -131,7 +151,10 @@ async fn a_pending_recipients_devices_are_leased_in_only_after_accept() {
     w.events.clear();
     let (status, _) = w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(adds_bob(&w), "after accept the host leases a commit that adds bob");
+    assert!(
+        adds_bob(&w),
+        "after accept the host leases a commit that adds bob"
+    );
 }
 
 #[tokio::test]
@@ -140,7 +163,10 @@ async fn the_provider_decides_whether_an_item_is_a_request() {
     let (alice, bob) = (w.user(), w.user());
     let dm = new_dm(&w, &alice, &bob).await;
     // Default (`nobody`): a request, whatever the sender calls it.
-    assert_eq!(post_item(&w, &alice, &bob, &dm, "dm").await, StatusCode::ACCEPTED);
+    assert_eq!(
+        post_item(&w, &alice, &bob, &dm, "dm").await,
+        StatusCode::ACCEPTED
+    );
     let items = inbox(&w, &bob).await;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["kind"], "dm.request");
@@ -153,25 +179,36 @@ async fn the_provider_decides_whether_an_item_is_a_request() {
     assert_eq!(evs.last().unwrap().data["kind"], "dm.request");
 
     // `anyone`: plain items; the sealed payload is dropped.
-    let (status, s) = w.put(&bob, "/me/dm-settings", json!({ "dm_from": "anyone" })).await;
+    let (status, s) = w
+        .put(&bob, "/me/dm-settings", json!({ "dm_from": "anyone" }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{s}");
     let carol = w.user();
     let dm2 = new_dm(&w, &carol, &bob).await;
-    assert_eq!(post_item(&w, &carol, &bob, &dm2, "dm.request").await, StatusCode::ACCEPTED);
+    assert_eq!(
+        post_item(&w, &carol, &bob, &dm2, "dm.request").await,
+        StatusCode::ACCEPTED
+    );
     let items = inbox(&w, &bob).await;
     let direct = items.iter().find(|i| i["from"] == carol.fid).unwrap();
     assert_eq!(direct["kind"], "dm");
     assert!(direct["request"].is_null());
 
     // A block drops the item without a trace.
-    w.put(&bob, &format!("/me/blocks/{}", carol.fid), json!({})).await;
+    w.put(&bob, &format!("/me/blocks/{}", carol.fid), json!({}))
+        .await;
     let n = inbox(&w, &bob).await.len();
-    assert_eq!(post_item(&w, &carol, &bob, &dm2, "dm.request").await, StatusCode::ACCEPTED);
+    assert_eq!(
+        post_item(&w, &carol, &bob, &dm2, "dm.request").await,
+        StatusCode::ACCEPTED
+    );
     assert_eq!(inbox(&w, &bob).await.len(), n);
 
     // Reserved and unknown values are refused.
     for bad in ["friends", "everybody"] {
-        let (status, body) = w.put(&bob, "/me/dm-settings", json!({ "dm_from": bad })).await;
+        let (status, body) = w
+            .put(&bob, "/me/dm-settings", json!({ "dm_from": bad }))
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
     let (_, s) = w.get(&bob, "/me/dm-settings").await;
@@ -187,36 +224,63 @@ async fn sharing_a_community_skips_the_request_when_the_toggle_allows_it() {
     w.join(&alice, &cid, &bob).await;
     let dm = new_dm(&w, &alice, &bob).await;
     async fn kind(w: &World, bob: &User) -> Option<String> {
-        inbox(w, bob).await.last().map(|i| i["kind"].as_str().unwrap().to_owned())
+        inbox(w, bob)
+            .await
+            .last()
+            .map(|i| i["kind"].as_str().unwrap().to_owned())
     }
     // Default policy `nobody` and no toggle: shared membership does not count.
     post_item(&w, &alice, &bob, &dm, "dm").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm.request"));
     // Toggle on for that community: members skip.
     let (status, s) = w
-        .put(&bob, &format!("/me/dm-settings/communities/{cid}"), json!({ "allow": true }))
+        .put(
+            &bob,
+            &format!("/me/dm-settings/communities/{cid}"),
+            json!({ "allow": true }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{s}");
     assert_eq!(s["communities"][&cid], true);
     post_item(&w, &alice, &bob, &dm, "dm.request").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm"));
     // `community`: on by default, and an explicit off wins.
-    w.put(&bob, &format!("/me/dm-settings/communities/{cid}"), json!({ "allow": null })).await;
-    w.put(&bob, "/me/dm-settings", json!({ "dm_from": "community" })).await;
+    w.put(
+        &bob,
+        &format!("/me/dm-settings/communities/{cid}"),
+        json!({ "allow": null }),
+    )
+    .await;
+    w.put(&bob, "/me/dm-settings", json!({ "dm_from": "community" }))
+        .await;
     post_item(&w, &alice, &bob, &dm, "dm.request").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm"));
-    w.put(&bob, &format!("/me/dm-settings/communities/{cid}"), json!({ "allow": false })).await;
+    w.put(
+        &bob,
+        &format!("/me/dm-settings/communities/{cid}"),
+        json!({ "allow": false }),
+    )
+    .await;
     post_item(&w, &alice, &bob, &dm, "dm").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm.request"));
     // Someone who shares no community still sends a request.
     let carol = w.user();
     let dm3 = new_dm(&w, &carol, &bob).await;
-    w.put(&bob, &format!("/me/dm-settings/communities/{cid}"), json!({ "allow": true })).await;
+    w.put(
+        &bob,
+        &format!("/me/dm-settings/communities/{cid}"),
+        json!({ "allow": true }),
+    )
+    .await;
     post_item(&w, &carol, &bob, &dm3, "dm").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm.request"));
     // Unknown communities are refused, and so is a toggle for a community the actor is not in.
     let (status, _) = w
-        .put(&bob, "/me/dm-settings/communities/nope", json!({ "allow": true }))
+        .put(
+            &bob,
+            "/me/dm-settings/communities/nope",
+            json!({ "allow": true }),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -230,15 +294,23 @@ async fn consent_makes_later_items_direct() {
     let item = inbox(&w, &bob).await.remove(0);
     let iid = item["id"].as_str().unwrap();
     // Not yours.
-    let (status, _) = w.post(&alice, &format!("/inbox/{iid}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&alice, &format!("/inbox/{iid}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = w.post(&bob, &format!("/inbox/{iid}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&bob, &format!("/inbox/{iid}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(inbox(&w, &bob).await.is_empty(), "the item is gone");
     // A new group DM from alice is direct now.
     let carol = w.user();
     let (_, group) = w
-        .post(&alice, "/dms", json!({ "recipients": [bob.fid, carol.fid] }))
+        .post(
+            &alice,
+            "/dms",
+            json!({ "recipients": [bob.fid, carol.fid] }),
+        )
         .await;
     post_item(&w, &alice, &bob, &group, "dm.request").await;
     assert_eq!(inbox(&w, &bob).await[0]["kind"], "dm");
@@ -259,7 +331,9 @@ async fn a_personal_invite_the_recipient_made_is_consent() {
     let (alice, bob) = (w.user(), w.user());
     let (_, inv) = w.post(&alice, "/me/invites", json!({})).await;
     let code = inv["code"].as_str().unwrap();
-    let (status, _) = w.post(&bob, &format!("/invites/{code}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&bob, &format!("/invites/{code}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
     let dm = new_dm(&w, &bob, &alice).await;
     post_item(&w, &bob, &alice, &dm, "dm.request").await;
@@ -280,17 +354,29 @@ async fn ignore_keeps_the_request_and_report_stores_it() {
     let dm = new_dm(&w, &alice, &bob).await;
     post_item(&w, &alice, &bob, &dm, "dm").await;
     let iid = inbox(&w, &bob).await[0]["id"].as_str().unwrap().to_owned();
-    let (status, _) = w.patch(&bob, &format!("/inbox/{iid}"), json!({ "ignored": true })).await;
+    let (status, _) = w
+        .patch(&bob, &format!("/inbox/{iid}"), json!({ "ignored": true }))
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(inbox(&w, &bob).await[0]["ignored"], true);
-    let (status, _) = w.patch(&alice, &format!("/inbox/{iid}"), json!({ "ignored": false })).await;
+    let (status, _) = w
+        .patch(
+            &alice,
+            &format!("/inbox/{iid}"),
+            json!({ "ignored": false }),
+        )
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     // Alice learns nothing: her view of the DM does not change.
     let (_, mine) = w.get(&alice, "/dms").await;
     assert_eq!(mine["items"][0]["pending_recipients"], json!([bob.fid]));
 
     let (status, _) = w
-        .post(&bob, &format!("/inbox/{iid}/report"), json!({ "note": "spam" }))
+        .post(
+            &bob,
+            &format!("/inbox/{iid}/report"),
+            json!({ "note": "spam" }),
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let n: i64 = sqlx::query_scalar(
@@ -353,7 +439,10 @@ async fn too_many_pending_requests_are_dropped_quietly() {
     for _ in 0..3 {
         let alice = w.user();
         let dm = new_dm(&w, &alice, &bob).await;
-        assert_eq!(post_item(&w, &alice, &bob, &dm, "dm.request").await, StatusCode::ACCEPTED);
+        assert_eq!(
+            post_item(&w, &alice, &bob, &dm, "dm.request").await,
+            StatusCode::ACCEPTED
+        );
     }
     assert_eq!(inbox(&w, &bob).await.len(), 2);
 }
@@ -401,7 +490,10 @@ async fn the_creator_may_send_one_message_while_the_dm_is_a_request() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let second = w.envelope(&alice, cid, &gid, 0);
     let (status, body) = w.send_envelope(&alice, cid, &second).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "DM_REQUEST_PENDING"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "DM_REQUEST_PENDING")
+    );
     // After accept there is no limit.
     let (status, _) = w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await;
     assert_eq!(status, StatusCode::OK);
@@ -415,7 +507,11 @@ async fn adding_to_a_group_dm_is_a_request_for_the_new_participant() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
     let (_, group) = w
-        .post(&alice, "/dms", json!({ "recipients": [bob.fid, carol.fid] }))
+        .post(
+            &alice,
+            "/dms",
+            json!({ "recipients": [bob.fid, carol.fid] }),
+        )
         .await;
     let gid = group["id"].as_str().unwrap();
     let mut both = vec![bob.fid.clone(), carol.fid.clone()];
@@ -425,18 +521,33 @@ async fn adding_to_a_group_dm_is_a_request_for_the_new_participant() {
     w.post(&bob, &format!("/dms/{gid}/accept"), json!({})).await;
     let dave = w.user();
     let (status, body) = w
-        .put(&bob, &format!("/dms/{gid}/recipients/{}", dave.fid), json!({}))
+        .put(
+            &bob,
+            &format!("/dms/{gid}/recipients/{}", dave.fid),
+            json!({}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body["pending_recipients"].as_array().unwrap().contains(&json!(dave.fid)));
+    assert!(
+        body["pending_recipients"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(dave.fid))
+    );
     assert!(w.events.for_actor(&dave.fid, "dm.create").is_empty());
     // A pending participant cannot add people, or change the group.
     let erin = w.user();
     let (status, _) = w
-        .put(&carol, &format!("/dms/{gid}/recipients/{}", erin.fid), json!({}))
+        .put(
+            &carol,
+            &format!("/dms/{gid}/recipients/{}", erin.fid),
+            json!({}),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = w.post(&dave, &format!("/dms/{gid}/accept"), json!({})).await;
+    let (status, _) = w
+        .post(&dave, &format!("/dms/{gid}/accept"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK);
     // The owner can remove someone who never answered.
     let (status, _) = w
@@ -450,40 +561,115 @@ async fn the_request_key_is_published_with_a_statement_of_an_approved_device() {
     let w = world!();
     let bob = w.user();
     let pair = RequestKeyPair::generate(&ulid()).unwrap();
-    let statement = RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, &pair, now()).unwrap();
-    let (status, _) = w.call(None, "GET", &format!("/actors/{}/request-key", bob.fid), None).await;
+    let statement =
+        RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, &pair, now())
+            .unwrap();
+    let (status, _) = w
+        .call(
+            None,
+            "GET",
+            &format!("/actors/{}/request-key", bob.fid),
+            None,
+        )
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "none yet");
     let (status, body) = w
         .put(&bob, "/me/request-key", json!({ "statement": statement }))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, got) = w.call(None, "GET", &format!("/actors/{}/request-key", bob.fid), None).await;
+    let (status, got) = w
+        .call(
+            None,
+            "GET",
+            &format!("/actors/{}/request-key", bob.fid),
+            None,
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["statement"]["key_id"], pair.key_id);
     assert_eq!(got["statement"]["public"], statement.public.to_string());
 
     // Signed by the wrong key, for another actor, or by another session: refused.
     let eve = w.user();
-    let forged = RequestKeyStatement::sign(&eve.key, &bob.fid, &bob.session, &bob.serial, &pair, now() + 5).unwrap();
-    let (status, body) = w.put(&bob, "/me/request-key", json!({ "statement": forged })).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"), "{body}");
-    let other = RequestKeyStatement::sign(&eve.key, &eve.fid, &eve.session, &eve.serial, &pair, now() + 5).unwrap();
-    let (status, _) = w.put(&bob, "/me/request-key", json!({ "statement": other })).await;
+    let forged = RequestKeyStatement::sign(
+        &eve.key,
+        &bob.fid,
+        &bob.session,
+        &bob.serial,
+        &pair,
+        now() + 5,
+    )
+    .unwrap();
+    let (status, body) = w
+        .put(&bob, "/me/request-key", json!({ "statement": forged }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"),
+        "{body}"
+    );
+    let other = RequestKeyStatement::sign(
+        &eve.key,
+        &eve.fid,
+        &eve.session,
+        &eve.serial,
+        &pair,
+        now() + 5,
+    )
+    .unwrap();
+    let (status, _) = w
+        .put(&bob, "/me/request-key", json!({ "statement": other }))
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let phone = w.device_of(&bob);
-    let wrong_session = RequestKeyStatement::sign(&phone.key, &bob.fid, &bob.session, &bob.serial, &pair, now() + 5).unwrap();
-    let (status, _) = w.put(&phone, "/me/request-key", json!({ "statement": wrong_session })).await;
+    let wrong_session = RequestKeyStatement::sign(
+        &phone.key,
+        &bob.fid,
+        &bob.session,
+        &bob.serial,
+        &pair,
+        now() + 5,
+    )
+    .unwrap();
+    let (status, _) = w
+        .put(
+            &phone,
+            "/me/request-key",
+            json!({ "statement": wrong_session }),
+        )
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A newer statement replaces it; an older one does not.
     let next = RequestKeyPair::generate(&ulid()).unwrap();
-    let newer = RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, &next, now() + 1000).unwrap();
-    let (status, _) = w.put(&bob, "/me/request-key", json!({ "statement": newer })).await;
+    let newer = RequestKeyStatement::sign(
+        &bob.key,
+        &bob.fid,
+        &bob.session,
+        &bob.serial,
+        &next,
+        now() + 1000,
+    )
+    .unwrap();
+    let (status, _) = w
+        .put(&bob, "/me/request-key", json!({ "statement": newer }))
+        .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let older = RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, &pair, now()).unwrap();
-    let (status, body) = w.put(&bob, "/me/request-key", json!({ "statement": older })).await;
+    let older =
+        RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, &pair, now())
+            .unwrap();
+    let (status, body) = w
+        .put(&bob, "/me/request-key", json!({ "statement": older }))
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    let (_, got) = w.call(None, "GET", &format!("/actors/{}/request-key", bob.fid), None).await;
+    let (_, got) = w
+        .call(
+            None,
+            "GET",
+            &format!("/actors/{}/request-key", bob.fid),
+            None,
+        )
+        .await;
     assert_eq!(got["statement"]["key_id"], next.key_id);
 }
 

@@ -39,7 +39,10 @@ fn a_published_statement_verifies_and_a_request_opens() {
         &payload.to_bytes().unwrap(),
     )
     .unwrap();
-    let opened = w.engine(&b1).open_request(&sealed, BOB, ALICE, CHANNEL).unwrap();
+    let opened = w
+        .engine(&b1)
+        .open_request(&sealed, BOB, ALICE, CHANNEL)
+        .unwrap();
     assert_eq!(opened.text, "hi Bob");
     opened
         .verify(BOB, ALICE, "a.example", CHANNEL, &resolver, now)
@@ -47,13 +50,24 @@ fn a_published_statement_verifies_and_a_request_opens() {
     // A request replayed into another conversation does not verify.
     assert!(
         opened
-            .verify(BOB, ALICE, "a.example", "01JE7R5C0000000000000000XX", &resolver, now)
+            .verify(
+                BOB,
+                ALICE,
+                "a.example",
+                "01JE7R5C0000000000000000XX",
+                &resolver,
+                now
+            )
             .is_err()
     );
     // Eve cannot open it.
     let eve = w.add_device("eve@e.example", "e1");
     w.engine(&eve).rotate_request_key().unwrap();
-    assert!(w.engine(&eve).open_request(&sealed, BOB, ALICE, CHANNEL).is_err());
+    assert!(
+        w.engine(&eve)
+            .open_request(&sealed, BOB, ALICE, CHANNEL)
+            .is_err()
+    );
 }
 
 #[test]
@@ -90,7 +104,9 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     )
     .unwrap();
     assert_eq!(
-        w.engine(&b2).open_request_bytes(&sealed, BOB, ALICE, CHANNEL).unwrap(),
+        w.engine(&b2)
+            .open_request_bytes(&sealed, BOB, ALICE, CHANNEL)
+            .unwrap(),
         b"x"
     );
     // Rotation (a device was removed): the remaining device gets the new key and keeps the old
@@ -108,7 +124,9 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
         second.pair.key_id
     );
     assert_eq!(
-        w.engine(&b1).open_request_bytes(&sealed, BOB, ALICE, CHANNEL).unwrap(),
+        w.engine(&b1)
+            .open_request_bytes(&sealed, BOB, ALICE, CHANNEL)
+            .unwrap(),
         b"x"
     );
     // Only the last few keys are kept.
@@ -116,5 +134,9 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
         w.clock.advance(5);
         w.engine(&b2).rotate_request_key().unwrap();
     }
-    assert!(w.engine(&b2).open_request_bytes(&sealed, BOB, ALICE, CHANNEL).is_err());
+    assert!(
+        w.engine(&b2)
+            .open_request_bytes(&sealed, BOB, ALICE, CHANNEL)
+            .is_err()
+    );
 }

@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harmony_e2ee::dm_request::{RequestKeyStatement, SealedRequest, seal};
 use harmony_e2ee::E2eeError;
+use harmony_e2ee::dm_request::{RequestKeyStatement, SealedRequest, seal};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -156,7 +156,11 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn publish_request_key(&self, statement: &RequestKeyStatement) -> ChatResult<()> {
         let body = json!({ "statement": statement });
-        match self.api.call(Method::PUT, "/me/request-key", &[], Some(&body)).await {
+        match self
+            .api
+            .call(Method::PUT, "/me/request-key", &[], Some(&body))
+            .await
+        {
             // A newer key is already published: ours is not the one to use.
             Err(ChatError::Api {
                 code: ChatErrorCode::AlreadyExists,
@@ -171,7 +175,12 @@ impl<S: ClientStorage> Registry<S> {
     /// The requests in the inbox, opened.
     pub(crate) async fn list_requests(&self) -> ChatResult<Vec<DmRequest>> {
         let mut out = Vec::new();
-        for item in self.inbox().await?.iter().filter(|i| i.kind == "dm.request") {
+        for item in self
+            .inbox()
+            .await?
+            .iter()
+            .filter(|i| i.kind == "dm.request")
+        {
             out.push(self.read_request(item).await);
         }
         Ok(out)
@@ -415,11 +424,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// # Errors
     ///
     /// On any API error.
-    pub async fn block_dm_request(
-        &self,
-        request_id: &str,
-        report: Option<&str>,
-    ) -> ChatResult<()> {
+    pub async fn block_dm_request(&self, request_id: &str, report: Option<&str>) -> ChatResult<()> {
         let item = self.registry.request_item(request_id).await?;
         if let Some(note) = report {
             self.inner

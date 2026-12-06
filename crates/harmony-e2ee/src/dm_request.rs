@@ -555,18 +555,52 @@ mod tests {
         )
         .unwrap();
         let bytes = bob
-            .open(&sealed, "bob@b.test", "alice@a.test", "01JE7R5C0000000000000000")
+            .open(
+                &sealed,
+                "bob@b.test",
+                "alice@a.test",
+                "01JE7R5C0000000000000000",
+            )
             .unwrap();
         assert_eq!(RequestPayload::from_bytes(&bytes).unwrap(), payload);
         // Wrong key, wrong recipient, wrong sender and wrong channel all fail.
         assert!(
             other
-                .open(&sealed, "bob@b.test", "alice@a.test", "01JE7R5C0000000000000000")
+                .open(
+                    &sealed,
+                    "bob@b.test",
+                    "alice@a.test",
+                    "01JE7R5C0000000000000000"
+                )
                 .is_err()
         );
-        assert!(bob.open(&sealed, "eve@b.test", "alice@a.test", "01JE7R5C0000000000000000").is_err());
-        assert!(bob.open(&sealed, "bob@b.test", "eve@a.test", "01JE7R5C0000000000000000").is_err());
-        assert!(bob.open(&sealed, "bob@b.test", "alice@a.test", "01JE7R5C0000000000000001").is_err());
+        assert!(
+            bob.open(
+                &sealed,
+                "eve@b.test",
+                "alice@a.test",
+                "01JE7R5C0000000000000000"
+            )
+            .is_err()
+        );
+        assert!(
+            bob.open(
+                &sealed,
+                "bob@b.test",
+                "eve@a.test",
+                "01JE7R5C0000000000000000"
+            )
+            .is_err()
+        );
+        assert!(
+            bob.open(
+                &sealed,
+                "bob@b.test",
+                "alice@a.test",
+                "01JE7R5C0000000000000001"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -921,7 +921,10 @@ async fn a_request_across_servers_waits_for_accept_then_both_read() {
             if let Ok(page) = bob_c
                 .list_messages(&dm.id, &harmony_client::chat::MessageQuery::default())
                 .await
-                && page.items.iter().any(|m| m.text() == Some("hello from a.test"))
+                && page
+                    .items
+                    .iter()
+                    .any(|m| m.text() == Some("hello from a.test"))
             {
                 return;
             }

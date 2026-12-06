@@ -33,15 +33,15 @@ use crate::content::{
     reaction_tag, seal_content,
 };
 use crate::credential::{DeviceId, HarmonyCredential};
+use crate::dm_request::{
+    KEPT_KEYS, RequestDraft, RequestKeyPair, RequestKeyStatement, RequestPayload, SealedRequest,
+};
 use crate::group_ext::GroupExt;
 use crate::history::{HistoryKeyEntry, Key32, KeySource, channel_key};
 use crate::labels::{CTX_CONTENT, EXPORTER_HISTORY};
 use crate::provider::{MlsSigner, Provider};
 use crate::resolver::{CertResolver, Clock, Lookup};
 use crate::signing::serial_to_uint64s;
-use crate::dm_request::{
-    KEPT_KEYS, RequestDraft, RequestKeyPair, RequestKeyStatement, RequestPayload, SealedRequest,
-};
 use crate::storage::Storage;
 use crate::ulid::ulid;
 use crate::vault::{self, Record, Wrapper, WrapperKind};
@@ -1463,6 +1463,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If the sender is not allowed to send that type (§4.6.5).
+    #[allow(clippy::too_many_lines)]
     pub fn process_app_message(
         &mut self,
         msg: &AppMessage,

@@ -823,6 +823,7 @@ pub fn authority(public_url: &str) -> &str {
 }
 
 impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
+    #[allow(clippy::too_many_lines)]
     fn chat(&mut self) -> ChatConfig {
         let defaults = ChatConfig::default();
         let storage_dir = self

@@ -9,6 +9,7 @@
 #![allow(
     clippy::too_many_lines,
     clippy::unused_self,
+    clippy::assert_is_empty,
     clippy::format_collect,
     clippy::assigning_clones
 )]
@@ -650,7 +651,10 @@ async fn direct_messages_between_two_actors() {
     let first = request.message.expect("sealed first message");
     assert_eq!(first.text, "hello carol");
     assert!(first.signature_checked);
-    assert!(carol.c().all_dms().await.unwrap().is_empty(), "not in the DM list yet");
+    assert!(
+        carol.c().all_dms().await.unwrap().is_empty(),
+        "not in the DM list yet"
+    );
     assert_eq!(carol.c().list_dm_requests().await.unwrap().len(), 1);
     let accepted = carol.c().accept_dm_request(&request.id).await.unwrap();
     assert!(!accepted.is_request());
@@ -1195,7 +1199,8 @@ async fn ignored_and_blocked_requests_stay_quiet_and_settings_skip_the_list() {
     assert!(mine[0].is_request());
     // Bob lets everyone through: a new sender skips the list.
     bob.c().set_dm_from("anyone").await.unwrap();
-    let dm2 = eve.c()
+    let dm2 = eve
+        .c()
         .create_dm_with(&[&bob_fid], None, Some("yo"))
         .await
         .unwrap();
