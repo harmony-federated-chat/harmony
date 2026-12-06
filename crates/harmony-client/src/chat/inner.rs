@@ -59,6 +59,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
     pending: StdMutex<Vec<Value>>,
+    /// What the host last said about this session's continuity mode (core §11.3).
+    continuity: StdMutex<harmony_core::continuity::ContinuityState>,
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -128,6 +130,7 @@ impl<S: ClientStorage> Inner<S> {
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
             pending: StdMutex::default(),
+            continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
         }
     }
 
@@ -317,7 +320,13 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn run(self: Arc<Self>, mut gw: crate::gateway::GatewayEvents) {
         while let Some(event) = gw.next_event().await {
             match event {
-                GatewayEvent::Connected { resumed } => self.emit(Event::Connected { resumed }),
+                GatewayEvent::Connected { resumed } => {
+                    // §11.3: a connection that does not start with a mode change is normal.
+                    if !resumed {
+                        self.set_continuity(harmony_core::continuity::ContinuityState::Normal);
+                    }
+                    self.emit(Event::Connected { resumed });
+                }
                 GatewayEvent::Disconnected { reason, .. } => {
                     self.emit(Event::Disconnected { reason });
                 }
@@ -326,11 +335,17 @@ impl<S: ClientStorage> Inner<S> {
                     break;
                 }
                 GatewayEvent::Event(ServerPayload::Extension(env)) => self.on_extension(env).await,
+                GatewayEvent::Event(ServerPayload::ContinuityModeChange(change)) => {
+                    self.on_continuity(change);
+                }
                 GatewayEvent::Event(ServerPayload::Resumed(events)) => {
                     for env in events {
-                        if let Ok(ServerPayload::Extension(env)) = ServerPayload::from_envelope(env)
-                        {
-                            self.on_extension(env).await;
+                        match ServerPayload::from_envelope(env) {
+                            Ok(ServerPayload::Extension(env)) => self.on_extension(env).await,
+                            Ok(ServerPayload::ContinuityModeChange(change)) => {
+                                self.on_continuity(change);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -340,6 +355,31 @@ impl<S: ClientStorage> Inner<S> {
                 _ => {}
             }
         }
+    }
+
+    fn set_continuity(&self, state: harmony_core::continuity::ContinuityState) {
+        let mut current = self
+            .continuity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != state {
+            *current = state;
+            drop(current);
+            self.emit(Event::ContinuityChanged {
+                host: self.host.clone(),
+                state,
+            });
+        }
+    }
+
+    /// A continuity mode change event of this host's gateway (core §11.3).
+    fn on_continuity(&self, change: harmony_core::gateway::ContinuityModeChange) {
+        let mut state = *self
+            .continuity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.apply(&change);
+        self.set_continuity(state);
     }
 
     async fn on_extension(self: &Arc<Self>, env: GwEnvelope) {
@@ -381,6 +421,16 @@ impl<S: ClientStorage> Inner<S> {
             }
             "message.create" => self.on_message_create(data).await,
             "message.update" => self.on_message_update(data).await,
+            "message.verification" => {
+                self.emit(Event::MessageVerified {
+                    channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+                    message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
+                    verification: super::message::HostVerification::from_wire(
+                        data["verification"].as_str(),
+                    ),
+                });
+                Ok(())
+            }
             "reaction.add" => self.on_reaction_add(data).await,
             "mls.group_needed" => self.on_group_needed(data).await,
             "mls.reconcile" => self.on_reconcile(data).await,
@@ -1050,6 +1100,9 @@ impl<S: ClientStorage> Inner<S> {
             content,
             edited,
             reactions,
+            host_verification: super::message::HostVerification::from_wire(
+                raw["verification"].as_str(),
+            ),
             envelope: env,
         })
     }

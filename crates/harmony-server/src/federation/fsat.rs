@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use harmony_core::{fid::Fid, session_id::SessionId};
+use harmony_core::{fid::Fid, gateway::ContinuityProfile, session_id::SessionId};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -23,14 +23,45 @@ use super::{
 };
 use crate::{
     auth::{hash_secret, random_string},
-    gateway::{AuthError, BoxFuture, SessionAuthenticator, SessionKey},
+    gateway::{AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey},
     identity::now_secs,
 };
 
 /// Prefix of foreign server access tokens.
 pub const FSAT_PREFIX: &str = "fsat_";
+/// Prefix of baseline server access tokens (core §6.4, §11.2.1). Not `bsat_`: that is the
+/// prefix of bot keys (core §6.9).
+pub const BSAT_PREFIX: &str = "fbsat_";
 /// Longest an FSAT lives, even if its certificate would last longer.
 pub const FSAT_MAX_LIFETIME_SECS: u64 = 30 * 24 * 3600;
+/// Longest a BSAT lives.
+pub const BSAT_MAX_LIFETIME_SECS: u64 = 30 * 24 * 3600;
+
+/// Which kind of token a foreign session has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A foreign server access token.
+    Fsat,
+    /// A baseline server access token: the baseline profile only.
+    Bsat,
+}
+
+impl TokenKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fsat => "fsat",
+            Self::Bsat => "bsat",
+        }
+    }
+}
+
+/// A fresh BSAT and its storage hash.
+#[must_use]
+pub fn new_bsat() -> (String, Vec<u8>) {
+    let token = format!("{BSAT_PREFIX}{}", random_string(32));
+    let hash = hash_secret(&token);
+    (token, hash)
+}
 
 /// A fresh FSAT and its storage hash.
 #[must_use]
@@ -53,6 +84,10 @@ pub struct ForeignSession {
     pub cert_serial: String,
     /// When the token expires, UNIX seconds.
     pub expires_at: u64,
+    /// FSAT or BSAT.
+    pub kind: TokenKind,
+    /// The continuity profile the session was last told it is in.
+    pub continuity: Option<ContinuityProfile>,
 }
 
 fn session(row: &PgRow) -> Result<ForeignSession, sqlx::Error> {
@@ -66,6 +101,14 @@ fn session(row: &PgRow) -> Result<ForeignSession, sqlx::Error> {
         session_id: session_id.parse().map_err(|_| bad("session id"))?,
         cert_serial: row.try_get("cert_serial")?,
         expires_at: u64::try_from(expires).unwrap_or(0),
+        kind: match row.try_get::<String, _>("token_kind")?.as_str() {
+            "bsat" => TokenKind::Bsat,
+            _ => TokenKind::Fsat,
+        },
+        continuity: row
+            .try_get::<Option<String>, _>("continuity")?
+            .as_deref()
+            .and_then(ContinuityProfile::parse),
     })
 }
 
@@ -73,7 +116,7 @@ fn secs(t: u64) -> i64 {
     i64::try_from(t).unwrap_or(i64::MAX)
 }
 
-const COLUMNS: &str = "id, fid, session_id, cert_serial, expires_at";
+const COLUMNS: &str = "id, fid, session_id, cert_serial, expires_at, token_kind, continuity";
 
 /// What a new foreign session needs.
 #[derive(Debug)]
@@ -88,6 +131,10 @@ pub struct NewForeignSession<'a> {
     pub token_hash: &'a [u8],
     /// Expiry, UNIX seconds.
     pub expires_at: u64,
+    /// FSAT or BSAT.
+    pub kind: TokenKind,
+    /// The profile the session starts in (a BSAT session starts in baseline).
+    pub continuity: Option<ContinuityProfile>,
 }
 
 /// The foreign session and challenge tables.
@@ -155,7 +202,8 @@ impl FsatRepo {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO foreign_sessions (id, fid, domain, session_id, cert_serial, token_hash, \
-             created_at, expires_at, checked_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $7)",
+             created_at, expires_at, checked_at, token_kind, continuity) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $7, $9, $10)",
         )
         .bind(id)
         .bind(new.fid.to_string())
@@ -165,6 +213,8 @@ impl FsatRepo {
         .bind(new.token_hash)
         .bind(secs(now))
         .bind(secs(new.expires_at))
+        .bind(new.kind.as_str())
+        .bind(new.continuity.map(ContinuityProfile::as_str))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -224,7 +274,8 @@ impl FsatRepo {
     ) -> Result<Vec<ForeignSession>, sqlx::Error> {
         let rows = sqlx::query(&format!(
             "UPDATE foreign_sessions SET revoked_at = $3, revoked_reason = $4 \
-             WHERE fid = $1 AND cert_serial = $2 AND revoked_at IS NULL RETURNING {COLUMNS}"
+             WHERE fid = $1 AND cert_serial = $2 AND revoked_at IS NULL AND token_kind = 'fsat' \
+             RETURNING {COLUMNS}"
         ))
         .bind(fid.to_string())
         .bind(cert_serial)
@@ -262,7 +313,8 @@ impl FsatRepo {
     ) -> Result<Vec<(ForeignSession, bool)>, sqlx::Error> {
         let rows = sqlx::query(&format!(
             "SELECT {COLUMNS}, (expires_at <= $2) AS expired FROM foreign_sessions \
-             WHERE revoked_at IS NULL AND (checked_at < $1 OR expires_at <= $2) \
+             WHERE revoked_at IS NULL AND token_kind = 'fsat' \
+             AND (checked_at < $1 OR expires_at <= $2) \
              ORDER BY checked_at LIMIT 500"
         ))
         .bind(secs(before))
@@ -274,6 +326,88 @@ impl FsatRepo {
             .collect()
     }
 
+    /// Every active session of a kind, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn active(&self, kind: TokenKind) -> Result<Vec<ForeignSession>, sqlx::Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM foreign_sessions \
+             WHERE revoked_at IS NULL AND token_kind = $1 ORDER BY created_at LIMIT 5000"
+        ))
+        .bind(kind.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(session).collect()
+    }
+
+    /// The active FSAT sessions that use one ID-Cert.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn active_for_cert(
+        &self,
+        fid: &Fid,
+        cert_serial: &str,
+    ) -> Result<Vec<ForeignSession>, sqlx::Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM foreign_sessions \
+             WHERE fid = $1 AND cert_serial = $2 AND revoked_at IS NULL AND token_kind = 'fsat'"
+        ))
+        .bind(fid.to_string())
+        .bind(cert_serial)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(session).collect()
+    }
+
+    /// The active session of the device `(fid, session_id)`, whatever its token kind.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn for_device(
+        &self,
+        fid: &Fid,
+        session_id: &SessionId,
+    ) -> Result<Option<ForeignSession>, sqlx::Error> {
+        let row = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM foreign_sessions \
+             WHERE fid = $1 AND session_id = $2 AND revoked_at IS NULL"
+        ))
+        .bind(fid.to_string())
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(session).transpose()
+    }
+
+    /// Records the continuity profile a session was told it is in (`None`: normal rules).
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn set_continuity(
+        &self,
+        id: Uuid,
+        profile: Option<ContinuityProfile>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE foreign_sessions SET continuity = $2 WHERE id = $1")
+            .bind(id)
+            .bind(profile.map(ContinuityProfile::as_str))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The database pool.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Whether the device `(fid, session_id)` has an active session.
     ///
     /// # Errors
@@ -282,7 +416,7 @@ impl FsatRepo {
     pub async fn has_active(&self, fid: &Fid, session_id: &SessionId) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM foreign_sessions \
-             WHERE fid = $1 AND session_id = $2 AND revoked_at IS NULL)",
+             WHERE fid = $1 AND session_id = $2 AND revoked_at IS NULL AND token_kind = 'fsat')",
         )
         .bind(fid.to_string())
         .bind(session_id.as_str())
@@ -313,6 +447,13 @@ impl FsatAuthenticator {
 
 impl SessionAuthenticator for FsatAuthenticator {
     fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        Box::pin(async move { Ok(self.authenticate_session(token).await?.key) })
+    }
+
+    fn authenticate_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedSession, AuthError>> {
         Box::pin(async move {
             if !token.starts_with(FSAT_PREFIX) {
                 return Err(AuthError::Invalid);
@@ -324,21 +465,38 @@ impl SessionAuthenticator for FsatAuthenticator {
                 .find(&hash_secret(token), now)
                 .await
                 .map_err(unavailable)?
+                .filter(|f| f.kind == TokenKind::Fsat)
                 .ok_or(AuthError::Invalid)?;
             if !self.policy.permits(found.fid.domain()) {
                 return Err(AuthError::Invalid);
             }
             let serial = harmony_core::certs::Serial::from_decimal(&found.cert_serial)
                 .ok_or(AuthError::Invalid)?;
+            let session = |continuity| AuthenticatedSession {
+                key: SessionKey::new(found.fid.clone(), found.session_id.clone()),
+                continuity,
+            };
             match self.resolver.actor_status(&found.fid, &serial, false).await {
-                CertStatus::Current(_) => Ok(SessionKey::new(found.fid, found.session_id)),
+                CertStatus::Current(_) => Ok(session(None)),
                 CertStatus::Revoked | CertStatus::Rejected => {
-                    // The sweeper tells the gateway; here the token just stops working.
-                    self.repo
-                        .revoke(found.id, "certificate no longer valid", now)
-                        .await
-                        .map_err(unavailable)?;
+                    // A session in continuity mode is downgraded to baseline by the
+                    // continuity sweep (core §11.2.2), which needs the record. Otherwise the
+                    // sweeper tells the gateway; here the token just stops working.
+                    if found.continuity.is_none() {
+                        self.repo
+                            .revoke(found.id, "certificate no longer valid", now)
+                            .await
+                            .map_err(unavailable)?;
+                    }
                     Err(AuthError::Invalid)
+                }
+                // The cache information ran out and the home server is deemed unreachable: the
+                // session is honoured under the restricted profile, or availability if it was
+                // upgraded (§11.2.2).
+                CertStatus::Unavailable if self.resolver.home_unreachable(found.fid.domain()) => {
+                    Ok(session(Some(
+                        found.continuity.unwrap_or(ContinuityProfile::Restricted),
+                    )))
                 }
                 CertStatus::Unavailable => Err(AuthError::Unavailable(
                     "the actor's home server cannot be reached".into(),
@@ -348,19 +506,87 @@ impl SessionAuthenticator for FsatAuthenticator {
     }
 }
 
-/// Dispatches by token prefix: FSATs to the foreign sessions, everything else
-/// to the home server's HSATs. Baseline tokens are not accepted anywhere.
+/// The authenticator for baseline tokens: the baseline profile only (core §11.2.1). The
+/// certificate's expiry or revocation does not end such a session, so the certificate is not
+/// consulted; the sweep ends it when the certificate validates normally again.
+#[derive(Clone, Debug)]
+pub struct BsatAuthenticator {
+    repo: FsatRepo,
+    policy: ServerPolicy,
+}
+
+impl BsatAuthenticator {
+    /// Creates the authenticator.
+    #[must_use]
+    pub fn new(repo: FsatRepo, policy: ServerPolicy) -> Self {
+        Self { repo, policy }
+    }
+}
+
+impl SessionAuthenticator for BsatAuthenticator {
+    fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        Box::pin(async move { Ok(self.authenticate_session(token).await?.key) })
+    }
+
+    fn authenticate_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedSession, AuthError>> {
+        Box::pin(async move {
+            if !token.starts_with(BSAT_PREFIX) {
+                return Err(AuthError::Invalid);
+            }
+            let found = self
+                .repo
+                .find(&hash_secret(token), now_secs())
+                .await
+                .map_err(|err| AuthError::Unavailable(err.to_string()))?
+                .filter(|f| f.kind == TokenKind::Bsat && self.policy.permits(f.fid.domain()))
+                .ok_or(AuthError::Invalid)?;
+            Ok(AuthenticatedSession {
+                key: SessionKey::new(found.fid, found.session_id),
+                continuity: Some(ContinuityProfile::Baseline),
+            })
+        })
+    }
+}
+
+/// Dispatches by token prefix: FSATs to the foreign sessions, BSATs (if enabled) to the baseline
+/// sessions, everything else to the home server's HSATs. Only the gateway enables BSATs: every
+/// other route rejects them (core §6.4: a BSAT grants the baseline operations and nothing else).
 #[derive(Clone)]
 pub struct TokenAuthenticator {
     hsat: Arc<dyn SessionAuthenticator>,
     fsat: Arc<dyn SessionAuthenticator>,
+    bsat: Option<Arc<dyn SessionAuthenticator>>,
 }
 
 impl TokenAuthenticator {
-    /// Combines the two authenticators.
+    /// Combines the two authenticators. Baseline tokens are not accepted.
     #[must_use]
     pub fn new(hsat: Arc<dyn SessionAuthenticator>, fsat: Arc<dyn SessionAuthenticator>) -> Self {
-        Self { hsat, fsat }
+        Self {
+            hsat,
+            fsat,
+            bsat: None,
+        }
+    }
+
+    /// The same, also accepting baseline tokens.
+    #[must_use]
+    pub fn with_baseline(mut self, bsat: Arc<dyn SessionAuthenticator>) -> Self {
+        self.bsat = Some(bsat);
+        self
+    }
+
+    fn pick(&self, token: &str) -> Option<&Arc<dyn SessionAuthenticator>> {
+        if token.starts_with(FSAT_PREFIX) {
+            Some(&self.fsat)
+        } else if token.starts_with(BSAT_PREFIX) {
+            self.bsat.as_ref()
+        } else {
+            Some(&self.hsat)
+        }
     }
 }
 
@@ -372,10 +598,19 @@ impl std::fmt::Debug for TokenAuthenticator {
 
 impl SessionAuthenticator for TokenAuthenticator {
     fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
-        if token.starts_with(FSAT_PREFIX) {
-            self.fsat.authenticate(token)
-        } else {
-            self.hsat.authenticate(token)
+        match self.pick(token) {
+            Some(a) => a.authenticate(token),
+            None => Box::pin(async { Err(AuthError::Invalid) }),
+        }
+    }
+
+    fn authenticate_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedSession, AuthError>> {
+        match self.pick(token) {
+            Some(a) => a.authenticate_session(token),
+            None => Box::pin(async { Err(AuthError::Invalid) }),
         }
     }
 }

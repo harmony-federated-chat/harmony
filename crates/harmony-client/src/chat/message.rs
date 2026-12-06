@@ -103,6 +103,33 @@ pub struct Reaction {
     pub me: bool,
 }
 
+/// How the host that stores a message vouches for its author (core §9.5.3, §11.4). Not the same
+/// as the signature checks this device does itself ([`MessageBody::verification`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostVerification {
+    /// The host verified the author's certificate against the home server (`currentVerified`).
+    #[default]
+    Current,
+    /// The host accepted it while the author's home server was unreachable
+    /// (`degradedContinuity`); it resolves by itself once the home server is back (§11.4).
+    Degraded,
+    /// The home server says the certificate was revoked when the message was sent.
+    Revoked,
+}
+
+impl HostVerification {
+    /// The state named by the host's `verification` member; anything unknown or missing counts
+    /// as `Current`, as hosts that predate continuity do not send it.
+    #[must_use]
+    pub fn from_wire(name: Option<&str>) -> Self {
+        match name {
+            Some("degradedContinuity") => Self::Degraded,
+            Some("revoked") => Self::Revoked,
+            _ => Self::Current,
+        }
+    }
+}
+
 /// A message as the application sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
@@ -122,6 +149,8 @@ pub struct Message {
     pub edited: bool,
     /// Reactions.
     pub reactions: Vec<Reaction>,
+    /// What the host says about the author's certificate; `Degraded` messages resolve later.
+    pub host_verification: HostVerification,
     /// The stored envelope, for reports and retries.
     pub envelope: Envelope,
 }

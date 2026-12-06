@@ -64,6 +64,20 @@ pub async fn certificate_invalidated(
 ) -> usize {
     let federation = &state.federation;
     federation.resolver.mark_invalidated(fid, serial, since);
+    // A session in continuity mode is not ended by a revocation but downgraded to the baseline
+    // profile (core §11.2.2): the actor keeps the ability to migrate its content.
+    let mut downgraded = 0;
+    for s in federation
+        .sessions
+        .active_for_cert(fid, &serial.to_decimal())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.continuity.is_some())
+    {
+        super::continuity::downgrade(state, &s).await;
+        downgraded += 1;
+    }
     let ended = federation
         .sessions
         .revoke_cert(
@@ -78,7 +92,7 @@ pub async fn certificate_invalidated(
             Vec::new()
         });
     end_foreign_sessions(state, &ended).await;
-    ended.len()
+    ended.len() + downgraded
 }
 
 /// Checks the status of foreign devices whose certificate was last confirmed
@@ -97,6 +111,10 @@ pub async fn recheck_due(state: &AppState) -> usize {
     };
     let mut ended = Vec::new();
     for (session, expired) in due {
+        // Sessions in continuity mode are the continuity sweep's: they are downgraded, not ended.
+        if session.continuity.is_some() {
+            continue;
+        }
         let fate = if expired {
             Some("token expired")
         } else {

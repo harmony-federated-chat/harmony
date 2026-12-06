@@ -8,6 +8,8 @@
 //! - `GET  /session/auth`: a challenge string for a key trial (§4.6).
 //! - `POST /session/auth`: the key trial of an actor of another server; the
 //!   answer is an FSAT (§6.8).
+//! - `POST /session/upgrade`: the key trial that upgrades a restricted session to the
+//!   availability profile (§11.2.3).
 //! - `POST /idcert/invalidate`: an Actor Certificate Invalidation (§9.2): the
 //!   actor tells a server, which may be its home server or any other, that an
 //!   ID-Cert is no longer valid, proving it with the certificate's own key.
@@ -33,10 +35,14 @@ use crate::{
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     federation::{
-        CertStatus, Resolved,
-        fsat::{FSAT_MAX_LIFETIME_SECS, NewForeignSession, new_fsat},
+        CertStatus, Resolved, continuity,
+        fsat::{
+            BSAT_MAX_LIFETIME_SECS, FSAT_MAX_LIFETIME_SECS, NewForeignSession, TokenKind, new_bsat,
+            new_fsat,
+        },
         lifecycle,
     },
+    gateway::SessionAuthenticator,
     identity::now_secs,
 };
 
@@ -46,18 +52,21 @@ const CHALLENGE_TTL_SECS: u64 = 300;
 const FUTURE_SLACK_SECS: u64 = 120;
 
 const SESSION_AUTH: &str = "/session/auth";
+const UPGRADE: &str = "/session/upgrade";
 const INVALIDATE: &str = "/idcert/invalidate";
 
 pub fn register(capabilities: &mut Capabilities) {
     let full = |path: &str| format!("{CORE_BASE_PATH}{path}");
     capabilities.register_endpoint(Endpoint::get(full(SESSION_AUTH)));
     capabilities.register_endpoint(Endpoint::post(full(SESSION_AUTH)));
+    capabilities.register_endpoint(Endpoint::post(full(UPGRADE)));
     capabilities.register_endpoint(Endpoint::post(full(INVALIDATE)));
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(SESSION_AUTH, get(challenge).post(key_trial))
+        .route(UPGRADE, post(upgrade))
         .route(INVALIDATE, post(invalidate))
 }
 
@@ -138,18 +147,40 @@ async fn key_trial(
             .detail("this server does not federate with the actor's server"));
     }
     let now = now_secs();
-    let resolved = check_trial(&state, &challenge, &trial, now).await?;
-    let session_id = resolved
-        .cert
+    let accepted = check_trial(&state, &challenge, &trial, now).await?;
+    let (kind, cert, expires_at) = match &accepted {
+        Accepted::Full(resolved) => (
+            TokenKind::Fsat,
+            &resolved.cert,
+            resolved
+                .cert
+                .validity()
+                .not_after
+                .min(now + FSAT_MAX_LIFETIME_SECS),
+        ),
+        // The certificate may have expired: the session does not depend on it (§11.2.1).
+        Accepted::Baseline(cert) => (TokenKind::Bsat, cert, now + BSAT_MAX_LIFETIME_SECS),
+    };
+    let session_id = cert
         .session_id()
         .cloned()
         .ok_or_else(|| trial_failed("the ID-Cert has no session ID"))?;
-    let (token, hash) = new_fsat();
-    let expires_at = resolved
-        .cert
-        .validity()
-        .not_after
-        .min(now + FSAT_MAX_LIFETIME_SECS);
+    if let Accepted::Full(resolved) = &accepted {
+        // Kept for baseline sessions and for resolving degraded messages later (§11.2.1, §11.4).
+        continuity::save_cert(
+            federation.sessions.pool(),
+            &fid,
+            &resolved.cert,
+            &resolved.home,
+            session_id.as_str(),
+            now,
+        )
+        .await?;
+    }
+    let (token, hash) = match kind {
+        TokenKind::Fsat => new_fsat(),
+        TokenKind::Bsat => new_bsat(),
+    };
     federation
         .sessions
         .create(
@@ -159,6 +190,9 @@ async fn key_trial(
                 cert_serial: &trial.cert_serial.to_decimal(),
                 token_hash: &hash,
                 expires_at,
+                kind,
+                continuity: (kind == TokenKind::Bsat)
+                    .then_some(harmony_core::gateway::ContinuityProfile::Baseline),
             },
             now,
         )
@@ -173,21 +207,31 @@ async fn key_trial(
             "replaced by a new session",
         )
         .await;
-    let mut response = (
-        StatusCode::CREATED,
-        Json(json!({
-            "access_token": token,
-            "token_type": "Bearer",
-            "federation_id": fid.to_string(),
-            "session_id": session_id.to_string(),
-            "expires_at": expires_at,
-        })),
-    )
-        .into_response();
+    let mut answer = json!({
+        "access_token": token,
+        "token_type": "Bearer",
+        "federation_id": fid.to_string(),
+        "session_id": session_id.to_string(),
+        "expires_at": expires_at,
+    });
+    if kind == TokenKind::Bsat {
+        // §11.2.1: the answer says the session operates under the baseline profile.
+        answer["profile"] = json!("baseline");
+    }
+    let mut response = (StatusCode::CREATED, Json(answer)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+/// What a passed key trial earns.
+#[allow(clippy::large_enum_variant)]
+enum Accepted {
+    /// The home server vouches for the certificate: an FSAT.
+    Full(Resolved),
+    /// The home server cannot vouch for it but this server knows it: a BSAT (§11.2.1).
+    Baseline(harmony_core::certs::IdCert),
 }
 
 /// Everything a key trial must pass before a token is issued: the challenge string is unused,
@@ -198,7 +242,7 @@ async fn check_trial(
     challenge: &ChallengeString,
     trial: &KeyTrialRequest,
     now: u64,
-) -> Result<Resolved, ApiError> {
+) -> Result<Accepted, ApiError> {
     let federation = &state.federation;
     // Single use, whatever the outcome.
     if !federation
@@ -211,15 +255,33 @@ async fn check_trial(
         ));
     }
     // Ask the home server now, not the cache: this is where a revocation must show.
-    let resolved = match federation
+    let status = federation
         .resolver
         .actor_status(&trial.federation_id, &trial.cert_serial, true)
-        .await
-    {
+        .await;
+    let resolved = match status {
         CertStatus::Current(resolved) => *resolved,
-        CertStatus::Revoked => return Err(trial_failed("the ID-Cert was invalidated")),
-        CertStatus::Rejected => return Err(trial_failed("the ID-Cert is not valid")),
+        // The home server cannot vouch for the certificate now. If this server knows it, the
+        // actor gets a baseline session so that it can migrate its content (§11.2.1).
+        CertStatus::Revoked | CertStatus::Rejected => {
+            return baseline(state, challenge, trial, now)
+                .await?
+                .ok_or_else(|| {
+                    trial_failed(if matches!(status, CertStatus::Revoked) {
+                        "the ID-Cert was invalidated"
+                    } else {
+                        "the ID-Cert is not valid"
+                    })
+                });
+        }
         CertStatus::Unavailable => {
+            if federation
+                .resolver
+                .home_unreachable(trial.federation_id.domain())
+                && let Some(accepted) = baseline(state, challenge, trial, now).await?
+            {
+                return Ok(accepted);
+            }
             return Err(ApiError::new(ErrorCode::Unavailable)
                 .detail("the actor's home server cannot be reached"));
         }
@@ -230,7 +292,118 @@ async fn check_trial(
             ChallengeError::Key(_) => trial_failed("the signature does not verify"),
             other => trial_failed(&other.to_string()),
         })?;
-    Ok(resolved)
+    Ok(Accepted::Full(resolved))
+}
+
+/// The key trial of a baseline session (§11.2.1): the foreign server must already know the
+/// certificate (a session before, or content signed with it), and the actor proves it holds the
+/// key. `None` if the certificate is unknown here: unknown ID-Certs get no baseline session.
+async fn baseline(
+    state: &AppState,
+    challenge: &ChallengeString,
+    trial: &KeyTrialRequest,
+    now: u64,
+) -> Result<Option<Accepted>, ApiError> {
+    let pool = state.federation.sessions.pool();
+    let Some((cert, _home)) =
+        continuity::saved_cert(pool, &trial.federation_id, &trial.cert_serial).await
+    else {
+        return Ok(None);
+    };
+    trial
+        .verify_key_proof(challenge, &cert, now)
+        .map_err(|err| match err {
+            ChallengeError::Key(_) => trial_failed("the signature does not verify"),
+            other => trial_failed(&other.to_string()),
+        })?;
+    Ok(Some(Accepted::Baseline(cert)))
+}
+
+/// `POST /session/upgrade`: moves a session in the restricted profile to the availability
+/// profile after a key trial against this server's copy of its certificate (§11.2.3). The
+/// session authenticates with its FSAT.
+async fn upgrade(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    ApiJson(body): ApiJson<TrialBody>,
+) -> Result<Response, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized))?;
+    let session = state
+        .federation
+        .fsat
+        .authenticate_session(token)
+        .await
+        .map_err(|err| match err {
+            crate::gateway::AuthError::Invalid => ApiError::new(ErrorCode::Unauthorized),
+            crate::gateway::AuthError::Unavailable(_) => ApiError::new(ErrorCode::Unavailable),
+        })?;
+    if session.continuity != Some(harmony_core::gateway::ContinuityProfile::Restricted)
+        && session.continuity != Some(harmony_core::gateway::ContinuityProfile::Availability)
+    {
+        return Err(ApiError::new(ErrorCode::Forbidden)
+            .detail("only a session in continuity mode can be upgraded"));
+    }
+    let bad = |field: &str, why: String| ApiError::validation(vec![FieldError::new(field, why)]);
+    let challenge = ChallengeString::parse(body.challenge.as_bytes())
+        .map_err(|err| bad("challenge", err.to_string()))?;
+    let trial: KeyTrialRequest = serde_json::from_value(json!({
+        "signature": body.signature,
+        "federation_id": body.federation_id,
+        "cert_serial": body.cert_serial,
+    }))
+    .map_err(|err| bad("keytrial", err.to_string()))?;
+    let federation = &state.federation;
+    let row = federation
+        .sessions
+        .for_device(&session.key.fid, &session.key.session)
+        .await?
+        .filter(|r| {
+            r.kind == TokenKind::Fsat
+                && r.fid == trial.federation_id
+                && r.cert_serial == trial.cert_serial.to_decimal()
+        })
+        .ok_or_else(|| trial_failed("the key trial is not for this session"))?;
+    let now = now_secs();
+    if challenge.requesting_server() != state.config.domain {
+        return Err(bad("challenge", "issued for another server".into()));
+    }
+    if !federation
+        .sessions
+        .consume_challenge(challenge.nonce(), now)
+        .await?
+    {
+        return Err(trial_failed(
+            "the challenge string is unknown, expired or used",
+        ));
+    }
+    let cert = match federation.resolver.known(&row.fid, &trial.cert_serial) {
+        Some((cert, _)) => cert,
+        None => {
+            continuity::saved_cert(federation.sessions.pool(), &row.fid, &trial.cert_serial)
+                .await
+                .ok_or_else(|| trial_failed("this server has no copy of the ID-Cert"))?
+                .0
+        }
+    };
+    trial
+        .verify_key_proof(&challenge, &cert, now)
+        .map_err(|err| match err {
+            ChallengeError::Key(_) => trial_failed("the signature does not verify"),
+            other => trial_failed(&other.to_string()),
+        })?;
+    if row.continuity != Some(harmony_core::gateway::ContinuityProfile::Availability) {
+        let mut row = row;
+        row.continuity = Some(harmony_core::gateway::ContinuityProfile::Restricted);
+        continuity::upgrade(&state, &row).await;
+    }
+    Ok(no_store(
+        Json(json!({ "profile": "availability" })).into_response(),
+    ))
 }
 
 /// The body of an invalidation notice: the members of the gateway event of

@@ -30,7 +30,9 @@ pub mod telemetry;
 pub mod tls;
 
 pub use capabilities::{Capability, Endpoint, Extension};
-pub use config::{ChatConfig, Config, ConfigError, FederationConfig, LogFormat, MigrationConfig};
+pub use config::{
+    ChatConfig, Config, ConfigError, ContinuityConfig, FederationConfig, LogFormat, MigrationConfig,
+};
 pub use error::{ApiError, ApiJson, ErrorCode, FieldError};
 pub use routes::{builtin_extensions, router, router_with};
 pub use state::AppState;

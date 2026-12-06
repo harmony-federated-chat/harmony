@@ -64,6 +64,12 @@ impl TokenSource for FsatSource {
                 )
                 .await
                 .map_err(|e| ChatError::Transport(format!("key trial at {}: {e}", self.domain)))?;
+            if session.baseline {
+                return Err(ChatError::Transport(format!(
+                    "{} cannot confirm this session with its home server and only allows moving messages",
+                    self.domain
+                )));
+            }
             let token = session.token.expose().to_owned();
             *cached = Some((token.clone(), session.expires_at));
             Ok(token)

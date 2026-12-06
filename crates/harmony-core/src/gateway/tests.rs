@@ -228,7 +228,16 @@ fn continuity_mode_change_spec_examples() {
     let left = server_round_trip(&json!({"n": "core", "op": 13, "s": 43, "d": {"mode": "left"}}));
     assert_eq!(
         left,
-        ServerPayload::ContinuityModeChange(ContinuityModeChange::Left)
+        ServerPayload::ContinuityModeChange(ContinuityModeChange::Left { reason: None })
+    );
+    let recovered = server_round_trip(&json!({
+        "n": "core", "op": 13, "s": 46, "d": {"mode": "left", "reason": "recovered"}
+    }));
+    assert_eq!(
+        recovered,
+        ServerPayload::ContinuityModeChange(ContinuityModeChange::Left {
+            reason: Some(LeftReason::Recovered)
+        })
     );
     for profile in ["availability", "baseline"] {
         server_round_trip(&json!({
