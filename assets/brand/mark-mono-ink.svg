@@ -1,0 +1,13 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Harmony contributors
+  SPDX-License-Identifier: Apache-2.0 OR MIT
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img">
+<title>harmony</title>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M14 64C50.42 19.8 77.58 19.8 114 64M14 64C50.42 108.2 77.58 108.2 114 64" stroke="#131418" stroke-width="3"/>
+  <path d="M14 64C32.21 36.7 45.79 36.7 64 64C82.21 91.3 95.79 91.3 114 64M14 64C32.21 91.3 45.79 91.3 64 64C82.21 36.7 95.79 36.7 114 64" stroke="#131418" stroke-width="2.4"/>
+</g>
+<circle cx="14" cy="64" r="5.5" fill="#131418"/>
+<circle cx="114" cy="64" r="5.5" fill="#131418"/>
+</svg>
