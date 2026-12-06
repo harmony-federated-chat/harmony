@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-markdown"
+description = "The Markdown subset of Harmony chat messages (chat spec §2.9.6): parser, AST, plain text"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No dependencies: the parser is pure, so the desktop client and the WebAssembly build share it.
+[dev-dependencies]
+serde_json = "1"
