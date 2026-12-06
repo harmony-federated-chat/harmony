@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     access,
     auth::Caller,
-    error::{ChatError, ChatResult},
+    error::ChatResult,
     ids::{now_ms, ulid},
     perms,
     state::ChatState,

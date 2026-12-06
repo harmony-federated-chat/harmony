@@ -121,6 +121,9 @@ pub struct Channel {
     /// Creation time (ms).
     #[serde(default)]
     pub created_at: u64,
+    /// Slow mode in seconds (0 = off, §2.12); missing on hosts that predate v0.2.
+    #[serde(default)]
+    pub slowmode_seconds: u32,
 }
 
 /// A member (§2.6).
@@ -438,6 +441,9 @@ pub struct Report {
     /// A moderator's note on the resolution.
     #[serde(default)]
     pub note: Option<String>,
+    /// The content rule whose match a moderator's client reported (§2.14b), if automatic.
+    #[serde(default)]
+    pub automod_rule: Option<String>,
     /// Creation time (ms).
     #[serde(default)]
     pub created_at: u64,

@@ -17,6 +17,7 @@
 )]
 
 mod account;
+mod automod;
 mod approval;
 mod auth;
 mod client;
@@ -28,10 +29,15 @@ mod http;
 mod inner;
 mod message;
 mod model;
+mod moderation;
 mod renew;
 mod storage;
 
 pub use account::REPORT_REASONS;
+pub use automod::{
+    CompiledRules, ContentRule, ContentRules, RuleAction, RuleKind, MAX_PATTERNS, MAX_PATTERN_CHARS,
+    MAX_RULES,
+};
 pub use auth::{StaticTokenSource, TokenSource};
 pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
 pub use dm::{InboxItem, canonical_dms};
@@ -47,6 +53,10 @@ pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
     Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready,
     Report, Role, ServerInfo, Space, VaultStatus,
+};
+pub use moderation::{
+    AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
+    MentionLimit, NewMemberRule, RateRule,
 };
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]

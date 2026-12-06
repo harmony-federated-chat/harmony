@@ -9,8 +9,10 @@ use serde_json::Value;
 
 use super::message::Message;
 use super::model::{
-    Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Role, Space,
+    Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Report, Role,
+    Space,
 };
+use super::moderation::AuditEntry;
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +237,38 @@ pub enum Event {
     SpacesUpdated(Vec<Space>),
     /// The actor's profile changed, perhaps on another device (provider only).
     ProfileUpdated(Profile),
+    /// A moderation action was recorded in the audit log (members with `VIEW_AUDIT_LOG`).
+    AuditEntryCreated(AuditEntry),
+    /// A member was timed out, or the timeout ended early (`until` is `None`).
+    MemberTimedOut {
+        /// Community.
+        community_id: String,
+        /// The member.
+        fid: String,
+        /// When it ends (ms).
+        until: Option<u64>,
+    },
+    /// A host auto-moderation rule matched a message (moderators only).
+    AutomodAlert {
+        /// Community.
+        community_id: String,
+        /// Channel.
+        channel_id: String,
+        /// The sender.
+        fid: String,
+        /// The rule that matched.
+        rule: String,
+    },
+    /// A channel's encrypted content rules changed: read them again with
+    /// [`ChatClient::content_rules`](super::ChatClient::content_rules).
+    ContentRulesChanged {
+        /// Channel.
+        channel_id: String,
+    },
+    /// A report was filed (members who moderate reports).
+    ReportCreated(Report),
+    /// A report changed (resolved or dismissed).
+    ReportUpdated(Report),
     /// An event this client version does not know.
     Unknown {
         /// Its name.
@@ -316,6 +350,23 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
             community_id: s(data, "community_id"),
             message_id: s(data, "message_id")?,
         },
+        "audit.create" => Event::AuditEntryCreated(de(data)?),
+        "member.timeout" => Event::MemberTimedOut {
+            community_id: s(data, "community_id")?,
+            fid: s(data, "fid")?,
+            until: data.get("until").and_then(Value::as_u64),
+        },
+        "automod.alert" => Event::AutomodAlert {
+            community_id: s(data, "community_id")?,
+            channel_id: s(data, "channel_id")?,
+            fid: s(data, "fid")?,
+            rule: s(data, "rule").unwrap_or_default(),
+        },
+        "automod.rules_update" => Event::ContentRulesChanged {
+            channel_id: s(data, "channel_id")?,
+        },
+        "report.create" => Event::ReportCreated(de(data)?),
+        "report.update" => Event::ReportUpdated(de(data)?),
         "device.add" => Event::DeviceAdded {
             session_id: s(data, "session_id")?,
         },
@@ -359,6 +410,50 @@ mod tests {
                 community_id: "2".into()
             })
         );
+    }
+
+    #[test]
+    fn moderation_events_are_typed() {
+        let e = translate_plain(
+            "audit.create",
+            &json!({ "id": "1", "community_id": "c", "actor": "a@x.org", "action": "member.ban",
+                     "target_type": "member", "target_id": "b@x.org", "reason": "spam",
+                     "created_at": 5 }),
+        );
+        assert!(matches!(e, Some(Event::AuditEntryCreated(a)) if a.action == "member.ban"));
+        assert_eq!(
+            translate_plain(
+                "member.timeout",
+                &json!({ "community_id": "c", "fid": "b@x.org", "until": 9 })
+            ),
+            Some(Event::MemberTimedOut {
+                community_id: "c".into(),
+                fid: "b@x.org".into(),
+                until: Some(9)
+            })
+        );
+        assert!(matches!(
+            translate_plain(
+                "member.timeout",
+                &json!({ "community_id": "c", "fid": "b@x.org", "until": null })
+            ),
+            Some(Event::MemberTimedOut { until: None, .. })
+        ));
+        assert!(matches!(
+            translate_plain("automod.rules_update", &json!({ "channel_id": "ch", "envelope": null })),
+            Some(Event::ContentRulesChanged { channel_id }) if channel_id == "ch"
+        ));
+        assert!(matches!(
+            translate_plain(
+                "automod.alert",
+                &json!({ "community_id": "c", "channel_id": "ch", "fid": "f@x.org", "rule": "rate" })
+            ),
+            Some(Event::AutomodAlert { rule, .. }) if rule == "rate"
+        ));
+        let report = json!({ "id": "r", "channel_id": "ch", "reporter": "a@x.org",
+                             "reason": "spam", "status": "open" });
+        assert!(matches!(translate_plain("report.create", &report), Some(Event::ReportCreated(_))));
+        assert!(matches!(translate_plain("report.update", &report), Some(Event::ReportUpdated(_))));
     }
 
     #[test]

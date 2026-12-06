@@ -47,6 +47,12 @@ pub enum ChatErrorCode {
     RateLimited,
     /// `UNSUPPORTED`.
     Unsupported,
+    /// `SLOWMODE`: the channel's slow mode (spec §2.12); wait `retry_after` seconds.
+    SlowMode,
+    /// `MEMBER_TIMED_OUT`: the member is timed out (§2.13); `details.until` says until when.
+    MemberTimedOut,
+    /// `AUTOMOD_BLOCKED`: a host auto-moderation rule refused the message (§2.14a); `details.rule`.
+    AutomodBlocked,
     /// `COMMUNITY_CREATION_RESTRICTED`: the host does not let this actor create communities.
     CommunityCreationRestricted,
     /// A code this client does not know.
@@ -78,6 +84,9 @@ impl ChatErrorCode {
             "CERT_UNVERIFIABLE" => Self::CertUnverifiable,
             "RATE_LIMITED" => Self::RateLimited,
             "UNSUPPORTED" => Self::Unsupported,
+            "SLOWMODE" => Self::SlowMode,
+            "MEMBER_TIMED_OUT" => Self::MemberTimedOut,
+            "AUTOMOD_BLOCKED" => Self::AutomodBlocked,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -131,6 +140,20 @@ impl ChatError {
     pub fn code(&self) -> Option<&ChatErrorCode> {
         match self {
             Self::Api { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Seconds to wait before retrying, if the server said so: the `Retry-After` header, or
+    /// `details.retry_after` (slow mode, spec §2.12).
+    #[must_use]
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Api {
+                retry_after,
+                details,
+                ..
+            } => retry_after.or_else(|| details.get("retry_after").and_then(Value::as_u64)),
             _ => None,
         }
     }
@@ -226,6 +249,26 @@ mod tests {
             (code, message.as_str(), retry_after),
             (ChatErrorCode::RateLimited, "slow down", Some(3))
         );
+    }
+
+    #[test]
+    fn moderation_codes_are_typed_and_slow_mode_carries_the_wait() {
+        let body = br#"{"error":{"code":"SLOWMODE","message":"wait","details":{"retry_after":12}}}"#;
+        let err = ChatError::from_response(429, None, body);
+        assert_eq!(err.code(), Some(&ChatErrorCode::SlowMode));
+        assert_eq!(err.retry_after_seconds(), Some(12));
+        let err = ChatError::from_response(429, Some(7), body);
+        assert_eq!(err.retry_after_seconds(), Some(7));
+        let body = br#"{"error":{"code":"MEMBER_TIMED_OUT","message":"no","details":{"until":99}}}"#;
+        assert_eq!(
+            ChatError::from_response(403, None, body).code(),
+            Some(&ChatErrorCode::MemberTimedOut)
+        );
+        assert_eq!(
+            ChatErrorCode::parse("AUTOMOD_BLOCKED"),
+            ChatErrorCode::AutomodBlocked
+        );
+        assert_eq!(ChatError::Closed.retry_after_seconds(), None);
     }
 
     #[test]
