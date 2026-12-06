@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    access,
+    access, audit,
     auth::{Caller, MaybeCaller, OptionalJson},
     communities::{MAX_COMMUNITIES_PER_ACTOR, full_view},
     error::{ChatCode, ChatError, ChatResult},
@@ -136,6 +136,22 @@ async fn create(
     ))
     .bind(&code)
     .fetch_one(state.pool())
+    .await?;
+    audit::record(
+        &state,
+        &id,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "invite.create",
+            target_type: "invite",
+            target_id: Some(&code),
+            channel_id: body.channel_id.as_deref(),
+            changes: Some(json!({
+                "channel_id": body.channel_id, "max_uses": body.max_uses, "expires_at": expires_at,
+            })),
+            ..audit::Entry::default()
+        },
+    )
     .await?;
     Ok((StatusCode::CREATED, Json(row.json())))
 }
@@ -564,5 +580,17 @@ async fn revoke(
         .bind(&code)
         .execute(state.pool())
         .await?;
+    audit::record(
+        &state,
+        &community_id,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "invite.revoke",
+            target_type: "invite",
+            target_id: Some(&code),
+            ..audit::Entry::default()
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

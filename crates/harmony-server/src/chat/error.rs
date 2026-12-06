@@ -39,6 +39,9 @@ pub enum ChatCode {
     CommunityCreationRestricted,
     ContinuityRestricted,
     DmRequestPending,
+    SlowMode,
+    MemberTimedOut,
+    AutomodBlocked,
 }
 
 impl ChatCode {
@@ -70,6 +73,9 @@ impl ChatCode {
             Self::CommunityCreationRestricted => "COMMUNITY_CREATION_RESTRICTED",
             Self::ContinuityRestricted => "CONTINUITY_RESTRICTED",
             Self::DmRequestPending => "DM_REQUEST_PENDING",
+            Self::SlowMode => "SLOWMODE",
+            Self::MemberTimedOut => "MEMBER_TIMED_OUT",
+            Self::AutomodBlocked => "AUTOMOD_BLOCKED",
         }
     }
 
@@ -85,7 +91,9 @@ impl ChatCode {
             Self::MissingPermission
             | Self::Banned
             | Self::RoleHierarchy
-            | Self::CommunityCreationRestricted => StatusCode::FORBIDDEN,
+            | Self::CommunityCreationRestricted
+            | Self::MemberTimedOut
+            | Self::AutomodBlocked => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::StaleEpoch
             | Self::GroupPending
@@ -96,7 +104,7 @@ impl ChatCode {
             Self::InviteInvalid => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CertUnverifiable => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimited | Self::SlowMode => StatusCode::TOO_MANY_REQUESTS,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Unavailable | Self::ContinuityRestricted => StatusCode::SERVICE_UNAVAILABLE,
@@ -194,6 +202,15 @@ impl ChatError {
     #[must_use]
     pub fn rate_limited(retry_after: u64) -> Self {
         let mut err = Self::new(ChatCode::RateLimited, "rate limited");
+        err.retry_after = Some(retry_after.max(1));
+        err
+    }
+
+    /// `SLOWMODE` (spec §2.13): `retry_after` whole seconds, also in `details`.
+    #[must_use]
+    pub fn slow_mode(retry_after: u64) -> Self {
+        let mut err = Self::new(ChatCode::SlowMode, "slow mode: wait before sending again")
+            .with("retry_after", retry_after.max(1));
         err.retry_after = Some(retry_after.max(1));
         err
     }

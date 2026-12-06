@@ -87,3 +87,6 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Chat §3.5 owner hand-over | Implemented | `tests/migration.rs` |
 | Chat §4.2.7 device approval, §5.10.7 approval routes | Implemented (code comparison, link fragment proof, recovery, reset) | `chat_e2e` approval tests, `tests/approvals*`, e2ee pairing tests |
 | Chat §2.9.6 Markdown (v0.2) | Implemented in `harmony-markdown` and the desktop; web (F2) and Android rendering pending; role and channel mentions shown as `@role` / `#name` | `crates/harmony-markdown/tests`, `docs/spec/markdown-vectors.json`, desktop state tests |
+| Chat §2.10.1 read receipts (v0.2) | Implemented (server, SDK, desktop); not shared while a DM is a request once x3-dm-requests lands | `tests/chat_read_receipts.rs`, `chat_e2e`, `chat_federation_e2e` |
+| Chat §2.11 profile pages and personas (v0.2) | Implemented (server, SDK, desktop); persona hides the root profile, not the FID (core §8.1) | `tests/chat_profiles.rs`, `tests/chat_personas.rs`, `chat_federation_e2e` |
+| Chat §2.12–2.15 audit log, slow mode, timeouts, auto-moderation (v0.2) | Implemented (server, SDK, desktop); content rules are client-enforced; new-member rule counts community time only for foreign actors | `tests/chat_moderation.rs`, `chat_e2e`, `chat_federation_e2e`, desktop `real::tests` |

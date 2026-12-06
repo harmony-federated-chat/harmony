@@ -637,134 +637,6 @@ async fn read_receipts_are_shared_and_the_opt_out_is_one_way() {
     let (alice_fid, carol_fid) = (w.actor(), w.actor());
     let mut alice = w.device(&alice_fid).await;
     let mut carol = w.device(&carol_fid).await;
-    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
-    carol
-        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
-        .await;
-    let first = alice.c().send_text(&dm.id, "one").await.unwrap();
-    carol.expect_text(&dm.id, "one").await;
-    carol.c().mark_read(&dm.id, &first.id).await.unwrap();
-    let seen = {
-        let (dm_id, carol_fid, first_id) = (dm.id.clone(), carol_fid.clone(), first.id.clone());
-        alice
-            .expect(move |e| match e {
-                Event::ReadReceipt {
-                    channel_id,
-                    fid,
-                    last_read_id,
-                    read_at,
-                } if *channel_id == dm_id
-                    && *fid == carol_fid
-                    && last_read_id.as_deref() == Some(first_id.as_str()) =>
-                {
-                    *read_at
-                }
-                _ => None,
-            })
-            .await
-    };
-    assert!(seen > 0);
-    let positions = alice.c().read_positions(&dm.id, 100).await.unwrap();
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].fid, carol_fid);
-
-    // Carol opts out: Alice's copy is retracted, and later reads are not shared.
-    assert!(!carol.c().set_read_receipts(false).await.unwrap().send);
-    {
-        let (dm_id, carol_fid) = (dm.id.clone(), carol_fid.clone());
-        alice
-            .expect(move |e| {
-                matches!(e, Event::ReadReceipt { channel_id, fid, last_read_id: None, .. }
-                if *channel_id == dm_id && *fid == carol_fid)
-                .then_some(())
-            })
-            .await;
-    }
-    let second = alice.c().send_text(&dm.id, "two").await.unwrap();
-    carol.expect_text(&dm.id, "two").await;
-    carol.c().mark_read(&dm.id, &second.id).await.unwrap();
-    assert!(
-        alice
-            .c()
-            .read_positions(&dm.id, 100)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    // One-way: Carol still sees Alice's.
-    alice.c().mark_read(&dm.id, &second.id).await.unwrap();
-    let alice_fid2 = alice_fid.clone();
-    carol
-        .expect(move |e| {
-            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == alice_fid2)
-                .then_some(())
-        })
-        .await;
-    assert_eq!(
-        carol.c().read_positions(&dm.id, 100).await.unwrap().len(),
-        1
-    );
-    // The per-DM override can turn it back on although the setting is off.
-    let prefs = carol
-        .c()
-        .set_dm_read_receipts(&dm.id, Some(true))
-        .await
-        .unwrap();
-    assert_eq!(prefs.overrides.get(&dm.id), Some(&true));
-    let seen = alice.c().read_positions(&dm.id, 100).await.unwrap();
-    assert!(seen.iter().any(|p| p.fid == carol_fid));
-    alice.stop();
-    carol.stop();
-}
-
-/// In a community channel only devices that focus the community hear `read.update`.
-#[tokio::test(flavor = "multi_thread")]
-async fn community_read_receipts_reach_focused_devices() {
-    let Some(mut w) = World::new().await else {
-        return;
-    };
-    let (alice_fid, bob_fid) = (w.actor(), w.actor());
-    let mut alice = w.device(&alice_fid).await;
-    let mut bob = w.device(&bob_fid).await;
-    let (community_id, general) = community(&alice).await;
-    join(&alice, &community_id, &bob).await;
-    alice.c().focus(Some(&community_id));
-    // Focus is a gateway command: wait until Bob's presence reaches Alice (focus took effect).
-    bob.c().focus(Some(&community_id));
-    let b = bob_fid.clone();
-    alice
-        .expect(move |e| {
-            matches!(e, Event::Presence(p) if p.fid == b && p.status == "online").then_some(())
-        })
-        .await;
-    let sent = alice.c().send_text(&general, "hello").await.unwrap();
-    bob.expect_text(&general, "hello").await;
-    bob.c().mark_read(&general, &sent.id).await.unwrap();
-    let b = bob_fid.clone();
-    alice
-        .expect(move |e| {
-            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == b)
-                .then_some(())
-        })
-        .await;
-    let positions = alice.c().read_positions(&general, 100).await.unwrap();
-    assert!(
-        positions
-            .iter()
-            .any(|p| p.fid == bob_fid && p.last_read_id == sent.id)
-    );
-    alice.stop();
-    bob.stop();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn direct_messages_between_two_actors() {
-    let Some(mut w) = World::new().await else {
-        return;
-    };
-    let (alice_fid, carol_fid) = (w.actor(), w.actor());
-    let mut alice = w.device(&alice_fid).await;
-    let mut carol = w.device(&carol_fid).await;
     // A DM from someone new is a request (spec §3.3.1): carol sees it with the sealed first
     // message, and her devices join the DM only when she accepts.
     let dm = alice
@@ -977,6 +849,10 @@ async fn a_reported_message_reaches_the_moderators_with_its_evidence() {
         .unwrap();
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].id, report.id);
+    let view = listed.items[0].evidence_view().expect("evidence reads");
+    assert_eq!(view.text, "buy my stuff");
+    assert_eq!(view.author, alice_fid);
+    assert_eq!(view.message_id.as_deref(), Some(seen.id.as_str()));
     let done = alice
         .c()
         .resolve_report(&report.id, true, Some("removed"))
@@ -1300,6 +1176,253 @@ async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
     );
     bob.c().send_text(&general, "welcome back").await.unwrap();
     two.expect_text(&general, "welcome back").await;
+}
+
+// ---- moderation (chat spec v0.2 §2.12-§2.15) ------------------------------------------------
+
+/// Owner, moderator and member in one community: slow mode with its error and wait, timeouts,
+/// host rules, the audit log with live entries, encrypted content rules and the automatic
+/// reports of moderators' clients.
+#[tokio::test(flavor = "multi_thread")]
+async fn moderation_audit_log_slow_mode_timeouts_and_auto_moderation() {
+    use harmony_client::chat::{
+        AuditQuery, ChatErrorCode, ContentRule, ContentRules, HostRules, MentionLimit, NewRole,
+        RuleAction, RuleKind,
+    };
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, mod_fid, bob_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut moderator = w.device(&mod_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (id, general) = community(&alice).await;
+    join(&alice, &id, &moderator).await;
+    join(&alice, &id, &bob).await;
+    // MANAGE_MESSAGES | KICK | BAN | MODERATE_REPORTS | VIEW_AUDIT_LOG | MANAGE_COMMUNITY
+    let bits: u64 = (1 << 7) | (1 << 12) | (1 << 13) | (1 << 16) | (1 << 17) | (1 << 11);
+    let role = alice
+        .c()
+        .create_role(
+            &id,
+            &NewRole {
+                name: "Mods".into(),
+                permissions: Some(bits.to_string()),
+                color: None,
+                hoist: None,
+                mentionable: None,
+            },
+        )
+        .await
+        .unwrap();
+    alice
+        .c()
+        .update_member(&id, &mod_fid, None, Some(std::slice::from_ref(&role.id)))
+        .await
+        .unwrap();
+    // Members cannot read the log; the moderator can.
+    let err = bob
+        .c()
+        .audit_log(&id, &AuditQuery::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+
+    // Slow mode: the host refuses the second message with the wait; moderators are exempt.
+    let ch = alice.c().set_slowmode(&general, 30).await.unwrap();
+    assert_eq!(ch.slowmode_seconds, 30);
+    bob.c().send_text(&general, "first").await.unwrap();
+    let err = bob.c().send_text(&general, "second").await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::SlowMode));
+    assert!(matches!(err.retry_after_seconds(), Some(s) if (25..=30).contains(&s)));
+    moderator.c().send_text(&general, "m1").await.unwrap();
+    moderator.c().send_text(&general, "m2").await.unwrap();
+    assert!(alice.c().set_slowmode(&general, 21_601).await.is_err());
+    alice.c().set_slowmode(&general, 0).await.unwrap();
+
+    // Timeouts.
+    let until = u64::try_from(now_ms()).unwrap() + 3_600_000;
+    moderator
+        .c()
+        .timeout_member(&id, &bob_fid, until, Some("cool off"))
+        .await
+        .unwrap();
+    let until_seen = bob
+        .expect(|e| match e {
+            Event::MemberTimedOut { fid, until, .. } if *fid == bob_fid => Some(*until),
+            _ => None,
+        })
+        .await;
+    assert_eq!(until_seen, Some(until));
+    let err = bob.c().send_text(&general, "still here").await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MemberTimedOut));
+    assert_eq!(moderator.c().list_timeouts(&id).await.unwrap().len(), 1);
+    moderator.c().clear_timeout(&id, &bob_fid).await.unwrap();
+    bob.c().send_text(&general, "back").await.unwrap();
+
+    // Host rules: a mention limit refuses the message.
+    alice
+        .c()
+        .set_host_automod(
+            &id,
+            &HostRules {
+                enabled: true,
+                mention_limit: Some(MentionLimit { max: 1 }),
+                actions: vec!["block".into()],
+                ..HostRules::default()
+            },
+            Some("raid"),
+        )
+        .await
+        .unwrap();
+    assert!(alice.c().host_automod(&id).await.unwrap().enabled);
+    let mut draft = MessageDraft::text("hey all");
+    draft.mentions.users = vec![alice_fid.clone(), mod_fid.clone()];
+    let err = bob.c().send_message(&general, &draft).await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::AutomodBlocked));
+
+    // Content rules: stored encrypted, readable by members, never by the host.
+    let rules = ContentRules {
+        version: 1,
+        rules: vec![ContentRule {
+            id: "r1".into(),
+            name: "No secret word".into(),
+            kind: RuleKind::Keyword,
+            patterns: vec!["xyzzy-secret".into()],
+            case_sensitive: false,
+            actions: vec![RuleAction::Block, RuleAction::Flag],
+            timeout_seconds: None,
+            exempt_roles: vec![],
+        }],
+    };
+    alice
+        .c()
+        .set_content_rules(std::slice::from_ref(&general), &rules)
+        .await
+        .unwrap();
+    bob.expect(|e| {
+        matches!(e, Event::ContentRulesChanged { channel_id } if *channel_id == general)
+            .then_some(())
+    })
+    .await;
+    let seen = bob.c().content_rules(&general).await.unwrap().unwrap();
+    assert_eq!(seen, rules);
+    let stored: String =
+        sqlx::query_scalar("SELECT envelope::text FROM chat_automod_rules WHERE channel_id = $1")
+            .bind(&general)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(
+        !stored.contains("xyzzy-secret"),
+        "the host stores ciphertext only"
+    );
+    // The sender's client checks before sending; a moderator's client reports what slips by.
+    let compiled = seen.compile();
+    assert!(
+        compiled
+            .blocking_match("say XYZZY-SECRET now", &[])
+            .is_some()
+    );
+    assert!(compiled.blocking_match("nothing here", &[]).is_none());
+    let sneaky = bob
+        .c()
+        .send_text(&general, "say xyzzy-secret now")
+        .await
+        .unwrap();
+    moderator
+        .expect_text(&general, "say xyzzy-secret now")
+        .await;
+    let first = moderator
+        .c()
+        .report_automod_match(&general, &sneaky.id, "No secret word")
+        .await
+        .unwrap();
+    let second = alice
+        .c()
+        .report_automod_match(&general, &sneaky.id, "No secret word")
+        .await
+        .unwrap();
+    assert_eq!(first.id, second.id, "one open report per message");
+    assert_eq!(first.automod_rule.as_deref(), Some("No secret word"));
+    let open = moderator.c().list_reports(&id, Some("open")).await.unwrap();
+    assert_eq!(open.items.len(), 1);
+    moderator
+        .c()
+        .resolve_report(&first.id, true, Some("warned"))
+        .await
+        .unwrap();
+    alice
+        .c()
+        .set_content_rules(std::slice::from_ref(&general), &ContentRules::default())
+        .await
+        .unwrap();
+    assert!(bob.c().content_rules(&general).await.unwrap().is_none());
+
+    // The audit log has all of it, newest first, and the owner heard of it live.
+    let page = alice
+        .c()
+        .audit_log(
+            &id,
+            &AuditQuery {
+                limit: Some(100),
+                ..AuditQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    let actions: Vec<&str> = page.items.iter().map(|e| e.action.as_str()).collect();
+    for wanted in [
+        "role.create",
+        "member.role_update",
+        "channel.update",
+        "member.timeout",
+        "automod.update",
+        "report.update",
+    ] {
+        assert!(actions.contains(&wanted), "{wanted} in {actions:?}");
+    }
+    let timeout = page
+        .items
+        .iter()
+        .find(|e| e.action == "member.timeout")
+        .unwrap();
+    assert_eq!(timeout.actor, mod_fid);
+    let live = alice
+        .expect(|e| match e {
+            Event::AuditEntryCreated(a) if a.action == "report.update" => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(live.actor, mod_fid);
+    assert_eq!(live.reason.as_deref(), Some("warned"));
+    let filtered = moderator
+        .c()
+        .audit_log(
+            &id,
+            &AuditQuery {
+                action: Some("member.".into()),
+                ..AuditQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        filtered
+            .items
+            .iter()
+            .all(|e| e.action.starts_with("member."))
+    );
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

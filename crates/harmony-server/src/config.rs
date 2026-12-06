@@ -221,6 +221,8 @@ pub struct ChatConfig {
     pub dm_request_per_server_hour: u32,
     /// Pending requests (inbox items) one actor keeps; further ones are dropped. Default 500.
     pub dm_requests_pending_max: u32,
+    /// Days the audit log keeps its entries (spec §2.12). Default 90, at least 7.
+    pub audit_retention_days: u32,
 }
 
 /// Which of this server's own users may create communities.
@@ -331,6 +333,7 @@ impl Default for ChatConfig {
             dm_request_per_sender_hour: 30,
             dm_request_per_server_hour: 300,
             dm_requests_pending_max: 500,
+            audit_retention_days: 90,
         }
     }
 }
@@ -914,6 +917,17 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             None,
             u64::from(defaults.dm_requests_pending_max),
         );
+        let mut audit_retention_days = u32::try_from(self.number(
+            "HARMONY_CHAT_AUDIT_RETENTION_DAYS",
+            None,
+            u64::from(defaults.audit_retention_days),
+        ))
+        .unwrap_or(u32::MAX);
+        if audit_retention_days < 7 {
+            self.problems
+                .push("HARMONY_CHAT_AUDIT_RETENTION_DAYS must be at least 7".to_owned());
+            audit_retention_days = defaults.audit_retention_days;
+        }
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
@@ -926,6 +940,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             dm_request_per_server_hour: u32::try_from(dm_request_per_server_hour)
                 .unwrap_or(u32::MAX),
             dm_requests_pending_max: u32::try_from(dm_requests_pending_max).unwrap_or(u32::MAX),
+            audit_retention_days,
         }
     }
 

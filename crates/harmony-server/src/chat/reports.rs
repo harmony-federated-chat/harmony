@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 
 use super::{
-    access,
+    access, audit,
     auth::{Caller, ChatJson},
     certs::CertLookup,
     envelope::{MESSAGE_COLS, MessageRow},
@@ -47,6 +47,8 @@ struct Evidence {
 struct CreateBody {
     reason: String,
     comment: Option<String>,
+    /// The content rule (spec §2.15b) whose match a moderator's client reports.
+    automod_rule: Option<String>,
     evidence: Vec<Evidence>,
 }
 
@@ -172,18 +174,20 @@ fn report_json(
         Option<String>,
         SqlJson<Value>,
         i64,
+        Option<String>,
     ),
 ) -> Value {
-    let (id, community, channel, reporter, reason, status, comment, note, evidence, at) = row;
+    let (id, community, channel, reporter, reason, status, comment, note, evidence, at, automod) =
+        row;
     json!({
         "id": id, "community_id": community, "channel_id": channel, "reporter": reporter,
         "reason": reason, "status": status, "comment": comment, "note": note,
-        "evidence": evidence.0, "created_at": at,
+        "evidence": evidence.0, "created_at": at, "automod_rule": automod,
     })
 }
 
-const REPORT_COLS: &str =
-    "id, community_id, channel_id, reporter, reason, status, comment, note, evidence, created_at";
+const REPORT_COLS: &str = "id, community_id, channel_id, reporter, reason, status, comment, note, \
+     evidence, created_at, automod_rule";
 type ReportRow = (
     String,
     Option<String>,
@@ -195,6 +199,7 @@ type ReportRow = (
     Option<String>,
     SqlJson<Value>,
     i64,
+    Option<String>,
 );
 
 async fn create(
@@ -233,11 +238,27 @@ async fn create(
         return Err(ChatError::not_found());
     }
     let community_id = access.channel.community_id.clone();
+    let automod_rule = util::optional_text("automod_rule", body.automod_rule.as_deref(), 100)?;
+    if let (Some(_), Some(community)) = (&automod_rule, &community_id) {
+        // One open automod report per message, however many moderators' clients saw it.
+        let message = checked.first().map_or_else(String::new, |m| m.id.clone());
+        let open: Option<ReportRow> = sqlx::query_as(&format!(
+            "SELECT {REPORT_COLS} FROM chat_reports WHERE community_id = $1 AND status = 'open' \
+             AND automod_rule IS NOT NULL AND evidence -> 0 -> 'envelope' ->> 'id' = $2 LIMIT 1"
+        ))
+        .bind(community)
+        .bind(&message)
+        .fetch_optional(state.pool())
+        .await?;
+        if let Some(row) = open {
+            return Ok((axum::http::StatusCode::OK, Json(report_json(&row))));
+        }
+    }
     let id = ulid();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, comment, evidence, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, comment, evidence, created_at, automod_rule) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&community_id)
@@ -249,6 +270,7 @@ async fn create(
         "envelope": e.envelope, "plaintext": e.plaintext, "cert": e.cert,
     })).collect::<Vec<_>>())))
     .bind(now)
+    .bind(&automod_rule)
     .execute(state.pool())
     .await?;
     let row: ReportRow = sqlx::query_as(&format!(
@@ -356,6 +378,20 @@ async fn update(
         .bind(&note)
         .execute(state.pool())
         .await?;
+    audit::record(
+        &state,
+        &community,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "report.update",
+            target_type: "report",
+            target_id: Some(&rid),
+            changes: Some(json!({ "status": body.status })),
+            reason: note.as_deref(),
+            ..audit::Entry::default()
+        },
+    )
+    .await?;
     let row: ReportRow = sqlx::query_as(&format!(
         "SELECT {REPORT_COLS} FROM chat_reports WHERE id = $1"
     ))

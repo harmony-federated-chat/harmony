@@ -19,6 +19,7 @@
 mod account;
 mod approval;
 mod auth;
+mod automod;
 mod client;
 mod dm;
 mod dm_request;
@@ -29,12 +30,17 @@ mod http;
 mod inner;
 mod message;
 mod model;
+mod moderation;
 mod profiles;
 mod renew;
 mod storage;
 
 pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
+pub use automod::{
+    CompiledRules, ContentRule, ContentRules, MAX_PATTERN_CHARS, MAX_PATTERNS, MAX_RULES,
+    RuleAction, RuleKind,
+};
 pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
 pub use dm::{InboxItem, canonical_dms};
 pub use dm_request::{DmRequest, DmSettings, RequestMessage};
@@ -46,10 +52,15 @@ pub use message::{
     HostVerification, Mentions, Message, MessageBody, MessageContent, MessageDraft, Pending,
     Reaction,
 };
+pub use model::EvidenceView;
 pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
     Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadPosition,
     ReadReceiptPrefs, ReadState, Ready, Report, Role, ServerInfo, Space, VaultStatus,
+};
+pub use moderation::{
+    AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
+    MentionLimit, NewMemberRule, RateRule,
 };
 pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};

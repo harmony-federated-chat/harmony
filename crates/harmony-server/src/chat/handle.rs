@@ -124,6 +124,7 @@ impl ChatHandle {
     pub async fn sweep(&self) -> ChatResult<()> {
         mls::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
+        super::audit::sweep(&self.state).await?;
         Ok(())
     }
 
