@@ -33,6 +33,18 @@ pub trait ChatCerts: Send + Sync + 'static {
         session_id: &'a str,
         serial: &'a str,
     ) -> BoxFuture<'a, CertLookup>;
+
+    /// The key of a certificate this server knows and that was valid when it was last seen,
+    /// whose status cannot be checked with the home server now (core §11.2.3, availability
+    /// profile). `None` if the certificate is not known, expired or marked invalid.
+    fn lookup_degraded<'a>(
+        &'a self,
+        _fid: &'a str,
+        _session_id: &'a str,
+        _serial: &'a str,
+    ) -> BoxFuture<'a, Option<VerifyingKey>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Never verifies anything; every write is answered `CERT_UNVERIFIABLE`. The default until the

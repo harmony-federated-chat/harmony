@@ -9,8 +9,9 @@
 //! ([`ServicePolicy`]) are traits, so the real token validation plugs in
 //! without changes here.
 //!
-//! Not implemented yet: continuity mode (core §10.7.10, §11) and the handling
-//! of client-sent actor certificate invalidations.
+//! Continuity mode changes (core §10.7.10, §11.3) are sent through the [`Greeter`] (on identify
+//! and resume) and the hub (on transitions); see `federation::continuity`. Not implemented
+//! yet: the handling of client-sent actor certificate invalidations.
 
 mod auth;
 mod conn;
@@ -32,8 +33,8 @@ use axum::{
 use crate::capabilities::{CORE_BASE_PATH, Capabilities, Endpoint};
 
 pub use auth::{
-    AuthError, BoxFuture, Greeter, Handled, RejectAll, ServiceHooks, ServicePolicy,
-    SessionAuthenticator, SessionKey, Silent, StaticServices,
+    AuthError, AuthenticatedSession, BoxFuture, Greeter, Handled, RejectAll, ServiceHooks,
+    ServicePolicy, SessionAuthenticator, SessionKey, Silent, StaticServices,
 };
 pub use hub::{GatewayHub, service_event};
 pub use store::{InMemoryReplayStore, ReplayGap, ReplayStore};

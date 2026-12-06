@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use harmony_core::fid::Fid;
-use harmony_core::gateway::{ChannelAction, Envelope};
+use harmony_core::gateway::{ChannelAction, ContinuityProfile, Envelope};
 use harmony_core::session_id::SessionId;
 
 /// A boxed future, so the gateway traits stay usable as trait objects.
@@ -60,6 +60,30 @@ impl std::error::Error for AuthError {}
 pub trait SessionAuthenticator: Send + Sync + 'static {
     /// Looks up the session a token identifies.
     fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>>;
+
+    /// Like [`SessionAuthenticator::authenticate`], and says whether the session is in
+    /// continuity mode (core §11). Authenticators that know of continuity override it.
+    fn authenticate_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedSession, AuthError>> {
+        Box::pin(async move {
+            Ok(AuthenticatedSession {
+                key: self.authenticate(token).await?,
+                continuity: None,
+            })
+        })
+    }
+}
+
+/// A session a token identified, and the continuity profile it operates under (core §11), if
+/// any. Only foreign servers' sessions are ever in continuity mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedSession {
+    /// The device.
+    pub key: SessionKey,
+    /// `None` under normal verification rules.
+    pub continuity: Option<ContinuityProfile>,
 }
 
 /// Rejects every token, until a real authenticator is plugged in.
@@ -177,6 +201,15 @@ pub trait Greeter: Send + Sync + 'static {
         &'a self,
         session: &'a SessionKey,
     ) -> BoxFuture<'a, Vec<harmony_core::gateway::Envelope>>;
+
+    /// The events a session that resumed needs besides the replayed ones: its continuity state
+    /// (core §11.3).
+    fn resumed<'a>(
+        &'a self,
+        _session: &'a SessionKey,
+    ) -> BoxFuture<'a, Vec<harmony_core::gateway::Envelope>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// Says nothing.
