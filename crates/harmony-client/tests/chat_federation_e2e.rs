@@ -500,6 +500,22 @@ async fn an_actor_of_another_server_joins_and_chats() {
         .accept_invite_on("b.test", &invite.code)
         .await
         .unwrap();
+    // b.test greets Alice's device with its own ready. It carries her home session id too (a
+    // foreign session reuses it), so only `is_home` tells it from the home server's.
+    // Only the home server sends the profile; b.test's ready has none.
+    let foreign = expect_event(&mut alice_ev, |e| match e {
+        Event::Ready(r) if r.profile.is_none() => Some(r.clone()),
+        Event::Ready(r) => {
+            assert!(r.is_home, "the ready with the profile is the home server's");
+            None
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        !foreign.is_home,
+        "a ready from b.test is not from the home server"
+    );
 
     // Alice's key packages live on a.test; Bob's device claims them there with its own FSAT.
     bob_c
