@@ -61,6 +61,7 @@ fn code(body: &Value) -> &str {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_foreign_members_persona_certificate_verifies_on_the_host() {
     let mesh = Arc::new(Mesh::default());
     let (Some(a), Some(b)) = (
@@ -297,8 +298,7 @@ async fn a_foreign_participant_presents_a_persona_in_a_dm() {
     let (status, cleared) = b.call("DELETE", &path, Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{cleared}");
     assert!(
-        cleared["personas"].is_null()
-            || cleared["personas"][alice.fid.to_string()].is_null(),
+        cleared["personas"].is_null() || cleared["personas"][alice.fid.to_string()].is_null(),
         "{cleared}"
     );
 }

@@ -938,7 +938,10 @@ async fn a_profile_and_a_persona_of_an_actor_of_another_server_can_be_viewed() {
     let member = alice_c.get_member(&id, &bob_fid).await.unwrap();
     let shown = member.persona.expect("the member presents a persona");
     let scope = format!("chat:{id}");
-    assert_eq!(alice_c.verify_persona(&shown, &scope).await.unwrap(), persona);
+    assert_eq!(
+        alice_c.verify_persona(&shown, &scope).await.unwrap(),
+        persona
+    );
     // Not in another community, not when altered.
     assert_eq!(
         alice_c.verify_persona(&shown, "chat:other").await,
@@ -975,7 +978,10 @@ async fn a_profile_and_a_persona_of_an_actor_of_another_server_can_be_viewed() {
         .into_iter()
         .find(|d| d.id == dm.id)
         .unwrap();
-    let shown = seen.personas.get(&bob_fid).expect("Alice sees Bob's DM persona");
+    let shown = seen
+        .personas
+        .get(&bob_fid)
+        .expect("Alice sees Bob's DM persona");
     assert_eq!(
         alice_c
             .verify_persona(shown, &format!("dm:{}", dm.id))

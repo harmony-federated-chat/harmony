@@ -307,7 +307,10 @@ fn the_expiry_is_signed_and_required() {
     let stretched: PersonaCert = serde_json::from_value(json).unwrap();
     assert!(stretched.verify_key(&key).is_err());
     let mut json = serde_json::to_value(&cert).unwrap();
-    json["statement"].as_object_mut().unwrap().remove("expires_at");
+    json["statement"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expires_at");
     assert!(serde_json::from_value::<PersonaCert>(json).is_err());
 }
 

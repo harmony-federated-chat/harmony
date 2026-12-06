@@ -267,11 +267,23 @@ async fn a_persona_has_a_banner_and_its_pictures_must_exist_as_chat_images() {
     let secret = made["secret"].as_str().unwrap().to_owned();
     let path = format!("{ME}/work");
     let (status, _) = env
-        .call("PATCH", &path, Some("t-p9"), false, Some(json!({ "banner": unknown })))
+        .call(
+            "PATCH",
+            &path,
+            Some("t-p9"),
+            false,
+            Some(json!({ "banner": unknown })),
+        )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, edited) = env
-        .call("PATCH", &path, Some("t-p9"), false, Some(json!({ "banner": null })))
+        .call(
+            "PATCH",
+            &path,
+            Some("t-p9"),
+            false,
+            Some(json!({ "banner": null })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert!(edited["banner"].is_null());

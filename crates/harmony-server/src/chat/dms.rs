@@ -377,7 +377,13 @@ async fn set_persona(
         return Err(ChatError::not_found());
     }
     super::members::check_persona_cert(&state, &caller.fid, &format!("dm:{cid}"), &cert).await?;
-    store_persona(&state, &access.channel, &caller.fid, serde_json::to_value(&cert).ok()).await
+    store_persona(
+        &state,
+        &access.channel,
+        &caller.fid,
+        serde_json::to_value(&cert).ok(),
+    )
+    .await
 }
 
 /// `DELETE /dms/{cid}/recipients/@me/persona`: back to the root identity in this DM.

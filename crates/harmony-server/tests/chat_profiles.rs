@@ -54,7 +54,10 @@ async fn bio_and_banner_are_part_of_the_profile() {
     let (_, p) = w
         .patch(&alice, "/me/profile", json!({ "display_name": "Alice" }))
         .await;
-    assert_eq!((p["bio"].as_str(), p["banner"].as_str()), (Some("Rust\nand coffee"), Some(banner.as_str())));
+    assert_eq!(
+        (p["bio"].as_str(), p["banner"].as_str()),
+        (Some("Rust\nand coffee"), Some(banner.as_str()))
+    );
     let (_, p) = w
         .patch(&alice, "/me/profile", json!({ "bio": "", "banner": null }))
         .await;
@@ -94,7 +97,11 @@ async fn a_community_has_a_banner() {
     let (status, body) = w.patch(&bob, &path, json!({ "banner": banner })).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let (status, body) = w
-        .patch(&alice, &path, json!({ "banner": "01JE7R3A1D2E3F4G5H6J7K8M9N" }))
+        .patch(
+            &alice,
+            &path,
+            json!({ "banner": "01JE7R3A1D2E3F4G5H6J7K8M9N" }),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, c) = w.patch(&alice, &path, json!({ "banner": banner })).await;

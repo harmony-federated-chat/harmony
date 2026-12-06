@@ -77,15 +77,16 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
     .bind(fid)
     .fetch_optional(state.pool())
     .await?;
-    Ok(row.map_or_else(Stored::default, |(display_name, avatar, bio, banner, bot)| {
-        Stored {
+    Ok(row.map_or_else(
+        Stored::default,
+        |(display_name, avatar, bio, banner, bot)| Stored {
             display_name,
             avatar,
             bio,
             banner,
             bot,
-        }
-    }))
+        },
+    ))
 }
 
 /// The name of a local actor's account, as the identity provider last pushed it (SCIM).
