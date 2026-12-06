@@ -1230,7 +1230,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// Posts `build`'s envelope, catching up and retrying while the group or epoch is not
     /// current (§4.10).
-    async fn post_signed(
+    pub(super) async fn post_signed(
         &self,
         channel_id: &str,
         method: Method,

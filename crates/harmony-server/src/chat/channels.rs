@@ -15,11 +15,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    access,
+    access, audit,
     auth::{Caller, ChatJson},
     error::{ChatError, ChatResult},
     ids::{now_ms, ulid},
     model::ChannelRow,
+    moderation,
     perms::{self, Overwrite},
     scope,
     state::ChatState,
@@ -49,6 +50,7 @@ struct CreateBody {
     parent_id: Option<String>,
     overwrites: Option<Vec<Overwrite>>,
     inherit_overwrites: Option<bool>,
+    slowmode_seconds: Option<i64>,
 }
 
 async fn check_parent(
@@ -130,11 +132,15 @@ async fn create(
     .bind(is_category)
     .fetch_one(state.pool())
     .await?;
+    let slowmode = match body.slowmode_seconds {
+        Some(s) => moderation::check_slowmode(&body.kind, s)?,
+        None => 0,
+    };
     let before = util::visibility(&state, &id).await?;
     let cid = ulid();
     sqlx::query(
         "INSERT INTO chat_channels (id, community_id, type, name, topic, parent_id, position, overwrites, \
-         inherit_overwrites, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         inherit_overwrites, created_at, slowmode_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(&cid)
     .bind(&id)
@@ -146,6 +152,7 @@ async fn create(
     .bind(sqlx::types::Json(&overwrites))
     .bind(body.inherit_overwrites.unwrap_or(true))
     .bind(now_ms())
+    .bind(slowmode)
     .execute(state.pool())
     .await?;
     let channel = access::channel(state.pool(), &cid)
@@ -156,6 +163,20 @@ async fn create(
     let channel = access::channel(state.pool(), &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
+    audit::record(
+        &state,
+        &id,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "channel.create",
+            target_type: "channel",
+            target_id: Some(&cid),
+            channel_id: Some(&cid),
+            changes: Some(json!({ "type": body.kind, "name": channel.name })),
+            ..audit::Entry::default()
+        },
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(channel.json(state.host(), None))))
 }
 
@@ -168,6 +189,7 @@ struct UpdateBody {
     parent_id: Option<Option<String>>,
     overwrites: Option<Vec<Overwrite>>,
     inherit_overwrites: Option<bool>,
+    slowmode_seconds: Option<i64>,
 }
 
 async fn update(
@@ -183,6 +205,7 @@ async fn update(
     access.require(perms::MANAGE_CHANNELS)?;
     let community_id = community.community.id.clone();
     let mut channel = access.channel.clone();
+    let old = access.channel.clone();
     let is_category = channel.kind == "category";
     if let Some(name) = &body.name {
         channel.name = Some(if is_category {
@@ -214,10 +237,13 @@ async fn update(
         }
         channel.inherit_overwrites = inherit;
     }
+    if let Some(seconds) = body.slowmode_seconds {
+        channel.slowmode_seconds = moderation::check_slowmode(&channel.kind, seconds)?;
+    }
     let before = util::visibility(&state, &community_id).await?;
     sqlx::query(
         "UPDATE chat_channels SET name = $2, topic = $3, parent_id = $4, overwrites = $5, \
-         inherit_overwrites = $6 WHERE id = $1",
+         inherit_overwrites = $6, slowmode_seconds = $7 WHERE id = $1",
     )
     .bind(&cid)
     .bind(&channel.name)
@@ -225,6 +251,7 @@ async fn update(
     .bind(&channel.parent_id)
     .bind(&channel.overwrites)
     .bind(channel.inherit_overwrites)
+    .bind(channel.slowmode_seconds)
     .execute(state.pool())
     .await?;
     scope::refresh_community(&state, &community_id).await?;
@@ -234,6 +261,62 @@ async fn update(
     let channel = access::channel(state.pool(), &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
+    let mut diff = audit::Diff::default();
+    diff.field("name", old.name.clone(), channel.name.clone());
+    diff.field("topic", old.topic.clone(), channel.topic.clone());
+    diff.field(
+        "parent_id",
+        old.parent_id.clone(),
+        channel.parent_id.clone(),
+    );
+    diff.field(
+        "slowmode_seconds",
+        old.slowmode_seconds,
+        channel.slowmode_seconds,
+    );
+    if let Some(changes) = diff.into_value() {
+        audit::record(
+            &state,
+            &community_id,
+            audit::Entry {
+                actor: &caller.fid,
+                action: "channel.update",
+                target_type: "channel",
+                target_id: Some(&cid),
+                channel_id: Some(&cid),
+                changes: Some(changes),
+                ..audit::Entry::default()
+            },
+        )
+        .await?;
+    }
+    let mut diff = audit::Diff::default();
+    diff.field(
+        "overwrites",
+        json!(old.overwrites.0),
+        json!(channel.overwrites.0),
+    );
+    diff.field(
+        "inherit_overwrites",
+        old.inherit_overwrites,
+        channel.inherit_overwrites,
+    );
+    if let Some(changes) = diff.into_value() {
+        audit::record(
+            &state,
+            &community_id,
+            audit::Entry {
+                actor: &caller.fid,
+                action: "channel.overwrite_update",
+                target_type: "channel",
+                target_id: Some(&cid),
+                channel_id: Some(&cid),
+                changes: Some(changes),
+                ..audit::Entry::default()
+            },
+        )
+        .await?;
+    }
     Ok(Json(channel.json(state.host(), None)))
 }
 
@@ -249,6 +332,7 @@ async fn delete(
     access.require(perms::MANAGE_CHANNELS)?;
     let community_id = community.community.id.clone();
     let viewers = access::channel_viewers(&state, &access.channel).await?;
+    let (kind, name) = (access.channel.kind.clone(), access.channel.name.clone());
     super::attachments::remove_files_where(&state, "channel_id = $1", &cid).await?;
     let children: Vec<String> =
         sqlx::query_scalar("SELECT id FROM chat_channels WHERE parent_id = $1")
@@ -275,6 +359,19 @@ async fn delete(
     scope::reconcile_community(&state, &community_id).await?;
     let updated: BTreeSet<String> = children.into_iter().collect();
     util::emit_visibility_diff(&state, &community_id, &before, &updated).await?;
+    audit::record(
+        &state,
+        &community_id,
+        audit::Entry {
+            actor: &caller.fid,
+            action: "channel.delete",
+            target_type: "channel",
+            target_id: Some(&cid),
+            changes: Some(json!({ "type": kind, "name": name })),
+            ..audit::Entry::default()
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

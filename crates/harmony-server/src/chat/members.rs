@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     access::{self, CommunityAccess},
+    audit::{self, Entry, ReasonQuery},
     auth::{Caller, ChatJson, OptionalJson},
     error::{ChatError, ChatResult},
     ids::now_ms,
@@ -91,7 +92,10 @@ struct UpdateBody {
 
 /// Spec §2.3: members can only be touched by actors whose highest role is above the target's;
 /// the owner cannot be targeted.
-fn check_target(access: &CommunityAccess, target: &super::model::MemberRow) -> ChatResult<()> {
+pub(crate) fn check_target(
+    access: &CommunityAccess,
+    target: &super::model::MemberRow,
+) -> ChatResult<()> {
     if target.fid == access.community.owner {
         return Err(ChatError::hierarchy().with("reason", "the owner cannot be targeted"));
     }
@@ -125,6 +129,7 @@ async fn update(
         nick = util::optional_text("nick", new_nick.as_deref(), 32)?;
     }
     let before = util::visibility(&state, &id).await?;
+    let mut role_change = None;
     if let Some(new_roles) = &body.roles {
         access.require(perms::MANAGE_ROLES)?;
         let wanted: BTreeSet<&String> = new_roles.iter().collect();
@@ -140,6 +145,10 @@ async fn update(
             }
             check_below(&access, role)?;
         }
+        role_change = Some(json!({
+            "added": wanted.difference(&had).collect::<Vec<_>>(),
+            "removed": had.difference(&wanted).collect::<Vec<_>>(),
+        }));
         let mut tx = state.pool().begin().await?;
         sqlx::query("DELETE FROM chat_member_roles WHERE community_id = $1 AND fid = $2")
             .bind(&id)
@@ -164,6 +173,39 @@ async fn update(
         .bind(&nick)
         .execute(state.pool())
         .await?;
+    if let Some(changes) = role_change.filter(|c| {
+        !c["added"].as_array().is_some_and(Vec::is_empty)
+            || !c["removed"].as_array().is_some_and(Vec::is_empty)
+    }) {
+        audit::record(
+            &state,
+            &id,
+            Entry {
+                actor: &caller.fid,
+                action: "member.role_update",
+                target_type: "member",
+                target_id: Some(&fid),
+                changes: Some(changes),
+                ..Entry::default()
+            },
+        )
+        .await?;
+    }
+    if fid != caller.fid && nick != target.nick {
+        audit::record(
+            &state,
+            &id,
+            Entry {
+                actor: &caller.fid,
+                action: "member.nick_update",
+                target_type: "member",
+                target_id: Some(&fid),
+                changes: Some(json!({ "nick": { "old": target.nick, "new": nick } })),
+                ..Entry::default()
+            },
+        )
+        .await?;
+    }
     let member = access::member(state.pool(), &id, &fid)
         .await?
         .ok_or_else(ChatError::not_found)?;
@@ -218,9 +260,11 @@ async fn kick(
     State(state): State<ChatState>,
     caller: Caller,
     Path((id, fid)): Path<(String, String)>,
+    Query(q): Query<ReasonQuery>,
 ) -> ChatResult<StatusCode> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::KICK_MEMBERS)?;
+    let reason = q.checked()?;
     let target = access::member(state.pool(), &id, &fid)
         .await?
         .ok_or_else(ChatError::not_found)?;
@@ -229,6 +273,19 @@ async fn kick(
     }
     check_target(&access, &target)?;
     remove_member(&state, &id, &fid, "kicked").await?;
+    audit::record(
+        &state,
+        &id,
+        Entry {
+            actor: &caller.fid,
+            action: "member.kick",
+            target_type: "member",
+            target_id: Some(&fid),
+            reason: reason.as_deref(),
+            ..Entry::default()
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -335,6 +392,20 @@ async fn ban(
     if target.is_some() {
         remove_member(&state, &id, &fid, "banned").await?;
     }
+    audit::record(
+        &state,
+        &id,
+        Entry {
+            actor: &caller.fid,
+            action: "member.ban",
+            target_type: "member",
+            target_id: Some(&fid),
+            changes: Some(json!({ "delete_messages_seconds": delete_seconds })),
+            reason: reason.as_deref(),
+            ..Entry::default()
+        },
+    )
+    .await?;
     Ok(Json(
         json!({ "fid": fid, "reason": reason, "banned_by": caller.fid, "created_at": now }),
     ))
@@ -344,9 +415,11 @@ async fn unban(
     State(state): State<ChatState>,
     caller: Caller,
     Path((id, fid)): Path<(String, String)>,
+    Query(q): Query<ReasonQuery>,
 ) -> ChatResult<StatusCode> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::BAN_MEMBERS)?;
+    let reason = q.checked()?;
     let removed = sqlx::query("DELETE FROM chat_bans WHERE community_id = $1 AND fid = $2")
         .bind(&id)
         .bind(&fid)
@@ -356,6 +429,19 @@ async fn unban(
     if removed == 0 {
         return Err(ChatError::not_found());
     }
+    audit::record(
+        &state,
+        &id,
+        Entry {
+            actor: &caller.fid,
+            action: "member.unban",
+            target_type: "member",
+            target_id: Some(&fid),
+            reason: reason.as_deref(),
+            ..Entry::default()
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -422,6 +508,23 @@ pub(super) async fn check_persona_cert(
     })
 }
 
+/// The member set or cleared a persona (spec §2.11).
+async fn record_persona(state: &ChatState, id: &str, fid: &str, set: bool) -> ChatResult<()> {
+    audit::record(
+        state,
+        id,
+        Entry {
+            actor: fid,
+            action: "member.persona_update",
+            target_type: "member",
+            target_id: Some(fid),
+            changes: Some(json!({ "persona": set })),
+            ..Entry::default()
+        },
+    )
+    .await
+}
+
 /// `DELETE /communities/{id}/members/@me/persona`: back to the root identity.
 async fn clear_persona(
     State(state): State<ChatState>,
@@ -438,12 +541,14 @@ async fn store_persona(
     fid: &str,
     persona: Option<Value>,
 ) -> ChatResult<Json<Value>> {
+    let set = persona.is_some();
     sqlx::query("UPDATE chat_members SET persona = $3 WHERE community_id = $1 AND fid = $2")
         .bind(id)
         .bind(fid)
         .bind(persona)
         .execute(state.pool())
         .await?;
+    record_persona(state, id, fid, set).await?;
     let member = access::member(state.pool(), id, fid)
         .await?
         .ok_or_else(ChatError::not_found)?;

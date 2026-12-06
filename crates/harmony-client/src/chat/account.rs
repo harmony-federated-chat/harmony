@@ -115,6 +115,20 @@ impl<S: ClientStorage> ChatClient<S> {
         reason: &str,
         comment: Option<&str>,
     ) -> ChatResult<Report> {
+        self.report_message_with(channel_id, message_id, reason, comment, None)
+            .await
+    }
+
+    /// [`ChatClient::report_message`], optionally naming the content rule (spec §2.15b) whose
+    /// match this report is about.
+    pub(super) async fn report_message_with(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reason: &str,
+        comment: Option<&str>,
+        automod_rule: Option<&str>,
+    ) -> ChatResult<Report> {
         let host = self.on_id(channel_id);
         let raw = host
             .api
@@ -134,6 +148,9 @@ impl<S: ClientStorage> ChatClient<S> {
             })?
         };
         let mut body = json!({ "reason": reason, "evidence": [evidence] });
+        if let Some(rule) = automod_rule {
+            body["automod_rule"] = json!(rule);
+        }
         if let Some(c) = comment.filter(|c| !c.trim().is_empty()) {
             body["comment"] = json!(c);
         }
