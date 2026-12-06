@@ -1223,3 +1223,51 @@ async fn a_new_device_link_can_be_cancelled_by_using_it_up() {
         .await;
     assert_eq!(status, 401);
 }
+
+/// How a session record signed in (harmony-chat §4.2.7, the new-sign-in notice).
+async fn sign_in_of(pool: &PgPool, id: Uuid) -> (Option<String>, Option<Uuid>) {
+    sqlx::query_as("SELECT sign_in_method, sign_in_approver FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn login_links_are_recorded_and_label_the_next_sign_in() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let (bob, bob_record) = env.session("bob").await;
+    assert_eq!(sign_in_of(&env.pool, bob_record).await.0.as_deref(), Some("browser"));
+    // A link bob makes for his new device: the next sign-in counts as approved by this session.
+    let (status, _) = env.call("POST", "/me/login-link", Some(&bob), None, None).await;
+    assert_eq!(status, 200);
+    let (_, bob_new) = env.session("bob").await;
+    assert_eq!(
+        sign_in_of(&env.pool, bob_new).await,
+        (Some("new_device_link".to_owned()), Some(bob_record))
+    );
+    // The link is used up: the sign-in after it is a plain one.
+    let (_, bob_third) = env.session("bob").await;
+    assert_eq!(sign_in_of(&env.pool, bob_third).await.0.as_deref(), Some("browser"));
+    // An administrator's link for bob is recorded, labels the sign-in and is shown to bob.
+    let (status, _) = env
+        .call("POST", "/admin/users/bob/login-link", Some(&boss), None, None)
+        .await;
+    assert_eq!(status, 200);
+    let (_, minted) = env.session("bob").await;
+    assert_eq!(
+        sign_in_of(&env.pool, minted).await,
+        (Some("admin_link".to_owned()), None)
+    );
+    let (status, links) = env.get("/me/login-links", &bob).await;
+    assert_eq!(status, 200, "{links}");
+    let items = links["items"].as_array().unwrap();
+    let admin = items.iter().find(|l| l["kind"] == "admin").expect("the admin link");
+    assert!(admin["created_by"].as_str().unwrap().starts_with("boss"), "{admin}");
+    assert_eq!(admin["session_record"], json!(minted.to_string()));
+    assert!(admin["created_at"].as_u64().is_some() && admin["expires_at"].as_u64().is_some());
+    // The administrator's own list does not show bob's links.
+    let (_, own) = env.get("/me/login-links", &boss).await;
+    assert!(own["items"].as_array().unwrap().is_empty(), "{own}");
+}

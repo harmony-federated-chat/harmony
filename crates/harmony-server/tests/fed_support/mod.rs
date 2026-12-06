@@ -71,9 +71,14 @@ impl Mesh {
         self.fetches.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// A core fetch (certificates); [`Mesh::fetches`] counts these.
     async fn get(&self, domain: &str, path: &str) -> Result<Value, PeerError> {
         self.fetches
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.get_path(domain, &format!("{BASE}{path}")).await
+    }
+
+    async fn get_path(&self, domain: &str, path: &str) -> Result<Value, PeerError> {
         if self.down.lock().unwrap().iter().any(|d| d == domain) {
             return Err(PeerError::Unreachable("down".into()));
         }
@@ -86,7 +91,7 @@ impl Mesh {
             .ok_or_else(|| PeerError::Unreachable(format!("unknown host {domain}")))?;
         let response = router
             .oneshot(
-                Request::get(format!("{BASE}{path}"))
+                Request::get(path)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -104,6 +109,13 @@ impl Mesh {
 }
 
 impl Peers for Mesh {
+    fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
+        Box::pin(async move {
+            self.get_path(fid.domain(), &format!("/.p2/harmony-chat/v0/approvals/{fid}"))
+                .await
+        })
+    }
+
     fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
         Box::pin(async move { parse_bundle(&self.get(domain, "/idcert/server").await?) })
     }

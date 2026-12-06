@@ -108,7 +108,8 @@ impl CertResolver {
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = peers;
     }
 
-    fn peers(&self) -> Arc<dyn Peers> {
+    /// How other servers are reached.
+    pub(crate) fn peers(&self) -> Arc<dyn Peers> {
         Arc::clone(&self.peers.read().unwrap_or_else(PoisonError::into_inner))
     }
 

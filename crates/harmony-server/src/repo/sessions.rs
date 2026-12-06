@@ -245,6 +245,29 @@ impl SessionRepo {
         .bind(new.client_hint)
         .execute(&mut *tx)
         .await?;
+        // The first sign-in while a login link is outstanding is attributed to it; an
+        // administrator's link wins, so that it is never taken for one the user made.
+        let link: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "UPDATE login_links SET session_record = $1 WHERE id = \
+             (SELECT id FROM login_links WHERE oidc_sub = $2 AND session_record IS NULL \
+              AND expires_at > now() ORDER BY kind = 'admin' DESC, created_at LIMIT 1 FOR UPDATE) \
+             RETURNING kind, created_by_session",
+        )
+        .bind(id)
+        .bind(new.sub)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (method, approver) = match link {
+            Some((kind, _)) if kind == "admin" => ("admin_link", None),
+            Some((_, by)) => ("new_device_link", by),
+            None => ("browser", None),
+        };
+        sqlx::query("UPDATE sessions SET sign_in_method = $2, sign_in_approver = $3 WHERE id = $1")
+            .bind(id)
+            .bind(method)
+            .bind(approver)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO auth_codes (code_hash, session_id, redirect_uri, code_challenge, \
              expires_at) VALUES ($1, $2, $3, $4, now() + $5 * interval '1 second')",

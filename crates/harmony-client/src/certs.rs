@@ -22,6 +22,7 @@ use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::message::CacheValidity;
 use harmony_core::session_id::SessionId;
+use harmony_e2ee::approval::ApprovalStatement;
 use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -34,6 +35,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How far back the point-in-time query looks, so the server does not call it "in the future".
 const SKEW_SECS: u64 = 5;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Approval statements that do not name the session asked about are fetched again after this,
+/// so that a device approved a moment ago is seen.
+const APPROVALS_FRESH: Duration = Duration::from_secs(2);
+const CHAT: &str = "/.p2/harmony-chat/v0";
 
 type Key = (String, String);
 
@@ -54,6 +59,9 @@ enum Entry {
 struct State {
     entries: HashMap<Key, Entry>,
     inflight: HashSet<Key>,
+    /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
+    approvals: HashMap<String, (Vec<ApprovalStatement>, Instant)>,
+    approvals_inflight: HashSet<String>,
 }
 
 struct Shared {
@@ -180,7 +188,78 @@ async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
     shared.updated.notify_one();
 }
 
+fn names_session(statements: &[ApprovalStatement], session: &str) -> bool {
+    statements
+        .iter()
+        .any(|s| s.session_id.as_deref() == Some(session))
+}
+
+impl HttpCertResolver {
+    fn cached_approvals(&self, fid: &str, session: &str) -> Option<Vec<ApprovalStatement>> {
+        let state = lock(&self.shared.state);
+        let (statements, at) = state.approvals.get(fid)?;
+        let age = at.elapsed();
+        (age < MAX_AGE && (age < APPROVALS_FRESH || names_session(statements, session)))
+            .then(|| statements.clone())
+    }
+}
+
+/// Fetches an actor's approval statements from its provider and files them.
+async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
+    let base = shared
+        .servers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(fid.domain())
+        .cloned()
+        .unwrap_or_else(|| format!("https://{}", fid.domain()));
+    let found = get_json(&shared, &format!("{base}{CHAT}/approvals/{fid}")).await;
+    let mut state = lock(&shared.state);
+    state.approvals_inflight.remove(&fid.to_string());
+    match found {
+        Ok(value) => {
+            let statements = value
+                .as_ref()
+                .and_then(|v| v["items"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            state
+                .approvals
+                .insert(fid.to_string(), (statements, Instant::now()));
+        }
+        Err(why) => tracing::debug!(%fid, %why, "cannot fetch device approvals"),
+    }
+    drop(state);
+    shared.updated.notify_one();
+}
+
 impl CertResolver for HttpCertResolver {
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+        let (key, session) = (fid.to_string(), session_id.to_string());
+        if let Some(found) = self.cached_approvals(&key, &session) {
+            return Lookup::Found(found);
+        }
+        if lock(&self.shared.state)
+            .approvals_inflight
+            .insert(key.clone())
+        {
+            let task = resolve_approvals(Arc::clone(&self.shared), fid.clone());
+            if self.blocking {
+                tokio::task::block_in_place(|| self.runtime.block_on(task));
+                return lock(&self.shared.state)
+                    .approvals
+                    .get(&key)
+                    .map_or(Lookup::Pending, |(s, _)| Lookup::Found(s.clone()));
+            }
+            self.runtime.spawn(task);
+        }
+        Lookup::Pending
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         let key = (fid.to_string(), session_id.to_string());
         if let Some(answer) = self.cached(&key) {

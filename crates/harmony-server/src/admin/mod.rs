@@ -66,6 +66,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("PATCH", "/me"),
     ("POST", "/me/login-link"),
     ("DELETE", "/me/login-link/{token}"),
+    ("GET", "/me/login-links"),
     ("GET", "/me/passkeys"),
     ("DELETE", "/me/passkeys/{id}"),
     ("GET", "/me/bots"),
@@ -102,6 +103,7 @@ pub fn extension() -> Extension {
         .route("/me", get(me).patch(update_me))
         .route("/me/login-link", post(my_login_link))
         .route("/me/login-link/{token}", delete(cancel_login_link))
+        .route("/me/login-links", get(my_login_links))
         .route("/me/passkeys", get(my_passkeys))
         .route("/me/passkeys/{id}", delete(remove_my_passkey))
         .route("/me/bots", get(bots::list).post(bots::create))
@@ -394,9 +396,55 @@ async fn my_login_link(
     limiter.check(&session.actor_fid)?;
     let pocket = pocket(&state)?;
     let minutes = link_minutes(&body)?;
-    link_for(&pocket, &session.oidc_sub, minutes)
-        .await
-        .map(Json)
+    let link = link_for(&pocket, &session.oidc_sub, minutes).await?;
+    record_link(&state, &session.oidc_sub, "own", &session, link.expires_at).await?;
+    Ok(Json(link))
+}
+
+/// Records a login link, so that the sign-in it makes is labelled (harmony-chat §4.2.7).
+async fn record_link(
+    state: &AppState,
+    sub: &str,
+    kind: &str,
+    by: &AuthenticatedSession,
+    expires_at: u64,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO login_links (id, oidc_sub, kind, created_by, created_by_session, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6::bigint))",
+    )
+    .bind(Uuid::new_v4())
+    .bind(sub)
+    .bind(kind)
+    .bind(&by.actor_fid)
+    .bind((kind == "own").then_some(by.id))
+    .bind(i64::try_from(expires_at).unwrap_or(i64::MAX))
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+/// The login links made for the caller in the last 30 days, newest first: administrators'
+/// links, so that the user sees a server that signs in as them.
+async fn my_login_links(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let rows: Vec<(String, String, i64, i64, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, created_by, extract(epoch from created_at)::bigint, \
+         extract(epoch from expires_at)::bigint, session_record FROM login_links \
+         WHERE oidc_sub = $1 AND kind = 'admin' AND created_at > now() - interval '30 days' \
+         ORDER BY created_at DESC LIMIT 50",
+    )
+    .bind(&session.oidc_sub)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(serde_json::json!({
+        "items": rows.iter().map(|(kind, by, at, exp, record)| serde_json::json!({
+            "kind": kind, "created_by": by, "created_at": at, "expires_at": exp,
+            "session_record": record.map(|r| r.to_string()),
+        })).collect::<Vec<_>>(),
+    })))
 }
 
 /// Cancels a one-time link by using it up: Pocket ID cannot delete a token, but a token it has
@@ -626,7 +674,9 @@ async fn user_login_link(
     let pocket = admin(&state, &session).await?;
     limiter.check(&session.actor_fid)?;
     let minutes = link_minutes(&body)?;
-    link_for(&pocket, &id, minutes).await.map(Json)
+    let link = link_for(&pocket, &id, minutes).await?;
+    record_link(&state, &id, "admin", &session, link.expires_at).await?;
+    Ok(Json(link))
 }
 
 async fn remove_user_passkey(

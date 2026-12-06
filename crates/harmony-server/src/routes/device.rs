@@ -305,6 +305,7 @@ async fn approve(
                 iss: &session.oidc_iss,
                 sub: &session.oidc_sub,
                 scopes: &scopes,
+                approver: session.id,
             },
         )
         .await?;
