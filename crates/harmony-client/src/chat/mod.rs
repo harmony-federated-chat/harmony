@@ -25,6 +25,7 @@ mod dm;
 mod dm_request;
 mod error;
 mod events;
+mod expressions;
 mod hosts;
 mod http;
 mod inner;
@@ -46,6 +47,7 @@ pub use dm::{InboxItem, canonical_dms};
 pub use dm_request::{DmRequest, DmSettings, RequestMessage};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
 pub use events::{Event, SignIn, translate_plain};
+pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
 pub use message::{

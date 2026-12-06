@@ -452,7 +452,7 @@ fn reaction_tags_equal_for_equal_emoji() {
         panic!()
     };
     let emoji: Emoji = serde_json::from_value(r.payload.body["emoji"].clone()).unwrap();
-    assert_eq!(emoji.unicode, "👍");
+    assert_eq!(emoji, Emoji::Unicode("👍".into()));
     let tag = w.engine(&a1).reaction_tag(&msg, &emoji).unwrap();
     assert_eq!(stored.reaction_tag.unwrap().as_slice(), tag);
 }

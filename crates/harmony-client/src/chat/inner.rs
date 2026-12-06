@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace, ServerPayload};
 use harmony_core::namespace::Namespace;
-use harmony_e2ee::content::Envelope;
+use harmony_e2ee::content::{Emoji, Envelope};
 use harmony_e2ee::wire::{
     AppMessage, AppMessageRequest, ClaimedKeyPackage, CommitEvent, CommitKind, CommitRequest,
     CreateGroupRequest, DeviceRef, Group, GroupInfoResponse, GroupNeeded, HistoryRequestEvent,
@@ -1131,9 +1131,7 @@ impl<S: ClientStorage> Inner<S> {
                 && let Ok(sample_env) = serde_json::from_value::<Envelope>(sample.clone())
                 && let Decrypted::Ready(ready) = self.decrypt(&sample_env).await
             {
-                emoji = ready.payload.body["emoji"]["unicode"]
-                    .as_str()
-                    .map(str::to_owned);
+                emoji = Emoji::from_body(&ready.payload.body["emoji"]).map(|e| e.token());
             }
             reactions.push(Reaction {
                 tag: r["tag"].as_str().unwrap_or_default().to_owned(),
@@ -1220,9 +1218,9 @@ impl<S: ClientStorage> Inner<S> {
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let env: Envelope = parse(&data["envelope"], "reaction")?;
         let emoji = match self.decrypt(&env).await {
-            Decrypted::Ready(r) => r.payload.body["emoji"]["unicode"]
-                .as_str()
-                .map(str::to_owned),
+            Decrypted::Ready(r) => {
+                Emoji::from_body(&r.payload.body["emoji"]).map(|e| e.token())
+            }
             _ => None,
         };
         self.emit(Event::ReactionAdded {

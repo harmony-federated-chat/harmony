@@ -12,6 +12,7 @@ use super::model::{
     Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Report, Role,
     Space,
 };
+use super::expressions::{CustomEmoji, PinRef, Sticker};
 use super::moderation::AuditEntry;
 
 /// Something that happened.
@@ -284,6 +285,39 @@ pub enum Event {
     ReportCreated(Report),
     /// A report changed (resolved or dismissed).
     ReportUpdated(Report),
+    /// A custom emoji was added to a community (§2.16).
+    EmojiCreated(CustomEmoji),
+    /// A custom emoji was renamed.
+    EmojiUpdated(CustomEmoji),
+    /// A custom emoji was deleted.
+    EmojiDeleted {
+        /// Community.
+        community_id: String,
+        /// The emoji.
+        id: String,
+    },
+    /// A sticker was added to a community (§2.16).
+    StickerCreated(Sticker),
+    /// A sticker was renamed or described anew.
+    StickerUpdated(Sticker),
+    /// A sticker was deleted.
+    StickerDeleted {
+        /// Community.
+        community_id: String,
+        /// The sticker.
+        id: String,
+    },
+    /// A message was pinned (§2.17).
+    PinAdded(PinRef),
+    /// A message was unpinned.
+    PinRemoved {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        message_id: String,
+        /// Who unpinned it.
+        by: String,
+    },
     /// An event this client version does not know.
     Unknown {
         /// Its name.
@@ -386,6 +420,24 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
         "automod.rules_update" => Event::ContentRulesChanged {
             channel_id: s(data, "channel_id")?,
         },
+        "emoji.create" => Event::EmojiCreated(de(data)?),
+        "emoji.update" => Event::EmojiUpdated(de(data)?),
+        "emoji.delete" => Event::EmojiDeleted {
+            community_id: s(data, "community_id")?,
+            id: s(data, "id")?,
+        },
+        "sticker.create" => Event::StickerCreated(de(data)?),
+        "sticker.update" => Event::StickerUpdated(de(data)?),
+        "sticker.delete" => Event::StickerDeleted {
+            community_id: s(data, "community_id")?,
+            id: s(data, "id")?,
+        },
+        "pin.add" => Event::PinAdded(de(data)?),
+        "pin.remove" => Event::PinRemoved {
+            channel_id: s(data, "channel_id")?,
+            message_id: s(data, "message_id")?,
+            by: s(data, "by").unwrap_or_default(),
+        },
         "report.create" => Event::ReportCreated(de(data)?),
         "report.update" => Event::ReportUpdated(de(data)?),
         "device.add" => Event::DeviceAdded {
@@ -431,6 +483,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn emoji_sticker_and_pin_events_become_typed_events() {
+        let e = translate_plain(
+            "emoji.create",
+            &json!({ "id": "E1", "community_id": "C1", "name": "party", "animated": false,
+                     "mime": "image/webp", "size": 10, "created_by": "a@x.org", "created_at": 1 }),
+        );
+        assert!(matches!(&e, Some(Event::EmojiCreated(m)) if m.name == "party" && m.id == "E1"));
+        assert_eq!(
+            translate_plain("emoji.delete", &json!({ "community_id": "C1", "id": "E1" })),
+            Some(Event::EmojiDeleted { community_id: "C1".into(), id: "E1".into() })
+        );
+        let e = translate_plain(
+            "sticker.update",
+            &json!({ "id": "S1", "community_id": "C1", "name": "wave", "description": "Hi",
+                     "animated": true, "mime": "image/gif", "size": 10, "created_by": "a@x.org", "created_at": 1 }),
+        );
+        assert!(matches!(&e, Some(Event::StickerUpdated(s)) if s.description.as_deref() == Some("Hi") && s.animated));
+        let e = translate_plain(
+            "pin.add",
+            &json!({ "channel_id": "c", "message_id": "m", "pinned_by": "a@x.org", "pinned_at": 5 }),
+        );
+        assert_eq!(
+            e,
+            Some(Event::PinAdded(PinRef {
+                channel_id: "c".into(),
+                message_id: "m".into(),
+                pinned_by: "a@x.org".into(),
+                pinned_at: 5
+            }))
+        );
+        assert_eq!(
+            translate_plain("pin.remove", &json!({ "channel_id": "c", "message_id": "m", "by": "b@x.org" })),
+            Some(Event::PinRemoved { channel_id: "c".into(), message_id: "m".into(), by: "b@x.org".into() })
+        );
     }
 
     #[test]

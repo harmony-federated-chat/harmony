@@ -1976,7 +1976,7 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(env)
     }
 
-    /// A reaction to `target` with a Unicode emoji (§4.7.4). The tag uses the
+    /// A reaction to `target` with an emoji given as text, a Unicode emoji or `<:name:id>` (§4.7.4). The tag uses the
     /// target's channel key; the envelope itself the current epoch's.
     ///
     /// # Errors
@@ -1988,9 +1988,7 @@ impl<S: Storage> E2eeEngine<S> {
         target: &Envelope,
         emoji: &str,
     ) -> Result<Envelope, E2eeError> {
-        let emoji = Emoji {
-            unicode: emoji.to_owned(),
-        };
+        let emoji = Emoji::parse(emoji);
         let tag = self.reaction_tag(target, &emoji)?;
         self.encrypt(EnvelopeDraft {
             channel_id: target.channel_id.clone(),

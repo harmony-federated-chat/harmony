@@ -151,6 +151,21 @@ impl Api {
         Ok(())
     }
 
+    /// A POST with a raw body of type `content_type`; the JSON answer.
+    pub(crate) async fn post_bytes(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> ChatResult<Value> {
+        let response = self
+            .send(Method::POST, path, query, Body::Typed(bytes, content_type))
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes).map_err(|e| ChatError::protocol(e.to_string()))
+    }
+
     /// Uploads a public image (spec §7); returns its ID.
     pub(crate) async fn post_image(
         &self,

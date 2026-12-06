@@ -128,11 +128,59 @@ pub struct SignedContent {
     pub signature: B64,
 }
 
-/// A reaction emoji (§2.9.2). Custom emoji are reserved.
+/// A reaction emoji (§2.9.2): a Unicode emoji, or (v0.2, §2.16) an emoji of the community.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Emoji {
+#[serde(rename_all = "lowercase")]
+pub enum Emoji {
     /// One emoji grapheme cluster.
-    pub unicode: String,
+    Unicode(String),
+    /// A custom emoji by id, with the name it had when it was used.
+    Custom(CustomEmoji),
+}
+
+/// A custom emoji reference (§2.16.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomEmoji {
+    /// The emoji's id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+}
+
+impl Emoji {
+    /// An emoji from its text form: `<:name:id>` is a custom emoji, anything else is taken as
+    /// Unicode.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        text.strip_prefix("<:")
+            .and_then(|t| t.strip_suffix('>'))
+            .and_then(|t| t.split_once(':'))
+            .filter(|(name, id)| !name.is_empty() && !id.is_empty() && !id.contains(':'))
+            .map_or_else(
+                || Self::Unicode(text.to_owned()),
+                |(name, id)| {
+                    Self::Custom(CustomEmoji {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                    })
+                },
+            )
+    }
+
+    /// The text form: the emoji itself, or `<:name:id>`.
+    #[must_use]
+    pub fn token(&self) -> String {
+        match self {
+            Self::Unicode(u) => u.clone(),
+            Self::Custom(c) => format!("<:{}:{}>", c.name, c.id),
+        }
+    }
+
+    /// The emoji of a decrypted reaction body's `emoji` member, if it is one.
+    #[must_use]
+    pub fn from_body(value: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(value.clone()).ok()
+    }
 }
 
 #[derive(Serialize)]
@@ -420,7 +468,13 @@ pub fn reaction_tag(target_channel_key: &[u8; 32], emoji: &Emoji) -> Result<[u8;
     let tag_key = expand(target_channel_key, REACTION);
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(tag_key.as_ref())
         .map_err(|_| E2eeError::malformed("hmac key"))?;
-    mac.update(&canonical_json::to_vec(emoji)?);
+    // A custom emoji counts by id alone, so renaming it does not split its reactions (§2.16.4).
+    let input = match emoji {
+        Emoji::Unicode(_) => serde_json::to_value(emoji),
+        Emoji::Custom(c) => Ok(serde_json::json!({ "custom": { "id": c.id } })),
+    }
+    .map_err(|_| E2eeError::malformed("emoji"))?;
+    mac.update(&canonical_json::to_vec(&input)?);
     let full = mac.finalize().into_bytes();
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&full[..16]);
@@ -505,34 +559,66 @@ mod tests {
         let ck = [9u8; 32];
         let a = reaction_tag(
             &ck,
-            &Emoji {
-                unicode: "👍".into(),
-            },
+            &Emoji::Unicode("👍".into()),
         )
         .unwrap();
         let b = reaction_tag(
             &ck,
-            &Emoji {
-                unicode: "👍".into(),
-            },
+            &Emoji::Unicode("👍".into()),
         )
         .unwrap();
         let c = reaction_tag(
             &ck,
-            &Emoji {
-                unicode: "🎉".into(),
-            },
+            &Emoji::Unicode("🎉".into()),
         )
         .unwrap();
         let d = reaction_tag(
             &[8u8; 32],
-            &Emoji {
-                unicode: "👍".into(),
-            },
+            &Emoji::Unicode("👍".into()),
         )
         .unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn custom_emoji_have_a_text_form_and_a_wire_form() {
+        let e = Emoji::parse("<:party:01JE9B10ABC>");
+        assert_eq!(
+            e,
+            Emoji::Custom(CustomEmoji {
+                id: "01JE9B10ABC".into(),
+                name: "party".into()
+            })
+        );
+        assert_eq!(e.token(), "<:party:01JE9B10ABC>");
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({ "custom": { "id": "01JE9B10ABC", "name": "party" } })
+        );
+        assert_eq!(
+            serde_json::to_value(Emoji::parse("👍")).unwrap(),
+            serde_json::json!({ "unicode": "👍" })
+        );
+        assert_eq!(Emoji::from_body(&serde_json::json!({ "unicode": "🎉" })), Some(Emoji::parse("🎉")));
+        assert_eq!(Emoji::from_body(&serde_json::json!({ "custom": { "id": "X1", "name": "ab" } })).map(|e| e.token()), Some("<:ab:X1>".to_owned()));
+        assert_eq!(Emoji::from_body(&serde_json::json!({ "other": 1 })), None);
+        // Things that are not tokens stay Unicode text.
+        for text in ["<:x>", "<::id>", "<:name:>", "<:a:b:c>", ":party:", "plain"] {
+            assert_eq!(Emoji::parse(text), Emoji::Unicode(text.to_owned()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_custom_emoji_keeps_its_tag_when_renamed() {
+        let ck = [9u8; 32];
+        let old = reaction_tag(&ck, &Emoji::parse("<:party:ID1>")).unwrap();
+        let renamed = reaction_tag(&ck, &Emoji::parse("<:party_2:ID1>")).unwrap();
+        let other = reaction_tag(&ck, &Emoji::parse("<:party:ID2>")).unwrap();
+        let unicode = reaction_tag(&ck, &Emoji::Unicode("party".into())).unwrap();
+        assert_eq!(old, renamed);
+        assert_ne!(old, other);
+        assert_ne!(old, unicode);
     }
 }

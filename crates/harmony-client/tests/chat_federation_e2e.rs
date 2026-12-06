@@ -1448,3 +1448,124 @@ async fn a_request_across_servers_waits_for_accept_then_both_read() {
     alice_c.close();
     bob_c.close();
 }
+
+/// Emoji, stickers and pins across servers (spec §2.16, §2.17): Bob of b.test runs the community,
+/// Alice of a.test is a member. She reads the emoji and fetches their images from b.test, reacts
+/// and sends a sticker, and a pin made by Bob reaches her.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_another_server_uses_emoji_stickers_and_pins() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    // A valid 1x1 PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let view = bob_c.create_community("Expressions").await.unwrap();
+    let (community, general) = (
+        view.community.id.clone(),
+        view.channels
+            .iter()
+            .find(|c| c.name.as_deref() == Some("general"))
+            .unwrap()
+            .id
+            .clone(),
+    );
+    let invite = bob_c
+        .create_invite(&community, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+
+    let emoji = bob_c
+        .create_emoji(&community, "wave", PNG, "image/png")
+        .await
+        .unwrap();
+    let sticker = bob_c
+        .create_sticker(&community, "hello", None, PNG, "image/png")
+        .await
+        .unwrap();
+    let wanted = emoji.id.clone();
+    expect_event(&mut alice_ev, move |e| {
+        matches!(e, Event::EmojiCreated(m) if m.id == wanted).then_some(())
+    })
+    .await;
+    // Alice's home server knows nothing of it: everything comes from the host of the community.
+    assert_eq!(alice_c.list_emoji(&community).await.unwrap(), vec![emoji.clone()]);
+    assert_eq!(alice_c.list_stickers(&community).await.unwrap().len(), 1);
+    let image = alice_c
+        .download_image_for(&community, &emoji.id)
+        .await
+        .unwrap();
+    assert_eq!(&image[8..12], b"WEBP");
+
+    // She reacts with the emoji and sends the sticker; Bob reads both.
+    let sent = bob_c
+        .send_text(&general, &format!("welcome {}", emoji.token()))
+        .await
+        .unwrap();
+    expect_text(&mut alice_ev, &format!("welcome {}", emoji.token())).await;
+    alice_c
+        .add_reaction(&general, &sent.id, &emoji.token())
+        .await
+        .unwrap();
+    let token = emoji.token();
+    expect_event(&mut bob_ev, move |e| match e {
+        Event::ReactionAdded { emoji: Some(x), fid, .. } if *x == token && fid == "alice@a.test" => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let st = alice_c
+        .send_message(
+            &general,
+            &harmony_client::chat::MessageDraft {
+                sticker: Some(sticker.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let st_id = st.id.clone();
+    let got = expect_event(&mut bob_ev, move |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.id == st_id => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(matches!(
+        &got.content,
+        harmony_client::chat::MessageContent::Ready(b) if b.sticker.as_deref() == Some(sticker.id.as_str())
+    ));
+
+    // A pin by Bob reaches her; she may not pin, and may not make emoji.
+    bob_c.pin_message(&general, &sent.id).await.unwrap();
+    let mid = sent.id.clone();
+    expect_event(&mut alice_ev, move |e| {
+        matches!(e, Event::PinAdded(p) if p.message_id == mid && p.pinned_by == "bob@b.test").then_some(())
+    })
+    .await;
+    let pins = alice_c.list_pins(&general).await.unwrap();
+    assert_eq!(pins.len(), 1);
+    assert!(alice_c.pin_message(&general, &st.id).await.is_err());
+    assert!(
+        alice_c
+            .create_emoji(&community, "mine", PNG, "image/png")
+            .await
+            .is_err()
+    );
+    alice_c.close();
+    bob_c.close();
+}
