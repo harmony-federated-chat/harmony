@@ -157,7 +157,10 @@ impl Peers for Tracked {
         })
     }
 
-    fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<serde_json::Value, PeerError>> {
+    fn device_approvals<'a>(
+        &'a self,
+        fid: &'a Fid,
+    ) -> BoxFuture<'a, Result<serde_json::Value, PeerError>> {
         Box::pin(async move {
             let result = self.inner.device_approvals(fid).await;
             self.note(fid.domain(), &result);

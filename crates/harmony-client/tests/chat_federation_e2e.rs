@@ -364,6 +364,7 @@ async fn a_home_server_outage_is_reported_and_degraded_messages_resolve() {
         bob: (bob_c, mut bob_ev),
         mesh,
         nodes: (_a, b),
+        ..
     }) = pair_full(
         &[("HARMONY_CACHE_TTL_SECS", "1")],
         &[
