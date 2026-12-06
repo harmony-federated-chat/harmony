@@ -269,7 +269,7 @@ impl OidcEndpoints {
             "{}/.well-known/openid-configuration",
             internal_url.trim_end_matches('/')
         );
-        let response = reqwest::Client::new()
+        let response = crate::tls::client()
             .get(&url)
             .timeout(REQUEST_TIMEOUT)
             .send()
@@ -303,7 +303,7 @@ impl Api {
 
     fn with(internal_url: &str, key: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::tls::client(),
             base: internal_url.trim_end_matches('/').to_owned(),
             key: key.to_owned(),
         }
