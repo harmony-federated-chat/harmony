@@ -740,7 +740,10 @@ async fn a_group_lost_because_the_device_was_offline_is_asked_for_when_it_connec
 
     // The gateway comes up and the device subscribes: the host asks again.
     w.events.set_unreachable(&alice.fid, &alice.session, false);
-    w.handle.subscribe(&alice.fid, &alice.session).await.unwrap();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
     let gid = w.make_group(&alice).await;
     let (_, groups) = w
         .get(&alice, &format!("/mls/groups?community_id={id}"))
