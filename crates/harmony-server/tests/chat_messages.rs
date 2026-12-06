@@ -426,7 +426,11 @@ async fn role_mentions_notify_members_of_mentionable_roles_only() {
     let staff = w.role(&alice, &id, "staff", perms::SEND_MESSAGES).await;
     w.give_role(&alice, &id, &carol, &[&crew, &staff]).await;
     let (status, _) = w
-        .patch(&alice, &format!("/roles/{crew}"), json!({ "mentionable": true }))
+        .patch(
+            &alice,
+            &format!("/roles/{crew}"),
+            json!({ "mentionable": true }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let mention = |roles: Vec<String>| MentionHints {
