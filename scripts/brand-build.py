@@ -10,6 +10,7 @@ Build-time tool, not a project dependency. It needs fontTools and the Newsreader
   python3 -m venv /tmp/v && /tmp/v/bin/pip install fonttools
   /tmp/v/bin/python scripts/brand-build.py "Newsreader[opsz,wght].ttf" assets/brand
 """
+import math
 import sys
 from pathlib import Path
 
@@ -65,15 +66,37 @@ def wave(x0, x1, amp, n, sign=1, y=64):
     return d
 
 
+def inner_wave(x0, x1, amp, k, sign=1, y=64, n=48):
+    """Second harmonic from node to node, crossing at the middle: y = amp * sin(2t) * sin(t)^k.
+    The sin(t)^k factor makes each lobe leave its node flatter than the outer line, so the inner wave
+    stays inside the outer lobes all the way and meets them only at the nodes (under the node dots).
+    Drawn as a smooth Catmull-Rom spline through n+1 samples."""
+    pts = []
+    for i in range(n + 1):
+        t = math.pi * i / n
+        pts.append((x0 + (x1 - x0) * i / n, y - sign * amp * math.sin(2 * t) * math.sin(t) ** k))
+    d = "M%s %s" % (num(pts[0][0]), num(pts[0][1]))
+    for i in range(n):
+        p0 = pts[max(i - 1, 0)]
+        p1, p2 = pts[i], pts[i + 1]
+        p3 = pts[min(i + 2, n)]
+        c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
+        c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
+        d += "C%s %s %s %s %s %s" % (num(c1[0]), num(c1[1]), num(c2[0]), num(c2[1]),
+                                      num(p2[0]), num(p2[1]))
+    return d
+
+
 def mark_group(c1, c2, cn, small=False):
     """Standing wave between two nodes, in a 128 x 128 box.
     Fundamental (outer, two mirrored lobes) plus the second harmonic (inner, crossing at the middle).
     The small variant has thicker strokes, bigger nodes and taller lobes."""
     sw1, sw2, r = (7, 6, 10.5) if small else (3, 2.4, 5.5)
     x0, x1 = (14, 114) if not small else (18, 110)
-    a1, a2 = (40, 24) if small else (34, 21)
+    a1, a2 = (40, 24) if small else (34, 30)
+    # Fitted so the stroke edges never touch outside the node dots (gap >= 0.8 small, 1.8 large).
     p1 = wave(x0, x1, a1, 1) + wave(x0, x1, a1, 1, -1)
-    p2 = wave(x0, x1, a2, 2) + wave(x0, x1, a2, 2, -1)
+    p2 = inner_wave(x0, x1, a2, 1.5) + inner_wave(x0, x1, a2, 1.5, -1)
     g = ('<g fill="none" stroke-linecap="round" stroke-linejoin="round">\n'
          '  <path d="%s" stroke="%s" stroke-width="%s"/>\n'
          '  <path d="%s" stroke="%s" stroke-width="%s"/>\n</g>\n' % (p1, c1, sw1, p2, c2, sw2))
