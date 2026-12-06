@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Desktop: Roles tab in the moderation screen (create, rename, colour, permissions, order, delete) and a role checklist on member profiles. SDK: `reposition_roles`.
+- Desktop: the create-community dialog says which server hosts the community and that whoever runs it controls who can join (accepted risk, decision 19).
+- Desktop: Settings → Security can restore message keys from the key backup with the recovery code.
+- Desktop: new look from the design system, with dark and light themes (Settings → Appearance), Inter and Newsreader fonts, the app icon, the lockup on the sign-in screen and the direct-messages icon on the home tile.
+- Desktop: presence is shown by shape as well as colour.
+- Desktop: the member list groups members under their highest role shown separately; names take their highest coloured role's colour.
+- Chat spec split into `docs/spec/chat/`, one file per part; `harmony-chat.md` is the index.
+
 - DM message requests (chat spec §3.3.1, §4.3.8, v0.2): a DM from someone new waits as a request
   (Accept, Ignore, Block, Block and report); the recipient's devices join the DM's MLS group only
   on accept; the first message is sealed to the recipient's hybrid (X-Wing) request key and shown
@@ -189,6 +197,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.
 
 ### Fixed
+
+- Desktop: @mention suggestions showed as a thin bar; they now float above the composer.
+- Desktop: auto-moderation said "Unknown community" when the community wasn't cached.
+- Desktop: the community name and the account settings buttons were squeezed.
 
 - Desktop: message actions show reliably when moving the pointer up the timeline.
 - Flaky `login::stepup` test: the TLS crypto provider is installed first.
