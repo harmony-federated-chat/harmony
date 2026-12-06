@@ -100,7 +100,8 @@ log_has() { fed logs "harmony-$1" 2>&1 | grep -q "$2"; }
 
 for s in a b; do
     wait_for "Pocket ID $s is up" curl -fsS "http://localhost:$(port_of $s)/.well-known/openid-configuration"
-    wait_for "server $s set Pocket ID up" log_has "$s" "identity provider setup done"
+    # The log line can be lost with the journald log driver: ask Pocket ID instead.
+    wait_for "server $s set Pocket ID up" pid_api "$s" oidc/clients/harmony/scim-service-provider
 done
 
 provider() { pid_api "$1" oidc/clients/harmony/scim-service-provider | json "d['id']"; }
@@ -132,6 +133,8 @@ login() { # stack, user id
     redirect=http://127.0.0.1:59871/callback
     idp_url=$(location "$base/.p2/core/v1/auth/authorize?response_type=code&redirect_uri=$redirect&state=fed&code_challenge=$challenge&code_challenge_method=S256&client_hint=fed")
     case "$idp_url" in "http://localhost:$(port_of "$s")/authorize?"*) ;; *) die "authorize at $s did not go to Pocket ID: $idp_url" ;; esac
+    # The browser-facing OIDC redirect URI carries the server's port.
+    case "$idp_url" in *"$s.localhost%3A$PORT"*) ;; *) die "authorize URL of $s has no :$PORT in its redirect: $idp_url" ;; esac
     callback=$(location -b "$jar" "$idp_url")
     case "$callback" in "$base/.p2/core/v1/auth/oidc/callback?code="*) ;; *) die "Pocket ID gave no code: $callback" ;; esac
     back=$(location "$callback")

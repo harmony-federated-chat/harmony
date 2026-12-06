@@ -81,6 +81,62 @@ async fn the_cache_spares_the_home_server_until_its_window_ends() {
     );
 }
 
+/// Two servers of one domain on different ports (`a.test:8443`, `a.test:9443`) have the same
+/// certificate subject (`dc=a,dc=test`), but the address, port included, is what binds a
+/// certificate: certificates are fetched from `https://<host>`, caches are keyed by host, and
+/// an actor certificate names its FID with the port. So one server's actor cannot pass as the
+/// other's.
+#[tokio::test]
+async fn servers_of_one_domain_on_different_ports_are_not_interchangeable() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a8), Some(a9), Some(b)) = (
+        Node::new("a.test:8443", &mesh, &[]).await,
+        Node::new("a.test:9443", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let alice9 = a9.actor("alice").await;
+    assert_eq!(alice9.fid.to_string(), "alice@a.test:9443");
+    // The real one is accepted, and the FSAT names the FID with its port.
+    let (status, body) = b.key_trial(&alice9).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["federation_id"], "alice@a.test:9443");
+
+    // The same key and certificate claimed for the :8443 server: B asks a.test:8443, which
+    // never issued it.
+    let claim = fed_support::Actor {
+        fid: "alice@a.test:8443".parse().unwrap(),
+        session_id: alice9.session_id.clone(),
+        key: alice9.key.clone(),
+        cert: alice9.cert.clone(),
+        hsat: alice9.hsat.clone(),
+        record: alice9.record,
+    };
+    let (_, challenge) = b.challenge().await;
+    assert_eq!(
+        b.answer(&claim, &challenge).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // And a certificate of :8443 does not pass for :9443 either.
+    let alice8 = a8.actor("alice").await;
+    let claim = fed_support::Actor {
+        fid: "alice@a.test:9443".parse().unwrap(),
+        session_id: alice8.session_id.clone(),
+        key: alice8.key.clone(),
+        cert: alice8.cert.clone(),
+        hsat: alice8.hsat.clone(),
+        record: alice8.record,
+    };
+    let (_, challenge) = b.challenge().await;
+    assert_eq!(
+        b.answer(&claim, &challenge).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // A server certificate is cached per host.
+    assert_eq!(b.key_trial(&alice8).await.0, StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn bad_key_trials_are_refused() {
     two!(a, b, mesh);
