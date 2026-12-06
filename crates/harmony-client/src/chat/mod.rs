@@ -28,6 +28,7 @@ mod http;
 mod inner;
 mod message;
 mod model;
+mod profiles;
 mod renew;
 mod storage;
 
@@ -48,6 +49,7 @@ pub use model::{
     Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadPosition,
     ReadReceiptPrefs, ReadState, Ready, Report, Role, ServerInfo, Space, VaultStatus,
 };
+pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

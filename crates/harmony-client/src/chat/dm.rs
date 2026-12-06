@@ -249,6 +249,21 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the peer offers no chat provider or it cannot be reached (the peer cannot receive
     /// DMs), or on any API error.
     pub async fn start_dm(&self, peer: &str) -> ChatResult<Channel> {
+        self.start_dm_with(peer, None).await
+    }
+
+    /// Like [`Self::start_dm`], presenting a persona in a DM it creates from the first moment
+    /// (spec §2.11.5). A DM that exists already is returned as it is: the caller sets the persona
+    /// on it with `set_dm_persona`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start_dm`].
+    pub async fn start_dm_with(
+        &self,
+        peer: &str,
+        persona: Option<super::profiles::PersonaSigner<'_>>,
+    ) -> ChatResult<Channel> {
         let me = self.inner.me.fid.clone();
         domain_of(peer)?;
         // Core §7.2: the peer's chat provider is where their home server says it is.
@@ -267,7 +282,10 @@ impl<S: ClientStorage> ChatClient<S> {
             }
             return Ok(found);
         }
-        let created = self.create_dm(&[peer], None).await?;
+        let created = match persona {
+            Some(sign) => self.create_dm_as(&[peer], None, sign).await?,
+            None => self.create_dm(&[peer], None).await?,
+        };
         let Some(host) = peer_host else {
             return Ok(created);
         };
