@@ -105,6 +105,21 @@ def mark_group(c1, c2, cn, small=False):
     return g
 
 
+def round_group(c1, c2, cn, small=False):
+    """Circular variant: the outer line is a full circle through the two nodes; the second
+    harmonic runs node to node inside it, clear of the circle except under the node dots."""
+    sw1, sw2, r = (7, 6, 10.5) if small else (3, 2.4, 5.5)
+    R = 46
+    x0, x1 = 64 - R, 64 + R
+    g = ('<g fill="none" stroke-linecap="round" stroke-linejoin="round">\n'
+         '  <circle cx="64" cy="64" r="%s" stroke="%s" stroke-width="%s"/>\n'
+         '  <path d="%s" stroke="%s" stroke-width="%s"/>\n</g>\n' % (
+             R, c1, sw1, inner_wave(x0, x1, 30, 0.5) + inner_wave(x0, x1, 30, 0.5, -1), c2, sw2))
+    g += '<circle cx="%s" cy="64" r="%s" fill="%s"/>\n<circle cx="%s" cy="64" r="%s" fill="%s"/>\n' % (
+        x0, r, cn, x1, r, cn)
+    return g
+
+
 def svg(w, h, body, vb=None, title="harmony"):
     vb = vb or "0 0 %s %s" % (w, h)
     return (HEADER + '<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="%s" role="img">\n'
@@ -154,7 +169,7 @@ def main():
         w(name, svg(ww, wh, '<path fill="%s" d="%s"/>\n' % (col, d), vb))
 
     # lockup: mark (scaled to ~ 1.9 x-height tall) left of the wordmark, centred on the x-height band
-    def lockup(c1, c2, cn, ct):
+    def lockup(c1, c2, cn, ct, group=mark_group):
         mh = 160.0
         s = mh / 128
         gap = 30
@@ -163,7 +178,7 @@ def main():
         cy = -xh / 2 - 6
         tx = 0
         mark = '<g transform="translate(%s %s) scale(%s)">\n%s</g>\n' % (
-            num(xm0), num(cy - mh / 2), num(s), mark_group(c1, c2, cn))
+            num(xm0), num(cy - mh / 2), num(s), group(c1, c2, cn))
         word = '<g transform="translate(%s 0)"><path fill="%s" d="%s"/></g>\n' % (
             num(mh + gap), ct, d)
         top = min(y0, cy - mh / 2) - pad
@@ -175,6 +190,24 @@ def main():
     w("lockup-light.svg", lockup(INK, FERN, RUST, INK))
     w("lockup-mono-cream.svg", lockup(CREAM, CREAM, CREAM, CREAM))
     w("lockup-mono-ink.svg", lockup(INK, INK, INK, INK))
+
+    # circular variant (Henrik, 2026-12-06: keep both the lens and the circle)
+    w("mark-round.svg", svg(128, 128, round_group(CREAM, SAGE, TERRA)))
+    w("mark-round-light.svg", svg(128, 128, round_group(INK, FERN, RUST)))
+    w("mark-round-mono-cream.svg", svg(128, 128, round_group(CREAM, CREAM, CREAM)))
+    w("mark-round-mono-ink.svg", svg(128, 128, round_group(INK, INK, INK)))
+    w("lockup-round.svg", lockup(CREAM, SAGE, TERRA, CREAM, round_group))
+    w("lockup-round-light.svg", lockup(INK, FERN, RUST, INK, round_group))
+
+    def icon_round(small):
+        sc = 0.8 if not small else 0.94
+        off = 64 * (1 - sc)
+        tile = '<rect width="128" height="128" rx="28" fill="%s"/>\n' % FOREST
+        g = '<g transform="translate(%s %s) scale(%s)">\n%s</g>\n' % (
+            num(off), num(off), num(sc), round_group(CREAM, SAGE if not small else CREAM, TERRA, small))
+        return svg(128, 128, tile + g)
+    w("icon-round.svg", icon_round(False))
+    w("icon-round-small.svg", icon_round(True))
 
     # app icon: forest tile, cream mark
     def icon(small):

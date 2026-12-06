@@ -299,6 +299,15 @@ Concepts considered (the sheet is only a sketch, it is not committed):
 **Chosen: B.** The mark is two cream lobes (fundamental) crossed by a sage second harmonic, with a
 terracotta node at each end. The wordmark is Newsreader Regular, lowercase, +1.2% tracking.
 
+The inner wave runs node to node but stays inside the outer line all the way: it follows
+`y = a · sin(2t) · sin(t)^k`, so it leaves each node flatter than the outer line and the two
+strokes meet only under the node dots.
+
+**Two shapes, both official (Henrik, 2026-12-06):** the lens (two arcs) and the circle (the outer
+line is a full circle through the two nodes). Use the lens in the wordmark lockup by default and the
+circle where a round shape fits better (avatars, round badges, the rail, favicons); either may be
+used anywhere.
+
 | File | Use |
 |---|---|
 | `mark.svg`, `mark-light.svg` | colour mark for dark / light grounds |
@@ -308,6 +317,9 @@ terracotta node at each end. The wordmark is Newsreader Regular, lowercase, +1.2
 | `lockup-mono-cream.svg`, `lockup-mono-ink.svg` | one colour |
 | `icon.svg` | app icon, forest rounded tile, for 64 px and up |
 | `icon-small.svg` | app icon for 16 to 48 px: thicker strokes, bigger nodes, taller lobes |
+| `mark-round.svg`, `mark-round-light.svg`, `mark-round-mono-cream.svg`, `mark-round-mono-ink.svg` | circular mark |
+| `lockup-round.svg`, `lockup-round-light.svg` | circular mark + wordmark |
+| `icon-round.svg`, `icon-round-small.svg` | circular app icon, 64 px and up / 16 to 48 px |
 
 Rules: clear space around the lockup is one x-height of the wordmark; minimum mark size 16 px (use
 `icon-small.svg`), lockup 96 px wide; on photos use a mono version; never recolour the nodes away
