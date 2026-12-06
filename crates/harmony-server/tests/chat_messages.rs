@@ -415,6 +415,66 @@ async fn rate_limit_and_reactions_and_history_floor() {
 }
 
 #[tokio::test]
+async fn role_mentions_notify_members_of_mentionable_roles_only() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (id, general, group) = setup(&w, &alice).await;
+    w.join(&alice, &id, &bob).await;
+    w.join(&alice, &id, &carol).await;
+    w.join_roster(&group, &bob, 0).await;
+    let crew = w.role(&alice, &id, "crew", perms::SEND_MESSAGES).await;
+    let staff = w.role(&alice, &id, "staff", perms::SEND_MESSAGES).await;
+    w.give_role(&alice, &id, &carol, &[&crew, &staff]).await;
+    let (status, _) = w
+        .patch(
+            &alice,
+            &format!("/roles/{crew}"),
+            json!({ "mentionable": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mention = |roles: Vec<String>| MentionHints {
+        users: vec![],
+        roles,
+        everyone: false,
+    };
+    let count = |states: &Value| {
+        states["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["channel_id"] == general)
+            .unwrap()["mention_count"]
+            .as_i64()
+            .unwrap()
+    };
+    // Bob has no MENTION_EVERYONE: a role that is not mentionable notifies nobody.
+    let mut m = w.envelope(&bob, &general, &group, 0);
+    m.mention_hints = Some(mention(vec![staff.clone()]));
+    w.sign(&bob, &general, &mut m);
+    let (status, body) = w.send_envelope(&bob, &general, &m).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(w.events.for_actor(&carol.fid, "mention").is_empty());
+    // A mentionable role notifies its members, but not people without the role.
+    let mut m = w.envelope(&bob, &general, &group, 0);
+    m.mention_hints = Some(mention(vec![crew.clone()]));
+    w.sign(&bob, &general, &mut m);
+    let (status, body) = w.send_envelope(&bob, &general, &m).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(w.events.for_actor(&carol.fid, "mention").len(), 1);
+    assert!(w.events.for_actor(&alice.fid, "mention").is_empty());
+    let (_, states) = w.get(&carol, "/me/read-states").await;
+    assert_eq!(count(&states), 1);
+    // The owner may mention any role.
+    let mut m = w.envelope(&alice, &general, &group, 0);
+    m.mention_hints = Some(mention(vec![staff.clone()]));
+    w.sign(&alice, &general, &mut m);
+    w.send_envelope(&alice, &general, &m).await;
+    let (_, states) = w.get(&carol, "/me/read-states").await;
+    assert_eq!(count(&states), 2);
+}
+
+#[tokio::test]
 async fn mentions_are_counted_and_read_state_tracks_them() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
