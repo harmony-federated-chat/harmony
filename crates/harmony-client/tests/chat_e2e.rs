@@ -628,6 +628,7 @@ async fn focusing_a_community_tells_who_is_online() {
 /// Read receipts (spec §2.10.1): in a DM and in a focused community channel the other people see
 /// where an actor stopped reading; opting out stops that, but not the actor seeing the others'.
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::assert_is_empty)]
 async fn read_receipts_are_shared_and_the_opt_out_is_one_way() {
     let Some(mut w) = World::new().await else {
         return;

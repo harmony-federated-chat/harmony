@@ -156,7 +156,7 @@ impl ChatState {
                     Plan::Merged
                 } else {
                     entry.scheduled = true;
-                    Plan::After(WINDOW - since)
+                    Plan::After(WINDOW.saturating_sub(since))
                 }
             } else {
                 entry.last_sent = Some(Instant::now());
@@ -167,7 +167,7 @@ impl ChatState {
         match plan {
             Plan::Now => {
                 self.deliver_focused(channel, &community, fid, &data)
-                    .await?
+                    .await?;
             }
             Plan::Merged => {}
             Plan::After(wait) => {
@@ -377,7 +377,7 @@ async fn positions(
     .bind(limit + 1)
     .fetch_all(state.pool())
     .await?;
-    let more = rows.len() as i64 > limit;
+    let more = i64::try_from(rows.len()).is_ok_and(|n| n > limit);
     let page: Vec<_> = rows
         .into_iter()
         .take(usize::try_from(limit).unwrap_or(1))

@@ -4,7 +4,12 @@
 //! Visible read receipts (spec §2.10.1, v0.2): positions in DMs and community channels, the
 //! one-way opt-out enforced by the host, focus-only delivery and coalescing for communities.
 
-#![allow(clippy::too_many_lines, clippy::similar_names, clippy::doc_markdown)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::assert_is_empty
+)]
 
 mod chat_support;
 
