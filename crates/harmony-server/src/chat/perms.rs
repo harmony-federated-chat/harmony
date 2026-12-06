@@ -23,12 +23,16 @@ pub const CHANGE_NICKNAME: u64 = 1 << 14;
 pub const MANAGE_NICKNAMES: u64 = 1 << 15;
 pub const MODERATE_REPORTS: u64 = 1 << 16;
 pub const VIEW_AUDIT_LOG: u64 = 1 << 17;
+/// Create, rename and delete custom emoji and stickers (spec §2.16, v0.2).
+pub const MANAGE_EXPRESSIONS: u64 = 1 << 24;
+/// Pin and unpin messages (spec §2.17, v0.2).
+pub const PIN_MESSAGES: u64 = 1 << 25;
 pub const ADMINISTRATOR: u64 = 1 << 31;
 
 /// Bits that make sense in a channel overwrite: VIEW_CHANNEL..CREATE_INVITE and the voice bits.
-pub const CHANNEL_SCOPE: u64 = 0x7FF | (0x3F << 18);
+pub const CHANNEL_SCOPE: u64 = 0x7FF | (0x3F << 18) | PIN_MESSAGES;
 /// Every bit a client may set (reserved bits 24-30 and 32-63 are rejected, spec §2.5.1).
-pub const KNOWN: u64 = CHANNEL_SCOPE | (0x7F << 11) | ADMINISTRATOR;
+pub const KNOWN: u64 = CHANNEL_SCOPE | (0x7F << 11) | MANAGE_EXPRESSIONS | ADMINISTRATOR;
 /// All permissions of a new community's `@everyone` role: `"17471"`.
 pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | SEND_MESSAGES
@@ -38,10 +42,10 @@ pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | EMBED_LINKS
     | CREATE_INVITE
     | CHANGE_NICKNAME;
-/// Permissions every DM participant has (bits 0-7 and 10).
-pub const DM_PERMISSIONS: u64 = 0xFF | CREATE_INVITE;
+/// Permissions every DM participant has (bits 0-7, 10 and 25).
+pub const DM_PERMISSIONS: u64 = 0xFF | CREATE_INVITE | PIN_MESSAGES;
 
-const NAMES: [(u64, &str); 19] = [
+const NAMES: [(u64, &str); 21] = [
     (VIEW_CHANNEL, "VIEW_CHANNEL"),
     (SEND_MESSAGES, "SEND_MESSAGES"),
     (READ_MESSAGE_HISTORY, "READ_MESSAGE_HISTORY"),
@@ -60,6 +64,8 @@ const NAMES: [(u64, &str); 19] = [
     (MANAGE_NICKNAMES, "MANAGE_NICKNAMES"),
     (MODERATE_REPORTS, "MODERATE_REPORTS"),
     (VIEW_AUDIT_LOG, "VIEW_AUDIT_LOG"),
+    (MANAGE_EXPRESSIONS, "MANAGE_EXPRESSIONS"),
+    (PIN_MESSAGES, "PIN_MESSAGES"),
     (ADMINISTRATOR, "ADMINISTRATOR"),
 ];
 
@@ -210,7 +216,8 @@ mod tests {
     #[test]
     fn reserved_bits_are_rejected() {
         assert!(is_valid_bitset(DEFAULT_EVERYONE | ADMINISTRATOR));
-        assert!(!is_valid_bitset(1 << 24));
+        assert!(!is_valid_bitset(1 << 26));
+        assert!(is_valid_bitset(MANAGE_EXPRESSIONS | PIN_MESSAGES));
         assert!(!is_valid_bitset(1 << 32));
         assert!(is_valid_bitset(1 << 18));
     }

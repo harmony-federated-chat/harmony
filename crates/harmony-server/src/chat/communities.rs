@@ -314,6 +314,14 @@ async fn delete(
         .bind(&id)
         .execute(state.pool())
         .await?;
+    // The pictures of emoji and stickers are public images with the ids of their owners (§2.16).
+    sqlx::query(
+        "DELETE FROM chat_images WHERE id IN (SELECT id FROM chat_emoji WHERE community_id = $1 \
+         UNION SELECT id FROM chat_stickers WHERE community_id = $1)",
+    )
+    .bind(&id)
+    .execute(state.pool())
+    .await?;
     sqlx::query("DELETE FROM chat_communities WHERE id = $1")
         .bind(&id)
         .execute(state.pool())

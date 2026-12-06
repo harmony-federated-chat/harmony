@@ -70,7 +70,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/channels/{cid}/key-epochs", get(key_epochs))
 }
 
-async fn fetch_one(state: &ChatState, cid: &str, mid: &str, floor: i64) -> ChatResult<MessageRow> {
+pub(crate) async fn fetch_one(state: &ChatState, cid: &str, mid: &str, floor: i64) -> ChatResult<MessageRow> {
     sqlx::query_as(&format!(
         "SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = $1 AND channel_id = $2 \
          AND kind = 'message' AND created_at >= $3"
@@ -84,7 +84,7 @@ async fn fetch_one(state: &ChatState, cid: &str, mid: &str, floor: i64) -> ChatR
 }
 
 /// Adds `latest_edit` and `reactions` (spec §2.9.1) to messages.
-async fn decorate(state: &ChatState, rows: &[MessageRow], me: &str) -> ChatResult<Vec<Value>> {
+pub(crate) async fn decorate(state: &ChatState, rows: &[MessageRow], me: &str) -> ChatResult<Vec<Value>> {
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let edits: Vec<MessageRow> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (target_id) {MESSAGE_COLS} FROM chat_messages \
