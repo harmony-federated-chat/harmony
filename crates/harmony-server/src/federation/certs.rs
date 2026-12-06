@@ -103,7 +103,7 @@ impl ChatCerts for FederatedCerts {
             ) else {
                 return CertLookup::Rejected;
             };
-            if fid.domain().eq_ignore_ascii_case(&self.domain) {
+            if fid.host().eq_ignore_ascii_case(&self.domain) {
                 self.local(&fid, &session, &serial).await
             } else {
                 self.foreign(&fid, &session, &serial).await

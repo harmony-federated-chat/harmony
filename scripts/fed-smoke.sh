@@ -55,10 +55,11 @@ die() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
-# *.localhost is not assumed to resolve: curl is pointed at the proxy's published port.
+# The servers are named with the proxy's port (a.localhost:$PORT, FIDs like alicefed@a.localhost:$PORT):
+# port 443 is not needed. *.localhost is not assumed to resolve: curl is pointed at the port.
 cu() {
     curl -sS --max-time 20 --cacert "$FED_DIR/ca.pem" \
-        --connect-to "a.localhost:443:127.0.0.1:$PORT" --connect-to "b.localhost:443:127.0.0.1:$PORT" "$@"
+        --connect-to "a.localhost:$PORT:127.0.0.1:$PORT" --connect-to "b.localhost:$PORT:127.0.0.1:$PORT" "$@"
 }
 code() { cu -o /dev/null -w '%{http_code}' "$@"; }
 location() { cu -o /dev/null -w '%{redirect_url}' "$@"; }
@@ -82,9 +83,9 @@ wait_for() { # description, command...
 }
 
 fed up >/dev/null
-wait_for "A answers /readyz" cu -f https://a.localhost/readyz
-wait_for "B answers /readyz" cu -f https://b.localhost/readyz
-[ "$(cu https://a.localhost/.well-known/polyproto-core | json "d['api']")" = "a.localhost/.p2/core/" ]
+wait_for "A answers /readyz" cu -f https://a.localhost:$PORT/readyz
+wait_for "B answers /readyz" cu -f https://b.localhost:$PORT/readyz
+[ "$(cu https://a.localhost:$PORT/.well-known/polyproto-core | json "d['api']")" = "a.localhost:$PORT/.p2/core/" ]
 ok "the servers are served over TLS from the test CA"
 
 port_of() { [ "$1" = a ] && echo "$PA" || echo "$PB"; }
@@ -122,7 +123,7 @@ make_user() { # stack, name -> user id (and the actor exists on the server)
 # Witnessed login by hand, as in smoke.sh: the script plays the browser. Prints "<hsat> <session record id>".
 login() { # stack, user id
     local s=$1 base jar otp verifier challenge redirect idp_url callback back code_ token
-    base=https://$s.localhost
+    base=https://$s.localhost:$PORT
     jar=$workdir/cookies-$s-$2-$RANDOM
     otp=$(pid_post "$s" POST "users/$2/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
     curl -fsS --max-time 10 -c "$jar" -X POST "http://localhost:$(port_of "$s")/api/one-time-access-token/$otp" >/dev/null
@@ -148,20 +149,20 @@ read -r alice1_hsat alice1_rec < <(login a "$alice_id")
 read -r alice2_hsat alice2_rec < <(login a "$alice_id")
 read -r bob_hsat _ < <(login b "$bob_id")
 mkdir -p "$workdir/alice1" "$workdir/alice2" "$workdir/bob"
-probe enroll --server "$(url a)" --fid alicefed@a.localhost --hsat "$alice1_hsat" --dir /work/alice1 >/dev/null
-probe enroll --server "$(url a)" --fid alicefed@a.localhost --hsat "$alice2_hsat" --dir /work/alice2 >/dev/null
-probe enroll --server "$(url b)" --fid bobfed@b.localhost --hsat "$bob_hsat" --dir /work/bob >/dev/null
+probe enroll --server "$(url a)" --fid alicefed@a.localhost:$PORT --hsat "$alice1_hsat" --dir /work/alice1 >/dev/null
+probe enroll --server "$(url a)" --fid alicefed@a.localhost:$PORT --hsat "$alice2_hsat" --dir /work/alice2 >/dev/null
+probe enroll --server "$(url b)" --fid bobfed@b.localhost:$PORT --hsat "$bob_hsat" --dir /work/bob >/dev/null
 ok "alice has two sessions with ID-Certs from A, bob one from B"
 
 # Bob opens a community on B and invites.
-chat=https://b.localhost/.p2/harmony-chat/v0
+chat=https://b.localhost:$PORT/.p2/harmony-chat/v0
 community=$(cu -f -X POST "$chat/communities" -H "Authorization: Bearer $bob_hsat" -H 'Content-Type: application/json' -d '{"name":"Federation"}')
 community_id=$(echo "$community" | json "d['community']['id']")
 invite=$(cu -f -X POST "$chat/communities/$community_id/invites" -H "Authorization: Bearer $bob_hsat" -H 'Content-Type: application/json' -d '{}' | json "d['code']")
 ok "bob created a community and an invite on B"
 
 # 1. Alice's session 1 gets an FSAT at B by key trial.
-fsat1=$(probe fsat --server "$(url b)" --domain b.localhost --dir /work/alice1 | json "d['access_token']")
+fsat1=$(probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice1 | json "d['access_token']")
 case "$fsat1" in fsat_*) ;; *) die "no FSAT: $fsat1" ;; esac
 ok "an actor of A got an FSAT on B by key trial"
 [ "$(code -H "Authorization: Bearer $alice1_hsat" "$chat/communities")" = 401 ]
@@ -171,14 +172,14 @@ ok "B accepts the FSAT (and not Alice's HSAT from A)"
 # 2. Preview and accept the invite.
 [ "$(cu -H "Authorization: Bearer $fsat1" "$chat/invites/$invite" | json "d['community']['name']")" = Federation ]
 joined=$(cu -f -X POST -H "Authorization: Bearer $fsat1" -H 'Content-Type: application/json' -d '{}' "$chat/invites/$invite/accept")
-[ "$(echo "$joined" | json "d['member']['fid']")" = alicefed@a.localhost ]
+[ "$(echo "$joined" | json "d['member']['fid']")" = alicefed@a.localhost:$PORT ]
 members=$(cu -f -H "Authorization: Bearer $bob_hsat" "$chat/communities/$community_id/members")
-[ "$(echo "$members" | json "sorted(m['fid'] for m in d['items'])")" = "['alicefed@a.localhost', 'bobfed@b.localhost']" ]
+[ "$(echo "$members" | json "sorted(m['fid'] for m in d['items'])")" = "['alicefed@a.localhost:$PORT', 'bobfed@b.localhost:$PORT']" ]
 ok "Alice previewed and accepted the invite on B and is a member"
 
 # 3. Revoke session 1 at A. B has not been told; its cache runs out within the TTL.
-[ "$(code -X DELETE -H "Authorization: Bearer $alice1_hsat" "https://a.localhost/.p2/core/v1/sessions/$alice1_rec")" = 204 ]
-[ "$(code -H "Authorization: Bearer $alice1_hsat" "https://a.localhost/.p2/core/v1/sessions")" = 401 ]
+[ "$(code -X DELETE -H "Authorization: Bearer $alice1_hsat" "https://a.localhost:$PORT/.p2/core/v1/sessions/$alice1_rec")" = 204 ]
+[ "$(code -H "Authorization: Bearer $alice1_hsat" "https://a.localhost:$PORT/.p2/core/v1/sessions")" = 401 ]
 ok "A revoked the session"
 deadline=$((SECONDS + TTL * 4 + 10))
 until [ "$(code -H "Authorization: Bearer $fsat1" "$chat/communities")" = 401 ]; do
@@ -186,20 +187,20 @@ until [ "$(code -H "Authorization: Bearer $fsat1" "$chat/communities")" = 401 ];
     sleep 1
 done
 ok "B rejects the revoked session once its cache information ran out (TTL ${TTL}s)"
-if probe fsat --server "$(url b)" --domain b.localhost --dir /work/alice1 >/dev/null 2>&1; then
+if probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice1 >/dev/null 2>&1; then
     die "B gave the revoked certificate a new FSAT"
 fi
 ok "B refuses a new key trial with the revoked certificate"
 
 # 4. Session 2: the actor tells B (and A) with the signed notice, and B reacts at once.
-fsat2=$(probe fsat --server "$(url b)" --domain b.localhost --dir /work/alice2 | json "d['access_token']")
+fsat2=$(probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice2 | json "d['access_token']")
 [ "$(code -H "Authorization: Bearer $fsat2" "$chat/communities")" = 200 ]
 probe invalidate --server "$(url b)" --dir /work/alice2 >/dev/null
 [ "$(code -H "Authorization: Bearer $fsat2" "$chat/communities")" = 401 ]
 ok "a signed invalidation notice ends the foreign session on B at once"
-[ "$(code -H "Authorization: Bearer $alice2_hsat" "https://a.localhost/.p2/core/v1/sessions")" = 200 ]
+[ "$(code -H "Authorization: Bearer $alice2_hsat" "https://a.localhost:$PORT/.p2/core/v1/sessions")" = 200 ]
 probe invalidate --server "$(url a)" --dir /work/alice2 >/dev/null
-[ "$(code -H "Authorization: Bearer $alice2_hsat" "https://a.localhost/.p2/core/v1/sessions")" = 401 ]
+[ "$(code -H "Authorization: Bearer $alice2_hsat" "https://a.localhost:$PORT/.p2/core/v1/sessions")" = 401 ]
 ok "the notice to the home server revokes the session there"
 
 echo "federation smoke test passed"

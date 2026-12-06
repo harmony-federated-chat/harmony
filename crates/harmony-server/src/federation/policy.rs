@@ -42,13 +42,19 @@ impl ServerPolicy {
     #[must_use]
     pub fn permits(&self, domain: &str) -> bool {
         let domain = domain.to_ascii_lowercase();
-        if self.block.contains(&domain) {
+        if listed(&self.block, &domain) {
             return false;
         }
         self.allow
             .as_ref()
-            .is_none_or(|allow| allow.contains(&domain))
+            .is_none_or(|allow| listed(allow, &domain))
     }
+}
+
+/// Whether `host` (`domain` or `domain:port`, lowercase) is in a list of domains: an entry
+/// covers the host itself and, written without a port, every port of that domain.
+fn listed(list: &HashSet<String>, host: &str) -> bool {
+    list.contains(host) || list.contains(harmony_core::fid::without_port(host))
 }
 
 /// A community's federation policy (spec §10.1).
@@ -94,8 +100,8 @@ impl CommunityPolicy {
         }
         match self {
             Self::Open => true,
-            Self::Blocklist(blocked) => !blocked.contains(&domain),
-            Self::Allowlist(allowed) => allowed.contains(&domain),
+            Self::Blocklist(blocked) => !listed(blocked, &domain),
+            Self::Allowlist(allowed) => listed(allowed, &domain),
         }
     }
 }
@@ -112,6 +118,27 @@ mod tests {
             block: block.iter().map(|d| (*d).to_owned()).collect(),
             ..FederationConfig::default()
         })
+    }
+
+    // A ported server (`b.example:8443`) is covered by a list entry for its domain, and an
+    // entry with the port covers only that port.
+    #[test]
+    fn lists_match_the_domain_of_a_ported_host() {
+        let p = policy(&["a.example", "c.example:9000"], &[]);
+        assert!(p.permits("a.example:8443"));
+        assert!(p.permits("c.example:9000"));
+        assert!(!p.permits("c.example:9001"));
+        assert!(!p.permits("c.example"));
+        let b = policy(&[], &["evil.example"]);
+        assert!(!b.permits("evil.example:8443"));
+        let community =
+            CommunityPolicy::from_json(&json!({"mode":"blocklist","domains":["evil.example"]}));
+        assert!(!community.permits("h.example", "evil.example:8443"));
+        assert!(community.permits("h.example", "good.example:8443"));
+        let allow =
+            CommunityPolicy::from_json(&json!({"mode":"allowlist","domains":["ok.example"]}));
+        assert!(allow.permits("h.example", "ok.example:8443"));
+        assert!(!allow.permits("h.example", "no.example:8443"));
     }
 
     #[test]

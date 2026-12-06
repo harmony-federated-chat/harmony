@@ -126,7 +126,7 @@ async fn key_trial(
     if challenge.requesting_server() != domain {
         return Err(bad("challenge", "issued for another server".into()));
     }
-    if fid.domain().eq_ignore_ascii_case(domain) {
+    if fid.host().eq_ignore_ascii_case(domain) {
         return Err(bad(
             "federation_id",
             "actors of this server authenticate with their HSAT".into(),
@@ -277,7 +277,7 @@ async fn invalidate(
         signature: body.signature,
     };
     let serial = Serial::try_from(serial).map_err(|_| bad("serial", "not a serial number"))?;
-    if fid.domain().eq_ignore_ascii_case(&state.config.domain) {
+    if fid.host().eq_ignore_ascii_case(&state.config.domain) {
         invalidate_local(&state, &fid, &serial, event).await
     } else {
         invalidate_foreign(&state, &fid, &serial, &event).await

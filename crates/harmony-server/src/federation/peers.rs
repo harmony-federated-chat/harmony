@@ -246,7 +246,7 @@ impl Peers for HttpPeers {
         at: Option<u64>,
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
-            let base = self.api_base(fid.domain()).await?;
+            let base = self.api_base(&fid.host()).await?;
             let url = match at {
                 Some(at) => format!("{base}/idcert/actor/{fid}?timestamp={at}"),
                 None => format!("{base}/idcert/actor/{fid}"),
@@ -263,7 +263,7 @@ impl Peers for HttpPeers {
 
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
-            let base = self.api_base(fid.domain()).await?;
+            let base = self.api_base(&fid.host()).await?;
             match self.get_json(&format!("{base}/redirect/{fid}")).await {
                 Ok(value) => value["target"]
                     .as_str()

@@ -280,10 +280,10 @@ impl CreationPolicy {
         match self.foreign {
             ForeignCreation::Nobody => false,
             ForeignCreation::Everyone => true,
-            ForeignCreation::Allowlist => self
-                .foreign_allow
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(domain)),
+            ForeignCreation::Allowlist => self.foreign_allow.iter().any(|d| {
+                d.eq_ignore_ascii_case(domain)
+                    || d.eq_ignore_ascii_case(harmony_core::fid::without_port(domain))
+            }),
         }
     }
 }
@@ -512,9 +512,9 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         let domain = self
             .text("HARMONY_DOMAIN", self.file.domain.as_ref())
             .unwrap_or_else(|| DEFAULT_DOMAIN.to_owned());
-        if !valid_domain(&domain) {
+        if harmony_core::fid::split_host(&domain).is_err() {
             self.problems.push(format!(
-                "HARMONY_DOMAIN must be a bare domain name such as example.org (no scheme, port or path), got {domain:?}"
+                "HARMONY_DOMAIN must be a bare domain name such as example.org, optionally with a port (example.org:8443), no scheme or path, got {domain:?}"
             ));
         }
 
@@ -755,18 +755,6 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
     }
 }
 
-fn valid_domain(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= 253
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-}
-
 fn valid_http_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
@@ -1001,7 +989,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             if domain.is_empty() {
                 continue;
             }
-            if valid_domain(&domain) {
+            if harmony_core::fid::split_host(&domain).is_ok() {
                 out.push(domain);
             } else {
                 self.problems

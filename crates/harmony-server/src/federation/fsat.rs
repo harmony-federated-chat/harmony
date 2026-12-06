@@ -159,7 +159,7 @@ impl FsatRepo {
         )
         .bind(id)
         .bind(new.fid.to_string())
-        .bind(new.fid.domain())
+        .bind(new.fid.host())
         .bind(new.session_id.as_str())
         .bind(new.cert_serial)
         .bind(new.token_hash)

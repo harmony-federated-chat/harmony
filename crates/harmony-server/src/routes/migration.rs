@@ -131,7 +131,7 @@ async fn any_actor(state: &AppState, headers: &HeaderMap) -> Result<SessionKey, 
 }
 
 fn is_local(state: &AppState, fid: &Fid) -> bool {
-    fid.domain().eq_ignore_ascii_case(&state.config.domain)
+    fid.host().eq_ignore_ascii_case(&state.config.domain)
 }
 
 /// A fresh challenge string for a key trial, remembered so it can be used once.
@@ -391,7 +391,7 @@ pub(super) async fn redirect_response(
     let base = if is_local(state, &target) {
         state.config.public_url.trim_end_matches('/').to_owned()
     } else {
-        format!("https://{}", target.domain())
+        format!("https://{}", target.host())
     };
     let mut location = format!("{base}{CORE_BASE_PATH}/services/discover/{target}");
     if let Some(service) = service {

@@ -40,7 +40,7 @@ struct Body {
 
 /// The target of the confirmed redirect from `from`, asked at `from`'s home server.
 async fn redirect_target(state: &ChatState, from: &Fid) -> ChatResult<Option<String>> {
-    if from.domain().eq_ignore_ascii_case(&state.config().domain) {
+    if from.host().eq_ignore_ascii_case(&state.config().domain) {
         return Ok(RedirectRepo::new(state.pool().clone())
             .get(&from.to_string())
             .await?

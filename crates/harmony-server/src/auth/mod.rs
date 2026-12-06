@@ -137,7 +137,7 @@ impl ActorLookup for ScimActorLookup {
 
     fn is_active<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<bool, ApiError>> {
         Box::pin(async move {
-            if fid.domain() != self.domain {
+            if !fid.host().eq_ignore_ascii_case(&self.domain) {
                 return Ok(false);
             }
             let actor = ActorRepo::new(self.pool.clone())

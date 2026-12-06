@@ -75,6 +75,19 @@ impl TokenSource for FsatSource {
     }
 }
 
+/// A server's address as FIDs and community hosts write it: its certificate names the domain
+/// only, so an explicit port of an `https://` URL is added (`https://a.localhost:8443` is
+/// `a.localhost:8443`). Plain HTTP URLs are development setups whose port is not part of the name.
+pub(crate) fn with_url_port(domain: String, url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.scheme() == "https" => match u.port() {
+            Some(port) => format!("{domain}:{port}"),
+            None => domain,
+        },
+        _ => domain,
+    }
+}
+
 /// What every host connection of a device shares.
 pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) home_domain: String,
@@ -219,7 +232,7 @@ impl<S: ClientStorage> Registry<S> {
         };
         fetch
             .await
-            .map(|domain| (domain, false))
+            .map(|domain| (with_url_port(domain, wanted), false))
             .map_err(|e| ChatError::Transport(format!("server certificate of {wanted}: {e}")))
     }
 
@@ -366,5 +379,27 @@ impl<S: ClientStorage> Registry<S> {
             .insert(domain.to_owned(), Arc::clone(&inner));
         tokio::spawn(Arc::clone(&inner).run(events));
         Ok(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_url_port;
+
+    #[test]
+    fn https_port_becomes_part_of_the_host() {
+        assert_eq!(
+            with_url_port("a.test".into(), "https://a.test:8443"),
+            "a.test:8443"
+        );
+        assert_eq!(with_url_port("a.test".into(), "https://a.test"), "a.test");
+        assert_eq!(
+            with_url_port("a.test".into(), "https://a.test:443"),
+            "a.test"
+        );
+        assert_eq!(
+            with_url_port("localhost".into(), "http://localhost:8080"),
+            "localhost"
+        );
     }
 }

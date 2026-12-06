@@ -71,6 +71,25 @@ fn public_url_defaults_from_domain_and_is_normalized() {
 }
 
 #[test]
+fn a_domain_with_a_port_is_kept_and_gives_the_public_url() {
+    let config = load(None, &[DB, ("HARMONY_DOMAIN", "a.localhost:8443")]).unwrap();
+    assert_eq!(config.domain, "a.localhost:8443");
+    assert_eq!(config.public_url, "https://a.localhost:8443");
+    for bad in [
+        "a.localhost:",
+        "a.localhost:0",
+        "a.localhost:70000",
+        "a.localhost:80:80",
+        "https://a.localhost",
+    ] {
+        assert!(
+            load(None, &[DB, ("HARMONY_DOMAIN", bad)]).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn toml_file_is_used_and_env_overrides_it() {
     let file = r#"
         database_url = "postgres://u:p@filedb/h"

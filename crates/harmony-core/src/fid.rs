@@ -69,6 +69,17 @@ pub fn split_host(host: &str) -> Result<(String, Option<u16>), FidError> {
     Ok((fid.domain, fid.port))
 }
 
+/// The domain of a server address `domain[:port]`.
+#[must_use]
+pub fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((domain, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            domain
+        }
+        _ => host,
+    }
+}
+
 /// Validates a lowercase server address `domain[:port]`.
 pub(crate) fn validate_host(host: &str) -> Result<(), FidError> {
     if host.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -290,8 +301,19 @@ mod tests {
             split_host("A.localhost:8443"),
             Ok(("a.localhost".to_owned(), Some(8443)))
         );
-        assert_eq!(split_host("a.localhost"), Ok(("a.localhost".to_owned(), None)));
-        for bad in ["", ":8443", "a.localhost:", "a.localhost:0", "a b", "a@b", "a.localhost:80:80"] {
+        assert_eq!(
+            split_host("a.localhost"),
+            Ok(("a.localhost".to_owned(), None))
+        );
+        for bad in [
+            "",
+            ":8443",
+            "a.localhost:",
+            "a.localhost:0",
+            "a b",
+            "a@b",
+            "a.localhost:80:80",
+        ] {
             assert!(split_host(bad).is_err(), "{bad:?}");
         }
     }

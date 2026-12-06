@@ -211,7 +211,7 @@ impl CertResolver {
         serial: &Serial,
         now: u64,
     ) -> Result<ActorEntry, PeerError> {
-        let homes = self.home_certs(fid.domain(), now).await?;
+        let homes = self.home_certs(&fid.host(), now).await?;
         let peers = self.peers();
         let pick = |bundles: Vec<CertBundle>| {
             bundles.into_iter().find(|b| {
