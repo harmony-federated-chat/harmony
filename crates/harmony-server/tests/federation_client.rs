@@ -91,8 +91,9 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // And the host no longer gives it a new one.
-    let err = client
+    // And the host no longer gives it an FSAT: the cert is known there and invalid, so the
+    // session is a baseline one (core §11.2.1), which the client can tell.
+    let session = client
         .acquire_fsat(
             &url,
             "b.test",
@@ -102,9 +103,6 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
             now_secs(),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(err, FederationError::Server { status: 401, .. }),
-        "{err}"
-    );
+        .unwrap();
+    assert!(session.baseline);
 }

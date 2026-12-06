@@ -15,10 +15,13 @@
 //!   routes accept like an HSAT.
 //! - [`certs`]: the real `ChatCerts` that makes signed chat writes work.
 //! - [`policy`]: the server-wide and per-community allow/blocklists.
+//! - [`continuity`]: continuity mode (core §11): restricted, availability and baseline sessions,
+//!   mode change events, and resolving degraded messages.
 //! - [`lifecycle`]: what happens when a certificate is invalidated, and the
 //!   periodic re-check of every foreign device.
 
 pub mod certs;
+pub mod continuity;
 pub mod fsat;
 pub mod lifecycle;
 pub mod peers;
@@ -30,7 +33,10 @@ use std::sync::Arc;
 use sqlx::PgPool;
 
 pub use certs::FederatedCerts;
-pub use fsat::{FSAT_PREFIX, FsatAuthenticator, FsatRepo, TokenAuthenticator};
+pub use fsat::{
+    BSAT_PREFIX, BsatAuthenticator, FSAT_PREFIX, FsatAuthenticator, FsatRepo, TokenAuthenticator,
+    TokenKind,
+};
 pub use peers::{CertBundle, HttpPeers, NoPeers, PeerError, Peers};
 pub use policy::{CommunityPolicy, ServerPolicy};
 pub use resolver::{CertResolver, CertStatus, Resolved};
@@ -50,6 +56,8 @@ pub struct Federation {
     pub sessions: FsatRepo,
     /// The FSAT authenticator.
     pub fsat: Arc<FsatAuthenticator>,
+    /// The BSAT authenticator (the gateway accepts it, no other route does).
+    pub bsat: Arc<BsatAuthenticator>,
 }
 
 impl Federation {
@@ -68,18 +76,24 @@ impl Federation {
         };
         let policy = ServerPolicy::from_config(config);
         let resolver = Arc::new(CertResolver::new(peers, policy.clone()));
+        resolver.set_unreachable_rule(
+            config.continuity.attempts,
+            config.continuity.attempt_gap.as_secs(),
+        );
         let sessions = FsatRepo::new(pool);
         let fsat = Arc::new(FsatAuthenticator::new(
             sessions.clone(),
             Arc::clone(&resolver),
             policy.clone(),
         ));
+        let bsat = Arc::new(BsatAuthenticator::new(sessions.clone(), policy.clone()));
         Self {
             config: config.clone(),
             policy,
             resolver,
             sessions,
             fsat,
+            bsat,
         }
     }
 

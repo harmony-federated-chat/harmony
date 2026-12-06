@@ -19,7 +19,9 @@ use serde_json::{Value, json};
 use super::{
     access::{self, ChannelAccess},
     auth::{Caller, ChatJson},
-    envelope::{EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, validate, verify_outer},
+    envelope::{
+        EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, Verified, validate, verify_outer,
+    },
     error::{ChatCode, ChatError, ChatResult},
     ids::{now_ms, ulid},
     perms, scope,
@@ -277,7 +279,8 @@ async fn check_envelope(
     caller: &Caller,
     access: &ChannelAccess,
     req: &EnvelopeRequest,
-) -> ChatResult<()> {
+    allow_degraded: bool,
+) -> ChatResult<Verified> {
     let channel = &access.channel;
     if !channel.is_text() {
         return Err(ChatError::validation(
@@ -328,7 +331,7 @@ async fn check_envelope(
             "this device is not in the group",
         ));
     }
-    verify_outer(state, req, &channel.id).await
+    verify_outer(state, req, &channel.id, allow_degraded).await
 }
 
 fn rate_limit_send(state: &ChatState, caller: &Caller, cid: &str) -> ChatResult<()> {
@@ -396,6 +399,7 @@ async fn insert(
     cid: &str,
     req: &EnvelopeRequest,
     mentioned: &[String],
+    verified: Verified,
 ) -> ChatResult<MessageRow> {
     let id = ulid();
     let now = now_ms();
@@ -403,8 +407,8 @@ async fn insert(
     sqlx::query(
         "INSERT INTO chat_messages (id, channel_id, kind, target_id, author, session_id, cert_serial, \
          group_id, epoch, nonce, ciphertext, client_ref, client_ts, attachment_ids, mentioned, \
-         mention_hints, reaction_tag, signature, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+         mention_hints, reaction_tag, signature, created_at, verification) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
     )
     .bind(&id)
     .bind(cid)
@@ -425,8 +429,29 @@ async fn insert(
     .bind(&req.reaction_tag)
     .bind(&req.signature)
     .bind(now)
+    .bind(match verified {
+        Verified::Current => "currentVerified",
+        Verified::Degraded => "degradedContinuity",
+    })
     .execute(&mut *tx)
     .await?;
+    if verified == Verified::Degraded {
+        // The resolution record is committed with the message, before anyone is told of it
+        // (core §11.4): if this fails, the write is rejected.
+        sqlx::query(
+            "INSERT INTO continuity_resolutions \
+             (id, fid, cert_serial, subject, subject_id, sent_at, recorded_at) \
+             VALUES ($1, $2, $3, 'chat.message', $4, $5, $6)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(&req.author)
+        .bind(&req.cert_serial)
+        .bind(&id)
+        .bind(now / 1000)
+        .bind(now / 1000)
+        .execute(&mut *tx)
+        .await?;
+    }
     if !req.attachment_ids.is_empty() {
         sqlx::query("UPDATE chat_attachments SET message_id = $2 WHERE id = ANY($1)")
             .bind(&req.attachment_ids)
@@ -499,7 +524,16 @@ async fn send(
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
     }
-    check_envelope(&state, &caller, &access, &req).await?;
+    // A session of the availability profile may send messages (core §11.2.3); they are marked
+    // `degradedContinuity` and resolved later (§11.4).
+    let verified = check_envelope(
+        &state,
+        &caller,
+        &access,
+        &req,
+        caller.continuity == Some(harmony_core::gateway::ContinuityProfile::Availability),
+    )
+    .await?;
     check_attachments(&state, &access, &caller, &req).await?;
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
@@ -508,7 +542,7 @@ async fn send(
         Some(hints) => resolve_mentions(&state, &access, &caller.fid, hints, &viewers).await?,
         None => Vec::new(),
     };
-    let row = insert(&state, &cid, &req, &mentioned).await?;
+    let row = insert(&state, &cid, &req, &mentioned, verified).await?;
     let json = row.json();
     state
         .publish(&viewers, "message.create", json.clone())
@@ -549,11 +583,11 @@ async fn edit(
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
     }
-    check_envelope(&state, &caller, &access, &req).await?;
+    let verified = check_envelope(&state, &caller, &access, &req, false).await?;
     check_attachments(&state, &access, &caller, &req).await?;
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
-    let row = insert(&state, &cid, &req, &[]).await?;
+    let row = insert(&state, &cid, &req, &[], verified).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();
     state
@@ -626,8 +660,8 @@ async fn react(
     state
         .limiter()
         .check(&format!("react:{}", caller.fid), 10, Duration::from_secs(5))?;
-    check_envelope(&state, &caller, &access, &req).await?;
-    let row = insert(&state, &cid, &req, &[]).await?;
+    let verified = check_envelope(&state, &caller, &access, &req, false).await?;
+    let row = insert(&state, &cid, &req, &[], verified).await?;
     let count = tag_count(&state, &mid, &tag).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();

@@ -232,6 +232,10 @@ impl Connection {
                             let services = hub.subscriptions_of(&key).await;
                             hooks.resumed(&key, &services).await;
                         }
+                        // A session in continuity mode is told so again (core §11.3).
+                        for event in self.state.greeter().resumed(&key).await {
+                            hub.publish_to_session(&key, event).await;
+                        }
                     }
                     Err(_) => {
                         return Some(Outcome::Close(

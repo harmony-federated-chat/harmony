@@ -190,10 +190,14 @@ until [ "$(code -H "Authorization: Bearer $fsat1" "$chat/communities")" = 401 ];
     sleep 1
 done
 ok "B rejects the revoked session once its cache information ran out (TTL ${TTL}s)"
-if probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice1 >/dev/null 2>&1; then
-    die "B gave the revoked certificate a new FSAT"
+# B knows the certificate, so it may give a baseline token (core 11.2.1); that is no FSAT and
+# grants no chat.
+if revoked_token=$(probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice1 2>/dev/null | json "d['access_token']"); then
+    case "$revoked_token" in fbsat_*) ;; *) die "B gave the revoked certificate a token that is no baseline token" ;; esac
+    [ "$(code -H "Authorization: Bearer $revoked_token" "$chat/communities")" = 401 ] \
+        || die "B gave the revoked certificate a token that opens chat"
 fi
-ok "B refuses a new key trial with the revoked certificate"
+ok "B gives the revoked certificate no chat access (no FSAT; at most a baseline token)"
 
 # 4. Session 2: the actor tells B (and A) with the signed notice, and B reacts at once.
 fsat2=$(probe fsat --server "$(url b)" --domain b.localhost:$PORT --dir /work/alice2 | json "d['access_token']")

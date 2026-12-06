@@ -69,6 +69,17 @@ impl ChatHandle {
         self.state.device_retired(fid, session).await
     }
 
+    /// Records the outcome of resolving a `degradedContinuity` message (core §11.4): the stored
+    /// message is reclassified (`currentVerified` or `revoked`) and the viewers of its channel
+    /// are sent `message.verification`.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn reclassify_message(&self, message_id: &str, verification: &str) -> ChatResult<()> {
+        super::degraded::reclassify(&self.state, message_id, verification).await
+    }
+
     /// Re-evaluates the groups of an actor after its memberships or devices changed.
     ///
     /// # Errors
@@ -129,6 +140,7 @@ impl ChatHandle {
             fid: fid.to_owned(),
             session: session.to_owned(),
             local: fid.ends_with(&format!("@{}", self.state.config().domain)),
+            continuity: None,
         }
     }
 

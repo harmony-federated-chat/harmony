@@ -361,3 +361,32 @@ fn key_trial_with_only_one_valid_part_is_rejected() {
         .verify(&c, &actor.cert, &hs.cert, NOW)
         .unwrap();
 }
+
+// §11.2.1: a baseline session proves the key against the cached copy of a certificate that may
+// have expired since, so the check is the key and the identity, not the certificate's validity.
+#[test]
+fn key_proof_checks_the_key_but_not_the_certificate_validity() {
+    let (_, actor) = setup();
+    let c = challenge();
+    let t = trial(&c, &actor);
+    let long_after = actor.cert.validity().not_after + 10 * 24 * 3600;
+    assert!(t.verify_key_proof(&c, &actor.cert, NOW).is_ok());
+    // The challenge itself must not have expired.
+    assert!(t.verify_key_proof(&c, &actor.cert, NOW + 301).is_err());
+    // Long after the certificate expired, a fresh challenge still proves the key.
+    let late = ChallengeString::new("example.org", NONCE, long_after + 300).unwrap();
+    assert!(
+        trial(&late, &actor)
+            .verify_key_proof(&late, &actor.cert, long_after)
+            .is_ok()
+    );
+    // Another certificate's key does not verify.
+    let mut hs =
+        test_utils::home_server_with_key(SigningKey::from_test_seed([1; 32]), "example.com");
+    let other = hs.issue_actor_with_key(
+        SigningKey::from_test_seed([7; 32]),
+        "alice@example.com",
+        "phone",
+    );
+    assert!(t.verify_key_proof(&c, &other.cert, NOW).is_err());
+}

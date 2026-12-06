@@ -160,6 +160,30 @@ pub struct FederationConfig {
     /// How often the status of foreign devices' ID-Certs is re-checked in the
     /// background (spec §3.2 asks for at most 24 hours).
     pub recheck_interval: Duration,
+    /// When a home server counts as unreachable and how often it is probed (core §11.2.2).
+    pub continuity: ContinuityConfig,
+}
+
+/// Settings of continuity (core §11): the rules for deeming a home server unreachable.
+#[derive(Clone, Debug)]
+pub struct ContinuityConfig {
+    /// Failed attempts after which a home server is deemed unreachable. Default 3.
+    pub attempts: u32,
+    /// Least time between two attempts for them to count as separate. Default 60 s.
+    pub attempt_gap: Duration,
+    /// How often an unreachable home server, and open resolution records, are probed. Default
+    /// 5 minutes.
+    pub probe_interval: Duration,
+}
+
+impl Default for ContinuityConfig {
+    fn default() -> Self {
+        Self {
+            attempts: harmony_core::continuity::UNREACHABLE_ATTEMPTS,
+            attempt_gap: Duration::from_secs(harmony_core::continuity::ATTEMPT_GAP_SECS),
+            probe_interval: Duration::from_secs(harmony_core::continuity::RECHECK_SECS),
+        }
+    }
 }
 
 impl Default for FederationConfig {
@@ -169,6 +193,7 @@ impl Default for FederationConfig {
             block: Vec::new(),
             ca_file: None,
             recheck_interval: Duration::from_secs(DEFAULT_FEDERATION_RECHECK_SECS),
+            continuity: ContinuityConfig::default(),
         }
     }
 }
@@ -393,6 +418,9 @@ struct FileConfig {
     federation_block: Option<Vec<String>>,
     federation_ca_file: Option<String>,
     federation_recheck_secs: Option<u64>,
+    continuity_attempts: Option<u64>,
+    continuity_attempt_gap_secs: Option<u64>,
+    continuity_probe_secs: Option<u64>,
     migration_resign_window_secs: Option<u64>,
     migration_resign_interval_secs: Option<u64>,
     migration_resign_body_limit: Option<u64>,
@@ -974,6 +1002,40 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             block,
             ca_file,
             recheck_interval: Duration::from_secs(recheck),
+            continuity: self.continuity(),
+        }
+    }
+
+    fn continuity(&mut self) -> ContinuityConfig {
+        let defaults = ContinuityConfig::default();
+        let attempts = self.number(
+            "HARMONY_CONTINUITY_ATTEMPTS",
+            self.file.continuity_attempts,
+            u64::from(defaults.attempts),
+        );
+        // A gap of 0 is allowed: every failed request then counts (tests, very small setups).
+        let gap =
+            match (self.lookup)("HARMONY_CONTINUITY_ATTEMPT_GAP_SECS").filter(|v| !v.is_empty()) {
+                Some(raw) => raw.parse::<u64>().unwrap_or_else(|_| {
+                    self.problems.push(format!(
+                        "HARMONY_CONTINUITY_ATTEMPT_GAP_SECS must be a whole number, got {raw:?}"
+                    ));
+                    defaults.attempt_gap.as_secs()
+                }),
+                None => self
+                    .file
+                    .continuity_attempt_gap_secs
+                    .unwrap_or(defaults.attempt_gap.as_secs()),
+            };
+        let probe = self.number(
+            "HARMONY_CONTINUITY_PROBE_SECS",
+            self.file.continuity_probe_secs,
+            defaults.probe_interval.as_secs(),
+        );
+        ContinuityConfig {
+            attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            attempt_gap: Duration::from_secs(gap),
+            probe_interval: Duration::from_secs(probe),
         }
     }
 

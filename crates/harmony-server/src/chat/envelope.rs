@@ -178,12 +178,25 @@ pub fn validate(req: &EnvelopeRequest, channel_id: &str, expected_kind: &str) ->
     Ok(())
 }
 
-/// Verifies the outer signature against the author's ID-Cert (spec §4.8.1, core §9.5.1).
+/// How well the author's certificate checked out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verified {
+    /// `currentVerified`.
+    Current,
+    /// Accepted under the availability profile (core §11.2.3): `degradedContinuity`.
+    Degraded,
+}
+
+/// Verifies the outer signature against the author's ID-Cert (spec §4.8.1, core §9.5.1). With
+/// `allow_degraded`, a certificate whose status the home server cannot confirm, but which this
+/// server knows to have been valid, is accepted as [`Verified::Degraded`] (core §11.2.3).
 pub async fn verify_outer(
     state: &ChatState,
     req: &EnvelopeRequest,
     channel_id: &str,
-) -> ChatResult<()> {
+    allow_degraded: bool,
+) -> ChatResult<Verified> {
+    let mut verified = Verified::Current;
     let key = match state
         .certs()
         .lookup(&req.author, &req.session_id, &req.cert_serial)
@@ -191,10 +204,22 @@ pub async fn verify_outer(
     {
         CertLookup::Verified(key) => key,
         CertLookup::Unverifiable => {
-            return Err(ChatError::new(
-                ChatCode::CertUnverifiable,
-                "the author's certificate cannot be verified right now",
-            ));
+            let known = if allow_degraded {
+                state
+                    .certs()
+                    .lookup_degraded(&req.author, &req.session_id, &req.cert_serial)
+                    .await
+            } else {
+                None
+            };
+            let Some(key) = known else {
+                return Err(ChatError::new(
+                    ChatCode::CertUnverifiable,
+                    "the author's certificate cannot be verified right now",
+                ));
+            };
+            verified = Verified::Degraded;
+            key
         }
         CertLookup::Rejected => {
             return Err(ChatError::new(
@@ -207,13 +232,14 @@ pub async fn verify_outer(
         .and_then(|bytes| Signature::from_bytes(&bytes).ok())
         .ok_or_else(|| ChatError::validation("signature", "malformed"))?;
     key.verify(&outer_tbs(req, channel_id), &signature)
-        .map_err(|_| ChatError::new(ChatCode::SignatureInvalid, "the signature does not verify"))
+        .map_err(|_| ChatError::new(ChatCode::SignatureInvalid, "the signature does not verify"))?;
+    Ok(verified)
 }
 
 /// `chat_messages` columns as [`MessageRow`] reads them.
 pub const MESSAGE_COLS: &str = "id, channel_id, kind, target_id, author, session_id, cert_serial, \
     group_id, epoch, nonce, ciphertext, client_ref, client_ts, attachment_ids, mention_hints, \
-    reaction_tag, signature, created_at";
+    reaction_tag, signature, created_at, verification";
 
 /// A stored envelope.
 #[derive(Clone, Debug, FromRow)]
@@ -236,6 +262,9 @@ pub struct MessageRow {
     pub reaction_tag: Option<String>,
     pub signature: String,
     pub created_at: i64,
+    /// The verification state (core §9.5.3) as this host knows it: `currentVerified`, or
+    /// `degradedContinuity` / `revoked` for what was accepted under the availability profile.
+    pub verification: String,
 }
 
 impl MessageRow {
@@ -250,7 +279,7 @@ impl MessageRow {
             "client_ts": self.client_ts, "attachment_ids": self.attachment_ids.0,
             "mention_hints": self.mention_hints.as_ref().map(|h| &h.0),
             "reaction_tag": self.reaction_tag, "signature": self.signature,
-            "created_at": self.created_at,
+            "created_at": self.created_at, "verification": self.verification,
         })
     }
 }
