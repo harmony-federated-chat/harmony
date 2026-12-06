@@ -34,6 +34,19 @@ async fn bio_and_banner_are_part_of_the_profile() {
     let path = format!("/actors/{}/profile", alice.fid);
     let (_, p) = w.call(None, "GET", &path, None).await;
     assert!(p["bio"].is_null() && p["banner"].is_null(), "{p}");
+    assert!(
+        p["created_at"].is_null(),
+        "no account row, no creation time: {p}"
+    );
+    let localpart = alice.fid.split_once('@').unwrap().0.to_owned();
+    sqlx::query(
+        "INSERT INTO actors (id, external_id, user_name, localpart) \
+         VALUES (gen_random_uuid(), $1, $1, $1)",
+    )
+    .bind(&localpart)
+    .execute(&w.pool)
+    .await
+    .unwrap();
 
     let (status, p) = w
         .patch(
@@ -45,6 +58,17 @@ async fn bio_and_banner_are_part_of_the_profile() {
     assert_eq!(status, StatusCode::OK, "{p}");
     assert_eq!(p["bio"], "Rust\nand coffee");
     assert_eq!(p["banner"], banner.as_str());
+    // The account's creation time is public, in milliseconds, and recent here.
+    let (_, p) = w.call(None, "GET", &path, None).await;
+    let created = p["created_at"].as_i64().expect("created_at");
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    assert!((now - created).abs() < 3_600_000, "{p}");
     // Anyone can read it, from the provider.
     let (_, seen) = w.call(None, "GET", &path, None).await;
     assert_eq!(seen["bio"], "Rust\nand coffee");

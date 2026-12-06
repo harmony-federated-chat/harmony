@@ -124,7 +124,11 @@ async fn create(
     let name = util::optional_text("name", body.name.as_deref(), 100)?;
     let id = match (&body.id, &body.persona) {
         (Some(id), _) => {
-            if id.len() != 26 || !id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+            if id.len() != 26
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            {
                 return Err(ChatError::validation("id", "must be a ULID"));
             }
             id.clone()
@@ -134,9 +138,7 @@ async fn create(
         }
         (None, None) => ulid(),
     };
-    if body.id.is_some()
-        && access::channel(state.pool(), &id).await?.is_some()
-    {
+    if body.id.is_some() && access::channel(state.pool(), &id).await?.is_some() {
         return Err(ChatError::validation("id", "is already in use"));
     }
     if let Some(cert) = &body.persona {
@@ -189,12 +191,14 @@ async fn create(
                     .and_then(|c| serde_json::to_value(c).ok())
             })
             .flatten();
-        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3)")
-            .bind(&id)
-            .bind(fid)
-            .bind(persona)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3)",
+        )
+        .bind(&id)
+        .bind(fid)
+        .bind(persona)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     let channel = access::channel(state.pool(), &id)

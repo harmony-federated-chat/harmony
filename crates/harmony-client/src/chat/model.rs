@@ -309,6 +309,9 @@ pub struct Profile {
     /// Banner image ID (spec §2.11.1).
     #[serde(default)]
     pub banner: Option<String>,
+    /// When the account was made on its server (ms), if the server says (spec §2.11.1).
+    #[serde(default)]
+    pub created_at: Option<u64>,
 }
 
 /// A space-list entry (§5.2).

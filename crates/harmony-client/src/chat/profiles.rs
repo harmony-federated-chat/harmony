@@ -82,10 +82,16 @@ impl<S: ClientStorage> ChatClient<S> {
             };
         };
         let (host, preview) = match domain {
-            Some(d) => (self.registry.host(d).await?, self.preview_invite_on(d, code).await?),
+            Some(d) => (
+                self.registry.host(d).await?,
+                self.preview_invite_on(d, code).await?,
+            ),
             None => (Arc::clone(&self.inner), self.preview_invite(code).await?),
         };
-        let community = preview.community["id"].as_str().unwrap_or_default().to_owned();
+        let community = preview.community["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let cert = sign(&format!("chat:{community}")).map_err(super::error::ChatError::protocol)?;
         let joined: JoinedCommunity = host
             .api
@@ -136,9 +142,10 @@ impl<S: ClientStorage> ChatClient<S> {
         if channel.id != id {
             self.set_dm_persona(
                 &channel.id,
-                &persona(&format!("dm:{}", channel.id)).map_err(super::error::ChatError::protocol)?,
+                &persona(&format!("dm:{}", channel.id))
+                    .map_err(super::error::ChatError::protocol)?,
             )
-                .await?;
+            .await?;
         }
         self.inner.remember(&channel);
         Ok(channel)

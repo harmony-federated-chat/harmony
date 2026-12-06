@@ -374,7 +374,10 @@ async fn a_member_joins_with_the_persona_in_the_request() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{joined}");
-    assert_eq!(joined["member"]["persona"], serde_json::to_value(&cert).unwrap());
+    assert_eq!(
+        joined["member"]["persona"],
+        serde_json::to_value(&cert).unwrap()
+    );
     // The first time the other member's list has her, the persona is on her.
     let (_, members) = b
         .call(

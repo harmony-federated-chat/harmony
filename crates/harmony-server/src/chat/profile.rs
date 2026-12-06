@@ -90,6 +90,20 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
 }
 
 /// The name of a local actor's account, as the identity provider last pushed it (SCIM).
+/// When the account was made on this server (ms), for a local actor.
+async fn account_created(state: &ChatState, fid: &str) -> ChatResult<Option<i64>> {
+    let Some((localpart, _)) = fid.rsplit_once('@').filter(|_| is_local(state, fid)) else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT (extract(epoch FROM created_at) * 1000)::bigint FROM actors \
+         WHERE localpart = $1 AND deleted_at IS NULL",
+    )
+    .bind(localpart.to_lowercase())
+    .fetch_optional(state.pool())
+    .await?)
+}
+
 async fn account_name(state: &ChatState, fid: &str) -> ChatResult<Option<String>> {
     let Some((localpart, _)) = fid.rsplit_once('@').filter(|_| is_local(state, fid)) else {
         return Ok(None);
@@ -120,6 +134,7 @@ pub(crate) async fn profile_value(state: &ChatState, fid: &str) -> ChatResult<Va
     Ok(json!({
         "fid": fid, "display_name": display_name, "avatar": stored.avatar, "bot": stored.bot,
         "bio": stored.bio, "banner": stored.banner,
+        "created_at": account_created(state, fid).await?,
     }))
 }
 
