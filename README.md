@@ -1,60 +1,142 @@
-# Harmony
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup.svg">
+    <img src="assets/brand/lockup-light.svg" alt="harmony" width="360">
+  </picture>
+</p>
 
-Harmony is an independent implementation suite of
-[polyproto](https://polyproto.org/docs/protocols/core), a federated identity
-protocol, written from scratch in Rust and TypeScript. It consists of a protocol
-library, a home server and a web client, and will add a Discord-style chat
-extension (communities and channels) on top of unmodified polyproto core. The
-target specification is polyproto core v1.0-beta.16.
+<h3 align="center">Community chat that only the members can read.</h3>
 
-Status: **pre-alpha (milestone M0)**. This repository currently contains the
-project skeleton and a deployable stack (server, web client, PostgreSQL, Pocket ID);
-no protocol functionality is implemented yet.
+<p align="center">
+Harmony gives you Discord-style communities, channels and roles, with every message end-to-end
+encrypted. That includes community channels as well as DMs. Run your own server, and talk to people on any other
+Harmony server as if they were on yours.
+</p>
 
-## Components
+<p align="center">
+  <a href="#try-it-on-your-machine"><b>Try it on your machine</b></a> ·
+  <a href="docs/spec/harmony-chat.md">Read the chat spec</a> ·
+  <a href="#where-its-going">Roadmap</a>
+</p>
 
-| Component | Path | Description | Licence |
-|---|---|---|---|
-| `harmony-core` | `crates/harmony-core` | Protocol types, certificates and cryptography, no I/O | Apache-2.0 OR MIT |
-| `harmony-client` | `crates/harmony-client` | Client library | Apache-2.0 OR MIT |
-| `harmony-wasm` | `crates/harmony-wasm` | WebAssembly build of the client library | Apache-2.0 OR MIT |
-| `harmony-server` | `crates/harmony-server` | Home server (axum) | AGPL-3.0-or-later |
-| Web client | `web/` | SvelteKit application | Apache-2.0 OR MIT |
+> **Status: pre-alpha.** Harmony works end to end on a test setup, but it has not had a security
+> audit and its protocols may still change. Please don't use it for anything sensitive yet.
 
-See [docs/architecture.md](docs/architecture.md) for how the pieces fit together
-and [docs/spec-coverage.md](docs/spec-coverage.md) for conformance status.
+## Why Harmony
 
-## Quick start
+**Your server admin can't read your messages.** Every channel and every DM is its own
+[MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and messages are encrypted on your device
+before they leave it. A new device of yours gets no keys until one of your existing devices approves
+it after you compare a six-digit code. So even someone who controls your home server can't sign in
+as you and read your history. Every new sign-in is announced on your other devices.
+
+**Encryption built for what comes after today's computers.** Key exchange is hybrid post-quantum
+(ML-KEM-768 with X25519) for both MLS and TLS. Identity certificates and message signatures carry
+both Ed25519 and ML-DSA-87, and both must verify.
+
+**Your account isn't locked to one server.** Harmony speaks [polyproto](https://polyproto.org),
+a federated identity protocol. People on different servers share the same communities and DMs.
+You can move your account to another server and keep your identity and your messages. If your home
+server goes down, you can keep chatting in communities hosted elsewhere until it's back.
+
+**It feels like the chat app you already use.** Communities with categories and channels, roles
+with fine-grained permissions and per-channel overrides, invite links, DMs and group DMs,
+replies, reactions, mentions, attachments, typing indicators and unread markers.
+
+**Open from the spec up.** The chat protocol is a published [specification](docs/spec/harmony-chat.md)
+on top of unmodified polyproto core, so anyone can build a compatible client or server. The client
+libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
+
+## What works today
+
+| | |
+|---|---|
+| **Chat** | Communities, categories, text channels, roles and permissions, invites (with sign-up through an invite), DMs and group DMs, replies, reactions, mentions, attachments with thumbnails, typing, presence, read state, folders in the server list |
+| **Privacy and security** | MLS end-to-end encryption everywhere, device approval, sign-in notices, encrypted key backup with a recovery code, verifiable abuse reports, personas (a separate identity per community) |
+| **Federation and accounts** | Communities and DMs across servers, account migration with identity and history, continuity while a home server is down, sign-in through your server's identity provider (Pocket ID, with passkeys) |
+| **For admins and developers** | Bots with API keys, device sign-in flow, polyproto extensions, user management synced from Pocket ID over SCIM, an admin API |
+| **Apps** | Desktop app for Linux (Rust, [iced](https://iced.rs)); the code is kept portable to Windows and macOS. A web app is in progress. |
+
+## Try it on your machine
+
+This starts **two** Harmony servers, `a.localhost` and `b.localhost`, each with its own database and
+Pocket ID, so you can watch federation work. All you need is `make` and Podman.
 
 ```sh
-cp .env.example .env
-# edit .env: set POSTGRES_PASSWORD and POCKET_ID_ENCRYPTION_KEY
-# (the generation commands are in the file)
-podman compose up -d --build    # or: docker compose up -d --build
+make dev-image                      # build the toolchain container once
+FED_HTTPS_PORT=8443 make fed-up     # two servers behind one HTTPS proxy on port 8443
+make desktop                        # build the desktop app into dist/
 ```
 
-The web client and API are then on <http://localhost:8080> and Pocket ID on
-<http://localhost:1411>. `make smoke` runs this stack end to end with generated
-secrets and tears it down again.
+Then open the app once per server, each with its own profile:
+
+```sh
+HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem dist/harmony-desktop --profile a --server https://a.localhost:8443
+HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem dist/harmony-desktop --profile b --server https://b.localhost:8443
+```
+
+Create an account on each, start a community on one and invite the other. The test stack uses its
+own certificate authority, which is what `HARMONY_EXTRA_CA_FILE` points to. Details, including how
+to use port 443 instead: [docs/federation-testing.md](docs/federation-testing.md).
+`make fed-down` stops everything.
+
+## Where it's going
+
+Work happens in this order:
+
+1. **Chat features v2** (in progress): Markdown formatting, profile pages, DM message requests,
+   visible read receipts, audit log, slow mode and auto-moderation. Then threads and forums, custom
+   emoji and pins, custom status, webhooks and slash commands, push notifications.
+2. **Web app** on the same Rust client library, compiled to WebAssembly.
+3. **One-command deployment** with a bundled identity provider and TLS.
+4. **Voice, video and screen sharing**, end-to-end encrypted.
+5. **Android app**.
+6. **Bridge to Discord**, so a community can move over gradually.
+
+## How it fits together
+
+| Component | Path | What it is | Licence |
+|---|---|---|---|
+| `harmony-core` | `crates/harmony-core` | Protocol types, certificates and cryptography, no I/O | Apache-2.0 OR MIT |
+| `harmony-e2ee` | `crates/harmony-e2ee` | MLS end-to-end encryption | Apache-2.0 OR MIT |
+| `harmony-client` | `crates/harmony-client` | Client library: sign-in, gateway, chat, federation | Apache-2.0 OR MIT |
+| `harmony-wasm` | `crates/harmony-wasm` | WebAssembly build of the client library | Apache-2.0 OR MIT |
+| `harmony-desktop` | `crates/harmony-desktop` | Desktop app (iced) | Apache-2.0 OR MIT |
+| `harmony-server` | `crates/harmony-server` | Home server and community host (axum, PostgreSQL) | AGPL-3.0-or-later |
+| Web client | `web/` | SvelteKit app | Apache-2.0 OR MIT |
+
+More reading:
+- [Architecture](docs/architecture.md): how the pieces fit together.
+- [Spec coverage](docs/spec-coverage.md): what is implemented, per section of polyproto core v1.0-beta.16 and the chat spec.
+- [Design system](docs/design/README.md): colours, type and the logo.
 
 ## Building and testing
 
-All tooling runs in a container, so the only requirements are `make` and Podman
-(or set `PODMAN=` to another container engine).
+All tooling runs in a container, so you only need `make` and Podman (or set `PODMAN=` to
+another container engine).
 
 ```sh
 make dev-image   # build the dev container (Rust, Node, reuse)
 make check       # lint, test and build everything
 ```
 
-Individual targets: `fmt`, `lint`, `test`, `test-db` (database tests against a
-throwaway Postgres), `build`, `image` (server container image) and `smoke`.
+Other targets:
+- `fmt`, `lint`, `test`, `build`;
+- `test-db`: database tests against a throwaway PostgreSQL;
+- `image`: the server container image;
+- `smoke` and `fed-smoke`: end-to-end runs of one and two servers;
+- `desktop-smoke`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes.
 
 ## Licence
 
-The libraries (`harmony-core`, `harmony-client`, `harmony-wasm`) and the web
-client are available under either the Apache License 2.0 or the MIT licence, at
-your option. The server (`harmony-server`) is licensed under the GNU Affero
-General Public License v3.0 or later. The full texts are in
-[LICENSES/](LICENSES/); every file carries an SPDX header or is covered by
-`REUSE.toml`, and compliance is checked with `reuse lint`.
+**Libraries, desktop app and web client** (`harmony-core`, `harmony-e2ee`, `harmony-client`,
+`harmony-wasm`, `harmony-desktop` and `web/`) are available under the Apache License 2.0 or the MIT
+licence, at your option.
+
+**The server** (`harmony-server`) is licensed under the GNU Affero General Public License v3.0 or
+later.
+
+The full texts are in [LICENSES/](LICENSES/). Every file carries an SPDX header or is covered by
+`REUSE.toml`, and `reuse lint` checks this.
