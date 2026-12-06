@@ -396,11 +396,8 @@ async fn upgrade(
             ChallengeError::Key(_) => trial_failed("the signature does not verify"),
             other => trial_failed(&other.to_string()),
         })?;
-    if row.continuity != Some(harmony_core::gateway::ContinuityProfile::Availability) {
-        let mut row = row;
-        row.continuity = Some(harmony_core::gateway::ContinuityProfile::Restricted);
-        continuity::upgrade(&state, &row).await;
-    }
+    // Already in availability: nothing to do, the answer is the same.
+    continuity::upgrade(&state, &row).await;
     Ok(no_store(
         Json(json!({ "profile": "availability" })).into_response(),
     ))
