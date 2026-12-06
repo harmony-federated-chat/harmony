@@ -49,6 +49,17 @@ pub struct VaultKeyShare {
     pub key: B64,
 }
 
+/// The DM request key (§4.3.8) shared among an actor's devices.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestKeyShare {
+    /// The key's ID (ULID).
+    pub key_id: String,
+    /// The public key.
+    pub public: B64,
+    /// The private key.
+    pub private: B64,
+}
+
 /// The typed part of an application message.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -71,6 +82,14 @@ pub enum AppBody {
         vault: Option<VaultKeyShare>,
         /// The keys.
         keys: Vec<SyncKey>,
+        /// The DM request key (part 0 only, §4.3.8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_key: Option<RequestKeyShare>,
+    },
+    /// A new DM request key, for the actor's other devices (personal group only, §4.3.8).
+    RequestKey {
+        /// The key.
+        request_key: RequestKeyShare,
     },
 }
 
@@ -110,6 +129,7 @@ impl AppBody {
         let n = match &w.body {
             Self::HistoryShare { keys, .. } => keys.len(),
             Self::DeviceSync { keys, .. } => keys.len(),
+            Self::RequestKey { .. } => 0,
         };
         if n > MAX_KEYS_PER_MESSAGE {
             return Err(E2eeError::Limit("too many keys".into()));

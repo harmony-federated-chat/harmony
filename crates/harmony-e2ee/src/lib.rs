@@ -24,6 +24,7 @@ pub mod attachment;
 mod b64;
 pub mod content;
 pub mod credential;
+pub mod dm_request;
 mod engine;
 mod error;
 pub mod group_ext;
@@ -41,7 +42,7 @@ pub mod wire;
 pub use b64::B64;
 pub use engine::{
     AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine,
-    EnvelopeDraft, GroupMember, Joined, ReadyContent, ReconcileOutcome, Verification,
+    EnvelopeDraft, GroupMember, Joined, ReadyContent, ReconcileOutcome, RequestKeyUpdate, Verification,
 };
 pub use error::E2eeError;
 /// The openmls version this crate is built on.
@@ -87,6 +88,12 @@ pub mod labels {
     pub const CTX_VAULT_RECORD: &str = "harmony-chat.v0.vault-record";
     /// `context` of a device approval statement (§4.2.7).
     pub const CTX_APPROVAL: &str = "harmony-chat.v0.device-approval";
+    /// `context` of a DM request key statement (§4.3.8).
+    pub const CTX_DM_REQUEST_KEY: &str = "harmony-chat.v0.dm-request-key";
+    /// `context` of a DM request payload (§4.3.8).
+    pub const CTX_DM_REQUEST: &str = "harmony-chat.v0.dm-request";
+    /// HPKE `info` prefix of a DM request (§4.3.8).
+    pub const DM_REQUEST_INFO: &[u8] = b"harmony-chat.v0 dm-request";
     /// HKDF info of the Ed25519 seed of the vault approver key (§4.2.7).
     pub const APPROVAL_VAULT_ED25519: &[u8] = b"harmony-chat.v0 approval ed25519";
     /// HKDF info of the ML-DSA seed of the vault approver key (§4.2.7).
