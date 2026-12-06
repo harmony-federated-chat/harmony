@@ -110,15 +110,21 @@ async fn mark(
     if !super::ids::is_ulid(&body.message_id) {
         return Err(ChatError::validation("message_id", "not a message id"));
     }
-    sqlx::query(
-        "INSERT INTO chat_read_states (channel_id, fid, last_read_id) VALUES ($1, $2, $3) \
-         ON CONFLICT (channel_id, fid) DO UPDATE SET last_read_id = \
-         GREATEST(chat_read_states.last_read_id, EXCLUDED.last_read_id)",
+    let now = now_ms();
+    let read_at: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO chat_read_states (channel_id, fid, last_read_id, read_at) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (channel_id, fid) DO UPDATE SET \
+         read_at = CASE WHEN chat_read_states.last_read_id IS NULL \
+             OR EXCLUDED.last_read_id > chat_read_states.last_read_id \
+             THEN EXCLUDED.read_at ELSE chat_read_states.read_at END, \
+         last_read_id = GREATEST(chat_read_states.last_read_id, EXCLUDED.last_read_id) \
+         RETURNING read_at",
     )
     .bind(&access.channel.id)
     .bind(&caller.fid)
     .bind(&body.message_id)
-    .execute(state.pool())
+    .bind(now)
+    .fetch_one(state.pool())
     .await?;
     let value = read_state(&state, &cid, &caller.fid).await?;
     state
@@ -128,6 +134,13 @@ async fn mark(
             value.clone(),
         )
         .await;
+    // Other people see it only when the position moved forward (spec §2.10.1).
+    if read_at == Some(now) {
+        let last = value["last_read_id"].as_str().unwrap_or_default();
+        state
+            .publish_read(&access.channel, &caller.fid, Some((last, read_at)))
+            .await?;
+    }
     Ok(Json(value))
 }
 
