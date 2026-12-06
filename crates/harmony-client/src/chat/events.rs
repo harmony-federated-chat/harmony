@@ -170,6 +170,18 @@ pub enum Event {
     Presence(Presence),
     /// A read state changed on another device.
     ReadStateUpdated(ReadState),
+    /// Someone else read up to a message (a read receipt, §2.10.1); `last_read_id` is `None`
+    /// when they stopped sharing and the position must be dropped.
+    ReadReceipt {
+        /// Channel.
+        channel_id: String,
+        /// Who.
+        fid: String,
+        /// Their last read message.
+        last_read_id: Option<String>,
+        /// When (ms).
+        read_at: Option<u64>,
+    },
     /// This actor was mentioned.
     Mention {
         /// Channel.
@@ -314,6 +326,12 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
         "spaces.update" => Event::SpacesUpdated(de(&data["items"])?),
         "profile.update" => Event::ProfileUpdated(de(data)?),
         "read_state.update" => Event::ReadStateUpdated(de(data)?),
+        "read.update" => Event::ReadReceipt {
+            channel_id: s(data, "channel_id")?,
+            fid: s(data, "fid")?,
+            last_read_id: s(data, "last_read_id"),
+            read_at: data.get("read_at").and_then(Value::as_u64),
+        },
         "mention" => Event::Mention {
             channel_id: s(data, "channel_id")?,
             community_id: s(data, "community_id"),
@@ -334,6 +352,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn read_receipts_become_events_and_retractions_have_no_position() {
+        let e = translate_plain(
+            "read.update",
+            &json!({ "channel_id": "c", "fid": "a@x.org", "last_read_id": "m", "read_at": 7 }),
+        );
+        assert_eq!(
+            e,
+            Some(Event::ReadReceipt {
+                channel_id: "c".into(),
+                fid: "a@x.org".into(),
+                last_read_id: Some("m".into()),
+                read_at: Some(7)
+            })
+        );
+        let e = translate_plain(
+            "read.update",
+            &json!({ "channel_id": "c", "fid": "a@x.org", "last_read_id": null, "read_at": null }),
+        );
+        assert!(matches!(
+            e,
+            Some(Event::ReadReceipt {
+                last_read_id: None,
+                read_at: None,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn plain_events_become_typed_events() {

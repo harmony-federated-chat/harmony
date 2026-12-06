@@ -276,15 +276,14 @@ impl<S: ClientStorage> ChatClient<S> {
         self.announce(channel, None).await
     }
 
-    pub(crate) async fn announce_first(
-        &self,
-        channel: &Channel,
-        first: Option<&str>,
-    ) -> ChatResult<()> {
-        self.announce(channel, first).await
-    }
-
-    async fn announce(&self, channel: &Channel, first: Option<&str>) -> ChatResult<()> {
+    /// [`Self::announce_pending`] with a first message. The name the request shows is the
+    /// persona's when the actor presents one in this DM, else the profile's.
+    pub(crate) async fn announce(&self, channel: &Channel, first: Option<&str>) -> ChatResult<()> {
+        let persona_name = channel
+            .personas
+            .get(&self.inner.me.fid)
+            .and_then(|c| c.statement().profile().display_name())
+            .map(str::to_owned);
         for peer in &channel.pending_recipients {
             // Where discovery knows nothing, an actor of this server has its provider here.
             let provider = match self.registry.chat_provider_of(peer).await {
@@ -294,7 +293,13 @@ impl<S: ClientStorage> ChatClient<S> {
             };
             let request = self
                 .registry
-                .seal_request(&provider, peer, channel, first.unwrap_or_default())
+                .seal_request(
+                    &provider,
+                    peer,
+                    channel,
+                    first.unwrap_or_default(),
+                    persona_name.as_deref(),
+                )
                 .await;
             self.post_inbox_item(
                 peer,
@@ -353,17 +358,25 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the peer offers no chat provider or it cannot be reached (the peer cannot receive
     /// DMs), or on any API error.
     pub async fn start_dm(&self, peer: &str) -> ChatResult<Channel> {
-        self.start_dm_with(peer, None).await
+        self.start_dm_with(peer, None, None).await
     }
 
-    /// Like [`ChatClient::start_dm`], with a first message. For a new DM it travels twice: sealed
-    /// to the peer's DM request key inside the request (§4.3.8), where they read it before they
-    /// accept, and as the first message of the DM, which they can read once they have joined.
+    /// Like [`Self::start_dm`], with a first message and optionally a persona. A DM that is
+    /// created presents `persona` from the first moment (spec §2.11.5; a DM that exists already
+    /// is returned as it is: the caller sets the persona on it with `set_dm_persona`). The first
+    /// message travels twice: sealed to the peer's DM request key inside the request (§4.3.8),
+    /// where they read it before they accept, and as the first message of the DM, which they can
+    /// read once they have joined. The request shows the persona's name, not the root profile.
     ///
     /// # Errors
     ///
-    /// As [`ChatClient::start_dm`], and if the message cannot be sent.
-    pub async fn start_dm_with(&self, peer: &str, first: Option<&str>) -> ChatResult<Channel> {
+    /// As [`Self::start_dm`], and if the message cannot be sent.
+    pub async fn start_dm_with(
+        &self,
+        peer: &str,
+        persona: Option<super::profiles::PersonaSigner<'_>>,
+        first: Option<&str>,
+    ) -> ChatResult<Channel> {
         let me = self.inner.me.fid.clone();
         domain_of(peer)?;
         // Core §7.2: the peer's chat provider is where their home server says it is.
@@ -387,11 +400,7 @@ impl<S: ClientStorage> ChatClient<S> {
             }
             return Ok(found);
         }
-        let created = self.create_dm_raw(&[peer], None).await?;
-        self.announce(&created, first).await?;
-        if let Some(text) = first {
-            self.send_text(&created.id, text).await?;
-        }
+        let created = self.create_dm_with(&[peer], None, persona, first).await?;
         let Some(host) = peer_host else {
             return Ok(created);
         };

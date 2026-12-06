@@ -238,21 +238,26 @@ impl<S: ClientStorage> Registry<S> {
         peer: &str,
         channel: &Channel,
         text: &str,
+        persona_name: Option<&str>,
     ) -> Option<Value> {
         let statement = self.verified_request_key(provider, peer).await?;
-        let name = self
-            .home_inner()
-            .ok()?
-            .api
-            .typed::<Value>(
-                Method::GET,
-                &format!("/actors/{}/profile", self.me.fid),
-                &[],
-                None,
-            )
-            .await
-            .ok()
-            .and_then(|p| p["display_name"].as_str().map(str::to_owned));
+        // A persona's name, never the root profile's, when the actor presents one.
+        let name = match persona_name {
+            Some(n) => Some(n.to_owned()),
+            None => self
+                .home_inner()
+                .ok()?
+                .api
+                .typed::<Value>(
+                    Method::GET,
+                    &format!("/actors/{}/profile", self.me.fid),
+                    &[],
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|p| p["display_name"].as_str().map(str::to_owned)),
+        };
         let payload = {
             let engine = self.engine.lock().await;
             engine

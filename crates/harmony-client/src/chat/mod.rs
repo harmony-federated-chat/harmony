@@ -29,6 +29,7 @@ mod http;
 mod inner;
 mod message;
 mod model;
+mod profiles;
 mod renew;
 mod storage;
 
@@ -47,9 +48,10 @@ pub use message::{
 };
 pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
-    Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadState, Ready,
-    Report, Role, ServerInfo, Space, VaultStatus,
+    Member, NewChannel, NewInvite, NewRole, Overwrite, Paged, Presence, Profile, ReadPosition,
+    ReadReceiptPrefs, ReadState, Ready, Report, Role, ServerInfo, Space, VaultStatus,
 };
+pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

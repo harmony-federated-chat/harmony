@@ -22,6 +22,9 @@ pub struct Community {
     /// Icon image ID.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Banner image ID (spec §2.11).
+    #[serde(default)]
+    pub banner: Option<String>,
     /// Owner.
     pub owner: String,
     /// Number of members.
@@ -118,6 +121,10 @@ pub struct Channel {
     /// Icon.
     #[serde(default)]
     pub icon: Option<String>,
+    /// DMs: the personas participants present here, by FID (spec §2.11.5). Verify each with
+    /// `ChatClient::verify_persona` before showing it.
+    #[serde(default)]
+    pub personas: std::collections::BTreeMap<String, harmony_core::persona::PersonaCert>,
     /// Creation time (ms).
     #[serde(default)]
     pub created_at: u64,
@@ -288,6 +295,28 @@ pub struct ReadState {
     pub mention_count: u64,
 }
 
+/// Where another actor stopped reading a channel (§2.10.1, v0.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReadPosition {
+    /// Who.
+    pub fid: String,
+    /// Last message they read.
+    pub last_read_id: String,
+    /// When the position last moved forward (ms), if the host knows.
+    #[serde(default)]
+    pub read_at: Option<u64>,
+}
+
+/// The read receipt settings of this actor on one host (§2.10.1, v0.2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReadReceiptPrefs {
+    /// Whether this actor's read positions are shared (default on).
+    pub send: bool,
+    /// Per-DM overrides, by DM id.
+    #[serde(default)]
+    pub overrides: std::collections::BTreeMap<String, bool>,
+}
+
 /// A profile (§2.8).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Profile {
@@ -302,6 +331,15 @@ pub struct Profile {
     /// Automated actor.
     #[serde(default)]
     pub bot: bool,
+    /// About text, plain (spec §2.11.1).
+    #[serde(default)]
+    pub bio: Option<String>,
+    /// Banner image ID (spec §2.11.1).
+    #[serde(default)]
+    pub banner: Option<String>,
+    /// When the account was made on its server (ms), if the server says (spec §2.11.1).
+    #[serde(default)]
+    pub created_at: Option<u64>,
 }
 
 /// A space-list entry (§5.2).

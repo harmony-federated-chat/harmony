@@ -369,10 +369,17 @@ async fn accept_dm(
     Ok(answer())
 }
 
+/// The body of an accept: the persona to join as, if any (spec §2.11.6).
+#[derive(Deserialize, Default)]
+struct AcceptBody {
+    persona: Option<harmony_core::persona::PersonaCert>,
+}
+
 async fn accept(
     State(state): State<ChatState>,
     caller: Caller,
     Path(code): Path<String>,
+    super::auth::OptionalJson(body): super::auth::OptionalJson<AcceptBody>,
 ) -> ChatResult<Json<Value>> {
     let pool = state.pool();
     let now = now_ms();
@@ -417,6 +424,17 @@ async fn accept(
     if !invite.usable(now) {
         return Err(invalid());
     }
+    // A persona to join as is checked before anything changes, so a bad one costs no invite
+    // use and leaves no member behind.
+    if let Some(cert) = &body.persona {
+        super::members::check_persona_cert(
+            &state,
+            &caller.fid,
+            &format!("chat:{community_id}"),
+            cert,
+        )
+        .await?;
+    }
     if access::member_count(pool, &community_id).await? >= i64::from(state.settings().max_members) {
         return Err(ChatError::limit("members per community"));
     }
@@ -439,12 +457,20 @@ async fn accept(
     if claimed == 0 {
         return Err(invalid());
     }
-    sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, $3)")
-        .bind(&community_id)
-        .bind(&caller.fid)
-        .bind(now)
-        .execute(pool)
-        .await?;
+    // The persona goes in with the member: the first `member.add` already carries it.
+    sqlx::query(
+        "INSERT INTO chat_members (community_id, fid, joined_at, persona) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&community_id)
+    .bind(&caller.fid)
+    .bind(now)
+    .bind(
+        body.persona
+            .as_ref()
+            .and_then(|c| serde_json::to_value(c).ok()),
+    )
+    .execute(pool)
+    .await?;
     let access = access::community_access(&state, &caller.fid, &community_id).await?;
     let view = full_view(&state, &access).await?;
     state

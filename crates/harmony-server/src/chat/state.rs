@@ -162,6 +162,7 @@ struct Inner {
     admins: Arc<dyn super::creation::ServerAdmins>,
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
+    receipts: super::receipts::ReceiptHub,
     federation: Arc<crate::federation::Federation>,
     device_approval: bool,
 }
@@ -193,6 +194,7 @@ impl ChatState {
                 admins: services.admins,
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
+                receipts: super::receipts::ReceiptHub::default(),
                 federation: Arc::clone(&state.federation),
                 device_approval: services.device_approval,
             }),
@@ -243,6 +245,10 @@ impl ChatState {
 
     pub(crate) fn presence(&self) -> &super::presence::PresenceHub {
         &self.inner.presence
+    }
+
+    pub(crate) fn receipts(&self) -> &super::receipts::ReceiptHub {
+        &self.inner.receipts
     }
 
     /// Whether device approval (spec §4.2.7) decides `D(g)`.

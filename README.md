@@ -52,7 +52,7 @@ libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 | | |
 |---|---|
 | **Chat** | Communities, categories, text channels, roles and permissions, invites (with sign-up through an invite), DMs and group DMs, replies, reactions, mentions, attachments with thumbnails, typing, presence, read state, folders in the server list |
-| **Privacy and security** | MLS end-to-end encryption everywhere, device approval, sign-in notices, encrypted key backup with a recovery code, verifiable abuse reports, personas (a separate identity per community) |
+| **Privacy and security** | MLS end-to-end encryption everywhere, device approval, sign-in notices, encrypted key backup with a recovery code, verifiable abuse reports, personas (a separate profile per community or DM) |
 | **Federation and accounts** | Communities and DMs across servers, account migration with identity and history, continuity while a home server is down, sign-in through your server's identity provider (Pocket ID, with passkeys) |
 | **For admins and developers** | Bots with API keys, device sign-in flow, polyproto extensions, user management synced from Pocket ID over SCIM, an admin API |
 | **Apps** | Desktop app for Linux (Rust, [iced](https://iced.rs)); the code is kept portable to Windows and macOS. A web app is in progress. |
