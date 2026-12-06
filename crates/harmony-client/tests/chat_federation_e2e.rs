@@ -375,6 +375,26 @@ async fn focusing_a_community_of_another_server_raises_no_error() {
     bob_c.close();
 }
 
+/// A profile is asked of the actor's own server: Alice on a.test sees the name Bob set on
+/// b.test.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_profile_of_an_actor_of_another_server_comes_from_its_server() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    bob_c.update_profile(Some(Some("Bob B."))).await.unwrap();
+    let bob_fid = bob_c.device().fid.clone();
+    let profile = alice_c.get_profile(&bob_fid).await.unwrap();
+    assert_eq!(profile.display_name.as_deref(), Some("Bob B."));
+    alice_c.close();
+    bob_c.close();
+}
+
 /// Waits for an event `want` accepts.
 async fn expect_event<T>(events: &mut ChatEvents, mut want: impl FnMut(&Event) -> Option<T>) -> T {
     tokio::time::timeout(WAIT, async {

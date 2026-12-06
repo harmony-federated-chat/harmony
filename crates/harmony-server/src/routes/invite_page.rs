@@ -133,7 +133,13 @@ async fn find(state: &AppState, code: &str) -> Result<Option<Subject>, Response>
     }
     let headline = if kind == "dm" {
         let name: Option<Option<String>> =
-            sqlx::query_scalar("SELECT display_name FROM chat_profiles WHERE fid = $1")
+            // The chat name, else the account's name (a personal invite's inviter is local).
+            sqlx::query_scalar(
+                "SELECT COALESCE( \
+                   (SELECT display_name FROM chat_profiles WHERE fid = $1), \
+                   (SELECT display_name FROM actors \
+                     WHERE localpart = lower(split_part($1, '@', 1)) AND deleted_at IS NULL))",
+            )
                 .bind(&inviter)
                 .fetch_optional(&state.pool)
                 .await

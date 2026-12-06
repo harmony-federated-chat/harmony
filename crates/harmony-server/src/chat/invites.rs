@@ -285,12 +285,7 @@ async fn preview(
         access::federation_allows(&state, &community, &caller.fid)?;
     }
     let count = access::member_count(state.pool(), &community.id).await?;
-    let display_name: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM chat_profiles WHERE fid = $1")
-            .bind(&invite.inviter)
-            .fetch_optional(state.pool())
-            .await?
-            .flatten();
+    let display_name = super::profile::display_name(&state, &invite.inviter).await?;
     Ok(Json(json!({
         "code": invite.code, "kind": "community", "host": state.host(),
         "community": {
@@ -307,12 +302,8 @@ async fn preview(
 
 /// The preview of a personal invite: who it opens a DM with, but no community.
 async fn dm_preview(state: &ChatState, invite: &InviteRow) -> ChatResult<Json<Value>> {
-    let profile: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT display_name, avatar FROM chat_profiles WHERE fid = $1")
-            .bind(&invite.inviter)
-            .fetch_optional(state.pool())
-            .await?;
-    let (display_name, avatar) = profile.unwrap_or((None, None));
+    let profile = super::profile::profile_value(state, &invite.inviter).await?;
+    let (display_name, avatar) = (&profile["display_name"], &profile["avatar"]);
     Ok(Json(json!({
         "code": invite.code, "kind": "dm", "host": state.host(),
         "inviter": { "fid": invite.inviter, "display_name": display_name, "avatar": avatar },

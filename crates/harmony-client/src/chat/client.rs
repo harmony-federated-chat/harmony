@@ -1647,9 +1647,15 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// `NOT_FOUND` for unknown actors.
     pub async fn get_profile(&self, fid: &str) -> ChatResult<Profile> {
-        self.inner
-            .api
-            .typed(Method::GET, &format!("/actors/{fid}/profile"), &[], None)
+        // A profile lives on the actor's provider, which may be another server: `domain` or
+        // `domain:port` (core §3.1).
+        let host = fid.rsplit_once('@').map_or("", |(_, h)| h);
+        let api = if host.is_empty() || host == self.inner.host {
+            self.inner.api.clone()
+        } else {
+            self.registry.host(host).await?.api.clone()
+        };
+        api.typed(Method::GET, &format!("/actors/{fid}/profile"), &[], None)
             .await
     }
 

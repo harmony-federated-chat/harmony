@@ -51,13 +51,47 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/inbox/{key}", post(post_inbox).delete(delete_inbox))
 }
 
-pub(crate) async fn profile_value(state: &ChatState, fid: &str) -> ChatResult<Value> {
+/// The stored chat profile: its own name (not the account's), picture and bot flag.
+async fn stored_profile(
+    state: &ChatState,
+    fid: &str,
+) -> ChatResult<(Option<String>, Option<String>, bool)> {
     let row: Option<(Option<String>, Option<String>, bool)> =
         sqlx::query_as("SELECT display_name, avatar, bot FROM chat_profiles WHERE fid = $1")
             .bind(fid)
             .fetch_optional(state.pool())
             .await?;
-    let (display_name, avatar, bot) = row.unwrap_or((None, None, false));
+    Ok(row.unwrap_or((None, None, false)))
+}
+
+/// The name of a local actor's account, as the identity provider last pushed it (SCIM).
+async fn account_name(state: &ChatState, fid: &str) -> ChatResult<Option<String>> {
+    let Some((localpart, _)) = fid.rsplit_once('@').filter(|_| is_local(state, fid)) else {
+        return Ok(None);
+    };
+    let name: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT display_name FROM actors WHERE localpart = $1 AND deleted_at IS NULL",
+    )
+    .bind(localpart.to_lowercase())
+    .fetch_optional(state.pool())
+    .await?;
+    Ok(name.flatten().filter(|n| !n.trim().is_empty()))
+}
+
+/// The name shown for a local actor: its chat name, else its account's name.
+pub(crate) async fn display_name(state: &ChatState, fid: &str) -> ChatResult<Option<String>> {
+    match stored_profile(state, fid).await?.0 {
+        Some(name) => Ok(Some(name)),
+        None => account_name(state, fid).await,
+    }
+}
+
+pub(crate) async fn profile_value(state: &ChatState, fid: &str) -> ChatResult<Value> {
+    let (display_name, avatar, bot) = stored_profile(state, fid).await?;
+    let display_name = match display_name {
+        Some(name) => Some(name),
+        None => account_name(state, fid).await?,
+    };
     Ok(json!({ "fid": fid, "display_name": display_name, "avatar": avatar, "bot": bot }))
 }
 
@@ -91,9 +125,9 @@ async fn update_profile(
     ChatJson(body): ChatJson<ProfileBody>,
 ) -> ChatResult<Json<Value>> {
     caller.own()?;
-    let current = profile_value(&state, &caller.fid).await?;
-    let mut display_name = current["display_name"].as_str().map(str::to_owned);
-    let mut avatar = current["avatar"].as_str().map(str::to_owned);
+    // The stored values: the account's name is shown in place of a missing chat name, but is
+    // not copied into the chat profile.
+    let (mut display_name, mut avatar, _) = stored_profile(&state, &caller.fid).await?;
     if let Some(name) = &body.display_name {
         display_name = util::optional_text("display_name", name.as_deref(), 32)?;
     }

@@ -792,3 +792,58 @@ async fn a_device_hears_its_own_presence() {
         );
     }
 }
+
+/// Without a chat name, the profile shows the account's display name from the identity
+/// provider (the name set in the account settings); a chat name wins, and clearing it shows
+/// the account's name again.
+#[tokio::test]
+async fn a_profile_without_a_chat_name_shows_the_account_name() {
+    let w = world!();
+    let alice = w.user();
+    let localpart = alice.fid.split_once('@').unwrap().0.to_owned();
+    sqlx::query(
+        "INSERT INTO actors (id, external_id, user_name, localpart, display_name) \
+         VALUES (gen_random_uuid(), $1, $1, $1, 'Ada Lovelace')",
+    )
+    .bind(&localpart)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let path = format!("/actors/{}/profile", alice.fid);
+    let (_, p) = w.call(None, "GET", &path, None).await;
+    assert_eq!(p["display_name"], "Ada Lovelace");
+    let (status, p) = w
+        .call(
+            Some(&alice),
+            "PATCH",
+            "/me/profile",
+            Some(json!({ "display_name": "Ada" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(p["display_name"], "Ada");
+    let (_, p) = w
+        .call(
+            Some(&alice),
+            "PATCH",
+            "/me/profile",
+            Some(json!({ "display_name": null })),
+        )
+        .await;
+    assert_eq!(p["display_name"], "Ada Lovelace");
+    // Changing only the picture does not copy the account's name into the chat profile.
+    sqlx::query("UPDATE actors SET display_name = 'Countess' WHERE localpart = $1")
+        .bind(&localpart)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.call(
+        Some(&alice),
+        "PATCH",
+        "/me/profile",
+        Some(json!({ "avatar": null })),
+    )
+    .await;
+    let (_, p) = w.call(None, "GET", &path, None).await;
+    assert_eq!(p["display_name"], "Countess");
+}
