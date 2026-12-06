@@ -27,7 +27,8 @@ use super::inner::{ClientStorage, Inner, chat_namespace};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
-    NewChannel, NewInvite, NewRole, Paged, Profile, ReadState, Role, ServerInfo, Space,
+    NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
+    Role, ServerInfo, Space,
 };
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 
@@ -1635,6 +1636,102 @@ impl<S: ClientStorage> ChatClient<S> {
                 &format!("/channels/{channel_id}/read"),
                 &[],
                 Some(&json!({ "message_id": message_id })),
+            )
+            .await
+    }
+
+    /// The read positions of other actors in a channel (§2.10.1, v0.2), newest first. Reads
+    /// pages until `max` positions are collected or the host has no more; the host never
+    /// returns actors who turned receipts off. Includes this actor's own, if shared.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn read_positions(
+        &self,
+        channel_id: &str,
+        max: usize,
+    ) -> ChatResult<Vec<ReadPosition>> {
+        let host = self.on(channel_id);
+        let mut out: Vec<ReadPosition> = Vec::new();
+        let mut after: Option<String> = None;
+        while out.len() < max {
+            let mut query = vec![("limit", "100".to_owned())];
+            if let Some(cursor) = &after {
+                query.push(("after", cursor.clone()));
+            }
+            let page: Paged<ReadPosition> = host
+                .api
+                .typed(
+                    Method::GET,
+                    &format!("/channels/{channel_id}/read-positions"),
+                    &query,
+                    None,
+                )
+                .await?;
+            out.extend(page.items);
+            match page.next {
+                Some(Value::String(next)) => after = Some(next),
+                _ => break,
+            }
+        }
+        out.truncate(max);
+        Ok(out)
+    }
+
+    /// This actor's read receipt settings on its home server.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn read_receipt_prefs(&self) -> ChatResult<ReadReceiptPrefs> {
+        self.inner
+            .api
+            .typed(Method::GET, "/me/read-receipts", &[], None)
+            .await
+    }
+
+    /// Turns sharing of this actor's read positions on or off. Every host enforces it for what
+    /// it hosts, so this is sent to every host the client uses. Returns the home server's
+    /// settings.
+    ///
+    /// # Errors
+    ///
+    /// On any API error of the home server (other hosts that fail are skipped).
+    pub async fn set_read_receipts(&self, send: bool) -> ChatResult<ReadReceiptPrefs> {
+        let body = json!({ "send": send });
+        for host in self.registry.all() {
+            if !Arc::ptr_eq(&host, &self.inner) {
+                let _: ChatResult<ReadReceiptPrefs> = host
+                    .api
+                    .typed(Method::PUT, "/me/read-receipts", &[], Some(&body))
+                    .await;
+            }
+        }
+        self.inner
+            .api
+            .typed(Method::PUT, "/me/read-receipts", &[], Some(&body))
+            .await
+    }
+
+    /// Overrides the sharing of this actor's read positions in one DM (`None` removes the
+    /// override). Returns the settings of the DM's host.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn set_dm_read_receipts(
+        &self,
+        dm_id: &str,
+        send: Option<bool>,
+    ) -> ChatResult<ReadReceiptPrefs> {
+        self.on(dm_id)
+            .api
+            .typed(
+                Method::PUT,
+                &format!("/dms/{dm_id}/read-receipts"),
+                &[],
+                Some(&json!({ "send": send })),
             )
             .await
     }

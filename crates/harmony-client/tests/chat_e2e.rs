@@ -625,6 +625,137 @@ async fn focusing_a_community_tells_who_is_online() {
     bob.stop();
 }
 
+/// Read receipts (spec §2.10.1): in a DM and in a focused community channel the other people see
+/// where an actor stopped reading; opting out stops that, but not the actor seeing the others'.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::assert_is_empty)]
+async fn read_receipts_are_shared_and_the_opt_out_is_one_way() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
+    carol
+        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
+        .await;
+    let first = alice.c().send_text(&dm.id, "one").await.unwrap();
+    carol.expect_text(&dm.id, "one").await;
+    carol.c().mark_read(&dm.id, &first.id).await.unwrap();
+    let seen = {
+        let (dm_id, carol_fid, first_id) = (dm.id.clone(), carol_fid.clone(), first.id.clone());
+        alice
+            .expect(move |e| match e {
+                Event::ReadReceipt {
+                    channel_id,
+                    fid,
+                    last_read_id,
+                    read_at,
+                } if *channel_id == dm_id
+                    && *fid == carol_fid
+                    && last_read_id.as_deref() == Some(first_id.as_str()) =>
+                {
+                    *read_at
+                }
+                _ => None,
+            })
+            .await
+    };
+    assert!(seen > 0);
+    let positions = alice.c().read_positions(&dm.id, 100).await.unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].fid, carol_fid);
+
+    // Carol opts out: Alice's copy is retracted, and later reads are not shared.
+    assert!(!carol.c().set_read_receipts(false).await.unwrap().send);
+    {
+        let (dm_id, carol_fid) = (dm.id.clone(), carol_fid.clone());
+        alice
+            .expect(move |e| {
+                matches!(e, Event::ReadReceipt { channel_id, fid, last_read_id: None, .. }
+                if *channel_id == dm_id && *fid == carol_fid)
+                .then_some(())
+            })
+            .await;
+    }
+    let second = alice.c().send_text(&dm.id, "two").await.unwrap();
+    carol.expect_text(&dm.id, "two").await;
+    carol.c().mark_read(&dm.id, &second.id).await.unwrap();
+    assert!(
+        alice
+            .c()
+            .read_positions(&dm.id, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // One-way: Carol still sees Alice's.
+    alice.c().mark_read(&dm.id, &second.id).await.unwrap();
+    let alice_fid2 = alice_fid.clone();
+    carol
+        .expect(move |e| {
+            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == alice_fid2)
+                .then_some(())
+        })
+        .await;
+    assert_eq!(
+        carol.c().read_positions(&dm.id, 100).await.unwrap().len(),
+        1
+    );
+    // The per-DM override can turn it back on although the setting is off.
+    let prefs = carol
+        .c()
+        .set_dm_read_receipts(&dm.id, Some(true))
+        .await
+        .unwrap();
+    assert_eq!(prefs.overrides.get(&dm.id), Some(&true));
+    let seen = alice.c().read_positions(&dm.id, 100).await.unwrap();
+    assert!(seen.iter().any(|p| p.fid == carol_fid));
+    alice.stop();
+    carol.stop();
+}
+
+/// In a community channel only devices that focus the community hear `read.update`.
+#[tokio::test(flavor = "multi_thread")]
+async fn community_read_receipts_reach_focused_devices() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().focus(Some(&community_id));
+    // Focus is a gateway command: wait until Bob's presence reaches Alice (focus took effect).
+    bob.c().focus(Some(&community_id));
+    let b = bob_fid.clone();
+    alice
+        .expect(move |e| {
+            matches!(e, Event::Presence(p) if p.fid == b && p.status == "online").then_some(())
+        })
+        .await;
+    let sent = alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    bob.c().mark_read(&general, &sent.id).await.unwrap();
+    let b = bob_fid.clone();
+    alice
+        .expect(move |e| {
+            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == b)
+                .then_some(())
+        })
+        .await;
+    let positions = alice.c().read_positions(&general, 100).await.unwrap();
+    assert!(
+        positions
+            .iter()
+            .any(|p| p.fid == bob_fid && p.last_read_id == sent.id)
+    );
+    alice.stop();
+    bob.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_messages_between_two_actors() {
     let Some(mut w) = World::new().await else {

@@ -303,6 +303,8 @@ impl Node {
             .execute(&admin)
             .await
             .unwrap();
+        // Postgres allows 100 connections by default and every node holds a pool.
+        admin.close().await;
         let set_path = format!("SET search_path TO {schema}");
         let pool = PgPoolOptions::new()
             .max_connections(5)
