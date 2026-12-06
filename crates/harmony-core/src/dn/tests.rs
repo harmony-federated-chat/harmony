@@ -34,6 +34,23 @@ fn parses_home_server() {
     assert_eq!(Pdn::home_server("chat.example.com").unwrap(), p);
 }
 
+// A home server with a port (`a.localhost:8443`): the `dc` components are the labels of the
+// domain name; the port is not part of a domain name and stays in the UID of actors.
+#[test]
+fn ported_hosts_keep_the_port_out_of_dc() {
+    let p = Pdn::home_server("A.localhost:8443").unwrap();
+    assert_eq!(p.to_string(), "dc=a,dc=localhost");
+    assert_eq!(p, Pdn::home_server("a.localhost").unwrap());
+    let fid: Fid = "xenia@a.localhost:8443".parse().unwrap();
+    let a = Pdn::actor(&fid, "s1".parse().unwrap());
+    assert_eq!(
+        a.to_string(),
+        "cn=xenia,UID=xenia@a.localhost:8443,uniqueIdentifier=s1,dc=a,dc=localhost"
+    );
+    assert_eq!(a.to_string().parse::<Pdn>().unwrap(), a);
+    assert!(Pdn::home_server("a.localhost:0").is_err());
+}
+
 // §3.3: "MUST have at least one dc".
 #[test]
 fn requires_domain_component() {
