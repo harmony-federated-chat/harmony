@@ -36,12 +36,15 @@ use super::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, SCIM_BASE_PATH};
 pub const CLIENT_ID: &str = "harmony";
 
 /// Settings the bootstrap enforces. Pocket ID stores all of them as strings.
-const DESIRED_SETTINGS: [(&str, &str); 2] = [
+const DESIRED_SETTINGS: [(&str, &str); 3] = [
     // Sign up only with an invite link created by an administrator.
     ("allowUserSignups", "withToken"),
     // "Email me a login code" for users who lost their passkey. Pocket ID only
     // sends mail once SMTP is configured; see docs/architecture.md.
     ("emailOneTimeAccessAsUnauthenticatedEnabled", "true"),
+    // Every sign-in is emailed to the user, so that one made by an administrator is seen
+    // (harmony-chat §4.5). Also only once SMTP is configured.
+    ("emailLoginNotificationMode", "always"),
 ];
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

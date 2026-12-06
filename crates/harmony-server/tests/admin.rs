@@ -1236,26 +1236,39 @@ async fn sign_in_of(pool: &PgPool, id: Uuid) -> (Option<String>, Option<Uuid>) {
 #[tokio::test]
 async fn login_links_are_recorded_and_label_the_next_sign_in() {
     let Some(env) = env().await else { return };
+    // A person of its own: other tests sign bob in at the same time.
+    let carol = format!("carol-{}", env.tag);
+    env.pocket
+        .lock()
+        .unwrap()
+        .users
+        .push(user(&carol, &carol, &format!("{carol}@example.org"), false));
     let (boss, _) = env.session("boss").await;
-    let (bob, bob_record) = env.session("bob").await;
+    let (bob, bob_record) = env.session(&carol).await;
     assert_eq!(sign_in_of(&env.pool, bob_record).await.0.as_deref(), Some("browser"));
     // A link bob makes for his new device: the next sign-in counts as approved by this session.
     let (status, _) = env.call("POST", "/me/login-link", Some(&bob), None, None).await;
     assert_eq!(status, 200);
-    let (_, bob_new) = env.session("bob").await;
+    let (_, bob_new) = env.session(&carol).await;
     assert_eq!(
         sign_in_of(&env.pool, bob_new).await,
         (Some("new_device_link".to_owned()), Some(bob_record))
     );
     // The link is used up: the sign-in after it is a plain one.
-    let (_, bob_third) = env.session("bob").await;
+    let (_, bob_third) = env.session(&carol).await;
     assert_eq!(sign_in_of(&env.pool, bob_third).await.0.as_deref(), Some("browser"));
     // An administrator's link for bob is recorded, labels the sign-in and is shown to bob.
     let (status, _) = env
-        .call("POST", "/admin/users/bob/login-link", Some(&boss), None, None)
+        .call(
+            "POST",
+            &format!("/admin/users/{carol}/login-link"),
+            Some(&boss),
+            None,
+            None,
+        )
         .await;
     assert_eq!(status, 200);
-    let (_, minted) = env.session("bob").await;
+    let (_, minted) = env.session(&carol).await;
     assert_eq!(
         sign_in_of(&env.pool, minted).await,
         (Some("admin_link".to_owned()), None)

@@ -90,10 +90,12 @@ async fn publish(
 ) -> Result<Json<Value>, Response> {
     caller.own().map_err(IntoResponse::into_response)?;
     let parsed = parse(&caller, &body).map_err(IntoResponse::into_response)?;
-    // An approval from the prompt needs the person, not only the device (core §6.6).
-    if parsed
-        .iter()
-        .any(|s| s.kind == ApprovalKind::Device && s.via == "prompt")
+    // An approval from the prompt and starting fresh need the person, not only the device
+    // (core §6.6).
+    if body.reset
+        || parsed
+            .iter()
+            .any(|s| s.kind == ApprovalKind::Device && s.via == "prompt")
     {
         state.sensitive().check(&headers).await?;
     }

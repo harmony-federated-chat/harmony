@@ -45,6 +45,7 @@ impl Fake {
             ("appName", "Pocket ID"),
             ("allowUserSignups", "disabled"),
             ("emailOneTimeAccessAsUnauthenticatedEnabled", "false"),
+            ("emailLoginNotificationMode", "disabled"),
         ];
         Self {
             config: config
@@ -227,6 +228,8 @@ async fn first_run_creates_everything() {
         fake.config["emailOneTimeAccessAsUnauthenticatedEnabled"],
         "true"
     );
+    // Every sign-in is emailed to the user once SMTP is set up (harmony-chat §4.5).
+    assert_eq!(fake.config["emailLoginNotificationMode"], "always");
     assert_eq!(fake.config["appName"], "Pocket ID");
 
     assert_eq!(stored.client_id, "harmony");

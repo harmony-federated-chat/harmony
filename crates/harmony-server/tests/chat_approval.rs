@@ -233,3 +233,44 @@ async fn unapproved_devices_get_no_group_lease_or_key_package() {
         "{adds:?}"
     );
 }
+
+#[tokio::test]
+async fn starting_fresh_is_a_sensitive_reset_that_unapproves_the_old_devices() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let alice = w.user();
+    let fresh = w.device_of(&alice);
+    for u in [&alice, &fresh] {
+        w.get(u, "/mls/key-packages/count").await;
+    }
+    assert_eq!(publish(&w, &alice, json!([root(&alice)])).await.0, StatusCode::OK);
+    let body = json!({ "statements": [root(&fresh)], "reset": true });
+    let (status, _) = w.post(&fresh, "/me/approvals", body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a reset needs the step-up");
+    let (status, _, bytes) = w
+        .raw(
+            Some(&fresh),
+            "POST",
+            "/me/approvals",
+            Some("application/json"),
+            serde_json::to_vec(&body).unwrap(),
+            &[("X-P2-Sensitive-Solution", "ok")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let resets = w.events.for_actor(&alice.fid, "device.reset");
+    assert!(
+        resets.iter().any(|e| e.data["session_id"] == fresh.session),
+        "{resets:?}"
+    );
+    let (_, list) = w.get(&fresh, &format!("/mls/devices/{}", alice.fid)).await;
+    let approved: Vec<&Value> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["approved"] == true)
+        .map(|d| &d["session_id"])
+        .collect();
+    assert_eq!(approved, [&json!(fresh.session)]);
+}
