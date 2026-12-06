@@ -25,7 +25,7 @@ pub struct InboxItem {
     pub id: String,
     /// Who started the DM.
     pub from: String,
-    /// `dm`.
+    /// `dm`, or `dm.request` for a message request (spec §3.3.1).
     pub kind: String,
     /// The domain of the host of the DM.
     pub host: String,
@@ -34,6 +34,22 @@ pub struct InboxItem {
     /// When the item arrived (ms).
     #[serde(default)]
     pub created_at: u64,
+    /// `dm` or `group_dm`.
+    #[serde(default = "default_channel_type")]
+    pub channel_type: String,
+    /// Whether the actor ignored the request.
+    #[serde(default)]
+    pub ignored: bool,
+    /// The sealed first message of a `dm.request` (spec §4.3.8).
+    #[serde(default)]
+    pub request: Option<Value>,
+    /// The sender's profile, for senders of the actor's own server.
+    #[serde(default)]
+    pub from_profile: Option<Value>,
+}
+
+fn default_channel_type() -> String {
+    "dm".to_owned()
 }
 
 /// The domain of a FID.
@@ -85,7 +101,7 @@ fn canonical_with<'a>(dms: &'a [Channel], me: &str, peer: &str) -> Option<&'a Ch
 }
 
 impl<S: ClientStorage> Registry<S> {
-    fn home_inner(&self) -> ChatResult<Arc<Inner<S>>> {
+    pub(crate) fn home_inner(&self) -> ChatResult<Arc<Inner<S>>> {
         self.connected(&self.home_domain)
             .ok_or_else(|| ChatError::protocol("the home connection is gone"))
     }
@@ -101,7 +117,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     /// The inbox, all pages.
-    async fn inbox(&self) -> ChatResult<Vec<InboxItem>> {
+    pub(crate) async fn inbox(&self) -> ChatResult<Vec<InboxItem>> {
         let home = self.home_inner()?;
         let mut items = Vec::new();
         let mut after: Option<String> = None;
@@ -118,7 +134,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     /// Remembers a DM that lives on another host: the space list keeps it across restarts.
-    async fn adopt(&self, host: &Arc<Inner<S>>, channel: &Channel) {
+    pub(crate) async fn adopt(&self, host: &Arc<Inner<S>>, channel: &Channel) {
         host.remember(channel);
         if host.home {
             return;
@@ -149,6 +165,20 @@ impl<S: ClientStorage> Registry<S> {
         let home = self.home_inner()?;
         let mut added = Vec::new();
         for item in self.inbox().await? {
+            if item.kind == "dm.request" {
+                // A request waits in the inbox for the actor's answer. Nothing is fetched from
+                // the sender's host or server until it is accepted (spec §3.3.1).
+                let fresh = self
+                    .requests_seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(item.id.clone());
+                if fresh {
+                    let request = self.read_request(&item).await;
+                    home.emit(Event::DmRequest(request));
+                }
+                continue;
+            }
             if item.kind == "dm" {
                 let Ok(host) = self.host(&item.host).await else {
                     continue;
@@ -156,7 +186,16 @@ impl<S: ClientStorage> Registry<S> {
                 let Ok(dms) = self.dms_on(&host, Some(&item.from)).await else {
                     continue;
                 };
-                if let Some(channel) = dms.into_iter().find(|c| c.id == item.channel_id) {
+                if let Some(mut channel) = dms.into_iter().find(|c| c.id == item.channel_id) {
+                    // The provider let this sender skip the request: accept it for the actor.
+                    if channel.request {
+                        let path = format!("/dms/{}/accept", channel.id);
+                        let Ok(accepted) = host.api.typed(Method::POST, &path, &[], None).await
+                        else {
+                            continue;
+                        };
+                        channel = accepted;
+                    }
                     self.adopt(&host, &channel).await;
                     host.emit(Event::DmCreated(channel.clone()));
                     added.push(channel);
@@ -183,7 +222,8 @@ impl<S: ClientStorage> Registry<S> {
 
 impl<S: ClientStorage> ChatClient<S> {
     /// Posts an inbox item to the provider of `recipient`: the DM `channel_id` on `host` is
-    /// for them (§5.13).
+    /// for them (§5.13). The provider decides whether it is shown as a message request
+    /// (§3.3.1).
     ///
     /// # Errors
     ///
@@ -194,16 +234,83 @@ impl<S: ClientStorage> ChatClient<S> {
         host: &str,
         channel_id: &str,
     ) -> ChatResult<()> {
-        let provider = self.registry.chat_provider_of(recipient).await?;
+        self.post_inbox_item(recipient, host, channel_id, "dm", None, None)
+            .await
+    }
+
+    async fn post_inbox_item(
+        &self,
+        recipient: &str,
+        host: &str,
+        channel_id: &str,
+        channel_type: &str,
+        request: Option<Value>,
+        provider: Option<Arc<Inner<S>>>,
+    ) -> ChatResult<()> {
+        let provider = match provider {
+            Some(p) => p,
+            None => self.registry.chat_provider_of(recipient).await?,
+        };
+        let mut body = json!({
+            "kind": if request.is_some() { "dm.request" } else { "dm" },
+            "host": host, "channel_id": channel_id, "channel_type": channel_type,
+        });
+        if let Some(r) = request {
+            body["request"] = r;
+        }
         provider
             .api
             .call(
                 Method::POST,
                 &format!("/inbox/{recipient}"),
                 &[],
-                Some(&json!({ "kind": "dm", "host": host, "channel_id": channel_id })),
+                Some(&body),
             )
             .await?;
+        Ok(())
+    }
+
+    /// Tells the participants of a new or grown DM who have not accepted yet (§3.3.1): an inbox
+    /// item to each one's provider, with `first` sealed to their request key if they have one.
+    pub(crate) async fn announce_pending(&self, channel: &Channel) -> ChatResult<()> {
+        self.announce(channel, None).await
+    }
+
+    /// [`Self::announce_pending`] with a first message. The name the request shows is the
+    /// persona's when the actor presents one in this DM, else the profile's.
+    pub(crate) async fn announce(&self, channel: &Channel, first: Option<&str>) -> ChatResult<()> {
+        let persona_name = channel
+            .personas
+            .get(&self.inner.me.fid)
+            .and_then(|c| c.statement().profile().display_name())
+            .map(str::to_owned);
+        for peer in &channel.pending_recipients {
+            // Where discovery knows nothing, an actor of this server has its provider here.
+            let provider = match self.registry.chat_provider_of(peer).await {
+                Ok(p) => p,
+                Err(_) if domain_of(peer)? == self.registry.home_domain => Arc::clone(&self.inner),
+                Err(e) => return Err(e),
+            };
+            let request = self
+                .registry
+                .seal_request(
+                    &provider,
+                    peer,
+                    channel,
+                    first.unwrap_or_default(),
+                    persona_name.as_deref(),
+                )
+                .await;
+            self.post_inbox_item(
+                peer,
+                &self.registry.home_domain,
+                &channel.id,
+                &channel.kind,
+                request,
+                Some(provider),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -242,55 +349,61 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Starts a DM with `peer`, who may be on another server (§3.3). Finds the peer's chat
     /// provider by service discovery (core §7.2). Looks for an existing DM
     /// on the own provider and on the peer's provider and reuses the canonical one (smallest
-    /// ID); otherwise creates it on the own provider and posts an inbox item to the peer.
+    /// ID); otherwise creates it on the own provider and posts an inbox item to the peer. For
+    /// someone who has not agreed to hear from this actor that is a message request (§3.3.1):
+    /// the peer's devices join the DM when they accept.
     ///
     /// # Errors
     ///
     /// If the peer offers no chat provider or it cannot be reached (the peer cannot receive
     /// DMs), or on any API error.
     pub async fn start_dm(&self, peer: &str) -> ChatResult<Channel> {
-        self.start_dm_with(peer, None).await
+        self.start_dm_with(peer, None, None).await
     }
 
-    /// Like [`Self::start_dm`], presenting a persona in a DM it creates from the first moment
-    /// (spec §2.11.5). A DM that exists already is returned as it is: the caller sets the persona
-    /// on it with `set_dm_persona`.
+    /// Like [`Self::start_dm`], with a first message and optionally a persona. A DM that is
+    /// created presents `persona` from the first moment (spec §2.11.5; a DM that exists already
+    /// is returned as it is: the caller sets the persona on it with `set_dm_persona`). The first
+    /// message travels twice: sealed to the peer's DM request key inside the request (§4.3.8),
+    /// where they read it before they accept, and as the first message of the DM, which they can
+    /// read once they have joined. The request shows the persona's name, not the root profile.
     ///
     /// # Errors
     ///
-    /// As [`Self::start_dm`].
+    /// As [`Self::start_dm`], and if the message cannot be sent.
     pub async fn start_dm_with(
         &self,
         peer: &str,
         persona: Option<super::profiles::PersonaSigner<'_>>,
+        first: Option<&str>,
     ) -> ChatResult<Channel> {
         let me = self.inner.me.fid.clone();
         domain_of(peer)?;
         // Core §7.2: the peer's chat provider is where their home server says it is.
         let provider = self.registry.chat_provider_of(peer).await?;
-        let peer_host = (!provider.home).then_some(provider);
+        let peer_host = (!provider.home).then_some(Arc::clone(&provider));
         let mut known = self.registry.dms_on(&self.inner, Some(peer)).await?;
         if let Some(host) = &peer_host {
             known.extend(self.registry.dms_on(host, Some(&me)).await?);
         }
         if let Some(found) = canonical_with(&known, &me, peer) {
-            let found = found.clone();
+            let mut found = found.clone();
             if let Some(host) = &peer_host
                 && found.host == host.host
             {
+                // They asked first: starting a DM with them is accepting it.
+                if found.request {
+                    let path = format!("/dms/{}/accept", found.id);
+                    found = host.api.typed(Method::POST, &path, &[], None).await?;
+                }
                 self.registry.adopt(host, &found).await;
             }
             return Ok(found);
         }
-        let created = match persona {
-            Some(sign) => self.create_dm_as(&[peer], None, sign).await?,
-            None => self.create_dm(&[peer], None).await?,
-        };
+        let created = self.create_dm_with(&[peer], None, persona, first).await?;
         let Some(host) = peer_host else {
             return Ok(created);
         };
-        self.post_inbox(peer, &self.registry.home_domain, &created.id)
-            .await?;
         // The peer may have started one at the same time: the older one wins.
         let theirs = self.registry.dms_on(&host, Some(&me)).await?;
         known = vec![created.clone()];
@@ -305,6 +418,29 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
+    /// The existing one-to-one DM with `peer`, on this actor's server or the peer's, without
+    /// creating anything (§3.3). `None` for someone this actor has no DM with yet.
+    ///
+    /// # Errors
+    ///
+    /// If the peer offers no chat provider or it cannot be reached, or on any API error.
+    pub async fn find_dm(&self, peer: &str) -> ChatResult<Option<Channel>> {
+        let me = self.inner.me.fid.clone();
+        domain_of(peer)?;
+        let provider = self.registry.chat_provider_of(peer).await?;
+        let mut known = self.registry.dms_on(&self.inner, Some(peer)).await?;
+        if !provider.home {
+            known.extend(self.registry.dms_on(&provider, Some(&me)).await?);
+        }
+        let Some(found) = canonical_with(&known, &me, peer).cloned() else {
+            return Ok(None);
+        };
+        if !provider.home && found.host == provider.host {
+            self.registry.adopt(&provider, &found).await;
+        }
+        Ok(Some(found))
+    }
+
     /// All the DMs of this actor: those of the home server, those the space list names on
     /// other servers (their hosts are connected first), and those of any other connected
     /// host. One DM per pair of actors, see [`canonical_dms`].
@@ -314,6 +450,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the home server's list cannot be read.
     pub async fn all_dms(&self) -> ChatResult<Vec<Channel>> {
         let mut all = self.registry.dms_on(&self.inner, None).await?;
+        all.retain(|c| !c.request);
         let spaces = self.list_spaces().await.unwrap_or_default();
         for space in spaces
             .iter()
@@ -323,7 +460,8 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         for host in self.registry.all().into_iter().filter(|h| !h.home) {
             if let Ok(dms) = self.registry.dms_on(&host, None).await {
-                all.extend(dms);
+                // Requests wait in the requests list (§3.3.1), not in the DM list.
+                all.extend(dms.into_iter().filter(|c| !c.request));
             }
         }
         Ok(canonical_dms(all))

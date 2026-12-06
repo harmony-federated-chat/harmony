@@ -499,6 +499,13 @@ impl<S: ClientStorage> Inner<S> {
                         data: data.clone(),
                     }),
                 );
+                if name == "device.remove" && self.home {
+                    // A device is gone: a new DM request key keeps it from opening requests
+                    // (spec §4.3.8).
+                    if let Err(err) = self.rotate_request_key().await {
+                        tracing::warn!(%err, "rotating the DM request key failed");
+                    }
+                }
                 Ok(())
             }
         }
@@ -534,6 +541,9 @@ impl<S: ClientStorage> Inner<S> {
             tracing::warn!(%err, "resynchronising the encryption state failed");
         }
         self.emit(Event::Ready(Box::new(ready)));
+        if let Err(err) = self.ensure_request_key().await {
+            tracing::warn!(%err, "publishing the DM request key failed");
+        }
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);
             // Offer a commitment, so that an approved device can compare codes with this one.
@@ -787,7 +797,7 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    async fn post_app(&self, m: &AppMessageRequest) -> ChatResult<()> {
+    pub(crate) async fn post_app(&self, m: &AppMessageRequest) -> ChatResult<()> {
         self.api
             .post(
                 &format!("/mls/groups/{}/messages", m.group_id),
@@ -990,7 +1000,7 @@ impl<S: ClientStorage> Inner<S> {
             AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
                 self.keys_updated().await;
             }
-            AppMessageOutcome::Ignored => {}
+            AppMessageOutcome::RequestKey { .. } | AppMessageOutcome::Ignored => {}
         }
         let _ = self
             .api

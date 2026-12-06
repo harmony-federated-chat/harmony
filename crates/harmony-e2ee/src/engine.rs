@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::app_message::{
-    AppBody, MAX_KEYS_PER_MESSAGE, MAX_TARGETED_PER_EPOCH, SharedKey, SyncKey, VaultKeyShare,
+    AppBody, MAX_KEYS_PER_MESSAGE, MAX_TARGETED_PER_EPOCH, RequestKeyShare, SharedKey, SyncKey,
+    VaultKeyShare,
 };
 use crate::approval::{ApprovalKind, ApprovalSet, ApprovalStatement, vault_approver_key};
 use crate::attachment::{FileKey, encrypt_file};
@@ -32,6 +33,9 @@ use crate::content::{
     reaction_tag, seal_content,
 };
 use crate::credential::{DeviceId, HarmonyCredential};
+use crate::dm_request::{
+    KEPT_KEYS, RequestDraft, RequestKeyPair, RequestKeyStatement, RequestPayload, SealedRequest,
+};
 use crate::group_ext::GroupExt;
 use crate::history::{HistoryKeyEntry, Key32, KeySource, channel_key};
 use crate::labels::{CTX_CONTENT, EXPORTER_HISTORY};
@@ -58,6 +62,7 @@ const MAX_HISTORY_ENTRIES: usize = 1000;
 
 const DEVICE_KEY: &str = "device";
 const VAULT_KEY: &str = "vault";
+const REQUEST_KEY_PREFIX: &str = "reqkey/";
 
 // ---------------------------------------------------------------------------
 // Public result types
@@ -147,6 +152,11 @@ pub enum AppMessageOutcome {
         stored: usize,
         /// Whether the vault key came with it.
         vault_key: bool,
+    },
+    /// A new DM request key from another device of the actor was stored (§4.3.8).
+    RequestKey {
+        /// Whether it replaced the current key.
+        adopted: bool,
     },
     /// The message is for a newer epoch; catch up on commits first.
     PendingEpoch,
@@ -278,6 +288,24 @@ struct StoredKey {
     confirmed: bool,
     in_vault: bool,
     from: Option<DeviceRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRequestKey {
+    key_id: String,
+    public: B64,
+    private: B64,
+}
+
+/// A new DM request key, to publish and to send to the actor's other devices (§4.3.8).
+#[derive(Debug, Clone)]
+pub struct RequestKeyUpdate {
+    /// The new key pair, now this device's current one.
+    pub pair: RequestKeyPair,
+    /// The statement to publish (`PUT /me/request-key`).
+    pub statement: RequestKeyStatement,
+    /// `request_key` application messages for the other devices in the personal group.
+    pub messages: Vec<AppMessageRequest>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1405,6 +1433,11 @@ impl<S: Storage> E2eeEngine<S> {
             vault_id: v.vault_id,
             key: v.key,
         });
+        let request_key = self.request_key()?.map(|k| RequestKeyShare {
+            key_id: k.key_id.clone(),
+            public: k.public.clone(),
+            private: B64(k.private_bytes().to_vec()),
+        });
         let chunks: Vec<&[SyncKey]> = if keys.is_empty() {
             vec![&[]]
         } else {
@@ -1418,6 +1451,7 @@ impl<S: Storage> E2eeEngine<S> {
                 last: i + 1 == n,
                 vault: if i == 0 { vault.clone() } else { None },
                 keys: chunk.to_vec(),
+                request_key: if i == 0 { request_key.clone() } else { None },
             };
             out.push(self.app_message(group, &body, to.to_vec(), None, None)?);
         }
@@ -1429,6 +1463,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If the sender is not allowed to send that type (§4.6.5).
+    #[allow(clippy::too_many_lines)]
     pub fn process_app_message(
         &mut self,
         msg: &AppMessage,
@@ -1488,9 +1523,24 @@ impl<S: Storage> E2eeEngine<S> {
                 }
                 Ok(AppMessageOutcome::HistoryShare { request_id, stored })
             }
-            AppBody::DeviceSync { vault, keys, .. } => {
+            AppBody::RequestKey { request_key } => {
+                if record.ext.kind != GroupKind::Personal || sender.fid != self.device.fid {
+                    return Err(E2eeError::Profile("request_key from another actor".into()));
+                }
+                let adopted = self.adopt_request_key(&request_key)?;
+                Ok(AppMessageOutcome::RequestKey { adopted })
+            }
+            AppBody::DeviceSync {
+                vault,
+                keys,
+                request_key,
+                ..
+            } => {
                 if record.ext.kind != GroupKind::Personal || sender.fid != self.device.fid {
                     return Err(E2eeError::Profile("device_sync from another actor".into()));
+                }
+                if let Some(k) = &request_key {
+                    self.adopt_request_key(k)?;
                 }
                 let mut stored = 0;
                 for k in keys {
@@ -1524,6 +1574,194 @@ impl<S: Storage> E2eeEngine<S> {
                 Ok(AppMessageOutcome::DeviceSync { stored, vault_key })
             }
         }
+    }
+
+    // ----- DM request key (§4.3.8) --------------------------------------------
+
+    fn stored_request_keys(&self) -> Result<Vec<StoredRequestKey>, E2eeError> {
+        let mut keys: Vec<StoredRequestKey> = self
+            .storage
+            .scan(REQUEST_KEY_PREFIX)?
+            .into_iter()
+            .filter_map(|(_, raw)| serde_json::from_slice(&raw).ok())
+            .collect();
+        keys.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+        Ok(keys)
+    }
+
+    fn pair_of(k: StoredRequestKey) -> RequestKeyPair {
+        RequestKeyPair::from_parts(&k.key_id, k.public, k.private.0)
+    }
+
+    /// The current DM request key of this actor, if this device has one.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn request_key(&self) -> Result<Option<RequestKeyPair>, E2eeError> {
+        Ok(self.stored_request_keys()?.pop().map(Self::pair_of))
+    }
+
+    fn save_request_key(&self, k: &StoredRequestKey) -> Result<(), E2eeError> {
+        self.storage.put(
+            &format!("{REQUEST_KEY_PREFIX}{}", k.key_id),
+            &serde_json::to_vec(k)?,
+        )?;
+        let keys = self.stored_request_keys()?;
+        for old in keys.iter().take(keys.len().saturating_sub(KEPT_KEYS)) {
+            self.storage
+                .delete(&format!("{REQUEST_KEY_PREFIX}{}", old.key_id))?;
+        }
+        Ok(())
+    }
+
+    /// Stores a key another device of this actor made. It becomes the current key if it is newer.
+    fn adopt_request_key(&self, share: &RequestKeyShare) -> Result<bool, E2eeError> {
+        if !crate::ulid::is_ulid(&share.key_id) || share.private.as_slice().is_empty() {
+            return Err(E2eeError::malformed("request key"));
+        }
+        let newest = self.stored_request_keys()?.pop().map(|k| k.key_id);
+        let adopted = newest.is_none_or(|n| n < share.key_id);
+        self.save_request_key(&StoredRequestKey {
+            key_id: share.key_id.clone(),
+            public: share.public.clone(),
+            private: share.private.clone(),
+        })?;
+        Ok(adopted)
+    }
+
+    /// Makes a new DM request key, the current one from now on (the first one, or a rotation
+    /// after a device was removed, §4.3.8). Publish the statement, and send the messages.
+    ///
+    /// # Errors
+    ///
+    /// If signing, storage or the personal group fails.
+    pub fn rotate_request_key(&mut self) -> Result<RequestKeyUpdate, E2eeError> {
+        let pair = RequestKeyPair::generate(&self.new_ulid()?)?;
+        self.save_request_key(&StoredRequestKey {
+            key_id: pair.key_id.clone(),
+            public: pair.public.clone(),
+            private: B64(pair.private_bytes().to_vec()),
+        })?;
+        let statement = self.sign_request_key(&pair)?;
+        let mut messages = Vec::new();
+        if let Some(gid) = self.device.personal_group.clone()
+            && let Some(mut group) = self.load_group(&gid)?
+            && group.is_active()
+        {
+            let to: Vec<DeviceRef> = self
+                .group_members(&gid)?
+                .into_iter()
+                .filter_map(|m| m.device)
+                .filter(|d| d.fid == self.device.fid && d.session_id != self.device.session_id)
+                .collect();
+            if !to.is_empty() {
+                let body = AppBody::RequestKey {
+                    request_key: RequestKeyShare {
+                        key_id: pair.key_id.clone(),
+                        public: pair.public.clone(),
+                        private: B64(pair.private_bytes().to_vec()),
+                    },
+                };
+                messages.push(self.app_message(&mut group, &body, to, None, None)?);
+            }
+        }
+        Ok(RequestKeyUpdate {
+            pair,
+            statement,
+            messages,
+        })
+    }
+
+    fn sign_request_key(&self, pair: &RequestKeyPair) -> Result<RequestKeyStatement, E2eeError> {
+        RequestKeyStatement::sign(
+            &self.identity,
+            &self.device.fid,
+            &self.device.session_id,
+            &serial_to_uint64s(self.cert.serial())?,
+            pair,
+            self.now_ms(),
+        )
+    }
+
+    /// A fresh statement for the current DM request key (for publishing it again), if there is
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// If signing or storage fails.
+    pub fn request_key_statement(&self) -> Result<Option<RequestKeyStatement>, E2eeError> {
+        self.request_key()?
+            .map(|k| self.sign_request_key(&k))
+            .transpose()
+    }
+
+    /// Signs the first message of a request to `to` (§4.3.8) with this session's identity key.
+    ///
+    /// # Errors
+    ///
+    /// If the text is too long or signing fails.
+    pub fn sign_request(
+        &self,
+        to: &str,
+        host: &str,
+        channel_id: &str,
+        channel_type: &str,
+        display_name: Option<&str>,
+        text: &str,
+    ) -> Result<RequestPayload, E2eeError> {
+        RequestPayload::sign(
+            &self.identity,
+            &RequestDraft {
+                from: &self.device.fid,
+                to,
+                host,
+                channel_id,
+                channel_type,
+                display_name,
+                text,
+                session_id: &self.device.session_id,
+                serial: &serial_to_uint64s(self.cert.serial())?,
+                sent_at: self.now_ms(),
+            },
+        )
+    }
+
+    /// Opens the raw bytes of a request sealed to one of this actor's request keys.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::Verification`] if this device does not hold the key or it does not open.
+    pub fn open_request_bytes(
+        &self,
+        sealed: &SealedRequest,
+        to: &str,
+        from: &str,
+        channel_id: &str,
+    ) -> Result<Vec<u8>, E2eeError> {
+        let key = self
+            .stored_request_keys()?
+            .into_iter()
+            .find(|k| k.key_id == sealed.key_id)
+            .map(Self::pair_of)
+            .ok_or_else(|| E2eeError::Verification("the request key is gone".into()))?;
+        key.open(sealed, to, from, channel_id)
+    }
+
+    /// Opens a request and parses it. The signature is checked by
+    /// [`RequestPayload::verify`].
+    ///
+    /// # Errors
+    ///
+    /// If it does not open or is not a request.
+    pub fn open_request(
+        &self,
+        sealed: &SealedRequest,
+        to: &str,
+        from: &str,
+        channel_id: &str,
+    ) -> Result<RequestPayload, E2eeError> {
+        RequestPayload::from_bytes(&self.open_request_bytes(sealed, to, from, channel_id)?)
     }
 
     // ----- history keys (§4.6) ------------------------------------------------

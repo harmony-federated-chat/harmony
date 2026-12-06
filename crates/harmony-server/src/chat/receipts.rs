@@ -43,11 +43,10 @@ pub(crate) fn routes() -> Router<ChatState> {
 
 /// Whether read positions may be shared in `dm` at all.
 ///
-/// TODO(x3-dm-requests): return false while the DM is a message request (spec §2.10.1). Every DM
-/// shares for now; the main agent wires this when the branches merge.
-#[allow(clippy::unused_async)]
-pub(crate) async fn receipts_allowed(_state: &ChatState, _dm: &ChannelRow) -> ChatResult<bool> {
-    Ok(true)
+/// Not while the DM is still a message request: somebody in it has not accepted (spec §2.10.1,
+/// §3.3.1). Nothing is published or returned in either direction until then.
+pub(crate) async fn receipts_allowed(state: &ChatState, dm: &ChannelRow) -> ChatResult<bool> {
+    Ok(!super::access::dm_is_request(state.pool(), &dm.id).await?)
 }
 
 /// Whether `channel` may share positions: community channels always, DMs by

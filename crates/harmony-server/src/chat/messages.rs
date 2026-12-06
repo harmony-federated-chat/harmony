@@ -20,6 +20,7 @@ use super::{
     access::{self, ChannelAccess},
     audit,
     auth::{Caller, ChatJson},
+    dm_requests,
     envelope::{
         EnvelopeRequest, MESSAGE_COLS, MentionHints, MessageRow, Verified, validate, verify_outer,
     },
@@ -536,6 +537,7 @@ async fn send(
     )
     .await?;
     check_attachments(&state, &access, &caller, &req).await?;
+    dm_requests::check_request_limit(&state, &access.channel, &caller.fid).await?;
     // Timeout, slow mode and host rules (spec §5.9.2 step 4a).
     moderation::check_send(&state, &access, &caller, &req).await?;
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.

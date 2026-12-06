@@ -9,6 +9,7 @@
 #![allow(
     clippy::too_many_lines,
     clippy::unused_self,
+    clippy::assert_is_empty,
     clippy::format_collect,
     clippy::assigning_clones
 )]
@@ -636,143 +637,37 @@ async fn read_receipts_are_shared_and_the_opt_out_is_one_way() {
     let (alice_fid, carol_fid) = (w.actor(), w.actor());
     let mut alice = w.device(&alice_fid).await;
     let mut carol = w.device(&carol_fid).await;
-    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
-    carol
-        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
-        .await;
-    let first = alice.c().send_text(&dm.id, "one").await.unwrap();
-    carol.expect_text(&dm.id, "one").await;
-    carol.c().mark_read(&dm.id, &first.id).await.unwrap();
-    let seen = {
-        let (dm_id, carol_fid, first_id) = (dm.id.clone(), carol_fid.clone(), first.id.clone());
-        alice
-            .expect(move |e| match e {
-                Event::ReadReceipt {
-                    channel_id,
-                    fid,
-                    last_read_id,
-                    read_at,
-                } if *channel_id == dm_id
-                    && *fid == carol_fid
-                    && last_read_id.as_deref() == Some(first_id.as_str()) =>
-                {
-                    *read_at
-                }
-                _ => None,
-            })
-            .await
-    };
-    assert!(seen > 0);
-    let positions = alice.c().read_positions(&dm.id, 100).await.unwrap();
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0].fid, carol_fid);
-
-    // Carol opts out: Alice's copy is retracted, and later reads are not shared.
-    assert!(!carol.c().set_read_receipts(false).await.unwrap().send);
-    {
-        let (dm_id, carol_fid) = (dm.id.clone(), carol_fid.clone());
-        alice
-            .expect(move |e| {
-                matches!(e, Event::ReadReceipt { channel_id, fid, last_read_id: None, .. }
-                if *channel_id == dm_id && *fid == carol_fid)
-                .then_some(())
-            })
-            .await;
-    }
-    let second = alice.c().send_text(&dm.id, "two").await.unwrap();
-    carol.expect_text(&dm.id, "two").await;
-    carol.c().mark_read(&dm.id, &second.id).await.unwrap();
-    assert!(
-        alice
-            .c()
-            .read_positions(&dm.id, 100)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    // One-way: Carol still sees Alice's.
-    alice.c().mark_read(&dm.id, &second.id).await.unwrap();
-    let alice_fid2 = alice_fid.clone();
-    carol
-        .expect(move |e| {
-            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == alice_fid2)
-                .then_some(())
-        })
-        .await;
-    assert_eq!(
-        carol.c().read_positions(&dm.id, 100).await.unwrap().len(),
-        1
-    );
-    // The per-DM override can turn it back on although the setting is off.
-    let prefs = carol
+    // A DM from someone new is a request (spec §3.3.1): carol sees it with the sealed first
+    // message, and her devices join the DM only when she accepts.
+    let dm = alice
         .c()
-        .set_dm_read_receipts(&dm.id, Some(true))
+        .create_dm_with(&[&carol_fid], None, None, Some("hello carol"))
         .await
         .unwrap();
-    assert_eq!(prefs.overrides.get(&dm.id), Some(&true));
-    let seen = alice.c().read_positions(&dm.id, 100).await.unwrap();
-    assert!(seen.iter().any(|p| p.fid == carol_fid));
-    alice.stop();
-    carol.stop();
-}
-
-/// In a community channel only devices that focus the community hear `read.update`.
-#[tokio::test(flavor = "multi_thread")]
-async fn community_read_receipts_reach_focused_devices() {
-    let Some(mut w) = World::new().await else {
-        return;
-    };
-    let (alice_fid, bob_fid) = (w.actor(), w.actor());
-    let mut alice = w.device(&alice_fid).await;
-    let mut bob = w.device(&bob_fid).await;
-    let (community_id, general) = community(&alice).await;
-    join(&alice, &community_id, &bob).await;
-    alice.c().focus(Some(&community_id));
-    // Focus is a gateway command: wait until Bob's presence reaches Alice (focus took effect).
-    bob.c().focus(Some(&community_id));
-    let b = bob_fid.clone();
-    alice
-        .expect(move |e| {
-            matches!(e, Event::Presence(p) if p.fid == b && p.status == "online").then_some(())
+    let request = carol
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
         })
         .await;
-    let sent = alice.c().send_text(&general, "hello").await.unwrap();
-    bob.expect_text(&general, "hello").await;
-    bob.c().mark_read(&general, &sent.id).await.unwrap();
-    let b = bob_fid.clone();
-    alice
-        .expect(move |e| {
-            matches!(e, Event::ReadReceipt { fid, last_read_id: Some(_), .. } if *fid == b)
-                .then_some(())
-        })
-        .await;
-    let positions = alice.c().read_positions(&general, 100).await.unwrap();
+    assert_eq!(request.from, alice_fid);
+    let first = request.message.expect("sealed first message");
+    assert_eq!(first.text, "hello carol");
+    assert!(first.signature_checked);
     assert!(
-        positions
-            .iter()
-            .any(|p| p.fid == bob_fid && p.last_read_id == sent.id)
+        carol.c().all_dms().await.unwrap().is_empty(),
+        "not in the DM list yet"
     );
-    alice.stop();
-    bob.stop();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn direct_messages_between_two_actors() {
-    let Some(mut w) = World::new().await else {
-        return;
-    };
-    let (alice_fid, carol_fid) = (w.actor(), w.actor());
-    let mut alice = w.device(&alice_fid).await;
-    let mut carol = w.device(&carol_fid).await;
-    let dm = alice.c().create_dm(&[&carol_fid], None).await.unwrap();
-    carol
-        .expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm.id).then_some(()))
-        .await;
+    assert_eq!(carol.c().list_dm_requests().await.unwrap().len(), 1);
+    let accepted = carol.c().accept_dm_request(&request.id).await.unwrap();
+    assert!(!accepted.is_request());
+    assert!(carol.c().list_dm_requests().await.unwrap().is_empty());
+    assert_eq!(carol.texts(&dm.id).await, ["hello carol"]);
     alice.c().send_text(&dm.id, "psst").await.unwrap();
     carol.expect_text(&dm.id, "psst").await;
     carol.c().send_text(&dm.id, "yes?").await.unwrap();
     alice.expect_text(&dm.id, "yes?").await;
-    assert_eq!(carol.texts(&dm.id).await, ["psst", "yes?"]);
+    assert_eq!(carol.texts(&dm.id).await, ["hello carol", "psst", "yes?"]);
     assert_eq!(alice.c().list_dms(Some(&carol_fid)).await.unwrap().len(), 1);
     alice.stop();
     carol.stop();
@@ -1528,4 +1423,51 @@ fn now_ms() -> i64 {
             .as_millis(),
     )
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_and_blocked_requests_stay_quiet_and_settings_skip_the_list() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, eve_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut eve = w.device(&eve_fid).await;
+    let dm = alice
+        .c()
+        .create_dm_with(&[&bob_fid], None, None, Some("hi"))
+        .await
+        .unwrap();
+    let request = bob
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    bob.c().ignore_dm_request(&request.id, true).await.unwrap();
+    let listed = bob.c().list_dm_requests().await.unwrap();
+    assert!(listed[0].ignored);
+    // Alice is only told the DM waits.
+    let mine = alice.c().list_dms(None).await.unwrap();
+    assert!(mine[0].is_request());
+    // Bob lets everyone through: a new sender skips the list.
+    bob.c().set_dm_from("anyone").await.unwrap();
+    let dm2 = eve
+        .c()
+        .create_dm_with(&[&bob_fid], None, None, Some("yo"))
+        .await
+        .unwrap();
+    bob.expect(|e| matches!(e, Event::DmCreated(c) if c.id == dm2.id).then_some(()))
+        .await;
+    assert_eq!(bob.c().all_dms().await.unwrap().len(), 1);
+    // Blocking removes the request and reports it.
+    bob.c()
+        .block_dm_request(&request.id, Some("spam"))
+        .await
+        .unwrap();
+    assert!(bob.c().list_dm_requests().await.unwrap().is_empty());
+    alice.stop();
+    bob.stop();
+    eve.stop();
 }

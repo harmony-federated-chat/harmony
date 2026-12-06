@@ -128,6 +128,17 @@ impl<S: ClientStorage> ChatClient<S> {
         name: Option<&str>,
         persona: PersonaSigner<'_>,
     ) -> ChatResult<Channel> {
+        self.create_dm_with(recipients, name, Some(persona), None)
+            .await
+    }
+
+    /// `POST /dms` with a persona, without telling the recipients' providers.
+    pub(crate) async fn create_dm_raw_as(
+        &self,
+        recipients: &[&str],
+        name: Option<&str>,
+        persona: PersonaSigner<'_>,
+    ) -> ChatResult<Channel> {
         let id = new_dm_id();
         let cert = persona(&format!("dm:{id}")).map_err(super::error::ChatError::protocol)?;
         let mut body = json!({ "recipients": recipients, "id": id, "persona": cert });

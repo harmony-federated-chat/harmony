@@ -20,7 +20,16 @@ use chat_support::{User, World, code};
 use harmony_server::chat::ulid;
 use serde_json::{Value, json};
 
+/// A DM that `b` accepted: receipts only apply once nobody is a pending request (§3.3.1).
 async fn dm(w: &World, a: &User, b: &User) -> String {
+    let cid = request(w, a, b).await;
+    let (status, body) = w.post(b, &format!("/dms/{cid}/accept"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cid
+}
+
+/// A DM that is still a message request.
+async fn request(w: &World, a: &User, b: &User) -> String {
     let (status, body) = w.post(a, "/dms", json!({ "recipients": [b.fid] })).await;
     assert!(status.is_success(), "{body}");
     body["id"].as_str().unwrap().to_owned()
@@ -324,4 +333,40 @@ async fn positions_are_paged_and_newest_first() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn nothing_is_published_or_returned_while_the_dm_is_a_request() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = request(&w, &alice, &bob).await;
+    // The creator marks things read: stored, but nothing goes to the recipient, and no positions
+    // are returned.
+    let m1 = ulid();
+    read(&w, &alice, &cid, &m1).await;
+    assert!(w.events.for_actor(&bob.fid, "read.update").is_empty());
+    assert!(positions(&w, &alice, &cid).await.is_empty());
+    // The recipient cannot read or list yet.
+    let (status, _) = w
+        .put(
+            &bob,
+            &format!("/channels/{cid}/read"),
+            json!({ "message_id": ulid() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = w
+        .get(&bob, &format!("/channels/{cid}/read-positions"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // After accept, positions are shared in both directions.
+    let (status, _) = w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let m2 = ulid();
+    read(&w, &bob, &cid, &m2).await;
+    let got = w.events.for_actor(&alice.fid, "read.update");
+    assert_eq!(got.len(), 1, "published after accept");
+    assert_eq!(got[0].data["last_read_id"], m2);
+    let items = positions(&w, &alice, &cid).await;
+    assert_eq!(items.iter().filter(|i| i["fid"] == bob.fid).count(), 1);
 }

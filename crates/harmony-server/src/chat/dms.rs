@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, put},
+    routing::{get, patch, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::{
     access,
     auth::{Caller, ChatJson},
+    dm_requests,
     error::{ChatError, ChatResult},
     ids::{lease_id, now_ms, ulid},
     model::{CHANNEL_COLS, ChannelRow},
@@ -32,6 +33,7 @@ pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/dms", get(list).post(create))
         .route("/dms/{cid}", patch(update))
+        .route("/dms/{cid}/accept", post(accept))
         .route("/dms/{cid}/recipients/{fid}", put(add).delete(remove))
         .route(
             "/dms/{cid}/recipients/@me/persona",
@@ -49,9 +51,20 @@ struct CreateBody {
     persona: Option<harmony_core::persona::PersonaCert>,
 }
 
-async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, Vec<String>)> {
-    let recipients = access::dm_recipients(state.pool(), &channel.id).await?;
-    let mut json = channel.json(state.host(), Some(&recipients));
+/// The Channel of a DM as `viewer` sees it, and its accepted participants (the ones that get
+/// events). `recipients` lists everyone, those who have not accepted yet (`pending_recipients`)
+/// included; `request` says whether the viewer is one of them (spec §3.3.1).
+async fn dm_json(
+    state: &ChatState,
+    channel: &ChannelRow,
+    viewer: &str,
+) -> ChatResult<(Value, Vec<String>)> {
+    let all = access::dm_all_recipients(state.pool(), &channel.id).await?;
+    let pending = access::dm_pending(state.pool(), &channel.id).await?;
+    let accepted = access::dm_recipients(state.pool(), &channel.id).await?;
+    let mut json = channel.json(state.host(), Some(&all));
+    json["request"] = json!(pending.iter().any(|f| f == viewer));
+    json["pending_recipients"] = json!(pending);
     // The personas the participants present here (spec §2.11.5); expired ones are left out.
     let personas: Vec<(String, sqlx::types::Json<Value>)> = sqlx::query_as(
         "SELECT fid, persona FROM chat_dm_recipients \
@@ -67,7 +80,7 @@ async fn dm_json(state: &ChatState, channel: &ChannelRow) -> ChatResult<(Value, 
     if !shown.is_empty() {
         json["personas"] = Value::Object(shown);
     }
-    Ok((json, recipients))
+    Ok((json, accepted))
 }
 
 /// Asks the creating device to make the MLS group of a DM (spec §4.3.5).
@@ -180,8 +193,11 @@ async fn create(
         let channel = access::channel(state.pool(), &existing.ok_or_else(ChatError::not_found)?)
             .await?
             .ok_or_else(ChatError::not_found)?;
-        return Ok((StatusCode::OK, Json(dm_json(&state, &channel).await?.0)));
+        // Starting a DM with someone who asked you first is accepting their request.
+        let json = accept_for(&state, &channel, &caller.fid).await?;
+        return Ok((StatusCode::OK, Json(json)));
     }
+    // Only the creator has accepted: everyone else is a request (spec §3.3.1) until they say so.
     for fid in others.iter().chain(std::iter::once(&caller.fid)) {
         // The creator's persona is there from the first moment the others see the DM.
         let persona = (fid == &caller.fid)
@@ -192,19 +208,24 @@ async fn create(
             })
             .flatten();
         sqlx::query(
-            "INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3)",
+            "INSERT INTO chat_dm_recipients (channel_id, fid, accepted, persona) VALUES ($1, $2, $3, $4)",
         )
         .bind(&id)
         .bind(fid)
+        .bind(*fid == caller.fid)
         .bind(persona)
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
+    // Writing first is consent to hear back (spec §3.3.1).
+    for fid in &others {
+        dm_requests::record_consent(&state, &caller.fid, fid, "wrote_first").await?;
+    }
     let channel = access::channel(state.pool(), &id)
         .await?
         .ok_or_else(ChatError::not_found)?;
-    let (json, recipients) = dm_json(&state, &channel).await?;
+    let (json, recipients) = dm_json(&state, &channel, &caller.fid).await?;
     state.publish(&recipients, "dm.create", json.clone()).await;
     request_dm_group(&state, &id, &caller).await?;
     Ok((StatusCode::CREATED, Json(json)))
@@ -236,8 +257,9 @@ async fn list(
         let Some(channel) = access::channel(state.pool(), &id).await? else {
             continue;
         };
-        let (json, recipients) = dm_json(&state, &channel).await?;
-        if with.as_ref().is_none_or(|w| recipients.contains(w)) {
+        let (json, _) = dm_json(&state, &channel, &caller.fid).await?;
+        let everyone = access::dm_all_recipients(state.pool(), &id).await?;
+        if with.as_ref().is_none_or(|w| everyone.contains(w)) {
             items.push(json);
         }
     }
@@ -301,7 +323,7 @@ async fn update(
     let channel = access::channel(state.pool(), &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
-    let (json, recipients) = dm_json(&state, &channel).await?;
+    let (json, recipients) = dm_json(&state, &channel, &caller.fid).await?;
     state.publish(&recipients, "dm.update", json.clone()).await;
     Ok(Json(json))
 }
@@ -313,30 +335,26 @@ async fn add(
 ) -> ChatResult<Json<Value>> {
     let channel = group_dm(&state, &caller, &cid).await?;
     let fid = util::fid("fid", &fid)?;
-    let recipients = access::dm_recipients(state.pool(), &cid).await?;
+    let recipients = access::dm_all_recipients(state.pool(), &cid).await?;
     if !recipients.contains(&fid) {
         if recipients.len() >= MAX_GROUP_DM {
             return Err(ChatError::limit("group DM participants"));
         }
-        sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
-            .bind(&cid)
-            .bind(&fid)
-            .execute(state.pool())
-            .await?;
-        let (json, all) = dm_json(&state, &channel).await?;
-        state
-            .publish(std::slice::from_ref(&fid), "dm.create", json.clone())
-            .await;
-        let others: Vec<String> = all.into_iter().filter(|f| f != &fid).collect();
-        state.publish(&others, "dm.update", json).await;
-        if let Some(group) = &channel.group_id {
-            scope::reconcile_group(&state, group).await?;
-        }
+        // Adding someone is a request for them (spec §3.3.1): they join the group on accept.
+        sqlx::query(
+            "INSERT INTO chat_dm_recipients (channel_id, fid, accepted) VALUES ($1, $2, false)",
+        )
+        .bind(&cid)
+        .bind(&fid)
+        .execute(state.pool())
+        .await?;
+        let (json, accepted) = dm_json(&state, &channel, &caller.fid).await?;
+        state.publish(&accepted, "dm.update", json).await;
     }
     let channel = access::channel(state.pool(), &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
-    Ok(Json(dm_json(&state, &channel).await?.0))
+    Ok(Json(dm_json(&state, &channel, &caller.fid).await?.0))
 }
 
 async fn remove(
@@ -356,7 +374,8 @@ async fn remove(
     if !is_self && owner.as_deref() != Some(caller.fid.as_str()) {
         return Err(ChatError::missing_permission("GROUP_DM_OWNER"));
     }
-    if !access.recipients.contains(&fid) {
+    let pending = access::dm_pending(state.pool(), &cid).await?;
+    if !access.recipients.contains(&fid) && !pending.contains(&fid) {
         return Err(ChatError::not_found());
     }
     sqlx::query("DELETE FROM chat_dm_recipients WHERE channel_id = $1 AND fid = $2")
@@ -364,7 +383,7 @@ async fn remove(
         .bind(&fid)
         .execute(state.pool())
         .await?;
-    let remaining = access::dm_recipients(state.pool(), &cid).await?;
+    let remaining = access::dm_all_recipients(state.pool(), &cid).await?;
     state
         .publish(
             std::slice::from_ref(&fid),
@@ -380,9 +399,10 @@ async fn remove(
         return Ok(StatusCode::NO_CONTENT);
     }
     if owner.as_deref() == Some(fid.as_str()) {
+        let accepted = access::dm_recipients(state.pool(), &cid).await?;
         sqlx::query("UPDATE chat_channels SET owner = $2 WHERE id = $1")
             .bind(&cid)
-            .bind(&remaining[0])
+            .bind(accepted.first().unwrap_or(&remaining[0]))
             .execute(state.pool())
             .await?;
     }
@@ -392,12 +412,57 @@ async fn remove(
     .bind(&cid)
     .fetch_one(state.pool())
     .await?;
-    let (json, all) = dm_json(&state, &channel).await?;
+    let (json, all) = dm_json(&state, &channel, &caller.fid).await?;
     state.publish(&all, "dm.update", json).await;
     if let Some(group) = &channel.group_id {
         scope::reconcile_group(&state, group).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /dms/{cid}/accept`: the caller, a participant who has not accepted yet, accepts the
+/// request. Their devices are added to the DM's MLS group from now on (spec §3.3.1).
+async fn accept(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+) -> ChatResult<Json<Value>> {
+    let channel = access::channel(state.pool(), &cid)
+        .await?
+        .filter(ChannelRow::is_dm)
+        .ok_or_else(ChatError::not_found)?;
+    Ok(Json(accept_for(&state, &channel, &caller.fid).await?))
+}
+
+/// Marks `fid` as having accepted `channel` and tells everyone. Idempotent.
+async fn accept_for(state: &ChatState, channel: &ChannelRow, fid: &str) -> ChatResult<Value> {
+    let is_participant = access::dm_all_recipients(state.pool(), &channel.id)
+        .await?
+        .iter()
+        .any(|f| f == fid);
+    if !is_participant {
+        return Err(ChatError::not_found());
+    }
+    let changed = sqlx::query(
+        "UPDATE chat_dm_recipients SET accepted = true WHERE channel_id = $1 AND fid = $2 AND NOT accepted",
+    )
+    .bind(&channel.id)
+    .bind(fid)
+    .execute(state.pool())
+    .await?
+    .rows_affected();
+    let (json, accepted) = dm_json(state, channel, fid).await?;
+    if changed > 0 {
+        state
+            .publish(&[fid.to_owned()], "dm.create", json.clone())
+            .await;
+        let others: Vec<String> = accepted.into_iter().filter(|f| f != fid).collect();
+        state.publish(&others, "dm.update", json.clone()).await;
+        if let Some(group) = &channel.group_id {
+            scope::reconcile_group(state, group).await?;
+        }
+    }
+    Ok(json)
 }
 
 /// `PUT /dms/{cid}/recipients/@me/persona` (spec §2.11.5, §5.6): present a persona in this DM
@@ -447,7 +512,7 @@ async fn store_persona(
         .bind(persona)
         .execute(state.pool())
         .await?;
-    let (json, recipients) = dm_json(state, channel).await?;
+    let (json, recipients) = dm_json(state, channel, fid).await?;
     state.publish(&recipients, "dm.update", json.clone()).await;
     Ok(Json(json))
 }

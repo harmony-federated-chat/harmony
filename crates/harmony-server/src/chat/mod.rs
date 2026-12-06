@@ -32,6 +32,7 @@ mod channels;
 mod communities;
 pub mod creation;
 mod degraded;
+mod dm_requests;
 mod dms;
 pub mod envelope;
 mod error;
@@ -125,6 +126,15 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("PATCH", "/dms/{cid}"),
     ("PUT", "/dms/{cid}/recipients/{fid}"),
     ("DELETE", "/dms/{cid}/recipients/{fid}"),
+    ("POST", "/dms/{cid}/accept"),
+    ("PUT", "/me/request-key"),
+    ("GET", "/actors/{fid}/request-key"),
+    ("GET", "/me/dm-settings"),
+    ("PUT", "/me/dm-settings"),
+    ("PUT", "/me/dm-settings/communities/{id}"),
+    ("PATCH", "/inbox/{id}"),
+    ("POST", "/inbox/{id}/accept"),
+    ("POST", "/inbox/{id}/report"),
     ("GET", "/me/blocks"),
     ("PUT", "/me/blocks/{fid}"),
     ("DELETE", "/me/blocks/{fid}"),
@@ -219,6 +229,7 @@ fn routes() -> Router<ChatState> {
         .merge(members::routes())
         .merge(invites::routes())
         .merge(dms::routes())
+        .merge(dm_requests::routes())
         .merge(profile::routes())
         .merge(messages::routes())
         .merge(attachments::routes())

@@ -38,6 +38,7 @@ pub enum ChatCode {
     Unavailable,
     CommunityCreationRestricted,
     ContinuityRestricted,
+    DmRequestPending,
     SlowMode,
     MemberTimedOut,
     AutomodBlocked,
@@ -71,6 +72,7 @@ impl ChatCode {
             Self::Unavailable => "UNAVAILABLE",
             Self::CommunityCreationRestricted => "COMMUNITY_CREATION_RESTRICTED",
             Self::ContinuityRestricted => "CONTINUITY_RESTRICTED",
+            Self::DmRequestPending => "DM_REQUEST_PENDING",
             Self::SlowMode => "SLOWMODE",
             Self::MemberTimedOut => "MEMBER_TIMED_OUT",
             Self::AutomodBlocked => "AUTOMOD_BLOCKED",
@@ -97,7 +99,8 @@ impl ChatCode {
             | Self::GroupPending
             | Self::CommitConflict
             | Self::NotEntitled
-            | Self::AlreadyExists => StatusCode::CONFLICT,
+            | Self::AlreadyExists
+            | Self::DmRequestPending => StatusCode::CONFLICT,
             Self::InviteInvalid => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CertUnverifiable => StatusCode::UNPROCESSABLE_ENTITY,

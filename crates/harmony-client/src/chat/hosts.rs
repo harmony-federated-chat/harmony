@@ -102,15 +102,17 @@ pub(crate) struct Registry<S: ClientStorage> {
     server_urls: StdMutex<HashMap<String, String>>,
     /// Where service discovery found the chat provider of a domain. Wins over `server_urls`.
     chat_urls: StdMutex<HashMap<String, String>>,
-    engine: Arc<Mutex<E2eeEngine<S>>>,
-    me: DeviceRef,
-    resolver: Arc<dyn CertResolver + Send + Sync>,
+    pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
+    pub(crate) me: DeviceRef,
+    pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     events: mpsc::UnboundedSender<Event>,
     http: reqwest::Client,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<HashMap<String, String>>,
     connecting: Mutex<()>,
     pub(crate) inbox_lock: Mutex<()>,
+    /// Requests already announced with [`Event::DmRequest`] (spec §3.3.1).
+    pub(crate) requests_seen: StdMutex<std::collections::HashSet<String>>,
 }
 
 impl<S: ClientStorage> Registry<S> {
@@ -139,6 +141,7 @@ impl<S: ClientStorage> Registry<S> {
             routes: StdMutex::default(),
             connecting: Mutex::new(()),
             inbox_lock: Mutex::new(()),
+            requests_seen: StdMutex::default(),
         })
     }
 

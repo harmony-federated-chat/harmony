@@ -4,8 +4,6 @@
 //! Provider-side data of an actor: profile, space list, blocks, public images and inbox
 //! (spec §5.2, §5.6, §5.12, §5.13).
 
-use std::time::Duration;
-
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -498,6 +496,12 @@ async fn block(
         .bind(&fid)
         .execute(state.pool())
         .await?;
+    // A block removes the blocked actor's pending items (spec §3.3.1).
+    sqlx::query("DELETE FROM chat_inbox WHERE fid = $1 AND from_fid = $2")
+        .bind(&caller.fid)
+        .bind(&fid)
+        .execute(state.pool())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -640,71 +644,30 @@ async fn image(State(state): State<ChatState>, Path(id): Path<String>) -> ChatRe
         .map_err(|_| ChatError::new(ChatCode::Internal, "response error"))
 }
 
-#[derive(Deserialize)]
-struct InboxBody {
-    kind: String,
-    host: String,
-    channel_id: String,
-}
-
 async fn post_inbox(
     State(state): State<ChatState>,
     caller: Caller,
     Path(fid): Path<String>,
-    ChatJson(body): ChatJson<InboxBody>,
+    ChatJson(body): ChatJson<super::dm_requests::InboxBody>,
 ) -> ChatResult<StatusCode> {
     let recipient = util::fid("fid", &fid)?;
     if !is_local(&state, &recipient) {
         return Err(ChatError::not_found());
     }
-    if body.kind != "dm" || !super::ids::is_ulid(&body.channel_id) || body.host.is_empty() {
-        return Err(ChatError::validation(
-            "kind",
-            "must be a dm item with host and channel_id",
-        ));
-    }
-    state.limiter().check(
-        &format!("inbox:{}:{recipient}", caller.fid),
-        20,
-        Duration::from_secs(3600),
-    )?;
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM chat_blocks WHERE fid = $1 AND blocked = $2)",
-    )
-    .bind(&recipient)
-    .bind(&caller.fid)
-    .fetch_one(state.pool())
-    .await?;
-    if blocked {
-        // Dropped silently: the sender must not learn about the block.
-        return Ok(StatusCode::ACCEPTED);
-    }
-    let id = ulid();
-    let now = now_ms();
-    sqlx::query(
-        "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&id)
-    .bind(&recipient)
-    .bind(&caller.fid)
-    .bind(&body.kind)
-    .bind(&body.host)
-    .bind(&body.channel_id)
-    .bind(now)
-    .execute(state.pool())
-    .await?;
-    state
-        .publish(
-            &[recipient],
-            "inbox.item",
-            json!({
-                "id": id, "from": caller.fid, "kind": body.kind, "host": body.host,
-                "channel_id": body.channel_id, "created_at": now,
-            }),
-        )
-        .await;
-    Ok(StatusCode::ACCEPTED)
+    super::dm_requests::deliver(&state, &caller, &recipient, body).await
+}
+
+#[derive(sqlx::FromRow)]
+struct InboxRow {
+    id: String,
+    from_fid: String,
+    kind: String,
+    host: String,
+    channel_id: String,
+    channel_type: String,
+    created_at: i64,
+    ignored: bool,
+    request: Option<Value>,
 }
 
 async fn inbox(
@@ -715,9 +678,9 @@ async fn inbox(
     caller.own()?;
     let limit = page.limit(50, 100)?;
     let after = page.after.clone().unwrap_or_default();
-    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT id, from_fid, kind, host, channel_id, created_at FROM chat_inbox \
-         WHERE fid = $1 AND id > $2 ORDER BY id LIMIT $3",
+    let rows: Vec<InboxRow> = sqlx::query_as(
+        "SELECT id, from_fid, kind, host, channel_id, channel_type, created_at, ignored, request \
+         FROM chat_inbox WHERE fid = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(&caller.fid)
     .bind(&after)
@@ -725,13 +688,24 @@ async fn inbox(
     .fetch_all(state.pool())
     .await?;
     let more = i64::try_from(rows.len()).unwrap_or(0) > limit;
-    let items: Vec<Value> = rows
-        .iter()
-        .take(usize::try_from(limit).unwrap_or(50))
-        .map(|(id, from, kind, host, channel_id, at)| {
-            json!({ "id": id, "from": from, "kind": kind, "host": host, "channel_id": channel_id, "created_at": at })
-        })
-        .collect();
+    let mut items: Vec<Value> = Vec::new();
+    for r in rows.iter().take(usize::try_from(limit).unwrap_or(50)) {
+        items.push(
+            super::dm_requests::item_json(
+                &state,
+                &r.id,
+                &r.from_fid,
+                &r.kind,
+                &r.host,
+                &r.channel_id,
+                &r.channel_type,
+                r.created_at,
+                r.ignored,
+                r.request.as_ref(),
+            )
+            .await?,
+        );
+    }
     let next = if more {
         items.last().map(|i| i["id"].clone())
     } else {

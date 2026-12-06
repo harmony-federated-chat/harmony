@@ -78,7 +78,7 @@ pub(crate) async fn all_read_states(state: &ChatState, fid: &str) -> ChatResult<
         }
     }
     let dms: Vec<String> = sqlx::query_scalar(
-        "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 ORDER BY channel_id",
+        "SELECT channel_id FROM chat_dm_recipients WHERE fid = $1 AND accepted ORDER BY channel_id",
     )
     .bind(fid)
     .fetch_all(state.pool())

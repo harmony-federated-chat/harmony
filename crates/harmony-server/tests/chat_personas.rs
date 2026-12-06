@@ -236,6 +236,16 @@ async fn a_foreign_participant_presents_a_persona_in_a_dm() {
     assert_eq!(status, StatusCode::CREATED, "{dm}");
     let cid = dm["id"].as_str().unwrap().to_owned();
     let token = fsat(&b, &alice).await;
+    // Alice takes part once she accepts the request (spec §3.3.1).
+    let (status, body) = b
+        .call(
+            "POST",
+            &format!("{CHAT}/dms/{cid}/accept"),
+            Some(&token),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let path = format!("{CHAT}/dms/{cid}/recipients/@me/persona");
     let scope = format!("dm:{cid}");
     assert!(dm["personas"].is_null() || dm["personas"].as_object().unwrap().is_empty());

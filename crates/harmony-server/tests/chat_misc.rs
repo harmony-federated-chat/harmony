@@ -102,6 +102,11 @@ async fn dms_group_dms_and_blocks() {
         (Some("group_dm"), Some(alice.fid.as_str()))
     );
     let gid = group["id"].as_str().unwrap();
+    // Nobody but the creator is in the group until they accept (spec §3.3.1).
+    for u in [&bob, &carol] {
+        let (status, _) = w.post(u, &format!("/dms/{gid}/accept"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
     let (status, _) = w
         .patch(&bob, &format!("/dms/{gid}"), json!({ "name": "Mine" }))
         .await;

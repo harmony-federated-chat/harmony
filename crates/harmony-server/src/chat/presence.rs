@@ -212,7 +212,7 @@ impl ChatState {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT r2.fid FROM chat_dm_recipients r1 \
              JOIN chat_dm_recipients r2 ON r1.channel_id = r2.channel_id AND r2.fid <> r1.fid \
-             WHERE r1.fid = $1",
+             WHERE r1.fid = $1 AND r1.accepted AND r2.accepted",
         )
         .bind(fid)
         .fetch_all(self.pool())
