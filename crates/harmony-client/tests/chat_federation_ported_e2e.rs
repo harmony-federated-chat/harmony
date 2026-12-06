@@ -217,18 +217,18 @@ async fn an_actor_of_a_ported_server_joins_chats_and_finds_the_community_again()
 
     // Alice's app restarts: the home server remembers the foreign community; the client
     // reconnects to its ported host and carries on.
-    let (alice2, mut alice2_ev) = start(A, &alice, &urls, &directory).await;
-    let spaces = alice2.list_spaces().await.unwrap();
+    let (reborn, mut reborn_ev) = start(A, &alice, &urls, &directory).await;
+    let spaces = reborn.list_spaces().await.unwrap();
     let space = spaces
         .iter()
         .find(|s| s.kind == "community" && s.id == view.community.id)
         .expect("the foreign community is remembered");
     assert_eq!(space.host, B);
-    alice2.connect_host(&space.host).await.unwrap();
+    reborn.connect_host(&space.host).await.unwrap();
     // The host's ready payload tells the client which objects live there.
     let again = tokio::time::timeout(WAIT, async {
         loop {
-            match alice2.get_community(&space.id).await {
+            match reborn.get_community(&space.id).await {
                 Ok(view) => return view,
                 Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
             }
@@ -240,8 +240,8 @@ async fn an_actor_of_a_ported_server_joins_chats_and_finds_the_community_again()
     // (A fresh in-memory key store has no MLS state, so no sending here; the point is that the
     // ported host is found and routed again.)
     assert_eq!(again.community.id, view.community.id);
-    let _ = &mut alice2_ev;
-    alice2.close();
+    let _ = &mut reborn_ev;
+    reborn.close();
     bob_c.close();
 }
 
