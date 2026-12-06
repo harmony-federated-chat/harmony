@@ -165,7 +165,10 @@ impl ChatState {
             }
         };
         match plan {
-            Plan::Now => self.deliver_focused(channel, &community, fid, &data).await?,
+            Plan::Now => {
+                self.deliver_focused(channel, &community, fid, &data)
+                    .await?
+            }
             Plan::Merged => {}
             Plan::After(wait) => {
                 let (state, channel, fid) = (self.clone(), channel.clone(), fid.to_owned());
@@ -300,7 +303,10 @@ async fn set_dm(
         return Err(ChatError::not_found());
     }
     let Some(send) = body.send else {
-        return Err(ChatError::validation("send", "required (true, false or null)"));
+        return Err(ChatError::validation(
+            "send",
+            "required (true, false or null)",
+        ));
     };
     let before = effective(state.pool(), &caller.fid, &cid).await?;
     match send {
@@ -372,7 +378,10 @@ async fn positions(
     .fetch_all(state.pool())
     .await?;
     let more = rows.len() as i64 > limit;
-    let page: Vec<_> = rows.into_iter().take(usize::try_from(limit).unwrap_or(1)).collect();
+    let page: Vec<_> = rows
+        .into_iter()
+        .take(usize::try_from(limit).unwrap_or(1))
+        .collect();
     let next = if more {
         page.last()
             .map(|(fid, _, at)| format!("{}:{fid}", at.unwrap_or(0)))

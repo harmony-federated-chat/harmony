@@ -369,7 +369,14 @@ mod tests {
             "read.update",
             &json!({ "channel_id": "c", "fid": "a@x.org", "last_read_id": null, "read_at": null }),
         );
-        assert!(matches!(e, Some(Event::ReadReceipt { last_read_id: None, read_at: None, .. })));
+        assert!(matches!(
+            e,
+            Some(Event::ReadReceipt {
+                last_read_id: None,
+                read_at: None,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -16,25 +16,25 @@ use harmony_server::chat::ulid;
 use serde_json::{Value, json};
 
 async fn dm(w: &World, a: &User, b: &User) -> String {
-    let (status, body) = w
-        .post(a, "/dms", json!({ "recipients": [b.fid] }))
-        .await;
+    let (status, body) = w.post(a, "/dms", json!({ "recipients": [b.fid] })).await;
     assert!(status.is_success(), "{body}");
     body["id"].as_str().unwrap().to_owned()
 }
 
 async fn read(w: &World, u: &User, cid: &str, mid: &str) -> Value {
     let (status, body) = w
-        .put(u, &format!("/channels/{cid}/read"), json!({ "message_id": mid }))
+        .put(
+            u,
+            &format!("/channels/{cid}/read"),
+            json!({ "message_id": mid }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
 }
 
 async fn positions(w: &World, u: &User, cid: &str) -> Vec<Value> {
-    let (status, body) = w
-        .get(u, &format!("/channels/{cid}/read-positions"))
-        .await;
+    let (status, body) = w.get(u, &format!("/channels/{cid}/read-positions")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["items"].as_array().unwrap().clone()
 }
@@ -42,7 +42,12 @@ async fn positions(w: &World, u: &User, cid: &str) -> Vec<Value> {
 async fn focus(w: &World, u: &User, community: &str) {
     w.handle.subscribe(&u.fid, &u.session).await.unwrap();
     w.handle
-        .command(&u.fid, &u.session, "focus", &json!({ "community_id": community }))
+        .command(
+            &u.fid,
+            &u.session,
+            "focus",
+            &json!({ "community_id": community }),
+        )
         .await
         .unwrap();
 }
@@ -76,7 +81,9 @@ async fn a_dm_shares_read_positions_with_the_other_participants() {
     assert_eq!(w.events.for_actor(&alice.fid, "read.update").len(), 1);
     // A stranger cannot list positions.
     let eve = w.user();
-    let (status, body) = w.get(&eve, &format!("/channels/{cid}/read-positions")).await;
+    let (status, body) = w
+        .get(&eve, &format!("/channels/{cid}/read-positions"))
+        .await;
     assert!(!status.is_success(), "{body}");
 }
 
@@ -140,7 +147,11 @@ async fn a_per_dm_override_beats_the_setting() {
     let d2 = dm(&w, &bob, &carol).await;
     // Off for one DM only.
     let (status, prefs) = w
-        .put(&bob, &format!("/dms/{d1}/read-receipts"), json!({ "send": false }))
+        .put(
+            &bob,
+            &format!("/dms/{d1}/read-receipts"),
+            json!({ "send": false }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{prefs}");
     assert_eq!(prefs["overrides"][&d1], false);
@@ -152,25 +163,42 @@ async fn a_per_dm_override_beats_the_setting() {
     assert!(positions(&w, &alice, &d1).await.is_empty());
     assert_eq!(positions(&w, &carol, &d2).await.len(), 1);
     // On for one DM although the setting is off.
-    w.put(&bob, "/me/read-receipts", json!({ "send": false })).await;
-    w.put(&bob, &format!("/dms/{d2}/read-receipts"), json!({ "send": true }))
+    w.put(&bob, "/me/read-receipts", json!({ "send": false }))
         .await;
+    w.put(
+        &bob,
+        &format!("/dms/{d2}/read-receipts"),
+        json!({ "send": true }),
+    )
+    .await;
     assert_eq!(positions(&w, &carol, &d2).await.len(), 1);
     assert!(positions(&w, &alice, &d1).await.is_empty());
     // null removes the override: the setting (off) applies again.
     let (_, prefs) = w
-        .put(&bob, &format!("/dms/{d2}/read-receipts"), json!({ "send": null }))
+        .put(
+            &bob,
+            &format!("/dms/{d2}/read-receipts"),
+            json!({ "send": null }),
+        )
         .await;
     assert!(prefs["overrides"].get(&d2).is_none());
     assert!(positions(&w, &carol, &d2).await.is_empty());
     // Not a participant, and not a DM.
     let eve = w.user();
     let (status, _) = w
-        .put(&eve, &format!("/dms/{d1}/read-receipts"), json!({ "send": false }))
+        .put(
+            &eve,
+            &format!("/dms/{d1}/read-receipts"),
+            json!({ "send": false }),
+        )
         .await;
     assert!(!status.is_success());
     let (status, body) = w
-        .put(&bob, &format!("/dms/{}/read-receipts", ulid()), json!({ "send": false }))
+        .put(
+            &bob,
+            &format!("/dms/{}/read-receipts", ulid()),
+            json!({ "send": false }),
+        )
         .await;
     assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
 }
@@ -186,7 +214,10 @@ async fn community_receipts_go_only_to_focusing_devices_and_are_coalesced() {
     w.join(&alice, &id, &carol).await;
     // Alice focuses the community; Carol is connected but focuses nothing.
     focus(&w, &alice, &id).await;
-    w.handle.subscribe(&carol.fid, &carol.session).await.unwrap();
+    w.handle
+        .subscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
     focus(&w, &bob, &id).await;
     w.events.clear();
 
@@ -214,7 +245,8 @@ async fn community_receipts_go_only_to_focusing_devices_and_are_coalesced() {
     assert_eq!(items[0]["last_read_id"], m3);
     // Opting out stops it and retracts it for focusing devices.
     w.events.clear();
-    w.put(&bob, "/me/read-receipts", json!({ "send": false })).await;
+    w.put(&bob, "/me/read-receipts", json!({ "send": false }))
+        .await;
     let got = w.events.for_actor(&alice.fid, "read.update");
     assert_eq!(got.len(), 1, "retractions are not delayed");
     assert!(got.last().unwrap().data["last_read_id"].is_null());
@@ -237,13 +269,22 @@ async fn positions_are_paged_and_newest_first() {
         readers.push(u.fid.clone());
     }
     let (_, page) = w
-        .get(&alice, &format!("/channels/{general}/read-positions?limit=2"))
+        .get(
+            &alice,
+            &format!("/channels/{general}/read-positions?limit=2"),
+        )
         .await;
     assert_eq!(page["items"].as_array().unwrap().len(), 2);
     assert_eq!(page["items"][0]["fid"], readers[4]);
     let mut seen: Vec<String> = Vec::new();
     let mut next = page["next"].as_str().map(str::to_owned);
-    seen.extend(page["items"].as_array().unwrap().iter().map(|i| i["fid"].as_str().unwrap().to_owned()));
+    seen.extend(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["fid"].as_str().unwrap().to_owned()),
+    );
     while let Some(cursor) = next {
         let (_, page) = w
             .get(
@@ -251,19 +292,31 @@ async fn positions_are_paged_and_newest_first() {
                 &format!("/channels/{general}/read-positions?limit=2&after={cursor}"),
             )
             .await;
-        seen.extend(page["items"].as_array().unwrap().iter().map(|i| i["fid"].as_str().unwrap().to_owned()));
+        seen.extend(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["fid"].as_str().unwrap().to_owned()),
+        );
         next = page["next"].as_str().map(str::to_owned);
     }
     readers.reverse();
     assert_eq!(seen, readers);
     // Over the cap is clamped, junk is refused.
     let (status, page) = w
-        .get(&alice, &format!("/channels/{general}/read-positions?limit=100000"))
+        .get(
+            &alice,
+            &format!("/channels/{general}/read-positions?limit=100000"),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["items"].as_array().unwrap().len(), 5);
     let (status, _) = w
-        .get(&alice, &format!("/channels/{general}/read-positions?after=junk"))
+        .get(
+            &alice,
+            &format!("/channels/{general}/read-positions?after=junk"),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

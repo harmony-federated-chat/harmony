@@ -27,7 +27,8 @@ use super::inner::{ClientStorage, Inner, chat_namespace};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
-    NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState, Role, ServerInfo, Space,
+    NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
+    Role, ServerInfo, Space,
 };
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 
