@@ -44,6 +44,19 @@ pub enum PersonaRejected {
 const LOOKUP_WAIT: Duration = Duration::from_secs(4);
 
 impl<S: ClientStorage> ChatClient<S> {
+    /// The bytes of a public image kept by the provider of `fid` (its avatar, banner or a
+    /// persona's), which may be another server.
+    ///
+    /// # Errors
+    ///
+    /// If the provider cannot be reached or has no such image.
+    pub async fn download_actor_image(&self, fid: &str, id: &str) -> ChatResult<Vec<u8>> {
+        self.provider_api(fid)
+            .await?
+            .get_bytes(&format!("/images/{id}"))
+            .await
+    }
+
     /// Sets this actor's bio (plain text, at most 256 characters), or clears it (`None`).
     ///
     /// # Errors
