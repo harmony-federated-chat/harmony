@@ -88,7 +88,55 @@ impl FederatedCerts {
     }
 }
 
+impl FederatedCerts {
+    /// The key of a foreign certificate this server holds a copy of and that was valid when
+    /// saved: the cache, else the copy stored when its session started (core §11.2.3). The home
+    /// server cannot be asked; the certificate must belong to `session`, be inside its validity
+    /// period now, verify against the home server certificate saved with it, and not be known
+    /// to be invalidated.
+    async fn degraded(
+        &self,
+        fid: &Fid,
+        session: &SessionId,
+        serial: &Serial,
+    ) -> Option<harmony_core::keys::VerifyingKey> {
+        if fid.domain().eq_ignore_ascii_case(&self.domain)
+            || self.resolver.is_marked_invalidated(fid, serial)
+        {
+            return None;
+        }
+        let (cert, home) = match self.resolver.known(fid, serial) {
+            Some(known) => known,
+            None => super::continuity::saved_cert(&self.pool, fid, serial).await?,
+        };
+        let now = now_secs();
+        (cert.session_id() == Some(session)
+            && cert.fid() == Some(fid)
+            && cert.verify(&home, now).is_ok()
+            && home.verify_self_signed(now).is_ok())
+        .then(|| cert.public_key().clone())
+    }
+}
+
 impl ChatCerts for FederatedCerts {
+    fn lookup_degraded<'a>(
+        &'a self,
+        fid: &'a str,
+        session_id: &'a str,
+        serial: &'a str,
+    ) -> BoxFuture<'a, Option<harmony_core::keys::VerifyingKey>> {
+        Box::pin(async move {
+            let (Ok(fid), Ok(session), Some(serial)) = (
+                fid.parse::<Fid>(),
+                session_id.parse::<SessionId>(),
+                Serial::from_decimal(serial),
+            ) else {
+                return None;
+            };
+            self.degraded(&fid, &session, &serial).await
+        })
+    }
+
     fn lookup<'a>(
         &'a self,
         fid: &'a str,

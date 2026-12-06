@@ -454,7 +454,7 @@ pub struct ServerCertificateChange {
 }
 
 /// The continuity profile of a session (core §10.7.10, §11.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ContinuityProfile {
     /// The restricted profile.
@@ -465,8 +465,41 @@ pub enum ContinuityProfile {
     Baseline,
 }
 
-/// "Continuity Mode Change" (core §10.7.10). Only the payload is defined here;
-/// the gateway does not emit it yet.
+impl ContinuityProfile {
+    /// The wire name (`restricted`, `availability`, `baseline`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Restricted => "restricted",
+            Self::Availability => "availability",
+            Self::Baseline => "baseline",
+        }
+    }
+
+    /// The profile named by `s`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "restricted" => Self::Restricted,
+            "availability" => Self::Availability,
+            "baseline" => Self::Baseline,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a session left continuity mode. §11.2.1 names `recovered` for the end of a baseline
+/// session; the payload table of §10.7.10 has no such member, so Harmony sends it as an
+/// optional extra `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeftReason {
+    /// The ID-Cert can be validated against the home server again.
+    Recovered,
+}
+
+/// "Continuity Mode Change" (core §10.7.10), sent by the server when a session enters, leaves or
+/// changes its continuity profile (§11.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum ContinuityModeChange {
@@ -476,7 +509,11 @@ pub enum ContinuityModeChange {
         profile: ContinuityProfile,
     },
     /// The session left continuity mode.
-    Left,
+    Left {
+        /// Why, if the server says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<LeftReason>,
+    },
 }
 
 /// A message sent by a client.

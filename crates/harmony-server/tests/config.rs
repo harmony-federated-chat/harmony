@@ -368,3 +368,33 @@ fn the_policy_decides_per_actor() {
     p.foreign = ForeignCreation::Everyone;
     assert!(p.permits(false, false, "c.example"));
 }
+
+#[test]
+fn continuity_defaults_follow_the_spec_and_can_be_tuned() {
+    let c = load(None, &[DB]).unwrap().federation.continuity;
+    assert_eq!(c.attempts, 3);
+    assert_eq!(c.attempt_gap.as_secs(), 60);
+    assert_eq!(c.probe_interval.as_secs(), 300);
+    let c = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_CONTINUITY_ATTEMPTS", "5"),
+            ("HARMONY_CONTINUITY_ATTEMPT_GAP_SECS", "0"),
+            ("HARMONY_CONTINUITY_PROBE_SECS", "30"),
+        ],
+    )
+    .unwrap()
+    .federation
+    .continuity;
+    assert_eq!(
+        (
+            c.attempts,
+            c.attempt_gap.as_secs(),
+            c.probe_interval.as_secs()
+        ),
+        (5, 0, 30)
+    );
+    let err = load(None, &[DB, ("HARMONY_CONTINUITY_ATTEMPTS", "0")]).unwrap_err();
+    assert!(err.contains("HARMONY_CONTINUITY_ATTEMPTS"), "{err}");
+}

@@ -141,6 +141,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   signing in to the gateway and chat like any device; Settings → Bots in the desktop.
 - Device authorization flow (core §6.10): a new device shows a code and QR code, a signed-in device
   approves it in Settings → Approve a sign-in; "Sign in with another device" on the sign-in screen.
+- Continuity (core §11): home-server outages put sessions in restricted, availability or baseline
+  mode with opcode 13 notices; degraded messages are marked and resolved automatically once the
+  home server returns; the desktop shows a calm status banner.
 - Migrations (core §12): redirects (307/308), re-signing with grants and limits, RawR resources,
   data export, import and account deletion, SDK `MigrationClient`; chat memberships move after a
   redirect and chat data is erased on deletion. Desktop: "Export my data" and "Delete my account"

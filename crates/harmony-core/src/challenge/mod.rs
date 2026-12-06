@@ -338,6 +338,29 @@ impl KeyTrialRequest {
         let signature = Signature::from_bytes(&self.signature)?;
         challenge.verify(&signature, actor_cert, now)
     }
+
+    /// Like [`KeyTrialRequest::verify`], but without judging the certificate's validity: the
+    /// request names `actor_cert` and the signature is by its key. For sessions of the
+    /// continuity profiles (core §11.2.1), where the foreign server holds a copy of the
+    /// certificate that it can no longer check with the home server, and which may have
+    /// expired. The caller establishes that the copy is genuine.
+    ///
+    /// # Errors
+    ///
+    /// [`ChallengeError::CertMismatch`], [`ChallengeError::Expired`] or [`ChallengeError::Key`].
+    pub fn verify_key_proof(
+        &self,
+        challenge: &ChallengeString,
+        actor_cert: &IdCert,
+        now: u64,
+    ) -> Result<(), ChallengeError> {
+        if actor_cert.fid() != Some(&self.federation_id) || *actor_cert.serial() != self.cert_serial
+        {
+            return Err(ChallengeError::CertMismatch);
+        }
+        let signature = Signature::from_bytes(&self.signature)?;
+        challenge.verify(&signature, actor_cert, now)
+    }
 }
 
 #[derive(Serialize, Deserialize)]

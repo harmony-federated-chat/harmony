@@ -19,16 +19,17 @@ use std::{
 
 use harmony_core::{
     certs::{IdCert, IdCsr, Serial},
+    continuity::Reachability,
     fid::Fid,
     keys::SigningKey,
-    message::{VerificationState, certificate_status},
+    message::{CacheValidity, VerificationState, certificate_status},
 };
 
 use super::{
     peers::{CertBundle, PeerError, Peers},
     policy::ServerPolicy,
 };
-use crate::identity::now_secs;
+use crate::{gateway::BoxFuture, identity::now_secs};
 
 /// How far back a status query looks, so the home server does not refuse it as
 /// "in the future" when its clock is a little behind ours.
@@ -75,11 +76,106 @@ struct Cache {
     revoked: HashMap<(String, String), u64>,
 }
 
+/// Which home servers answered lately (core §11.2.2).
+struct Reach {
+    attempts: u32,
+    gap: u64,
+    servers: Mutex<HashMap<String, Reachability>>,
+}
+
+impl Reach {
+    fn failed(&self, domain: &str) {
+        self.servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(domain.to_owned())
+            .or_insert_with(|| Reachability::new(self.attempts, self.gap))
+            .failed(now_secs());
+    }
+
+    fn reached(&self, domain: &str) {
+        if let Some(r) = self
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(domain)
+        {
+            r.reached();
+        }
+    }
+
+    fn unreachable(&self, domain: &str) -> bool {
+        self.servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(domain)
+            .is_some_and(Reachability::is_unreachable)
+    }
+}
+
+/// The peers, noting for every request whether the server answered.
+struct Tracked {
+    inner: Arc<dyn Peers>,
+    reach: Arc<Reach>,
+}
+
+impl Tracked {
+    fn note<T>(&self, domain: &str, result: &Result<T, PeerError>) {
+        match result {
+            Err(PeerError::Unreachable(_)) => self.reach.failed(domain),
+            _ => self.reach.reached(domain),
+        }
+    }
+}
+
+impl Peers for Tracked {
+    fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.server_cert(domain).await;
+            self.note(domain, &result);
+            result
+        })
+    }
+
+    fn actor_certs<'a>(
+        &'a self,
+        fid: &'a Fid,
+        at: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.actor_certs(fid, at).await;
+            self.note(fid.domain(), &result);
+            result
+        })
+    }
+
+    fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.redirect_of(fid).await;
+            self.note(fid.domain(), &result);
+            result
+        })
+    }
+}
+
+/// What a point-in-time request (§9.7.2) returned: the cache validity information with the
+/// certificates it was checked against.
+#[derive(Clone, Debug)]
+pub struct Evidence {
+    /// The information, its signature verified and its window covering the requested time.
+    pub cache: CacheValidity,
+    /// The actor's certificate.
+    pub cert: IdCert,
+    /// The home server certificate that signed `cache`.
+    pub home: IdCert,
+}
+
 /// Fetches, caches and judges other servers' ID-Certs.
 pub struct CertResolver {
     peers: RwLock<Arc<dyn Peers>>,
     policy: ServerPolicy,
     cache: Mutex<Cache>,
+    reach: RwLock<Arc<Reach>>,
 }
 
 impl std::fmt::Debug for CertResolver {
@@ -100,7 +196,91 @@ impl CertResolver {
             peers: RwLock::new(peers),
             policy,
             cache: Mutex::new(Cache::default()),
+            reach: RwLock::new(Arc::new(Reach {
+                attempts: harmony_core::continuity::UNREACHABLE_ATTEMPTS,
+                gap: harmony_core::continuity::ATTEMPT_GAP_SECS,
+                servers: Mutex::default(),
+            })),
         }
+    }
+
+    /// Sets when a home server counts as unreachable: after `attempts` failed requests at least
+    /// `gap_secs` apart (core §11.2.2). Forgets earlier attempts.
+    pub fn set_unreachable_rule(&self, attempts: u32, gap_secs: u64) {
+        *self.reach.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Reach {
+            attempts,
+            gap: gap_secs,
+            servers: Mutex::default(),
+        });
+    }
+
+    fn reach(&self) -> Arc<Reach> {
+        Arc::clone(&self.reach.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether the home server of `domain` is deemed unreachable (core §11.2.2).
+    #[must_use]
+    pub fn home_unreachable(&self, domain: &str) -> bool {
+        self.reach().unreachable(domain)
+    }
+
+    /// Makes one attempt to reach the home server of `domain` (its certificate, ignoring the
+    /// cache), so that the failed or successful attempt counts. Returns whether it answered.
+    pub async fn probe(&self, domain: &str) -> bool {
+        if !self.policy.permits(domain) {
+            return false;
+        }
+        !matches!(
+            self.peers().server_cert(domain).await,
+            Err(PeerError::Unreachable(_))
+        )
+    }
+
+    /// The certificate and its home server certificate as the cache has them, whatever their
+    /// state, without asking anyone.
+    #[must_use]
+    pub fn known(&self, fid: &Fid, serial: &Serial) -> Option<(IdCert, IdCert)> {
+        self.cache()
+            .actors
+            .get(&key(fid, serial))
+            .map(|e| (e.bundle.cert.clone(), e.home.clone()))
+    }
+
+    /// The evidence a point-in-time request for `at` brings: the home server's cache validity
+    /// information for `serial`, valid only if its signature verifies and it covers `at`
+    /// (core §9.7.2). `Err(Unreachable)` if the home server cannot be asked.
+    ///
+    /// # Errors
+    ///
+    /// The peer error: unreachable, or an answer that is no evidence.
+    pub async fn evidence_at(
+        &self,
+        fid: &Fid,
+        serial: &Serial,
+        at: u64,
+    ) -> Result<Evidence, PeerError> {
+        if !self.policy.permits(fid.domain()) {
+            return Err(PeerError::Invalid("server not allowed".into()));
+        }
+        let now = now_secs();
+        let homes = self.home_certs(fid.domain(), now).await?;
+        let bundles = self.peers().actor_certs(fid, Some(at)).await?;
+        let bundle = bundles
+            .into_iter()
+            .find(|b| b.cert.serial() == serial && b.cert.fid() == Some(fid))
+            .ok_or(PeerError::NotFound)?;
+        if !bundle.cache.covers(at) {
+            return Err(PeerError::Invalid("window does not cover the time".into()));
+        }
+        let home = homes
+            .iter()
+            .find(|h| bundle.cache.verify(&bundle.cert, &h.cert).is_ok())
+            .ok_or_else(|| PeerError::Invalid("cacheSignature does not verify".into()))?;
+        Ok(Evidence {
+            cache: bundle.cache,
+            cert: bundle.cert,
+            home: home.cert.clone(),
+        })
     }
 
     /// Replaces the peers (tests wire in-process servers here).
@@ -109,7 +289,10 @@ impl CertResolver {
     }
 
     fn peers(&self) -> Arc<dyn Peers> {
-        Arc::clone(&self.peers.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::new(Tracked {
+            inner: Arc::clone(&self.peers.read().unwrap_or_else(PoisonError::into_inner)),
+            reach: self.reach(),
+        })
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {

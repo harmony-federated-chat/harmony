@@ -45,7 +45,7 @@ use crate::{
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     federation::CertStatus,
-    gateway::{AuthError, SessionAuthenticator, SessionKey},
+    gateway::{AuthError, SessionKey},
     identity::now_secs,
     idp::pocket_admin::{AdminError, PocketAdmin},
     migration::{ResignedMessage, StoredMessage},
@@ -114,6 +114,20 @@ fn parse_fid(field: &str, raw: &str) -> Result<Fid, ApiError> {
 /// The actor behind an HSAT or an FSAT: a migration call may come from an actor of another
 /// server (§6.8, and the baseline profile §11.2 for re-signing).
 async fn any_actor(state: &AppState, headers: &HeaderMap) -> Result<SessionKey, ApiError> {
+    actor(state, headers, false).await
+}
+
+/// The same for the old actor's re-signing grants, which the baseline profile allows (§11.2.1):
+/// a baseline token (BSAT) is accepted here and nowhere else in this module.
+async fn old_actor(state: &AppState, headers: &HeaderMap) -> Result<SessionKey, ApiError> {
+    actor(state, headers, true).await
+}
+
+async fn actor(
+    state: &AppState,
+    headers: &HeaderMap,
+    allow_baseline: bool,
+) -> Result<SessionKey, ApiError> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -121,8 +135,13 @@ async fn any_actor(state: &AppState, headers: &HeaderMap) -> Result<SessionKey, 
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| ApiError::new(ErrorCode::Unauthorized))?;
-    state
-        .tokens
+    let authenticator: &dyn crate::gateway::SessionAuthenticator =
+        if allow_baseline && token.starts_with(crate::federation::fsat::BSAT_PREFIX) {
+            state.federation.bsat.as_ref()
+        } else {
+            state.tokens.as_ref()
+        };
+    authenticator
         .authenticate(token)
         .await
         .map_err(|err| match err {
@@ -454,7 +473,7 @@ async fn grant_request(
     headers: HeaderMap,
     ApiJson(body): ApiJson<GrantRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let old = any_actor(&state, &headers).await?.fid;
+    let old = old_actor(&state, &headers).await?.fid;
     let new = parse_fid("new", &body.new)?;
     let keys = &body.allowed_resigning_keys;
     if keys.is_empty() || keys.len() > MAX_ALLOWED_KEYS {
@@ -509,7 +528,7 @@ async fn grant_complete(
     headers: HeaderMap,
     ApiJson(body): ApiJson<GrantComplete>,
 ) -> Result<Json<Value>, ApiError> {
-    let old = any_actor(&state, &headers).await?.fid;
+    let old = old_actor(&state, &headers).await?.fid;
     let new = parse_fid("new", &body.new)?;
     let repo = GrantRepo::new(state.pool.clone());
     let grant = repo
@@ -535,7 +554,7 @@ async fn grant_abort(
     headers: HeaderMap,
     Path(new): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let old = any_actor(&state, &headers).await?.fid;
+    let old = old_actor(&state, &headers).await?.fid;
     let new = parse_fid("new", &new)?;
     if GrantRepo::new(state.pool.clone())
         .delete(&old.to_string(), &new.to_string())
