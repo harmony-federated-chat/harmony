@@ -86,3 +86,4 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §12.5 account deletion (Pocket ID user, community hand-over), §12.2.1 redirect Location | Implemented | `tests/migration.rs`, `tests/peers_redirect.rs` |
 | Chat §3.5 owner hand-over | Implemented | `tests/migration.rs` |
 | Chat §4.2.7 device approval, §5.10.7 approval routes | Implemented (code comparison, link fragment proof, recovery, reset) | `chat_e2e` approval tests, `tests/approvals*`, e2ee pairing tests |
+| Chat §2.9.6 Markdown (v0.2) | Implemented in `harmony-markdown` and the desktop; web (F2) and Android rendering pending; role and channel mentions shown as `@role` / `#name` | `crates/harmony-markdown/tests`, `docs/spec/markdown-vectors.json`, desktop state tests |

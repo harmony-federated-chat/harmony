@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Markdown message formatting (chat spec §2.9.6, v0.2): the dependency-free `harmony-markdown`
+  parser with 130 normative vectors, desktop rendering (spoilers, highlighted code blocks with a
+  copy button, quotes, lists, headings, links with visible targets), Ctrl+B/I/E in the composer,
+  plain-text previews, and WASM bindings for the web app.
 - Project skeleton: Cargo workspace (`harmony-core`, `harmony-client`,
   `harmony-wasm`, `harmony-server`), SvelteKit web client, dev container,
   Makefile and REUSE-compliant licensing.
