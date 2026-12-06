@@ -194,6 +194,12 @@ async fn pair_full(a_settings: &[(&str, &str)], b_settings: &[(&str, &str)]) -> 
 async fn expect_dm(client: &ChatClient<MemoryStore>, id: &str) {
     let found = tokio::time::timeout(WAIT, async {
         loop {
+            // A DM from a new person arrives as a request: accept it (spec §3.3.1).
+            if let Ok(list) = client.list_dm_requests().await
+                && let Some(r) = list.into_iter().find(|r| r.channel_id == id)
+            {
+                let _ = client.accept_dm_request(&r.id).await;
+            }
             if let Ok(dms) = client.all_dms().await
                 && dms.iter().any(|d| d.id == id)
             {
