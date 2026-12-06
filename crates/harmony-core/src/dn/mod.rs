@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::fid::{Fid, FidError, validate_domain, validate_label};
+use crate::fid::{Fid, FidError, validate_label};
 use crate::session_id::{SessionId, SessionIdError};
 
 /// Reasons a string or set of attributes is not a valid pDN (core §3.3).
@@ -125,14 +125,17 @@ enum Kind {
 
 impl Pdn {
     /// Builds the pDN of a home server from its domain name, such as
-    /// `chat.example.com` (one `dc` per label).
+    /// `chat.example.com` (one `dc` per label). A port (`chat.example.com:8443`) is accepted
+    /// and left out: `dc` holds the domain name only (core §3.3), the port stays in the
+    /// `UID` of actors.
     ///
     /// # Errors
     ///
     /// Returns [`DnError::InvalidDomainComponent`] if the domain is invalid.
     pub fn home_server(domain: &str) -> Result<Self, DnError> {
-        let domain = domain.to_ascii_lowercase();
-        validate_domain(&domain).map_err(DnError::InvalidDomainComponent)?;
+        // A port is part of the address, not of the domain name: no `dc` for it.
+        let (domain, _port) =
+            crate::fid::split_host(domain).map_err(DnError::InvalidDomainComponent)?;
         Ok(Self {
             domain_components: domain.split('.').map(str::to_owned).collect(),
             actor: None,

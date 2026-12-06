@@ -199,9 +199,13 @@ async fn a_redirect_needs_the_source_and_the_target_and_then_answers_307() {
 
 #[tokio::test]
 async fn the_target_may_confirm_first_and_a_wrong_target_never_redirects() {
-    let Some((a, b)) = pair(&[]).await else {
+    let mesh = Arc::new(Mesh::default());
+    let Some(a) = Node::with_header_sensitive("a.test", &mesh, &[]).await else {
         return;
     };
+    let b = Node::with_header_sensitive("b.test", &mesh, &[])
+        .await
+        .unwrap();
     let old = a.actor("alice").await;
     let new = b.actor("alice2").await;
     let other = b.actor("mallory").await;
@@ -1118,4 +1122,345 @@ async fn chat_memberships_follow_a_confirmed_redirect_and_deleted_accounts_leave
     assert_eq!(roles, 0);
     // Nothing is left to move the second time.
     assert_eq!(take(new_token).await.1["communities"], json!([]));
+}
+
+/// A community on `host` with the given members as `(fid, joined_at, admin)`.
+async fn seed_community(host: &Node, id: &str, owner: &str, members: &[(&str, i64, bool)]) {
+    sqlx::query(
+        "INSERT INTO chat_communities (id, name, owner, created_at) VALUES ($1, $1, $2, 1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    let admin = format!("{id}-admin");
+    sqlx::query(
+        "INSERT INTO chat_roles (id, community_id, name, position, permissions) \
+         VALUES ($1, $2, 'Admin', 1, $3)",
+    )
+    .bind(&admin)
+    .bind(id)
+    .bind(1_i64 << 31)
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    for (fid, joined, is_admin) in members {
+        sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(fid)
+            .bind(joined)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        if *is_admin {
+            sqlx::query(
+                "INSERT INTO chat_member_roles (community_id, fid, role_id) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(fid)
+            .bind(&admin)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+async fn owner_of(host: &Node, id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT owner FROM chat_communities WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&host.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn deleting_an_account_hands_owned_communities_to_the_oldest_admin_else_member() {
+    let Some((a, _b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let me = old.fid.to_string();
+    // Dave is the oldest admin (carol joined later; bob is older but no admin).
+    seed_community(
+        &a,
+        "c-admin",
+        &me,
+        &[
+            (&me, 10, true),
+            ("bob@a.test", 20, false),
+            ("carol@a.test", 40, true),
+            ("dave@a.test", 30, true),
+        ],
+    )
+    .await;
+    // No admin besides the owner: the oldest member.
+    seed_community(
+        &a,
+        "c-member",
+        &me,
+        &[
+            (&me, 10, true),
+            ("erin@a.test", 50, false),
+            ("frank@b.test", 25, false),
+        ],
+    )
+    .await;
+    // Nobody else: the community goes.
+    seed_community(&a, "c-alone", &me, &[(&me, 10, true)]).await;
+    // Owned by someone else: untouched, the actor only leaves.
+    seed_community(
+        &a,
+        "c-other",
+        "gina@a.test",
+        &[("gina@a.test", 5, true), (&me, 15, false)],
+    )
+    .await;
+
+    let (s, ..) = a
+        .raw(
+            "DELETE",
+            &format!("{BASE}/account"),
+            Some(&old.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        owner_of(&a, "c-admin").await.as_deref(),
+        Some("dave@a.test")
+    );
+    assert_eq!(
+        owner_of(&a, "c-member").await.as_deref(),
+        Some("frank@b.test")
+    );
+    assert_eq!(owner_of(&a, "c-alone").await, None);
+    assert_eq!(
+        owner_of(&a, "c-other").await.as_deref(),
+        Some("gina@a.test")
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
+        .bind(&me)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn the_host_asks_the_foreign_home_server_for_the_redirect_of_from() {
+    // The old actor lives on a.test, the community and the new actor on b.test.
+    let mesh = Arc::new(Mesh::default());
+    let Some(a) = Node::with_header_sensitive("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let b = Node::with_header_sensitive("b.test", &mesh, &[])
+        .await
+        .unwrap();
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let other = b.actor("mallory").await;
+    seed_community(
+        &b,
+        "c1",
+        "boss@b.test",
+        &[("boss@b.test", 1, true), (&old.fid.to_string(), 2, false)],
+    )
+    .await;
+    let take = |caller: &Actor| {
+        let b = &b;
+        let from = old.fid.to_string();
+        let hsat = caller.hsat.clone();
+        async move {
+            b.call(
+                "POST",
+                &format!("{CHAT}/migration/memberships"),
+                Some(&hsat),
+                Some(json!({ "from": from })),
+            )
+            .await
+        }
+    };
+    // a.test knows of no redirect: refused.
+    assert_eq!(take(&new).await.0, StatusCode::FORBIDDEN);
+    // a.test redirects to the new actor, but only mallory asks.
+    let token = fsat(&a, &new).await;
+    redirect(&a, &old, &new, &token).await;
+    assert_eq!(take(&other).await.0, StatusCode::FORBIDDEN);
+    // Unreachable home server: not a "no".
+    mesh.set_down("a.test", true);
+    assert_eq!(take(&new).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    mesh.set_down("a.test", false);
+    let (s, body) = take(&new).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!(["c1"]));
+}
+
+#[tokio::test]
+async fn the_307_location_of_a_foreign_target_comes_from_its_discovered_api() {
+    let mesh = Arc::new(Mesh::default());
+    let Some(a) = Node::with_header_sensitive("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let b = Node::with_header_sensitive("b.test", &mesh, &[])
+        .await
+        .unwrap();
+    // b.test publishes its API elsewhere (§5.2).
+    mesh.set_api_base("b.test", "https://api.example.net/p2/v1");
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let token = fsat(&a, &new).await;
+    redirect(&a, &old, &new, &token).await;
+    let (s, headers, _) = a
+        .raw(
+            "GET",
+            &format!("{BASE}/services/discover/{}/harmony-chat", old.fid),
+            None,
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        headers["location"].to_str().unwrap(),
+        format!(
+            "https://api.example.net/p2/v1/services/discover/{}/harmony-chat",
+            new.fid
+        )
+    );
+}
+
+/// A fake Pocket ID that records `DELETE /api/users/{id}`; `status` is what it answers.
+async fn fake_pocket(status: u16) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::{Router, extract::State, routing::delete};
+    type Log = Arc<std::sync::Mutex<Vec<String>>>;
+    let log: Log = Arc::default();
+    let app = Router::new()
+        .route(
+            "/api/users/{id}",
+            delete(
+                move |State(log): State<Log>,
+                      axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    log.lock().unwrap().push(id);
+                    StatusCode::from_u16(status).unwrap()
+                },
+            ),
+        )
+        .with_state(log.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, log)
+}
+
+#[tokio::test]
+async fn deleting_an_account_deletes_the_pocket_id_user_too() {
+    let (url, log) = fake_pocket(204).await;
+    let Some((a, _b)) = pair(&[
+        ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
+        ("HARMONY_POCKET_ID_API_KEY", "key"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    harmony_server::repo::sessions::SessionRepo::new(a.pool.clone())
+        .create_pending_session(
+            &harmony_server::repo::sessions::NewSession {
+                actor_fid: &old.fid.to_string(),
+                iss: "https://other-idp.test",
+                sub: "someone-else",
+                sid: None,
+                scopes: "",
+                client_hint: None,
+            },
+            &harmony_server::repo::sessions::NewCode {
+                code_hash: b"x",
+                redirect_uri: "http://127.0.0.1/cb",
+                code_challenge: "x",
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let (s, ..) = a
+        .raw(
+            "DELETE",
+            &format!("{BASE}/account"),
+            Some(&old.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // The test session's subject is the localpart; a subject of another identity provider is
+    // not a Pocket ID user and is left alone.
+    assert_eq!(*log.lock().unwrap(), vec!["alice".to_owned()]);
+}
+
+async fn delete_account(host: &Node, actor: &Actor) -> StatusCode {
+    host.raw(
+        "DELETE",
+        &format!("{BASE}/account"),
+        Some(&actor.hsat),
+        &[SENSITIVE],
+        Vec::new(),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user_does_not_matter() {
+    let (url, log) = fake_pocket(503).await;
+    let Some((a, _b)) = pair(&[
+        ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
+        ("HARMONY_POCKET_ID_API_KEY", "key"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    seed(&a, &old, &["stay"]).await;
+    assert_eq!(
+        delete_account(&a, &old).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(log.lock().unwrap().len(), 1);
+    // Nothing was erased, the session still works.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM migration_messages WHERE owner_fid = $1")
+        .bind(old.fid.to_string())
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // A Pocket ID that does not know the user (404) is fine.
+    let (url, log) = fake_pocket(404).await;
+    let Some((c, _d)) = pair(&[
+        ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
+        ("HARMONY_POCKET_ID_API_KEY", "key"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let gone = c.actor("bob").await;
+    let (s, ..) = c
+        .raw(
+            "DELETE",
+            &format!("{BASE}/account"),
+            Some(&gone.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(*log.lock().unwrap(), vec!["bob".to_owned()]);
 }

@@ -135,7 +135,7 @@ async fn key_trial(
     if challenge.requesting_server() != domain {
         return Err(bad("challenge", "issued for another server".into()));
     }
-    if fid.domain().eq_ignore_ascii_case(domain) {
+    if fid.host().eq_ignore_ascii_case(domain) {
         return Err(bad(
             "federation_id",
             "actors of this server authenticate with their HSAT".into(),
@@ -277,7 +277,7 @@ async fn check_trial(
         CertStatus::Unavailable => {
             if federation
                 .resolver
-                .home_unreachable(trial.federation_id.domain())
+                .home_unreachable(&trial.federation_id.host())
                 && let Some(accepted) = baseline(state, challenge, trial, now).await?
             {
                 return Ok(accepted);
@@ -396,11 +396,8 @@ async fn upgrade(
             ChallengeError::Key(_) => trial_failed("the signature does not verify"),
             other => trial_failed(&other.to_string()),
         })?;
-    if row.continuity != Some(harmony_core::gateway::ContinuityProfile::Availability) {
-        let mut row = row;
-        row.continuity = Some(harmony_core::gateway::ContinuityProfile::Restricted);
-        continuity::upgrade(&state, &row).await;
-    }
+    // Already in availability: nothing to do, the answer is the same.
+    continuity::upgrade(&state, &row).await;
     Ok(no_store(
         Json(json!({ "profile": "availability" })).into_response(),
     ))
@@ -450,7 +447,7 @@ async fn invalidate(
         signature: body.signature,
     };
     let serial = Serial::try_from(serial).map_err(|_| bad("serial", "not a serial number"))?;
-    if fid.domain().eq_ignore_ascii_case(&state.config.domain) {
+    if fid.host().eq_ignore_ascii_case(&state.config.domain) {
         invalidate_local(&state, &fid, &serial, event).await
     } else {
         invalidate_foreign(&state, &fid, &serial, &event).await

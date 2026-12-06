@@ -100,7 +100,7 @@ impl FederatedCerts {
         session: &SessionId,
         serial: &Serial,
     ) -> Option<harmony_core::keys::VerifyingKey> {
-        if fid.domain().eq_ignore_ascii_case(&self.domain)
+        if fid.host().eq_ignore_ascii_case(&self.domain)
             || self.resolver.is_marked_invalidated(fid, serial)
         {
             return None;
@@ -151,7 +151,7 @@ impl ChatCerts for FederatedCerts {
             ) else {
                 return CertLookup::Rejected;
             };
-            if fid.domain().eq_ignore_ascii_case(&self.domain) {
+            if fid.host().eq_ignore_ascii_case(&self.domain) {
                 self.local(&fid, &session, &serial).await
             } else {
                 self.foreign(&fid, &session, &serial).await

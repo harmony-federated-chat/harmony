@@ -21,7 +21,7 @@ use super::{
     auth::{Caller, ChatJson},
     error::{ChatCode, ChatError, ChatResult},
     handle::ChatHandle,
-    scope,
+    perms, scope,
     state::ChatState,
 };
 use crate::{
@@ -40,7 +40,7 @@ struct Body {
 
 /// The target of the confirmed redirect from `from`, asked at `from`'s home server.
 async fn redirect_target(state: &ChatState, from: &Fid) -> ChatResult<Option<String>> {
-    if from.domain().eq_ignore_ascii_case(&state.config().domain) {
+    if from.host().eq_ignore_ascii_case(&state.config().domain) {
         return Ok(RedirectRepo::new(state.pool().clone())
             .get(&from.to_string())
             .await?
@@ -158,13 +158,30 @@ fn internal(err: &sqlx::Error) -> ApiError {
 }
 
 impl MigrationHooks for ChatMigration {
-    /// Account deletion: the actor leaves every community on this host (a community it owned
-    /// that is left empty is deleted), and its profile, spaces, blocks, inbox and vault go.
+    /// Account deletion: the actor leaves every community on this host (one it owned goes to
+    /// its oldest admin, else its oldest member, and is deleted if nobody is left), and its profile, spaces, blocks, inbox and vault go.
     fn erase<'a>(&'a self, owner: &'a Fid) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async move {
             let fid = owner.to_string();
             let run = async {
                 let mut tx = self.pool.begin().await?;
+                // A community the actor owns goes to its oldest administrator, else its oldest
+                // member (§3.5); one with nobody left is deleted below.
+                sqlx::query(
+                    "UPDATE chat_communities c SET owner = ( \
+                        SELECT m.fid FROM chat_members m \
+                        WHERE m.community_id = c.id AND m.fid <> $1 \
+                        ORDER BY EXISTS (SELECT 1 FROM chat_member_roles mr \
+                            JOIN chat_roles r ON r.id = mr.role_id \
+                            WHERE mr.community_id = m.community_id AND mr.fid = m.fid \
+                            AND r.permissions & $2 <> 0) DESC, m.joined_at, m.fid LIMIT 1) \
+                     WHERE c.owner = $1 AND EXISTS ( \
+                        SELECT 1 FROM chat_members m WHERE m.community_id = c.id AND m.fid <> $1)",
+                )
+                .bind(&fid)
+                .bind(i64::try_from(perms::ADMINISTRATOR).unwrap_or(i64::MAX))
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM chat_members WHERE fid = $1")
                     .bind(&fid)
                     .execute(&mut *tx)

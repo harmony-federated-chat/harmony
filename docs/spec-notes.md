@@ -18,6 +18,14 @@ reads them. Where the text allows several readings, the stricter one is used.
   65535 (the regex admits `:99999` and `:0`).
 - **Case-insensitive.** Input may use upper case; it is normalised to lowercase
   on parsing so that equality and the text form are canonical.
+- **Ports are supported, everywhere.** The regex allows `actor@domain:8080`, so
+  Harmony treats `domain[:port]` (`Fid::host()`) as the server's address: it is
+  what clients connect to (`https://<domain:port>`), what `HARMONY_DOMAIN` may
+  hold, the challenge string's `requesting_server`, the key of certificate
+  caches, and what community and DM hosts, invites and migration redirects
+  carry. The spec does not say whether federation lists name a domain or an
+  address; Harmony matches the domain, so a list entry without a port covers every
+  port. See "Ported server names" in `docs/configuration.md`.
 
 ## §3.4 and §8 Personas
 
@@ -63,6 +71,13 @@ data format; §8 itself says it is "not at all considered finished". Harmony's r
 - **Contradiction on `dc`.** A pDN "MUST have at least one `dc`", but if a server
   has no domain names "the `dc` field SHOULD be omitted". Harmony requires at
   least one `dc` always.
+- **No port in `dc`.** §3.3 says `dc` is "the domain name under which the
+  homeserver can be reached" and §3.1 lists the port as a separate part of the
+  FID, not of the domain name. Harmony reads this as: `dc` holds the labels of the
+  domain name only, `UID` holds the full FID with its port
+  (`cn=alice,UID=alice@a.test:8443,uniqueIdentifier=s1,dc=a,dc=test`). A server
+  certificate for `a.test:8443` is `dc=a,dc=test`; the check "the certificate is
+  for the domain asked" (§5.2 point 5) ignores the port.
 - **`dc` and the FID.** The spec says `dc` carries the domain under which the
   home server can be reached and that `UID` is the full FID, but does not say the
   two must agree. Harmony requires, for actor pDNs, that the `dc` labels equal the
@@ -810,7 +825,9 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 - **Redirects (§12.2.1).** One redirect per source, valid for one target; naming a new target
   resets both confirmations. 307 is answered for `GET /services/discover/{fid}[/{service}]`, the
   one route that is "information about the redirection source". ID-Cert routes are not
-  redirected, because other actors need the old certificates to verify old messages (§9.6). After
+  redirected, because other actors need the old certificates to verify old messages (§9.6). The
+  `Location` for a foreign target is its API base as that server publishes it (`.well-known`,
+  §5.2; else `https://<domain>/.p2/core/v1`) followed by `/services/discover/{target}[/{service}]`. After
   account deletion the redirect stays and answers 308 (the spec allows 308 or removal).
 - **Key trials.** The challenge is a §4.6 challenge string, single use whatever the outcome; the
   trial body members are those of §6.8. A missing or wrong signature for any listed key is 403.
@@ -842,7 +859,10 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 - **Account deletion.** `DELETE /account` is a sensitive action: stored messages of the account,
   RawR, services, key backups and grants are erased, sessions end, the actor is deleted, a
   confirmed redirect turns permanent. ID-Certs stay so earlier signatures keep verifying
-  (§9.7.2). The identity provider's own user is not touched.
+  (§9.7.2). The person's user at the bundled Pocket ID is deleted first, through the admin API
+  (a failure there, other than "no such user", answers 503 and erases nothing, so the request can
+  be repeated); otherwise they could sign in again and would get a fresh account. Chat communities
+  the account owned go to their oldest admin, else oldest member (harmony-chat §3.5).
 - **RawR (§12.6).** The id is `hex(SHA-256(nonce || SHA-256(content)))` with a 32-byte random
   nonce, so equal content gets different ids. Private resources are readable by the uploader and
   the allow list; the deny list wins, and anonymous readers match neither list. An unreadable

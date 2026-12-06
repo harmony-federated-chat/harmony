@@ -58,6 +58,37 @@ pub enum FidError {
     InvalidPort,
 }
 
+/// Splits a server address `domain[:port]` (the part of a FID after the `@`) and validates it.
+/// The domain is lowercased.
+///
+/// # Errors
+///
+/// A [`FidError`] if the domain or the port is invalid.
+pub fn split_host(host: &str) -> Result<(String, Option<u16>), FidError> {
+    let fid: Fid = format!("x@{host}").parse()?;
+    Ok((fid.domain, fid.port))
+}
+
+/// The domain of a server address `domain[:port]`.
+#[must_use]
+pub fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((domain, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            domain
+        }
+        _ => host,
+    }
+}
+
+/// Validates a lowercase server address `domain[:port]`.
+pub(crate) fn validate_host(host: &str) -> Result<(), FidError> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        let bad = host.chars().find(char::is_ascii_uppercase).unwrap_or('A');
+        return Err(FidError::InvalidDomainChar(bad));
+    }
+    split_host(host).map(|_| ())
+}
+
 /// Validates a lowercase domain name (without port) and returns it.
 pub(crate) fn validate_domain(domain: &str) -> Result<(), FidError> {
     if domain.is_empty() {
@@ -137,6 +168,16 @@ impl Fid {
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.domain
+    }
+
+    /// The address of the home server, `domain` or `domain:port`: what a client connects to
+    /// (as `https://<host>`) and what keys per-server data such as certificate caches.
+    #[must_use]
+    pub fn host(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.domain),
+            None => self.domain.clone(),
+        }
     }
 
     /// The domain name split into its dot-separated labels.
@@ -249,6 +290,32 @@ mod tests {
         assert_eq!(f.domain(), "example.com");
         assert_eq!(f.to_string(), "a@example.com:8080");
         assert_eq!(ok("a@example.com:65535").port(), Some(65535));
+    }
+
+    // A server's address is `domain[:port]`: the FID's part after the '@'.
+    #[test]
+    fn host_is_domain_and_port() {
+        assert_eq!(ok("a@b.localhost:8443").host(), "b.localhost:8443");
+        assert_eq!(ok("A@B.Localhost").host(), "b.localhost");
+        assert_eq!(
+            split_host("A.localhost:8443"),
+            Ok(("a.localhost".to_owned(), Some(8443)))
+        );
+        assert_eq!(
+            split_host("a.localhost"),
+            Ok(("a.localhost".to_owned(), None))
+        );
+        for bad in [
+            "",
+            ":8443",
+            "a.localhost:",
+            "a.localhost:0",
+            "a b",
+            "a@b",
+            "a.localhost:80:80",
+        ] {
+            assert!(split_host(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub const BASE: &str = "/.p2/core/v1";
 pub struct Mesh {
     servers: Mutex<HashMap<String, Router>>,
     down: Mutex<Vec<String>>,
+    api_bases: Mutex<HashMap<String, String>>,
     fetches: std::sync::atomic::AtomicUsize,
 }
 
@@ -64,6 +65,14 @@ impl Mesh {
         if down {
             list.push(domain.to_owned());
         }
+    }
+
+    /// Makes `domain` publish its API at `base` (as its `.well-known` document would, §5.2).
+    pub fn set_api_base(&self, domain: &str, base: &str) {
+        self.api_bases
+            .lock()
+            .unwrap()
+            .insert(domain.to_owned(), base.to_owned());
     }
 
     /// How many requests other servers made so far.
@@ -108,10 +117,32 @@ impl Peers for Mesh {
     fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
         Box::pin(async move {
             self.get_path(
-                fid.domain(),
+                &fid.host(),
                 &format!("/.p2/harmony-chat/v0/approvals/{fid}"),
             )
             .await
+        })
+    }
+
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(async move {
+            Ok(self
+                .api_bases
+                .lock()
+                .unwrap()
+                .get(domain)
+                .cloned()
+                .unwrap_or_else(|| format!("https://{domain}{BASE}")))
+        })
+    }
+
+    fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
+        Box::pin(async move {
+            match self.get(fid.domain(), &format!("/redirect/{fid}")).await {
+                Ok(value) => Ok(value["target"].as_str().and_then(|t| t.parse().ok())),
+                Err(PeerError::NotFound) => Ok(None),
+                Err(other) => Err(other),
+            }
         })
     }
 
@@ -129,7 +160,7 @@ impl Peers for Mesh {
                 Some(at) => format!("/idcert/actor/{fid}?timestamp={at}"),
                 None => format!("/idcert/actor/{fid}"),
             };
-            let value = self.get(fid.domain(), &path).await?;
+            let value = self.get(&fid.host(), &path).await?;
             value["certs"]
                 .as_array()
                 .unwrap()

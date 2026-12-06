@@ -121,7 +121,9 @@ fn requesting_server_must_be_a_domain() {
         "",
         "Example.org",
         "exa mple.org",
-        "example.org:8080",
+        "example.org:",
+        "example.org:0",
+        "Example.org:8080",
         "-a.org",
     ] {
         assert!(
@@ -132,6 +134,15 @@ fn requesting_server_must_be_a_domain() {
             "{bad:?}"
         );
     }
+}
+
+// A server with a port (`example.org:8443`) names itself with it, as in its FIDs.
+#[test]
+fn requesting_server_may_have_a_port() {
+    let c = ChallengeString::new("example.org:8443", NONCE, 1).unwrap();
+    assert_eq!(c.requesting_server(), "example.org:8443");
+    let back = ChallengeString::parse(&c.to_canonical_vec()).unwrap();
+    assert_eq!(back, c);
 }
 
 // §4.6 tip: 64 random alphanumeric characters with all three classes.

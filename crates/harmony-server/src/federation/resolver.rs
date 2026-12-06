@@ -144,7 +144,15 @@ impl Peers for Tracked {
     ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.actor_certs(fid, at).await;
-            self.note(fid.domain(), &result);
+            self.note(&fid.host(), &result);
+            result
+        })
+    }
+
+    fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
+        Box::pin(async move {
+            let result = self.inner.api_base(domain).await;
+            self.note(domain, &result);
             result
         })
     }
@@ -152,7 +160,7 @@ impl Peers for Tracked {
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
             let result = self.inner.redirect_of(fid).await;
-            self.note(fid.domain(), &result);
+            self.note(&fid.host(), &result);
             result
         })
     }
@@ -163,7 +171,7 @@ impl Peers for Tracked {
     ) -> BoxFuture<'a, Result<serde_json::Value, PeerError>> {
         Box::pin(async move {
             let result = self.inner.device_approvals(fid).await;
-            self.note(fid.domain(), &result);
+            self.note(&fid.host(), &result);
             result
         })
     }
@@ -274,7 +282,7 @@ impl CertResolver {
             return Err(PeerError::Invalid("server not allowed".into()));
         }
         let now = now_secs();
-        let homes = self.home_certs(fid.domain(), now).await?;
+        let homes = self.home_certs(&fid.host(), now).await?;
         let bundles = self.peers().actor_certs(fid, Some(at)).await?;
         let bundle = bundles
             .into_iter()
@@ -345,6 +353,19 @@ impl CertResolver {
         self.peers().redirect_of(fid).await
     }
 
+    /// The API base URL of `domain` (core §5.2), for pointing a client at that server. If the
+    /// server's discovery cannot be read, or the policy forbids the domain, the plain
+    /// `https://<domain>/.p2/core/v1`.
+    pub async fn api_base(&self, domain: &str) -> String {
+        if self.policy.permits(domain) {
+            match self.peers().api_base(domain).await {
+                Ok(base) => return base,
+                Err(err) => tracing::debug!(domain, error = %err, "discovery failed"),
+            }
+        }
+        format!("https://{domain}/.p2/core/v1")
+    }
+
     /// Whether `fid` is a valid actor at its home server right now: the server is reachable
     /// and lists at least one active ID-Cert for it (core §12.2.1: redirection targets MUST be
     /// valid actors with reachable home servers).
@@ -406,7 +427,7 @@ impl CertResolver {
         serial: &Serial,
         now: u64,
     ) -> Result<ActorEntry, PeerError> {
-        let homes = self.home_certs(fid.domain(), now).await?;
+        let homes = self.home_certs(&fid.host(), now).await?;
         let peers = self.peers();
         let pick = |bundles: Vec<CertBundle>| {
             bundles.into_iter().find(|b| {

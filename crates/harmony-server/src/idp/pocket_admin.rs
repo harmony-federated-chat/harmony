@@ -159,6 +159,7 @@ impl PocketAdmin {
     /// The client for the Pocket ID at `internal_url`, whose browsers use `public_url`.
     #[must_use]
     pub fn with(internal_url: &str, api_key: &str, public_url: &str) -> Self {
+        crate::tls::install_crypto_provider();
         Self {
             http: shared_client(),
             base: internal_url.trim_end_matches('/').to_owned(),

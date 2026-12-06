@@ -448,8 +448,21 @@ pub async fn reconcile_community(state: &ChatState, community_id: &str) -> ChatR
     Ok(())
 }
 
-/// Reconciles every group that has devices of `fid` in it or should have.
+/// Reconciles every group that has devices of `fid` in it or should have. Text channels of its
+/// communities that still have no group are asked for again: the first `mls.group_needed` is
+/// lost when no device was connected to the gateway then (a client that creates a community right
+/// after it started), and nothing else would ever repeat it.
 pub async fn reconcile_actor(state: &ChatState, fid: &str) -> ChatResult<()> {
+    let lacking: Vec<String> = sqlx::query_scalar(
+        "SELECT c.id FROM chat_channels c JOIN chat_members m ON m.community_id = c.community_id \
+         WHERE m.fid = $1 AND c.type IN ('text', 'announcement') AND c.group_id IS NULL",
+    )
+    .bind(fid)
+    .fetch_all(state.pool())
+    .await?;
+    for id in lacking {
+        refresh_channel(state, &id, None).await?;
+    }
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT g.group_id FROM chat_groups g WHERE NOT g.archived AND ( \
            EXISTS (SELECT 1 FROM chat_group_members m WHERE m.group_id = g.group_id AND m.fid = $1) \

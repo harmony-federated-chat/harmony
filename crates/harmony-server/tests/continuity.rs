@@ -36,6 +36,24 @@ const CHAT: &str = "/.p2/harmony-chat/v0";
 
 /// The two servers. `a` hands out cache information that lasts a second, so a short wait ends
 /// it; `b` deems a home server unreachable after five failed requests, with no pause between them.
+/// The servers' names. With `HARMONY_TEST_PORTED` set they carry a port (`a.test:8443`, core
+/// §3.1), and the same tests then cover continuity and baseline sessions of ported servers.
+fn a_host() -> &'static str {
+    if std::env::var_os("HARMONY_TEST_PORTED").is_some() {
+        "a.test:8443"
+    } else {
+        "a.test"
+    }
+}
+
+fn b_host() -> &'static str {
+    if std::env::var_os("HARMONY_TEST_PORTED").is_some() {
+        "b.test:9443"
+    } else {
+        "b.test"
+    }
+}
+
 async fn pair() -> Option<(Arc<Mesh>, Node, Node)> {
     pair_with_attempts("5").await
 }
@@ -43,9 +61,9 @@ async fn pair() -> Option<(Arc<Mesh>, Node, Node)> {
 /// `b` calls a home server unreachable after this many failed attempts.
 async fn pair_with_attempts(attempts: &str) -> Option<(Arc<Mesh>, Node, Node)> {
     let mesh = Arc::new(Mesh::default());
-    let a = Node::new("a.test", &mesh, &[("HARMONY_CACHE_TTL_SECS", "1")]).await?;
+    let a = Node::new(a_host(), &mesh, &[("HARMONY_CACHE_TTL_SECS", "1")]).await?;
     let b = Node::new(
-        "b.test",
+        b_host(),
         &mesh,
         &[
             ("HARMONY_CONTINUITY_ATTEMPTS", attempts),
@@ -58,7 +76,7 @@ async fn pair_with_attempts(attempts: &str) -> Option<(Arc<Mesh>, Node, Node)> {
 
 /// Takes `a` down and lets the cache information of its certificates run out.
 async fn a_goes_down(mesh: &Mesh) {
-    mesh.set_down("a.test", true);
+    mesh.set_down(a_host(), true);
     tokio::time::sleep(Duration::from_millis(2300)).await;
 }
 
@@ -267,7 +285,7 @@ async fn trial_body(host: &Node, actor: &Actor) -> Value {
 #[tokio::test]
 async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_leaves_when_it_returns()
  {
-    let Some((mesh, a, b)) = pair_with_attempts("8").await else {
+    let Some((mesh, a, b)) = pair_with_attempts("40").await else {
         return;
     };
     let alice = a.actor("alice").await;
@@ -286,8 +304,8 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
         (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
     );
     // More attempts do: restricted, and the session is told (opcode 13).
-    for _ in 0..8 {
-        b.state.federation.resolver.probe("a.test").await;
+    for _ in 0..40 {
+        b.state.federation.resolver.probe(a_host()).await;
     }
     assert_eq!(continuity::sweep(&b.state).await, 1);
     assert_eq!(
@@ -317,7 +335,7 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
     assert_eq!(continuity::sweep(&b.state).await, 0);
 
     // The home server returns: the session leaves continuity mode.
-    mesh.set_down("a.test", false);
+    mesh.set_down(a_host(), false);
     assert_eq!(continuity::sweep(&b.state).await, 1);
     assert_eq!(
         next_mode(&mut events).await,
@@ -356,6 +374,44 @@ async fn a_connection_made_in_continuity_mode_hears_it_first() {
             }
         ))
     );
+}
+
+#[tokio::test]
+async fn concurrent_sweeps_announce_a_transition_only_once() {
+    let Some((mesh, a, b)) = pair().await else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    let url = serve(&b).await;
+    let (_client, mut events) = connect(&url, &token).await;
+    a_goes_down(&mesh).await;
+    // Enough attempts for the home server to count as unreachable, then many sweeps at once
+    // (the periodic sweeper runs beside any explicit one).
+    for _ in 0..8 {
+        b.state.federation.resolver.probe(a_host()).await;
+    }
+    let sweeps: Vec<_> = (0..8)
+        .map(|_| {
+            let state = b.state.clone();
+            tokio::spawn(async move { continuity::sweep(&state).await })
+        })
+        .collect();
+    let mut changed = 0;
+    for sweep in sweeps {
+        changed += sweep.await.unwrap();
+    }
+    // The periodic sweeper may have won it before these did; no more than one ever does.
+    assert!(changed <= 1, "{changed} sweeps announced the transition");
+    assert_eq!(
+        next_mode(&mut events).await,
+        ContinuityModeChange::Entered {
+            profile: ContinuityProfile::Restricted
+        }
+    );
+    // Opcode 13 is sent on transitions only (§10.7.10): nothing follows.
+    let more = tokio::time::timeout(Duration::from_millis(1500), next_mode(&mut events)).await;
+    assert!(more.is_err(), "a second mode event arrived: {more:?}");
 }
 
 #[tokio::test]
@@ -445,7 +501,7 @@ async fn an_upgraded_session_sends_degraded_messages_that_resolve_when_the_home_
     );
 
     // The home server returns: the record is resolved from signed evidence for the send time.
-    mesh.set_down("a.test", false);
+    mesh.set_down(a_host(), false);
     assert_eq!(continuity::resolve_pending(&b.state, &applier).await, 1);
     assert_eq!(
         messages(&b, &bob.hsat, &general).await[0]["verification"],
@@ -474,7 +530,9 @@ async fn a_degraded_message_of_a_certificate_revoked_before_it_was_sent_resolves
 
     // The certificate was revoked at A a minute ago, but B has not heard (A went down first).
     a_goes_down(&mesh).await;
-    continuity::sweep(&b.state).await;
+    for _ in 0..8 {
+        b.state.federation.resolver.probe(a_host()).await;
+    }
     continuity::sweep(&b.state).await;
     let (status, _) = b
         .call(
@@ -493,7 +551,7 @@ async fn a_degraded_message_of_a_certificate_revoked_before_it_was_sent_resolves
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    mesh.set_down("a.test", false);
+    mesh.set_down(a_host(), false);
     let (status, _) = a
         .call(
             "POST",
@@ -574,14 +632,14 @@ async fn a_revocation_downgrades_a_session_in_continuity_mode_to_baseline() {
             "POST",
             &format!("{BASE}/resign/grants"),
             Some(&bsat),
-            Some(json!({ "new": "alice2@a.test", "allowedResigningKeys": ["00"] })),
+            Some(json!({ "new": format!("alice2@{}", a_host()), "allowedResigningKeys": ["00"] })),
         )
         .await;
     assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
     // The new actor's routes and everything else in migration still refuse a BSAT.
     for (method, path) in [
-        ("GET", format!("{BASE}/resign/alice2@a.test")),
-        ("POST", format!("{BASE}/resign/alice2@a.test")),
+        ("GET", format!("{BASE}/resign/alice2@{}", a_host())),
+        ("POST", format!("{BASE}/resign/alice2@{}", a_host())),
     ] {
         let (status, _) = b.call(method, &path, Some(&bsat), Some(json!({}))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
@@ -606,7 +664,7 @@ async fn a_certificate_this_server_does_not_know_gets_no_baseline_session() {
     a_goes_down(&mesh).await;
     continuity::sweep(&b.state).await;
     for _ in 0..3 {
-        b.state.federation.resolver.probe("a.test").await;
+        b.state.federation.resolver.probe(a_host()).await;
     }
     let (status, _) = b.key_trial(&alice).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -658,7 +716,7 @@ async fn an_expired_fsat_downgrades_to_baseline_and_the_baseline_ends_when_the_h
 
     // The home server answers again and the certificate validates: the baseline session ends
     // with `left` and `recovered`, and the connection is closed with 4003 (§11.2.1).
-    mesh.set_down("a.test", false);
+    mesh.set_down(a_host(), false);
     assert!(continuity::sweep(&b.state).await >= 1);
     assert_eq!(
         next_mode(&mut baseline_events).await,

@@ -12,7 +12,8 @@
 //!
 //! Moving *to another server* is, in the SDK, a sequence the application drives: export at the
 //! old server, `resign_archive`, `import` at the new one, then redirect and `delete_account`
-//! (see `docs/spec-notes.md`, §12). The desktop app only offers export and delete for now.
+//! (see `docs/spec-notes.md`, §12). The desktop app offers export, delete and the redirect
+//! steps of a move (Settings, Account); it does not copy messages or memberships yet.
 
 use harmony_core::{
     certs::{IdCert, Serial},

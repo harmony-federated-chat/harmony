@@ -99,15 +99,25 @@ Someone you blocked cannot use it.
 make fed-up       # a.localhost and b.localhost, each with its own Pocket ID
 ```
 
-The two servers' public URLs are `https://a.localhost` and `https://b.localhost` **without a
-port**, so the app and the browser reach them on host port **443**. Rootless Podman may refuse
-that port: allow it once with `sudo sysctl net.ipv4.ip_unprivileged_port_start=443`. A different
-`FED_HTTPS_PORT` works for scripts (`make desktop-fed-smoke` runs the app inside the stacks'
-network and needs no host 443), but not for a browser login or the app on your host.
-`*.localhost` resolves to 127.0.0.1 on its own.
+By default the servers are `https://a.localhost` and `https://b.localhost` on host port **443**.
+Rootless Podman may refuse that port. **Without changing any sysctl**, name the servers with another
+port (core §3.1 allows a port in a server's name), and give the two Pocket IDs ports of their own
+(the live stack of `make up` already uses 1411):
+
+```sh
+FED_HTTPS_PORT=8443 POCKET_ID_A_PORT=1421 POCKET_ID_B_PORT=1422 make fed-up
+```
+
+The servers are then `a.localhost:8443` and `b.localhost:8443`, the accounts are
+`alice@a.localhost:8443` and `bob@b.localhost:8443`, and the sign-in pages are
+`https://a.localhost:8443/...`. Use that address wherever this section says `https://a.localhost`
+(`--server https://a.localhost:8443`, invite links, the Pocket ID `http://localhost:1421` and
+`1422`). Nothing else has to be set in the app. (Alternatively allow port 443 once with
+`sudo sysctl net.ipv4.ip_unprivileged_port_start=443`.) `*.localhost` resolves to 127.0.0.1 on its
+own. `make desktop-fed-smoke` and `make fed-smoke` run this way on spare ports.
 
 Each server has its own Pocket ID, on plain HTTP: `http://localhost:1411` for A and
-`http://localhost:1412` for B. Set both up as in step 2 (`scripts/fed.sh logs | grep 'ADMIN SETUP'`
+`http://localhost:1412` for B (`POCKET_ID_A_PORT` / `POCKET_ID_B_PORT`). Set both up as in step 2 (`scripts/fed.sh logs | grep 'ADMIN SETUP'`
 prints one setup link per server) and create one user on each, for example `alice` on A and `bob`
 on B.
 
@@ -119,12 +129,14 @@ Trust the test CA (`.fed/ca.pem`) in two places:
   certificate from that CA, and only then continues to Pocket ID on plain `http://localhost`.
   Without the CA in the browser you get a certificate warning there. Import it as in
   `docs/federation-testing.md` (Firefox: Authorities, Import; Chromium: `certutil` on
-  `~/.pki/nssdb`).
+  `~/.pki/nssdb`). In Firefox you can instead open `https://a.localhost:8443` and
+  `https://b.localhost:8443` once each and accept the certificate exception (Advanced, Accept the
+  Risk and Continue); each server needs its own exception.
 
 Then start one app per profile, each on its own server:
 
 ```sh
-dist/harmony-desktop --profile alice --server https://a.localhost
+dist/harmony-desktop --profile alice --server https://a.localhost      # :8443 on the no-sysctl path
 dist/harmony-desktop --profile bob   --server https://b.localhost
 ```
 

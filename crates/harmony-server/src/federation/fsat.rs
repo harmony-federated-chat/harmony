@@ -207,7 +207,7 @@ impl FsatRepo {
         )
         .bind(id)
         .bind(new.fid.to_string())
-        .bind(new.fid.domain())
+        .bind(new.fid.host())
         .bind(new.session_id.as_str())
         .bind(new.cert_serial)
         .bind(new.token_hash)
@@ -402,6 +402,31 @@ impl FsatRepo {
         Ok(())
     }
 
+    /// Moves the session from the continuity profile `from` to `to`, only if it still is in
+    /// `from`. Returns whether this call made the change: of several concurrent transitions
+    /// (the periodic sweep and another caller), exactly one wins and announces it.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn swap_continuity(
+        &self,
+        id: Uuid,
+        from: Option<ContinuityProfile>,
+        to: Option<ContinuityProfile>,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "UPDATE foreign_sessions SET continuity = $3 \
+             WHERE id = $1 AND continuity IS NOT DISTINCT FROM $2",
+        )
+        .bind(id)
+        .bind(from.map(ContinuityProfile::as_str))
+        .bind(to.map(ContinuityProfile::as_str))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// The database pool.
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
@@ -493,7 +518,7 @@ impl SessionAuthenticator for FsatAuthenticator {
                 // The cache information ran out and the home server is deemed unreachable: the
                 // session is honoured under the restricted profile, or availability if it was
                 // upgraded (§11.2.2).
-                CertStatus::Unavailable if self.resolver.home_unreachable(found.fid.domain()) => {
+                CertStatus::Unavailable if self.resolver.home_unreachable(&found.fid.host()) => {
                     Ok(session(Some(
                         found.continuity.unwrap_or(ContinuityProfile::Restricted),
                     )))

@@ -141,6 +141,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   signing in to the gateway and chat like any device; Settings → Bots in the desktop.
 - Device authorization flow (core §6.10): a new device shows a code and QR code, a signed-in device
   approves it in Settings → Approve a sign-in; "Sign in with another device" on the sign-in screen.
+- Deleting an account also deletes its Pocket ID user; owned communities pass to the oldest admin,
+  else the oldest member (deleted if empty). A foreign redirect's Location uses the target's
+  published API base. Desktop: "Move my account" and "Finish a move" in Settings, Account.
+- Chat: a channel's encryption group is requested again when a device connects (a lost
+  `mls.group_needed` left the channel without a group).
+- Servers may be named with a port (core §3.1, e.g. `a.localhost:8443`), end to end: FIDs, ID-Certs
+  (`dc` carries the domain only), key trials, FSATs, certificate caches, invites, DMs, migration and
+  the desktop. `scripts/fed.sh` runs the two-server stack without port 443 (`FED_HTTPS_PORT=8443`).
 - Continuity (core §11): home-server outages put sessions in restricted, availability or baseline
   mode with opcode 13 notices; degraded messages are marked and resolved automatically once the
   home server returns; the desktop shows a calm status banner.

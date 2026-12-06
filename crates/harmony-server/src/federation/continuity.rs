@@ -95,7 +95,7 @@ pub async fn facts_for(resolver: &CertResolver, s: &ForeignSession) -> Facts {
     };
     Facts {
         cache_valid: matches!(status, CertStatus::Current(_)),
-        home_unreachable: resolver.home_unreachable(s.fid.domain()),
+        home_unreachable: resolver.home_unreachable(&s.fid.host()),
         cert_expired: matches!(status, CertStatus::Rejected),
         cert_revoked: matches!(status, CertStatus::Revoked),
         session_valid: s.expires_at > now,
@@ -165,12 +165,25 @@ async fn transition(
     s: &ForeignSession,
     before: ContinuityState,
     after: ContinuityState,
-) {
+) -> bool {
     let repo = &state.federation.sessions;
     let key = SessionKey::new(s.fid.clone(), s.session_id.clone());
     let hub = state.gateway.hub();
     let now = now_secs();
-    let stored = match (s.kind, after) {
+    // Only the caller that changes the stored profile announces the transition: the periodic
+    // sweep, an explicit one and the upgrade route can all find the same session.
+    match repo
+        .swap_continuity(s.id, before.profile(), after.profile())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(err) => {
+            tracing::error!(error = %err, "could not store a continuity transition");
+            return false;
+        }
+    }
+    let ended = match (s.kind, after) {
         // The FSAT of a downgraded session is invalidated (§11.2.2); the actor may get a BSAT.
         (TokenKind::Fsat, ContinuityState::In(ContinuityProfile::Baseline)) => {
             repo.revoke(s.id, "downgraded to the baseline profile", now)
@@ -179,11 +192,10 @@ async fn transition(
         (TokenKind::Bsat, ContinuityState::Normal) => {
             repo.revoke(s.id, "certificate valid again", now).await
         }
-        (_, after) => repo.set_continuity(s.id, after.profile()).await,
+        _ => Ok(()),
     };
-    if let Err(err) = stored {
-        tracing::error!(error = %err, "could not store a continuity transition");
-        return;
+    if let Err(err) = ended {
+        tracing::error!(error = %err, "could not end the session of a continuity transition");
     }
     let event = if s.kind == TokenKind::Bsat && after == ContinuityState::Normal {
         Some(ContinuityState::recovered())
@@ -199,6 +211,7 @@ async fn transition(
         hub.terminate_session(&key, CloseCode::NotAuthenticated, "baseline session ended")
             .await;
     }
+    true
 }
 
 /// Re-evaluates every foreign session and sends the mode change events that follow (core
@@ -224,8 +237,7 @@ pub async fn sweep(state: &AppState) -> usize {
             let before = state_of(&s);
             let facts = facts_for(&federation.resolver, &s).await;
             let after = before.next(&facts);
-            if after != before {
-                transition(state, &s, before, after).await;
+            if after != before && transition(state, &s, before, after).await {
                 changed += 1;
             }
         }
@@ -238,7 +250,7 @@ pub async fn sweep(state: &AppState) -> usize {
 pub async fn downgrade(state: &AppState, s: &ForeignSession) {
     let before = state_of(s);
     if before != ContinuityState::In(ContinuityProfile::Baseline) {
-        transition(
+        let _ = transition(
             state,
             s,
             before,
@@ -249,14 +261,24 @@ pub async fn downgrade(state: &AppState, s: &ForeignSession) {
 }
 
 /// Moves a session that passed an upgrade key trial to the availability profile and tells it
-/// (core §11.2.3). `false` if the session is not eligible (it is not in the restricted profile).
+/// (core §11.2.3). The caller has seen the session in continuity mode (restricted), which the
+/// sweep may not have recorded yet. `false` if the session is already in availability or is
+/// a baseline session, or another transition got there first.
 pub async fn upgrade(state: &AppState, s: &ForeignSession) -> bool {
     let before = state_of(s);
-    let Some(after) = before.upgraded() else {
+    if matches!(
+        before,
+        ContinuityState::In(ContinuityProfile::Availability | ContinuityProfile::Baseline)
+    ) {
         return false;
-    };
-    transition(state, s, before, after).await;
-    true
+    }
+    transition(
+        state,
+        s,
+        before,
+        ContinuityState::In(ContinuityProfile::Availability),
+    )
+    .await
 }
 
 /// Applies the outcome of resolving a record to the thing it was about.

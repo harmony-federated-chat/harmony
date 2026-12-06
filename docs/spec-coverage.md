@@ -82,3 +82,6 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §12.2–§12.7 Migrations | Implemented (Harmony-defined routes, see spec-notes) | `crates/harmony-server/tests/migration.rs`, `crates/harmony-client/tests/migration.rs` |
 | Chat §8 Migration routes | Partial (memberships move; envelopes are not re-signed or exported) | same |
 | Core §10.7.10 opcode 13, §11 Continuity | Implemented for chat (profiles, mode changes, §11.4 resolution); relaying degraded messages and non-chat availability not built | `crates/harmony-server/tests/continuity.rs`, `chat_federation_e2e` |
+| Core §3.1 port in FIDs and server names | Implemented end to end; pDN `dc` carries the domain only (reading in spec-notes) | `chat_federation_ported_e2e`, `tests/federation.rs`, continuity with `HARMONY_TEST_PORTED=1` |
+| Core §12.5 account deletion (Pocket ID user, community hand-over), §12.2.1 redirect Location | Implemented | `tests/migration.rs`, `tests/peers_redirect.rs` |
+| Chat §3.5 owner hand-over | Implemented | `tests/migration.rs` |

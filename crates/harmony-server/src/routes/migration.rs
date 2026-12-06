@@ -47,6 +47,7 @@ use crate::{
     federation::CertStatus,
     gateway::{AuthError, SessionKey},
     identity::now_secs,
+    idp::pocket_admin::{AdminError, PocketAdmin},
     migration::{ResignedMessage, StoredMessage},
     repo::{AccountRepo, GrantRepo, KeyBackupRepo, RawrRepo, Redirect, RedirectRepo, Resource},
 };
@@ -150,7 +151,7 @@ async fn actor(
 }
 
 fn is_local(state: &AppState, fid: &Fid) -> bool {
-    fid.domain().eq_ignore_ascii_case(&state.config.domain)
+    fid.host().eq_ignore_ascii_case(&state.config.domain)
 }
 
 /// A fresh challenge string for a key trial, remembered so it can be used once.
@@ -407,12 +408,17 @@ pub(super) async fn redirect_response(
         return Ok(None);
     };
     let target = parse_fid("target", &row.target)?;
+    // A foreign target's API is where its home server publishes it (§5.2), not necessarily
+    // `https://<domain>`.
     let base = if is_local(state, &target) {
-        state.config.public_url.trim_end_matches('/').to_owned()
+        format!(
+            "{}{CORE_BASE_PATH}",
+            state.config.public_url.trim_end_matches('/')
+        )
     } else {
-        format!("https://{}", target.domain())
+        state.federation.resolver.api_base(&target.host()).await
     };
-    let mut location = format!("{base}{CORE_BASE_PATH}/services/discover/{target}");
+    let mut location = format!("{base}/services/discover/{target}");
     if let Some(service) = service {
         location.push('/');
         location.push_str(service);
@@ -996,6 +1002,36 @@ async fn import(
     ))
 }
 
+/// Deletes the Pocket ID user behind `fid` through the admin API, if Pocket ID is configured. The
+/// user is the account row's external ID and the subjects of the actor's sessions issued by Pocket ID. A user Pocket ID does not know is fine.
+async fn delete_pocket_user(state: &AppState, fid: &Fid) -> Result<(), ApiError> {
+    let Some(config) = state.config.pocket_id.as_ref() else {
+        return Ok(());
+    };
+    // Only subjects of Pocket ID itself (its issuer is its public URL): another identity
+    // provider's subject must never be taken for a Pocket ID user.
+    let mut subjects: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT oidc_sub FROM sessions WHERE actor_fid = $1 AND rtrim(oidc_iss, '/') = $2",
+    )
+    .bind(fid.to_string())
+    .bind(config.public_url.trim_end_matches('/'))
+    .fetch_all(&state.pool)
+    .await?;
+    if let Some(actor) = state.actors().find_by_localpart(fid.local_name()).await?
+        && !subjects.contains(&actor.external_id)
+    {
+        subjects.push(actor.external_id);
+    }
+    let pocket = PocketAdmin::new(config);
+    for sub in subjects {
+        match pocket.delete_user(&sub).await {
+            Ok(()) | Err(AdminError::NotFound) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 /// `DELETE /account`: deletes the actor's account on this server (§12.5 step 5). A sensitive
 /// action. Sessions end, stored data goes, an active redirect becomes permanent. ID-Certs stay,
 /// so signatures made earlier verify.
@@ -1005,6 +1041,10 @@ async fn delete_account(
 ) -> Result<StatusCode, ApiError> {
     let (fid, session) = caller(&state, &headers).await?;
     sensitive(&state, &headers, &fid, &session).await?;
+    // The person's user at the identity provider goes first: if it cannot be reached, nothing
+    // is erased and the request can be repeated. Without this they could sign in again and
+    // would get a fresh account.
+    delete_pocket_user(&state, &fid).await?;
     for hooks in state.migration.all() {
         hooks.erase(&fid).await?;
     }

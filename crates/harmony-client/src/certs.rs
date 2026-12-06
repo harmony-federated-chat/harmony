@@ -206,13 +206,19 @@ impl HttpCertResolver {
 
 /// Fetches an actor's approval statements from its provider and files them.
 async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
-    let base = shared
-        .servers
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(fid.domain())
-        .cloned()
-        .unwrap_or_else(|| format!("https://{}", fid.domain()));
+    // The provider is reached at the actor's host, `domain` or `domain:port` (core §3.1).
+    let host = fid.host();
+    let base = {
+        let servers = shared
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        servers
+            .get(&host)
+            .or_else(|| servers.get(fid.domain()))
+            .cloned()
+            .unwrap_or_else(|| format!("https://{host}"))
+    };
     let found = get_json(&shared, &format!("{base}{CHAT}/approvals/{fid}")).await;
     let mut state = lock(&shared.state);
     state.approvals_inflight.remove(&fid.to_string());
