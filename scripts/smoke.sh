@@ -311,6 +311,7 @@ echo "ok: deleting a user and removing a passkey ask for the confirmation too, a
 # /api/users/{id} answers 2xx once and 404 afterwards (which the server treats as done).
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $user_hsat" "$base/.p2/core/v1/account")" != 204 ]
 [ "$(pid_api "users/$login_id" | json "d['username']")" = loginsmoke ]
+api_key=$(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")
 gone_id=$(pid_post POST users '{"username":"gonesmoke","email":"gonesmoke@example.org","emailVerified":true,"firstName":"Gone","lastName":"Smoke","displayName":"Gone Smoke","isAdmin":false}' | json "d['id']")
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/users/$gone_id")" -lt 300 ]
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/users/$gone_id")" = 404 ]
