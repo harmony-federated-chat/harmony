@@ -85,3 +85,4 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Core §3.1 port in FIDs and server names | Implemented end to end; pDN `dc` carries the domain only (reading in spec-notes) | `chat_federation_ported_e2e`, `tests/federation.rs`, continuity with `HARMONY_TEST_PORTED=1` |
 | Core §12.5 account deletion (Pocket ID user, community hand-over), §12.2.1 redirect Location | Implemented | `tests/migration.rs`, `tests/peers_redirect.rs` |
 | Chat §3.5 owner hand-over | Implemented | `tests/migration.rs` |
+| Chat §4.2.7 device approval, §5.10.7 approval routes | Implemented (code comparison, link fragment proof, recovery, reset) | `chat_e2e` approval tests, `tests/approvals*`, e2ee pairing tests |

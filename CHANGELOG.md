@@ -141,6 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   signing in to the gateway and chat like any device; Settings → Bots in the desktop.
 - Device authorization flow (core §6.10): a new device shows a code and QR code, a signed-in device
   approves it in Settings → Approve a sign-in; "Sign in with another device" on the sign-in screen.
+- Device approval (chat §4.2.7): a new device gets no message keys until an existing device
+  approves it after comparing a 6-digit code (commit-reveal), a new-device link proves itself with a
+  secret in the URL fragment the server never sees, or the recovery code approves it; "start fresh"
+  needs step-up. Server sign-in labels are informational only.
+- Every new sign-in is shown on all of the user's devices with "This wasn't me"; Pocket ID emails a
+  notice when SMTP is set up. Login links made by administrators are recorded and shown in
+  Settings, Sessions.
 - Deleting an account also deletes its Pocket ID user; owned communities pass to the oldest admin,
   else the oldest member (deleted if empty). A foreign redirect's Location uses the target's
   published API base. Desktop: "Move my account" and "Finish a move" in Settings, Account.
