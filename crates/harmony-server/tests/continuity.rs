@@ -285,7 +285,7 @@ async fn trial_body(host: &Node, actor: &Actor) -> Value {
 #[tokio::test]
 async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_leaves_when_it_returns()
  {
-    let Some((mesh, a, b)) = pair_with_attempts("8").await else {
+    let Some((mesh, a, b)) = pair_with_attempts("40").await else {
         return;
     };
     let alice = a.actor("alice").await;
@@ -304,7 +304,7 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
         (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
     );
     // More attempts do: restricted, and the session is told (opcode 13).
-    for _ in 0..8 {
+    for _ in 0..40 {
         b.state.federation.resolver.probe(a_host()).await;
     }
     assert_eq!(continuity::sweep(&b.state).await, 1);
@@ -374,6 +374,44 @@ async fn a_connection_made_in_continuity_mode_hears_it_first() {
             }
         ))
     );
+}
+
+#[tokio::test]
+async fn concurrent_sweeps_announce_a_transition_only_once() {
+    let Some((mesh, a, b)) = pair().await else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    let url = serve(&b).await;
+    let (_client, mut events) = connect(&url, &token).await;
+    a_goes_down(&mesh).await;
+    // Enough attempts for the home server to count as unreachable, then many sweeps at once
+    // (the periodic sweeper runs beside any explicit one).
+    for _ in 0..8 {
+        b.state.federation.resolver.probe(a_host()).await;
+    }
+    let sweeps: Vec<_> = (0..8)
+        .map(|_| {
+            let state = b.state.clone();
+            tokio::spawn(async move { continuity::sweep(&state).await })
+        })
+        .collect();
+    let mut changed = 0;
+    for sweep in sweeps {
+        changed += sweep.await.unwrap();
+    }
+    // The periodic sweeper may have won it before these did; no more than one ever does.
+    assert!(changed <= 1, "{changed} sweeps announced the transition");
+    assert_eq!(
+        next_mode(&mut events).await,
+        ContinuityModeChange::Entered {
+            profile: ContinuityProfile::Restricted
+        }
+    );
+    // Opcode 13 is sent on transitions only (§10.7.10): nothing follows.
+    let more = tokio::time::timeout(Duration::from_millis(1500), next_mode(&mut events)).await;
+    assert!(more.is_err(), "a second mode event arrived: {more:?}");
 }
 
 #[tokio::test]
@@ -492,7 +530,9 @@ async fn a_degraded_message_of_a_certificate_revoked_before_it_was_sent_resolves
 
     // The certificate was revoked at A a minute ago, but B has not heard (A went down first).
     a_goes_down(&mesh).await;
-    continuity::sweep(&b.state).await;
+    for _ in 0..8 {
+        b.state.federation.resolver.probe(a_host()).await;
+    }
     continuity::sweep(&b.state).await;
     let (status, _) = b
         .call(
