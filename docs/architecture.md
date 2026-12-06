@@ -225,3 +225,42 @@ the identity provider; clients never see an IdP token.
 `harmony-client::login` has the client side: `LoopbackLogin` (native),
 `PendingLogin` (for a web redirect) and `SessionsClient`. Routes and payload
 choices are in [spec-notes.md](spec-notes.md).
+
+## Desktop: where to change what
+
+`crates/harmony-desktop/src/`. Logic lives in `state.rs` (testable without iced); `app/` wires it to the backend and iced (Elm style: `Msg` in, `Task` out); `view/` only draws. Neither `app/` nor `view/` has a file over about 900 lines.
+
+| Change | Files |
+|---|---|
+| New backend call | the `Backend` trait in `backend.rs` (plus its types) → `real/` (`mod.rs`, or the topic file: `account.rs`, `roles.rs`, `moderation.rs`, `profile.rs`, `rail.rs`, `live*.rs`; wire/domain mapping in `map.rs`) → `mock.rs` (`mock_admin.rs`, `mock_automation.rs` for the admin and bot parts) |
+| New `Msg` | add the variant to the enum in `app/mod.rs`, under its area heading; handle it in `update_<area>` in `app/<area>.rs`; add the variant to the matching line in `App::update_msg` (the dispatcher, exhaustive), or the compiler tells you |
+| New screen or dialog | a `Dialog` variant in `app/mod.rs`; opening and submitting in `app/dialogs.rs` (`OpenDialog`, `dialog_submit`, `dialog_done`); drawing in `view/dialog/<kind>.rs` and the kind's line in `view/dialog/mod.rs`. A whole feature with its own state gets a pair like `moderation.rs` + `view_moderation.rs` |
+| Theme colours | `theme.rs`: `theme::t()` returns the palette of the mode in use; tokens come from `tokens_gen.rs` |
+| Markdown | `mdview.rs` draws parsed Markdown (the parser is `harmony-markdown`); mentions, emoji and links in plain text are in `richtext.rs` |
+| Test hooks | `HARMONY_DESKTOP_MOCK=1` runs on `mock.rs`; `HARMONY_MOCK_SIGNED_IN=1` skips login; `HARMONY_MOCK_OPEN=<requests\|create-community\|security\|settings\|mention\|bio\|profile>` is handled in `app/navigation.rs` (`Msg::Initial`); `HARMONY_DESKTOP_OPEN_MODERATION`, `HARMONY_DESKTOP_OPEN_MEMBER_ROLES` and `HARMONY_DESKTOP_SHOT` are read in `App::boot` (`app/mod.rs`); `HARMONY_DESKTOP_SCREENSHOT=<png>` (+ `_DELAY_MS`) saves the window and exits (`screenshot_task`) |
+
+### `app/` (one `impl App` per area, each with `update_<area>` and its helpers)
+
+| File | Area |
+|---|---|
+| `mod.rs` | `Msg`, `Dialog`, `Form`, `App`, `boot`, `subscription`, `update_msg` (the dispatcher), small misc messages |
+| `login.rs` | sign-in, invite, code and sign-out flows |
+| `navigation.rs` | `Initial`, communities, channels, conversations, `start_main`, `after_navigation` |
+| `dms.rs` | DM requests, personal invite links, privacy |
+| `rail.rs` | server rail: folders, drag, menu, saving |
+| `timeline.rs` | pages, live events, hover, reactions, read receipts |
+| `attachments.rs` | previews, saving, uploads, images (`fetch_images`) |
+| `composer.rs` | typing, mentions (`refresh_mention`), `submit`, reply, edit, delete |
+| `dialogs.rs` | `dialog_submit` and `dialog_done` for every dialog kind |
+| `settings.rs` | tabs, sessions, presence, accent and theme |
+| `profile.rs` | profile page, personas, bio |
+
+`view/` mirrors this: `mod.rs` (`view`, `face`, `avatar`, `modal`, fonts), `login`, `rail`, `navigation` (sidebar, DM and channel lists), `timeline` (main area, messages), `attachments`, `composer`, `members`, `settings`, and `dialog/` (`mod.rs` dispatches by kind to `community`, `dm`, `persona`, `account`, `viewer`; shared `dialog_input`, `dialog_buttons`, `dialog_err`). A `Msg` or view moves between areas freely: the files share names through `use super::*`.
+
+### Tests
+
+Run in the dev container (see `RUN` in the Makefile), with a filter:
+- `cargo test -p harmony-desktop state::` — pure logic (`state.rs`, `state_tests.rs`);
+- `cargo test -p harmony-desktop app::composer` (or `app::login`, `app::profile`, `app::timeline`) — update tests sit in the area file they test;
+- `cargo test -p harmony-desktop mock::`, `mdview::`, `richtext::` — mock backend, Markdown, mentions;
+- real backend, against a throwaway PostgreSQL: `make test-db-only T="-p harmony-desktop real::tests::<filter>" CARGO_TARGET_VOL=harmony-target-<branch>` (tests in `real/tests.rs`).
