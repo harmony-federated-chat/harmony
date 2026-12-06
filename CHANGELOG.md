@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- DM message requests (chat spec §3.3.1, §4.3.8, v0.2): a DM from someone new waits as a request
+  (Accept, Ignore, Block, Block and report); the recipient's devices join the DM's MLS group only
+  on accept; the first message is sealed to the recipient's hybrid (X-Wing) request key and shown
+  as unverified; "who can message me" settings with a per-community toggle, enforced by the
+  provider with rate limits; no read receipts while a DM is a request.
 - Moderation (chat spec §2.12–2.15, v0.2): audit log with `VIEW_AUDIT_LOG`, per-channel slow mode,
   member timeouts, host auto-moderation on metadata (mentions, rate, attachments, new members),
   encrypted keyword rules enforced by members' apps, and a desktop moderation screen for reports,
