@@ -90,11 +90,7 @@ impl Mesh {
             .cloned()
             .ok_or_else(|| PeerError::Unreachable(format!("unknown host {domain}")))?;
         let response = router
-            .oneshot(
-                Request::get(path)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         match response.status() {
@@ -111,8 +107,11 @@ impl Mesh {
 impl Peers for Mesh {
     fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
         Box::pin(async move {
-            self.get_path(fid.domain(), &format!("/.p2/harmony-chat/v0/approvals/{fid}"))
-                .await
+            self.get_path(
+                fid.domain(),
+                &format!("/.p2/harmony-chat/v0/approvals/{fid}"),
+            )
+            .await
         })
     }
 

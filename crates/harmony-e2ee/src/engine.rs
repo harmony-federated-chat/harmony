@@ -361,7 +361,7 @@ pub struct E2eeEngine<S: Storage> {
     identity: SigningKey,
     cert: IdCert,
     /// Evaluated approval statements by actor, keyed by a digest of the statements (§4.2.7).
-    approval_cache: std::sync::Mutex<HashMap<String, ([u8; 32], Option<ApprovalSet>)>>,
+    approval_cache: std::sync::Mutex<HashMap<String, CachedApprovals>>,
 }
 
 impl<S: Storage> std::fmt::Debug for E2eeEngine<S> {
@@ -2154,6 +2154,9 @@ struct Pin {
     issued_at: u64,
 }
 
+/// An actor's evaluated approvals, keyed by a digest of the statements they came from.
+type CachedApprovals = ([u8; 32], Option<ApprovalSet>);
+
 impl<S: Storage> E2eeEngine<S> {
     /// The session's identity key: the key approvals of this device name.
     #[must_use]
@@ -2216,11 +2219,8 @@ impl<S: Storage> E2eeEngine<S> {
         resolver: &dyn CertResolver,
     ) -> Result<ApprovalStatement, E2eeError> {
         let invalid = |why: &str| E2eeError::InvalidCredential(why.to_owned());
-        let fid: harmony_core::fid::Fid = self
-            .device
-            .fid
-            .parse()
-            .map_err(|_| invalid("own fid"))?;
+        let fid: harmony_core::fid::Fid =
+            self.device.fid.parse().map_err(|_| invalid("own fid"))?;
         let session: harmony_core::session_id::SessionId =
             session_id.parse().map_err(|_| invalid("session id"))?;
         let certs = match resolver.session_certs(&fid, &session) {
@@ -2319,15 +2319,16 @@ impl<S: Storage> E2eeEngine<S> {
         let own = group.own_leaf_index();
         for m in group.members().filter(|m| m.index != own) {
             let cred = HarmonyCredential::from_mls(&m.credential)?;
-            let (device, key) = match cred.validate_key(&m.signature_key, resolver, self.now_ms(), false) {
-                Ok(found) => found,
-                Err(E2eeError::CertPending) => return Err(E2eeError::CertPending),
-                Err(_) => continue,
-            };
+            let (device, key) =
+                match cred.validate_key(&m.signature_key, resolver, self.now_ms(), false) {
+                    Ok(found) => found,
+                    Err(E2eeError::CertPending) => return Err(E2eeError::CertPending),
+                    Err(_) => continue,
+                };
             if device.fid.to_string() != self.device.fid {
                 continue;
             }
-            out.push(self.approve_device(&device.session_id.to_string(), &key, "migration")?);
+            out.push(self.approve_device(device.session_id.as_ref(), &key, "migration")?);
         }
         Ok(out)
     }
@@ -2373,12 +2374,14 @@ impl<S: Storage> E2eeEngine<S> {
             Lookup::Pending => return Err(E2eeError::CertPending),
             Lookup::NotFound => Vec::new(),
         };
-        let set = self.evaluated(&fid, &statements)?;
+        let set = self.evaluated(&fid, &statements);
         let Some(set) = set else {
-            return Err(E2eeError::NotApproved(format!("{fid} has no approved devices")));
+            return Err(E2eeError::NotApproved(format!(
+                "{fid} has no approved devices"
+            )));
         };
         self.pin(&fid, &set)?;
-        if set.is_device_approved(&device.session_id.to_string(), key) {
+        if set.is_device_approved(device.session_id.as_ref(), key) {
             Ok(())
         } else {
             Err(E2eeError::NotApproved(format!(
@@ -2388,11 +2391,7 @@ impl<S: Storage> E2eeEngine<S> {
         }
     }
 
-    fn evaluated(
-        &self,
-        fid: &str,
-        statements: &[ApprovalStatement],
-    ) -> Result<Option<ApprovalSet>, E2eeError> {
+    fn evaluated(&self, fid: &str, statements: &[ApprovalStatement]) -> Option<ApprovalSet> {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         for st in statements {
@@ -2406,11 +2405,11 @@ impl<S: Storage> E2eeEngine<S> {
         if let Some((d, set)) = cache.get(fid)
             && *d == digest
         {
-            return Ok(set.clone());
+            return set.clone();
         }
         let set = ApprovalSet::evaluate(fid, statements);
         cache.insert(fid.to_owned(), (digest, set.clone()));
-        Ok(set)
+        set
     }
 
     /// Pins the actor's root on first sight. A newer root replaces the pin and is reported as

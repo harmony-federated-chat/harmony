@@ -26,7 +26,7 @@ use super::inner::{ClientStorage, Inner};
 
 /// How long after the user let a device in (device flow, new-device link) its sign-in is
 /// approved without asking.
-pub(crate) const IMPLIED_FOR: Duration = Duration::from_secs(20 * 60);
+pub(crate) const IMPLIED_FOR: Duration = Duration::from_mins(20);
 
 fn e2ee(err: E2eeError) -> ChatError {
     ChatError::from(err)
@@ -35,14 +35,11 @@ fn e2ee(err: E2eeError) -> ChatError {
 /// The approval statements of `fid` at its provider.
 pub(crate) async fn statements(api: &Api, fid: &str) -> ChatResult<Vec<ApprovalStatement>> {
     let answer = api.get(&format!("/approvals/{fid}")).await?;
-    Ok(answer["items"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default())
+    Ok(answer["items"].as_array().map_or_else(Vec::new, |a| {
+        a.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect()
+    }))
 }
 
 pub(crate) async fn publish(
@@ -134,8 +131,13 @@ impl<S: ClientStorage> Inner<S> {
         if implied {
             let st = {
                 let engine = self.engine.lock().await;
-                approve_when_known(&engine, &sign_in.session_id, &sign_in.sign_in_method, &*self.resolver)
-                    .await?
+                approve_when_known(
+                    &engine,
+                    &sign_in.session_id,
+                    &sign_in.sign_in_method,
+                    &*self.resolver,
+                )
+                .await?
             };
             publish(&self.api, &[st], false).await?;
         }
@@ -229,7 +231,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .filter(|d| d["approved"] == false && d["session_id"] != self.inner.me.session_id)
             .filter_map(|d| serde_json::from_value(d.clone()).ok())
             .collect();
-        out.sort_by(|a, b| b.signed_in_at.cmp(&a.signed_in_at));
+        out.sort_by_key(|s| std::cmp::Reverse(s.signed_in_at));
         Ok(out)
     }
 

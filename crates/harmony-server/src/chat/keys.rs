@@ -188,14 +188,14 @@ async fn device_approved(state: &ChatState, caller: &Caller) -> ChatResult<bool>
     if !state.approvals_enforced() {
         return Ok(true);
     }
-    Ok(sqlx::query_scalar(
-        "SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2",
+    Ok(
+        sqlx::query_scalar("SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2")
+            .bind(&caller.fid)
+            .bind(&caller.session)
+            .fetch_optional(state.pool())
+            .await?
+            .unwrap_or(false),
     )
-    .bind(&caller.fid)
-    .bind(&caller.session)
-    .fetch_optional(state.pool())
-    .await?
-    .unwrap_or(false))
 }
 
 /// Asks the first device of an actor to create the personal group (spec §4.3.7).

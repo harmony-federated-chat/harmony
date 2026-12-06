@@ -221,12 +221,11 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
             let statements = value
                 .as_ref()
                 .and_then(|v| v["items"].as_array())
-                .map(|a| {
+                .map_or_else(Vec::new, |a| {
                     a.iter()
                         .filter_map(|v| serde_json::from_value(v.clone()).ok())
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             state
                 .approvals
                 .insert(fid.to_string(), (statements, Instant::now()));

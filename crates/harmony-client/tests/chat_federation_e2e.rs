@@ -20,12 +20,12 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use fed_support::{Actor, Mesh, Node};
+use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatEvents, Event, NewInvite, StaticTokenSource,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
-use harmony_client::certs::HttpCertResolver;
 use harmony_e2ee::approval::ApprovalStatement;
 use harmony_e2ee::{ApprovalStatus, CertResolver, Lookup, MemoryStore, SessionCerts};
 use harmony_server::repo::ServiceRepo;
@@ -592,7 +592,10 @@ async fn members_on_another_server_refuse_an_unapproved_device() {
     let honest = a.actor("alice").await;
     directory.add(&a, &honest);
     let (honest_c, _honest_ev) = start("a.test", &honest, &urls, &directory).await;
-    assert_eq!(honest_c.approval_status().await.unwrap(), ApprovalStatus::Waiting);
+    assert_eq!(
+        honest_c.approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
     honest_c.connect_host("b.test").await.unwrap();
     let flag = |session: String| {
         let pool = b.pool.clone();
@@ -608,7 +611,10 @@ async fn members_on_another_server_refuse_an_unapproved_device() {
     };
     let deadline = tokio::time::Instant::now() + WAIT;
     while flag(honest.session_id.to_string()).await.is_none() {
-        assert!(tokio::time::Instant::now() < deadline, "b.test never saw the device");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "b.test never saw the device"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(flag(honest.session_id.to_string()).await, Some(false));

@@ -25,12 +25,12 @@ use harmony_client::chat::{
     MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
 };
 use harmony_client::login::StepUpPrompt;
-use harmony_e2ee::ApprovalStatus;
-use harmony_e2ee::approval::ApprovalStatement;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
+use harmony_e2ee::ApprovalStatus;
+use harmony_e2ee::approval::ApprovalStatement;
 use harmony_e2ee::signing::serial_to_uint64s;
 use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
 use harmony_server::chat::{
@@ -136,9 +136,8 @@ impl ChatSensitive for OpenSensitive {
     fn check<'a>(
         &'a self,
         _: &'a axum::http::HeaderMap,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<(), axum::response::Response>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), axum::response::Response>> + Send + 'a>>
+    {
         Box::pin(async { Ok(()) })
     }
 }
@@ -923,7 +922,12 @@ async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(reads_nothing(&minted, &general).await, "no message keys");
     assert!(
-        !minted.c().vault_status().await.unwrap().this_device_holds_key,
+        !minted
+            .c()
+            .vault_status()
+            .await
+            .unwrap()
+            .this_device_holds_key,
         "no vault key by device sync"
     );
 

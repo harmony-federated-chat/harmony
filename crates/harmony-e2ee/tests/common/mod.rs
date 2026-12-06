@@ -92,7 +92,12 @@ impl CertResolver for TestResolver {
 impl TestResolver {
     /// Publishes a statement on the actor's provider.
     pub fn publish(&self, st: ApprovalStatement) {
-        self.1.write().unwrap().entry(st.fid.clone()).or_default().push(st);
+        self.1
+            .write()
+            .unwrap()
+            .entry(st.fid.clone())
+            .or_default()
+            .push(st);
     }
 
     pub fn statements(&self, fid: &str) -> Vec<ApprovalStatement> {

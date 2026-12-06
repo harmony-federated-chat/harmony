@@ -29,10 +29,7 @@ fn an_unapproved_device_is_not_added_and_members_refuse_its_join() {
     w.pump();
     // The home server makes a session for alice that none of her devices approved.
     let x = w.add_unapproved_device(ALICE, "ax");
-    assert_eq!(
-        w.status(&x),
-        ApprovalStatus::Waiting
-    );
+    assert_eq!(w.status(&x), ApprovalStatus::Waiting);
     // A lease that lists it: the member skips it.
     let epoch = w.engine(&a1).group_epoch(&gid);
     assert_eq!(
@@ -81,10 +78,7 @@ fn an_approved_device_is_added_and_synced() {
         .approve_device(&x.session_id, &subject, "prompt")
         .unwrap();
     w.resolver.publish(st);
-    assert_eq!(
-        w.status(&x),
-        ApprovalStatus::Approved
-    );
+    assert_eq!(w.status(&x), ApprovalStatus::Approved);
     w.reconcile(&personal, &a1, std::slice::from_ref(&x), &[], false)
         .expect("added to the personal group");
     w.pump();
@@ -131,10 +125,7 @@ fn the_vault_key_approves_when_no_device_is_left() {
         .unwrap();
     let st = w.engine(&x).approve_self_with_vault("recovery").unwrap();
     w.resolver.publish(st);
-    assert_eq!(
-        w.status(&x),
-        ApprovalStatus::Approved
-    );
+    assert_eq!(w.status(&x), ApprovalStatus::Approved);
     w.reconcile(&gid, &b, std::slice::from_ref(&x), &[], false)
         .expect("bob adds it");
     w.pump();
@@ -152,14 +143,14 @@ fn a_new_root_is_a_reset_and_a_rollback_is_refused() {
     w.reconcile(&gid, &b, std::slice::from_ref(&a1), &[], false)
         .expect("bob adds alice");
     w.pump();
-    assert_eq!(w.engine(&b).take_approval_resets().unwrap(), Vec::<String>::new());
+    assert_eq!(
+        w.engine(&b).take_approval_resets().unwrap(),
+        Vec::<String>::new()
+    );
     // A device that starts fresh (no device, no recovery code) makes a new root.
     w.clock.advance(1000);
     let z = w.add_unapproved_device(ALICE, "az");
-    assert_eq!(
-        w.status(&z),
-        ApprovalStatus::Waiting
-    );
+    assert_eq!(w.status(&z), ApprovalStatus::Waiting);
     let root = w.engine(&z).approval_root("reset").unwrap();
     w.resolver.publish(root);
     w.reconcile(&gid, &b, std::slice::from_ref(&z), &[], false)
@@ -167,12 +158,12 @@ fn a_new_root_is_a_reset_and_a_rollback_is_refused() {
     w.pump();
     // Bob's client records the reset, once.
     assert_eq!(w.engine(&b).take_approval_resets().unwrap(), [ALICE]);
-    assert_eq!(w.engine(&b).take_approval_resets().unwrap(), Vec::<String>::new());
-    // The old device is no longer approved.
     assert_eq!(
-        w.status(&a1),
-        ApprovalStatus::Waiting
+        w.engine(&b).take_approval_resets().unwrap(),
+        Vec::<String>::new()
     );
+    // The old device is no longer approved.
+    assert_eq!(w.status(&a1), ApprovalStatus::Waiting);
     // A server that serves the old tree again cannot roll bob back.
     w.resolver.1.write().unwrap().insert(ALICE.into(), old);
     let a5 = w.add_unapproved_device(ALICE, "a5");
@@ -185,7 +176,10 @@ fn a_new_root_is_a_reset_and_a_rollback_is_refused() {
     let kp = w.host.claim(&a5).unwrap();
     let resolver = w.resolver.clone();
     let refused = w.engine(&b).validate_key_package(&kp, &a5, &resolver);
-    assert!(matches!(refused, Err(E2eeError::NotApproved(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(E2eeError::NotApproved(_))),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -198,10 +192,7 @@ fn migration_approves_the_devices_of_the_personal_group() {
     w.pump();
     // Devices from before approvals existed: the provider has no statements.
     w.resolver.1.write().unwrap().clear();
-    assert_eq!(
-        w.status(&a2),
-        ApprovalStatus::NoRoot
-    );
+    assert_eq!(w.status(&a2), ApprovalStatus::NoRoot);
     let resolver = w.resolver.clone();
     let statements = w.engine(&a1).migration_statements(&resolver).unwrap();
     assert_eq!(statements.len(), 2, "the root and a2");
@@ -209,9 +200,6 @@ fn migration_approves_the_devices_of_the_personal_group() {
         w.resolver.publish(st);
     }
     for d in [&a1, &a2] {
-        assert_eq!(
-            w.status(d),
-            ApprovalStatus::Approved
-        );
+        assert_eq!(w.status(d), ApprovalStatus::Approved);
     }
 }

@@ -1238,16 +1238,22 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     let Some(env) = env().await else { return };
     // A person of its own: other tests sign bob in at the same time.
     let carol = format!("carol-{}", env.tag);
-    env.pocket
-        .lock()
-        .unwrap()
-        .users
-        .push(user(&carol, &carol, &format!("{carol}@example.org"), false));
+    env.pocket.lock().unwrap().users.push(user(
+        &carol,
+        &carol,
+        &format!("{carol}@example.org"),
+        false,
+    ));
     let (boss, _) = env.session("boss").await;
     let (bob, bob_record) = env.session(&carol).await;
-    assert_eq!(sign_in_of(&env.pool, bob_record).await.0.as_deref(), Some("browser"));
+    assert_eq!(
+        sign_in_of(&env.pool, bob_record).await.0.as_deref(),
+        Some("browser")
+    );
     // A link bob makes for his new device: the next sign-in counts as approved by this session.
-    let (status, _) = env.call("POST", "/me/login-link", Some(&bob), None, None).await;
+    let (status, _) = env
+        .call("POST", "/me/login-link", Some(&bob), None, None)
+        .await;
     assert_eq!(status, 200);
     let (_, bob_new) = env.session(&carol).await;
     assert_eq!(
@@ -1256,7 +1262,10 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     );
     // The link is used up: the sign-in after it is a plain one.
     let (_, bob_third) = env.session(&carol).await;
-    assert_eq!(sign_in_of(&env.pool, bob_third).await.0.as_deref(), Some("browser"));
+    assert_eq!(
+        sign_in_of(&env.pool, bob_third).await.0.as_deref(),
+        Some("browser")
+    );
     // An administrator's link for bob is recorded, labels the sign-in and is shown to bob.
     let (status, _) = env
         .call(
@@ -1276,8 +1285,14 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     let (status, links) = env.get("/me/login-links", &bob).await;
     assert_eq!(status, 200, "{links}");
     let items = links["items"].as_array().unwrap();
-    let admin = items.iter().find(|l| l["kind"] == "admin").expect("the admin link");
-    assert!(admin["created_by"].as_str().unwrap().starts_with("boss"), "{admin}");
+    let admin = items
+        .iter()
+        .find(|l| l["kind"] == "admin")
+        .expect("the admin link");
+    assert!(
+        admin["created_by"].as_str().unwrap().starts_with("boss"),
+        "{admin}"
+    );
     assert_eq!(admin["session_record"], json!(minted.to_string()));
     assert!(admin["created_at"].as_u64().is_some() && admin["expires_at"].as_u64().is_some());
     // The administrator's own list does not show bob's links.

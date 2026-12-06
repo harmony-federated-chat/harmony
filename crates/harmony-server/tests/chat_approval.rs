@@ -74,7 +74,10 @@ async fn publish_stepped(w: &World, u: &User, statements: Value) -> (StatusCode,
             &[("X-P2-Sensitive-Solution", "ok")],
         )
         .await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn get_public(w: &World, path: &str) -> (StatusCode, Value) {
@@ -116,16 +119,25 @@ async fn statements_are_verified_stored_and_served() {
     assert_eq!(body["approved"], json!([alice.session]));
     // A second root needs `reset`.
     let (status, body) = publish(&w, &phone, json!([root(&phone)])).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "ALREADY_EXISTS"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "ALREADY_EXISTS")
+    );
     // A statement nobody approved can sign is refused, and so is one for another actor.
     let stranger = w.user();
     let forged = approval_as(&stranger, &alice.fid, &phone, "code");
     let (status, body) = publish(&w, &alice, json!([forged])).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "SIGNATURE_INVALID")
+    );
     let mut other = approval(&alice, &phone, "code");
     other["fid"] = json!(stranger.fid);
     let (status, body) = publish(&w, &alice, json!([other])).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
     // An approval from the prompt is a sensitive action (core §6.6).
     let prompt = approval(&alice, &phone, "prompt");
     let (status, _) = publish(&w, &alice, json!([prompt.clone()])).await;
@@ -134,7 +146,9 @@ async fn statements_are_verified_stored_and_served() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let approved = w.events.for_actor(&alice.fid, "device.approved");
     assert!(
-        approved.iter().any(|e| e.data["session_id"] == phone.session),
+        approved
+            .iter()
+            .any(|e| e.data["session_id"] == phone.session),
         "{approved:?}"
     );
     // Served without authentication: members on other servers verify them (§5.10.7).
@@ -192,10 +206,7 @@ async fn unapproved_devices_get_no_group_lease_or_key_package() {
     )
     .await;
     let (_, groups) = w.get(&admin_made, "/mls/groups").await;
-    assert!(
-        groups["items"].as_array().unwrap().is_empty(),
-        "{groups}"
-    );
+    assert!(groups["items"].as_array().unwrap().is_empty(), "{groups}");
     let (status, _) = w
         .get(&admin_made, &format!("/mls/groups/{gid}/group-info"))
         .await;
@@ -244,10 +255,17 @@ async fn starting_fresh_is_a_sensitive_reset_that_unapproves_the_old_devices() {
     for u in [&alice, &fresh] {
         w.get(u, "/mls/key-packages/count").await;
     }
-    assert_eq!(publish(&w, &alice, json!([root(&alice)])).await.0, StatusCode::OK);
+    assert_eq!(
+        publish(&w, &alice, json!([root(&alice)])).await.0,
+        StatusCode::OK
+    );
     let body = json!({ "statements": [root(&fresh)], "reset": true });
     let (status, _) = w.post(&fresh, "/me/approvals", body.clone()).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "a reset needs the step-up");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a reset needs the step-up"
+    );
     let (status, _, bytes) = w
         .raw(
             Some(&fresh),
@@ -258,7 +276,12 @@ async fn starting_fresh_is_a_sensitive_reset_that_unapproves_the_old_devices() {
             &[("X-P2-Sensitive-Solution", "ok")],
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     let resets = w.events.for_actor(&alice.fid, "device.reset");
     assert!(
         resets.iter().any(|e| e.data["session_id"] == fresh.session),

@@ -66,7 +66,10 @@ fn is_local(state: &ChatState, fid: &str) -> bool {
 }
 
 /// `GET /approvals/{fid}`: public, like certificates (core §9.6).
-async fn served(State(state): State<ChatState>, Path(fid): Path<String>) -> ChatResult<Json<Value>> {
+async fn served(
+    State(state): State<ChatState>,
+    Path(fid): Path<String>,
+) -> ChatResult<Json<Value>> {
     let fid = util::fid("fid", &fid)?;
     if !is_local(&state, &fid) {
         return Err(ChatError::not_found());
@@ -170,8 +173,7 @@ async fn store(
             ApprovalKind::Device => "device",
             ApprovalKind::Vault => "vault",
         };
-        let text = String::from_utf8(st.to_jcs().map_err(|_| invalid())?)
-            .map_err(|_| invalid())?;
+        let text = String::from_utf8(st.to_jcs().map_err(|_| invalid())?).map_err(|_| invalid())?;
         sqlx::query(
             "INSERT INTO chat_device_approvals \
              (fid, kind, session_id, statement, signature_hash, issued_at, created_at) \
@@ -219,7 +221,7 @@ async fn apply(
     set: Option<&ApprovalSet>,
     local: bool,
 ) -> ChatResult<()> {
-    let sessions: BTreeSet<String> = set.map(ApprovalSet::sessions).unwrap_or_default();
+    let sessions: BTreeSet<String> = set.map_or_else(BTreeSet::new, ApprovalSet::sessions);
     let changed: Vec<(String, bool)> = sqlx::query_as(
         "UPDATE chat_devices SET approved = (session_id = ANY($2)), approval_checked_at = $3 \
          WHERE fid = $1 AND approved <> (session_id = ANY($2)) RETURNING session_id, approved",
@@ -267,14 +269,11 @@ pub(crate) async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()
             return Ok(());
         }
     };
-    let items: Vec<ApprovalStatement> = answer["items"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let items: Vec<ApprovalStatement> = answer["items"].as_array().map_or_else(Vec::new, |a| {
+        a.iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect()
+    });
     let set = ApprovalSet::evaluate(fid, &items);
     apply(state, fid, set.as_ref(), false).await
 }
@@ -297,17 +296,16 @@ pub(crate) async fn device_add_event(
     .fetch_optional(state.pool())
     .await?;
     let (hint, method, approver, at) = row.unwrap_or((None, None, None, now_ms()));
-    let approved: bool = sqlx::query_scalar(
-        "SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2",
-    )
-    .bind(fid)
-    .bind(session)
-    .fetch_optional(state.pool())
-    .await?
-    .unwrap_or(false);
+    let is_approved: bool =
+        sqlx::query_scalar("SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2")
+            .bind(fid)
+            .bind(session)
+            .fetch_optional(state.pool())
+            .await?
+            .unwrap_or(false);
     Ok(json!({
         "session_id": session, "client_hint": hint,
         "sign_in_method": method.unwrap_or_else(|| "browser".to_owned()),
-        "approver_session": approver, "signed_in_at": at, "approved": approved,
+        "approver_session": approver, "signed_in_at": at, "approved": is_approved,
     }))
 }

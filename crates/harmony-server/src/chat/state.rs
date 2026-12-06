@@ -312,7 +312,8 @@ impl ChatState {
         if inserted && caller.local {
             // Statements may name the session before its first chat request.
             super::approvals::recompute(self, &caller.fid).await?;
-            let data = super::approvals::device_add_event(self, &caller.fid, &caller.session).await?;
+            let data =
+                super::approvals::device_add_event(self, &caller.fid, &caller.session).await?;
             self.publish(std::slice::from_ref(&caller.fid), "device.add", data)
                 .await;
         } else if !caller.local

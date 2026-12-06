@@ -39,8 +39,8 @@ pub mod wire;
 
 pub use b64::B64;
 pub use engine::{
-    AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine, EnvelopeDraft,
-    GroupMember, Joined, ReadyContent, ReconcileOutcome, Verification,
+    AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine,
+    EnvelopeDraft, GroupMember, Joined, ReadyContent, ReconcileOutcome, Verification,
 };
 pub use error::E2eeError;
 /// The openmls version this crate is built on.
