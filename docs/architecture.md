@@ -1,5 +1,7 @@
 # Architecture
 
+> **Repository split.** The desktop app (`crates/harmony-desktop`), the web client (`web/`), the chat spec (`docs/spec/`) and the design system (`docs/design/`) now live in their own repositories in the `harmony-federated-chat` organisation: harmony-desktop, harmony-web, harmony-spec and harmony-design. Sections below that describe them still apply; paths refer to those repositories.
+
 Harmony implements polyproto core v1.0-beta.16 and a chat extension built on
 top of it. This page describes the intended structure; at milestone M0 only the
 skeleton exists.

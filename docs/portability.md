@@ -21,7 +21,7 @@ port to Windows and macOS. Harmony ships no builds for them yet; this is what ke
 ## Checks
 
 - Windows: `make check-windows` (part of `make check`) runs
-  `cargo check -p harmony-desktop -p harmony-client --target x86_64-pc-windows-gnu` in the dev
+  `cargo check -p harmony-client --target x86_64-pc-windows-gnu` in the dev
   container, which has mingw and the Rust target. It type-checks only: nothing is linked or run, and the Windows SDK isn't needed. The C parts of
   the crypto dependencies (aws-lc-rs) are compiled by the build scripts with mingw, which is why
   the container has it. Linking a real Windows executable has not been tried.

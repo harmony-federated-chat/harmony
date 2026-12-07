@@ -21,7 +21,7 @@ RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:Z $(GIT_MOUNT) \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target -w /src $(IMAGE)
 
-.PHONY: desktop-install test-db-only dev-image fmt lint test test-db build check-windows image smoke desktop-smoke desktop-fed-smoke check interop desktop fed-up fed-down fed-smoke
+.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke
 
 dev-image:
 	$(PODMAN) build -t $(IMAGE) -f containers/dev.Containerfile containers
@@ -35,14 +35,12 @@ lint:
 		reuse lint'
 
 test:
-	$(RUN) sh -ec 'cargo test --workspace; \
-		cd web && npm ci && npm run check && npm test'
+	$(RUN) cargo test --workspace
 
 build:
 	$(RUN) sh -ec 'cargo build --workspace; \
 		cargo build -p harmony-wasm --target wasm32-unknown-unknown; \
-		cargo build -p harmony-e2ee --target wasm32-unknown-unknown; \
-		cd web && npm ci && npm run build'
+		cargo build -p harmony-e2ee --target wasm32-unknown-unknown'
 
 # Runs the database-backed tests against a throwaway Postgres container.
 test-db:
@@ -59,23 +57,9 @@ test-db:
 			--test sessions_repo --test oidc_login --test federation --test federation_client --test continuity \
 			--test chat_federation --test admin --test services --test personas --test keymaterial --test migration -- --nocapture; \
 			HARMONY_TEST_PORTED=1 cargo test -p harmony-server --test continuity -- --nocapture; \
-			cargo test -p harmony-client --test chat_e2e --test chat_federation_e2e --test chat_federation_ported_e2e --test bots_devices_e2e --test services --test personas --test migration -- --nocapture; \
-			cargo test -p harmony-desktop real::tests -- --nocapture'
-
-# Installs the desktop app for the current user on Linux: the binary from dist/, a desktop entry
-# and the app icon. The entry's name matches the window's app id, which is how Wayland desktops
-# find the icon (a window cannot set its own icon there).
-desktop-install: desktop
-	install -Dm755 dist/harmony-desktop $(HOME)/.local/bin/harmony-desktop
-	install -Dm644 packaging/linux/harmony-desktop.desktop $(HOME)/.local/share/applications/harmony-desktop.desktop
-	install -Dm644 assets/brand/icon-round.svg $(HOME)/.local/share/icons/hicolor/scalable/apps/harmony-desktop.svg
-	-update-desktop-database $(HOME)/.local/share/applications >/dev/null 2>&1
-	# A stale icon cache hides a new or changed icon; KDE also keeps its own rendered copy.
-	-gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor >/dev/null 2>&1
-	-rm -f $(HOME)/.cache/icon-cache.kcache
+			cargo test -p harmony-client --test chat_e2e --test chat_federation_e2e --test chat_federation_ported_e2e --test bots_devices_e2e --test services --test personas --test migration -- --nocapture'
 
 # Runs only the given tests against a throwaway PostgreSQL, e.g.
-#   make test-db-only T="-p harmony-desktop real::tests::roles"
 #   make test-db-only T="-p harmony-client --test chat_federation_e2e an_actor_of_another"
 test-db-only:
 	@set -e; \
@@ -89,20 +73,14 @@ test-db-only:
 		$(IMAGE) cargo test $(T) -- --nocapture
 
 # Builds the server container image (Docker format keeps HEALTHCHECK).
+# The image bundles the web client, built from a checkout of harmony-web (WEB_DIR).
+WEB_DIR ?= ../harmony-web
 image:
-	$(PODMAN) build --format docker -t localhost/harmony-server:dev -f Containerfile .
+	$(PODMAN) build --format docker --build-context websrc=$(WEB_DIR) -t localhost/harmony-server:dev -f Containerfile .
 
 # End-to-end test of the compose stack.
 smoke:
 	PODMAN="$(PODMAN)" scripts/smoke.sh
-
-# The desktop client against the compose stack, two users chatting through the real backend.
-desktop-smoke:
-	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CARGO_TARGET_VOL="$(CARGO_TARGET_VOL)" scripts/desktop-smoke.sh
-
-# The desktop client across the two federated stacks: a foreign invite link, chat both ways.
-desktop-fed-smoke:
-	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CARGO_TARGET_VOL="$(CARGO_TARGET_VOL)" scripts/desktop-fed-smoke.sh
 
 # Two full stacks (a.localhost, b.localhost) with a private test CA, to try and test
 # federation; see docs/federation-testing.md. Needs port 443 unless FED_HTTPS_PORT is set.
@@ -118,20 +96,14 @@ fed-smoke:
 	$(RUN) cargo build -p harmony-client --example fed_probe
 	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" FED_PROBE_VOL="$(CARGO_TARGET_VOL)" scripts/fed-smoke.sh
 
-# Release build of the desktop client into dist/ (gitignored). It links dynamically against
-# the container's older glibc, so it runs on a current Fedora host.
-desktop:
-	mkdir -p dist
-	$(RUN) sh -ec 'cargo build --release -p harmony-desktop && cp "$$CARGO_TARGET_DIR/release/harmony-desktop" dist/'
-
 # Interop tests against the polyproto-rs reference SDK (crate outside the workspace, its own
 # lockfile; fetches crates from crates.io). Not part of `check`.
 interop:
 	$(RUN) sh -ec 'cd interop/polyproto-rs && cargo test $(INTEROP_ARGS)'
 
-# Portability: the clients must still compile for Windows (mingw, no Windows SDK needed).
+# Portability: the client crates must still compile for Windows (mingw, no Windows SDK needed).
 # macOS can't be checked here (no Apple SDK); see docs/portability.md.
 check-windows:
-	$(RUN) cargo check -p harmony-desktop -p harmony-client --target x86_64-pc-windows-gnu
+	$(RUN) cargo check -p harmony-client --target x86_64-pc-windows-gnu
 
 check: lint test test-db build check-windows

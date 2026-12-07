@@ -20,6 +20,9 @@ x-harmony: &harmony
   build:
     context: ../..
     dockerfile: Containerfile
+    # The web client comes from the harmony-web repo (a sibling checkout by default).
+    additional_contexts:
+      websrc: ${HARMONY_WEB_DIR:-../../../harmony-web}
   image: ${FED_IMAGE:-localhost/harmony-server:fed}
   restart: unless-stopped
   volumes:

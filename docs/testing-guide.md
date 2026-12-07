@@ -1,5 +1,7 @@
 # Trying Harmony yourself
 
+> **Repository split.** The desktop app is built from the harmony-desktop repository (`make desktop` there, with this repository checked out next to it); the web client comes from harmony-web. Commands below that mention `make desktop`, `dist/harmony-desktop` or `make desktop-fed-smoke` run in harmony-desktop.
+
 This guide takes you from nothing to two people chatting end to end encrypted in the desktop
 app, first on one server, then across two. It uses `podman compose`; `docker compose` works the
 same. Everything runs on your machine.

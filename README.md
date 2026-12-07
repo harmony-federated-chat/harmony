@@ -1,9 +1,4 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup.svg">
-    <img src="assets/brand/lockup-light.svg" alt="harmony" width="360">
-  </picture>
-</p>
+<h1 align="center">harmony</h1>
 
 <h3 align="center">Community chat that only the members can read.</h3>
 
@@ -43,7 +38,7 @@ server goes down, you can keep chatting in communities hosted elsewhere until it
 with fine-grained permissions and per-channel overrides, invite links, DMs and group DMs,
 replies, reactions, mentions, attachments, typing indicators and unread markers.
 
-**Open from the spec up.** The chat protocol is a published [specification](docs/spec/harmony-chat.md)
+**Open from the spec up.** The chat protocol is a published [specification](https://github.com/harmony-federated-chat/harmony-spec)
 on top of unmodified polyproto core, so anyone can build a compatible client or server. The client
 libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 
@@ -59,26 +54,26 @@ libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 
 ## Try it on your machine
 
-This starts **two** Harmony servers, `a.localhost` and `b.localhost`, each with its own database and
-Pocket ID, so you can watch federation work. All you need is `make` and Podman.
+This repository holds the Rust libraries and the server. The apps live in their own repositories
+(see [The repositories](#the-repositories)). To start **two** Harmony servers, `a.localhost` and
+`b.localhost`, each with its own database and Pocket ID, so you can watch federation work, you
+need `make`, Podman and a checkout of [harmony-web](https://github.com/harmony-federated-chat/harmony-web)
+next to this one (the server image bundles the web client; set `WEB_DIR` / `HARMONY_WEB_DIR` to
+use another path):
 
 ```sh
+git clone git@github.com:harmony-federated-chat/harmony.git
+git clone git@github.com:harmony-federated-chat/harmony-web.git
+cd harmony
 make dev-image                      # build the toolchain container once
 FED_HTTPS_PORT=8443 make fed-up     # two servers behind one HTTPS proxy on port 8443
-make desktop                        # build the desktop app into dist/
 ```
 
-Then open the app once per server, each with its own profile:
-
-```sh
-HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem dist/harmony-desktop --profile a --server https://a.localhost:8443
-HARMONY_EXTRA_CA_FILE=$PWD/.fed/ca.pem dist/harmony-desktop --profile b --server https://b.localhost:8443
-```
-
-Create an account on each, start a community on one and invite the other. The test stack uses its
-own certificate authority, which is what `HARMONY_EXTRA_CA_FILE` points to. Details, including how
-to use port 443 instead: [docs/federation-testing.md](docs/federation-testing.md).
-`make fed-down` stops everything.
+Then open the web client in a browser, or build the desktop app from
+[harmony-desktop](https://github.com/harmony-federated-chat/harmony-desktop) and point it at
+`https://a.localhost:8443` and `https://b.localhost:8443` with `HARMONY_EXTRA_CA_FILE` set to
+`.fed/ca.pem`. Details, including how to use port 443 instead:
+[docs/federation-testing.md](docs/federation-testing.md). `make fed-down` stops everything.
 
 ## Where it's going
 
@@ -100,15 +95,13 @@ Work happens in this order:
 | `harmony-core` | `crates/harmony-core` | Protocol types, certificates and cryptography, no I/O | Apache-2.0 OR MIT |
 | `harmony-e2ee` | `crates/harmony-e2ee` | MLS end-to-end encryption | Apache-2.0 OR MIT |
 | `harmony-client` | `crates/harmony-client` | Client library: sign-in, gateway, chat, federation | Apache-2.0 OR MIT |
-| `harmony-wasm` | `crates/harmony-wasm` | WebAssembly build of the client library | Apache-2.0 OR MIT |
-| `harmony-desktop` | `crates/harmony-desktop` | Desktop app (iced) | Apache-2.0 OR MIT |
+| `harmony-markdown` | `crates/harmony-markdown` | The chat Markdown subset, shared by the apps | Apache-2.0 OR MIT |
+| `harmony-wasm` | `crates/harmony-wasm` | WebAssembly build of the Markdown renderer (the web client uses it) | Apache-2.0 OR MIT |
 | `harmony-server` | `crates/harmony-server` | Home server and community host (axum, PostgreSQL) | AGPL-3.0-or-later |
-| Web client | `web/` | SvelteKit app | Apache-2.0 OR MIT |
 
 More reading:
 - [Architecture](docs/architecture.md): how the pieces fit together.
-- [Spec coverage](docs/spec-coverage.md): what is implemented, per section of polyproto core v1.0-beta.16 and the chat spec.
-- [Design system](docs/design/README.md): colours, type and the logo.
+- [Spec coverage](docs/spec-coverage.md): what is implemented, per section of polyproto core v1.0-beta.16.
 
 ## Building and testing
 
@@ -117,22 +110,38 @@ another container engine).
 
 ```sh
 make dev-image   # build the dev container (Rust, Node, reuse)
-make check       # lint, test and build everything
+make check       # lint, test and build everything in this repository
 ```
 
 Other targets:
 - `fmt`, `lint`, `test`, `build`;
 - `test-db`: database tests against a throwaway PostgreSQL;
 - `image`: the server container image;
-- `smoke` and `fed-smoke`: end-to-end runs of one and two servers;
-- `desktop-smoke`.
+- `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they need the harmony-web checkout).
+
+`docs/spec/markdown-vectors.json` is a copy of the file in
+[harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) (`markdown-vectors.json`), because
+`harmony-markdown`'s tests read it. Change it in harmony-spec first and copy it here.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before sending changes.
 
+## The repositories
+
+All live in the [harmony-federated-chat](https://github.com/harmony-federated-chat) organisation.
+
+| Repository | What it is |
+|---|---|
+| [harmony](https://github.com/harmony-federated-chat/harmony) | This one: Rust libraries, the server, federation test setup |
+| [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) | The chat extension specification (CC-BY-4.0) |
+| [harmony-desktop](https://github.com/harmony-federated-chat/harmony-desktop) | Desktop app (iced) |
+| [harmony-web](https://github.com/harmony-federated-chat/harmony-web) | Web app (SvelteKit) |
+| [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy) | Deployment stack (not production-ready yet) |
+| [harmony-design](https://github.com/harmony-federated-chat/harmony-design) | Brand assets, design tokens and their build scripts |
+
 ## Licence
 
-**Libraries, desktop app and web client** (`harmony-core`, `harmony-e2ee`, `harmony-client`,
-`harmony-wasm`, `harmony-desktop` and `web/`) are available under the Apache License 2.0 or the MIT
+**Libraries** (`harmony-core`, `harmony-e2ee`, `harmony-markdown`, `harmony-client` and
+`harmony-wasm`) are available under the Apache License 2.0 or the MIT
 licence, at your option.
 
 **The server** (`harmony-server`) is licensed under the GNU Affero General Public License v3.0 or
