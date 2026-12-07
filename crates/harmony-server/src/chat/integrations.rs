@@ -309,18 +309,40 @@ async fn execute(
     Path((wid, token)): Path<(String, String)>,
     ChatJson(post): ChatJson<Post>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
-    let found: Option<(Hook, Vec<u8>)> = sqlx::query_as::<_, (String, String, String, String, Option<String>, String, i64, Vec<u8>)>(&format!(
+    let found: Option<(Hook, Vec<u8>)> = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            Vec<u8>,
+        ),
+    >(&format!(
         "SELECT {HOOK_COLS}, token_hash FROM chat_webhooks WHERE id = $1"
     ))
     .bind(&wid)
     .fetch_optional(state.pool())
     .await?
-    .map(|(id, community_id, channel_id, name, avatar_url, created_by, created_at, hash)| {
-        (
-            Hook { id, community_id, channel_id, name, avatar_url, created_by, created_at },
-            hash,
-        )
-    });
+    .map(
+        |(id, community_id, channel_id, name, avatar_url, created_by, created_at, hash)| {
+            (
+                Hook {
+                    id,
+                    community_id,
+                    channel_id,
+                    name,
+                    avatar_url,
+                    created_by,
+                    created_at,
+                },
+                hash,
+            )
+        },
+    );
     // The same answer for an unknown webhook and a wrong token.
     let Some((hook, hash)) = found.filter(|(_, hash)| *hash == hash_secret(&token)) else {
         return Err(ChatError::not_found());
@@ -336,11 +358,9 @@ async fn execute(
         None => hook.avatar_url.clone(),
     };
     // Accepted posts only count, so rejected ones do not lock the sender out.
-    state.limiter().check(
-        &format!("webhook:{wid}"),
-        30,
-        Duration::from_secs(60),
-    )?;
+    state
+        .limiter()
+        .check(&format!("webhook:{wid}"), 30, Duration::from_secs(60))?;
     state.limiter().check(
         &format!("webhook-channel:{}", hook.channel_id),
         5,
@@ -494,7 +514,10 @@ async fn put_commands(
     for raw in &body.commands {
         let c = command(raw)?;
         if !names.insert(c["name"].as_str().unwrap_or_default().to_owned()) {
-            return Err(ChatError::validation("name", "command names must be unique"));
+            return Err(ChatError::validation(
+                "name",
+                "command names must be unique",
+            ));
         }
         commands.push(c);
     }

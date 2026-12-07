@@ -1790,7 +1790,10 @@ async fn a_member_of_another_server_receives_a_webhook_message() {
         .create_invite(&view.community.id, &NewInvite::default())
         .await
         .unwrap();
-    alice_c.accept_invite_on("b.test", &invite.code).await.unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
     let hook = bob_c
         .create_webhook(&view.community.id, &general, "CI", None)
         .await
@@ -1804,7 +1807,10 @@ async fn a_member_of_another_server_receives_a_webhook_message() {
     post_webhook(
         &reqwest::Client::new(),
         &exec,
-        &WebhookPost { content: "from CI".into(), ..WebhookPost::default() },
+        &WebhookPost {
+            content: "from CI".into(),
+            ..WebhookPost::default()
+        },
     )
     .await
     .unwrap();

@@ -166,12 +166,14 @@ impl CommandUse {
     /// The `/name key:value …` fallback text of the message.
     #[must_use]
     pub fn text(&self) -> String {
-        let mut text = format!("/{}", self.name);
+        let mut parts = vec![format!("/{}", self.name)];
         for (key, value) in &self.options {
-            let shown = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            text.push_str(&format!(" {key}:{shown}"));
+            let shown = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            parts.push(format!("{key}:{shown}"));
         }
-        text
+        parts.join(" ")
     }
 
     /// The draft that sends this command.
@@ -352,7 +354,14 @@ mod tests {
         assert_eq!(c.text(), "/roll sides:20 who:bob@x.org");
         let d = c.draft();
         assert_eq!(d.command.as_ref().unwrap().name, "roll");
-        assert_eq!(CommandUse { name: "ping".into(), ..CommandUse::default() }.text(), "/ping");
+        assert_eq!(
+            CommandUse {
+                name: "ping".into(),
+                ..CommandUse::default()
+            }
+            .text(),
+            "/ping"
+        );
     }
 
     #[test]

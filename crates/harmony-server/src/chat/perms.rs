@@ -42,7 +42,8 @@ pub const ADMINISTRATOR: u64 = 1 << 31;
 /// Bits that make sense in a channel overwrite: VIEW_CHANNEL..CREATE_INVITE and the voice bits.
 pub const CHANNEL_SCOPE: u64 = 0x7FF | (0x3F << 18) | PIN_MESSAGES | (0xF << 26);
 /// Every bit a client may set (reserved bits 24-30 and 32-63 are rejected, spec §2.5.1).
-pub const KNOWN: u64 = CHANNEL_SCOPE | (0x7F << 11) | MANAGE_EXPRESSIONS | MANAGE_WEBHOOKS | ADMINISTRATOR;
+pub const KNOWN: u64 =
+    CHANNEL_SCOPE | (0x7F << 11) | MANAGE_EXPRESSIONS | MANAGE_WEBHOOKS | ADMINISTRATOR;
 /// All permissions of a new community's `@everyone` role: `"201344063"`.
 pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | SEND_MESSAGES

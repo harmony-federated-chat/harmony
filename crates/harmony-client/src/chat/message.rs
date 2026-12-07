@@ -94,6 +94,7 @@ pub struct MessageBody {
 
 /// The state of a message on this device.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // boxing `Ready` would break every reader of messages
 pub enum MessageContent {
     /// Decrypted and verified.
     Ready(MessageBody),
@@ -197,7 +198,10 @@ pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody
         silent: body["silent"].as_bool().unwrap_or(false),
         verification,
         sticker: body["sticker"].as_str().map(str::to_owned),
-        command: body.get("command").filter(|v| v.is_object()).and_then(|v| serde_json::from_value(v.clone()).ok()),
+        command: body
+            .get("command")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         webhook: None,
     }
 }

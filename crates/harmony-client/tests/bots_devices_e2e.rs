@@ -281,15 +281,25 @@ async fn room(node: &Node, url: &str) -> Room {
         )
         .await
         .unwrap();
-    let outcome = bot_login(&http, url, &secret, Some("test bot")).await.unwrap();
+    let outcome = bot_login(&http, url, &secret, Some("test bot"))
+        .await
+        .unwrap();
     let bot_fid = format!("{username}@a.test");
     let enrolled = enroll(&http, url, &outcome.hsat, &bot_fid).await.unwrap();
     register_chat(&bot_fid, url, node).await;
     let directory = Directory::default();
     directory.serve_approvals("a.test", url);
     for (fid, session, cert) in [
-        (alice.fid.to_string(), alice.session_id.to_string(), alice.cert.clone()),
-        (bot_fid.clone(), enrolled.session_id.to_string(), enrolled.cert.clone()),
+        (
+            alice.fid.to_string(),
+            alice.session_id.to_string(),
+            alice.cert.clone(),
+        ),
+        (
+            bot_fid.clone(),
+            enrolled.session_id.to_string(),
+            enrolled.cert.clone(),
+        ),
     ] {
         directory.0.write().unwrap().insert(
             (fid, session),
@@ -304,11 +314,16 @@ async fn room(node: &Node, url: &str) -> Room {
         let (urls, directory) = (urls.clone(), directory.clone());
         async move {
             let mut config = ChatClientConfig::new(&urls["a.test"]).unwrap();
-            config.host = "a.test".to_owned();
+            "a.test".clone_into(&mut config.host);
             config.server_urls = urls;
-            ChatClient::start(config, Arc::new(source), MemoryStore::new(), Arc::new(directory))
-                .await
-                .unwrap()
+            ChatClient::start(
+                config,
+                Arc::new(source),
+                MemoryStore::new(),
+                Arc::new(directory),
+            )
+            .await
+            .unwrap()
         }
     };
     let (alice_c, alice_ev) = start(StaticTokenSource::new(
@@ -335,7 +350,10 @@ async fn room(node: &Node, url: &str) -> Room {
         .create_invite(&view.community.id, &NewInvite::default())
         .await
         .unwrap();
-    bot_c.accept_invite_on("a.test", &invite.code).await.unwrap();
+    bot_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
     Room {
         alice: alice_c,
         alice_ev,
@@ -396,7 +414,9 @@ async fn a_webhook_posts_a_labelled_plaintext_message_to_members() {
         .await
         .unwrap()
         .expect("a webhook message");
-        let MessageContent::Ready(body) = &m.content else { unreachable!() };
+        let MessageContent::Ready(body) = &m.content else {
+            unreachable!()
+        };
         assert_eq!(body.text, "Build **passed**");
         let source = body.webhook.as_ref().unwrap();
         assert_eq!(source.name, "Deploy");
@@ -409,12 +429,22 @@ async fn a_webhook_posts_a_labelled_plaintext_message_to_members() {
         .list_messages(&r.general, &harmony_client::chat::MessageQuery::default())
         .await
         .unwrap();
-    assert!(page.items.iter().any(|m| m.text() == Some("Build **passed**")));
+    assert!(
+        page.items
+            .iter()
+            .any(|m| m.text() == Some("Build **passed**"))
+    );
 
     // Deleting stops the token at once.
-    r.alice.delete_webhook(&r.community, &created.webhook.id).await.unwrap();
+    r.alice
+        .delete_webhook(&r.community, &created.webhook.id)
+        .await
+        .unwrap();
     let err = post_webhook(&http, &exec, &post).await.unwrap_err();
-    assert!(matches!(err.code(), Some(harmony_client::chat::ChatErrorCode::NotFound)));
+    assert!(matches!(
+        err.code(),
+        Some(harmony_client::chat::ChatErrorCode::NotFound)
+    ));
     r.alice.close();
     r.bot.close();
 }
@@ -440,12 +470,23 @@ async fn a_bot_registers_a_command_and_receives_its_invocation_decrypted() {
         }],
     };
     // A person cannot register commands.
-    assert!(r.alice.register_commands(&r.community, &[roll.clone()]).await.is_err());
-    r.bot.register_commands(&r.community, &[roll.clone()]).await.unwrap();
+    assert!(
+        r.alice
+            .register_commands(&r.community, std::slice::from_ref(&roll))
+            .await
+            .is_err()
+    );
+    r.bot
+        .register_commands(&r.community, std::slice::from_ref(&roll))
+        .await
+        .unwrap();
     let listed = r.alice.list_commands(&r.community).await.unwrap();
     assert_eq!(
         listed,
-        vec![BotCommands { bot: r.bot_fid.clone(), commands: vec![roll] }]
+        vec![BotCommands {
+            bot: r.bot_fid.clone(),
+            commands: vec![roll]
+        }]
     );
 
     // Alice invokes it: an encrypted message the bot decrypts.
@@ -454,7 +495,11 @@ async fn a_bot_registers_a_command_and_receives_its_invocation_decrypted() {
     r.alice
         .send_command(
             &r.general,
-            CommandUse { bot: r.bot_fid.clone(), name: "roll".into(), options },
+            CommandUse {
+                bot: r.bot_fid.clone(),
+                name: "roll".into(),
+                options,
+            },
         )
         .await
         .unwrap();
@@ -474,7 +519,10 @@ async fn a_bot_registers_a_command_and_receives_its_invocation_decrypted() {
     .expect("the command");
     assert_eq!(got.0, r.alice_fid);
     assert_eq!(got.1, "/roll sides:20");
-    assert_eq!((got.2.bot.as_str(), got.2.name.as_str()), (r.bot_fid.as_str(), "roll"));
+    assert_eq!(
+        (got.2.bot.as_str(), got.2.name.as_str()),
+        (r.bot_fid.as_str(), "roll")
+    );
     assert_eq!(got.2.options["sides"], 20);
     // The bot answers as a normal message.
     r.bot.send_text(&r.general, "You rolled 7").await.unwrap();

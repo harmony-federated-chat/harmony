@@ -763,7 +763,9 @@ mod tests {
     fn webhook_and_command_events_become_typed_events() {
         let hook = json!({ "id": "w", "community_id": "c", "channel_id": "ch", "name": "CI",
             "avatar_url": null, "created_by": "a@x.org", "created_at": 1 });
-        assert!(matches!(translate_plain("webhook.create", &hook), Some(Event::WebhookUpdated(h)) if h.name == "CI"));
+        assert!(
+            matches!(translate_plain("webhook.create", &hook), Some(Event::WebhookUpdated(h)) if h.name == "CI")
+        );
         assert!(matches!(
             translate_plain("webhook.delete", &json!({ "community_id": "c", "id": "w" })),
             Some(Event::WebhookDeleted { id, .. }) if id == "w"
@@ -773,7 +775,9 @@ mod tests {
             &json!({ "community_id": "c", "bot": "b@x.org",
                 "commands": [{ "name": "roll", "description": "d" }] }),
         );
-        assert!(matches!(e, Some(Event::CommandsUpdated { commands, .. }) if commands[0].name == "roll"));
+        assert!(
+            matches!(e, Some(Event::CommandsUpdated { commands, .. }) if commands[0].name == "roll")
+        );
     }
 
     #[test]

@@ -3,7 +3,13 @@
 
 //! Webhooks and bot commands (chat spec v0.2 §2.20, §5.19). Needs `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::too_many_lines, clippy::similar_names, clippy::doc_markdown)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::doc_markdown,
+    clippy::many_single_char_names,
+    clippy::assert_is_empty
+)]
 
 mod chat_support;
 
@@ -70,9 +76,7 @@ async fn webhooks_post_labelled_plaintext_messages() {
         .get(&bob, &format!("/communities/{}/webhooks", c.id))
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let role = w
-        .role(&alice, &c.id, "Hooks", perms::MANAGE_WEBHOOKS)
-        .await;
+    let role = w.role(&alice, &c.id, "Hooks", perms::MANAGE_WEBHOOKS).await;
     w.give_role(&alice, &c.id, &bob, &[&role]).await;
 
     w.events.clear();
@@ -107,7 +111,10 @@ async fn webhooks_post_labelled_plaintext_messages() {
     assert_eq!(s, StatusCode::CREATED, "{m}");
     assert_eq!(m["kind"], "webhook");
     assert_eq!(m["channel_id"], c.general);
-    assert_eq!(m["author"], format!("webhook:{}", wh["id"].as_str().unwrap()));
+    assert_eq!(
+        m["author"],
+        format!("webhook:{}", wh["id"].as_str().unwrap())
+    );
     assert_eq!(m["webhook"]["content"], "Build **passed**");
     assert_eq!(m["webhook"]["name"], "CI");
     assert_eq!(m["ciphertext"], "");
@@ -164,7 +171,11 @@ async fn webhooks_post_labelled_plaintext_messages() {
     let (s, r) = w
         .patch(
             &bob,
-            &format!("/communities/{}/webhooks/{}", c.id, wh["id"].as_str().unwrap()),
+            &format!(
+                "/communities/{}/webhooks/{}",
+                c.id,
+                wh["id"].as_str().unwrap()
+            ),
             json!({ "name": "Pipeline", "avatar_url": "https://x.example/b.png" }),
         )
         .await;
@@ -176,7 +187,11 @@ async fn webhooks_post_labelled_plaintext_messages() {
     let (s, _) = w
         .delete(
             &carol,
-            &format!("/communities/{}/webhooks/{}", c.id, wh["id"].as_str().unwrap()),
+            &format!(
+                "/communities/{}/webhooks/{}",
+                c.id,
+                wh["id"].as_str().unwrap()
+            ),
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -184,7 +199,11 @@ async fn webhooks_post_labelled_plaintext_messages() {
     let (s, _) = w
         .delete(
             &bob,
-            &format!("/communities/{}/webhooks/{}", c.id, wh["id"].as_str().unwrap()),
+            &format!(
+                "/communities/{}/webhooks/{}",
+                c.id,
+                wh["id"].as_str().unwrap()
+            ),
         )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
@@ -252,7 +271,11 @@ async fn webhook_validation_limits_and_rate() {
         assert_eq!(s, StatusCode::CREATED, "{n} {b}");
     }
     let (s, b) = make_webhook(&w, &alice, &c, "one too many").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
 }
 
 async fn make_bot(w: &World, u: &User) {
