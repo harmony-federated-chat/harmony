@@ -241,5 +241,5 @@ async fn an_expired_custom_status_is_cleared_and_announced() {
     // A second sweep announces nothing more.
     w.events.clear();
     w.handle.sweep().await.unwrap();
-    assert!(w.events.for_actor(&alice.fid, "status.update").is_empty());
+    assert_eq!(w.events.for_actor(&alice.fid, "status.update").len(), 0);
 }
