@@ -61,6 +61,16 @@ async fn start() -> (String, Seen) {
         .route("/.p2/harmony-admin/v0/admin/users/u1/disable", post(|| async {
             (StatusCode::FORBIDDEN, Json(json!({ "detail": "this needs a server administrator" })))
         }))
+        .route("/.p2/harmony-admin/v0/admin/users/u1/admin", axum::routing::put({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("admin".into(), body.clone()));
+                let mut u = user();
+                u["is_admin"] = body["admin"].clone();
+                u["admin_by_config"] = json!(false);
+                Json(u)
+            }
+        }))
         .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
             Json(json!({ "allow_signups": if body["allow_signups"].is_null() { json!("withToken") } else { body["allow_signups"].clone() }, "email_login_codes": true, "smtp_configured": false,
                 "community_creation": if body["community_creation"].is_null() { json!({}) } else { body["community_creation"].clone() } }))
@@ -122,6 +132,17 @@ async fn administration_calls_decode() {
             .unwrap()
             .1,
         json!({ "hours": 24, "uses": 3 })
+    );
+    let promoted = c.set_user_admin("u1", true).await.unwrap();
+    assert!(promoted.is_admin && !promoted.admin_by_config);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "admin")
+            .unwrap()
+            .1,
+        json!({ "admin": true })
     );
     let settings = c.set_settings(Some("disabled"), None, None).await.unwrap();
     assert_eq!(settings.allow_signups, "disabled");

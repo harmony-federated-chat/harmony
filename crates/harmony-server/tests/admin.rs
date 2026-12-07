@@ -762,6 +762,168 @@ mod chrono_free {
     }
 }
 
+fn flag_of(env: &Env, id: &str) -> bool {
+    let p = env.pocket.lock().unwrap();
+    p.users.iter().find(|u| u["id"] == id).unwrap()["isAdmin"] == true
+}
+
+#[tokio::test]
+async fn an_administrator_grants_and_revokes_server_admin() {
+    let Some(env) = env().await else { return };
+    let (flagged, _) = env.session("flagged").await;
+    let (alice, _) = env.session("alice").await;
+    let (status, user) = env
+        .call(
+            "PUT",
+            "/admin/users/alice/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": true })),
+        )
+        .await;
+    assert_eq!(status, 200, "{user}");
+    assert_eq!(user["is_admin"], true);
+    assert_eq!(user["admin_by_config"], false);
+    assert!(flag_of(&env, "alice"));
+    // It takes effect at once, with the same session.
+    let (status, me) = env.get("/me", &alice).await;
+    assert_eq!((status, &me["is_admin"]), (200, &json!(true)));
+    let (status, _) = env.get("/admin/users", &alice).await;
+    assert_eq!(status, 200);
+    let (status, user) = env
+        .call(
+            "PUT",
+            "/admin/users/alice/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": false })),
+        )
+        .await;
+    assert_eq!(status, 200, "{user}");
+    assert_eq!(user["is_admin"], false);
+    assert!(!flag_of(&env, "alice"));
+    let (status, _) = env.get("/admin/users", &alice).await;
+    assert_eq!(status, 403);
+    let (status, _) = env
+        .call(
+            "PUT",
+            "/admin/users/nobody/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": true })),
+        )
+        .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn only_administrators_may_grant_server_admin() {
+    let Some(env) = env().await else { return };
+    let (alice, _) = env.session("alice").await;
+    let (status, _) = env
+        .call(
+            "PUT",
+            "/admin/users/alice/admin",
+            Some(&alice),
+            None,
+            Some(json!({ "admin": true })),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert!(!flag_of(&env, "alice"));
+    let (status, _) = env
+        .call(
+            "PUT",
+            "/admin/users/alice/admin",
+            None,
+            None,
+            Some(json!({ "admin": true })),
+        )
+        .await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn the_last_administrator_cannot_be_removed() {
+    let Some(env) = env().await else { return };
+    let (flagged, _) = env.session("flagged").await;
+    // Without the ADMIN_EMAIL user, "flagged" is the only administrator.
+    env.pocket
+        .lock()
+        .unwrap()
+        .users
+        .retain(|u| u["id"] != "boss");
+    let (status, body) = env
+        .call(
+            "PUT",
+            "/admin/users/flagged/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": false })),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "conflict");
+    assert!(flag_of(&env, "flagged"));
+    // With a second administrator it works.
+    let (status, _) = env
+        .call(
+            "PUT",
+            "/admin/users/alice/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": true })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = env
+        .call(
+            "PUT",
+            "/admin/users/flagged/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": false })),
+        )
+        .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn the_admin_email_user_stays_administrator_whatever_the_flag() {
+    let Some(env) = env().await else { return };
+    let (flagged, _) = env.session("flagged").await;
+    let (status, user) = env
+        .call(
+            "PUT",
+            "/admin/users/boss/admin",
+            Some(&flagged),
+            None,
+            Some(json!({ "admin": false })),
+        )
+        .await;
+    assert_eq!(status, 200, "{user}");
+    assert_eq!(user["is_admin"], true);
+    assert_eq!(user["admin_by_config"], true);
+    let (_, list) = env.get("/admin/users", &flagged).await;
+    let boss = list["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "boss")
+        .unwrap();
+    assert_eq!(
+        (&boss["is_admin"], &boss["admin_by_config"]),
+        (&json!(true), &json!(true))
+    );
+    let alice = list["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "alice")
+        .unwrap();
+    assert_eq!(alice["admin_by_config"], false);
+}
+
 #[tokio::test]
 async fn an_administrator_cannot_disable_or_delete_themselves() {
     let Some(env) = env().await else { return };

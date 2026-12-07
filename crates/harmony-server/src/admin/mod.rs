@@ -29,7 +29,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use harmony_core::fid::Fid;
 
@@ -38,9 +38,9 @@ use uuid::Uuid;
 
 use self::{
     dto::{
-        LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList, ProfileBody,
-        RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto, SignupLinkList,
-        UserDetailDto, UserDto, UserListDto,
+        AdminBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList,
+        ProfileBody, RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto,
+        SignupLinkList, UserDetailDto, UserDto, UserListDto,
     },
     limit::Limiter,
 };
@@ -81,6 +81,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/admin/users/{id}"),
     ("POST", "/admin/users/{id}/disable"),
     ("POST", "/admin/users/{id}/enable"),
+    ("PUT", "/admin/users/{id}/admin"),
     ("POST", "/admin/users/{id}/login-link"),
     ("DELETE", "/admin/users/{id}/passkeys/{passkey}"),
     ("DELETE", "/admin/users/{id}/sessions"),
@@ -117,6 +118,7 @@ pub fn extension() -> Extension {
         )
         .route("/admin/users/{id}/disable", post(disable_user))
         .route("/admin/users/{id}/enable", post(enable_user))
+        .route("/admin/users/{id}/admin", put(set_user_admin))
         .route("/admin/users/{id}/login-link", post(user_login_link))
         .route(
             "/admin/users/{id}/passkeys/{passkey}",
@@ -356,7 +358,17 @@ async fn user_dto(state: &AppState, iss: &str, user: &PocketUser) -> Result<User
     let seen = SessionRepo::new(state.pool.clone())
         .last_seen_by_sub(iss, std::slice::from_ref(&user.id))
         .await?;
-    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)))
+    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)).with_config(config_admin_email(state)))
+}
+
+/// The configured `ADMIN_EMAIL`, if any.
+fn config_admin_email(state: &AppState) -> Option<&str> {
+    state
+        .config
+        .pocket_id
+        .as_ref()
+        .and_then(|p| p.admin_email.as_deref())
+        .filter(|e| !e.is_empty())
 }
 
 // ---------------------------------------------------------------- own account
@@ -540,7 +552,10 @@ async fn list_users(
     let users = page
         .users
         .iter()
-        .map(|u| UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at)))
+        .map(|u| {
+            UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at))
+                .with_config(config_admin_email(&state))
+        })
         .collect();
     Ok(Json(UserListDto {
         users,
@@ -644,6 +659,63 @@ async fn enable_user(
         )
         .await?;
     pocket.sync_scim().await;
+    Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
+}
+
+/// Grants or removes the Pocket ID administrator flag. The `ADMIN_EMAIL` user stays an
+/// administrator whatever the flag; the last administrator cannot be removed. Chat asks
+/// Pocket ID on every check ([`PocketAdmins`]), so the change is effective at once.
+async fn set_user_admin(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<AdminBody>,
+) -> Result<Json<UserDto>, ApiError> {
+    let pocket = admin(&state, &session).await?;
+    let target = pocket.user(&id).await?;
+    let admin_email = config_admin_email(&state);
+    if !body.admin && is_admin_user(admin_email, &target) {
+        let mut page = 1;
+        let mut other = false;
+        loop {
+            let users = pocket.list_users(None, page, 100).await?;
+            other |= users
+                .users
+                .iter()
+                .any(|u| u.id != id && is_admin_user(admin_email, u));
+            if other || page >= users.pages {
+                break;
+            }
+            page += 1;
+        }
+        // Dropping the flag of the ADMIN_EMAIL user changes nothing, so it is always allowed.
+        let by_config = is_admin_user(
+            admin_email,
+            &PocketUser {
+                is_admin: false,
+                ..target.clone()
+            },
+        );
+        if !other && !by_config {
+            return Err(ApiError::new(ErrorCode::Conflict)
+                .detail("the last server administrator cannot be removed"));
+        }
+    }
+    let user = pocket
+        .update_user(
+            &id,
+            &UserFields {
+                is_admin: Some(body.admin),
+                ..UserFields::default()
+            },
+        )
+        .await?;
+    tracing::info!(
+        actor = %session.actor_fid,
+        target = %id,
+        admin = body.admin,
+        "server administrator flag changed"
+    );
     Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
 }
 

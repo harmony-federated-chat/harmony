@@ -60,13 +60,14 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 
 | Route | Meaning |
 |---|---|
-| `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, disabled, last_seen_at` (from Harmony's sessions). |
+| `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, admin_by_config, disabled, last_seen_at` (from Harmony's sessions). |
 | `POST /admin/users` | `{ username, email, display_name, is_admin? }` creates the user. 201 with the user. |
 | `GET /admin/users/{id}` | `{ user, passkeys, sessions }` (the Harmony sessions, as in core §6.7 records). |
 | `PATCH /admin/users/{id}` | `{ display_name?, email? }` |
 | `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/enable` | Enables it again. |
+| `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The user with `ADMIN_EMAIL` stays an administrator whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. |
 | `POST /admin/users/{id}/login-link` | `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |
 | `DELETE /admin/users/{id}/passkeys/{passkey}` | Step-up. |
 | `DELETE /admin/users/{id}/sessions` | Step-up. Ends every Harmony session of the user: `{ revoked }`. |
