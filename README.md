@@ -119,6 +119,12 @@ Other targets:
 - `image`: the server container image;
 - `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they build the image and need the harmony-web checkout, `WEB_DIR`).
 
+CI (`.github/workflows/`): `ci.yml` runs the same checks as `make check` on every push and pull
+request. `image.yml` builds the server image with the web client from harmony-web and publishes it
+to `ghcr.io/harmony-federated-chat/harmony-server`: `main` and `sha-<commit>` on every push to main,
+`<version>` on `v*` tags, and a nightly rebuild of `main` so web client changes land. It reads
+harmony-web with the read-only deploy key in the `HARMONY_WEB_DEPLOY_KEY` secret.
+
 `docs/spec/markdown-vectors.json` (CC-BY-4.0) is a copy of the file in
 [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) (`markdown-vectors.json`), because
 `harmony-markdown`'s tests read it. Change it in harmony-spec first and copy it here.
