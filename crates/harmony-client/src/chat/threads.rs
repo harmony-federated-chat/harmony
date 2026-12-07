@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use super::client::{ChatClient, MessagePage, MessageQuery};
 use super::error::{ChatError, ChatResult};
 use super::inner::ClientStorage;
-use super::model::Paged;
 use super::message::{Message, MessageDraft};
+use super::model::Paged;
 
 /// A thread, or a forum post (§2.18.1).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

@@ -655,7 +655,11 @@ async fn a_channel_holds_a_thousand_unarchived_threads() {
 
 async fn mark(w: &World, u: &User, tid: &str, id: Value) {
     let (s, b) = w
-        .put(u, &format!("/threads/{tid}/read"), json!({ "message_id": id }))
+        .put(
+            u,
+            &format!("/threads/{tid}/read"),
+            json!({ "message_id": id }),
+        )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
@@ -684,7 +688,11 @@ async fn thread_read_receipts_follow_the_receipt_setting() {
     assert_eq!(got[0].data["thread_id"], tid);
     assert_eq!(got[0].data["last_read_id"], a["id"]);
     // The reader's own devices get the read state, not the receipt.
-    assert!(w.events.for_actor(&bob.fid, "thread.read.update").is_empty());
+    assert!(
+        w.events
+            .for_actor(&bob.fid, "thread.read.update")
+            .is_empty()
+    );
     let items = thread_positions(&w, &alice, &tid).await;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["fid"], bob.fid);
@@ -701,7 +709,11 @@ async fn thread_read_receipts_follow_the_receipt_setting() {
     w.events.clear();
     let (_, b) = say_in(&w, &c, &alice, cid, &tid).await;
     mark(&w, &bob, &tid, b["id"].clone()).await;
-    assert!(w.events.for_actor(&alice.fid, "thread.read.update").is_empty());
+    assert!(
+        w.events
+            .for_actor(&alice.fid, "thread.read.update")
+            .is_empty()
+    );
     // One-way: Bob still sees Alice's.
     w.events.clear();
     mark(&w, &alice, &tid, b["id"].clone()).await;
