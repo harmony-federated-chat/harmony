@@ -34,6 +34,7 @@ mod message;
 mod model;
 mod moderation;
 mod profiles;
+mod push;
 mod renew;
 mod status;
 mod storage;
@@ -72,6 +73,11 @@ pub use moderation::{
     MentionLimit, NewMemberRule, RateRule,
 };
 pub use profiles::{PersonaRejected, PersonaSigner};
+pub use push::{
+    NotificationLevel, NotificationSetting, NotificationSettingChange, NotificationSettings,
+    NotificationUpdate, PushPayload, PushSubscription, SubscriptionKeys, WebPushError,
+    decrypt_push, generate_push_keys,
+};
 pub use renew::{RenewEvent, RenewingTokenSource};
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
