@@ -734,9 +734,7 @@ async fn thread_messages_are_edited_reacted_to_and_moderated_like_channel_messag
     let (alice, bob, carol, dan) = (w.user(), w.user(), w.user(), w.user());
     let c = club(&w, &alice, &[&bob, &carol, &dan]).await;
     let cid = &c.general;
-    let mods = w
-        .role(&alice, &c.id, "Mods", perms::MANAGE_MESSAGES)
-        .await;
+    let mods = w.role(&alice, &c.id, "Mods", perms::MANAGE_MESSAGES).await;
     w.give_role(&alice, &c.id, &carol, &[&mods]).await;
     let m1 = say(&w, &c, &alice, cid).await;
     let (s, t) = start(&w, &bob, cid, &m1, "Plans").await;
