@@ -129,10 +129,28 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         archived: Option<bool>,
     ) -> ChatResult<Vec<Thread>> {
-        let query: Vec<(&str, String)> = archived
+        self.list_threads_before(channel_id, archived, None).await
+    }
+
+    /// One page (50) of [`list_threads`](Self::list_threads), older than `before`, a
+    /// `last_activity_at` in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// As [`list_threads`](Self::list_threads).
+    pub async fn list_threads_before(
+        &self,
+        channel_id: &str,
+        archived: Option<bool>,
+        before: Option<i64>,
+    ) -> ChatResult<Vec<Thread>> {
+        let mut query: Vec<(&str, String)> = archived
             .map(|a| ("archived", a.to_string()))
             .into_iter()
             .collect();
+        if let Some(b) = before {
+            query.push(("before", b.to_string()));
+        }
         let v = self
             .on_id(channel_id)
             .api
