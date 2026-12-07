@@ -39,7 +39,7 @@ struct Got {
 }
 
 /// A push service on a local port: `…/push/gone*` answers 410, `…/push/busy*` 503 with
-/// `Retry-After: 0`, everything else 201.
+/// `Retry-After: 0`, `…/push/slow*` 503 with `Retry-After: 3600`, everything else 201.
 struct Push {
     base: String,
     log: Arc<Mutex<Vec<Got>>>,
@@ -61,6 +61,9 @@ impl Push {
             let mut out = HeaderMap::new();
             let status = if name.starts_with("gone") {
                 StatusCode::GONE
+            } else if name.starts_with("slow") {
+                out.insert("retry-after", "3600".parse().unwrap());
+                StatusCode::SERVICE_UNAVAILABLE
             } else if name.starts_with("busy") {
                 out.insert("retry-after", "0".parse().unwrap());
                 StatusCode::SERVICE_UNAVAILABLE
@@ -671,4 +674,150 @@ async fn a_busy_push_service_is_retried_after_its_retry_after() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no retry, {} requests", push.count());
+}
+
+async fn pending(w: &World, fid: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM chat_push_jobs j JOIN chat_push_subscriptions s ON s.id = j.sub_id \
+         WHERE s.fid = $1",
+    )
+    .bind(fid)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// A job for the only subscription of the database; `age` seconds old, due now.
+async fn stored_job(w: &World, fid: &str, created_ago_secs: i64, expires_in_secs: i64) {
+    let now = chrono_ms();
+    sqlx::query(
+        "INSERT INTO chat_push_jobs (id, sub_id, payload, urgent, topic, attempt, \
+         next_attempt_at, created_at, expires_at) \
+         SELECT 'job1', id, $2, false, 't', 1, 0, $3, $4 FROM chat_push_subscriptions WHERE fid = $1",
+    )
+    .bind(fid)
+    .bind(br#"{"v":1,"kind":"message"}"#.to_vec())
+    .bind(now - created_ago_secs * 1000)
+    .bind(now + expires_in_secs * 1000)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+fn chrono_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_webhook_post_wakes_a_member_with_a_content_free_message() {
+    let w = world!(|c| {
+        local(c);
+        c.push_coalesce_secs = 0;
+    });
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (id, general, _) = club(&w, &alice, &bob, &carol).await;
+    let k = subscribe(&w, &carol, &push, "carol").await;
+    w.put(
+        &carol,
+        &format!("/communities/{id}/notification-settings"),
+        json!({ "level": "all" }),
+    )
+    .await;
+    let (s, hook) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/webhooks"),
+            json!({ "channel_id": general, "name": "CI" }),
+        )
+        .await;
+    assert!(s.is_success(), "{hook}");
+    let path = format!(
+        "/webhooks/{}/{}",
+        hook["id"].as_str().unwrap(),
+        hook["token"].as_str().unwrap()
+    );
+    let (s, _, _) = w
+        .raw(
+            None,
+            "POST",
+            &path,
+            Some("application/json"),
+            serde_json::to_vec(&json!({ "content": "build @everyone failed" })).unwrap(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    push.wait(1).await;
+    let got = push.take_all().remove(0);
+    let p = payload(&got, &k);
+    assert_eq!(p["kind"], "message");
+    assert_eq!(p["channel_id"], general.as_str());
+    assert!(!p.to_string().contains("build"));
+    assert_eq!(got.headers["urgency"], "normal");
+}
+
+#[tokio::test]
+async fn a_failed_push_is_stored_and_sent_after_a_restart() {
+    let w = world!(local);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (_, general, group) = club(&w, &alice, &bob, &carol).await;
+    let k = subscribe(&w, &carol, &push, "slow-1").await;
+    say(&w, &bob, &general, &group, Some(&carol)).await;
+    push.wait(1).await;
+    assert_eq!(pending(&w, &carol.fid).await, 1, "the retry is stored");
+    // The push service recovers and the host restarts: the job is due and found in the table.
+    sqlx::query("UPDATE chat_push_subscriptions SET endpoint = $1 WHERE fid = $2")
+        .bind(format!("{}/push/ok", push.base))
+        .bind(&carol.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat_push_jobs SET next_attempt_at = 0 WHERE sub_id IN (SELECT id FROM chat_push_subscriptions WHERE fid = $1)")
+        .bind(&carol.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle.sweep().await.unwrap();
+    push.wait(2).await;
+    let got = push.take_all().remove(1);
+    assert_eq!(payload(&got, &k)["kind"], "mention");
+    assert_eq!(
+        pending(&w, &carol.fid).await,
+        0,
+        "a delivered job is deleted"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_job_is_dropped_without_sending() {
+    let w = world!(local);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    club(&w, &alice, &bob, &carol).await;
+    subscribe(&w, &carol, &push, "ok-1").await;
+    stored_job(&w, &carol.fid, 4000, -400).await;
+    assert_eq!(pending(&w, &carol.fid).await, 1);
+    w.handle.sweep().await.unwrap();
+    push.wait(0).await;
+    assert_eq!(pending(&w, &carol.fid).await, 0);
+    // A live job is sent, and a deleted subscription takes its jobs along.
+    stored_job(&w, &carol.fid, 10, 3000).await;
+    sqlx::query("DELETE FROM chat_push_subscriptions WHERE fid = $1")
+        .bind(&carol.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending(&w, &carol.fid).await,
+        0,
+        "jobs follow their subscription"
+    );
 }
