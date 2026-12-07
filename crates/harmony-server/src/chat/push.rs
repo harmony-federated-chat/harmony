@@ -96,15 +96,21 @@ pub struct PushHub {
 }
 
 impl PushHub {
-    /// The HTTP client of the sender: short timeout, no redirects.
-    fn client(&self) -> &reqwest::Client {
+    /// The HTTP client of the sender: short timeout, no redirects, and (unless local
+    /// endpoints are allowed for development) a resolver that only yields public addresses,
+    /// so an endpoint name cannot point the server at its own network.
+    fn client(&self, allow_local: bool) -> &reqwest::Client {
         self.client.get_or_init(|| {
             crate::tls::install_crypto_provider();
-            reqwest::Client::builder()
+            let builder = reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default()
+                .redirect(reqwest::redirect::Policy::none());
+            let builder = if allow_local {
+                builder
+            } else {
+                builder.dns_resolver(std::sync::Arc::new(PublicOnly))
+            };
+            builder.build().unwrap_or_default()
         })
     }
 
@@ -137,6 +143,56 @@ impl PushHub {
 // ---- pure rules ----
 
 /// Checks a push endpoint (spec §2.21.1).
+/// Whether an address is on the public internet (not this machine, a private network,
+/// link-local, shared/CGNAT, multicast or unspecified).
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && o[1] & 0xc0 == 64))
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return public_ip(IpAddr::V4(v4));
+            }
+            let seg = ip.segments();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || seg[0] & 0xfe00 == 0xfc00
+                || seg[0] & 0xffc0 == 0xfe80)
+        }
+    }
+}
+
+/// A resolver for push endpoints that drops every non-public address. The connection then
+/// goes to an address checked here, so a name cannot change its answer after the check.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|a| public_ip(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err("the push endpoint has no public address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), &'static str> {
     if endpoint.len() > MAX_ENDPOINT {
         return Err("the endpoint is at most 2048 bytes");
@@ -680,7 +736,7 @@ impl ChatState {
         };
         let response = self
             .push()
-            .client()
+            .client(self.settings().push_allow_local_endpoints)
             .post(url)
             .header("Authorization", auth)
             .header("Content-Encoding", "aes128gcm")
@@ -731,6 +787,38 @@ impl ChatState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_public_addresses_may_be_reached() {
+        use std::net::IpAddr;
+        for bad in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::",
+        ] {
+            assert!(!super::public_ip(bad.parse::<IpAddr>().unwrap()), "{bad}");
+        }
+        for good in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(super::public_ip(good.parse::<IpAddr>().unwrap()), "{good}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_machine_is_refused() {
+        use reqwest::dns::Resolve as _;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(super::PublicOnly.resolve(name).await.is_err());
+    }
+
     use super::*;
 
     fn p(level: Option<&str>, muted: Option<i64>) -> Prefs {
