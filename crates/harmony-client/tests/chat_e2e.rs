@@ -1709,7 +1709,11 @@ async fn threads_forums_and_announcements_work_end_to_end() {
     join(&alice, &id, &bob).await;
 
     // A thread from a message: Bob starts it, everyone hears of it.
-    let root = alice.c().send_text(&general, "who builds the site?").await.unwrap();
+    let root = alice
+        .c()
+        .send_text(&general, "who builds the site?")
+        .await
+        .unwrap();
     bob.expect_text(&general, "who builds the site?").await;
     let thread = bob
         .c()
@@ -1776,7 +1780,14 @@ async fn threads_forums_and_announcements_work_end_to_end() {
     // Only the owner or a manager changes it; the owner archives, a new message reopens it.
     let err = alice
         .c()
-        .update_thread(&general, &thread.id, &ThreadPatch { locked: Some(true), ..Default::default() })
+        .update_thread(
+            &general,
+            &thread.id,
+            &ThreadPatch {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
         .await;
     assert!(err.is_ok(), "the community owner manages threads");
     let err = bob
@@ -1787,14 +1798,25 @@ async fn threads_forums_and_announcements_work_end_to_end() {
     assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
     alice
         .c()
-        .update_thread(&general, &thread.id, &ThreadPatch { locked: Some(false), ..Default::default() })
+        .update_thread(
+            &general,
+            &thread.id,
+            &ThreadPatch {
+                locked: Some(false),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     bob.c()
         .update_thread(
             &general,
             &thread.id,
-            &ThreadPatch { archived: Some(true), name: Some("Site".into()), ..Default::default() },
+            &ThreadPatch {
+                archived: Some(true),
+                name: Some("Site".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1805,19 +1827,38 @@ async fn threads_forums_and_announcements_work_end_to_end() {
                 .then_some(())
         })
         .await;
-    assert_eq!(alice.c().list_threads(&general, Some(true)).await.unwrap().len(), 1);
+    assert_eq!(
+        alice
+            .c()
+            .list_threads(&general, Some(true))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     bob.c()
         .send_thread_message(&general, &thread.id, &MessageDraft::text("back"))
         .await
         .unwrap();
-    assert!(!alice.c().get_thread(&general, &thread.id).await.unwrap().archived);
+    assert!(
+        !alice
+            .c()
+            .get_thread(&general, &thread.id)
+            .await
+            .unwrap()
+            .archived
+    );
 
     // A forum: posts are threads whose first message is the post.
     let forum = alice
         .c()
         .create_channel(
             &id,
-            &NewChannel { kind: "forum".into(), name: "ideas".into(), ..Default::default() },
+            &NewChannel {
+                kind: "forum".into(),
+                name: "ideas".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -1834,7 +1875,9 @@ async fn threads_forums_and_announcements_work_end_to_end() {
     assert_eq!(first.thread_id.as_deref(), Some(post.id.as_str()));
     alice
         .expect(move |e| match e {
-            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("Please?") => {
+            Event::MessageCreated(m) | Event::MessageDecrypted(m)
+                if m.text() == Some("Please?") =>
+            {
                 Some(())
             }
             _ => None,
@@ -1860,7 +1903,11 @@ async fn threads_forums_and_announcements_work_end_to_end() {
         .c()
         .create_channel(
             &id,
-            &NewChannel { kind: "announcement".into(), name: "news".into(), ..Default::default() },
+            &NewChannel {
+                kind: "announcement".into(),
+                name: "news".into(),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

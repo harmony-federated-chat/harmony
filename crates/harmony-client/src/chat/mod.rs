@@ -49,7 +49,6 @@ pub use dm_request::{DmRequest, DmSettings, RequestMessage};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
 pub use events::{Event, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
-pub use threads::{Thread, ThreadPatch, ThreadReadState};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
 pub use message::{
@@ -71,6 +70,7 @@ pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
 pub use storage::Persist;
+pub use threads::{Thread, ThreadPatch, ThreadReadState};
 
 /// The gateway service name of the extension (spec §6.1).
 pub const SERVICE: &str = "harmony-chat";

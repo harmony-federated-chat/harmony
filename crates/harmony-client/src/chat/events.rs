@@ -9,12 +9,12 @@ use serde_json::Value;
 
 use super::expressions::{CustomEmoji, PinRef, Sticker};
 use super::message::Message;
-use super::threads::{Thread, ThreadReadState};
 use super::model::{
     Channel, Community, CommunityView, Member, Presence, Profile, ReadState, Ready, Report, Role,
     Space,
 };
 use super::moderation::AuditEntry;
+use super::threads::{Thread, ThreadReadState};
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq)]

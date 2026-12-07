@@ -38,14 +38,8 @@ const DEFAULT_AUTO_ARCHIVE: i32 = 1440;
 
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
-        .route(
-            "/channels/{cid}/threads",
-            get(list).post(create),
-        )
-        .route(
-            "/threads/{tid}",
-            get(show).patch(update).delete(remove),
-        )
+        .route("/channels/{cid}/threads", get(list).post(create))
+        .route("/threads/{tid}", get(show).patch(update).delete(remove))
         .route("/threads/{tid}/read", put(mark_read))
 }
 
@@ -115,8 +109,7 @@ const SELECT: &str = "SELECT t.id, t.channel_id, t.name, t.owner, t.origin_messa
 impl ThreadRow {
     /// Whether the thread counts as archived at `now`: set by a member or inactive too long.
     pub(crate) fn is_archived(&self, now: i64) -> bool {
-        self.archived
-            || self.last_activity_at + i64::from(self.auto_archive_minutes) * 60_000 < now
+        self.archived || self.last_activity_at + i64::from(self.auto_archive_minutes) * 60_000 < now
     }
 
     /// Spec §2.18.1. `with_read` adds the member's read state (HTTP only, never events).
@@ -237,7 +230,8 @@ async fn list(
     .limit(50, 100)?;
     let now = now_ms();
     // Effective archived state: the flag, or inactive for longer than the window.
-    let archived = "(t.archived OR t.last_activity_at + t.auto_archive_minutes::bigint * 60000 < $4)";
+    let archived =
+        "(t.archived OR t.last_activity_at + t.auto_archive_minutes::bigint * 60000 < $4)";
     let filter = match q.archived {
         Some(true) => format!("AND {archived}"),
         Some(false) => format!("AND NOT {archived}"),
@@ -327,7 +321,10 @@ async fn create(
             ));
         }
         let req: EnvelopeRequest = serde_json::from_value(body).map_err(|_| {
-            ChatError::validation("envelope", "a forum post needs its first message as an envelope")
+            ChatError::validation(
+                "envelope",
+                "a forum post needs its first message as an envelope",
+            )
         })?;
         validate(&req, &cid, "message")?;
         let sent =
@@ -453,7 +450,11 @@ async fn update(
             community_id,
             Entry {
                 actor: &caller.fid,
-                action: if locked { "thread.lock" } else { "thread.unlock" },
+                action: if locked {
+                    "thread.lock"
+                } else {
+                    "thread.unlock"
+                },
                 target_type: "thread",
                 target_id: Some(&tid),
                 channel_id: Some(&thread.channel_id),
@@ -464,13 +465,11 @@ async fn update(
         .await?;
     }
     publish_update(&state, &access, &tid).await?;
-    Ok(Json(
-        load_for(&state, &caller.fid, &tid).await?.json(
-            access.channel.community_id.as_deref(),
-            state.host(),
-            true,
-        ),
-    ))
+    Ok(Json(load_for(&state, &caller.fid, &tid).await?.json(
+        access.channel.community_id.as_deref(),
+        state.host(),
+        true,
+    )))
 }
 
 async fn remove(

@@ -670,28 +670,25 @@ async fn send(
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     // Where the message goes decides which permission it needs (spec §2.18).
-    let thread = match &q.thread_id {
-        Some(tid) => {
-            let thread = threads::load_in(&state, &cid, tid).await?;
-            access.require(perms::SEND_MESSAGES_IN_THREADS)?;
-            if thread.locked {
-                access.require(perms::MANAGE_THREADS)?;
-            }
-            Some(thread)
+    let thread = if let Some(tid) = &q.thread_id {
+        let thread = threads::load_in(&state, &cid, tid).await?;
+        access.require(perms::SEND_MESSAGES_IN_THREADS)?;
+        if thread.locked {
+            access.require(perms::MANAGE_THREADS)?;
         }
-        None => {
-            if access.channel.kind == "forum" {
-                return Err(ChatError::validation(
-                    "thread_id",
-                    "a forum holds threads only: start a post with POST /channels/{cid}/threads",
-                ));
-            }
-            access.require(perms::SEND_MESSAGES)?;
-            if access.channel.kind == "announcement" {
-                access.require(perms::POST_ANNOUNCEMENTS)?;
-            }
-            None
+        Some(thread)
+    } else {
+        if access.channel.kind == "forum" {
+            return Err(ChatError::validation(
+                "thread_id",
+                "a forum holds threads only: start a post with POST /channels/{cid}/threads",
+            ));
         }
+        access.require(perms::SEND_MESSAGES)?;
+        if access.channel.kind == "announcement" {
+            access.require(perms::POST_ANNOUNCEMENTS)?;
+        }
+        None
     };
     validate(&req, &cid, "message")?;
     if let Some(row) = existing(&state, &cid, &req).await? {
@@ -703,8 +700,12 @@ async fn send(
     let was_archived = thread.as_ref().is_some_and(|t| t.is_archived(now_ms()));
     let sent = submit(&state, &caller, &access, &req, &placement).await?;
     if was_archived {
-        threads::publish_update(&state, &access, &sent.row.thread_id.clone().unwrap_or_default())
-            .await?;
+        threads::publish_update(
+            &state,
+            &access,
+            &sent.row.thread_id.clone().unwrap_or_default(),
+        )
+        .await?;
     }
     sent.publish(&state, &access).await;
     Ok((StatusCode::CREATED, Json(sent.row.json())))

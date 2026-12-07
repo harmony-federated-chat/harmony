@@ -61,8 +61,8 @@ mod roles;
 mod scope;
 mod sensitive;
 mod state;
-mod threads;
 pub mod testing;
+mod threads;
 mod util;
 mod vault;
 

@@ -24,13 +24,13 @@ use super::events::Event;
 use super::hosts::Registry;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner, chat_namespace};
-use super::threads::SendTarget;
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
     NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
     Role, ServerInfo, Space,
 };
+use super::threads::SendTarget;
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 
 /// Settings of a [`ChatClient`].

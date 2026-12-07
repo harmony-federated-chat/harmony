@@ -8,7 +8,8 @@
     clippy::too_many_lines,
     clippy::similar_names,
     clippy::doc_markdown,
-    clippy::many_single_char_names
+    clippy::many_single_char_names,
+    clippy::assert_is_empty
 )]
 
 mod chat_support;
@@ -37,13 +38,7 @@ async fn club(w: &World, owner: &User, members: &[&User]) -> Club {
 }
 
 /// Creates a channel in the community's first scope.
-async fn channel(
-    w: &World,
-    owner: &User,
-    c: &Club,
-    kind: &str,
-    name: &str,
-) -> String {
+async fn channel(w: &World, owner: &User, c: &Club, kind: &str, name: &str) -> String {
     let (s, ch) = w
         .post(
             owner,
@@ -137,7 +132,10 @@ async fn a_thread_starts_from_a_message_and_keeps_its_messages_out_of_the_channe
     assert_eq!((s, code(&b)), (StatusCode::CONFLICT, "ALREADY_EXISTS"));
     let m2 = say(&w, &c, &alice, cid).await;
     let (s, b) = start(&w, &alice, cid, &m2, "").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
     let (s, b) = w
         .post(
             &alice,
@@ -145,7 +143,10 @@ async fn a_thread_starts_from_a_message_and_keeps_its_messages_out_of_the_channe
             json!({ "name": "x", "message_id": m2, "auto_archive_minutes": 7 }),
         )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
     let (s, b) = start(&w, &alice, cid, &harmony_server::chat::ulid(), "Ghost").await;
     assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
 
@@ -196,7 +197,10 @@ async fn a_thread_starts_from_a_message_and_keeps_its_messages_out_of_the_channe
     assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
     // Nor can a message that is in a thread start another.
     let (s, b) = start(&w, &alice, cid, in1["id"].as_str().unwrap(), "Nested").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
 
     // Outsiders do not see threads.
     let eve = w.user();
@@ -298,9 +302,7 @@ async fn threads_are_renamed_archived_locked_and_deleted_by_those_who_may() {
     // Only MANAGE_THREADS locks, even the owner.
     let (s, b) = w.patch(&bob, &path, json!({ "locked": true })).await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"));
-    let mods = w
-        .role(&alice, &c.id, "Mods", perms::MANAGE_THREADS)
-        .await;
+    let mods = w.role(&alice, &c.id, "Mods", perms::MANAGE_THREADS).await;
     w.give_role(&alice, &c.id, &carol, &[&mods]).await;
     let (s, b) = w.patch(&carol, &path, json!({ "locked": true })).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -315,11 +317,13 @@ async fn threads_are_renamed_archived_locked_and_deleted_by_those_who_may() {
     assert_eq!(s, StatusCode::OK);
 
     // Auto-archive is derived from inactivity.
-    sqlx::query("UPDATE chat_threads SET last_activity_at = last_activity_at - 2 * 86400000 WHERE id = $1")
-        .bind(&tid)
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE chat_threads SET last_activity_at = last_activity_at - 2 * 86400000 WHERE id = $1",
+    )
+    .bind(&tid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
     let (_, got) = w.get(&bob, &path).await;
     assert_eq!(got["archived"], true);
     let (_, arch) = w
@@ -357,7 +361,10 @@ async fn threads_are_renamed_archived_locked_and_deleted_by_those_who_may() {
     assert_eq!(s, StatusCode::OK);
     // The audit log has the lock and the delete.
     let (_, log) = w
-        .get(&alice, &format!("/communities/{}/audit-log?action=thread.", c.id))
+        .get(
+            &alice,
+            &format!("/communities/{}/audit-log?action=thread.", c.id),
+        )
         .await;
     let actions: Vec<&str> = log["items"]
         .as_array()
@@ -365,13 +372,19 @@ async fn threads_are_renamed_archived_locked_and_deleted_by_those_who_may() {
         .iter()
         .map(|i| i["action"].as_str().unwrap())
         .collect();
-    assert!(actions.contains(&"thread.lock") && actions.contains(&"thread.unlock"), "{actions:?}");
+    assert!(
+        actions.contains(&"thread.lock") && actions.contains(&"thread.unlock"),
+        "{actions:?}"
+    );
     assert!(actions.contains(&"thread.delete"), "{actions:?}");
 
     // The owner may delete their own thread.
     let (_, t2) = start(&w, &bob, cid, &say(&w, &c, &alice, cid).await, "Mine").await;
     let (s, _) = w
-        .delete(&bob, &format!("/threads/{}", t2["thread"]["id"].as_str().unwrap()))
+        .delete(
+            &bob,
+            &format!("/threads/{}", t2["thread"]["id"].as_str().unwrap()),
+        )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
@@ -428,11 +441,24 @@ async fn thread_read_state_is_kept_per_member_and_apart_from_the_channel() {
     assert_eq!(rs["thread_id"], tid);
     assert_eq!(rs["last_read_id"], b["id"]);
     assert_eq!(rs["mention_count"], 0);
-    assert_eq!(w.events.for_actor(&bob.fid, "thread.read_state.update").len(), 1);
-    assert!(w.events.for_actor(&alice.fid, "thread.read_state.update").is_empty());
+    assert_eq!(
+        w.events
+            .for_actor(&bob.fid, "thread.read_state.update")
+            .len(),
+        1
+    );
+    assert!(
+        w.events
+            .for_actor(&alice.fid, "thread.read_state.update")
+            .is_empty()
+    );
     // It only moves forward.
     let (_, rs) = w
-        .put(&bob, &format!("/threads/{tid}/read"), json!({ "message_id": a["id"] }))
+        .put(
+            &bob,
+            &format!("/threads/{tid}/read"),
+            json!({ "message_id": a["id"] }),
+        )
         .await;
     assert_eq!(rs["last_read_id"], b["id"]);
     let (_, got) = w.get(&bob, &format!("/threads/{tid}")).await;
@@ -453,18 +479,30 @@ async fn a_forum_holds_posts_that_are_threads() {
     // No top-level messages.
     let env = w.envelope(&bob, &forum, &fgroup, 0);
     let (s, b) = w.send_envelope(&bob, &forum, &env).await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
 
     // A post needs its first message.
     let (s, b) = w
-        .post(&bob, &format!("/channels/{forum}/threads"), json!({ "name": "Idea" }))
+        .post(
+            &bob,
+            &format!("/channels/{forum}/threads"),
+            json!({ "name": "Idea" }),
+        )
         .await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
 
     w.events.clear();
     let mut body = serde_json::to_value(w.envelope(&bob, &forum, &fgroup, 0)).unwrap();
     body["name"] = json!("Dark mode");
-    let (s, b) = w.post(&bob, &format!("/channels/{forum}/threads"), body).await;
+    let (s, b) = w
+        .post(&bob, &format!("/channels/{forum}/threads"), body)
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let tid = b["thread"]["id"].as_str().unwrap().to_owned();
     assert_eq!(b["thread"]["name"], "Dark mode");
@@ -480,7 +518,10 @@ async fn a_forum_holds_posts_that_are_threads() {
     let (s, b) = say_in(&w, &c, &alice, &forum, &tid).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, inside) = w
-        .get(&alice, &format!("/channels/{forum}/messages?thread_id={tid}"))
+        .get(
+            &alice,
+            &format!("/channels/{forum}/messages?thread_id={tid}"),
+        )
         .await;
     assert_eq!(inside["items"].as_array().unwrap().len(), 2);
     let (_, top) = w.get(&alice, &format!("/channels/{forum}/messages")).await;
@@ -489,7 +530,9 @@ async fn a_forum_holds_posts_that_are_threads() {
     // Newest activity first.
     let mut body = serde_json::to_value(w.envelope(&alice, &forum, &fgroup, 0)).unwrap();
     body["name"] = json!("Light mode");
-    let (s, second) = w.post(&alice, &format!("/channels/{forum}/threads"), body).await;
+    let (s, second) = w
+        .post(&alice, &format!("/channels/{forum}/threads"), body)
+        .await;
     assert_eq!(s, StatusCode::CREATED, "{second}");
     let (_, list) = w.get(&bob, &format!("/channels/{forum}/threads")).await;
     let names: Vec<&str> = list["items"]
@@ -508,7 +551,9 @@ async fn a_forum_holds_posts_that_are_threads() {
     deny_for_everyone(&w, &alice, &c, &forum, perms::CREATE_THREADS).await;
     let mut body = serde_json::to_value(w.envelope(&bob, &forum, &fgroup, 0)).unwrap();
     body["name"] = json!("Nope");
-    let (s, b) = w.post(&bob, &format!("/channels/{forum}/threads"), body).await;
+    let (s, b) = w
+        .post(&bob, &format!("/channels/{forum}/threads"), body)
+        .await;
     assert_eq!((s, code(&b)), (StatusCode::FORBIDDEN, "MISSING_PERMISSION"));
 }
 
@@ -575,7 +620,10 @@ async fn new_communities_allow_threads_and_dms_have_none() {
                 json!({ "name": "x", "message_id": harmony_server::chat::ulid() }),
             )
             .await;
-        assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"));
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+        );
     }
 }
 
@@ -598,5 +646,9 @@ async fn a_channel_holds_a_thousand_unarchived_threads() {
     .unwrap();
     let m = say(&w, &c, &alice, cid).await;
     let (s, b) = start(&w, &alice, cid, &m, "One too many").await;
-    assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "LIMIT_REACHED"), "{b}");
+    assert_eq!(
+        (s, code(&b)),
+        (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
+        "{b}"
+    );
 }

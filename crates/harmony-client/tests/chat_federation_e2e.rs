@@ -1644,7 +1644,9 @@ async fn a_member_of_another_server_posts_in_threads_and_forums() {
         .unwrap();
     assert_eq!(sent.thread_id.as_deref(), Some(thread.id.as_str()));
     let got = expect_event(&mut bob_ev, move |e| match e {
-        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("draft is up") => {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m)
+            if m.text() == Some("draft is up") =>
+        {
             Some(m.clone())
         }
         _ => None,
@@ -1670,7 +1672,14 @@ async fn a_member_of_another_server_posts_in_threads_and_forums() {
     let mine = alice_c.get_thread(&general, &thread.id).await.unwrap();
     assert_eq!(mine.last_read_id.as_deref(), Some(sent.id.as_str()));
     assert_eq!(mine.message_count, 2);
-    assert_eq!(bob_c.get_thread(&general, &thread.id).await.unwrap().last_read_id, None);
+    assert_eq!(
+        bob_c
+            .get_thread(&general, &thread.id)
+            .await
+            .unwrap()
+            .last_read_id,
+        None
+    );
 
     // A forum post by Alice.
     let forum = bob_c
