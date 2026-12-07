@@ -77,7 +77,7 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
     .bind(fid)
     .fetch_optional(state.pool())
     .await?;
-    Ok(row.map_or_else(
+    let mut stored = row.map_or_else(
         Stored::default,
         |(display_name, avatar, bio, banner, bot)| Stored {
             display_name,
@@ -86,7 +86,33 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
             banner,
             bot,
         },
-    ))
+    );
+    // Nothing else sets the flag: a bot account (made by its owner, not by signing up) is
+    // marked the first time its profile is used.
+    if !stored.bot && is_bot_account(state, fid).await? {
+        sqlx::query(
+            "INSERT INTO chat_profiles (fid, bot) VALUES ($1, true) \
+             ON CONFLICT (fid) DO UPDATE SET bot = true",
+        )
+        .bind(fid)
+        .execute(state.pool())
+        .await?;
+        stored.bot = true;
+    }
+    Ok(stored)
+}
+
+/// Whether `fid` is a live bot account of this server.
+async fn is_bot_account(state: &ChatState, fid: &str) -> ChatResult<bool> {
+    let Some((localpart, _)) = fid.rsplit_once('@').filter(|_| is_local(state, fid)) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bots WHERE localpart = $1 AND deleted_at IS NULL)",
+    )
+    .bind(localpart)
+    .fetch_one(state.pool())
+    .await?)
 }
 
 /// The name of a local actor's account, as the identity provider last pushed it (SCIM).

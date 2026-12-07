@@ -889,3 +889,40 @@ async fn a_profile_without_a_chat_name_shows_the_account_name() {
     let (_, p) = w.call(None, "GET", &path, None).await;
     assert_eq!(p["display_name"], "Countess");
 }
+
+/// A bot account is flagged in its chat profile the first time the profile is used, so that
+/// chat shows it as a bot (§2.11, §2.20.3).
+#[tokio::test]
+async fn a_bot_account_is_flagged_as_a_bot_in_its_chat_profile() {
+    let w = world!();
+    let (bot, person) = (w.user(), w.user());
+    let localpart = bot.fid.split_once('@').unwrap().0.to_owned();
+    sqlx::query(
+        "INSERT INTO bots (id, owner_fid, localpart, name) \
+         VALUES (gen_random_uuid(), $1, $2, 'Robot')",
+    )
+    .bind(&person.fid)
+    .bind(&localpart)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (_, p) = w
+        .call(None, "GET", &format!("/actors/{}/profile", bot.fid), None)
+        .await;
+    assert_eq!(p["bot"], true, "{p}");
+    let stored: Option<bool> = sqlx::query_scalar("SELECT bot FROM chat_profiles WHERE fid = $1")
+        .bind(&bot.fid)
+        .fetch_optional(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(true));
+    let (_, p) = w
+        .call(
+            None,
+            "GET",
+            &format!("/actors/{}/profile", person.fid),
+            None,
+        )
+        .await;
+    assert_eq!(p["bot"], false, "{p}");
+}
