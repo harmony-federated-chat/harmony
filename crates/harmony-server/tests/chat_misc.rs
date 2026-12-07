@@ -917,7 +917,12 @@ async fn a_bot_account_is_flagged_as_a_bot_in_its_chat_profile() {
         .unwrap();
     assert_eq!(stored, Some(true));
     let (_, p) = w
-        .call(None, "GET", &format!("/actors/{}/profile", person.fid), None)
+        .call(
+            None,
+            "GET",
+            &format!("/actors/{}/profile", person.fid),
+            None,
+        )
         .await;
     assert_eq!(p["bot"], false, "{p}");
 }
