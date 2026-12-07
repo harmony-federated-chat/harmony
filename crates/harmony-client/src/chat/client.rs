@@ -769,6 +769,39 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(c)
     }
 
+    /// Sets the positions of some channels and categories, and the category of the channels
+    /// (`None` takes a channel out of its category). Returns the channels the caller can see.
+    ///
+    /// # Errors
+    ///
+    /// On any API error, such as an unknown channel or a category inside a category.
+    pub async fn reposition_channels(
+        &self,
+        community_id: &str,
+        positions: &[(String, i32, Option<String>)],
+    ) -> ChatResult<Vec<Channel>> {
+        let host = self.on(community_id);
+        let body: Vec<Value> = positions
+            .iter()
+            .map(|(id, position, parent)| {
+                json!({ "id": id, "position": position, "parent_id": parent })
+            })
+            .collect();
+        let page: Paged<Channel> = host
+            .api
+            .typed(
+                Method::PUT,
+                &format!("/communities/{community_id}/channels/positions"),
+                &[],
+                Some(&Value::Array(body)),
+            )
+            .await?;
+        for c in &page.items {
+            host.remember(c);
+        }
+        Ok(page.items)
+    }
+
     /// Deletes a channel.
     ///
     /// # Errors
