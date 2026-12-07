@@ -119,7 +119,7 @@ Other targets:
 - `image`: the server container image;
 - `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they need the harmony-web checkout).
 
-`docs/spec/markdown-vectors.json` is a copy of the file in
+`docs/spec/markdown-vectors.json` (CC-BY-4.0) is a copy of the file in
 [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) (`markdown-vectors.json`), because
 `harmony-markdown`'s tests read it. Change it in harmony-spec first and copy it here.
 
