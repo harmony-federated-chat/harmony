@@ -70,7 +70,11 @@ compose down -v --remove-orphans >/dev/null 2>&1 || true
 # A watchdog: whatever hangs, the run ends with an error instead of waiting for ever.
 ( sleep "${SMOKE_MAX_SECS:-1800}"; echo "smoke test exceeded ${SMOKE_MAX_SECS:-1800}s; giving up" >&2; kill -TERM $$ ) &
 watchdog=$!
-compose up -d --build
+# The image bundles the web client from a harmony-web checkout (WEB_DIR); podman-compose cannot
+# pass the extra build context, so the image is built here.
+$PODMAN build --format docker --build-context websrc="${WEB_DIR:-../harmony-web}" \
+    -t "${HARMONY_IMAGE:-localhost/harmony-server:dev}" -f Containerfile .
+compose up -d
 
 base=http://localhost:$HARMONY_PORT
 wait_for "harmony /readyz" "$base/readyz"

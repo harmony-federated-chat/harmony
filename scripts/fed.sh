@@ -99,7 +99,11 @@ case "${1:-}" in
     up)
         make_ca
         make_env
-        compose up -d --build
+        # The image bundles the web client from a harmony-web checkout (WEB_DIR); podman-compose cannot
+        # pass the extra build context, so the image is built here.
+        $PODMAN build --format docker --build-context websrc="${WEB_DIR:-../harmony-web}" \
+            -t "$FED_IMAGE" -f Containerfile .
+        compose up -d
         cat <<EOT
 
 Two servers are starting: https://a.localhost$FED_PORT_SUFFIX and https://b.localhost$FED_PORT_SUFFIX

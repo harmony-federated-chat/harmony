@@ -58,7 +58,7 @@ This repository holds the Rust libraries and the server. The apps live in their 
 (see [The repositories](#the-repositories)). To start **two** Harmony servers, `a.localhost` and
 `b.localhost`, each with its own database and Pocket ID, so you can watch federation work, you
 need `make`, Podman and a checkout of [harmony-web](https://github.com/harmony-federated-chat/harmony-web)
-next to this one (the server image bundles the web client; set `WEB_DIR` / `HARMONY_WEB_DIR` to
+next to this one (the server image bundles the web client; set `WEB_DIR` to
 use another path):
 
 ```sh
@@ -117,7 +117,7 @@ Other targets:
 - `fmt`, `lint`, `test`, `build`;
 - `test-db`: database tests against a throwaway PostgreSQL;
 - `image`: the server container image;
-- `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they need the harmony-web checkout).
+- `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they build the image and need the harmony-web checkout, `WEB_DIR`).
 
 `docs/spec/markdown-vectors.json` (CC-BY-4.0) is a copy of the file in
 [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) (`markdown-vectors.json`), because

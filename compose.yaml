@@ -9,9 +9,8 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-      # The web client comes from the harmony-web repo (a sibling checkout by default).
-      additional_contexts:
-        websrc: ${HARMONY_WEB_DIR:-../harmony-web}
+      # Build the image with `make image` (or let scripts/smoke.sh and scripts/fed.sh do it): it needs
+      # the web client from a harmony-web checkout, which compose cannot pass as a build context.
     image: ${HARMONY_IMAGE:-localhost/harmony-server:dev}
     restart: unless-stopped
     ports:
