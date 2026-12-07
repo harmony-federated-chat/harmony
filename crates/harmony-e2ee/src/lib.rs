@@ -37,6 +37,7 @@ pub mod signing;
 pub mod storage;
 pub mod ulid;
 pub mod vault;
+pub mod webpush;
 pub mod wire;
 
 pub use b64::B64;
