@@ -676,8 +676,12 @@ async fn a_busy_push_service_is_retried_after_its_retry_after() {
     panic!("no retry, {} requests", push.count());
 }
 
-async fn pending(w: &World) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM chat_push_jobs")
+async fn pending(w: &World, fid: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM chat_push_jobs j JOIN chat_push_subscriptions s ON s.id = j.sub_id \
+         WHERE s.fid = $1",
+    )
+    .bind(fid)
         .fetch_one(&w.pool)
         .await
         .unwrap()
@@ -768,14 +772,16 @@ async fn a_failed_push_is_stored_and_sent_after_a_restart() {
     let k = subscribe(&w, &carol, &push, "slow-1").await;
     say(&w, &bob, &general, &group, Some(&carol)).await;
     push.wait(1).await;
-    assert_eq!(pending(&w).await, 1, "the retry is stored");
+    assert_eq!(pending(&w, &carol.fid).await, 1, "the retry is stored");
     // The push service recovers and the host restarts: the job is due and found in the table.
-    sqlx::query("UPDATE chat_push_subscriptions SET endpoint = $1")
+    sqlx::query("UPDATE chat_push_subscriptions SET endpoint = $1 WHERE fid = $2")
         .bind(format!("{}/push/ok", push.base))
+        .bind(&carol.fid)
         .execute(&w.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE chat_push_jobs SET next_attempt_at = 0")
+    sqlx::query("UPDATE chat_push_jobs SET next_attempt_at = 0 WHERE sub_id IN (SELECT id FROM chat_push_subscriptions WHERE fid = $1)")
+        .bind(&carol.fid)
         .execute(&w.pool)
         .await
         .unwrap();
@@ -783,7 +789,7 @@ async fn a_failed_push_is_stored_and_sent_after_a_restart() {
     push.wait(2).await;
     let got = push.take_all().remove(1);
     assert_eq!(payload(&got, &k)["kind"], "mention");
-    assert_eq!(pending(&w).await, 0, "a delivered job is deleted");
+    assert_eq!(pending(&w, &carol.fid).await, 0, "a delivered job is deleted");
 }
 
 #[tokio::test]
@@ -794,16 +800,16 @@ async fn an_expired_job_is_dropped_without_sending() {
     club(&w, &alice, &bob, &carol).await;
     subscribe(&w, &carol, &push, "ok-1").await;
     stored_job(&w, &carol.fid, 4000, -400).await;
-    assert_eq!(pending(&w).await, 1);
+    assert_eq!(pending(&w, &carol.fid).await, 1);
     w.handle.sweep().await.unwrap();
     push.wait(0).await;
-    assert_eq!(pending(&w).await, 0);
+    assert_eq!(pending(&w, &carol.fid).await, 0);
     // A live job is sent, and a deleted subscription takes its jobs along.
-    sqlx::query("DELETE FROM chat_push_jobs").execute(&w.pool).await.unwrap();
     stored_job(&w, &carol.fid, 10, 3000).await;
-    sqlx::query("DELETE FROM chat_push_subscriptions")
+    sqlx::query("DELETE FROM chat_push_subscriptions WHERE fid = $1")
+        .bind(&carol.fid)
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(pending(&w).await, 0, "jobs follow their subscription");
+    assert_eq!(pending(&w, &carol.fid).await, 0, "jobs follow their subscription");
 }
