@@ -40,6 +40,7 @@ mod events;
 mod expressions;
 mod handle;
 mod ids;
+mod integrations;
 mod invites;
 mod keys;
 mod members;
@@ -235,6 +236,13 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/channels/{cid}/pins"),
     ("PUT", "/channels/{cid}/pins/{mid}"),
     ("DELETE", "/channels/{cid}/pins/{mid}"),
+    ("GET", "/communities/{id}/webhooks"),
+    ("POST", "/communities/{id}/webhooks"),
+    ("PATCH", "/communities/{id}/webhooks/{wid}"),
+    ("DELETE", "/communities/{id}/webhooks/{wid}"),
+    ("POST", "/webhooks/{wid}/{token}"),
+    ("GET", "/communities/{id}/commands"),
+    ("PUT", "/communities/{id}/commands"),
 ];
 
 fn routes() -> Router<ChatState> {
@@ -264,6 +272,7 @@ fn routes() -> Router<ChatState> {
         .merge(expressions::routes())
         .merge(pins::routes())
         .merge(threads::routes())
+        .merge(integrations::routes())
 }
 
 /// The extension and the handle the gateway glue needs.
