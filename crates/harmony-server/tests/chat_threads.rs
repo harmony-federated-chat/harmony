@@ -727,3 +727,62 @@ async fn thread_read_receipts_follow_the_receipt_setting() {
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].data["last_read_id"], b["id"]);
 }
+
+#[tokio::test]
+async fn thread_messages_are_edited_reacted_to_and_moderated_like_channel_messages() {
+    let w = world!();
+    let (alice, bob, carol, dan) = (w.user(), w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&bob, &carol, &dan]).await;
+    let cid = &c.general;
+    let mods = w
+        .role(&alice, &c.id, "Mods", perms::MANAGE_MESSAGES)
+        .await;
+    w.give_role(&alice, &c.id, &carol, &[&mods]).await;
+    let m1 = say(&w, &c, &alice, cid).await;
+    let (s, t) = start(&w, &bob, cid, &m1, "Plans").await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let tid = t["thread"]["id"].as_str().unwrap().to_owned();
+    let (s, posted) = say_in(&w, &c, &bob, cid, &tid).await;
+    assert_eq!(s, StatusCode::CREATED, "{posted}");
+    let mid = posted["id"].as_str().unwrap().to_owned();
+    let group = group_of(&w, cid).await;
+
+    // Anybody who can see the thread reacts.
+    let tag = "AQEBAQEBAQEBAQEBAQEBAQ";
+    let path = format!("/channels/{cid}/messages/{mid}/reactions");
+    let mut r = w.envelope(&dan, cid, &group, 0);
+    r.kind = "reaction".into();
+    r.target_id = Some(mid.clone());
+    r.reaction_tag = Some(tag.to_owned());
+    w.sign(&dan, cid, &mut r);
+    let (s, b) = w.put(&dan, &path, serde_json::to_value(r).unwrap()).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, shown) = w
+        .get(&bob, &format!("/channels/{cid}/messages/{mid}"))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{shown}");
+    assert_eq!(shown["reactions"][0]["count"], 1);
+
+    // Only the author edits.
+    let edit_by = |u: &User| {
+        let mut e = w.envelope(u, cid, &group, 0);
+        e.kind = "edit".into();
+        e.target_id = Some(mid.clone());
+        w.sign(u, cid, &mut e);
+        serde_json::to_value(e).unwrap()
+    };
+    let epath = format!("/channels/{cid}/messages/{mid}/edits");
+    let (s, _) = w.post(&carol, &epath, edit_by(&carol)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, b) = w.post(&bob, &epath, edit_by(&bob)).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // Others delete with MANAGE_MESSAGES only.
+    let url = format!("/channels/{cid}/messages/{mid}");
+    let (s, _) = w.delete(&dan, &url).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = w.delete(&carol, &url).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = w.get(&bob, &url).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
