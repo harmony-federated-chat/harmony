@@ -1,5 +1,7 @@
 # Changelog
 
+Libraries, server and federation test setup. The desktop app and the web client keep their own changelogs (harmony-desktop, harmony-web); entries before the repository split (2026-12) were divided between them.
+
 All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
@@ -9,12 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Desktop: Roles tab in the moderation screen (create, rename, colour, permissions, order, delete) and a role checklist on member profiles. SDK: `reposition_roles`.
-- Desktop: the create-community dialog says which server hosts the community and that whoever runs it controls who can join (accepted risk, decision 19).
-- Desktop: Settings → Security can restore message keys from the key backup with the recovery code.
-- Desktop: new look from the design system, with dark and light themes (Settings → Appearance), Inter and Newsreader fonts, the app icon, the lockup on the sign-in screen and the direct-messages icon on the home tile.
-- Desktop: presence is shown by shape as well as colour.
-- Desktop: the member list groups members under their highest role shown separately; names take their highest coloured role's colour.
 - Chat spec split into `docs/spec/chat/`, one file per part; `harmony-chat.md` is the index.
 
 - DM message requests (chat spec §3.3.1, §4.3.8, v0.2): a DM from someone new waits as a request
@@ -57,9 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gateway at `/.p2/core/v1/gateway` with heartbeats, service channels, guaranteed delivery, resume
   and new-session events (`HARMONY_GATEWAY_*` settings); `harmony-client` `GatewayClient` with
   automatic heartbeat, resume and exponential backoff.
-- `harmony-desktop`: iced desktop client shell on mock data behind a `Backend` trait; `make desktop`.
-- Web: chat client shell (communities, channels, DMs, timeline, composer, members, settings,
-  invites) on a mock backend; single-page-app mode; dark and light themes.
 - `harmony-core`: challenge strings and key trials (§4.6); message signing, verification and
   verification states, and cache validity information (§9.4, §9.5, §9.7.1).
 - Server: SCIM 2.0 service provider (Users, Groups, discovery, filters, PATCH, ETag) and the
@@ -94,8 +87,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_EXTRA_CA_FILE`.
 - Server: gateway service hooks; the chat extension wires subscriptions, commands and presence into
   the gateway.
-- Desktop: real backend over the chat SDK, browser sign-in through Pocket ID, per-profile sessions
-  (`--profile`, `--server`), invite links (including other servers), `--enrol` for scripted tests.
 - `harmony-client`: `HttpCertResolver`, `login::enroll`; welcomes and commits wait for
   certificates. Session records carry the `fid`. Chat housekeeping sweeps every 10 seconds.
 - `docs/testing-guide.md`; `make desktop-smoke` and `make desktop-fed-smoke` (desktop backend
@@ -112,17 +103,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   responses 1 MiB. Existing Ed25519-only server and device keys are refused (no migration).
 - `harmony_core::keys::verify_ed25519_only` for reading foreign Ed25519-only polyproto peers;
   `interop/polyproto-rs` test crate and `make interop` (29 tests against polyproto-rs 0.22.0-alpha.3).
-- Desktop: colour emoji (bundled Twemoji 14, CC-BY 4.0); image previews and attachment save/open;
-  reaction tooltips list who reacted; `@name` mentions with suggestions, highlighting and badges;
-  the member list follows presence live, also after reconnects; leaving or removal updates the
-  sidebar at once; open channels catch up after a reconnect or join. SDK: `ChatClient::list_reactors`.
 - Server: host-side MLS validation of commits, key packages and stale-leaf reports with openmls
   (chat spec §4.4.4, §4.2.5); `DELETE /vault` requires the sensitive-action check; public images are
   re-encoded to WebP (at most 1024 px, metadata stripped); SCIM deactivation or deletion ends the
   actor's sessions at once and retires their chat devices, and known inactive logins are denied
   without the sync wait.
-- Desktop: the profile (session, keys) is encrypted with a key from the system keychain (Secret
-  Service); plaintext profiles migrate automatically, with a plaintext 0600 fallback and a warning.
 - Client: session ID-Certs renew automatically and the gateway reconnects with the current token.
 - Sensitive actions (core §6.6.2): server route `auth/step-up` and a browser-based client flow; the
   desktop confirms signing out other devices and deleting the key backup.
@@ -131,35 +116,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - DMs with people on other servers: inbox items, `ChatClient::start_dm` and `all_dms`, FSAT
   connection to the DM host; chat spec §3.3 gains the inbox flow and a canonical-DM tie-break
   (smallest id wins).
-- Desktop: the system file dialog (XDG portal) for community icons and avatars, with a preview; a
-  paperclip attach button in the composer; saving an attachment asks where to save.
 - Services and discovery (core §7: register, delete, primary, discover; `harmony-chat` registered
   for actors on activation) and encrypted identity key backups (§9.8), with SDK support and a
   read-only services list in the desktop. `ChatClient::start_dm` finds the peer's chat provider by
   service discovery.
-- Desktop: folders in the server rail (drag or right-click to group, name and colour, open as a
-  second column with summed badges), synced across devices via the provider's space list (chat
-  spec §5.2 `folder` spaces). Community icons and avatars are drawn (cached, letters as fallback) and
-  update live; new `profile.update` gateway event.
 - Invite links can create an account: `/invite/<code>` offers "Create an account" through a
   single-use Pocket ID signup token (`HARMONY_ALLOW_INVITE_SIGNUPS=false` turns it off). Personal DM
   invite links (expiry, max uses, revoke) work across servers and for people without an account.
   Desktop: "Join with an invite" works signed out; "Invite to DM" in Settings → Account.
-- Desktop: drag communities out of a folder onto the rail, or between folders.
-- Administration area in the desktop app (users, signup and login links, passkeys, sessions,
-  server settings; admin API `/.p2/harmony-admin/v0`, see `docs/admin-api.md`) and account
-  self-service (new-device link and QR code, passkeys, profile). Community creation policy
-  (`HARMONY_COMMUNITY_CREATION_LOCAL`, `_FOREIGN`, `_FOREIGN_ALLOW`) and choosing the host when
-  creating a community.
 - Portability: the desktop opens files and links through the `open` crate, finds folders through
   `dirs`, uses the native keychains on macOS and Windows, and `make check` cross-checks the clients
   for Windows (`make check-windows`). See `docs/portability.md`.
 - Extensions framework (core §13): registry with semver versions, yanking, dependencies and route
   mounting; chat and admin run on it. SDK: extension and capability discovery; the chat client
   refuses servers without a compatible `harmony-chat`.
-- Desktop: sign in with a one-time code from another device; "Add another device" in Settings →
-  Account with a warning, confirm-before-show and cancel (`DELETE /me/login-link/{token}`); the QR
-  code opens Pocket ID's passkey setup on a phone.
 - Personas (core §3.4, §8): persona IDs and references, secret-guarded persona data routes,
   hybrid-signed persona certificates, per-community personas in chat, SDK client and a Personas
   section in desktop Settings. `FED_IMAGE` override for parallel `fed-smoke` runs.
@@ -198,20 +168,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Desktop: @mention suggestions showed as a thin bar; they now float above the composer.
-- Desktop: auto-moderation said "Unknown community" when the community wasn't cached.
-- Desktop: the community name and the account settings buttons were squeezed.
-
-- Desktop: message actions show reliably when moving the pointer up the timeline.
 - Flaky `login::stepup` test: the TLS crypto provider is installed first.
 - `POST /dms` is atomic per pair (unique pair key), so concurrent creation yields one `dm`.
 - The signed-in user shows as online in their own member lists and follows their own status
   changes (`presence.update` reaches the actor's own devices; `ready` includes the caller).
-- Desktop: server rail icons are centred.
 - Renewing an ID-Cert extends the session; before, sessions ended at the first cert's expiry.
 - Flaky `chat_mls` tests caused by sweeps over the shared test database.
-- Desktop: sending a message no longer scrolls the timeline to the top; choosing Offline sends
-  `invisible`.
 - Members show online after creating or joining a community: focusing a community sends its
   presence.
 - A device can join a group by welcome even when another member's session has ended; this caused
@@ -223,7 +185,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A user created in the bundled Pocket ID can sign in at once: a login with no actor triggers a
   rate-limited SCIM sync. The bootstrap syncs after creating the admin. Pocket ID's static API user
   is acknowledged but never becomes an actor. Actors turn active on their first ID-Cert.
-- Desktop: a `Ready` from another host no longer replaces the account's own communities and DMs.
 - An accepted MLS commit voids the group's other pending reconcile leases, so a stale lease no
   longer blocks the group for 30 seconds.
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user

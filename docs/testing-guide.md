@@ -1,10 +1,10 @@
 # Trying Harmony yourself
 
-> **Repository split.** The desktop app is built from the harmony-desktop repository (`make desktop` there, with this repository checked out next to it); the web client comes from harmony-web. Commands below that mention `make desktop`, `dist/harmony-desktop` or `make desktop-fed-smoke` run in harmony-desktop.
-
 This guide takes you from nothing to two people chatting end to end encrypted in the desktop
 app, first on one server, then across two. It uses `podman compose`; `docker compose` works the
 same. Everything runs on your machine.
+
+`dist/harmony-desktop` and the `desktop-*` make targets belong to the harmony-desktop repository: run them there.
 
 ## 1. Start one server
 
@@ -37,19 +37,7 @@ Usernames become the first part of the account name (`bob@localhost`).
 
 ## 3. Build and run the desktop app
 
-```sh
-make desktop                      # builds dist/harmony-desktop in the dev container
-dist/harmony-desktop --profile alice
-```
-
-Start a second instance for the second user at the same time:
-`dist/harmony-desktop --profile bob`. A profile keeps its own session under
-`~/.local/share/harmony-desktop/<profile>/` (files readable by you only).
-
-The sign-in screen shows the server address. The default is `http://localhost:8080`; change it
-there, or start with `--server URL` or `HARMONY_SERVER=URL`. Press **Sign in**, your browser
-opens Pocket ID, you use your passkey, and the app continues by itself. If no browser opens,
-the address is printed in the terminal.
+See `docs/testing-guide.md` in the harmony-desktop repository (`make desktop` there, with this repository checked out next to it).
 
 ## 4. Chat
 
