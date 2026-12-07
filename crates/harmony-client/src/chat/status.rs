@@ -94,6 +94,7 @@ pub struct UserStatus {
 
 /// A change of the status: a part left at "unchanged" stays as it is; `Some(None)` clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[allow(clippy::option_option)]
 pub struct StatusUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     custom: Option<Option<CustomStatus>>,
