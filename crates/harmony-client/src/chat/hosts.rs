@@ -389,6 +389,7 @@ impl<S: ClientStorage> Registry<S> {
             .insert(domain.to_owned(), Arc::clone(&inner));
         tokio::spawn(Arc::clone(&inner).run(events));
         self.carry_read_receipt_opt_out(&inner).await;
+        self.carry_status(&inner).await;
         Ok(inner)
     }
 

@@ -22,7 +22,8 @@ use std::time::Duration;
 use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient, ChatClientConfig, ChatEvents, Event, NewInvite, StaticTokenSource,
+    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
+    NewInvite, StaticTokenSource, StatusUpdate,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -528,6 +529,60 @@ async fn an_actor_of_another_server_joins_and_chats() {
         .await
         .unwrap();
     expect_text(&mut bob_ev, "hello from a.test").await;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// A member whose home is another server sets a status: the host of the community shows it
+/// to its other members (spec §2.19.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_another_server_shows_a_status_in_the_community() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Federated").await.unwrap();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    expect_event(&mut alice_ev, |e| match e {
+        Event::Ready(r) if r.profile.is_none() => Some(()),
+        _ => None,
+    })
+    .await;
+    bob_c.focus(Some(&view.community.id));
+
+    let update = StatusUpdate::default()
+        .custom(Some(CustomStatus {
+            emoji: None,
+            text: Some("From a.test".into()),
+            expires_at: None,
+        }))
+        .activity(Some(Activity {
+            kind: ActivityKind::Watching,
+            text: "the build".into(),
+        }));
+    alice_c.set_status(&update).await.unwrap();
+    let alice_fid = "alice@a.test".to_owned();
+    let seen = expect_event(&mut bob_ev, |e| match e {
+        Event::Presence(p) if p.fid == alice_fid && p.activity.is_some() => Some(p.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        seen.custom_status.unwrap().text.as_deref(),
+        Some("From a.test")
+    );
+    assert_eq!(seen.activity.unwrap().kind, ActivityKind::Watching);
     alice_c.close();
     bob_c.close();
 }
