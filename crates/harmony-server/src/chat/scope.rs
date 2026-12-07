@@ -72,7 +72,7 @@ pub async fn refresh_channel(
     let Some(community_id) = channel.community_id.clone() else {
         return Ok(());
     };
-    if !matches!(channel.kind.as_str(), "text" | "announcement") {
+    if !matches!(channel.kind.as_str(), "text" | "announcement" | "forum") {
         return Ok(());
     }
     let overwrites = access::effective_overwrites(pool, &channel).await?;
@@ -455,7 +455,7 @@ pub async fn reconcile_community(state: &ChatState, community_id: &str) -> ChatR
 pub async fn reconcile_actor(state: &ChatState, fid: &str) -> ChatResult<()> {
     let lacking: Vec<String> = sqlx::query_scalar(
         "SELECT c.id FROM chat_channels c JOIN chat_members m ON m.community_id = c.community_id \
-         WHERE m.fid = $1 AND c.type IN ('text', 'announcement') AND c.group_id IS NULL",
+         WHERE m.fid = $1 AND c.type IN ('text', 'announcement', 'forum') AND c.group_id IS NULL",
     )
     .bind(fid)
     .fetch_all(state.pool())

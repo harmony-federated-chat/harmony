@@ -61,6 +61,7 @@ mod roles;
 mod scope;
 mod sensitive;
 mod state;
+mod threads;
 pub mod testing;
 mod util;
 mod vault;
@@ -258,6 +259,7 @@ fn routes() -> Router<ChatState> {
         .merge(moderation::routes())
         .merge(expressions::routes())
         .merge(pins::routes())
+        .merge(threads::routes())
 }
 
 /// The extension and the handle the gateway glue needs.

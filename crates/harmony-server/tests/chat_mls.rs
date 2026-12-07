@@ -480,7 +480,7 @@ async fn application_messages_and_history_requests() {
     let (status, body) = w.post(&alice, &format!("/mls/groups/{gid}/messages"), json!({ "epoch": 3, "message": blob("m"), "recipients": [{ "fid": bob.fid, "session_id": bob.session }] })).await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "STALE_EPOCH"));
     // A request for keys the member may not have is denied.
-    sqlx::query("UPDATE chat_roles SET permissions = 17471 - 4 WHERE id = $1")
+    sqlx::query("UPDATE chat_roles SET permissions = 201344063 - 4 WHERE id = $1")
         .bind(id)
         .execute(&w.pool)
         .await
