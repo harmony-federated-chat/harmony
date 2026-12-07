@@ -294,6 +294,43 @@ async fn profile_spaces_and_images() {
 }
 
 #[tokio::test]
+async fn space_pinned_channels() {
+    let w = world!();
+    let alice = w.user();
+    let id = harmony_server::chat::ulid();
+    let key = format!("example.org/{id}");
+    let path = format!("/me/spaces/{}", key.replace('/', "%2F"));
+    let (a, b) = (harmony_server::chat::ulid(), harmony_server::chat::ulid());
+    let space = |pinned: serde_json::Value| {
+        json!({ "key": key, "host": "example.org", "kind": "community", "id": id,
+                "position": 0, "pinned": pinned })
+    };
+    // The order is kept, and the list comes back as it was put.
+    let (status, body) = w.put(&alice, &path, space(json!([b, a]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pinned"], json!([b, a]));
+    let (_, list) = w.get(&alice, "/me/spaces").await;
+    assert_eq!(list["items"][0]["pinned"], json!([b, a]));
+    // A space without pins has no field; putting it again clears them.
+    let (_, body) = w.put(&alice, &path, space(json!([]))).await;
+    assert!(body.get("pinned").is_none(), "{body}");
+    // Not ULIDs, duplicates, and too many are refused.
+    let many: Vec<String> = (0..101).map(|_| harmony_server::chat::ulid()).collect();
+    for bad in [json!(["x"]), json!([a, a]), json!(many)] {
+        let (status, body) = w.put(&alice, &path, space(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    // Only communities have pins.
+    let fid = harmony_server::chat::ulid();
+    let folder = json!({ "key": format!("folder/{fid}"), "host": "", "kind": "folder", "id": fid,
+                         "position": 0, "pinned": [a] });
+    let (status, _) = w
+        .put(&alice, &format!("/me/spaces/folder%2F{fid}"), folder)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn space_folders() {
     let w = world!();
     let (alice, bob) = (w.user(), w.user());

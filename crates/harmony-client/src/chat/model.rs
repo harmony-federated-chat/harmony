@@ -368,6 +368,9 @@ pub struct Space {
     /// The ID of the folder a community sits in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The IDs of the channels the user pinned in a community, in their order (v0.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
 }
 
 /// A presence value (§2.10).

@@ -29,6 +29,8 @@ const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SPACES: i64 = 1000;
 /// Folders among the spaces (spec §5.2).
 const MAX_FOLDERS: i64 = 50;
+/// Most pinned channels per community space.
+const MAX_PINNED: usize = 100;
 /// Characters in a folder's name.
 const MAX_FOLDER_NAME: usize = 32;
 
@@ -253,22 +255,26 @@ type SpaceRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Vec<String>,
 );
 
 fn space_json(row: SpaceRow) -> Value {
-    let (key, host, kind, id, position, name, color, folder) = row;
+    let (key, host, kind, id, position, name, color, folder, pinned) = row;
     let mut v = json!({ "key": key, "host": host, "kind": kind, "id": id, "position": position });
     for (field, value) in [("name", name), ("color", color), ("folder", folder)] {
         if let Some(value) = value {
             v[field] = json!(value);
         }
     }
+    if !pinned.is_empty() {
+        v["pinned"] = json!(pinned);
+    }
     v
 }
 
 pub(crate) async fn space_values(state: &ChatState, fid: &str) -> ChatResult<Vec<Value>> {
     let rows: Vec<SpaceRow> = sqlx::query_as(
-        "SELECT key, host, kind, id, position, name, color, folder FROM chat_spaces \
+        "SELECT key, host, kind, id, position, name, color, folder, pinned FROM chat_spaces \
          WHERE fid = $1 ORDER BY position, key",
     )
     .bind(fid)
@@ -301,6 +307,9 @@ struct SpaceBody {
     /// Communities only: the ID of the folder the space sits in.
     #[serde(default)]
     folder: Option<String>,
+    /// Communities only (v0.2): the channels the user pinned, in their order.
+    #[serde(default)]
+    pinned: Vec<String>,
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -347,6 +356,24 @@ fn check_space(key: &str, body: &SpaceBody) -> ChatResult<()> {
         return Err(ChatError::validation(
             "folder",
             "only communities sit in a folder",
+        ));
+    }
+    if !body.pinned.is_empty() && body.kind != "community" {
+        return Err(ChatError::validation(
+            "pinned",
+            "only communities have pinned channels",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if body.pinned.len() > MAX_PINNED
+        || body
+            .pinned
+            .iter()
+            .any(|p| !super::ids::is_ulid(p) || !seen.insert(p))
+    {
+        return Err(ChatError::validation(
+            "pinned",
+            "at most 100 different channel IDs",
         ));
     }
     if let Some(name) = &body.name
@@ -406,10 +433,11 @@ async fn put_space(
         }
     }
     sqlx::query(
-        "INSERT INTO chat_spaces (fid, key, host, kind, id, position, name, color, folder) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+        "INSERT INTO chat_spaces (fid, key, host, kind, id, position, name, color, folder, pinned) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (fid, key) DO UPDATE SET position = EXCLUDED.position, \
-         name = EXCLUDED.name, color = EXCLUDED.color, folder = EXCLUDED.folder",
+         name = EXCLUDED.name, color = EXCLUDED.color, folder = EXCLUDED.folder, \
+         pinned = EXCLUDED.pinned",
     )
     .bind(&caller.fid)
     .bind(&key)
@@ -420,6 +448,7 @@ async fn put_space(
     .bind(&body.name)
     .bind(&body.color)
     .bind(&body.folder)
+    .bind(&body.pinned)
     .execute(state.pool())
     .await?;
     let items = space_values(&state, &caller.fid).await?;
