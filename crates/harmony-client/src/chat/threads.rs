@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::client::{ChatClient, MessagePage, MessageQuery};
 use super::error::{ChatError, ChatResult};
 use super::inner::ClientStorage;
+use super::model::Paged;
 use super::message::{Message, MessageDraft};
 
 /// A thread, or a forum post (§2.18.1).
@@ -79,6 +80,15 @@ pub struct ThreadReadState {
     /// Mentions after it.
     #[serde(default)]
     pub mention_count: u64,
+}
+
+/// Where another member stopped reading a thread (§2.18.7, §2.10.1).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ThreadReadPosition {
+    /// Who.
+    pub fid: String,
+    /// Last message they read.
+    pub last_read_id: String,
 }
 
 /// What to change of a thread (§5.17.1). `locked` needs `MANAGE_THREADS`.
@@ -309,5 +319,29 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "message_id": message_id })),
             )
             .await
+    }
+
+    /// The shared read positions of other members in a thread, newest first (§2.18.7). The host
+    /// leaves out members who turned receipts off. Includes this actor's own, if shared.
+    ///
+    /// # Errors
+    ///
+    /// If the thread is not visible.
+    pub async fn thread_read_positions(
+        &self,
+        channel_id: &str,
+        thread_id: &str,
+    ) -> ChatResult<Vec<ThreadReadPosition>> {
+        let page: Paged<ThreadReadPosition> = self
+            .on_id(channel_id)
+            .api
+            .typed(
+                Method::GET,
+                &format!("/threads/{thread_id}/read-positions"),
+                &[],
+                None,
+            )
+            .await?;
+        Ok(page.items)
     }
 }

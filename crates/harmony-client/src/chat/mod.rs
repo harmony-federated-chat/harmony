@@ -72,7 +72,7 @@ pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
 pub use storage::Persist;
-pub use threads::{Thread, ThreadPatch, ThreadReadState};
+pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 
 /// The gateway service name of the extension (spec §6.1).
 pub const SERVICE: &str = "harmony-chat";
