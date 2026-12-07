@@ -77,6 +77,12 @@ impl PresenceHub {
         }
     }
 
+    /// Whether the device has a live connection to this host.
+    pub fn is_connected(&self, fid: &str, session: &str) -> bool {
+        self.lock()
+            .contains_key(&(fid.to_owned(), session.to_owned()))
+    }
+
     /// Sessions that focus `community_id`.
     pub fn focused_on(&self, community_id: &str) -> Vec<(String, String)> {
         self.lock()

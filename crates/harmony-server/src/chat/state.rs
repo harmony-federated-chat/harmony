@@ -163,6 +163,7 @@ struct Inner {
     limiter: RateLimiter,
     presence: super::presence::PresenceHub,
     receipts: super::receipts::ReceiptHub,
+    push: super::push::PushHub,
     federation: Arc<crate::federation::Federation>,
     device_approval: bool,
 }
@@ -195,6 +196,7 @@ impl ChatState {
                 limiter: RateLimiter::default(),
                 presence: super::presence::PresenceHub::default(),
                 receipts: super::receipts::ReceiptHub::default(),
+                push: super::push::PushHub::default(),
                 federation: Arc::clone(&state.federation),
                 device_approval: services.device_approval,
             }),
@@ -247,6 +249,10 @@ impl ChatState {
         &self.inner.presence
     }
 
+    pub(crate) fn push(&self) -> &super::push::PushHub {
+        &self.inner.push
+    }
+
     pub(crate) fn receipts(&self) -> &super::receipts::ReceiptHub {
         &self.inner.receipts
     }
@@ -294,6 +300,7 @@ impl ChatState {
     /// lease right away, so its leaf is removed and it can no longer read what follows.
     pub(crate) async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
         self.inner.events.drop_session(fid, session).await;
+        self.drop_push_subscription(fid, session).await?;
         super::scope::reconcile_actor(self, fid).await
     }
 

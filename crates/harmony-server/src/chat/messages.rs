@@ -617,6 +617,16 @@ impl Sent {
                 }),
             )
             .await;
+        // Devices without a gateway connection are woken by Web Push (spec §2.21.4).
+        state
+            .push_message(
+                &access.channel,
+                &self.row.author,
+                self.row.thread_id.is_some(),
+                &self.viewers,
+                &self.mentioned,
+            )
+            .await;
     }
 }
 

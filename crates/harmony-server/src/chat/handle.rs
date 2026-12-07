@@ -126,6 +126,7 @@ impl ChatHandle {
         super::attachments::sweep(&self.state).await?;
         super::audit::sweep(&self.state).await?;
         self.state.sweep_status().await?;
+        self.state.sweep_push();
         Ok(())
     }
 

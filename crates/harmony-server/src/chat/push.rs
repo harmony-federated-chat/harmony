@@ -1,0 +1,846 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Push notifications and notification settings (spec §2.21, §5.20, v0.2): Web Push
+//! subscriptions, the host's VAPID key, per-community and per-channel settings, and a background
+//! sender. Payloads are content-free and encrypted for the subscription (RFC 8291).
+
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{delete, get, put},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use harmony_e2ee::webpush;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    access,
+    auth::{Caller, ChatJson},
+    error::{ChatError, ChatResult},
+    ids::{now_ms, ulid},
+    model::ChannelRow,
+    state::ChatState,
+    util::double_option,
+};
+
+const MAX_ENDPOINT: usize = 2048;
+/// Seconds a push service keeps a message it cannot deliver.
+const TTL_SECS: u32 = 3600;
+/// Lifetime of a VAPID token.
+const VAPID_SECS: u64 = 12 * 3600;
+/// Waits between delivery attempts (spec §2.21.6); five attempts in all.
+const BACKOFF: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+const MIN_RETRY_AFTER: Duration = Duration::from_millis(200);
+const LEVELS: [&str; 3] = ["all", "mentions", "none"];
+
+pub(crate) fn routes() -> Router<ChatState> {
+    Router::new()
+        .route("/push/vapid-key", get(vapid_key))
+        .route("/me/push-subscription", put(subscribe))
+        .route("/me/push-subscriptions", get(list))
+        .route("/me/push-subscriptions/{id}", delete(remove))
+        .route("/me/notification-settings", get(settings))
+        .route(
+            "/communities/{id}/notification-settings",
+            put(set_community),
+        )
+        .route("/channels/{cid}/notification-settings", put(set_channel))
+}
+
+// ---- pushes sent so far (coalescing) ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Message,
+    Mention,
+    Dm,
+}
+
+impl Kind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Mention => "mention",
+            Self::Dm => "dm",
+        }
+    }
+
+    /// Mentions and DMs interrupt: high urgency, and they pass the coalescing window of a
+    /// plain message.
+    const fn urgent(self) -> bool {
+        !matches!(self, Self::Message)
+    }
+}
+
+/// What the host sent recently: one push per device and channel per window (spec §2.21.4).
+#[derive(Default)]
+pub struct PushHub {
+    recent: Mutex<HashMap<(String, String, String), (Instant, Kind)>>,
+    client: std::sync::OnceLock<reqwest::Client>,
+}
+
+impl PushHub {
+    /// The HTTP client of the sender: short timeout, no redirects.
+    fn client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            crate::tls::install_crypto_provider();
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default()
+        })
+    }
+
+    /// Whether a push of `kind` may go out now; records it if so.
+    fn admit(&self, key: (String, String, String), kind: Kind, window: Duration) -> bool {
+        let mut map = self
+            .recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if let Some((at, last)) = map.get(&key)
+            && now.duration_since(*at) < window
+            && !(kind.urgent() && !last.urgent())
+        {
+            return false;
+        }
+        map.insert(key, (now, kind));
+        true
+    }
+
+    /// Forgets entries whose window has passed.
+    pub(crate) fn prune(&self, window: Duration) {
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, (at, _)| at.elapsed() < window);
+    }
+}
+
+// ---- pure rules ----
+
+/// Checks a push endpoint (spec §2.21.1).
+fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), &'static str> {
+    if endpoint.len() > MAX_ENDPOINT {
+        return Err("the endpoint is at most 2048 bytes");
+    }
+    let url = url::Url::parse(endpoint).map_err(|_| "the endpoint is not a URL")?;
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_local => {}
+        _ => return Err("the endpoint must be an https URL"),
+    }
+    if allow_local {
+        return Ok(());
+    }
+    match url.host() {
+        None => Err("the endpoint has no host"),
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            if d == "localhost" || d.ends_with(".localhost") {
+                Err("the endpoint must not name this machine")
+            } else {
+                Ok(())
+            }
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            if ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+            {
+                Err("the endpoint must not name a private address")
+            } else {
+                Ok(())
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg = ip.segments();
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || seg[0] & 0xfe00 == 0xfc00
+                || seg[0] & 0xffc0 == 0xfe80
+                || ip.to_ipv4_mapped().is_some()
+            {
+                Err("the endpoint must not name a private address")
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Prefs {
+    level: Option<String>,
+    muted_until: Option<i64>,
+}
+
+/// Whether the member's settings let this message wake them (spec §2.21.3, §2.21.4 step 3).
+fn wanted(channel: &Prefs, community: &Prefs, dm: bool, mentioned: bool, now: i64) -> bool {
+    let muted = |p: &Prefs| p.muted_until.is_some_and(|t| t > now);
+    if muted(channel) || muted(community) {
+        return false;
+    }
+    let default = if dm { "all" } else { "mentions" };
+    match channel
+        .level
+        .as_deref()
+        .or(community.level.as_deref())
+        .unwrap_or(default)
+    {
+        "all" => true,
+        "mentions" => mentioned,
+        _ => false,
+    }
+}
+
+fn retry_after(value: &str) -> Option<Duration> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|s| Duration::from_secs(s).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
+}
+
+// ---- subscriptions ----
+
+#[derive(Deserialize)]
+struct Keys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct SubscribeBody {
+    endpoint: String,
+    keys: Keys,
+}
+
+fn subscription_json(id: &str, session: &str, endpoint: &str, created_at: i64) -> Value {
+    json!({ "id": id, "session_id": session, "endpoint": endpoint, "created_at": created_at })
+}
+
+async fn subscribe(
+    State(state): State<ChatState>,
+    caller: Caller,
+    ChatJson(body): ChatJson<SubscribeBody>,
+) -> ChatResult<(StatusCode, Json<Value>)> {
+    check_endpoint(&body.endpoint, state.settings().push_allow_local_endpoints)
+        .map_err(|m| ChatError::validation("endpoint", m))?;
+    let p256dh = B64
+        .decode(&body.keys.p256dh)
+        .ok()
+        .filter(|k| webpush::valid_public_key(k))
+        .ok_or_else(|| ChatError::validation("keys.p256dh", "not a P-256 public key"))?;
+    let auth = B64
+        .decode(&body.keys.auth)
+        .ok()
+        .filter(|a| a.len() == 16)
+        .ok_or_else(|| ChatError::validation("keys.auth", "must be 16 bytes"))?;
+    let now = now_ms();
+    let (id, inserted): (String, bool) = sqlx::query_as(
+        "INSERT INTO chat_push_subscriptions (id, fid, session_id, endpoint, p256dh, auth, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (fid, session_id) DO UPDATE SET endpoint = EXCLUDED.endpoint, \
+         p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, created_at = EXCLUDED.created_at \
+         RETURNING id, (xmax = 0)",
+    )
+    .bind(ulid())
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .bind(&body.endpoint)
+    .bind(B64.encode(&p256dh))
+    .bind(B64.encode(&auth))
+    .bind(now)
+    .fetch_one(state.pool())
+    .await?;
+    Ok((
+        if inserted {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(subscription_json(&id, &caller.session, &body.endpoint, now)),
+    ))
+}
+
+async fn list(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT id, session_id, endpoint, created_at FROM chat_push_subscriptions \
+         WHERE fid = $1 ORDER BY created_at, id",
+    )
+    .bind(&caller.fid)
+    .fetch_all(state.pool())
+    .await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|(id, s, e, c)| subscription_json(id, s, e, *c))
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn remove(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ChatResult<StatusCode> {
+    let done = sqlx::query("DELETE FROM chat_push_subscriptions WHERE id = $1 AND fid = $2")
+        .bind(&id)
+        .bind(&caller.fid)
+        .execute(state.pool())
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(ChatError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- VAPID key ----
+
+impl ChatState {
+    /// The host's VAPID private key, generated and stored on first use.
+    async fn vapid_secret(&self) -> ChatResult<Vec<u8>> {
+        let secret: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT secret FROM chat_push_vapid WHERE id")
+                .fetch_optional(self.pool())
+                .await?;
+        if let Some(secret) = secret {
+            return Ok(secret);
+        }
+        let (fresh, _) = webpush::generate_vapid_key(&mut rand::rngs::OsRng);
+        // Two requests may race: the first row wins and both use it.
+        sqlx::query(
+            "INSERT INTO chat_push_vapid (id, secret) VALUES (true, $1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&fresh)
+        .execute(self.pool())
+        .await?;
+        Ok(
+            sqlx::query_scalar("SELECT secret FROM chat_push_vapid WHERE id")
+                .fetch_one(self.pool())
+                .await?,
+        )
+    }
+}
+
+async fn vapid_key(State(state): State<ChatState>, _caller: Caller) -> ChatResult<Json<Value>> {
+    let secret = state.vapid_secret().await?;
+    let public = webpush::vapid_public_key(&secret)
+        .map_err(|_| ChatError::validation("vapid", "the stored key is invalid"))?;
+    Ok(Json(json!({ "public_key": B64.encode(public) })))
+}
+
+// ---- notification settings ----
+
+#[derive(Deserialize)]
+struct SettingBody {
+    #[serde(default, deserialize_with = "double_option")]
+    level: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    muted_until: Option<Option<i64>>,
+}
+
+fn setting_json(scope: &str, id: &str, community: Option<&str>, p: &Prefs) -> Value {
+    let mut out = json!({ "level": p.level, "muted_until": p.muted_until });
+    if scope == "community" {
+        out["community_id"] = id.into();
+    } else {
+        out["channel_id"] = id.into();
+        if let Some(c) = community {
+            out["community_id"] = c.into();
+        }
+    }
+    out
+}
+
+async fn settings(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
+    let rows: Vec<(String, String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT scope, scope_id, community_id, level, muted_until FROM chat_notification_settings \
+         WHERE fid = $1 ORDER BY scope_id",
+    )
+    .bind(&caller.fid)
+    .fetch_all(state.pool())
+    .await?;
+    let (mut communities, mut channels) = (Vec::new(), Vec::new());
+    for (scope, id, community, level, muted_until) in rows {
+        let item = setting_json(
+            &scope,
+            &id,
+            community.as_deref(),
+            &Prefs { level, muted_until },
+        );
+        if scope == "community" {
+            communities.push(item);
+        } else {
+            channels.push(item);
+        }
+    }
+    Ok(Json(
+        json!({ "communities": communities, "channels": channels }),
+    ))
+}
+
+/// Applies a change to the stored setting, announces it and returns the new value.
+async fn change(
+    state: &ChatState,
+    fid: &str,
+    scope: &str,
+    id: &str,
+    community: Option<&str>,
+    body: SettingBody,
+) -> ChatResult<Json<Value>> {
+    if let Some(Some(level)) = &body.level
+        && !LEVELS.contains(&level.as_str())
+    {
+        return Err(ChatError::validation(
+            "level",
+            "must be all, mentions or none",
+        ));
+    }
+    if let Some(Some(t)) = body.muted_until
+        && t < 0
+    {
+        return Err(ChatError::validation("muted_until", "must be a timestamp"));
+    }
+    let current: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT level, muted_until FROM chat_notification_settings \
+         WHERE fid = $1 AND scope = $2 AND scope_id = $3",
+    )
+    .bind(fid)
+    .bind(scope)
+    .bind(id)
+    .fetch_optional(state.pool())
+    .await?;
+    let (mut level, mut muted_until) = current.unwrap_or((None, None));
+    if let Some(v) = body.level {
+        level = v;
+    }
+    if let Some(v) = body.muted_until {
+        muted_until = v;
+    }
+    if level.is_none() && muted_until.is_none() {
+        sqlx::query(
+            "DELETE FROM chat_notification_settings WHERE fid = $1 AND scope = $2 AND scope_id = $3",
+        )
+        .bind(fid)
+        .bind(scope)
+        .bind(id)
+        .execute(state.pool())
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO chat_notification_settings (fid, scope, scope_id, community_id, level, muted_until) \
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (fid, scope, scope_id) DO UPDATE SET \
+             level = EXCLUDED.level, muted_until = EXCLUDED.muted_until",
+        )
+        .bind(fid)
+        .bind(scope)
+        .bind(id)
+        .bind(community)
+        .bind(&level)
+        .bind(muted_until)
+        .execute(state.pool())
+        .await?;
+    }
+    let prefs = Prefs { level, muted_until };
+    state
+        .publish(
+            &[fid.to_owned()],
+            "notification_settings.update",
+            json!({ "scope": scope, "id": id, "community_id": community,
+                    "level": prefs.level, "muted_until": prefs.muted_until }),
+        )
+        .await;
+    Ok(Json(setting_json(scope, id, community, &prefs)))
+}
+
+async fn set_community(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    ChatJson(body): ChatJson<SettingBody>,
+) -> ChatResult<Json<Value>> {
+    access::community_access(&state, &caller.fid, &id).await?;
+    change(&state, &caller.fid, "community", &id, None, body).await
+}
+
+async fn set_channel(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+    ChatJson(body): ChatJson<SettingBody>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    change(
+        &state,
+        &caller.fid,
+        "channel",
+        &cid,
+        access.channel.community_id.as_deref(),
+        body,
+    )
+    .await
+}
+
+// ---- sending ----
+
+struct Job {
+    sub_id: String,
+    endpoint: String,
+    p256dh: Vec<u8>,
+    auth: Vec<u8>,
+    payload: Vec<u8>,
+    urgent: bool,
+    topic: String,
+}
+
+enum Outcome {
+    Done,
+    Gone,
+    Drop,
+    Retry(Option<Duration>),
+}
+
+impl ChatState {
+    /// Decides who a new message wakes and hands each push to the background sender. Never
+    /// fails the message: problems are logged.
+    pub(crate) async fn push_message(
+        &self,
+        channel: &ChannelRow,
+        author: &str,
+        in_thread: bool,
+        viewers: &[String],
+        mentioned: &[String],
+    ) {
+        if let Err(err) = self
+            .plan_pushes(channel, author, in_thread, viewers, mentioned)
+            .await
+        {
+            tracing::warn!(code = err.code().as_str(), "planning pushes failed");
+        }
+    }
+
+    async fn plan_pushes(
+        &self,
+        channel: &ChannelRow,
+        author: &str,
+        in_thread: bool,
+        viewers: &[String],
+        mentioned: &[String],
+    ) -> ChatResult<()> {
+        let recipients: Vec<String> = viewers.iter().filter(|f| *f != author).cloned().collect();
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let subs: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, fid, session_id, endpoint, p256dh, auth FROM chat_push_subscriptions \
+             WHERE fid = ANY($1)",
+        )
+        .bind(&recipients)
+        .fetch_all(self.pool())
+        .await?;
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT fid, scope, scope_id, level, muted_until FROM chat_notification_settings \
+             WHERE fid = ANY($1) AND ((scope = 'channel' AND scope_id = $2) \
+             OR (scope = 'community' AND scope_id = $3))",
+        )
+        .bind(&recipients)
+        .bind(&channel.id)
+        .bind(channel.community_id.as_deref().unwrap_or(""))
+        .fetch_all(self.pool())
+        .await?;
+        let prefs = |fid: &str, scope: &str| {
+            rows.iter()
+                .find(|r| r.0 == fid && r.1 == scope)
+                .map(|r| Prefs {
+                    level: r.3.clone(),
+                    muted_until: r.4,
+                })
+                .unwrap_or_default()
+        };
+        let dm = channel.community_id.is_none();
+        let window = Duration::from_secs(self.settings().push_coalesce_secs);
+        let now = now_ms();
+        let topic = B64.encode(&Sha256::digest(channel.id.as_bytes())[..24]);
+        for (sub_id, fid, session, endpoint, p256dh, auth) in subs {
+            let was_mentioned = mentioned.contains(&fid);
+            // Messages in threads wake the mentioned only (spec §2.21.4).
+            if (in_thread && !was_mentioned)
+                || self.presence().is_connected(&fid, &session)
+                || self.presence().effective(&fid) == "dnd"
+                || !wanted(
+                    &prefs(&fid, "channel"),
+                    &prefs(&fid, "community"),
+                    dm,
+                    was_mentioned,
+                    now,
+                )
+            {
+                continue;
+            }
+            let kind = if dm {
+                Kind::Dm
+            } else if was_mentioned {
+                Kind::Mention
+            } else {
+                Kind::Message
+            };
+            if !self
+                .push()
+                .admit((fid, session, channel.id.clone()), kind, window)
+            {
+                continue;
+            }
+            let (Ok(p256dh), Ok(auth)) = (B64.decode(&p256dh), B64.decode(&auth)) else {
+                continue;
+            };
+            let mut payload = json!({ "v": 1, "kind": kind.name() });
+            if let Some(c) = &channel.community_id {
+                payload["community_id"] = c.clone().into();
+            }
+            payload["channel_id"] = channel.id.clone().into();
+            let job = Job {
+                sub_id,
+                endpoint,
+                p256dh,
+                auth,
+                payload: payload.to_string().into_bytes(),
+                urgent: kind.urgent(),
+                topic: topic.clone(),
+            };
+            let state = self.clone();
+            tokio::spawn(async move { state.deliver(job).await });
+        }
+        Ok(())
+    }
+
+    /// Sends one push with retries (spec §2.21.6).
+    async fn deliver(&self, job: Job) {
+        let Ok(secret) = self.vapid_secret().await else {
+            return;
+        };
+        let Ok(body) =
+            webpush::encrypt(&job.payload, &job.p256dh, &job.auth, &mut rand::rngs::OsRng)
+        else {
+            return;
+        };
+        for attempt in 0..=BACKOFF.len() {
+            match self.send_once(&job, &secret, &body).await {
+                Outcome::Done | Outcome::Drop => return,
+                Outcome::Gone => {
+                    let _ = sqlx::query("DELETE FROM chat_push_subscriptions WHERE id = $1")
+                        .bind(&job.sub_id)
+                        .execute(self.pool())
+                        .await;
+                    return;
+                }
+                Outcome::Retry(after) => {
+                    let Some(base) = BACKOFF.get(attempt) else {
+                        return;
+                    };
+                    tokio::time::sleep(after.unwrap_or(*base)).await;
+                }
+            }
+        }
+    }
+
+    async fn send_once(&self, job: &Job, secret: &[u8], body: &[u8]) -> Outcome {
+        let Ok(url) = url::Url::parse(&job.endpoint) else {
+            return Outcome::Drop;
+        };
+        let exp = now_ms().unsigned_abs() / 1000 + VAPID_SECS;
+        let Ok(auth) = webpush::vapid_authorization(
+            secret,
+            &url.origin().ascii_serialization(),
+            &format!("https://{}", self.host()),
+            exp,
+        ) else {
+            return Outcome::Drop;
+        };
+        let response = self
+            .push()
+            .client()
+            .post(url)
+            .header("Authorization", auth)
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header("TTL", TTL_SECS.to_string())
+            .header("Urgency", if job.urgent { "high" } else { "normal" })
+            .header("Topic", &job.topic)
+            .body(body.to_vec())
+            .send()
+            .await;
+        let Ok(response) = response else {
+            return Outcome::Retry(None);
+        };
+        let status = response.status();
+        if status.is_success() {
+            Outcome::Done
+        } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+            Outcome::Gone
+        } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_after);
+            Outcome::Retry(after)
+        } else {
+            tracing::warn!(status = status.as_u16(), "push service refused a push");
+            Outcome::Drop
+        }
+    }
+
+    /// Housekeeping: forgets old coalescing entries.
+    pub(crate) fn sweep_push(&self) {
+        self.push()
+            .prune(Duration::from_secs(self.settings().push_coalesce_secs));
+    }
+
+    /// A device's subscription ends with its session (spec §2.21.1).
+    pub(crate) async fn drop_push_subscription(&self, fid: &str, session: &str) -> ChatResult<()> {
+        sqlx::query("DELETE FROM chat_push_subscriptions WHERE fid = $1 AND session_id = $2")
+            .bind(fid)
+            .bind(session)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(level: Option<&str>, muted: Option<i64>) -> Prefs {
+        Prefs {
+            level: level.map(str::to_owned),
+            muted_until: muted,
+        }
+    }
+
+    #[test]
+    fn levels_default_to_mentions_in_communities_and_all_in_dms() {
+        let none = Prefs::default();
+        assert!(!wanted(&none, &none, false, false, 10));
+        assert!(wanted(&none, &none, false, true, 10));
+        assert!(wanted(&none, &none, true, false, 10));
+    }
+
+    #[test]
+    fn a_channel_overrides_its_community_and_mutes_stack() {
+        assert!(wanted(
+            &p(Some("all"), None),
+            &p(Some("none"), None),
+            false,
+            false,
+            10
+        ));
+        assert!(!wanted(
+            &p(Some("none"), None),
+            &p(Some("all"), None),
+            false,
+            true,
+            10
+        ));
+        assert!(wanted(
+            &p(None, None),
+            &p(Some("all"), None),
+            false,
+            false,
+            10
+        ));
+        assert!(!wanted(
+            &p(None, Some(11)),
+            &p(Some("all"), None),
+            false,
+            true,
+            10
+        ));
+        assert!(!wanted(
+            &p(None, None),
+            &p(Some("all"), Some(11)),
+            false,
+            true,
+            10
+        ));
+        assert!(wanted(
+            &p(None, Some(10)),
+            &p(Some("all"), None),
+            false,
+            false,
+            10
+        ));
+    }
+
+    #[test]
+    fn endpoints_must_be_public_https() {
+        for ok in [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://push.example:8443/x",
+        ] {
+            assert!(check_endpoint(ok, false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://push.example/x",
+            "https://localhost/x",
+            "https://a.localhost/x",
+            "https://127.0.0.1/x",
+            "https://0.0.0.0/x",
+            "https://10.0.0.1/x",
+            "https://172.16.0.1/x",
+            "https://[::1]/x",
+            "https://[fd00::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "file:///etc/passwd",
+        ] {
+            assert!(check_endpoint(bad, false).is_err(), "{bad}");
+        }
+        assert!(check_endpoint("http://127.0.0.1:9/x", true).is_ok());
+        assert!(check_endpoint(&format!("https://a.example/{}", "x".repeat(2100)), true).is_err());
+    }
+
+    #[test]
+    fn the_window_lets_urgent_pushes_through_a_plain_one() {
+        let hub = PushHub::default();
+        let key = || ("a".to_owned(), "s".to_owned(), "c".to_owned());
+        let w = Duration::from_secs(60);
+        assert!(hub.admit(key(), Kind::Message, w));
+        assert!(!hub.admit(key(), Kind::Message, w));
+        assert!(hub.admit(key(), Kind::Mention, w));
+        assert!(!hub.admit(key(), Kind::Mention, w));
+        assert!(!hub.admit(key(), Kind::Message, w));
+        assert!(hub.admit(("a".into(), "s".into(), "other".into()), Kind::Message, w));
+        assert!(hub.admit(key(), Kind::Message, Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_is_clamped() {
+        assert_eq!(retry_after("0"), Some(MIN_RETRY_AFTER));
+        assert_eq!(retry_after("30"), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after("999999"), Some(MAX_RETRY_AFTER));
+        assert_eq!(retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+    }
+}
