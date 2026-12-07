@@ -237,7 +237,7 @@ choices are in [spec-notes.md](spec-notes.md).
 | New screen or dialog | a `Dialog` variant in `app/mod.rs`; opening and submitting in `app/dialogs.rs` (`OpenDialog`, `dialog_submit`, `dialog_done`); drawing in `view/dialog/<kind>.rs` and the kind's line in `view/dialog/mod.rs`. A whole feature with its own state gets a pair like `moderation.rs` + `view_moderation.rs` |
 | Theme colours | `theme.rs`: `theme::t()` returns the palette of the mode in use; tokens come from `tokens_gen.rs` |
 | Markdown | `mdview.rs` draws parsed Markdown (the parser is `harmony-markdown`); mentions, emoji and links in plain text are in `richtext.rs` |
-| Test hooks | `HARMONY_DESKTOP_MOCK=1` runs on `mock.rs`; `HARMONY_MOCK_SIGNED_IN=1` skips login; `HARMONY_MOCK_OPEN=<requests\|create-community\|security\|settings\|mention\|bio\|profile\|jump\|channel-perms>` is handled in `app/navigation.rs` (`Msg::Initial`); `HARMONY_DESKTOP_OPEN_MODERATION`, `HARMONY_DESKTOP_OPEN_MEMBER_ROLES` and `HARMONY_DESKTOP_SHOT` are read in `App::boot` (`app/mod.rs`); `HARMONY_DESKTOP_SCREENSHOT=<png>` (+ `_DELAY_MS`) saves the window and exits (`screenshot_task`) |
+| Test hooks | `HARMONY_DESKTOP_MOCK=1` runs on `mock.rs`; `HARMONY_MOCK_SIGNED_IN=1` skips login; `HARMONY_MOCK_OPEN=<requests\|create-community\|security\|settings\|mention\|bio\|profile\|jump\|channel-perms\|community-delete>` is handled in `app/navigation.rs` (`Msg::Initial`); `HARMONY_DESKTOP_OPEN_MODERATION`, `HARMONY_DESKTOP_OPEN_MEMBER_ROLES` and `HARMONY_DESKTOP_SHOT` are read in `App::boot` (`app/mod.rs`); `HARMONY_DESKTOP_SCREENSHOT=<png>` (+ `_DELAY_MS`) saves the window and exits (`screenshot_task`) |
 
 ### `app/` (one `impl App` per area, each with `update_<area>` and its helpers)
 
