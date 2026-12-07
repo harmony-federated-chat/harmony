@@ -5,7 +5,11 @@
 //! VAPID key, settings and their sync, and delivery to a local mock push service that decrypts
 //! the payload with the subscription's keys.
 
-#![allow(clippy::too_many_lines, clippy::doc_markdown)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::doc_markdown,
+    clippy::many_single_char_names
+)]
 
 mod chat_support;
 
@@ -80,7 +84,6 @@ impl Push {
     }
 
     /// Waits until `n` requests arrived (and a little longer, to catch extra ones).
-    #[track_caller]
     async fn wait(&self, n: usize) {
         for _ in 0..100 {
             if self.count() >= n {

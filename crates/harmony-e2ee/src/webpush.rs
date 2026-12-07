@@ -143,7 +143,7 @@ pub fn encrypt(
         .map_err(|_| WebPushError::Body)?;
     let mut body = salt.to_vec();
     body.extend_from_slice(&RECORD_SIZE.to_be_bytes());
-    body.push(u8::try_from(as_public.len()).expect("65 bytes"));
+    body.push(65); // the length of an uncompressed P-256 point
     body.extend_from_slice(&as_public);
     body.extend_from_slice(&record);
     Ok(body)

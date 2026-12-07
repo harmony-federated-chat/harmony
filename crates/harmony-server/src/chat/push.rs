@@ -117,7 +117,7 @@ impl PushHub {
         let now = Instant::now();
         if let Some((at, last)) = map.get(&key)
             && now.duration_since(*at) < window
-            && !(kind.urgent() && !last.urgent())
+            && (!kind.urgent() || last.urgent())
         {
             return false;
         }
@@ -574,11 +574,10 @@ impl ChatState {
         let prefs = |fid: &str, scope: &str| {
             rows.iter()
                 .find(|r| r.0 == fid && r.1 == scope)
-                .map(|r| Prefs {
+                .map_or_else(Prefs::default, |r| Prefs {
                     level: r.3.clone(),
                     muted_until: r.4,
                 })
-                .unwrap_or_default()
         };
         let dm = channel.community_id.is_none();
         let window = Duration::from_secs(self.settings().push_coalesce_secs);
