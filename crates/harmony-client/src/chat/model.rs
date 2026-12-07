@@ -380,6 +380,12 @@ pub struct Presence {
     pub fid: String,
     /// `online`, `idle`, `dnd` or `offline`.
     pub status: String,
+    /// The custom status, if set and the actor is not offline (§2.19.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_status: Option<super::status::CustomStatus>,
+    /// The activity, if set and the actor is not offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<super::status::Activity>,
 }
 
 /// A page of a cursor-paginated list (§5.1).

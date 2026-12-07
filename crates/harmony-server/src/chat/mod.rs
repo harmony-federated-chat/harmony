@@ -61,6 +61,7 @@ mod roles;
 mod scope;
 mod sensitive;
 mod state;
+mod status;
 pub mod testing;
 mod threads;
 mod util;
@@ -153,6 +154,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/me/read-receipts"),
     ("PUT", "/me/read-receipts"),
     ("PUT", "/dms/{cid}/read-receipts"),
+    ("GET", "/me/status"),
+    ("PUT", "/me/status"),
     ("GET", "/channels/{cid}/messages"),
     ("POST", "/channels/{cid}/messages"),
     ("GET", "/channels/{cid}/messages/{mid}"),
@@ -249,6 +252,7 @@ fn routes() -> Router<ChatState> {
         .merge(attachments::routes())
         .merge(readstate::routes())
         .merge(receipts::routes())
+        .merge(status::routes())
         .merge(migration::routes())
         .merge(keys::routes())
         .merge(approvals::routes())

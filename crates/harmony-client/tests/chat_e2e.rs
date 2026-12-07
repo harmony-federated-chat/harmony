@@ -22,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient, ChatClientConfig, ChatEvents, Event, FileStore, Message, MessageContent,
-    MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
+    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
+    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
+    StatusEmoji, StatusUpdate,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -627,6 +628,73 @@ async fn focusing_a_community_tells_who_is_online() {
     };
     alice.expect(online(bob_fid.clone())).await;
     bob.expect(online(alice_fid.clone())).await;
+    alice.stop();
+    bob.stop();
+}
+
+/// Custom status and activity (spec §2.19): another member sees them with presence, the actor's
+/// own other device hears `status.update`, and clearing removes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_status_and_activity_reach_the_other_members() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    bob.c().focus(Some(&community_id));
+    alice.c().focus(Some(&community_id));
+
+    let update = StatusUpdate::default()
+        .custom(Some(CustomStatus {
+            emoji: Some(StatusEmoji::Unicode("🙂".into())),
+            text: Some("Out for lunch".into()),
+            expires_at: None,
+        }))
+        .activity(Some(Activity {
+            kind: ActivityKind::Playing,
+            text: "Chess".into(),
+        }));
+    let own = alice.c().set_status(&update).await.unwrap();
+    assert_eq!(
+        own.custom.as_ref().unwrap().text.as_deref(),
+        Some("Out for lunch")
+    );
+    assert_eq!(alice.c().status().await.unwrap(), own);
+    let fid = alice_fid.clone();
+    let seen = bob
+        .expect(move |e| match e {
+            Event::Presence(p) if p.fid == fid && p.activity.is_some() => Some(p.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        seen.custom_status.unwrap().text.as_deref(),
+        Some("Out for lunch")
+    );
+    assert_eq!(seen.activity.unwrap().kind, ActivityKind::Playing);
+    alice
+        .expect(|e| match e {
+            Event::StatusUpdated(s) if s.activity.is_some() => Some(()),
+            _ => None,
+        })
+        .await;
+
+    alice
+        .c()
+        .set_status(&StatusUpdate::default().custom(None).activity(None))
+        .await
+        .unwrap();
+    let fid = alice_fid.clone();
+    bob.expect(move |e| match e {
+        Event::Presence(p) if p.fid == fid && p.activity.is_none() && p.custom_status.is_none() => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
     alice.stop();
     bob.stop();
 }

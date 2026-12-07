@@ -34,6 +34,7 @@ mod model;
 mod moderation;
 mod profiles;
 mod renew;
+mod status;
 mod storage;
 mod threads;
 
@@ -67,6 +68,7 @@ pub use moderation::{
 };
 pub use profiles::{PersonaRejected, PersonaSigner};
 pub use renew::{RenewEvent, RenewingTokenSource};
+pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
 pub use storage::Persist;
