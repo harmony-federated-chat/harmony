@@ -24,7 +24,11 @@ pub struct AccountUser {
     pub username: String,
     pub display_name: String,
     pub email: Option<String>,
+    /// A server administrator (the Pocket ID flag or the configured `ADMIN_EMAIL`).
     pub is_admin: bool,
+    /// Administrator because of the server's `ADMIN_EMAIL`: the flag cannot remove it.
+    #[serde(default)]
+    pub admin_by_config: bool,
     pub disabled: bool,
     /// UNIX seconds of the last use of one of their sessions.
     pub last_seen_at: Option<u64>,
@@ -403,6 +407,21 @@ impl AccountClient {
             Method::POST,
             &format!("/admin/users/{}/enable", enc(id)),
             None,
+        )
+        .await
+    }
+
+    /// Makes a user a server administrator, or removes that (`PUT /admin/users/{id}/admin`).
+    ///
+    /// # Errors
+    ///
+    /// Fails (409) when it would remove the last administrator, (403) unless the caller is a
+    /// server administrator.
+    pub async fn set_user_admin(&self, id: &str, admin: bool) -> Result<AccountUser, LoginError> {
+        self.plain(
+            Method::PUT,
+            &format!("/admin/users/{}/admin", enc(id)),
+            Some(json!({ "admin": admin })),
         )
         .await
     }
