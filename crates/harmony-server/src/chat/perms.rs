@@ -27,13 +27,21 @@ pub const VIEW_AUDIT_LOG: u64 = 1 << 17;
 pub const MANAGE_EXPRESSIONS: u64 = 1 << 24;
 /// Pin and unpin messages (spec §2.17, v0.2).
 pub const PIN_MESSAGES: u64 = 1 << 25;
+/// Start threads and forum posts (spec §2.18, v0.2).
+pub const CREATE_THREADS: u64 = 1 << 26;
+/// Send messages in threads (spec §2.18.2, v0.2).
+pub const SEND_MESSAGES_IN_THREADS: u64 = 1 << 27;
+/// Rename, archive, lock and delete any thread (spec §2.18.4, v0.2).
+pub const MANAGE_THREADS: u64 = 1 << 28;
+/// Post top-level messages in announcement channels (spec §2.18.6, v0.2).
+pub const POST_ANNOUNCEMENTS: u64 = 1 << 29;
 pub const ADMINISTRATOR: u64 = 1 << 31;
 
 /// Bits that make sense in a channel overwrite: VIEW_CHANNEL..CREATE_INVITE and the voice bits.
-pub const CHANNEL_SCOPE: u64 = 0x7FF | (0x3F << 18) | PIN_MESSAGES;
+pub const CHANNEL_SCOPE: u64 = 0x7FF | (0x3F << 18) | PIN_MESSAGES | (0xF << 26);
 /// Every bit a client may set (reserved bits 24-30 and 32-63 are rejected, spec §2.5.1).
 pub const KNOWN: u64 = CHANNEL_SCOPE | (0x7F << 11) | MANAGE_EXPRESSIONS | ADMINISTRATOR;
-/// All permissions of a new community's `@everyone` role: `"17471"`.
+/// All permissions of a new community's `@everyone` role: `"201344063"`.
 pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | SEND_MESSAGES
     | READ_MESSAGE_HISTORY
@@ -41,11 +49,13 @@ pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | ATTACH_FILES
     | EMBED_LINKS
     | CREATE_INVITE
-    | CHANGE_NICKNAME;
+    | CHANGE_NICKNAME
+    | CREATE_THREADS
+    | SEND_MESSAGES_IN_THREADS;
 /// Permissions every DM participant has (bits 0-7, 10 and 25).
 pub const DM_PERMISSIONS: u64 = 0xFF | CREATE_INVITE | PIN_MESSAGES;
 
-const NAMES: [(u64, &str); 21] = [
+const NAMES: [(u64, &str); 25] = [
     (VIEW_CHANNEL, "VIEW_CHANNEL"),
     (SEND_MESSAGES, "SEND_MESSAGES"),
     (READ_MESSAGE_HISTORY, "READ_MESSAGE_HISTORY"),
@@ -66,6 +76,10 @@ const NAMES: [(u64, &str); 21] = [
     (VIEW_AUDIT_LOG, "VIEW_AUDIT_LOG"),
     (MANAGE_EXPRESSIONS, "MANAGE_EXPRESSIONS"),
     (PIN_MESSAGES, "PIN_MESSAGES"),
+    (CREATE_THREADS, "CREATE_THREADS"),
+    (SEND_MESSAGES_IN_THREADS, "SEND_MESSAGES_IN_THREADS"),
+    (MANAGE_THREADS, "MANAGE_THREADS"),
+    (POST_ANNOUNCEMENTS, "POST_ANNOUNCEMENTS"),
     (ADMINISTRATOR, "ADMINISTRATOR"),
 ];
 
@@ -210,13 +224,13 @@ mod tests {
 
     #[test]
     fn default_everyone_matches_the_spec_value() {
-        assert_eq!(DEFAULT_EVERYONE, 17471);
+        assert_eq!(DEFAULT_EVERYONE, 201_344_063);
     }
 
     #[test]
     fn reserved_bits_are_rejected() {
         assert!(is_valid_bitset(DEFAULT_EVERYONE | ADMINISTRATOR));
-        assert!(!is_valid_bitset(1 << 26));
+        assert!(!is_valid_bitset(1 << 30));
         assert!(is_valid_bitset(MANAGE_EXPRESSIONS | PIN_MESSAGES));
         assert!(!is_valid_bitset(1 << 32));
         assert!(is_valid_bitset(1 << 18));

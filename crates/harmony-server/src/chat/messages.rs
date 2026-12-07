@@ -28,6 +28,7 @@ use super::{
     ids::{now_ms, ulid},
     moderation, perms, scope,
     state::ChatState,
+    threads,
     util::Page,
 };
 
@@ -147,6 +148,8 @@ struct ListQuery {
     after: Option<String>,
     around: Option<String>,
     limit: Option<i64>,
+    /// Lists the messages of this thread (spec §5.17.2) instead of those outside any thread.
+    thread_id: Option<String>,
 }
 
 async fn list(
@@ -174,8 +177,9 @@ async fn list(
     }
     let floor = access.history_floor();
     let pool = state.pool();
+    let in_thread = thread_filter(&state, &cid, q.thread_id.as_deref()).await?;
     let select = format!(
-        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE channel_id = $1 AND kind = 'message' AND created_at >= $2"
+        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE channel_id = $1 AND kind = 'message' AND created_at >= $2 AND {in_thread}"
     );
     let mut rows: Vec<MessageRow> = if let Some(before) = &q.before {
         let mut r: Vec<MessageRow> =
@@ -231,13 +235,14 @@ async fn list(
     let exists = |op: &'static str, id: Option<String>| {
         let state = state.clone();
         let cid = cid.clone();
+        let in_thread = in_thread.clone();
         async move {
             let Some(id) = id else {
                 return Ok::<bool, ChatError>(false);
             };
             Ok(sqlx::query_scalar(&format!(
                 "SELECT EXISTS (SELECT 1 FROM chat_messages WHERE channel_id = $1 AND kind = 'message' \
-                 AND created_at >= $2 AND id {op} $3)"
+                 AND created_at >= $2 AND {in_thread} AND id {op} $3)"
             ))
             .bind(cid)
             .bind(floor)
@@ -253,6 +258,29 @@ async fn list(
         "has_more_before": has_more_before,
         "has_more_after": has_more_after,
     })))
+}
+
+/// The SQL condition that selects a thread's messages, or those outside threads. The id is
+/// checked to be a ULID of a thread of the channel, so it is safe to put into the statement.
+async fn thread_filter(
+    state: &ChatState,
+    cid: &str,
+    thread_id: Option<&str>,
+) -> ChatResult<String> {
+    let Some(tid) = thread_id else {
+        return Ok("thread_id IS NULL".to_owned());
+    };
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_threads WHERE id = $1 AND channel_id = $2)",
+    )
+    .bind(tid)
+    .bind(cid)
+    .fetch_one(state.pool())
+    .await?;
+    if !found || !super::ids::is_ulid(tid) {
+        return Err(ChatError::not_found());
+    }
+    Ok(format!("thread_id = '{tid}'"))
 }
 
 async fn show(
@@ -405,21 +433,38 @@ async fn check_attachments(
     Ok(())
 }
 
+/// Where a new message goes: the channel itself, an existing thread, or a thread that is
+/// created together with it (a forum post, spec §2.18.3).
+pub(crate) enum Placement<'a> {
+    Channel,
+    Thread(&'a str),
+    NewThread(&'a threads::NewThread),
+}
+
 async fn insert(
     state: &ChatState,
     cid: &str,
     req: &EnvelopeRequest,
     mentioned: &[String],
     verified: Verified,
+    placement: &Placement<'_>,
 ) -> ChatResult<MessageRow> {
     let id = ulid();
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
+    let thread_id = match placement {
+        Placement::Channel => None,
+        Placement::Thread(tid) => Some((*tid).to_owned()),
+        Placement::NewThread(new) => {
+            threads::insert_new(&mut tx, cid, new, now).await?;
+            Some(new.id.clone())
+        }
+    };
     sqlx::query(
         "INSERT INTO chat_messages (id, channel_id, kind, target_id, author, session_id, cert_serial, \
          group_id, epoch, nonce, ciphertext, client_ref, client_ts, attachment_ids, mentioned, \
-         mention_hints, reaction_tag, signature, created_at, verification) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+         mention_hints, reaction_tag, signature, created_at, verification, thread_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(&id)
     .bind(cid)
@@ -444,6 +489,7 @@ async fn insert(
         Verified::Current => "currentVerified",
         Verified::Degraded => "degradedContinuity",
     })
+    .bind(&thread_id)
     .execute(&mut *tx)
     .await?;
     if verified == Verified::Degraded {
@@ -471,11 +517,25 @@ async fn insert(
             .await?;
     }
     if req.kind == "message" {
-        sqlx::query("UPDATE chat_channels SET last_message_id = $2 WHERE id = $1")
-            .bind(cid)
+        if let Some(tid) = &thread_id {
+            // The thread is active again, and a forum post knows its first message.
+            sqlx::query(
+                "UPDATE chat_threads SET last_activity_at = $2, archived = false, \
+                 first_message_id = COALESCE(first_message_id, CASE WHEN $4 THEN $3 END) WHERE id = $1",
+            )
+            .bind(tid)
+            .bind(now)
             .bind(&id)
+            .bind(matches!(placement, Placement::NewThread(_)))
             .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query("UPDATE chat_channels SET last_message_id = $2 WHERE id = $1")
+                .bind(cid)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     tx.commit().await?;
     Ok(sqlx::query_as(&format!(
@@ -523,54 +583,132 @@ async fn resolve_mentions(
     Ok(out.into_iter().collect())
 }
 
+#[derive(Deserialize, Default)]
+struct SendQuery {
+    thread_id: Option<String>,
+}
+
+/// An accepted message: what the route publishes and answers.
+pub(crate) struct Sent {
+    pub row: MessageRow,
+    /// `false` for a retry that returns the stored message.
+    pub created: bool,
+    viewers: Vec<String>,
+    mentioned: Vec<String>,
+}
+
+impl Sent {
+    /// Tells the viewers (`message.create`) and the mentioned members (`mention`).
+    pub(crate) async fn publish(&self, state: &ChatState, access: &ChannelAccess) {
+        if !self.created {
+            return;
+        }
+        state
+            .publish(&self.viewers, "message.create", self.row.json())
+            .await;
+        state
+            .publish(
+                &self.mentioned,
+                "mention",
+                json!({
+                    "channel_id": access.channel.id,
+                    "community_id": access.channel.community_id,
+                    "message_id": self.row.id,
+                }),
+            )
+            .await;
+    }
+}
+
+/// Spec §5.9.2 steps 1 to 5 for an envelope that is already authorised: checks it and stores it
+/// at `placement`.
+pub(crate) async fn submit(
+    state: &ChatState,
+    caller: &Caller,
+    access: &ChannelAccess,
+    req: &EnvelopeRequest,
+    placement: &Placement<'_>,
+) -> ChatResult<Sent> {
+    let cid = &access.channel.id;
+    // A session of the availability profile may send messages (core §11.2.3); they are marked
+    // `degradedContinuity` and resolved later (§11.4).
+    let verified = check_envelope(
+        state,
+        caller,
+        access,
+        req,
+        caller.continuity == Some(harmony_core::gateway::ContinuityProfile::Availability),
+    )
+    .await?;
+    check_attachments(state, access, caller, req).await?;
+    dm_requests::check_request_limit(state, &access.channel, &caller.fid).await?;
+    // Timeout, slow mode and host rules (spec §5.9.2 step 4a).
+    moderation::check_send(state, access, caller, req).await?;
+    // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
+    rate_limit_send(state, caller, cid)?;
+    moderation::claim(state, access, caller).await?;
+    let viewers = access::channel_viewers(state, &access.channel).await?;
+    let mentioned = match &req.mention_hints {
+        Some(hints) => resolve_mentions(state, access, &caller.fid, hints, &viewers).await?,
+        None => Vec::new(),
+    };
+    let row = insert(state, cid, req, &mentioned, verified, placement).await?;
+    Ok(Sent {
+        row,
+        created: true,
+        viewers,
+        mentioned,
+    })
+}
+
 async fn send(
     State(state): State<ChatState>,
     caller: Caller,
     Path(cid): Path<String>,
+    Query(q): Query<SendQuery>,
     ChatJson(req): ChatJson<EnvelopeRequest>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
-    access.require(perms::SEND_MESSAGES)?;
+    // Where the message goes decides which permission it needs (spec §2.18).
+    let thread = if let Some(tid) = &q.thread_id {
+        let thread = threads::load_in(&state, &cid, tid).await?;
+        access.require(perms::SEND_MESSAGES_IN_THREADS)?;
+        if thread.locked {
+            access.require(perms::MANAGE_THREADS)?;
+        }
+        Some(thread)
+    } else {
+        if access.channel.kind == "forum" {
+            return Err(ChatError::validation(
+                "thread_id",
+                "a forum holds threads only: start a post with POST /channels/{cid}/threads",
+            ));
+        }
+        access.require(perms::SEND_MESSAGES)?;
+        if access.channel.kind == "announcement" {
+            access.require(perms::POST_ANNOUNCEMENTS)?;
+        }
+        None
+    };
     validate(&req, &cid, "message")?;
     if let Some(row) = existing(&state, &cid, &req).await? {
         return Ok((StatusCode::OK, Json(row.json())));
     }
-    // A session of the availability profile may send messages (core §11.2.3); they are marked
-    // `degradedContinuity` and resolved later (§11.4).
-    let verified = check_envelope(
-        &state,
-        &caller,
-        &access,
-        &req,
-        caller.continuity == Some(harmony_core::gateway::ContinuityProfile::Availability),
-    )
-    .await?;
-    check_attachments(&state, &access, &caller, &req).await?;
-    dm_requests::check_request_limit(&state, &access.channel, &caller.fid).await?;
-    // Timeout, slow mode and host rules (spec §5.9.2 step 4a).
-    moderation::check_send(&state, &access, &caller, &req).await?;
-    // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
-    rate_limit_send(&state, &caller, &cid)?;
-    moderation::claim(&state, &access, &caller).await?;
-    let viewers = access::channel_viewers(&state, &access.channel).await?;
-    let mentioned = match &req.mention_hints {
-        Some(hints) => resolve_mentions(&state, &access, &caller.fid, hints, &viewers).await?,
-        None => Vec::new(),
-    };
-    let row = insert(&state, &cid, &req, &mentioned, verified).await?;
-    let json = row.json();
-    state
-        .publish(&viewers, "message.create", json.clone())
-        .await;
-    let community_id = access.channel.community_id.clone();
-    state
-        .publish(
-            &mentioned,
-            "mention",
-            json!({ "channel_id": cid, "community_id": community_id, "message_id": row.id }),
+    let placement = thread
+        .as_ref()
+        .map_or(Placement::Channel, |t| Placement::Thread(&t.id));
+    let was_archived = thread.as_ref().is_some_and(|t| t.is_archived(now_ms()));
+    let sent = submit(&state, &caller, &access, &req, &placement).await?;
+    if was_archived {
+        threads::publish_update(
+            &state,
+            &access,
+            &sent.row.thread_id.clone().unwrap_or_default(),
         )
-        .await;
-    Ok((StatusCode::CREATED, Json(json)))
+        .await?;
+    }
+    sent.publish(&state, &access).await;
+    Ok((StatusCode::CREATED, Json(sent.row.json())))
 }
 
 async fn edit(
@@ -605,7 +743,7 @@ async fn edit(
     }
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
-    let row = insert(&state, &cid, &req, &[], verified).await?;
+    let row = insert(&state, &cid, &req, &[], verified, &Placement::Channel).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();
     state
@@ -682,7 +820,7 @@ async fn react(
         .limiter()
         .check(&format!("react:{}", caller.fid), 10, Duration::from_secs(5))?;
     let verified = check_envelope(&state, &caller, &access, &req, false).await?;
-    let row = insert(&state, &cid, &req, &[], verified).await?;
+    let row = insert(&state, &cid, &req, &[], verified, &Placement::Channel).await?;
     let count = tag_count(&state, &mid, &tag).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();
@@ -810,7 +948,7 @@ pub(crate) async fn delete_messages(
         .execute(state.pool())
         .await?;
     let last: Option<String> = sqlx::query_scalar(
-        "SELECT max(id) FROM chat_messages WHERE channel_id = $1 AND kind = 'message'",
+        "SELECT max(id) FROM chat_messages WHERE channel_id = $1 AND kind = 'message' AND thread_id IS NULL",
     )
     .bind(&channel.id)
     .fetch_one(state.pool())

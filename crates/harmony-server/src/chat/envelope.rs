@@ -239,7 +239,7 @@ pub async fn verify_outer(
 /// `chat_messages` columns as [`MessageRow`] reads them.
 pub const MESSAGE_COLS: &str = "id, channel_id, kind, target_id, author, session_id, cert_serial, \
     group_id, epoch, nonce, ciphertext, client_ref, client_ts, attachment_ids, mention_hints, \
-    reaction_tag, signature, created_at, verification";
+    reaction_tag, signature, created_at, verification, thread_id";
 
 /// A stored envelope.
 #[derive(Clone, Debug, FromRow)]
@@ -265,6 +265,8 @@ pub struct MessageRow {
     /// The verification state (core §9.5.3) as this host knows it: `currentVerified`, or
     /// `degradedContinuity` / `revoked` for what was accepted under the availability profile.
     pub verification: String,
+    /// The thread the message is in (spec §2.18.2), set by the host.
+    pub thread_id: Option<String>,
 }
 
 impl MessageRow {
@@ -280,6 +282,7 @@ impl MessageRow {
             "mention_hints": self.mention_hints.as_ref().map(|h| &h.0),
             "reaction_tag": self.reaction_tag, "signature": self.signature,
             "created_at": self.created_at, "verification": self.verification,
+            "thread_id": self.thread_id,
         })
     }
 }

@@ -421,7 +421,7 @@ pub struct Ready {
 /// Settings of a new channel.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NewChannel {
-    /// `text` or `category`.
+    /// `text`, `announcement`, `forum` or `category`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Name.

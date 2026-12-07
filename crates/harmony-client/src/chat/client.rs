@@ -30,6 +30,7 @@ use super::model::{
     NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
     Role, ServerInfo, Space,
 };
+use super::threads::SendTarget;
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 
 /// Settings of a [`ChatClient`].
@@ -108,6 +109,8 @@ pub struct MessageQuery {
     pub around: Option<String>,
     /// 1 to 100, default 50.
     pub limit: Option<u32>,
+    /// Lists the messages of this thread (§5.17.2); without it, those outside any thread.
+    pub thread_id: Option<String>,
 }
 
 /// A page of messages, ascending by ID.
@@ -1285,6 +1288,7 @@ impl<S: ClientStorage> ChatClient<S> {
             ("before", &query.before),
             ("after", &query.after),
             ("around", &query.around),
+            ("thread_id", &query.thread_id),
         ] {
             if let Some(v) = v {
                 q.push((k, v.clone()));
@@ -1339,6 +1343,20 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         method: Method,
         path: &str,
+        build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
+    ) -> ChatResult<Value> {
+        self.post_signed_with(channel_id, method, path, None, build)
+            .await
+    }
+
+    /// Like [`ChatClient::post_signed`], with `extra` members added to the request body next to
+    /// the envelope (a forum post's `name`, §5.17.1).
+    pub(super) async fn post_signed_with(
+        &self,
+        channel_id: &str,
+        method: Method,
+        path: &str,
+        extra: Option<&Value>,
         mut build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
     ) -> ChatResult<Value> {
         let host = self.on(channel_id);
@@ -1361,8 +1379,11 @@ impl<S: ClientStorage> ChatClient<S> {
                 Err(e) => return Err(e.into()),
             };
             client_ref = Some(envelope.client_ref.clone());
-            let body =
+            let mut body =
                 serde_json::to_value(&envelope).map_err(|e| ChatError::protocol(e.to_string()))?;
+            if let (Some(Value::Object(add)), Value::Object(base)) = (extra, &mut body) {
+                base.extend(add.clone());
+            }
             match host.api.call(method.clone(), path, &[], Some(&body)).await {
                 Ok(v) => return Ok(v),
                 Err(ChatError::Api {
@@ -1398,7 +1419,34 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         draft: &MessageDraft,
     ) -> ChatResult<Message> {
+        self.send_message_in(channel_id, &SendTarget::Channel, draft)
+            .await
+            .map(|(m, _)| m)
+    }
+
+    /// Builds, signs and posts a message into the channel, or into one of its threads.
+    /// A forum post answers with its thread as well.
+    pub(super) async fn send_message_in(
+        &self,
+        channel_id: &str,
+        target: &SendTarget<'_>,
+        draft: &MessageDraft,
+    ) -> ChatResult<(Message, Value)> {
         let host = self.on(channel_id);
+        let (path, extra) = match target {
+            SendTarget::Channel => (format!("/channels/{channel_id}/messages"), None),
+            SendTarget::Thread(t) => (
+                format!("/channels/{channel_id}/messages?thread_id={t}"),
+                None,
+            ),
+            SendTarget::Post {
+                name,
+                auto_archive_minutes,
+            } => (
+                format!("/channels/{channel_id}/threads"),
+                Some(json!({ "name": name, "auto_archive_minutes": auto_archive_minutes })),
+            ),
+        };
         let body = json!({
             "text": draft.text, "format": "markdown", "reply_to": draft.reply_to,
             "attachments": draft.attachments, "embeds": [], "silent": draft.silent,
@@ -1415,10 +1463,11 @@ impl<S: ClientStorage> ChatClient<S> {
         });
         let ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
         let raw = self
-            .post_signed(
+            .post_signed_with(
                 channel_id,
                 Method::POST,
-                &format!("/channels/{channel_id}/messages"),
+                &path,
+                extra.as_ref(),
                 |engine, gid, cref| {
                     let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
                     d.mention_hints.clone_from(&hints);
@@ -1428,7 +1477,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 },
             )
             .await?;
-        host.message_from(&raw).await
+        // A forum post answers `{ "thread", "message" }`.
+        let message = raw.get("message").filter(|m| !m.is_null()).unwrap_or(&raw);
+        Ok((host.message_from(message).await?, raw["thread"].clone()))
     }
 
     /// Sends a plain text message.

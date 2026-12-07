@@ -50,7 +50,7 @@ pub(crate) async fn read_state(
     .flatten();
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_messages WHERE channel_id = $1 AND kind = 'message' \
-         AND ($3::text IS NULL OR id > $3) AND $2 = ANY(mentioned)",
+         AND thread_id IS NULL AND ($3::text IS NULL OR id > $3) AND $2 = ANY(mentioned)",
     )
     .bind(channel_id)
     .bind(fid)

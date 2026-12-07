@@ -35,6 +35,7 @@ mod moderation;
 mod profiles;
 mod renew;
 mod storage;
+mod threads;
 
 pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
@@ -69,6 +70,7 @@ pub use renew::{RenewEvent, RenewingTokenSource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
 pub use storage::Persist;
+pub use threads::{Thread, ThreadPatch, ThreadReadState};
 
 /// The gateway service name of the extension (spec §6.1).
 pub const SERVICE: &str = "harmony-chat";
