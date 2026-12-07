@@ -29,6 +29,7 @@ mod expressions;
 mod hosts;
 mod http;
 mod inner;
+mod integrations;
 mod message;
 mod model;
 mod moderation;
@@ -52,6 +53,10 @@ pub use events::{Event, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
+pub use integrations::{
+    BotCommand, BotCommands, CommandOption, CommandUse, CreatedWebhook, OptionKind, Webhook,
+    WebhookPost, WebhookSource, post_webhook,
+};
 pub use message::{
     HostVerification, Mentions, Message, MessageBody, MessageContent, MessageDraft, Pending,
     Reaction,

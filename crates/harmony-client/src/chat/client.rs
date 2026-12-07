@@ -1456,6 +1456,9 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(sticker) = &draft.sticker {
             body["sticker"] = json!(sticker);
         }
+        if let Some(command) = &draft.command {
+            body["command"] = json!(command);
+        }
         let hints = (!draft.silent).then(|| MentionHints {
             users: draft.mentions.users.clone(),
             roles: draft.mentions.roles.clone(),
