@@ -223,6 +223,11 @@ pub struct ChatConfig {
     pub dm_requests_pending_max: u32,
     /// Days the audit log keeps its entries (spec §2.12). Default 90, at least 7.
     pub audit_retention_days: u32,
+    /// Seconds between two pushes to one device for one channel (spec §2.21.4). Default 30.
+    pub push_coalesce_secs: u64,
+    /// Whether push endpoints may be plain `http` or name loopback and private addresses
+    /// (spec §2.21.1). For development and tests only. Default false.
+    pub push_allow_local_endpoints: bool,
 }
 
 /// Which of this server's own users may create communities.
@@ -334,6 +339,8 @@ impl Default for ChatConfig {
             dm_request_per_server_hour: 300,
             dm_requests_pending_max: 500,
             audit_retention_days: 90,
+            push_coalesce_secs: 30,
+            push_allow_local_endpoints: false,
         }
     }
 }
@@ -928,6 +935,16 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
                 .push("HARMONY_CHAT_AUDIT_RETENTION_DAYS must be at least 7".to_owned());
             audit_retention_days = defaults.audit_retention_days;
         }
+        let push_coalesce_secs = self.number(
+            "HARMONY_CHAT_PUSH_COALESCE_SECS",
+            None,
+            defaults.push_coalesce_secs,
+        );
+        let push_allow_local_endpoints = self.flag(
+            "HARMONY_CHAT_PUSH_ALLOW_LOCAL_ENDPOINTS",
+            None,
+            defaults.push_allow_local_endpoints,
+        );
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
@@ -941,6 +958,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
                 .unwrap_or(u32::MAX),
             dm_requests_pending_max: u32::try_from(dm_requests_pending_max).unwrap_or(u32::MAX),
             audit_retention_days,
+            push_coalesce_secs,
+            push_allow_local_endpoints,
         }
     }
 

@@ -55,6 +55,7 @@ pub mod perms;
 mod pins;
 mod presence;
 mod profile;
+mod push;
 mod readstate;
 mod receipts;
 mod reports;
@@ -157,6 +158,13 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("PUT", "/dms/{cid}/read-receipts"),
     ("GET", "/me/status"),
     ("PUT", "/me/status"),
+    ("GET", "/push/vapid-key"),
+    ("PUT", "/me/push-subscription"),
+    ("GET", "/me/push-subscriptions"),
+    ("DELETE", "/me/push-subscriptions/{id}"),
+    ("GET", "/me/notification-settings"),
+    ("PUT", "/communities/{id}/notification-settings"),
+    ("PUT", "/channels/{cid}/notification-settings"),
     ("GET", "/channels/{cid}/messages"),
     ("POST", "/channels/{cid}/messages"),
     ("GET", "/channels/{cid}/messages/{mid}"),
@@ -261,6 +269,7 @@ fn routes() -> Router<ChatState> {
         .merge(readstate::routes())
         .merge(receipts::routes())
         .merge(status::routes())
+        .merge(push::routes())
         .merge(migration::routes())
         .merge(keys::routes())
         .merge(approvals::routes())

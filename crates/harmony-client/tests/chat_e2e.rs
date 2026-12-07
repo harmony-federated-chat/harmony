@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, StaticTokenSource,
-    StatusEmoji, StatusUpdate,
+    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, NotificationLevel,
+    NotificationUpdate, StaticTokenSource, StatusEmoji, StatusUpdate, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -2019,4 +2019,147 @@ async fn threads_forums_and_announcements_work_end_to_end() {
     assert!(bob.c().get_thread(&general, &thread.id).await.is_err());
     alice.stop();
     bob.stop();
+}
+
+/// Push subscriptions (spec §2.21.1, §5.20): the host's VAPID key, registering from two
+/// devices, listing, replacing and deleting.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_subscriptions_are_registered_listed_and_deleted() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut phone = w.device(&fid).await;
+    let mut laptop = w.device(&fid).await;
+
+    let vapid = phone.c().vapid_key().await.unwrap();
+    assert_eq!(vapid.len(), 65);
+    assert_eq!(laptop.c().vapid_key().await.unwrap(), vapid);
+
+    let (k1, k2) = (generate_push_keys(), generate_push_keys());
+    let first = phone
+        .c()
+        .register_push_subscription("https://push.example/phone", &k1)
+        .await
+        .unwrap();
+    laptop
+        .c()
+        .register_push_subscription("https://push.example/laptop", &k2)
+        .await
+        .unwrap();
+    // Registering again replaces the device's subscription (same id).
+    let again = phone
+        .c()
+        .register_push_subscription("https://push.example/phone2", &k1)
+        .await
+        .unwrap();
+    assert_eq!(again.id, first.id);
+    let list = laptop.c().push_subscriptions().await.unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().any(|s| s.endpoint.ends_with("/phone2")));
+    assert!(
+        phone
+            .c()
+            .register_push_subscription("http://push.example/x", &k1)
+            .await
+            .is_err(),
+        "plain http is refused"
+    );
+
+    laptop
+        .c()
+        .delete_push_subscription(&first.id)
+        .await
+        .unwrap();
+    assert_eq!(phone.c().push_subscriptions().await.unwrap().len(), 1);
+    assert!(phone.c().delete_push_subscription(&first.id).await.is_err());
+    phone.stop();
+    laptop.stop();
+}
+
+/// Notification settings (spec §2.21.3) set on one device reach the actor's other device.
+#[tokio::test(flavor = "multi_thread")]
+async fn notification_settings_sync_across_devices() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut phone = w.device(&fid).await;
+    let mut laptop = w.device(&fid).await;
+    let (community_id, general) = community(&phone).await;
+
+    let until = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 3_600_000;
+    let set = phone
+        .c()
+        .set_community_notifications(
+            &community_id,
+            &NotificationUpdate::default()
+                .level(Some(NotificationLevel::All))
+                .muted_until(Some(until)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set.level, Some(NotificationLevel::All));
+    let cid = community_id.clone();
+    let heard = laptop
+        .expect(move |e| match e {
+            Event::NotificationSettingsUpdated(c) if c.id == cid => Some(c.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        (heard.scope.as_str(), heard.level, heard.muted_until),
+        ("community", Some(NotificationLevel::All), Some(until))
+    );
+
+    phone
+        .c()
+        .set_channel_notifications(
+            &general,
+            &NotificationUpdate::default().level(Some(NotificationLevel::None)),
+        )
+        .await
+        .unwrap();
+    let g = general.clone();
+    laptop
+        .expect(move |e| match e {
+            Event::NotificationSettingsUpdated(c) if c.id == g && c.scope == "channel" => Some(()),
+            _ => None,
+        })
+        .await;
+    let all = laptop.c().notification_settings().await.unwrap();
+    assert_eq!(all.communities.len(), 1);
+    assert_eq!(
+        all.channels[0].channel_id.as_deref(),
+        Some(general.as_str())
+    );
+    assert_eq!(all.channels[0].level, Some(NotificationLevel::None));
+
+    // Clearing both fields removes the community's setting.
+    phone
+        .c()
+        .set_community_notifications(
+            &community_id,
+            &NotificationUpdate::default().level(None).muted_until(None),
+        )
+        .await
+        .unwrap();
+    assert!(
+        laptop
+            .c()
+            .notification_settings()
+            .await
+            .unwrap()
+            .communities
+            .is_empty()
+    );
+    phone.stop();
+    laptop.stop();
 }

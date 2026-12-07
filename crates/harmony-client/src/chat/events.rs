@@ -175,6 +175,8 @@ pub enum Event {
     /// This actor's own custom status or activity changed, possibly on another device or by
     /// expiry (§2.19.3).
     StatusUpdated(super::status::UserStatus),
+    /// A notification setting changed, possibly on another device (§2.21.3).
+    NotificationSettingsUpdated(super::push::NotificationSettingChange),
     /// A read state changed on another device.
     ReadStateUpdated(ReadState),
     /// Someone else read up to a message (a read receipt, §2.10.1); `last_read_id` is `None`
@@ -442,6 +444,7 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
         },
         "presence.update" => Event::Presence(de(data)?),
         "status.update" => Event::StatusUpdated(de(data)?),
+        "notification_settings.update" => Event::NotificationSettingsUpdated(de(data)?),
         "spaces.update" => Event::SpacesUpdated(de(&data["items"])?),
         "profile.update" => Event::ProfileUpdated(de(data)?),
         "read_state.update" => Event::ReadStateUpdated(de(data)?),
