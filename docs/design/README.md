@@ -320,6 +320,7 @@ used anywhere.
 | `mark-round.svg`, `mark-round-light.svg`, `mark-round-mono-cream.svg`, `mark-round-mono-ink.svg` | circular mark |
 | `lockup-round.svg`, `lockup-round-light.svg` | circular mark + wordmark |
 | `icon-round.svg`, `icon-round-small.svg` | circular app icon, 64 px and up / 16 to 48 px |
+| `png/icon-round-{512,1024}.png`, `png/mark-round-{512,1024}.png` | PNG renders of the circular icon and mark (transparent background) |
 
 Rules: clear space around the lockup is one x-height of the wordmark; minimum mark size 16 px (use
 `icon-small.svg`), lockup 96 px wide; on photos use a mono version; never recolour the nodes away
