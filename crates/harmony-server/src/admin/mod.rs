@@ -38,9 +38,9 @@ use uuid::Uuid;
 
 use self::{
     dto::{
-        AdminBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList, ProfileBody,
-        RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto, SignupLinkList,
-        UserDetailDto, UserDto, UserListDto,
+        AdminBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList,
+        ProfileBody, RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto,
+        SignupLinkList, UserDetailDto, UserDto, UserListDto,
     },
     limit::Limiter,
 };

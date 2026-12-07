@@ -848,7 +848,11 @@ async fn the_last_administrator_cannot_be_removed() {
     let Some(env) = env().await else { return };
     let (flagged, _) = env.session("flagged").await;
     // Without the ADMIN_EMAIL user, "flagged" is the only administrator.
-    env.pocket.lock().unwrap().users.retain(|u| u["id"] != "boss");
+    env.pocket
+        .lock()
+        .unwrap()
+        .users
+        .retain(|u| u["id"] != "boss");
     let (status, body) = env
         .call(
             "PUT",
@@ -907,7 +911,10 @@ async fn the_admin_email_user_stays_administrator_whatever_the_flag() {
         .iter()
         .find(|u| u["id"] == "boss")
         .unwrap();
-    assert_eq!((&boss["is_admin"], &boss["admin_by_config"]), (&json!(true), &json!(true)));
+    assert_eq!(
+        (&boss["is_admin"], &boss["admin_by_config"]),
+        (&json!(true), &json!(true))
+    );
     let alice = list["users"]
         .as_array()
         .unwrap()

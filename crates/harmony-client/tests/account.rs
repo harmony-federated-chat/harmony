@@ -136,7 +136,12 @@ async fn administration_calls_decode() {
     let promoted = c.set_user_admin("u1", true).await.unwrap();
     assert!(promoted.is_admin && !promoted.admin_by_config);
     assert_eq!(
-        seen.lock().unwrap().iter().find(|(k, _)| k == "admin").unwrap().1,
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "admin")
+            .unwrap()
+            .1,
         json!({ "admin": true })
     );
     let settings = c.set_settings(Some("disabled"), None, None).await.unwrap();
