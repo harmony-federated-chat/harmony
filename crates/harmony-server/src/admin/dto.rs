@@ -20,7 +20,10 @@ pub struct UserDto {
     pub first_name: String,
     pub last_name: String,
     pub email: Option<String>,
+    /// A server administrator: the Pocket ID flag or the `ADMIN_EMAIL` address.
     pub is_admin: bool,
+    /// The administrator comes from the server's `ADMIN_EMAIL`, so the flag cannot remove it.
+    pub admin_by_config: bool,
     pub disabled: bool,
     /// The last time one of their sessions was used (UNIX seconds), if any.
     pub last_seen_at: Option<u64>,
@@ -36,9 +39,22 @@ impl UserDto {
             last_name: user.last_name.clone().unwrap_or_default(),
             email: user.email.clone(),
             is_admin: user.is_admin,
+            admin_by_config: false,
             disabled: user.disabled,
             last_seen_at,
         }
+    }
+
+    /// Marks the user whose email is the configured `ADMIN_EMAIL` (always an administrator).
+    #[must_use]
+    pub fn with_config(mut self, admin_email: Option<&str>) -> Self {
+        if let (Some(have), Some(want)) = (&self.email, admin_email)
+            && have.eq_ignore_ascii_case(want)
+        {
+            self.is_admin = true;
+            self.admin_by_config = true;
+        }
+        self
     }
 }
 
@@ -170,6 +186,11 @@ pub struct NewUserBody {
     pub display_name: String,
     #[serde(default)]
     pub is_admin: bool,
+}
+
+#[derive(Deserialize)]
+pub struct AdminBody {
+    pub admin: bool,
 }
 
 /// What a user (or an administrator) may change about a profile. The username stays fixed.
