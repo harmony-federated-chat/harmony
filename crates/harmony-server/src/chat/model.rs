@@ -159,7 +159,7 @@ impl ChannelRow {
     pub fn is_text(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "text" | "announcement" | "dm" | "group_dm"
+            "text" | "announcement" | "forum" | "dm" | "group_dm"
         )
     }
 }

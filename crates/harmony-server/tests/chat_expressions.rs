@@ -279,9 +279,9 @@ async fn names_images_and_sizes_are_checked() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = upload(&w, &alice, &c, "emoji", "", "image/png", png(8)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "a name is required");
-    // Over 256 KiB.
+    // Over 512 KiB.
     let mut big = png(8);
-    big.resize(300 * 1024, 0);
+    big.resize(600 * 1024, 0);
     let (s, b) = upload(&w, &alice, &c, "emoji", "name=big", "image/png", big).await;
     assert_eq!(
         (s, code(&b)),
@@ -472,9 +472,9 @@ async fn stickers_work_like_emoji_with_their_own_limits() {
         (StatusCode::BAD_REQUEST, "LIMIT_REACHED"),
         "{b}"
     );
-    // Over 512 KiB.
+    // Over 1 MiB.
     let mut big = png(8);
-    big.resize(600 * 1024, 0);
+    big.resize(1100 * 1024, 0);
     let (s, _) = upload(&w, &alice, &c, "stickers", "name=big", "image/png", big).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     let (s, _) = w

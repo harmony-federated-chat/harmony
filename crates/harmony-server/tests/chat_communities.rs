@@ -45,7 +45,7 @@ async fn creating_a_community_makes_the_defaults() {
         .find(|r| r["id"] == id)
         .unwrap();
     assert_eq!(everyone["name"], "@everyone");
-    assert_eq!(everyone["permissions"], "17471");
+    assert_eq!(everyone["permissions"], "201344063");
     assert_eq!(everyone["position"], 0);
     let types: Vec<_> = view["channels"]
         .as_array()

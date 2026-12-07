@@ -1153,6 +1153,7 @@ impl<S: ClientStorage> Inner<S> {
             host_verification: super::message::HostVerification::from_wire(
                 raw["verification"].as_str(),
             ),
+            thread_id: raw["thread_id"].as_str().map(str::to_owned),
             envelope: env,
         })
     }

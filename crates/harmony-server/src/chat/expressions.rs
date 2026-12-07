@@ -33,9 +33,9 @@ const MAX_EMOJI_PER_KIND: i64 = 50;
 /// Stickers per community (spec §7).
 const MAX_STICKERS: i64 = 30;
 /// Bytes of an emoji upload (spec §7).
-const MAX_EMOJI_BYTES: usize = 256 * 1024;
+const MAX_EMOJI_BYTES: usize = 512 * 1024;
 /// Bytes of a sticker upload (spec §7).
-const MAX_STICKER_BYTES: usize = 512 * 1024;
+const MAX_STICKER_BYTES: usize = 1024 * 1024;
 /// Pixels on the longest side (spec §7).
 const MAX_EMOJI_SIDE: u32 = 256;
 const MAX_STICKER_SIDE: u32 = 512;

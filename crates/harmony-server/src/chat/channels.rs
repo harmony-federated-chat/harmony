@@ -82,7 +82,7 @@ async fn create(
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_CHANNELS)?;
     match body.kind.as_str() {
-        "text" | "announcement" | "category" => {}
+        "text" | "announcement" | "forum" | "category" => {}
         "voice" => {
             return Err(ChatError::unsupported(
                 "voice channels are not available in v0.1",

@@ -14,6 +14,7 @@ use super::model::{
     Space,
 };
 use super::moderation::AuditEntry;
+use super::threads::{Thread, ThreadReadState};
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +319,21 @@ pub enum Event {
         /// Who unpinned it.
         by: String,
     },
+    /// A thread or forum post was started (§2.18).
+    ThreadCreated(Thread),
+    /// A thread was renamed, archived, unarchived, locked or unlocked.
+    ThreadUpdated(Thread),
+    /// A thread was deleted with its messages.
+    ThreadDeleted {
+        /// The thread's channel.
+        channel_id: String,
+        /// The thread.
+        thread_id: String,
+        /// The community.
+        community_id: Option<String>,
+    },
+    /// This member's read position in a thread changed, on any of their devices.
+    ThreadReadStateUpdated(ThreadReadState),
     /// An event this client version does not know.
     Unknown {
         /// Its name.
@@ -439,6 +455,14 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
             message_id: s(data, "message_id")?,
             by: s(data, "by").unwrap_or_default(),
         },
+        "thread.create" => Event::ThreadCreated(de(data)?),
+        "thread.update" => Event::ThreadUpdated(de(data)?),
+        "thread.delete" => Event::ThreadDeleted {
+            channel_id: s(data, "channel_id")?,
+            thread_id: s(data, "id")?,
+            community_id: s(data, "community_id"),
+        },
+        "thread.read_state.update" => Event::ThreadReadStateUpdated(de(data)?),
         "report.create" => Event::ReportCreated(de(data)?),
         "report.update" => Event::ReportUpdated(de(data)?),
         "device.add" => Event::DeviceAdded {
@@ -520,6 +544,42 @@ mod tests {
                 message_id: "m".into(),
                 pinned_by: "a@x.org".into(),
                 pinned_at: 5
+            }))
+        );
+        let e = translate_plain(
+            "thread.create",
+            &json!({ "id": "T1", "channel_id": "c", "community_id": "C", "name": "Plans",
+                     "owner": "a@x.org", "archived": false, "locked": false,
+                     "auto_archive_minutes": 1440, "message_count": 0 }),
+        );
+        assert!(matches!(&e, Some(Event::ThreadCreated(t)) if t.id == "T1" && t.name == "Plans"));
+        let e = translate_plain(
+            "thread.update",
+            &json!({ "id": "T1", "channel_id": "c", "name": "Plans", "owner": "a@x.org",
+                     "archived": true, "locked": true }),
+        );
+        assert!(matches!(&e, Some(Event::ThreadUpdated(t)) if t.archived && t.locked));
+        assert_eq!(
+            translate_plain(
+                "thread.delete",
+                &json!({ "id": "T1", "channel_id": "c", "community_id": "C" })
+            ),
+            Some(Event::ThreadDeleted {
+                channel_id: "c".into(),
+                thread_id: "T1".into(),
+                community_id: Some("C".into())
+            })
+        );
+        assert_eq!(
+            translate_plain(
+                "thread.read_state.update",
+                &json!({ "thread_id": "T1", "channel_id": "c", "last_read_id": "m", "mention_count": 2 })
+            ),
+            Some(Event::ThreadReadStateUpdated(ThreadReadState {
+                thread_id: "T1".into(),
+                channel_id: "c".into(),
+                last_read_id: Some("m".into()),
+                mention_count: 2
             }))
         );
         assert_eq!(

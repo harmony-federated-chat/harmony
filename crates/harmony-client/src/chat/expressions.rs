@@ -126,7 +126,7 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(page.items)
     }
 
-    /// Adds an emoji from a PNG, GIF or WebP of at most 256 KiB. Needs `MANAGE_EXPRESSIONS`.
+    /// Adds an emoji from a PNG, GIF or WebP of at most 512 KiB. Needs `MANAGE_EXPRESSIONS`.
     /// The image becomes public: everyone who can see the community, and its server, can see it.
     ///
     /// # Errors
