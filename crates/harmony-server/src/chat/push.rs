@@ -812,7 +812,9 @@ impl ChatState {
                 }
                 None => Outcome::Drop,
             };
-            let made = usize::try_from(made).unwrap_or(usize::MAX).saturating_add(1);
+            let made = usize::try_from(made)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
             match outcome {
                 Outcome::Retry(after) if made <= BACKOFF.len() => {
                     let wait = after.unwrap_or(BACKOFF[made - 1]);
@@ -835,9 +837,10 @@ impl ChatState {
                 .execute(self.pool())
                 .await?;
         }
-        let next: Option<i64> = sqlx::query_scalar("SELECT min(next_attempt_at) FROM chat_push_jobs")
-            .fetch_one(self.pool())
-            .await?;
+        let next: Option<i64> =
+            sqlx::query_scalar("SELECT min(next_attempt_at) FROM chat_push_jobs")
+                .fetch_one(self.pool())
+                .await?;
         Ok(next.map(|at| {
             Duration::from_millis(u64::try_from(at - now_ms()).unwrap_or(0)).max(MIN_RETRY_AFTER)
         }))

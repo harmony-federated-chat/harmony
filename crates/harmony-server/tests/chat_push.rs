@@ -682,9 +682,9 @@ async fn pending(w: &World, fid: &str) -> i64 {
          WHERE s.fid = $1",
     )
     .bind(fid)
-        .fetch_one(&w.pool)
-        .await
-        .unwrap()
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
 }
 
 /// A job for the only subscription of the database; `age` seconds old, due now.
@@ -789,7 +789,11 @@ async fn a_failed_push_is_stored_and_sent_after_a_restart() {
     push.wait(2).await;
     let got = push.take_all().remove(1);
     assert_eq!(payload(&got, &k)["kind"], "mention");
-    assert_eq!(pending(&w, &carol.fid).await, 0, "a delivered job is deleted");
+    assert_eq!(
+        pending(&w, &carol.fid).await,
+        0,
+        "a delivered job is deleted"
+    );
 }
 
 #[tokio::test]
@@ -811,5 +815,9 @@ async fn an_expired_job_is_dropped_without_sending() {
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(pending(&w, &carol.fid).await, 0, "jobs follow their subscription");
+    assert_eq!(
+        pending(&w, &carol.fid).await,
+        0,
+        "jobs follow their subscription"
+    );
 }
