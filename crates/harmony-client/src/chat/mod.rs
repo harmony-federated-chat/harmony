@@ -35,6 +35,7 @@ mod moderation;
 mod profiles;
 mod renew;
 mod storage;
+mod threads;
 
 pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
@@ -48,6 +49,7 @@ pub use dm_request::{DmRequest, DmSettings, RequestMessage};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
 pub use events::{Event, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
+pub use threads::{Thread, ThreadPatch, ThreadReadState};
 pub use http::BASE_PATH;
 pub use inner::ClientStorage;
 pub use message::{

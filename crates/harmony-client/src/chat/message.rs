@@ -155,6 +155,8 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     /// What the host says about the author's certificate; `Degraded` messages resolve later.
     pub host_verification: HostVerification,
+    /// The thread the message is in (§2.18.2), if any.
+    pub thread_id: Option<String>,
     /// The stored envelope, for reports and retries.
     pub envelope: Envelope,
 }

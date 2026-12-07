@@ -1591,3 +1591,112 @@ async fn a_member_of_another_server_uses_emoji_stickers_and_pins() {
     alice_c.close();
     bob_c.close();
 }
+
+#[tokio::test]
+async fn a_member_of_another_server_posts_in_threads_and_forums() {
+    use harmony_client::chat::{MessageDraft, MessageQuery, NewChannel};
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Threads").await.unwrap();
+    let (community, general) = (
+        view.community.id.clone(),
+        view.channels
+            .iter()
+            .find(|c| c.name.as_deref() == Some("general"))
+            .unwrap()
+            .id
+            .clone(),
+    );
+    let invite = bob_c
+        .create_invite(&community, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+
+    // Bob (the host's own member) writes; Alice (from a.test) starts a thread on it.
+    let root = bob_c.send_text(&general, "release notes?").await.unwrap();
+    expect_text(&mut alice_ev, "release notes?").await;
+    let thread = alice_c
+        .start_thread(&general, &root.id, "Notes", None)
+        .await
+        .unwrap();
+    assert_eq!(thread.owner, "alice@a.test");
+    let tid = thread.id.clone();
+    expect_event(&mut bob_ev, move |e| {
+        matches!(e, Event::ThreadCreated(t) if t.id == tid && t.owner == "alice@a.test")
+            .then_some(())
+    })
+    .await;
+
+    // She posts in it; Bob reads it, decrypted, tagged with the thread.
+    let sent = alice_c
+        .send_thread_message(&general, &thread.id, &MessageDraft::text("draft is up"))
+        .await
+        .unwrap();
+    assert_eq!(sent.thread_id.as_deref(), Some(thread.id.as_str()));
+    let got = expect_event(&mut bob_ev, move |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("draft is up") => {
+            Some(m.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.author, "alice@a.test");
+    assert_eq!(got.thread_id.as_deref(), Some(thread.id.as_str()));
+    let inside = bob_c
+        .list_thread_messages(&general, &thread.id, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(inside.items.len(), 1);
+    // The reply goes the other way too, and Alice's read state is her own, kept on the host.
+    bob_c
+        .send_thread_message(&general, &thread.id, &MessageDraft::text("thanks"))
+        .await
+        .unwrap();
+    expect_text(&mut alice_ev, "thanks").await;
+    alice_c
+        .mark_thread_read(&general, &thread.id, &sent.id)
+        .await
+        .unwrap();
+    let mine = alice_c.get_thread(&general, &thread.id).await.unwrap();
+    assert_eq!(mine.last_read_id.as_deref(), Some(sent.id.as_str()));
+    assert_eq!(mine.message_count, 2);
+    assert_eq!(bob_c.get_thread(&general, &thread.id).await.unwrap().last_read_id, None);
+
+    // A forum post by Alice.
+    let forum = bob_c
+        .create_channel(
+            &community,
+            &NewChannel {
+                kind: "forum".into(),
+                name: "ideas".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (post, first) = alice_c
+        .create_forum_post(&forum.id, "More tests", &MessageDraft::text("please"), None)
+        .await
+        .unwrap();
+    assert_eq!(first.thread_id.as_deref(), Some(post.id.as_str()));
+    let posts = bob_c.list_threads(&forum.id, None).await.unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].owner, "alice@a.test");
+    let replies = bob_c
+        .list_thread_messages(&forum.id, &post.id, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(replies.items[0].text(), Some("please"));
+    alice_c.close();
+    bob_c.close();
+}

@@ -1695,3 +1695,196 @@ async fn emoji_stickers_and_pins_work_end_to_end() {
     alice.stop();
     bob.stop();
 }
+
+#[tokio::test]
+async fn threads_forums_and_announcements_work_end_to_end() {
+    use harmony_client::chat::{ChatErrorCode, NewChannel, ThreadPatch};
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (id, general) = community(&alice).await;
+    join(&alice, &id, &bob).await;
+
+    // A thread from a message: Bob starts it, everyone hears of it.
+    let root = alice.c().send_text(&general, "who builds the site?").await.unwrap();
+    bob.expect_text(&general, "who builds the site?").await;
+    let thread = bob
+        .c()
+        .start_thread(&general, &root.id, "Website", None)
+        .await
+        .unwrap();
+    assert_eq!(thread.name, "Website");
+    assert_eq!(thread.owner, bob_fid);
+    assert_eq!(thread.origin_message_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(thread.auto_archive_minutes, 1440);
+    let tid = thread.id.clone();
+    alice
+        .expect(move |e| matches!(e, Event::ThreadCreated(t) if t.id == tid).then_some(()))
+        .await;
+
+    // Messages in it are encrypted like any message, tagged with the thread, and stay out of the
+    // channel's timeline.
+    let sent = alice
+        .c()
+        .send_thread_message(&general, &thread.id, &MessageDraft::text("I do"))
+        .await
+        .unwrap();
+    assert_eq!(sent.thread_id.as_deref(), Some(thread.id.as_str()));
+    let got = bob
+        .expect(move |e| match e {
+            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("I do") => {
+                Some(m.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(got.thread_id.as_deref(), Some(thread.id.as_str()));
+    let inside = bob
+        .c()
+        .list_thread_messages(&general, &thread.id, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(inside.items.len(), 1);
+    assert_eq!(inside.items[0].text(), Some("I do"));
+    let timeline = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(timeline.items.len(), 1);
+    assert_eq!(timeline.items[0].id, root.id);
+
+    // Read state is per thread.
+    let fresh = bob.c().get_thread(&general, &thread.id).await.unwrap();
+    assert_eq!(fresh.message_count, 1);
+    assert_eq!(fresh.last_read_id, None);
+    let state = bob
+        .c()
+        .mark_thread_read(&general, &thread.id, &sent.id)
+        .await
+        .unwrap();
+    assert_eq!(state.last_read_id.as_deref(), Some(sent.id.as_str()));
+    let tid = thread.id.clone();
+    bob.expect(move |e| {
+        matches!(e, Event::ThreadReadStateUpdated(r) if r.thread_id == tid).then_some(())
+    })
+    .await;
+
+    // Only the owner or a manager changes it; the owner archives, a new message reopens it.
+    let err = alice
+        .c()
+        .update_thread(&general, &thread.id, &ThreadPatch { locked: Some(true), ..Default::default() })
+        .await;
+    assert!(err.is_ok(), "the community owner manages threads");
+    let err = bob
+        .c()
+        .send_thread_message(&general, &thread.id, &MessageDraft::text("locked?"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+    alice
+        .c()
+        .update_thread(&general, &thread.id, &ThreadPatch { locked: Some(false), ..Default::default() })
+        .await
+        .unwrap();
+    bob.c()
+        .update_thread(
+            &general,
+            &thread.id,
+            &ThreadPatch { archived: Some(true), name: Some("Site".into()), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let tid = thread.id.clone();
+    alice
+        .expect(move |e| {
+            matches!(e, Event::ThreadUpdated(t) if t.id == tid && t.archived && t.name == "Site")
+                .then_some(())
+        })
+        .await;
+    assert_eq!(alice.c().list_threads(&general, Some(true)).await.unwrap().len(), 1);
+    bob.c()
+        .send_thread_message(&general, &thread.id, &MessageDraft::text("back"))
+        .await
+        .unwrap();
+    assert!(!alice.c().get_thread(&general, &thread.id).await.unwrap().archived);
+
+    // A forum: posts are threads whose first message is the post.
+    let forum = alice
+        .c()
+        .create_channel(
+            &id,
+            &NewChannel { kind: "forum".into(), name: "ideas".into(), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    assert_eq!(forum.kind, "forum");
+    let err = bob.c().send_text(&forum.id, "top level").await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::ValidationFailed));
+    let (post, first) = bob
+        .c()
+        .create_forum_post(&forum.id, "Dark mode", &MessageDraft::text("Please?"), None)
+        .await
+        .unwrap();
+    assert_eq!(post.name, "Dark mode");
+    assert_eq!(post.first_message_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(first.thread_id.as_deref(), Some(post.id.as_str()));
+    alice
+        .expect(move |e| match e {
+            Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("Please?") => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    let posts = alice.c().list_threads(&forum.id, None).await.unwrap();
+    assert_eq!(posts.len(), 1);
+    alice
+        .c()
+        .send_thread_message(&forum.id, &post.id, &MessageDraft::text("Sure"))
+        .await
+        .unwrap();
+    let replies = bob
+        .c()
+        .list_thread_messages(&forum.id, &post.id, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(replies.items.len(), 2);
+    assert_eq!(replies.items[1].text(), Some("Sure"));
+
+    // An announcement channel: only announcers post, anyone discusses in a thread.
+    let news = alice
+        .c()
+        .create_channel(
+            &id,
+            &NewChannel { kind: "announcement".into(), name: "news".into(), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let err = bob.c().send_text(&news.id, "hi").await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::MissingPermission));
+    let item = alice.c().send_text(&news.id, "v1 is out").await.unwrap();
+    let talk = bob
+        .c()
+        .start_thread(&news.id, &item.id, "Congrats", Some(60))
+        .await
+        .unwrap();
+    bob.c()
+        .send_thread_message(&news.id, &talk.id, &MessageDraft::text("great"))
+        .await
+        .unwrap();
+
+    // Deleting removes the thread and its messages.
+    alice.c().delete_thread(&general, &thread.id).await.unwrap();
+    let tid = thread.id.clone();
+    bob.expect(move |e| {
+        matches!(e, Event::ThreadDeleted { thread_id, .. } if *thread_id == tid).then_some(())
+    })
+    .await;
+    assert!(bob.c().get_thread(&general, &thread.id).await.is_err());
+    alice.stop();
+    bob.stop();
+}
