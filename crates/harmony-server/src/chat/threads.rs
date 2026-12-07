@@ -41,6 +41,7 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/channels/{cid}/threads", get(list).post(create))
         .route("/threads/{tid}", get(show).patch(update).delete(remove))
         .route("/threads/{tid}/read", put(mark_read))
+        .route("/threads/{tid}/read-positions", get(read_positions))
 }
 
 /// A thread to be created together with its first message (a forum post).
@@ -541,7 +542,7 @@ async fn mark_read(
     Path(tid): Path<String>,
     ChatJson(body): ChatJson<MarkBody>,
 ) -> ChatResult<Json<Value>> {
-    let (thread, _access) = open(&state, &caller, &tid).await?;
+    let (thread, access) = open(&state, &caller, &tid).await?;
     if !is_ulid(&body.message_id) {
         return Err(ChatError::validation("message_id", "not a message id"));
     }
@@ -567,5 +568,38 @@ async fn mark_read(
             value.clone(),
         )
         .await;
+    if let Some(last) = &now.last_read_id {
+        state
+            .publish_thread_read(&access.channel, &tid, &caller.fid, Some(last))
+            .await?;
+    }
     Ok(Json(value))
+}
+
+/// `GET /threads/{tid}/read-positions`: the shared positions of the members who share receipts
+/// (§2.10.1), newest first.
+async fn read_positions(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(tid): Path<String>,
+) -> ChatResult<Json<Value>> {
+    let (thread, access) = open(&state, &caller, &tid).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.fid, r.last_read_id FROM chat_thread_reads r \
+         LEFT JOIN chat_receipt_prefs o ON o.fid = r.fid AND o.channel_id = $2 \
+         LEFT JOIN chat_receipt_prefs g ON g.fid = r.fid AND g.channel_id = '' \
+         WHERE r.thread_id = $1 AND r.last_read_id IS NOT NULL AND COALESCE(o.send, g.send, true) \
+           AND EXISTS (SELECT 1 FROM chat_members m WHERE m.community_id = $3 AND m.fid = r.fid) \
+         ORDER BY r.last_read_id DESC, r.fid LIMIT 200",
+    )
+    .bind(&tid)
+    .bind(&thread.channel_id)
+    .bind(&access.channel.community_id)
+    .fetch_all(state.pool())
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(fid, last)| json!({ "fid": fid, "last_read_id": last }))
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }

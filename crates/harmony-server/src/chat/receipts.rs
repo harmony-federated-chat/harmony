@@ -193,6 +193,32 @@ impl ChatState {
         Ok(())
     }
 
+    /// Publishes the position of `fid` in a thread (`None` retracts it) to the other viewers of
+    /// the channel, if its effective setting allows. Threads are in communities only; they are
+    /// not coalesced, because the panel is open only while someone reads.
+    pub(crate) async fn publish_thread_read(
+        &self,
+        channel: &ChannelRow,
+        thread_id: &str,
+        fid: &str,
+        last_read_id: Option<&str>,
+    ) -> ChatResult<()> {
+        if last_read_id.is_some() && !effective(self.pool(), fid, &channel.id).await? {
+            return Ok(());
+        }
+        let others: Vec<String> = access::channel_viewers(self, channel)
+            .await?
+            .into_iter()
+            .filter(|f| f != fid)
+            .collect();
+        let data = json!({
+            "thread_id": thread_id, "channel_id": channel.id, "fid": fid,
+            "last_read_id": last_read_id,
+        });
+        self.publish(&others, "thread.read.update", data).await;
+        Ok(())
+    }
+
     async fn deliver_focused(
         &self,
         channel: &ChannelRow,
@@ -233,6 +259,24 @@ impl ChatState {
             let last = last.unwrap_or_default();
             let position = on.then_some((last.as_str(), read_at));
             self.publish_read(&channel, fid, position).await?;
+        }
+        let threads: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.thread_id, t.channel_id, r.last_read_id FROM chat_thread_reads r \
+             JOIN chat_threads t ON t.id = r.thread_id \
+             WHERE r.fid = $1 AND r.last_read_id IS NOT NULL \
+               AND ($2::text IS NULL OR t.channel_id = $2)",
+        )
+        .bind(fid)
+        .bind(only)
+        .fetch_all(self.pool())
+        .await?;
+        for (thread_id, channel_id, last) in threads {
+            let Some(channel) = access::channel(self.pool(), &channel_id).await? else {
+                continue;
+            };
+            let on = effective(self.pool(), fid, &channel_id).await?;
+            self.publish_thread_read(&channel, &thread_id, fid, on.then_some(last.as_str()))
+                .await?;
         }
         Ok(())
     }

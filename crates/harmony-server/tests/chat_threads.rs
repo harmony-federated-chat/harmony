@@ -652,3 +652,78 @@ async fn a_channel_holds_a_thousand_unarchived_threads() {
         "{b}"
     );
 }
+
+async fn mark(w: &World, u: &User, tid: &str, id: Value) {
+    let (s, b) = w
+        .put(
+            u,
+            &format!("/threads/{tid}/read"),
+            json!({ "message_id": id }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+async fn thread_positions(w: &World, u: &User, tid: &str) -> Vec<Value> {
+    let (s, b) = w.get(u, &format!("/threads/{tid}/read-positions")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn thread_read_receipts_follow_the_receipt_setting() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let cid = &c.general;
+    let m1 = say(&w, &c, &alice, cid).await;
+    let (_, t) = start(&w, &alice, cid, &m1, "Talk").await;
+    let tid = t["thread"]["id"].as_str().unwrap().to_owned();
+    let (_, a) = say_in(&w, &c, &alice, cid, &tid).await;
+    w.events.clear();
+    mark(&w, &bob, &tid, a["id"].clone()).await;
+    let got = w.events.for_actor(&alice.fid, "thread.read.update");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].data["fid"], bob.fid);
+    assert_eq!(got[0].data["thread_id"], tid);
+    assert_eq!(got[0].data["last_read_id"], a["id"]);
+    // The reader's own devices get the read state, not the receipt.
+    assert!(
+        w.events
+            .for_actor(&bob.fid, "thread.read.update")
+            .is_empty()
+    );
+    let items = thread_positions(&w, &alice, &tid).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["fid"], bob.fid);
+    assert_eq!(items[0]["last_read_id"], a["id"]);
+
+    // Opting out retracts, and shares nothing more; the position is still stored.
+    w.events.clear();
+    w.put(&bob, "/me/read-receipts", json!({ "send": false }))
+        .await;
+    let retract = w.events.for_actor(&alice.fid, "thread.read.update");
+    assert_eq!(retract.len(), 1);
+    assert!(retract[0].data["last_read_id"].is_null());
+    assert!(thread_positions(&w, &alice, &tid).await.is_empty());
+    w.events.clear();
+    let (_, b) = say_in(&w, &c, &alice, cid, &tid).await;
+    mark(&w, &bob, &tid, b["id"].clone()).await;
+    assert!(
+        w.events
+            .for_actor(&alice.fid, "thread.read.update")
+            .is_empty()
+    );
+    // One-way: Bob still sees Alice's.
+    w.events.clear();
+    mark(&w, &alice, &tid, b["id"].clone()).await;
+    assert_eq!(w.events.for_actor(&bob.fid, "thread.read.update").len(), 1);
+    assert_eq!(thread_positions(&w, &bob, &tid).await.len(), 1);
+    // Turning on again publishes the stored position.
+    w.events.clear();
+    w.put(&bob, "/me/read-receipts", json!({ "send": true }))
+        .await;
+    let back = w.events.for_actor(&alice.fid, "thread.read.update");
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].data["last_read_id"], b["id"]);
+}

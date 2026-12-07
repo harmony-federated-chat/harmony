@@ -1844,6 +1844,23 @@ async fn threads_forums_and_announcements_work_end_to_end() {
         matches!(e, Event::ThreadReadStateUpdated(r) if r.thread_id == tid).then_some(())
     })
     .await;
+    // Alice sees Bob's position as a receipt, live and when she loads it.
+    let (tid, bob_fid2, sent_id) = (thread.id.clone(), bob_fid.clone(), sent.id.clone());
+    alice
+        .expect(move |e| {
+            matches!(e, Event::ThreadReadReceipt { thread_id, fid, last_read_id: Some(m), .. }
+                if *thread_id == tid && *fid == bob_fid2 && *m == sent_id)
+            .then_some(())
+        })
+        .await;
+    let seen = alice
+        .c()
+        .thread_read_positions(&general, &thread.id)
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].fid, bob_fid);
+    assert_eq!(seen[0].last_read_id, sent.id);
 
     // Only the owner or a manager changes it; the owner archives, a new message reopens it.
     let err = alice

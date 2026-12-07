@@ -337,6 +337,18 @@ pub enum Event {
     },
     /// This member's read position in a thread changed, on any of their devices.
     ThreadReadStateUpdated(ThreadReadState),
+    /// Someone else read up to a message of a thread (§2.18.7, §2.10.1); `last_read_id` is `None`
+    /// when they stopped sharing and the position must be dropped.
+    ThreadReadReceipt {
+        /// Thread.
+        thread_id: String,
+        /// Its channel.
+        channel_id: String,
+        /// Who.
+        fid: String,
+        /// Their last read message.
+        last_read_id: Option<String>,
+    },
     /// An event this client version does not know.
     Unknown {
         /// Its name.
@@ -466,6 +478,12 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
             thread_id: s(data, "id")?,
             community_id: s(data, "community_id"),
         },
+        "thread.read.update" => Event::ThreadReadReceipt {
+            thread_id: s(data, "thread_id")?,
+            channel_id: s(data, "channel_id")?,
+            fid: s(data, "fid")?,
+            last_read_id: s(data, "last_read_id"),
+        },
         "thread.read_state.update" => Event::ThreadReadStateUpdated(de(data)?),
         "report.create" => Event::ReportCreated(de(data)?),
         "report.update" => Event::ReportUpdated(de(data)?),
@@ -585,6 +603,18 @@ mod tests {
                 last_read_id: Some("m".into()),
                 mention_count: 2
             }))
+        );
+        assert_eq!(
+            translate_plain(
+                "thread.read.update",
+                &json!({ "thread_id": "T1", "channel_id": "c", "fid": "a@x.org", "last_read_id": null })
+            ),
+            Some(Event::ThreadReadReceipt {
+                thread_id: "T1".into(),
+                channel_id: "c".into(),
+                fid: "a@x.org".into(),
+                last_read_id: None
+            })
         );
         assert_eq!(
             translate_plain(
