@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: harmony-federated-chat/harmony-web
+          ref: main
           ssh-key: ${{ secrets.HARMONY_WEB_DEPLOY_KEY }}
           path: harmony-web
       - uses: docker/setup-buildx-action@v3
