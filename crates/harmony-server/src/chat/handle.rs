@@ -127,6 +127,7 @@ impl ChatHandle {
         super::audit::sweep(&self.state).await?;
         self.state.sweep_status().await?;
         self.state.sweep_push();
+        self.state.resume_pushes().await?;
         Ok(())
     }
 

@@ -34,6 +34,10 @@ use super::{
 };
 
 const MAX_ENDPOINT: usize = 2048;
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4)
+}
+
 /// Seconds a push service keeps a message it cannot deliver.
 const TTL_SECS: u32 = 3600;
 /// Lifetime of a VAPID token.
@@ -691,34 +695,155 @@ impl ChatState {
         Ok(())
     }
 
-    /// Sends one push with retries (spec §2.21.6).
+    /// Sends a push once; a retryable failure is stored for the due-job sender (spec §2.21.6).
     async fn deliver(&self, job: Job) {
+        match self.attempt(&job).await {
+            Outcome::Done | Outcome::Drop => {}
+            Outcome::Gone => self.forget_subscription(&job.sub_id).await,
+            Outcome::Retry(after) => {
+                let now = now_ms();
+                let wait = after.unwrap_or(BACKOFF[0]);
+                let stored = sqlx::query(
+                    "INSERT INTO chat_push_jobs (id, sub_id, payload, urgent, topic, attempt, \
+                     next_attempt_at, created_at, expires_at) \
+                     VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8)",
+                )
+                .bind(ulid())
+                .bind(&job.sub_id)
+                .bind(&job.payload)
+                .bind(job.urgent)
+                .bind(&job.topic)
+                .bind(now + millis(wait))
+                .bind(now)
+                .bind(now + i64::from(TTL_SECS) * 1000)
+                .execute(self.pool())
+                .await;
+                match stored {
+                    Ok(_) => self.drain_later(wait),
+                    Err(err) => tracing::warn!(%err, "storing a push retry failed"),
+                }
+            }
+        }
+    }
+
+    async fn forget_subscription(&self, sub_id: &str) {
+        let _ = sqlx::query("DELETE FROM chat_push_subscriptions WHERE id = $1")
+            .bind(sub_id)
+            .execute(self.pool())
+            .await;
+    }
+
+    /// One attempt: encrypts the payload for the subscription and posts it.
+    async fn attempt(&self, job: &Job) -> Outcome {
         let Ok(secret) = self.vapid_secret().await else {
-            return;
+            return Outcome::Drop;
         };
         let Ok(body) =
             webpush::encrypt(&job.payload, &job.p256dh, &job.auth, &mut rand::rngs::OsRng)
         else {
-            return;
+            return Outcome::Drop;
         };
-        for attempt in 0..=BACKOFF.len() {
-            match self.send_once(&job, &secret, &body).await {
-                Outcome::Done | Outcome::Drop => return,
-                Outcome::Gone => {
-                    let _ = sqlx::query("DELETE FROM chat_push_subscriptions WHERE id = $1")
-                        .bind(&job.sub_id)
-                        .execute(self.pool())
-                        .await;
-                    return;
-                }
-                Outcome::Retry(after) => {
-                    let Some(base) = BACKOFF.get(attempt) else {
-                        return;
-                    };
-                    tokio::time::sleep(after.unwrap_or(*base)).await;
+        self.send_once(job, &secret, &body).await
+    }
+
+    /// Sends the stored retries that are due after `wait`, and keeps going while any remain.
+    fn drain_later(&self, wait: Duration) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut wait = wait;
+            loop {
+                tokio::time::sleep(wait).await;
+                match state.run_due_pushes().await {
+                    Ok(Some(next)) => wait = next,
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(code = err.code().as_str(), "sending push retries failed");
+                        break;
+                    }
                 }
             }
+        });
+    }
+
+    /// Drops expired retries, sends the due ones and returns the wait until the next one (none
+    /// when nothing is pending). Also resumes the retries left over by a restart.
+    pub(crate) async fn run_due_pushes(&self) -> ChatResult<Option<Duration>> {
+        let now = now_ms();
+        sqlx::query("DELETE FROM chat_push_jobs WHERE expires_at <= $1")
+            .bind(now)
+            .execute(self.pool())
+            .await?;
+        loop {
+            // Claiming moves the due time ahead, so concurrent senders skip the job and a
+            // crash during the send only delays it.
+            let claimed: Option<(String, String, Vec<u8>, bool, String, i32)> = sqlx::query_as(
+                "UPDATE chat_push_jobs SET next_attempt_at = $1 + 120000 WHERE id = ( \
+                 SELECT id FROM chat_push_jobs WHERE next_attempt_at <= $1 \
+                 ORDER BY next_attempt_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+                 RETURNING id, sub_id, payload, urgent, topic, attempt",
+            )
+            .bind(now_ms())
+            .fetch_optional(self.pool())
+            .await?;
+            let Some((id, sub_id, payload, urgent, topic, made)) = claimed else {
+                break;
+            };
+            let sub: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT endpoint, p256dh, auth FROM chat_push_subscriptions WHERE id = $1",
+            )
+            .bind(&sub_id)
+            .fetch_optional(self.pool())
+            .await?;
+            let keys = sub.and_then(|(endpoint, p256dh, auth)| {
+                Some((endpoint, B64.decode(p256dh).ok()?, B64.decode(auth).ok()?))
+            });
+            let outcome = match keys {
+                Some((endpoint, p256dh, auth)) => {
+                    let job = Job {
+                        sub_id: sub_id.clone(),
+                        endpoint,
+                        p256dh,
+                        auth,
+                        payload,
+                        urgent,
+                        topic,
+                    };
+                    self.attempt(&job).await
+                }
+                None => Outcome::Drop,
+            };
+            let made = usize::try_from(made)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            match outcome {
+                Outcome::Retry(after) if made <= BACKOFF.len() => {
+                    let wait = after.unwrap_or(BACKOFF[made - 1]);
+                    sqlx::query(
+                        "UPDATE chat_push_jobs SET attempt = $2, next_attempt_at = $3 \
+                         WHERE id = $1",
+                    )
+                    .bind(&id)
+                    .bind(i32::try_from(made).unwrap_or(i32::MAX))
+                    .bind(now_ms() + millis(wait))
+                    .execute(self.pool())
+                    .await?;
+                    continue;
+                }
+                Outcome::Gone => self.forget_subscription(&sub_id).await,
+                _ => {}
+            }
+            sqlx::query("DELETE FROM chat_push_jobs WHERE id = $1")
+                .bind(&id)
+                .execute(self.pool())
+                .await?;
         }
+        let next: Option<i64> =
+            sqlx::query_scalar("SELECT min(next_attempt_at) FROM chat_push_jobs")
+                .fetch_one(self.pool())
+                .await?;
+        Ok(next.map(|at| {
+            Duration::from_millis(u64::try_from(at - now_ms()).unwrap_or(0)).max(MIN_RETRY_AFTER)
+        }))
     }
 
     async fn send_once(&self, job: &Job, secret: &[u8], body: &[u8]) -> Outcome {
@@ -772,6 +897,12 @@ impl ChatState {
     pub(crate) fn sweep_push(&self) {
         self.push()
             .prune(Duration::from_secs(self.settings().push_coalesce_secs));
+    }
+
+    /// Housekeeping: sends the stored retries that are due. The sweeper's first run resumes
+    /// the ones left over by a restart.
+    pub(crate) async fn resume_pushes(&self) -> ChatResult<()> {
+        self.run_due_pushes().await.map(drop)
     }
 
     /// A device's subscription ends with its session (spec §2.21.1).
