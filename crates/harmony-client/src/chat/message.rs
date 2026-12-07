@@ -9,6 +9,8 @@ use harmony_e2ee::{Decrypted, Verification};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::integrations::{CommandUse, WebhookSource};
+
 /// Who a message mentions (§2.9.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Mentions {
@@ -38,6 +40,8 @@ pub struct MessageDraft {
     pub silent: bool,
     /// A sticker of the community to send (§2.16); the message is shown as the sticker.
     pub sticker: Option<String>,
+    /// A bot command to invoke (§2.20.4); [`CommandUse::draft`] makes the whole draft.
+    pub command: Option<CommandUse>,
 }
 
 impl MessageDraft {
@@ -81,10 +85,16 @@ pub struct MessageBody {
     pub verification: Verification,
     /// The sticker this message is (§2.16), by id.
     pub sticker: Option<String>,
+    /// Set when this is a command invocation (§2.20.4): render "/name used by …".
+    pub command: Option<CommandUse>,
+    /// Set when a webhook posted this message (§2.20.2). The message is **not encrypted**: label
+    /// it as such. `verification` means nothing for it.
+    pub webhook: Option<WebhookSource>,
 }
 
 /// The state of a message on this device.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // boxing `Ready` would break every reader of messages
 pub enum MessageContent {
     /// Decrypted and verified.
     Ready(MessageBody),
@@ -188,7 +198,59 @@ pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody
         silent: body["silent"].as_bool().unwrap_or(false),
         verification,
         sticker: body["sticker"].as_str().map(str::to_owned),
+        command: body
+            .get("command")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        webhook: None,
     }
+}
+
+/// A webhook message (§2.20.2) as the application sees it: plaintext from the host, no
+/// signature to check.
+pub(crate) fn webhook_message(raw: &Value) -> Option<Message> {
+    let hook = raw.get("webhook")?;
+    let id = raw["id"].as_str()?.to_owned();
+    let channel_id = raw["channel_id"].as_str()?.to_owned();
+    let author = raw["author"].as_str()?.to_owned();
+    let created_at = raw["created_at"].as_u64().unwrap_or(0);
+    let envelope: Envelope = serde_json::from_value(serde_json::json!({
+        "id": id, "channel_id": channel_id, "kind": "message", "target_id": null,
+        "author": author, "session_id": "", "cert_serial": "0", "group_id": "", "epoch": 0,
+        "nonce": "", "ciphertext": "", "client_ref": "", "client_ts": raw["client_ts"],
+        "attachment_ids": [], "mention_hints": null, "reaction_tag": null, "signature": "",
+        "created_at": created_at,
+    }))
+    .ok()?;
+    let body = MessageBody {
+        text: hook["content"].as_str().unwrap_or_default().to_owned(),
+        format: "markdown".to_owned(),
+        reply_to: None,
+        attachments: Vec::new(),
+        mentions: Mentions::default(),
+        silent: true,
+        verification: Verification::CurrentVerified,
+        sticker: None,
+        command: None,
+        webhook: Some(WebhookSource {
+            id: hook["id"].as_str().unwrap_or_default().to_owned(),
+            name: hook["name"].as_str().unwrap_or_default().to_owned(),
+            avatar_url: hook["avatar_url"].as_str().map(str::to_owned),
+        }),
+    };
+    Some(Message {
+        id,
+        channel_id,
+        author,
+        session_id: String::new(),
+        created_at,
+        content: MessageContent::Ready(body),
+        edited: false,
+        reactions: Vec::new(),
+        host_verification: HostVerification::Current,
+        thread_id: raw["thread_id"].as_str().map(str::to_owned),
+        envelope,
+    })
 }
 
 /// The content state of an engine result.

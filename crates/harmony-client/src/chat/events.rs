@@ -311,6 +311,24 @@ pub enum Event {
         /// The sticker.
         id: String,
     },
+    /// A webhook was created, or renamed (§2.20.1). Only for members who manage webhooks.
+    WebhookUpdated(super::integrations::Webhook),
+    /// A webhook was deleted.
+    WebhookDeleted {
+        /// Community.
+        community_id: String,
+        /// The webhook.
+        id: String,
+    },
+    /// A bot's commands in a community changed (§2.20.3).
+    CommandsUpdated {
+        /// Community.
+        community_id: String,
+        /// The bot.
+        bot: String,
+        /// All its commands there now.
+        commands: Vec<super::integrations::BotCommand>,
+    },
     /// A message was pinned (§2.17).
     PinAdded(PinRef),
     /// A message was unpinned.
@@ -464,6 +482,16 @@ pub fn translate_plain(name: &str, data: &Value) -> Option<Event> {
         "sticker.delete" => Event::StickerDeleted {
             community_id: s(data, "community_id")?,
             id: s(data, "id")?,
+        },
+        "webhook.create" | "webhook.update" => Event::WebhookUpdated(de(data)?),
+        "webhook.delete" => Event::WebhookDeleted {
+            community_id: s(data, "community_id")?,
+            id: s(data, "id")?,
+        },
+        "commands.update" => Event::CommandsUpdated {
+            community_id: s(data, "community_id")?,
+            bot: s(data, "bot")?,
+            commands: serde_json::from_value(data.get("commands")?.clone()).ok()?,
         },
         "pin.add" => Event::PinAdded(de(data)?),
         "pin.remove" => Event::PinRemoved {
@@ -729,6 +757,27 @@ mod tests {
             &json!({ "fid": "a@x.org", "display_name": "A", "avatar": "img1", "bot": false }),
         );
         assert!(matches!(e, Some(Event::ProfileUpdated(p)) if p.avatar.as_deref() == Some("img1")));
+    }
+
+    #[test]
+    fn webhook_and_command_events_become_typed_events() {
+        let hook = json!({ "id": "w", "community_id": "c", "channel_id": "ch", "name": "CI",
+            "avatar_url": null, "created_by": "a@x.org", "created_at": 1 });
+        assert!(
+            matches!(translate_plain("webhook.create", &hook), Some(Event::WebhookUpdated(h)) if h.name == "CI")
+        );
+        assert!(matches!(
+            translate_plain("webhook.delete", &json!({ "community_id": "c", "id": "w" })),
+            Some(Event::WebhookDeleted { id, .. }) if id == "w"
+        ));
+        let e = translate_plain(
+            "commands.update",
+            &json!({ "community_id": "c", "bot": "b@x.org",
+                "commands": [{ "name": "roll", "description": "d" }] }),
+        );
+        assert!(
+            matches!(e, Some(Event::CommandsUpdated { commands, .. }) if commands[0].name == "roll")
+        );
     }
 
     #[test]

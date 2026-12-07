@@ -1053,7 +1053,7 @@ async fn key_epochs(
     .limit(1000, 1000)?;
     let rows: Vec<(String, i64, String, String, i64)> = sqlx::query_as(
         "SELECT group_id, epoch, min(id), max(id), count(*) FROM chat_messages \
-         WHERE channel_id = $1 AND created_at >= $2 \
+         WHERE channel_id = $1 AND created_at >= $2 AND webhook_id IS NULL \
          GROUP BY group_id, epoch HAVING ($3::text IS NULL OR max(id) < $3) \
          ORDER BY max(id) DESC LIMIT $4",
     )

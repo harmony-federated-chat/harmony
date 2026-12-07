@@ -23,7 +23,7 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    NewInvite, StaticTokenSource, StatusUpdate,
+    MessageContent, NewInvite, StaticTokenSource, StatusUpdate, WebhookPost, post_webhook,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -1761,6 +1761,74 @@ async fn a_member_of_another_server_posts_in_threads_and_forums() {
         .await
         .unwrap();
     assert_eq!(replies.items[0].text(), Some("please"));
+    alice_c.close();
+    bob_c.close();
+}
+
+/// A webhook of a community on b.test posts; a member whose home is a.test gets the labelled
+/// plaintext message (spec §2.20.2, §3.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_of_another_server_receives_a_webhook_message() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, _bob_ev),
+        urls,
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Hooks").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    let hook = bob_c
+        .create_webhook(&view.community.id, &general, "CI", None)
+        .await
+        .unwrap();
+    // Alice may not manage webhooks.
+    assert!(alice_c.list_webhooks(&view.community.id).await.is_err());
+    let exec = format!(
+        "{}/.p2/harmony-chat/v0/webhooks/{}/{}",
+        urls["b.test"], hook.webhook.id, hook.token
+    );
+    post_webhook(
+        &reqwest::Client::new(),
+        &exec,
+        &WebhookPost {
+            content: "from CI".into(),
+            ..WebhookPost::default()
+        },
+    )
+    .await
+    .unwrap();
+    let got = expect_event(&mut alice_ev, |e| match e {
+        Event::MessageCreated(m) => match &m.content {
+            MessageContent::Ready(b) if b.webhook.is_some() => Some((b.text.clone(), m.clone())),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.0, "from CI");
+    // And in the history she reads from the host.
+    let page = alice_c
+        .list_messages(&general, &harmony_client::chat::MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().any(|m| m.text() == Some("from CI")));
     alice_c.close();
     bob_c.close();
 }

@@ -1110,6 +1110,10 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Builds a [`Message`] from a stored envelope with `latest_edit` and `reactions`.
     pub(crate) async fn message_from(&self, raw: &Value) -> ChatResult<Message> {
+        if raw["kind"] == "webhook" {
+            return super::message::webhook_message(raw)
+                .ok_or_else(|| ChatError::protocol("malformed webhook message"));
+        }
         let env: Envelope = parse(raw, "envelope")?;
         let decrypted = self.decrypt(&env).await;
         let mut content = content_from(&decrypted);

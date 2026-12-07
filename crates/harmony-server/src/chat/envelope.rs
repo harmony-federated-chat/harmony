@@ -239,7 +239,7 @@ pub async fn verify_outer(
 /// `chat_messages` columns as [`MessageRow`] reads them.
 pub const MESSAGE_COLS: &str = "id, channel_id, kind, target_id, author, session_id, cert_serial, \
     group_id, epoch, nonce, ciphertext, client_ref, client_ts, attachment_ids, mention_hints, \
-    reaction_tag, signature, created_at, verification, thread_id";
+    reaction_tag, signature, created_at, verification, thread_id, webhook_id, webhook";
 
 /// A stored envelope.
 #[derive(Clone, Debug, FromRow)]
@@ -267,12 +267,30 @@ pub struct MessageRow {
     pub verification: String,
     /// The thread the message is in (spec §2.18.2), set by the host.
     pub thread_id: Option<String>,
+    /// The webhook that posted the message (spec §2.20.2); the envelope columns are then empty.
+    pub webhook_id: Option<String>,
+    /// `{ name, avatar_url, content }` of a webhook message: plaintext to the host.
+    pub webhook: Option<Json<Value>>,
 }
 
 impl MessageRow {
     /// The envelope of spec §2.9.1.
     #[must_use]
     pub fn json(&self) -> Value {
+        if let (Some(id), Some(webhook)) = (&self.webhook_id, &self.webhook) {
+            // Spec §2.20.2: a distinct, unencrypted kind.
+            let mut hook = webhook.0.clone();
+            hook["id"] = json!(id);
+            return json!({
+                "id": self.id, "channel_id": self.channel_id, "kind": "webhook",
+                "target_id": null, "author": self.author, "session_id": "", "cert_serial": "0",
+                "group_id": "", "epoch": 0, "nonce": "", "ciphertext": "",
+                "client_ref": self.client_ref, "client_ts": self.client_ts, "attachment_ids": [],
+                "mention_hints": null, "reaction_tag": null, "signature": "",
+                "created_at": self.created_at, "verification": self.verification,
+                "thread_id": self.thread_id, "webhook": hook,
+            });
+        }
         json!({
             "id": self.id, "channel_id": self.channel_id, "kind": self.kind,
             "target_id": self.target_id, "author": self.author, "session_id": self.session_id,

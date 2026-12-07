@@ -29,7 +29,8 @@ use axum::{
 };
 use fed_support::{Actor, Mesh, Node};
 use harmony_client::chat::{
-    ChatClient, ChatClientConfig, ChatEvents, Event, NewInvite, StaticTokenSource,
+    BotCommand, BotCommands, ChatClient, ChatClientConfig, ChatEvents, CommandOption, CommandUse,
+    Event, MessageContent, NewInvite, OptionKind, StaticTokenSource, WebhookPost, post_webhook,
 };
 use harmony_client::login::{
     DeviceApprover, DeviceLogin, DevicePoll, Hsat, SessionsClient, StepUpPrompt, bot_login, enroll,
@@ -241,6 +242,293 @@ async fn a_bot_joins_a_community_and_exchanges_decrypted_messages_with_a_person(
     expect_text(&mut alice_ev, "hello person").await;
     alice_c.close();
     bot_c.close();
+}
+
+// ---------------------------------------------------------------- integrations
+
+/// Alice (owner) and a bot in one community on `a.test`.
+struct Room {
+    alice: harmony_client::chat::ChatClient<MemoryStore>,
+    alice_ev: ChatEvents,
+    bot: harmony_client::chat::ChatClient<MemoryStore>,
+    bot_ev: ChatEvents,
+    alice_fid: String,
+    bot_fid: String,
+    community: String,
+    general: String,
+    url: String,
+}
+
+async fn room(node: &Node, url: &str) -> Room {
+    let urls = HashMap::from([("a.test".to_owned(), url.to_owned())]);
+    let http = harmony_client::tls::http_client().unwrap();
+    let alice: Actor = node.actor(&format!("alice{}", unique())).await;
+    register_chat(&alice.fid.to_string(), url, node).await;
+    let username = format!("robot{}", unique());
+    let secret = harmony_core::device_auth::generate_bot_key(&mut rand::rngs::OsRng);
+    BotRepo::new(node.pool.clone())
+        .create(
+            uuid::Uuid::new_v4(),
+            &alice.fid.to_string(),
+            &username,
+            "Robot",
+            &NewKey {
+                id: uuid::Uuid::new_v4(),
+                name: "default",
+                hash: &hash_secret(&secret),
+                hint: "test",
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = bot_login(&http, url, &secret, Some("test bot"))
+        .await
+        .unwrap();
+    let bot_fid = format!("{username}@a.test");
+    let enrolled = enroll(&http, url, &outcome.hsat, &bot_fid).await.unwrap();
+    register_chat(&bot_fid, url, node).await;
+    let directory = Directory::default();
+    directory.serve_approvals("a.test", url);
+    for (fid, session, cert) in [
+        (
+            alice.fid.to_string(),
+            alice.session_id.to_string(),
+            alice.cert.clone(),
+        ),
+        (
+            bot_fid.clone(),
+            enrolled.session_id.to_string(),
+            enrolled.cert.clone(),
+        ),
+    ] {
+        directory.0.write().unwrap().insert(
+            (fid, session),
+            SessionCerts {
+                home_server: node.identity.cert(),
+                certs: vec![cert],
+                revoked_at: None,
+            },
+        );
+    }
+    let start = |source: StaticTokenSource| {
+        let (urls, directory) = (urls.clone(), directory.clone());
+        async move {
+            let mut config = ChatClientConfig::new(&urls["a.test"]).unwrap();
+            "a.test".clone_into(&mut config.host);
+            config.server_urls = urls;
+            ChatClient::start(
+                config,
+                Arc::new(source),
+                MemoryStore::new(),
+                Arc::new(directory),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let (alice_c, alice_ev) = start(StaticTokenSource::new(
+        alice.hsat.clone(),
+        alice.key.clone(),
+        alice.cert.clone(),
+    ))
+    .await;
+    let (bot_c, bot_ev) = start(StaticTokenSource::new(
+        outcome.hsat.expose().to_owned(),
+        enrolled.key.clone(),
+        enrolled.cert.clone(),
+    ))
+    .await;
+    let view = alice_c.create_community("Integrations").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = alice_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    bot_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    Room {
+        alice: alice_c,
+        alice_ev,
+        bot: bot_c,
+        bot_ev,
+        alice_fid: alice.fid.to_string(),
+        bot_fid,
+        community: view.community.id.clone(),
+        general,
+        url: url.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_posts_a_labelled_plaintext_message_to_members() {
+    harmony_server::tls::install_crypto_provider();
+    let mesh = Arc::new(Mesh::default());
+    let Some(node) = Node::new("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let url = serve(&node).await;
+    let mut r = room(&node, &url).await;
+
+    let created = r
+        .alice
+        .create_webhook(&r.community, &r.general, "CI", None)
+        .await
+        .unwrap();
+    assert!(created.url.contains(&created.token));
+    let listed = r.alice.list_webhooks(&r.community).await.unwrap();
+    assert_eq!(listed, vec![created.webhook.clone()]);
+
+    // The poster is a plain HTTP client; members get a labelled plaintext message.
+    let http = reqwest::Client::new();
+    let post = WebhookPost {
+        content: "Build **passed**".into(),
+        username: Some("Deploy".into()),
+        ..WebhookPost::default()
+    };
+    // The test server answers on its own address, not the public URL the config names.
+    let exec = format!(
+        "{}/.p2/harmony-chat/v0/webhooks/{}/{}",
+        r.url, created.webhook.id, created.token
+    );
+    post_webhook(&http, &exec, &post).await.unwrap();
+    for ev in [&mut r.alice_ev, &mut r.bot_ev] {
+        let m = tokio::time::timeout(WAIT, async {
+            while let Some(e) = ev.next_event().await {
+                if let Event::MessageCreated(m) = e
+                    && let MessageContent::Ready(b) = &m.content
+                    && b.webhook.is_some()
+                {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .await
+        .unwrap()
+        .expect("a webhook message");
+        let MessageContent::Ready(body) = &m.content else {
+            unreachable!()
+        };
+        assert_eq!(body.text, "Build **passed**");
+        let source = body.webhook.as_ref().unwrap();
+        assert_eq!(source.name, "Deploy");
+        assert_eq!(source.id, created.webhook.id);
+    }
+
+    // It is in the history too.
+    let page = r
+        .bot
+        .list_messages(&r.general, &harmony_client::chat::MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(
+        page.items
+            .iter()
+            .any(|m| m.text() == Some("Build **passed**"))
+    );
+
+    // Deleting stops the token at once.
+    r.alice
+        .delete_webhook(&r.community, &created.webhook.id)
+        .await
+        .unwrap();
+    let err = post_webhook(&http, &exec, &post).await.unwrap_err();
+    assert!(matches!(
+        err.code(),
+        Some(harmony_client::chat::ChatErrorCode::NotFound)
+    ));
+    r.alice.close();
+    r.bot.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_registers_a_command_and_receives_its_invocation_decrypted() {
+    harmony_server::tls::install_crypto_provider();
+    let mesh = Arc::new(Mesh::default());
+    let Some(node) = Node::new("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let url = serve(&node).await;
+    let mut r = room(&node, &url).await;
+
+    let roll = BotCommand {
+        name: "roll".into(),
+        description: "Roll dice".into(),
+        options: vec![CommandOption {
+            name: "sides".into(),
+            description: "Sides".into(),
+            kind: OptionKind::Number,
+            required: false,
+        }],
+    };
+    // A person cannot register commands.
+    assert!(
+        r.alice
+            .register_commands(&r.community, std::slice::from_ref(&roll))
+            .await
+            .is_err()
+    );
+    r.bot
+        .register_commands(&r.community, std::slice::from_ref(&roll))
+        .await
+        .unwrap();
+    let listed = r.alice.list_commands(&r.community).await.unwrap();
+    assert_eq!(
+        listed,
+        vec![BotCommands {
+            bot: r.bot_fid.clone(),
+            commands: vec![roll]
+        }]
+    );
+
+    // Alice invokes it: an encrypted message the bot decrypts.
+    let mut options = serde_json::Map::new();
+    options.insert("sides".into(), json!(20));
+    r.alice
+        .send_command(
+            &r.general,
+            CommandUse {
+                bot: r.bot_fid.clone(),
+                name: "roll".into(),
+                options,
+            },
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(WAIT, async {
+        while let Some(e) = r.bot_ev.next_event().await {
+            if let Event::MessageCreated(m) | Event::MessageDecrypted(m) = e
+                && let MessageContent::Ready(b) = &m.content
+                && let Some(c) = &b.command
+            {
+                return Some((m.author.clone(), b.text.clone(), c.clone()));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("the command");
+    assert_eq!(got.0, r.alice_fid);
+    assert_eq!(got.1, "/roll sides:20");
+    assert_eq!(
+        (got.2.bot.as_str(), got.2.name.as_str()),
+        (r.bot_fid.as_str(), "roll")
+    );
+    assert_eq!(got.2.options["sides"], 20);
+    // The bot answers as a normal message.
+    r.bot.send_text(&r.general, "You rolled 7").await.unwrap();
+    expect_text(&mut r.alice_ev, "You rolled 7").await;
+    r.alice.close();
+    r.bot.close();
 }
 
 // ---------------------------------------------------------------- device flow
