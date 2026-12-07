@@ -125,6 +125,7 @@ impl ChatHandle {
         mls::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
         super::audit::sweep(&self.state).await?;
+        self.state.sweep_status().await?;
         Ok(())
     }
 
@@ -211,6 +212,7 @@ impl ChatHandle {
                 dms.push(channel.json(state.host(), Some(&recipients)));
             }
         }
+        state.decorate_presences(&mut presences).await?;
         let policy = state.creation_policy().await?;
         let can_create = super::creation::permits(&policy, state.admins(), caller).await;
         let mut ready = json!({

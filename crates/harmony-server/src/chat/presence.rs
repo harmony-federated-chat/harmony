@@ -184,17 +184,27 @@ impl ChatState {
         if access::member_count(self.pool(), community_id).await? > 1000 {
             return Ok(());
         }
+        let mut entries = Vec::new();
         for member in access::member_fids(self.pool(), community_id).await? {
             let status = self.presence().effective(&member);
             if member != fid && status != "offline" {
-                let data = json!({ "fid": member, "status": status });
-                self.publish_session(fid, session, "presence.update", data)
-                    .await;
+                entries.push(json!({ "fid": member, "status": status }));
             }
         }
         let status = self.presence().effective(fid);
         if status != "offline" {
-            let data = json!({ "fid": fid, "status": status });
+            entries.push(json!({ "fid": fid, "status": status }));
+        }
+        self.decorate_presences(&mut entries).await?;
+        let own = entries
+            .iter()
+            .position(|e| e["fid"] == fid)
+            .map(|i| entries.remove(i));
+        for data in entries {
+            self.publish_session(fid, session, "presence.update", data)
+                .await;
+        }
+        if let Some(data) = own {
             self.publish_session(fid, session, "presence.update", data.clone())
                 .await;
             for (f, s) in self.presence().focused_on(community_id) {
@@ -220,8 +230,10 @@ impl ChatState {
     }
 
     /// Spec §6.3.4: `presence.update` goes to devices that share a focused community or a DM.
-    async fn broadcast_presence(&self, fid: &str) -> ChatResult<()> {
-        let data = json!({ "fid": fid, "status": self.presence().effective(fid) });
+    pub(crate) async fn broadcast_presence(&self, fid: &str) -> ChatResult<()> {
+        let mut entry = [json!({ "fid": fid, "status": self.presence().effective(fid) })];
+        self.decorate_presences(&mut entry).await?;
+        let [data] = entry;
         let communities: Vec<String> =
             sqlx::query_scalar("SELECT community_id FROM chat_members WHERE fid = $1")
                 .bind(fid)
