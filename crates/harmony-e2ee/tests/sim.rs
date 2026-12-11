@@ -713,6 +713,59 @@ fn a_welcome_with_a_revoked_member_still_joins() {
     assert_eq!(ready_texts(&w.texts(&c, GENERAL)), ["after the removal"]);
 }
 
+/// Answers "pending" for every certificate and approval, as a resolver that fetches over the
+/// network does at first.
+struct PendingResolver;
+
+impl harmony_e2ee::CertResolver for PendingResolver {
+    fn session_certs(
+        &self,
+        _fid: &harmony_core::fid::Fid,
+        _session_id: &harmony_core::session_id::SessionId,
+    ) -> harmony_e2ee::Lookup<harmony_e2ee::SessionCerts> {
+        harmony_e2ee::Lookup::Pending
+    }
+
+    fn approvals(
+        &self,
+        _fid: &harmony_core::fid::Fid,
+        _session_id: &harmony_core::session_id::SessionId,
+    ) -> harmony_e2ee::Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        harmony_e2ee::Lookup::Pending
+    }
+}
+
+/// A welcome whose members' certificates are still being fetched can be processed again once
+/// they are there: the first try must not use up the key package it was made for.
+#[test]
+fn a_welcome_can_be_retried_after_certificates_were_pending() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let b = w.add_device("bob@b.example", "b1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+    let Some(Ev::Welcome(item)) = w.dev(&b).inbox.pop_front() else {
+        panic!("no welcome for the new member")
+    };
+    let group = w.host.group(&gid).group.clone();
+    let pending = w
+        .engine(&b)
+        .process_welcome(HOST, &item, &group, &PendingResolver);
+    assert!(
+        matches!(pending, Err(harmony_e2ee::E2eeError::CertPending)),
+        "{pending:?}"
+    );
+    let resolver = w.resolver.clone();
+    let joined = w
+        .engine(&b)
+        .process_welcome(HOST, &item, &group, &resolver)
+        .expect("the retry joins");
+    assert!(!joined.already_member);
+    w.send(&a, GENERAL, "after the retry");
+    assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["after the retry"]);
+}
+
 #[test]
 fn commit_conflict_is_resolved() {
     let mut w = World::new();

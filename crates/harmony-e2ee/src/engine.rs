@@ -12,13 +12,14 @@ use harmony_core::keys::{Ed25519Key, SigningKey, VerifyingKey};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     Capabilities, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions, GroupId,
-    KeyPackage, KeyPackageIn, LeafNode, LeafNodeIndex, LeafNodeParameters, Lifetime, MlsGroup,
-    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    OpenMlsRand, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, ProposalType,
-    ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender,
-    SenderRatchetConfiguration, StagedWelcome,
+    KeyPackage, KeyPackageBundle, KeyPackageIn, KeyPackageRef, LeafNode, LeafNodeIndex,
+    LeafNodeParameters, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsRand, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
+    ProcessedMessageContent, ProposalType, ProtocolMessage, ProtocolVersion,
+    RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedWelcome, Welcome,
 };
 use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::storage::StorageProvider as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -1226,6 +1227,48 @@ impl<S: Storage> E2eeEngine<S> {
         if welcome.ciphersuite() != CIPHERSUITE {
             return Err(E2eeError::Profile("wrong ciphersuite".into()));
         }
+        // Staging the welcome deletes the key package it was made for. Keep a copy, so that a
+        // welcome that fails afterwards (a member's certificate is still being fetched) can be
+        // processed again.
+        let kept = self.welcome_key_packages(&welcome)?;
+        let joined = self.join_welcome(host, item, group, resolver, welcome);
+        if joined.is_err() {
+            let mls = self.storage.mls();
+            for (hash_ref, bundle) in &kept {
+                mls.write_key_package(hash_ref, bundle)
+                    .map_err(E2eeError::mls)?;
+            }
+        }
+        joined
+    }
+
+    /// The key packages of this device that `welcome` was made for.
+    fn welcome_key_packages(
+        &self,
+        welcome: &Welcome,
+    ) -> Result<Vec<(KeyPackageRef, KeyPackageBundle)>, E2eeError> {
+        let mls = self.storage.mls();
+        let mut kept = Vec::new();
+        for secrets in welcome.secrets() {
+            let hash_ref = secrets.new_member();
+            if let Some(bundle) = mls
+                .key_package::<_, KeyPackageBundle>(&hash_ref)
+                .map_err(E2eeError::mls)?
+            {
+                kept.push((hash_ref, bundle));
+            }
+        }
+        Ok(kept)
+    }
+
+    fn join_welcome(
+        &mut self,
+        host: &str,
+        item: &WelcomeItem,
+        group: &Group,
+        resolver: &dyn CertResolver,
+        welcome: Welcome,
+    ) -> Result<Joined, E2eeError> {
         let provider = self.provider();
         let staged = StagedWelcome::new_from_welcome(&provider, &join_config(), welcome, None)
             .map_err(E2eeError::mls)?;
