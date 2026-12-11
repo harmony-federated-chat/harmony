@@ -3,33 +3,49 @@
 //
 // The WebAssembly client against a live server; run by scripts/wasm-smoke.sh, which provides:
 //   HARMONY_SERVER   the home server's URL
-//   IDP_COOKIE_JAR   a curl cookie jar with a signed-in Pocket ID session
+//   IDP_COOKIE_JAR   a curl cookie jar with a signed-in Pocket ID session of the user "wasm"
+//   BOB_COOKIE_JAR   the same for the user "bob"
 //   WASM_PKG         the `wasm-bindgen --target nodejs` output of harmony-wasm
-// Node's fetch stands in for the browser following the authorize redirects.
+// Node's fetch stands in for the browser following the authorize redirects, and fake-indexeddb
+// for the browser's IndexedDB (Node has WebCrypto, but no IndexedDB).
 
+import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Login, WebKeyStore, Gateway } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+const { Login, WebKeyStore, Gateway, ChatClient } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
 const server = process.env.HARMONY_SERVER;
 
 const step = (what) => console.log(`ok: ${what}`);
 const timeout = setTimeout(() => {
   console.error("wasm smoke: timed out");
   process.exit(1);
-}, 60_000);
+}, 240_000);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Polls `test` until it returns something truthy.
+async function until(what, test, ms = 60_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const found = await test();
+    if (found) return found;
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await sleep(200);
+  }
+}
 
 // The cookies of a curl (Netscape format) jar, as a Cookie header.
-const cookies = readFileSync(process.env.IDP_COOKIE_JAR, "utf8")
-  .split("\n")
-  .map((line) => line.replace(/^#HttpOnly_/, ""))
-  .filter((line) => line && !line.startsWith("#"))
-  .map((line) => line.split("\t"))
-  .filter((fields) => fields.length >= 7)
-  .map((fields) => `${fields[5]}=${fields[6]}`)
-  .join("; ");
+const jarCookies = (path) =>
+  readFileSync(path, "utf8")
+    .split("\n")
+    .map((line) => line.replace(/^#HttpOnly_/, ""))
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.split("\t"))
+    .filter((fields) => fields.length >= 7)
+    .map((fields) => `${fields[5]}=${fields[6]}`)
+    .join("; ");
 
 // Where a redirect response sends the browser.
 async function redirectOf(url, headers = {}) {
@@ -39,72 +55,188 @@ async function redirectOf(url, headers = {}) {
   return new URL(location, url).href;
 }
 
-// Sign-in: start, keep it across the "page change", follow the redirects, finish.
-const redirectUri = `${server}/auth/callback`;
-const started = Login.start(server, redirectUri, "wasm smoke");
-const login = Login.restore(started.save());
-const atIdp = await redirectOf(started.authorizeUrl);
-const backAtServer = await redirectOf(atIdp, { cookie: cookies });
-const callback = await redirectOf(backAtServer);
-assert.ok(callback.startsWith(`${redirectUri}?`), `callback: ${callback}`);
-const signedIn = await login.finish(callback);
-assert.ok(signedIn.hsat.length > 0);
-assert.match(signedIn.fid ?? "", /^wasm@/);
-assert.equal(signedIn.record.initialIdCertIssued ?? signedIn.record.initial_id_cert_issued, false);
-step(`signed in as ${signedIn.fid}`);
+// Sign-in (start, keep it across the "page change", follow the redirects, finish) and enrolment.
+async function signIn(cookies, hint) {
+  const redirectUri = `${server}/auth/callback`;
+  const started = Login.start(server, redirectUri, hint);
+  const login = Login.restore(started.save());
+  const atIdp = await redirectOf(started.authorizeUrl);
+  const backAtServer = await redirectOf(atIdp, { cookie: cookies });
+  const callback = await redirectOf(backAtServer);
+  assert.ok(callback.startsWith(`${redirectUri}?`), `callback: ${callback}`);
+  const signedIn = await login.finish(callback);
+  assert.ok(signedIn.hsat.length > 0);
+  const session = await signedIn.enroll();
+  assert.equal(session.fid, signedIn.fid);
+  assert.match(session.certPem, /-----BEGIN CERTIFICATE-----/);
+  return session;
+}
 
-// Enrolment: a key and the first ID-Cert, kept in a Web Storage stand-in.
-const session = await signedIn.enroll();
-assert.equal(session.fid, signedIn.fid);
-assert.match(session.certPem, /-----BEGIN CERTIFICATE-----/);
-const items = new Map();
-const storage = {
-  getItem: (k) => (items.has(k) ? items.get(k) : null),
-  setItem: (k, v) => items.set(k, String(v)),
-  removeItem: (k) => items.delete(k),
-};
-const store = new WebKeyStore(storage);
-await store.save("default", session);
-assert.ok(items.has("harmony.session.default"));
-const loaded = await store.load("default");
-assert.equal(loaded.sessionId, session.sessionId);
-assert.equal(loaded.certPem, session.certPem);
-assert.equal(await store.load("other"), undefined);
-step(`enrolled session ${session.sessionId} with an ID-Cert, kept and loaded again`);
+// A chat client with the events it delivered.
+async function start(store, session) {
+  const events = [];
+  const chat = await ChatClient.start(store, session, (event) => events.push(event));
+  return { chat, events };
+}
 
-// Gateway: connect, subscribe, create a community over REST and wait for its event.
-const events = [];
-let wake = () => {};
-const gateway = Gateway.connect(loaded, (event) => {
-  events.push(event);
-  wake();
+const readable = (page, text) =>
+  page.items.find((m) => m.state === "ready" && m.body.text === text);
+const read = (client, channel, text) =>
+  until(`"${text}" readable`, async () => readable(await client.listMessages(channel), text));
+
+// Alice signs in; her session is kept in the encrypted store and loaded again.
+const alice = await signIn(jarCookies(process.env.IDP_COOKIE_JAR), "alice laptop");
+assert.match(alice.fid, /^wasm@/);
+const aliceStore = await WebKeyStore.open("alice-1");
+await aliceStore.save("default", alice);
+const loaded = await aliceStore.load("default");
+assert.equal(loaded.sessionId, alice.sessionId);
+assert.equal(loaded.certPem, alice.certPem);
+assert.equal(await aliceStore.load("other"), undefined);
+step(`${alice.fid} signed in, enrolled, kept and loaded session ${alice.sessionId}`);
+
+// The raw gateway still works for a session.
+const gatewayEvents = [];
+const gateway = Gateway.connect(loaded, (event) => gatewayEvents.push(event));
+await until("the gateway", () => gatewayEvents.find((e) => e.type === "connected"));
+gateway.close();
+await until("the gateway's end", () => gatewayEvents.find((e) => e.type === "closed"));
+step("the gateway connected and closed");
+
+// The chat clients: Alice's first device is the root of her approvals; Bob signs in too.
+const a1 = await start(aliceStore, loaded);
+assert.equal(await a1.chat.approvalStatus(), "approved");
+const bob = await signIn(jarCookies(process.env.BOB_COOKIE_JAR), "bob laptop");
+const bobStore = await WebKeyStore.open("bob");
+await bobStore.save("default", bob);
+const b = await start(bobStore, bob);
+assert.equal(await b.chat.approvalStatus(), "approved");
+step("Alice and Bob started chat clients");
+
+// Alice's second device signs in with a new-device link made on the first; it waits for
+// approval, compares codes with the first, and is approved through the link's secret.
+const linkResponse = await fetch(`${server}/.p2/harmony-admin/v0/me/login-link`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${alice.hsat}`, "content-type": "application/json" },
+  body: "{}",
 });
-async function until(what, test) {
-  for (;;) {
-    const found = events.find(test);
-    if (found) return found;
-    await new Promise((resolve) => (wake = resolve));
-    const closed = events.find((e) => e.type === "closed");
-    assert.ok(!closed || what === "closed", `gateway closed waiting for ${what}: ${JSON.stringify(closed)}`);
+assert.equal(linkResponse.status, 200, await linkResponse.clone().text());
+const link = await linkResponse.json();
+const secret = a1.chat.newDeviceLinkSecret();
+const redeemed = await fetch(`${new URL(link.url).origin}/api/one-time-access-token/${link.token}`, {
+  method: "POST",
+});
+assert.ok(redeemed.ok, `redeeming the link: ${redeemed.status}`);
+const linkCookies = redeemed.headers
+  .getSetCookie()
+  .map((c) => c.split(";")[0])
+  .join("; ");
+const alice2 = await signIn(linkCookies, "alice phone");
+assert.equal(alice2.fid, alice.fid);
+const alice2Store = await WebKeyStore.open("alice-2");
+await alice2Store.save("default", alice2);
+const a2 = await start(alice2Store, alice2);
+assert.equal(await a2.chat.approvalStatus(), "waiting");
+const waiting = await until("the waiting device", async () =>
+  (await a1.chat.devicesWaiting()).find((d) => d.session_id === alice2.sessionId),
+);
+assert.equal(waiting.sign_in_method, "new_device_link");
+// The new device offers itself (a commitment) right after it started.
+const code = await until("the comparison code", () =>
+  a1.chat.startVerification(alice2.sessionId).catch((e) => {
+    assert.match(String(e), /has not asked for approval yet/);
+    return undefined;
+  }),
+);
+assert.match(code, /^\d{6}$/);
+const shown = await until("the code on the new device", () =>
+  a2.events.find((e) => e.type === "verificationCode"),
+);
+assert.equal(shown.code, code);
+step(`both devices show the comparison code ${code}`);
+await a2.chat.requestApproval(secret);
+await until("the approval", () =>
+  a2.events.find((e) => e.type === "deviceApproved" && e.session_id === alice2.sessionId),
+);
+assert.equal(await a2.chat.approvalStatus(), "approved");
+step("the first device approved the second");
+
+// A community channel: Alice creates it, Bob joins with an invite, and both write.
+const view = await a1.chat.createCommunity("F1b smoke");
+const channel = view.channels.find((c) => c.kind === "text") ?? view.channels[0];
+const invite = await a1.chat.createInvite(view.community.id);
+await b.chat.acceptInvite(invite.code);
+assert.ok((await b.chat.listCommunities()).some((c) => c.id === view.community.id));
+const sent = await a1.chat.sendText(channel.id, "hello channel");
+assert.equal(sent.state, "ready");
+await read(b.chat, channel.id, "hello channel");
+await read(a2.chat, channel.id, "hello channel");
+await b.chat.sendText(channel.id, "hi from bob");
+await read(a1.chat, channel.id, "hi from bob");
+step("messages in a community channel are sent and read decrypted on every device");
+
+// A DM, and its decrypted event on Bob's side.
+const dm = await a1.chat.createDm([bob.fid]);
+await a1.chat.sendText(dm.id, "hello dm");
+await read(b.chat, dm.id, "hello dm");
+assert.ok((await b.chat.listDms()).some((d) => d.id === dm.id));
+await until("the DM's decrypted event", () =>
+  b.events.find(
+    (e) =>
+      (e.type === "messageCreated" || e.type === "messageDecrypted") &&
+      e.message.state === "ready" &&
+      e.message.body.text === "hello dm",
+  ),
+);
+step("a DM is sent and read decrypted, and its event arrives decrypted");
+
+// Reload: a new client on the same store keeps the session and still decrypts.
+await b.chat.flush();
+b.chat.close();
+const bobStoreAgain = await WebKeyStore.open("bob");
+const bobAgain = await bobStoreAgain.load("default");
+assert.equal(bobAgain.sessionId, bob.sessionId);
+const b2 = await start(bobStoreAgain, bobAgain);
+await read(b2.chat, dm.id, "hello dm");
+await read(b2.chat, channel.id, "hello channel");
+await a1.chat.sendText(dm.id, "after the reload");
+await read(b2.chat, dm.id, "after the reload");
+step("a new client on the same store resumes the session and decrypts old and new messages");
+
+// What is stored: only sealed records, and a key script cannot read.
+await Promise.all([a1.chat.flush(), a2.chat.flush(), b2.chat.flush()]);
+function dump(name) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(name);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const tx = request.result.transaction(["records", "keys"]);
+      const keys = tx.objectStore("records").getAllKeys();
+      const values = tx.objectStore("records").getAll();
+      const local = tx.objectStore("keys").get("local");
+      tx.oncomplete = () => resolve({ keys: keys.result, values: values.result, local: local.result });
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+const secrets = [alice.hsat, alice2.hsat, bob.hsat, "PRIVATE KEY", "hello channel", "hello dm", "after the reload"];
+for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", bob]]) {
+  const { keys, values, local } = await dump(name);
+  assert.ok(keys.includes("session/default"), `${name}: ${keys}`);
+  assert.ok(keys.includes(`engine/${session.fid}/${session.sessionId}`), `${name}: ${keys}`);
+  assert.equal(local.constructor.name, "CryptoKey");
+  assert.equal(local.extractable, false);
+  for (const value of values) {
+    const record = JSON.parse(value);
+    assert.deepEqual(Object.keys(record).sort(), ["data", "v"]);
+    const decoded = Buffer.from(record.data, "base64url").toString("latin1");
+    for (const s of secrets) {
+      assert.ok(!value.includes(s) && !decoded.includes(s), `${name} stores "${s}" in the clear`);
+    }
   }
 }
-await until("connected", (e) => e.type === "connected");
-step("gateway connected");
-gateway.subscribe("harmony-chat");
-await until("the subscription", (e) => e.type === "event" && JSON.stringify(e.envelope).includes("harmony-chat"));
-const response = await fetch(`${server}/.p2/harmony-chat/v0/communities`, {
-  method: "POST",
-  headers: { authorization: `Bearer ${loaded.hsat}`, "content-type": "application/json" },
-  body: JSON.stringify({ name: "Wasm smoke" }),
-});
-assert.equal(response.status, 201, await response.text());
-const created = await until(
-  "community.create",
-  (e) => e.type === "event" && JSON.stringify(e.envelope).includes("community.create"),
-);
-assert.ok(JSON.stringify(created.envelope).includes("Wasm smoke"));
-step("the gateway delivered the community.create event");
-gateway.close();
-await until("closed", (e) => e.type === "closed");
-step("gateway closed");
+step("the stores hold only ciphertext and a non-extractable key");
+
+for (const client of [a1, a2, b2]) client.chat.close();
 clearTimeout(timeout);
+process.exit(0);

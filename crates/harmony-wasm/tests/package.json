@@ -1,0 +1,9 @@
+{
+  "name": "harmony-wasm-tests",
+  "private": true,
+  "description": "Node tests of the WebAssembly client; fake-indexeddb stands in for the browser's IndexedDB",
+  "license": "Apache-2.0 OR MIT",
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0"
+  }
+}

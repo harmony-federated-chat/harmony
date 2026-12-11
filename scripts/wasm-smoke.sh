@@ -6,7 +6,9 @@
 # stack up on spare ports, signs a Pocket ID user in the way a script can (one-time access token
 # instead of a passkey) and runs crates/harmony-wasm/tests/smoke.mjs under Node. That test signs in
 # through the authorize redirects, enrols the session (key and ID-Cert), keeps it in a Web
-# Storage, connects the gateway and waits for the event of a community it creates.
+# store, connects the gateway and waits for the event of a community it creates; then the chat
+# client: a second user, a second device approved by the first, encrypted messages in a channel
+# and a DM, a restart on the same store, and a look at the stored records (no plaintext secrets).
 #
 # WEB_DIR (default ../harmony-web) is the web client checkout the server image bundles.
 # SMOKE_KEEP=1 leaves the stack running for a look.
@@ -90,19 +92,25 @@ until compose logs harmony 2>&1 | grep -q "identity provider setup done"; do
 done
 echo "ok: the stack is up"
 
-# A Pocket ID user, synced to Harmony, with an identity provider session in a cookie jar: the
-# browser's state once the user has signed in at Pocket ID.
+# Pocket ID users, synced to Harmony, each with an identity provider session in a cookie jar:
+# the browser's state once the user has signed in at Pocket ID.
 provider=$(pid_api oidc/clients/harmony/scim-service-provider | json "d['id']")
-id=$(pid_post POST users '{"username":"wasm","email":"wasm@example.org","emailVerified":true,"firstName":"Wasm","lastName":"Test","displayName":"Wasm Test","isAdmin":false}' | json "d['id']")
-curl -fsS --max-time 60 -X POST -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null
-wait=$((SECONDS + 60))
-until compose exec -T postgres psql -U harmony -d harmony -tA -c "SELECT count(*) FROM actors WHERE external_id = '$id' AND active" | grep -q '^1$'; do
-    [ "$SECONDS" -ge "$wait" ] && { echo "no actor for the test user" >&2; exit 1; }; sleep 2
-done
-otp=$(pid_post POST "users/$id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
-curl -fsS --max-time 10 -c "$work/idp.cookies" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
-echo "ok: the user has an identity provider session"
+user() { # name, cookie jar
+    local id otp wait
+    id=$(pid_post POST users "{\"username\":\"$1\",\"email\":\"$1@example.org\",\"emailVerified\":true,\"firstName\":\"$1\",\"lastName\":\"Test\",\"displayName\":\"$1 Test\",\"isAdmin\":false}" | json "d['id']")
+    curl -fsS --max-time 60 -X POST -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null
+    wait=$((SECONDS + 60))
+    until compose exec -T postgres psql -U harmony -d harmony -tA -c "SELECT count(*) FROM actors WHERE external_id = '$id' AND active" | grep -q '^1$'; do
+        [ "$SECONDS" -ge "$wait" ] && { echo "no actor for $1" >&2; exit 1; }; sleep 2
+    done
+    otp=$(pid_post POST "users/$id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
+    curl -fsS --max-time 10 -c "$2" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
+}
+user wasm "$work/idp.cookies"
+user bob "$work/bob.cookies"
+echo "ok: the users have identity provider sessions"
 
-in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e WASM_PKG=$pkg \
-    "$IMAGE" node crates/harmony-wasm/tests/smoke.mjs
+in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e BOB_COOKIE_JAR=/work/bob.cookies \
+    -e WASM_PKG=$pkg "$IMAGE" sh -ec "cd crates/harmony-wasm/tests && npm ci --no-audit --no-fund --silent
+    node smoke.mjs"
 echo "wasm smoke test passed"

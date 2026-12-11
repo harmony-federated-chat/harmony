@@ -12,6 +12,8 @@ path = [
     ".env.example",
     "scripts/**",
     "crates/harmony-core/tests/fixtures/**",
+    "crates/harmony-wasm/tests/package.json",
+    "crates/harmony-wasm/tests/package-lock.json",
     "interop/polyproto-rs/Cargo.lock",
     "interop/polyproto-rs/README.md",
 ]
