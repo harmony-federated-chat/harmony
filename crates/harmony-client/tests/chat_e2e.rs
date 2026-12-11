@@ -1380,7 +1380,7 @@ async fn a_passkey_approves_a_new_device_that_reads_the_old_history() {
     assert!(one.c().vault_upload().await.unwrap() >= 1);
     one.stop();
 
-    let mut two = w.unapproved_device(&fid).await;
+    let two = w.unapproved_device(&fid).await;
     let status = two.c().vault_status().await.unwrap();
     assert!(status.exists && status.has_passkey && !status.this_device_holds_key);
     for (credential, output) in [(&b"cred-1"[..], [0x43u8; 32]), (b"cred-2", prf)] {
