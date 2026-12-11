@@ -157,7 +157,9 @@ mod js {
         if super::set_level(level) {
             Ok(())
         } else {
-            Err(wasm_bindgen::JsError::new(&format!("unknown log level {level:?}")))
+            Err(wasm_bindgen::JsError::new(&format!(
+                "unknown log level {level:?}"
+            )))
         }
     }
 }
@@ -168,7 +170,7 @@ mod tests {
 
     use tracing::Level;
 
-    use super::{set_level, ConsoleSubscriber};
+    use super::{ConsoleSubscriber, set_level};
 
     static LINES: Mutex<Vec<(Level, String)>> = Mutex::new(Vec::new());
 

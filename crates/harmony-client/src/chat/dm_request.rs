@@ -30,7 +30,7 @@ use super::model::Channel;
 const CERT_TRIES: u32 = 25;
 
 /// The first message of a request, as read from its sealed copy (spec §4.3.8).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestMessage {
     /// The text. Plain; show it as unverified text, load nothing from it.
     pub text: String,
@@ -42,7 +42,7 @@ pub struct RequestMessage {
 }
 
 /// A message request in the inbox (spec §3.3.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DmRequest {
     /// The inbox item's ID.
     pub id: String,

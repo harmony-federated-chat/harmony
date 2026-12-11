@@ -15,7 +15,9 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Login, WebKeyStore, Gateway, ChatClient } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+const { Login, WebKeyStore, Gateway, ChatClient, setLogLevel } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+// The library writes warnings (failed background work) to the console; SMOKE_LOG=debug shows more.
+setLogLevel(process.env.SMOKE_LOG ?? "warn");
 const server = process.env.HARMONY_SERVER;
 
 const step = (what) => console.log(`ok: ${what}`);
@@ -163,12 +165,16 @@ step("the first device approved the second");
 
 // A community channel: Alice creates it, Bob joins with an invite, and both write.
 const view = await a1.chat.createCommunity("F1b smoke");
-const channel = view.channels.find((c) => c.kind === "text") ?? view.channels[0];
+const channel = view.channels.find((c) => c.type === "text");
+assert.ok(channel, `no text channel in ${JSON.stringify(view.channels)}`);
 const invite = await a1.chat.createInvite(view.community.id);
 await b.chat.acceptInvite(invite.code);
 assert.ok((await b.chat.listCommunities()).some((c) => c.id === view.community.id));
 const sent = await a1.chat.sendText(channel.id, "hello channel");
-assert.equal(sent.state, "ready");
+// The sender's own copy is readable at once, or once the device's certificates are fetched
+// (`pending: "verify"`: the browser's resolver fetches in the background).
+assert.ok(sent.state === "ready" || sent.pending === "verify", JSON.stringify(sent));
+await read(a1.chat, channel.id, "hello channel");
 await read(b.chat, channel.id, "hello channel");
 await read(a2.chat, channel.id, "hello channel");
 await b.chat.sendText(channel.id, "hi from bob");
@@ -176,10 +182,17 @@ await read(a1.chat, channel.id, "hi from bob");
 step("messages in a community channel are sent and read decrypted on every device");
 
 // A DM, and its decrypted event on Bob's side.
+// Bob gets a message request first (spec §3.3.1) and joins the DM when he accepts it.
 const dm = await a1.chat.createDm([bob.fid]);
+const request = await until("the DM request", () =>
+  b.events.find((e) => e.type === "dmRequest" && e.request.channel_id === dm.id)?.request,
+);
+assert.equal(request.from, alice.fid);
+assert.ok((await b.chat.listDmRequests()).some((r) => r.id === request.id));
+assert.equal((await b.chat.acceptDmRequest(request.id)).id, dm.id);
+assert.ok((await b.chat.listDms()).some((d) => d.id === dm.id));
 await a1.chat.sendText(dm.id, "hello dm");
 await read(b.chat, dm.id, "hello dm");
-assert.ok((await b.chat.listDms()).some((d) => d.id === dm.id));
 await until("the DM's decrypted event", () =>
   b.events.find(
     (e) =>
@@ -188,7 +201,7 @@ await until("the DM's decrypted event", () =>
       e.message.body.text === "hello dm",
   ),
 );
-step("a DM is sent and read decrypted, and its event arrives decrypted");
+step("a DM request is accepted, and a DM is sent and read decrypted, its event too");
 
 // Reload: a new client on the same store keeps the session and still decrypts.
 await b.chat.flush();

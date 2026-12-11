@@ -19,7 +19,7 @@
 use harmony_client::gateway::{
     GatewayClient, GatewayClientConfig, WebSocketConnector, gateway_url,
 };
-use harmony_client::login::{Hsat, PendingLogin, enroll};
+use harmony_client::login::{Hsat, PendingLogin, StepUpRedirect, enroll};
 use harmony_core::auth::SessionRecord;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -123,6 +123,82 @@ impl Login {
             }
             .into())
         })
+    }
+}
+
+/// A started confirmation of a sensitive action (core §6.6), after a call rejected with
+/// `StepUpRequired`: open `authorizeUrl` (a popup keeps the page and its chat client), then
+/// `finish` with the URL it comes back to for the proof to call again with.
+#[wasm_bindgen]
+pub struct StepUp {
+    inner: StepUpRedirect,
+}
+
+#[wasm_bindgen]
+impl StepUp {
+    /// Starts the confirmation of the challenge `nonce` for `session`, returning to
+    /// `redirectUri` (the web client's `<server>/auth/callback`, as for `Login`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<StepUp>")]
+    pub fn start(
+        session: &Session,
+        nonce: String,
+        #[wasm_bindgen(js_name = redirectUri)] redirect_uri: String,
+    ) -> js_sys::Promise {
+        let stored = session.stored().clone();
+        future_to_promise(async move {
+            let hsat = Hsat::new(stored.hsat.clone());
+            StepUpRedirect::start(&http(), &stored.server_url, &hsat, &nonce, &redirect_uri)
+                .await
+                .map(|inner| Self { inner }.into())
+                .map_err(js_error)
+        })
+    }
+
+    /// The URL to send the browser to.
+    #[wasm_bindgen(getter, js_name = authorizeUrl)]
+    #[must_use]
+    pub fn authorize_url(&self) -> String {
+        self.inner.authorize_url().to_owned()
+    }
+
+    /// The confirmation as text, to keep in `sessionStorage` if the page may be left.
+    #[must_use]
+    pub fn save(&self) -> String {
+        self.inner.to_saved()
+    }
+
+    /// A confirmation kept with `save`.
+    ///
+    /// # Errors
+    ///
+    /// If `saved` is not a saved confirmation.
+    pub fn restore(saved: &str) -> Result<StepUp, JsValue> {
+        StepUpRedirect::from_saved(saved)
+            .map(|inner| Self { inner })
+            .map_err(js_error)
+    }
+
+    /// Whether the callback `query` (without `?`) belongs to this confirmation, so the
+    /// callback page can tell it from a sign-in.
+    #[wasm_bindgen(js_name = matchesState)]
+    #[must_use]
+    pub fn matches_state(&self, query: &str) -> bool {
+        self.inner.matches_state(query)
+    }
+
+    /// The proof from the URL the browser came back to, for the `proof` argument of the
+    /// sensitive call.
+    ///
+    /// # Errors
+    ///
+    /// If the URL is not this confirmation's callback, or the user cancelled.
+    pub fn finish(
+        &self,
+        #[wasm_bindgen(js_name = callbackUrl)] callback_url: &str,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .parse_callback_url(callback_url)
+            .map_err(js_error)
     }
 }
 

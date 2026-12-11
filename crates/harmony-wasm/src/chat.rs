@@ -12,14 +12,29 @@
 //! await chat.sendText(community.channels[0].id, "hello");
 //! const page = await chat.listMessages(community.channels[0].id);
 //! ```
+//!
+//! A sensitive action (core §6.6, e.g. `approveDevice` after comparing codes) the server wants
+//! confirmed rejects with an `Error` named `StepUpRequired` that carries the challenge's
+//! `nonce`. The app confirms with a [`crate::web::StepUp`] and calls again with its proof:
+//!
+//! ```js
+//! try {
+//!   await chat.approveDevice(sessionId);
+//! } catch (e) {
+//!   if (e.name !== "StepUpRequired") throw e;
+//!   const stepUp = await StepUp.start(session, e.nonce, `${origin}/auth/callback`);
+//!   // open stepUp.authorizeUrl in a popup; its callback page hands back its URL
+//!   await chat.approveDevice(sessionId, stepUp.finish(callbackUrl));
+//! }
+//! ```
 
 use std::sync::Arc;
 
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient as Client, ChatClientConfig, MessageQuery, NewInvite, StaticTokenSource,
+    ChatClient as Client, ChatClientConfig, ChatError, MessageQuery, NewInvite, StaticTokenSource,
 };
-use harmony_client::login::{Hsat, SessionsClient};
+use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -82,10 +97,25 @@ export interface SignIn {
   approved: boolean;
 }
 
+/** A message request (harmony-chat §3.3.1): a DM from someone new, joined only once accepted.
+ * `message` is the sealed first message, unverified text. */
+export interface DmRequest {
+  id: string;
+  from: string;
+  host: string;
+  channel_id: string;
+  channel_type: "dm" | "group_dm";
+  created_at: number;
+  ignored: boolean;
+  display_name: string | null;
+  avatar: string | null;
+  message: { text: string; sent_at: number; signature_checked: boolean } | null;
+}
+
 /** Communities, channels, invites and members are the objects of the harmony-chat API
  * (docs/spec/harmony-chat.md), passed through as the server sends them. */
 export type Community = Record<string, unknown> & { id: string; name: string };
-export type Channel = Record<string, unknown> & { id: string; kind: string };
+export type Channel = Record<string, unknown> & { id: string; type: string };
 export type CommunityView = Record<string, unknown> & {
   community: Community;
   channels: Channel[];
@@ -112,6 +142,7 @@ export type ChatEvent =
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
+  | { type: "dmRequest"; request: DmRequest }
   | { type: "verificationCode"; session_id: string; code: string }
   | { type: "other"; name: string };
 "#;
@@ -267,6 +298,18 @@ macro_rules! chat_methods {
     };
 }
 
+/// A chat error as a JavaScript `Error`. A sensitive action the user must confirm is named
+/// `StepUpRequired` and has the challenge's `nonce`, for `StepUp.start`.
+#[allow(clippy::needless_pass_by_value)] // for `map_err`
+fn chat_error(err: ChatError) -> JsValue {
+    let js = js_error(&err);
+    if let ChatError::StepUpRequired { nonce } = &err {
+        let _ = js_sys::Reflect::set(&js, &"name".into(), &"StepUpRequired".into());
+        let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
+    }
+    js
+}
+
 /// A JSON object argument (`MessageQuery`, `NewInvite`, ...) as its Rust type; `undefined` and
 /// `null` are the type's default.
 fn arg<T: serde::de::DeserializeOwned + Default>(value: &JsValue) -> Result<T, JsValue> {
@@ -290,64 +333,87 @@ fn page_json(page: &harmony_client::chat::MessagePage) -> JsValue {
 chat_methods! {
     /// The communities the account is a member of.
     "listCommunities" fn list_communities() -> "Promise<Community[]>" =
-        |c| json(&c.list_communities().await.map_err(js_error)?);
+        |c| json(&c.list_communities().await.map_err(chat_error)?);
 
     /// A community with its channels.
     "getCommunity" fn get_community(id: String) -> "Promise<CommunityView>" =
-        |c| json(&c.get_community(&id).await.map_err(js_error)?);
+        |c| json(&c.get_community(&id).await.map_err(chat_error)?);
 
     /// Creates a community on the home server, with its default channels.
     "createCommunity" fn create_community(name: String) -> "Promise<CommunityView>" =
-        |c| json(&c.create_community(&name).await.map_err(js_error)?);
+        |c| json(&c.create_community(&name).await.map_err(chat_error)?);
 
     /// Creates an invite to the community `community` (`NewInvite` fields, all optional).
     "createInvite" fn create_invite(community: String, invite: JsValue) -> "Promise<Invite>" =
-        |c| json(&c.create_invite(&community, &arg::<NewInvite>(&invite)?).await.map_err(js_error)?);
+        |c| json(&c.create_invite(&community, &arg::<NewInvite>(&invite)?).await.map_err(chat_error)?);
 
     /// Joins a community of the home server with an invite code.
     "acceptInvite" fn accept_invite(code: String) -> "Promise<Record<string, unknown>>" =
-        |c| json(&c.accept_invite(&code).await.map_err(js_error)?);
+        |c| json(&c.accept_invite(&code).await.map_err(chat_error)?);
 
     /// The account's DMs.
     "listDms" fn list_dms() -> "Promise<Channel[]>" =
-        |c| json(&c.list_dms(None).await.map_err(js_error)?);
+        |c| json(&c.list_dms(None).await.map_err(chat_error)?);
 
     /// Creates a DM with `recipients` (FIDs).
     "createDm" fn create_dm(recipients: Vec<String>) -> "Promise<Channel>" = |c| {
         let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
-        json(&c.create_dm(&recipients, None).await.map_err(js_error)?)
+        json(&c.create_dm(&recipients, None).await.map_err(chat_error)?)
     };
+
+    /// The message requests in the inbox (DMs from someone new).
+    "listDmRequests" fn list_dm_requests() -> "Promise<DmRequest[]>" =
+        |c| json(&c.list_dm_requests().await.map_err(chat_error)?);
+
+    /// Accepts the message request `request`: this account's devices join the DM.
+    "acceptDmRequest" fn accept_dm_request(request: String) -> "Promise<Channel>" =
+        |c| json(&c.accept_dm_request(&request).await.map_err(chat_error)?);
 
     /// Sends a text message (Markdown), encrypted, to the channel or DM `channel`.
     "sendText" fn send_text(channel: String, text: String) -> "Promise<ChatMessage>" =
-        |c| Ok(to_js(&message_json(&c.send_text(&channel, &text).await.map_err(js_error)?)));
+        |c| Ok(to_js(&message_json(&c.send_text(&channel, &text).await.map_err(chat_error)?)));
 
     /// Lists messages of the channel or DM `channel` (`query`: a `MessageQuery`), decrypted
     /// where possible.
     "listMessages" fn list_messages(channel: String, query: JsValue) -> "Promise<MessagePage>" = |c| {
         let query: MessageQuery = arg(&query)?;
-        Ok(page_json(&c.list_messages(&channel, &query).await.map_err(js_error)?))
+        Ok(page_json(&c.list_messages(&channel, &query).await.map_err(chat_error)?))
     };
 
     /// Where this device stands with device approval: `approved`, `waiting` (for another
     /// device) or `noRoot` (no approved device is left).
     "approvalStatus" fn approval_status() -> "Promise<\"approved\" | \"waiting\" | \"noRoot\">" =
-        |c| Ok(approval_name(c.approval_status().await.map_err(js_error)?).into());
+        |c| Ok(approval_name(c.approval_status().await.map_err(chat_error)?).into());
 
     /// The other devices of the account that wait for approval, newest first.
     "devicesWaiting" fn devices_waiting() -> "Promise<SignIn[]>" =
-        |c| json(&c.devices_waiting().await.map_err(js_error)?);
+        |c| json(&c.devices_waiting().await.map_err(chat_error)?);
 
     /// On an approved device: starts comparing codes with the waiting device `session` and
     /// returns the six digits once it answered. The waiting device shows the same code (a
     /// `verificationCode` event); the user approves only if they match.
     "startVerification" fn start_verification(session: String) -> "Promise<string>" =
-        |c| Ok(c.start_verification(&session).await.map_err(js_error)?.into());
+        |c| Ok(c.start_verification(&session).await.map_err(chat_error)?.into());
 
     /// On a waiting device: offers itself for approval again, with the secret of the
     /// new-device link it was given, if any.
     "requestApproval" fn request_approval(secret: Option<String>) -> "Promise<void>" = |c| {
-        c.request_approval(secret.as_deref()).await.map_err(js_error)?;
+        c.request_approval(secret.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// On an approved device: approves the waiting device `session` after the user saw the
+    /// codes of `startVerification` match. A sensitive action: without `proof` (from
+    /// `StepUp.finish`) it may reject with `StepUpRequired`.
+    "approveDevice" fn approve_device(session: String, proof: Option<String>) -> "Promise<void>" = |c| {
+        c.approve_device(&session, &StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// With no approved device and no recovery code left: makes this device the account's new
+    /// root; other devices are no longer approved. A sensitive action, as `approveDevice`.
+    "startFresh" fn start_fresh(proof: Option<String>) -> "Promise<void>" = |c| {
+        c.start_fresh(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
 }

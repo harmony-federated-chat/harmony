@@ -137,6 +137,7 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::VerificationCode { session_id, code } => {
             json!({"type": "verificationCode", "session_id": session_id, "code": code})
         }
+        Event::DmRequest(request) => json!({"type": "dmRequest", "request": to_value(request)}),
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }
@@ -203,6 +204,35 @@ mod tests {
                 until: 1,
             }),
             json!({"type": "other", "name": "typing"})
+        );
+    }
+
+    #[test]
+    fn a_dm_request_event_carries_the_request() {
+        let request = harmony_client::chat::DmRequest {
+            id: "r1".into(),
+            from: "alice@example.org".into(),
+            host: "example.org".into(),
+            channel_id: "d1".into(),
+            channel_type: "dm".into(),
+            created_at: 7,
+            ignored: false,
+            display_name: None,
+            avatar: None,
+            message: Some(harmony_client::chat::RequestMessage {
+                text: "hi".into(),
+                sent_at: 6,
+                signature_checked: true,
+            }),
+        };
+        assert_eq!(
+            chat_event_json(&Event::DmRequest(request)),
+            json!({"type": "dmRequest", "request": {
+                "id": "r1", "from": "alice@example.org", "host": "example.org",
+                "channel_id": "d1", "channel_type": "dm", "created_at": 7, "ignored": false,
+                "display_name": null, "avatar": null,
+                "message": {"text": "hi", "sent_at": 6, "signature_checked": true},
+            }})
         );
     }
 }

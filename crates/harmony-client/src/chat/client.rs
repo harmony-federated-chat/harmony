@@ -151,7 +151,8 @@ fn json_of<T: Serialize>(v: &T) -> ChatResult<Value> {
 
 impl<S: ClientStorage> ChatClient<S> {
     /// Starts a client: loads or creates the device's encryption state in `storage`, connects
-    /// the gateway and subscribes to the chat service. Must run inside a Tokio runtime.
+    /// the gateway and subscribes to the chat service. Natively it must run inside a Tokio
+    /// runtime; on wasm32 it runs on the browser's event loop (`wasm_bindgen_futures`).
     ///
     /// `resolver` answers the engine's questions about other sessions' certificates
     /// (core §9.6); it should return `Lookup::Pending` while it fetches.

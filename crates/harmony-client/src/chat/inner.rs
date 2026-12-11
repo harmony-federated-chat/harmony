@@ -421,6 +421,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
+        tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
         match name {
             "ready" => {
                 let done = self.on_ready(data).await;

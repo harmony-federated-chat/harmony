@@ -11,7 +11,7 @@
 # and a DM, a restart on the same store, and a look at the stored records (no plaintext secrets).
 #
 # WEB_DIR (default ../harmony-web) is the web client checkout the server image bundles.
-# SMOKE_KEEP=1 leaves the stack running for a look.
+# SMOKE_KEEP=1 leaves the stack running for a look; SMOKE_LOG=debug makes the client say more.
 
 set -euo pipefail
 
@@ -111,6 +111,6 @@ user bob "$work/bob.cookies"
 echo "ok: the users have identity provider sessions"
 
 in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e BOB_COOKIE_JAR=/work/bob.cookies \
-    -e WASM_PKG=$pkg "$IMAGE" sh -ec "cd crates/harmony-wasm/tests && npm ci --no-audit --no-fund --silent
+    -e WASM_PKG=$pkg -e SMOKE_LOG="${SMOKE_LOG:-warn}" "$IMAGE" sh -ec "cd crates/harmony-wasm/tests && npm ci --no-audit --no-fund --silent
     node smoke.mjs"
 echo "wasm smoke test passed"
