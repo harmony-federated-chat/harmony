@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! The JavaScript API of the chat client: end-to-end encrypted messages in communities and
-//! DMs, decrypted events, and device approval.
+//! DMs, decrypted events, device approval, and the key backup (passkey or recovery code, see
+//! [`crate::prf`]).
 //!
 //! ```js
 //! const store = await WebKeyStore.open();
@@ -35,12 +36,14 @@ use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageQuery, NewInvite, StaticTokenSource,
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
+use harmony_e2ee::vault::{Wrapper, WrapperKind};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::chat_json::{approval_name, chat_event_json, message_json};
 use crate::localstore::{EngineStore, Flusher, engine_record};
+use crate::prf::{self, named_error};
 use crate::web::{Session, WebKeyStore, js_error, to_js};
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -122,6 +125,36 @@ export type CommunityView = Record<string, unknown> & {
 };
 export type Invite = Record<string, unknown> & { code: string };
 
+/** The `name` of an `Error` a `ChatClient` promise rejects with, where the app reacts to it:
+ * `StepUpRequired` (a sensitive action to confirm, with `nonce`), `NoVault` (the account has no
+ * key backup), `VaultKeyWrong` (that recovery code or passkey does not open it; nothing was
+ * kept), `VaultLocked` (this device does not hold the backup's key: restore first),
+ * `NoPasskey` (the backup has no passkey wrapper for the provider's RP) and `PrfUnavailable`
+ * (the PRF provider failed or was cancelled, `message` says how). Other errors are plain. */
+export type ChatErrorName =
+  | "StepUpRequired"
+  | "NoVault"
+  | "VaultKeyWrong"
+  | "VaultLocked"
+  | "NoPasskey"
+  | "PrfUnavailable";
+/** The account's key backup (vault, harmony-chat §4.9). */
+export interface VaultStatus {
+  exists: boolean;
+  this_device_holds_key: boolean;
+  has_recovery_code: boolean;
+  has_passkey: boolean;
+  record_count: number;
+}
+/** One way to open the key backup: a passkey (`prf`) or a recovery code. */
+export interface VaultWrapper {
+  id: string;
+  kind: "prf" | "recovery";
+  /** The passkey's credential ID, base64url (`prf`). */
+  credential_id?: string;
+  rp_id?: string;
+  created_at: number;
+}
 /** What the callback of `ChatClient.start` receives. */
 export type ChatEvent =
   | { type: "connected"; resumed: boolean }
@@ -285,14 +318,14 @@ impl ChatClient {
 macro_rules! chat_methods {
     ($(
         $(#[$doc:meta])*
-        $js:literal fn $name:ident($($arg:ident: $ty:ty),*) -> $ts:literal = |$c:ident| $body:expr;
+        $js:literal fn $name:ident($($(#[$am:meta])* $arg:ident: $ty:ty),*) -> $ts:literal = |$c:ident| $body:expr;
     )*) => {
         #[wasm_bindgen]
         impl ChatClient {
             $(
                 $(#[$doc])*
                 #[wasm_bindgen(js_name = $js, unchecked_return_type = $ts)]
-                pub fn $name(&self, $($arg: $ty),*) -> js_sys::Promise {
+                pub fn $name(&self, $($(#[$am])* $arg: $ty),*) -> js_sys::Promise {
                     let $c = self.client.clone();
                     future_to_promise(async move { $body })
                 }
@@ -302,15 +335,20 @@ macro_rules! chat_methods {
 }
 
 /// A chat error as a JavaScript `Error`. A sensitive action the user must confirm is named
-/// `StepUpRequired` and has the challenge's `nonce`, for `StepUp.start`.
+/// `StepUpRequired` and has the challenge's `nonce`, for `StepUp.start`; the key backup's
+/// errors are named too (`ChatErrorName`).
 #[allow(clippy::needless_pass_by_value)] // for `map_err`
 fn chat_error(err: ChatError) -> JsValue {
-    let js = js_error(&err);
-    if let ChatError::StepUpRequired { nonce } = &err {
-        let _ = js_sys::Reflect::set(&js, &"name".into(), &"StepUpRequired".into());
-        let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
+    match &err {
+        ChatError::StepUpRequired { nonce } => {
+            let js = named_error("StepUpRequired", &err.to_string());
+            let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
+            js
+        }
+        ChatError::NoVault => named_error("NoVault", &err.to_string()),
+        ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
+        _ => js_error(&err),
     }
-    js
 }
 
 /// A JSON object argument (`MessageQuery`, `NewInvite`, ...) as its Rust type; `undefined` and
@@ -331,6 +369,51 @@ fn page_json(page: &harmony_client::chat::MessagePage) -> JsValue {
         "has_more_before": page.has_more_before,
         "has_more_after": page.has_more_after,
     }))
+}
+
+/// A vault wrapper as `VaultWrapper`: without its nonce and wrapped key.
+fn wrapper_json(wrapper: &Wrapper) -> Result<JsValue, JsValue> {
+    let mut value = serde_json::to_value(wrapper).map_err(js_error)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("nonce");
+        object.remove("wrapped_key");
+    }
+    Ok(to_js(&value))
+}
+
+/// Asks `provider` for the PRF output of a passkey that has a wrapper in the vault: the newest
+/// first, the next if the provider cannot evaluate it (it is not on this device).
+async fn passkey_output(
+    c: &Client<EngineStore>,
+    provider: &JsValue,
+) -> Result<(Vec<u8>, [u8; 32]), JsValue> {
+    let rp = prf::rp_id(provider);
+    let mut candidates: Vec<(u64, Vec<u8>)> = c
+        .vault_wrappers()
+        .await
+        .map_err(chat_error)?
+        .into_iter()
+        .filter(|w| w.kind == WrapperKind::Prf && (rp.is_none() || w.rp_id == rp))
+        .filter_map(|w| Some((w.created_at, w.credential_id?.as_slice().to_vec())))
+        .collect();
+    if candidates.is_empty() {
+        if !c.vault_status().await.map_err(chat_error)?.exists {
+            return Err(chat_error(ChatError::NoVault));
+        }
+        return Err(named_error(
+            "NoPasskey",
+            "the key backup has no passkey for this site",
+        ));
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let mut last = JsValue::UNDEFINED;
+    for (_, id) in candidates {
+        match prf::evaluate(provider, &id).await {
+            Ok(output) => return Ok((id, output)),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 chat_methods! {
@@ -419,4 +502,73 @@ chat_methods! {
         c.start_fresh(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
+    /// The account's key backup (vault, harmony-chat §4.9). On a fresh device it says whether
+    /// there is one to restore and how (`has_passkey`, `has_recovery_code`).
+    "vaultStatus" fn vault_status() -> "Promise<VaultStatus>" =
+        |c| json(&c.vault_status().await.map_err(chat_error)?);
+    /// The ways to open the key backup; empty without one.
+    "vaultWrappers" fn vault_wrappers() -> "Promise<VaultWrapper[]>" = |c| {
+        let wrappers = c.vault_wrappers().await.map_err(chat_error)?;
+        let items = js_sys::Array::new();
+        for w in &wrappers {
+            items.push(&wrapper_json(w)?);
+        }
+        Ok(items.into())
+    };
+    /// Registers a passkey with `provider` (one prompt, two if the platform gives no PRF output
+    /// at creation) and adds it as a way to open the key backup, making the backup first on the
+    /// account's first device. Call `backUpKeys` afterwards.
+    "addPasskey" fn add_passkey(
+        #[wasm_bindgen(unchecked_param_type = "PrfProvider")] provider: JsValue
+    ) -> "Promise<VaultWrapper>" = |c| {
+        let status = c.vault_status().await.map_err(chat_error)?;
+        if status.exists && !status.this_device_holds_key {
+            return Err(named_error(
+                "VaultLocked",
+                "this device does not hold the key backup's key; restore it first",
+            ));
+        }
+        let (id, rp, output) = prf::register(&provider).await?;
+        wrapper_json(&c.vault_add_passkey(&id, &rp, &output).await.map_err(chat_error)?)
+    };
+    /// Creates a recovery code (opt-in, spec Q2) for the key backup, making the backup first if
+    /// there is none. Show it once; it is not kept.
+    "createRecoveryCode" fn create_recovery_code() -> "Promise<string>" =
+        |c| Ok(c.vault_create_recovery_code().await.map_err(chat_error)?.into());
+    /// Removes the wrapper `id`: that passkey or recovery code no longer opens the backup. The
+    /// server keeps the last wrapper while the backup holds keys.
+    "removeVaultWrapper" fn remove_vault_wrapper(id: String) -> "Promise<void>" = |c| {
+        c.vault_remove_wrapper(&id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+    /// Uploads the keys this device has that the backup does not; returns how many records.
+    /// Nothing without the backup's key. The spec asks for at most every 5 minutes.
+    "backUpKeys" fn back_up_keys() -> "Promise<number>" =
+        |c| Ok(JsValue::from(c.vault_upload().await.map_err(chat_error)?));
+    /// On a waiting device (`approvalStatus()` is `waiting` or `noRoot`): opens the backup with
+    /// a passkey of `provider` (one prompt), approves this device with it and restores the old
+    /// messages' keys. The spec's new device first waits 10 seconds for another device.
+    "approveWithPasskey" fn approve_with_passkey(
+        #[wasm_bindgen(unchecked_param_type = "PrfProvider")] provider: JsValue
+    ) -> "Promise<void>" = |c| {
+        let (id, output) = passkey_output(&c, &provider).await?;
+        c.approve_with_passkey(&id, &output).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+    /// On a waiting device: the same with a recovery code.
+    "approveWithRecoveryCode" fn approve_with_recovery_code(code: String) -> "Promise<void>" = |c| {
+        c.approve_with_recovery_code(&code).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+    /// On an approved device without the backup's key: opens the backup with a passkey of
+    /// `provider` and restores its keys; returns how many.
+    "restoreWithPasskey" fn restore_with_passkey(
+        #[wasm_bindgen(unchecked_param_type = "PrfProvider")] provider: JsValue
+    ) -> "Promise<number>" = |c| {
+        let (id, output) = passkey_output(&c, &provider).await?;
+        Ok(JsValue::from(c.vault_restore_with_passkey(&id, &output).await.map_err(chat_error)?))
+    };
+    /// On an approved device: the same with a recovery code.
+    "restoreWithRecoveryCode" fn restore_with_recovery_code(code: String) -> "Promise<number>" =
+        |c| Ok(JsValue::from(c.vault_restore_with_recovery_code(&code).await.map_err(chat_error)?));
 }

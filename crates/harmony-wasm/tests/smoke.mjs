@@ -11,11 +11,12 @@
 
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Login, WebKeyStore, Gateway, ChatClient, setLogLevel } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+const { Login, WebKeyStore, Gateway, ChatClient, setLogLevel, vaultPrfSalt } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
 // The library writes warnings (failed background work) to the console; SMOKE_LOG=debug shows more.
 setLogLevel(process.env.SMOKE_LOG ?? "warn");
 const server = process.env.HARMONY_SERVER;
@@ -225,6 +226,101 @@ await a1.chat.sendText(dm.id, "after the reload");
 await read(b2.chat, dm.id, "after the reload");
 step("a new client on the same store resumes the session and decrypts old and new messages");
 
+// The key backup (spec §4.9). Node has no WebAuthn: a fake passkey stands in for the browser's
+// PRF provider, deterministically: its PRF output for a salt is HMAC-SHA256(secret, salt).
+const salt = vaultPrfSalt();
+assert.deepEqual(Buffer.from(salt), createHash("sha256").update("harmony-chat.v0 vault prf").digest());
+function fakePasskey(secret) {
+  const credentialId = new TextEncoder().encode("fake-passkey-1");
+  const prf = (input) => {
+    assert.deepEqual(Buffer.from(input), Buffer.from(salt), "the PRF is evaluated over the spec's salt");
+    return new Uint8Array(createHmac("sha256", secret).update(input).digest());
+  };
+  return {
+    rpId: "localhost",
+    async register(input) {
+      return { credentialId, rpId: "localhost", prfOutput: prf(input) };
+    },
+    async evaluate(id, input) {
+      assert.deepEqual(Buffer.from(id), Buffer.from(credentialId));
+      return prf(input);
+    },
+  };
+}
+const passkey = fakePasskey("alice's authenticator");
+const wrongPasskey = fakePasskey("someone else's authenticator");
+const rejects = async (promise, name) => {
+  const error = await promise.then(
+    () => assert.fail(`expected ${name}`),
+    (e) => e,
+  );
+  assert.equal(error.name, name, String(error));
+};
+
+// Alice's first device backs its keys up behind her passkey.
+assert.equal((await a1.chat.vaultStatus()).exists, false);
+const prfWrapper = await a1.chat.addPasskey(passkey);
+assert.equal(prfWrapper.kind, "prf");
+assert.deepEqual(
+  (await a1.chat.vaultWrappers()).map((w) => [w.id, w.kind, w.rp_id]),
+  [[prfWrapper.id, "prf", "localhost"]],
+);
+assert.ok((await a1.chat.backUpKeys()) >= 1);
+step("the first device backs its keys up behind a passkey (PRF wrapper)");
+
+// A fresh browser device of Alice signs in. No other device approves it; it sees the backup,
+// a wrong passkey opens nothing, and hers approves the device and restores the old messages.
+async function freshDevice(name, hint) {
+  const session = await signIn(jarCookies(process.env.IDP_COOKIE_JAR), hint);
+  assert.equal(session.fid, alice.fid);
+  const store = await WebKeyStore.open(name);
+  await store.save("default", session);
+  const client = await start(store, session);
+  assert.equal(await client.chat.approvalStatus(), "waiting");
+  const status = await client.chat.vaultStatus();
+  assert.ok(status.exists && !status.this_device_holds_key, JSON.stringify(status));
+  return client;
+}
+const a3 = await freshDevice("alice-3", "alice tablet");
+assert.equal((await a3.chat.vaultStatus()).has_passkey, true);
+assert.deepEqual((await a3.chat.vaultWrappers()).map((w) => w.kind), ["prf"]);
+await rejects(a3.chat.approveWithPasskey(wrongPasskey), "VaultKeyWrong");
+assert.equal((await a3.chat.vaultStatus()).this_device_holds_key, false);
+assert.equal(await a3.chat.approvalStatus(), "waiting");
+await a3.chat.approveWithPasskey(passkey);
+assert.equal(await a3.chat.approvalStatus(), "approved");
+assert.equal((await a3.chat.vaultStatus()).this_device_holds_key, true);
+await read(a3.chat, channel.id, "hello channel");
+step("a fresh device unlocks the backup with the passkey and reads a message older than itself");
+
+// An approved device without the vault key restores it with the passkey too.
+assert.equal((await a2.chat.vaultStatus()).this_device_holds_key, false);
+await rejects(a2.chat.restoreWithPasskey(wrongPasskey), "VaultKeyWrong");
+assert.ok((await a2.chat.restoreWithPasskey(passkey)) >= 1);
+assert.equal((await a2.chat.vaultStatus()).this_device_holds_key, true);
+step("an approved device restores the backup with the passkey");
+
+// A recovery code (opt-in), and another fresh device restoring from it.
+const recoveryCode = await a1.chat.createRecoveryCode();
+assert.match(recoveryCode, /^([0-9A-HJKMNP-TV-Z]{5}-){4}[0-9A-HJKMNP-TV-Z]{5}$/);
+assert.equal((await a1.chat.vaultStatus()).has_recovery_code, true);
+await a1.chat.backUpKeys();
+const a4 = await freshDevice("alice-4", "alice desktop");
+await rejects(a4.chat.approveWithRecoveryCode("AAAAA-AAAAA-AAAAA-AAAAA-AAAAA"), "VaultKeyWrong");
+await rejects(a4.chat.approveWithRecoveryCode("not a code"), "VaultKeyWrong");
+assert.equal((await a4.chat.vaultStatus()).this_device_holds_key, false);
+assert.equal(await a4.chat.approvalStatus(), "waiting");
+await a4.chat.approveWithRecoveryCode(recoveryCode.toLowerCase());
+assert.equal(await a4.chat.approvalStatus(), "approved");
+await read(a4.chat, channel.id, "hello channel");
+step("a fresh device restores from the recovery code; a wrong code fails cleanly");
+
+// Removing the passkey wrapper leaves the recovery code as the only way in.
+await a1.chat.removeVaultWrapper(prfWrapper.id);
+assert.deepEqual((await a1.chat.vaultWrappers()).map((w) => w.kind), ["recovery"]);
+await rejects(a4.chat.restoreWithPasskey(passkey), "NoPasskey");
+step("a wrapper is removed");
+
 // What is stored: only sealed records, and a key script cannot read.
 await Promise.all([a1.chat.flush(), a2.chat.flush(), b2.chat.flush()]);
 function dump(name) {
@@ -241,7 +337,7 @@ function dump(name) {
     };
   });
 }
-const secrets = [alice.hsat, alice2.hsat, bob.hsat, "PRIVATE KEY", "hello channel", "hello dm", "after the reload"];
+const secrets = [alice.hsat, alice2.hsat, bob.hsat, "PRIVATE KEY", "hello channel", "hello dm", "after the reload", recoveryCode];
 for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", bob]]) {
   const { keys, values, local } = await dump(name);
   assert.ok(keys.includes("session/default"), `${name}: ${keys}`);
@@ -259,6 +355,6 @@ for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", 
 }
 step("the stores hold only ciphertext and a non-extractable key");
 
-for (const client of [a1, a2, b2]) client.chat.close();
+for (const client of [a1, a2, a3, a4, b2]) client.chat.close();
 clearTimeout(timeout);
 process.exit(0);

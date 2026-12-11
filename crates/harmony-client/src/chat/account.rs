@@ -498,8 +498,7 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(self
             .vault_info()
             .await?
-            .map(|info| info.wrappers)
-            .unwrap_or_default())
+            .map_or_else(Vec::new, |info| info.wrappers))
     }
 
     /// Removes the wrapper `id` from the vault: that passkey or recovery code no longer opens

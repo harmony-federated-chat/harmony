@@ -357,11 +357,17 @@ mod tests {
             wrapped_key,
             created_at: 0,
         };
-        assert_eq!(*unwrap_key("V", &w, &recovery_wrapping_key(&code)).unwrap(), vk);
+        assert_eq!(
+            *unwrap_key("V", &w, &recovery_wrapping_key(&code)).unwrap(),
+            vk
+        );
         let wrong = recovery_code([0xA5; 16]);
         assert!(unwrap_key("V", &w, &recovery_wrapping_key(&wrong)).is_err());
         // The AAD binds the wrapper id.
-        let moved = Wrapper { id: "X".into(), ..w };
+        let moved = Wrapper {
+            id: "X".into(),
+            ..w
+        };
         assert!(unwrap_key("V", &moved, &recovery_wrapping_key(&code)).is_err());
     }
 

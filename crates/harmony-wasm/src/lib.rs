@@ -9,6 +9,8 @@ pub mod keystore;
 pub mod localstore;
 pub mod logger;
 #[cfg(target_arch = "wasm32")]
+pub mod prf;
+#[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
 pub mod webstore;

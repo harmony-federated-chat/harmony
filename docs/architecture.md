@@ -22,7 +22,7 @@ needs no separate web host. Its notes: `docs/architecture.md` in harmony-web.
 
 `harmony-wasm` exposes sign-in (`Login`, `SignedIn`), enrolment (`Session`), the encrypted
 local store (`WebKeyStore`), the gateway (`Gateway`), the chat client (`ChatClient`: encrypted
-messages, decrypted events, device approval) and the confirmation of sensitive actions
+messages, decrypted events, device approval, the key backup) and the confirmation of sensitive actions
 (`StepUp`) to JavaScript; `make wasm-pkg` builds the package and `make wasm-smoke` runs it under
 Node against the compose stack. On wasm32, `harmony-client` builds everything but the loopback
 login, the device flow, account and bot administration, and `tls`.
@@ -49,7 +49,8 @@ login, the device flow, account and bot administration, and `tls`.
   and hands each snapshot to a writer task that writes them in order and skips a snapshot that a
   newer one replaces; `ChatClient.flush()` waits for the writes. The format and the encryption
   are in `localstore.rs` (native unit tests with an in-memory backend), the `IndexedDB` and
-  `WebCrypto` calls in `webstore.rs`. The passkey-unlocked vault (F1c) wraps the same key.
+  `WebCrypto` calls in `webstore.rs`. The key backup's vault key, once a device holds it, is part
+  of the engine state and so sealed the same way.
 - **Node in the smoke test.** Node has `WebCrypto` but no `IndexedDB`; the smoke test loads
   `fake-indexeddb` (its only npm dependency, `crates/harmony-wasm/tests/package.json`), an
   in-memory implementation that also stores `CryptoKey` objects, so the same code runs as in the
@@ -80,6 +81,35 @@ login, the device flow, account and bot administration, and `tls`.
   test cannot do a fresh passkey login at Pocket ID, so it approves the second device through the
   new-device link's secret, which needs no step-up; the step-up's URL and callback handling is
   unit-tested in `login/stepup.rs`.
+- **Key backup** (harmony-chat §4.9, `prf.rs`, the vault methods of `ChatClient`). The vault
+  key `VK` is opened by a passkey (WebAuthn PRF) or a recovery code; all key derivation is Rust
+  (`harmony_e2ee::vault`: `prf_salt`, `prf_wrapping_key`, `recovery_wrapping_key`, with
+  known-answer tests), so native clients derive the same keys. JavaScript only supplies the PRF
+  output, through a *PRF provider*: an object with `register(salt)` →
+  `{ credentialId, rpId?, prfOutput? }` (the client calls `evaluate` when the platform gives no
+  output at creation), `evaluate(credentialId, salt)` → 32 bytes, and an optional `rpId` that
+  limits which passkey wrappers are tried (newest first; one the provider cannot evaluate is
+  skipped). `vaultPrfSalt()` is the spec's salt. `webAuthnPrfProvider(options?)` is the
+  browser's: `navigator.credentials.create`/`get` with the `prf` extension (`eval.first`), for a
+  Harmony passkey on the page's own origin, because the login passkey belongs to the identity
+  provider's RP (open question Q3). It is exercised only in a real browser (F2); the smoke test
+  passes a deterministic fake (HMAC-SHA256 over the salt with a fixed secret).
+  The flows: `addPasskey(provider)` (makes the vault on the first device, adds a `prf` wrapper)
+  and `createRecoveryCode()` (opt-in, spec Q2), then `backUpKeys()` (records of the history
+  keys; the spec asks for at most every 5 minutes, the app schedules it); `vaultStatus()` and
+  `vaultWrappers()` show on any device, a fresh one too, whether there is a backup and how it
+  opens; `removeVaultWrapper(id)`. A new device signs in and waits for approval (appendix A, "New
+  device"): another device approves it, or, after about 10 seconds without one, the app calls
+  `approveWithPasskey(provider)` or `approveWithRecoveryCode(code)`, which open the vault,
+  approve the device with the vault approver key (§4.2.7, `via: passkey`/`recovery`) and
+  download the records, so old messages decrypt. An approved device without `VK` uses
+  `restoreWithPasskey`/`restoreWithRecoveryCode`. Wrappers are not a sensitive action (§5.14);
+  deleting the whole vault is. Errors the app handles have a `name` (`ChatErrorName`):
+  `VaultKeyWrong` (wrong code or PRF output: nothing is kept, the device stays as it was),
+  `NoVault`, `VaultLocked`, `NoPasskey`, `PrfUnavailable` (the provider threw or was
+  cancelled) and `StepUpRequired`. The identity key backup of core §9.8
+  (`harmony_client::keybackup`) derives its key from `VK`, but no client uploads one yet, so
+  there is nothing of it to restore.
 
 ## Federation
 

@@ -1360,7 +1360,10 @@ async fn a_passkey_approves_a_new_device_that_reads_the_old_history() {
     let mut bob = w.device(&bob_fid).await;
     let (community_id, general) = community(&one).await;
     join(&one, &community_id, &bob).await;
-    one.c().send_text(&general, "before the passkey").await.unwrap();
+    one.c()
+        .send_text(&general, "before the passkey")
+        .await
+        .unwrap();
     bob.expect_text(&general, "before the passkey").await;
     let prf = [0x42u8; 32];
     assert!(one.c().vault_wrappers().await.unwrap().is_empty());
