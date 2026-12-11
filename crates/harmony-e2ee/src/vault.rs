@@ -286,6 +286,85 @@ mod tests {
         );
     }
 
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Known answers, computed independently from the §4.9.2 formulas (Python `hmac`/`hashlib`):
+    //   prf_salt = SHA-256("harmony-chat.v0 vault prf")
+    //   PRK = HMAC-SHA256(key = "harmony-chat.v0 vault", IKM)
+    //   WK  = HMAC-SHA256(PRK, info || 0x01)                  (HKDF-Expand, L = 32)
+    // with IKM = prf_out, info = "prf" || 0x00 || credential_id for the PRF wrapper, and
+    // IKM = the code without dashes, upper case, info = "recovery" for the recovery code.
+    #[test]
+    fn prf_salt_known_answer() {
+        assert_eq!(
+            prf_salt().to_vec(),
+            hex("bcc842f2ba65de23a947f6058dba476ca4c8f5dbb76d8ce02566d199500bb3f5")
+        );
+    }
+
+    #[test]
+    fn prf_wrapping_key_known_answers() {
+        // prf_out = 32 x 0x01, credential_id = "cred".
+        assert_eq!(
+            prf_wrapping_key(&[1; 32], b"cred").to_vec(),
+            hex("2a724a9c53d4aa3c6ca3cb70475833416617e75b9bfa4bac300546c9b1d05fdb")
+        );
+        // prf_out = 0x00..0x1f, credential_id = 0xcafe.
+        let counting: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        assert_eq!(
+            prf_wrapping_key(&counting, &[0xca, 0xfe]).to_vec(),
+            hex("22324d843c35e64d587c577b7cc59f037a1968e2abcd8f247836e1f78627e74c")
+        );
+        // The credential id is part of the key.
+        assert_ne!(
+            *prf_wrapping_key(&[1; 32], b"cred"),
+            *prf_wrapping_key(&[1; 32], b"other")
+        );
+    }
+
+    #[cfg(feature = "recovery-code")]
+    #[test]
+    fn recovery_wrapping_key_known_answer() {
+        let expected = hex("8fc7087e95a2cdf66a2a3cac5bf27cfd90fabb6a3a63a68162f8a8e0675ca11a");
+        assert_eq!(
+            recovery_wrapping_key("01234-56789-ABCDE-FGHJK-MNPQR").to_vec(),
+            expected
+        );
+        assert_eq!(
+            recovery_wrapping_key("01234 56789 abcde fghjk mnpqr").to_vec(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "recovery-code")]
+    #[test]
+    fn recovery_wrap_round_trip_and_wrong_code_fails() {
+        let vk = [7u8; 32];
+        let code = recovery_code([0x5A; 16]);
+        let (nonce, wrapped_key) =
+            wrap_key("V", "W", &recovery_wrapping_key(&code), &vk, [3; 24]).unwrap();
+        let w = Wrapper {
+            id: "W".into(),
+            kind: WrapperKind::Recovery,
+            credential_id: None,
+            rp_id: None,
+            nonce,
+            wrapped_key,
+            created_at: 0,
+        };
+        assert_eq!(*unwrap_key("V", &w, &recovery_wrapping_key(&code)).unwrap(), vk);
+        let wrong = recovery_code([0xA5; 16]);
+        assert!(unwrap_key("V", &w, &recovery_wrapping_key(&wrong)).is_err());
+        // The AAD binds the wrapper id.
+        let moved = Wrapper { id: "X".into(), ..w };
+        assert!(unwrap_key("V", &moved, &recovery_wrapping_key(&code)).is_err());
+    }
+
     #[cfg(feature = "recovery-code")]
     #[test]
     fn recovery_code_format() {
