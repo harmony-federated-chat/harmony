@@ -174,6 +174,15 @@ const sent = await a1.chat.sendText(channel.id, "hello channel");
 // The sender's own copy is readable at once, or once the device's certificates are fetched
 // (`pending: "verify"`: the browser's resolver fetches in the background).
 assert.ok(sent.state === "ready" || sent.pending === "verify", JSON.stringify(sent));
+// An event replaces a copy that was not readable yet, without listing the messages again.
+await until("the sender's own copy, readable", () =>
+  a1.events.find(
+    (e) =>
+      (e.type === "messageCreated" || e.type === "messageDecrypted") &&
+      e.message.id === sent.id &&
+      e.message.state === "ready",
+  ),
+);
 await read(a1.chat, channel.id, "hello channel");
 await read(b.chat, channel.id, "hello channel");
 await read(a2.chat, channel.id, "hello channel");

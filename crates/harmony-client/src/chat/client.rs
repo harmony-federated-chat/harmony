@@ -324,11 +324,12 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
-    /// Tries again to read the messages that arrived while a certificate or key was missing,
-    /// and emits [`Event::KeysUpdated`]. Call it when something the client waits for outside
+    /// Tries again the welcomes and the messages that arrived while a certificate or key was
+    /// missing, and emits [`Event::KeysUpdated`]. Call it when something the client waits for outside
     /// its own protocol arrived, such as a certificate fetched by the resolver.
     pub async fn retry_pending(&self) {
         for host in self.registry.all() {
+            host.retry_welcomes().await;
             host.keys_updated().await;
         }
     }

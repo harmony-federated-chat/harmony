@@ -25,8 +25,9 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, Message, MessageContent, MessageDraft, Pending, MessageQuery, NewInvite, NotificationLevel,
-    NotificationUpdate, StaticTokenSource, StatusEmoji, StatusUpdate, generate_push_keys,
+    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, NotificationLevel,
+    NotificationUpdate, Pending, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
+    generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -492,6 +493,48 @@ async fn join(owner: &Dev, community: &str, who: &Dev) {
 }
 
 // ---- tests ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_waiting_for_a_certificate_is_taken_once_it_arrives() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let bob = w.device(&bob_fid).await;
+    let (community_id, _) = community(&alice).await;
+    bob.c().retry_pending_when(Arc::clone(&w.directory.3));
+
+    // Bob is welcomed while Alice's certificates are still being fetched, longer than the
+    // welcome waits for them: it stays on the server.
+    w.directory.hold(&alice_fid);
+    join(&alice, &community_id, &bob).await;
+    eventually("Bob's welcome", || welcomes(&w, &bob, 1)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        welcomes(&w, &bob, 1).await,
+        "the welcome was taken or dropped"
+    );
+
+    // The fetch finishes: the welcome is taken without anything else happening.
+    w.directory.release(&alice_fid);
+    eventually("the welcome taken", || welcomes(&w, &bob, 0)).await;
+}
+
+/// Whether `dev` has `n` welcomes waiting on the server.
+async fn welcomes(w: &World, dev: &Dev, n: usize) -> bool {
+    let token = dev.source.token().await.unwrap();
+    let list: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/.p2/harmony-chat/v0/mls/welcomes", w.url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    list["items"].as_array().map_or(0, Vec::len) == n
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_waiting_for_a_certificate_is_replaced_once_it_arrives() {

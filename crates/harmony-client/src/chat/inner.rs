@@ -61,6 +61,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
     pending: StdMutex<Vec<Value>>,
+    /// Welcomes that waited in vain for a member's certificate, retried when one arrives.
+    welcomes: StdMutex<Vec<Value>>,
     /// This device waits for approval (§4.2.7).
     pub(crate) waiting: std::sync::atomic::AtomicBool,
     /// Link secrets and comparison codes of device approval (§4.2.7).
@@ -136,6 +138,7 @@ impl<S: ClientStorage> Inner<S> {
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
             pending: StdMutex::default(),
+            welcomes: StdMutex::default(),
             waiting: std::sync::atomic::AtomicBool::new(false),
             pairing: StdMutex::default(),
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
@@ -899,11 +902,23 @@ impl<S: ClientStorage> Inner<S> {
                     sender: serde_json::from_value(item["sender"].clone()).ok(),
                     kind: None,
                 };
-                let outcome = {
-                    let mut engine = self.engine.lock().await;
-                    let r = engine.process_commit(&ev, &*self.resolver);
-                    Self::save(&engine);
-                    r?
+                // A member the commit adds may have certificates still on their way (a
+                // resolver that fetches over the network answers "pending" first).
+                let mut attempt = 0;
+                let outcome = loop {
+                    let r = {
+                        let mut engine = self.engine.lock().await;
+                        let r = engine.process_commit(&ev, &*self.resolver);
+                        Self::save(&engine);
+                        r
+                    };
+                    match r {
+                        Err(E2eeError::CertPending) if attempt < 40 => {
+                            attempt += 1;
+                            crate::rt::sleep(Duration::from_millis(200)).await;
+                        }
+                        other => break other?,
+                    }
                 };
                 if self.after_commit(gid, outcome).await {
                     break;
@@ -973,6 +988,17 @@ impl<S: ClientStorage> Inner<S> {
                     attempt += 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
                 }
+                Err(E2eeError::CertPending) => {
+                    // The key package was kept: take the welcome when a certificate arrives.
+                    let mut welcomes = self
+                        .welcomes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !welcomes.iter().any(|w| w["id"] == data["id"]) {
+                        welcomes.push(data.clone());
+                    }
+                    return Err(E2eeError::CertPending.into());
+                }
                 other => break other?,
             }
         };
@@ -990,6 +1016,21 @@ impl<S: ClientStorage> Inner<S> {
             self.keys_updated().await;
         }
         Ok(())
+    }
+
+    /// Tries again the welcomes that waited in vain for a certificate.
+    pub(crate) async fn retry_welcomes(&self) {
+        let waiting = std::mem::take(
+            &mut *self
+                .welcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for item in waiting {
+            if let Err(err) = self.on_welcome(&item).await {
+                tracing::debug!(%err, "welcome failed again");
+            }
+        }
     }
 
     async fn on_app_message(&self, data: &Value) -> ChatResult<()> {
