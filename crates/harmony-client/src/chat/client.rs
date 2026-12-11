@@ -333,6 +333,22 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
+    /// Calls [`ChatClient::retry_pending`] each time `updated` is notified, such as
+    /// [`crate::certs::HttpCertResolver::updated`] after a certificate fetch, until the client
+    /// is dropped.
+    pub fn retry_pending_when(&self, updated: Arc<tokio::sync::Notify>) {
+        let (inner, registry) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.registry));
+        crate::rt::spawn(async move {
+            loop {
+                updated.notified().await;
+                let (Some(inner), Some(registry)) = (inner.upgrade(), registry.upgrade()) else {
+                    return;
+                };
+                Self { inner, registry }.retry_pending().await;
+            }
+        });
+    }
+
     /// Replaces the session's ID-Cert after renewal (core §9.1).
     ///
     /// # Errors

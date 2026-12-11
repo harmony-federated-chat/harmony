@@ -192,9 +192,12 @@ impl ChatClient {
                 .with_server(&fid.host(), &stored.server_url);
             let tokens = Arc::new(StaticTokenSource::new(stored.hsat.clone(), key, cert));
             let config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
+            let updated = resolver.updated();
             let (client, mut events) = Client::start(config, tokens, engine, Arc::new(resolver))
                 .await
                 .map_err(js_error)?;
+            // A certificate that arrived may make readable the messages that waited for it.
+            client.retry_pending_when(updated);
             wasm_bindgen_futures::spawn_local(async move {
                 while let Some(event) = events.next_event().await {
                     // An exception in the callback is the application's; the next event still

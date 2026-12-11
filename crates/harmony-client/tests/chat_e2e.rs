@@ -14,16 +14,18 @@
     clippy::assigning_clones
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Notify;
+
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, NotificationLevel,
+    FileStore, Message, MessageContent, MessageDraft, Pending, MessageQuery, NewInvite, NotificationLevel,
     NotificationUpdate, StaticTokenSource, StatusEmoji, StatusUpdate, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
@@ -46,12 +48,27 @@ const WAIT: Duration = Duration::from_secs(30);
 
 // ---- certificates -------------------------------------------------------------
 
-/// Certificates the test registered; approval statements (§4.2.7) come from the server.
+/// Certificates the test registered; approval statements (§4.2.7) come from the server. The
+/// certificates of a held actor answer [`Lookup::Pending`], like a fetch that has not finished;
+/// releasing them notifies `updated`, as [`HttpCertResolver::updated`] does.
 #[derive(Default, Clone)]
 struct Directory(
     Arc<RwLock<HashMap<(String, String), SessionCerts>>>,
     Arc<std::sync::OnceLock<HttpCertResolver>>,
+    Arc<RwLock<HashSet<String>>>,
+    Arc<Notify>,
 );
+
+impl Directory {
+    fn hold(&self, fid: &str) {
+        self.2.write().unwrap().insert(fid.to_owned());
+    }
+
+    fn release(&self, fid: &str) {
+        self.2.write().unwrap().remove(fid);
+        self.3.notify_one();
+    }
+}
 
 impl CertResolver for Directory {
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
@@ -61,6 +78,9 @@ impl CertResolver for Directory {
     }
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
+        if self.2.read().unwrap().contains(&fid.to_string()) {
+            return Lookup::Pending;
+        }
         match self
             .0
             .read()
@@ -472,6 +492,37 @@ async fn join(owner: &Dev, community: &str, who: &Dev) {
 }
 
 // ---- tests ------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_waiting_for_a_certificate_is_replaced_once_it_arrives() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let mut alice = w.device(&alice_fid).await;
+    let (_, general) = community(&alice).await;
+    alice.c().retry_pending_when(Arc::clone(&w.directory.3));
+
+    // Her own certificates are still being fetched: the message is not verified yet.
+    w.directory.hold(&alice_fid);
+    let sent = alice.c().send_text(&general, "held back").await.unwrap();
+    assert_eq!(sent.content, MessageContent::Pending(Pending::Verify));
+    let id = sent.id.clone();
+    alice
+        .expect(|e| matches!(e, Event::MessageCreated(m) if m.id == id).then_some(()))
+        .await;
+
+    // The fetch finishes: the message is replaced, once, by its readable form.
+    w.directory.release(&alice_fid);
+    let replaced = |e: &Event| match e {
+        Event::MessageDecrypted(m) if m.id == sent.id => Some(m.clone()),
+        _ => None,
+    };
+    let m = alice.expect(replaced).await;
+    assert_eq!(m.text(), Some("held back"));
+    let again = tokio::time::timeout(Duration::from_secs(2), alice.expect(replaced)).await;
+    assert!(again.is_err(), "replaced twice");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn community_chat_history_devices_and_removal() {
