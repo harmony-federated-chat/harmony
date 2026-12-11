@@ -11,9 +11,7 @@ use serde_json::Value;
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatResult};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::login::{Hsat, LoginError, StepUpPrompt, run_sensitive};
-#[cfg(not(target_arch = "wasm32"))]
 use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 
 /// Base path of the extension (spec §1.2).
@@ -190,7 +188,6 @@ impl Api {
     /// A call the server may answer with a sensitive action challenge (core §6.6): the user
     /// confirms at the identity provider through `prompt` and the call is repeated with the
     /// proof. Returns the JSON answer (`null` for 204).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn sensitive(
         &self,
         method: Method,
@@ -201,7 +198,6 @@ impl Api {
     }
 
     /// [`Api::sensitive`] with a JSON body.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn sensitive_with(
         &self,
         method: Method,
@@ -232,6 +228,7 @@ impl Api {
             LoginError::Denied(_) | LoginError::Timeout => {
                 ChatError::protocol(format!("the confirmation was not completed: {e}"))
             }
+            LoginError::StepUpRequired { nonce } => ChatError::StepUpRequired { nonce },
             other => ChatError::Transport(other.to_string()),
         })?;
         if (200..300).contains(&status) {

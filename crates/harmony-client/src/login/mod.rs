@@ -17,7 +17,8 @@
 //! - [`SessionsClient`] lists and revokes sessions with an HSAT.
 //! - [`AccountClient`] is the account self-service and user administration (native only).
 //! - [`renew_cert`] renews the session's ID-Cert with the same key (§9.1).
-//! - [`run_sensitive`] runs a request that may need the user to confirm at the `IdP` (§6.6).
+//! - [`run_sensitive`] runs a request that may need the user to confirm at the `IdP` (§6.6);
+//!   [`StepUpRedirect`] is that confirmation for a web client, by redirect.
 //! - [`bot_login`] trades an automated actor's API key for a session (§6.9).
 //! - [`DeviceLogin`] and [`DeviceApprover`] are the device authorization flow (§6.10).
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
@@ -35,7 +36,6 @@ mod onetime;
 mod pending;
 mod renew;
 mod sessions;
-#[cfg(not(target_arch = "wasm32"))]
 mod stepup;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,7 +55,8 @@ pub use pending::{LoginOutcome, PendingLogin};
 pub use renew::renew_cert;
 pub use sessions::SessionsClient;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stepup::{StepUpLogin, StepUpPrompt, ensure_success, parse_challenge, run_sensitive};
+pub use stepup::StepUpLogin;
+pub use stepup::{StepUpPrompt, StepUpRedirect, ensure_success, parse_challenge, run_sensitive};
 
 use std::fmt;
 
@@ -115,6 +116,13 @@ pub enum LoginError {
     /// The server's answer was not what the protocol defines.
     #[error("unexpected answer: {0}")]
     Protocol(String),
+    /// The server asks the user to confirm at the identity provider (core §6.6), and no proof
+    /// was given ([`StepUpPrompt::with_proof`]): start a [`StepUpRedirect`] with `nonce`.
+    #[error("the user must confirm this at the identity provider")]
+    StepUpRequired {
+        /// The challenge's nonce.
+        nonce: String,
+    },
 }
 
 impl From<reqwest::Error> for LoginError {

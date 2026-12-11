@@ -132,6 +132,14 @@ pub enum ChatError {
     /// The client was closed.
     #[error("the client is closed")]
     Closed,
+    /// A sensitive action (core §6.6) the user must confirm at the identity provider, and no
+    /// proof was given (`StepUpPrompt::with_proof`): do a `StepUpRedirect` with `nonce` and
+    /// call again with its proof.
+    #[error("the user must confirm this at the identity provider")]
+    StepUpRequired {
+        /// The challenge's nonce.
+        nonce: String,
+    },
 }
 
 impl ChatError {

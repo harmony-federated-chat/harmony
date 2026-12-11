@@ -459,7 +459,6 @@ impl<S: ClientStorage> ChatClient<S> {
     /// # Errors
     ///
     /// If the user does not confirm or the server refuses.
-    #[cfg(not(target_arch = "wasm32"))]
     pub async fn delete_vault(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
         self.api()
             .sensitive(Method::DELETE, "/vault", prompt)

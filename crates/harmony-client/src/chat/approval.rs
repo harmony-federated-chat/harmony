@@ -23,7 +23,6 @@ use harmony_core::keys::VerifyingKey;
 use harmony_e2ee::approval::{ApprovalSet, ApprovalStatement};
 use harmony_e2ee::pairing::{self, MAX_ROUNDS, SECRET_LEN};
 use harmony_e2ee::{ApprovalStatus, E2eeEngine, E2eeError};
-#[cfg(not(target_arch = "wasm32"))]
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -457,7 +456,6 @@ impl<S: ClientStorage> ChatClient<S> {
     /// # Errors
     ///
     /// If the codes were not compared, or the user does not confirm.
-    #[cfg(not(target_arch = "wasm32"))]
     pub async fn approve_device(
         &self,
         session_id: &str,
@@ -542,7 +540,6 @@ impl<S: ClientStorage> ChatClient<S> {
     /// # Errors
     ///
     /// If the user does not confirm or the server refuses.
-    #[cfg(not(target_arch = "wasm32"))]
     pub async fn start_fresh(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
         let st = self
             .engine()

@@ -7,48 +7,151 @@
 //! ID token in `X-P2-Sensitive-Solution`. [`run_sensitive`] does all of that around any request;
 //! a request that is not sensitive goes through untouched, so callers do not need to know
 //! which routes a server protects.
+//!
+//! A web client cannot listen on a loopback port, and a redirect leaves its page. There the app
+//! does the confirmation itself: a sensitive call made without a proof ends with
+//! [`LoginError::StepUpRequired`] and the challenge's nonce; [`StepUpRedirect`] sends the
+//! browser to the identity provider and reads the proof from the URL it comes back to; and the
+//! call is made again with [`StepUpPrompt::with_proof`].
 
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use harmony_core::auth::{SENSITIVE_ACTION_REQUIRED, SensitiveChallenge};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::net::TcpListener;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::time::{Instant, timeout_at};
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::loopback::{CALLBACK_PATH, read_target, respond};
 use super::{Hsat, LoginError, base, check};
 
 const STEP_UP_PATH: &str = "/.p2/core/v1/auth/step-up";
 
-/// How the user is asked to log in again: the app opens the URL in the system browser.
+/// How the user confirms a sensitive action: natively, the app opens the URL in the system
+/// browser; on any platform, the app may also hand over a proof it got beforehand.
 #[derive(Clone)]
 pub struct StepUpPrompt {
-    open: Arc<dyn Fn(&str) + Send + Sync>,
-    wait: Duration,
+    confirm: Confirm,
+}
+
+#[derive(Clone)]
+enum Confirm {
+    /// Open the browser and wait for it on a loopback listener.
+    #[cfg(not(target_arch = "wasm32"))]
+    Browser {
+        open: Arc<dyn Fn(&str) + Send + Sync>,
+        wait: Duration,
+    },
+    /// The ID token of a step-up the app already did ([`StepUpRedirect`]), or none.
+    Proof(Option<String>),
 }
 
 impl std::fmt::Debug for StepUpPrompt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StepUpPrompt")
-            .field("wait", &self.wait)
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("StepUpPrompt");
+        match &self.confirm {
+            #[cfg(not(target_arch = "wasm32"))]
+            Confirm::Browser { wait, .. } => s.field("wait", wait),
+            Confirm::Proof(proof) => s.field("proof", &proof.is_some()),
+        };
+        s.finish_non_exhaustive()
     }
 }
 
 impl StepUpPrompt {
     /// `open` shows `url` to the user (opens the browser); the user has `wait` to finish.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(open: impl Fn(&str) + Send + Sync + 'static, wait: Duration) -> Self {
         Self {
-            open: Arc::new(open),
-            wait,
+            confirm: Confirm::Browser {
+                open: Arc::new(open),
+                wait,
+            },
+        }
+    }
+
+    /// The proof of a step-up the app did itself ([`StepUpRedirect::parse_callback_url`]),
+    /// sent with the request right away. With `None`, a request the server challenges fails
+    /// with [`LoginError::StepUpRequired`].
+    #[must_use]
+    pub const fn with_proof(proof: Option<String>) -> Self {
+        Self {
+            confirm: Confirm::Proof(proof),
         }
     }
 }
 
+/// A random `state` for a step-up.
+fn new_state() -> String {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    let mut raw = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Asks the home server for a step-up of `nonce` that returns to `redirect_uri`; returns the
+/// `IdP` URL to send the user to.
+async fn request_step_up(
+    http: &reqwest::Client,
+    server_url: &str,
+    hsat: &Hsat,
+    nonce: &str,
+    redirect_uri: &str,
+    state: &str,
+) -> Result<String, LoginError> {
+    let response = http
+        .post(format!("{}{STEP_UP_PATH}", base(server_url)?))
+        .bearer_auth(hsat.expose())
+        .json(&json!({ "nonce": nonce, "redirect_uri": redirect_uri, "state": state }))
+        .send()
+        .await?;
+    let body: serde_json::Value = check(response)
+        .await?
+        .json()
+        .await
+        .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
+    body["authorize_url"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| LoginError::Protocol("no authorize_url in the answer".into()))
+}
+
+/// The ID token from the query of a step-up's callback.
+///
+/// # Errors
+///
+/// [`LoginError::Callback`] if `state` is not this step-up's, [`LoginError::Denied`] if the
+/// user cancelled or the identity provider refused.
+fn token_from_callback(query: &str, state: &str) -> Result<String, LoginError> {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    if get("state").as_deref() != Some(state) {
+        return Err(LoginError::Callback(
+            "the request does not belong to this confirmation".into(),
+        ));
+    }
+    get("id_token")
+        .ok_or_else(|| LoginError::Denied(get("error").unwrap_or_else(|| "access_denied".into())))
+}
+
 /// A step-up in progress: a loopback listener and the `IdP` URL the user is sent to.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct StepUpLogin {
     listener: TcpListener,
@@ -56,6 +159,7 @@ pub struct StepUpLogin {
     authorize_url: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StepUpLogin {
     /// Starts the step-up for `nonce` (from the challenge) with the home server.
     ///
@@ -69,8 +173,6 @@ impl StepUpLogin {
         hsat: &Hsat,
         nonce: &str,
     ) -> Result<Self, LoginError> {
-        use base64::Engine as _;
-        use rand::RngCore as _;
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| LoginError::Listener(e.to_string()))?;
@@ -78,28 +180,10 @@ impl StepUpLogin {
             .local_addr()
             .map_err(|e| LoginError::Listener(e.to_string()))?
             .port();
-        let mut raw = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut raw);
-        let state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-        let response = http
-            .post(format!("{}{STEP_UP_PATH}", base(server_url)?))
-            .bearer_auth(hsat.expose())
-            .json(&json!({
-                "nonce": nonce,
-                "redirect_uri": format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
-                "state": state,
-            }))
-            .send()
-            .await?;
-        let body: serde_json::Value = check(response)
-            .await?
-            .json()
-            .await
-            .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
-        let authorize_url = body["authorize_url"]
-            .as_str()
-            .ok_or_else(|| LoginError::Protocol("no authorize_url in the answer".into()))?
-            .to_owned();
+        let state = new_state();
+        let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
+        let authorize_url =
+            request_step_up(http, server_url, hsat, nonce, &redirect_uri, &state).await?;
         Ok(Self {
             listener,
             state,
@@ -138,43 +222,123 @@ impl StepUpLogin {
                 respond(&mut stream, "404 Not Found", "Not found.").await;
                 continue;
             };
-            let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-                .into_owned()
-                .collect();
-            let get = |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.clone())
-            };
-            if get("state").as_deref() != Some(self.state.as_str()) {
-                respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    "This request does not belong to the confirmation.",
-                )
-                .await;
-                continue;
+            match token_from_callback(query, &self.state) {
+                Err(LoginError::Callback(_)) => {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "This request does not belong to the confirmation.",
+                    )
+                    .await;
+                }
+                Ok(token) => {
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        "Confirmed. You can close this window and return to the app.",
+                    )
+                    .await;
+                    return Ok(token);
+                }
+                Err(err) => {
+                    respond(
+                        &mut stream,
+                        "200 OK",
+                        "The confirmation was not completed. You can close this window.",
+                    )
+                    .await;
+                    return Err(err);
+                }
             }
-            if let Some(token) = get("id_token") {
-                respond(
-                    &mut stream,
-                    "200 OK",
-                    "Confirmed. You can close this window and return to the app.",
-                )
-                .await;
-                return Ok(token);
-            }
-            respond(
-                &mut stream,
-                "200 OK",
-                "The confirmation was not completed. You can close this window.",
-            )
-            .await;
-            return Err(LoginError::Denied(
-                get("error").unwrap_or_else(|| "access_denied".into()),
-            ));
         }
+    }
+}
+
+/// A step-up by redirect, for a web client: send the browser to `authorize_url`; it comes back
+/// to the redirect URI with the proof. Keep it with [`Self::to_saved`] while the browser is
+/// away if the page may be left.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepUpRedirect {
+    redirect_uri: String,
+    state: String,
+    authorize_url: String,
+}
+
+impl StepUpRedirect {
+    /// Starts the step-up for `nonce` (from [`LoginError::StepUpRequired`]) that returns to
+    /// `redirect_uri` (the web client's `<server>/auth/callback`).
+    ///
+    /// # Errors
+    ///
+    /// If `redirect_uri` is not a URL, or the server refuses (the HSAT is not valid, the nonce
+    /// is malformed, the redirect URI is not the server's).
+    pub async fn start(
+        http: &reqwest::Client,
+        server_url: &str,
+        hsat: &Hsat,
+        nonce: &str,
+        redirect_uri: &str,
+    ) -> Result<Self, LoginError> {
+        Url::parse(redirect_uri).map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
+        let state = new_state();
+        let authorize_url =
+            request_step_up(http, server_url, hsat, nonce, redirect_uri, &state).await?;
+        Ok(Self {
+            redirect_uri: redirect_uri.to_owned(),
+            state,
+            authorize_url,
+        })
+    }
+
+    /// The URL to send the browser to.
+    #[must_use]
+    pub fn authorize_url(&self) -> &str {
+        &self.authorize_url
+    }
+
+    /// Whether the query of a callback (without `?`) belongs to this step-up, so a callback
+    /// page can tell it from a sign-in.
+    #[must_use]
+    pub fn matches_state(&self, query: &str) -> bool {
+        form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "state" && v == self.state)
+    }
+
+    /// Reads the URL the browser came back to and returns the proof (an ID token) for
+    /// [`StepUpPrompt::with_proof`].
+    ///
+    /// # Errors
+    ///
+    /// [`LoginError::Callback`] if `url` is not at the redirect URI or carries another
+    /// `state`, [`LoginError::Denied`] if the user cancelled or the identity provider refused.
+    pub fn parse_callback_url(&self, url: &str) -> Result<String, LoginError> {
+        let bad = |why: &str| LoginError::Callback(why.into());
+        let mut url = Url::parse(url).map_err(|_| bad("not a URL"))?;
+        let query = url.query().unwrap_or_default().to_owned();
+        url.set_query(None);
+        url.set_fragment(None);
+        if url.as_str() != self.redirect_uri {
+            return Err(bad("not the redirect URI of this confirmation"));
+        }
+        token_from_callback(&query, &self.state)
+    }
+
+    /// The step-up as text, to keep in session storage while the browser is away.
+    ///
+    /// # Panics
+    ///
+    /// Never: a step-up is plain strings.
+    #[must_use]
+    pub fn to_saved(&self) -> String {
+        serde_json::to_string(self).expect("a step-up is representable as JSON")
+    }
+
+    /// A step-up saved with [`Self::to_saved`].
+    ///
+    /// # Errors
+    ///
+    /// [`LoginError::Protocol`] if `saved` is not a saved step-up.
+    pub fn from_saved(saved: &str) -> Result<Self, LoginError> {
+        serde_json::from_str(saved).map_err(|e| LoginError::Protocol(format!("saved step-up: {e}")))
     }
 }
 
@@ -193,12 +357,16 @@ pub fn parse_challenge(body: &[u8]) -> Option<String> {
 /// `send(None)` must make the request as it is, `send(Some(token))` again with the
 /// `X-P2-Sensitive-Solution` header set to `token`; both return the HTTP status and body. A
 /// failed or cancelled confirmation discards everything, and the next call starts with a fresh
-/// challenge (§6.6.2).
+/// challenge (§6.6.2). With a prompt made by [`StepUpPrompt::with_proof`], the request is sent
+/// once, with the proof if there is one.
 ///
 /// # Errors
 ///
 /// Whatever `send` fails with, [`LoginError::Denied`] / [`LoginError::Timeout`] if the user did
-/// not confirm, [`LoginError::Protocol`] if the server challenges again after a proof.
+/// not confirm, [`LoginError::Protocol`] if the server challenges again after a proof from the
+/// browser, [`LoginError::StepUpRequired`] if it challenges a request sent with
+/// [`StepUpPrompt::with_proof`].
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub async fn run_sensitive<F, Fut>(
     http: &reqwest::Client,
     server_url: &str,
@@ -210,20 +378,32 @@ where
     F: Fn(Option<String>) -> Fut,
     Fut: Future<Output = Result<(u16, Vec<u8>), LoginError>>,
 {
-    let (status, body) = send(None).await?;
-    let Some(nonce) = (status == 401).then(|| parse_challenge(&body)).flatten() else {
-        return Ok((status, body));
-    };
-    let login = StepUpLogin::start(http, server_url, hsat, &nonce).await?;
-    (prompt.open)(login.authorize_url());
-    let token = login.complete(prompt.wait).await?;
-    let (status, body) = send(Some(token)).await?;
-    if status == 401 && parse_challenge(&body).is_some() {
-        return Err(LoginError::Protocol(
-            "the server asked for a confirmation again after it was given".into(),
-        ));
+    match &prompt.confirm {
+        Confirm::Proof(proof) => {
+            let (status, body) = send(proof.clone()).await?;
+            match (status == 401).then(|| parse_challenge(&body)).flatten() {
+                Some(nonce) => Err(LoginError::StepUpRequired { nonce }),
+                None => Ok((status, body)),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Confirm::Browser { open, wait } => {
+            let (status, body) = send(None).await?;
+            let Some(nonce) = (status == 401).then(|| parse_challenge(&body)).flatten() else {
+                return Ok((status, body));
+            };
+            let login = StepUpLogin::start(http, server_url, hsat, &nonce).await?;
+            open(login.authorize_url());
+            let token = login.complete(*wait).await?;
+            let (status, body) = send(Some(token)).await?;
+            if status == 401 && parse_challenge(&body).is_some() {
+                return Err(LoginError::Protocol(
+                    "the server asked for a confirmation again after it was given".into(),
+                ));
+            }
+            Ok((status, body))
+        }
     }
-    Ok((status, body))
 }
 
 /// Turns the final answer of [`run_sensitive`] into an error unless it is a success.
@@ -279,5 +459,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((status, body.as_slice()), (200, b"fine".as_slice()));
+    }
+    /// The proofs `send` was called with, and the answers it gives in turn.
+    async fn run_with(
+        prompt: &StepUpPrompt,
+        answers: Vec<(u16, Vec<u8>)>,
+    ) -> (Result<(u16, Vec<u8>), LoginError>, Vec<Option<String>>) {
+        let calls = std::sync::Mutex::new(Vec::new());
+        let answers = std::sync::Mutex::new(answers);
+        let http = reqwest::Client::new();
+        let result = run_sensitive(
+            &http,
+            "http://127.0.0.1:1",
+            &Hsat::new("h"),
+            prompt,
+            |proof| {
+                calls.lock().unwrap().push(proof);
+                let answer = answers.lock().unwrap().remove(0);
+                async move { Ok(answer) }
+            },
+        )
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    fn challenge(nonce: &str) -> Vec<u8> {
+        json!({ "type": "sensitive_action_required", "nonce": nonce, "max_auth_age": 120 })
+            .to_string()
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_proof_goes_with_the_first_request() {
+        crate::tls::install_crypto_provider();
+        let prompt = StepUpPrompt::with_proof(Some("token".into()));
+        let (result, calls) = run_with(&prompt, vec![(204, Vec::new())]).await;
+        assert_eq!(result.unwrap().0, 204);
+        assert_eq!(calls, [Some("token".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn without_a_proof_a_challenge_asks_the_app_for_a_step_up() {
+        crate::tls::install_crypto_provider();
+        let nonce = "n".repeat(43);
+        let prompt = StepUpPrompt::with_proof(None);
+        let (result, calls) = run_with(&prompt, vec![(401, challenge(&nonce))]).await;
+        assert!(
+            matches!(&result, Err(LoginError::StepUpRequired { nonce: n }) if *n == nonce),
+            "{result:?}"
+        );
+        assert_eq!(calls, [None]);
+        // A request that is not sensitive goes through as it is.
+        let (result, _) = run_with(&prompt, vec![(200, b"fine".to_vec())]).await;
+        assert_eq!(result.unwrap(), (200, b"fine".to_vec()));
+    }
+
+    fn redirect() -> StepUpRedirect {
+        StepUpRedirect {
+            redirect_uri: "https://chat.example.org/auth/callback".into(),
+            state: "s1".into(),
+            authorize_url: "https://idp.example.org/authorize?x=1".into(),
+        }
+    }
+
+    #[test]
+    fn a_redirect_step_up_reads_the_proof_from_its_callback() {
+        let r = StepUpRedirect::from_saved(&redirect().to_saved()).unwrap();
+        assert_eq!(r.authorize_url(), "https://idp.example.org/authorize?x=1");
+        let back = "https://chat.example.org/auth/callback";
+        assert_eq!(
+            r.parse_callback_url(&format!("{back}?state=s1&id_token=T"))
+                .unwrap(),
+            "T"
+        );
+        assert!(r.matches_state("state=s1&id_token=T"));
+        assert!(!r.matches_state("state=s2&code=c"));
+        assert!(matches!(
+            r.parse_callback_url(&format!("{back}?state=s2&id_token=T")),
+            Err(LoginError::Callback(_))
+        ));
+        assert!(matches!(
+            r.parse_callback_url("https://chat.example.org/elsewhere?state=s1&id_token=T"),
+            Err(LoginError::Callback(_))
+        ));
+        assert!(matches!(
+            r.parse_callback_url(&format!("{back}?state=s1&error=access_denied")),
+            Err(LoginError::Denied(e)) if e == "access_denied"
+        ));
+        assert!(StepUpRedirect::from_saved("{}").is_err());
     }
 }
