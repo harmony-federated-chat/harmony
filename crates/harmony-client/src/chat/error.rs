@@ -132,6 +132,13 @@ pub enum ChatError {
     /// The client was closed.
     #[error("the client is closed")]
     Closed,
+    /// The actor has no key backup (vault, spec §4.9) on the provider.
+    #[error("there is no key backup to restore")]
+    NoVault,
+    /// The recovery code or the passkey's PRF output does not open the key backup. Nothing was
+    /// kept.
+    #[error("that recovery code or passkey is not right")]
+    VaultKeyWrong,
     /// A sensitive action (core §6.6) the user must confirm at the identity provider, and no
     /// proof was given (`StepUpPrompt::with_proof`): do a `StepUpRedirect` with `nonce` and
     /// call again with its proof.

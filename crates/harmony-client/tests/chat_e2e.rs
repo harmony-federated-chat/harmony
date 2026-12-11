@@ -1345,6 +1345,90 @@ async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
     two.expect_text(&general, "welcome back").await;
 }
 
+/// The first device backs its keys up behind a passkey (PRF wrapper, spec §4.9.2) and is lost.
+/// A new device with the wrong PRF output gets nothing; with the right one it approves itself
+/// with the vault key (§4.2.7, `via: passkey`) and reads the messages sent before it existed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passkey_approves_a_new_device_that_reads_the_old_history() {
+    use harmony_client::chat::ChatError;
+    use harmony_e2ee::vault::WrapperKind;
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (fid, bob_fid) = (w.actor(), w.actor());
+    let mut one = w.device(&fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&one).await;
+    join(&one, &community_id, &bob).await;
+    one.c().send_text(&general, "before the passkey").await.unwrap();
+    bob.expect_text(&general, "before the passkey").await;
+    let prf = [0x42u8; 32];
+    assert!(one.c().vault_wrappers().await.unwrap().is_empty());
+    let wrapper = one
+        .c()
+        .vault_add_passkey(b"cred-1", DOMAIN, &prf)
+        .await
+        .unwrap();
+    assert_eq!(wrapper.kind, WrapperKind::Prf);
+    let listed = one.c().vault_wrappers().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, wrapper.id);
+    assert_eq!(listed[0].rp_id.as_deref(), Some(DOMAIN));
+    assert!(one.c().vault_upload().await.unwrap() >= 1);
+    one.stop();
+
+    let mut two = w.unapproved_device(&fid).await;
+    let status = two.c().vault_status().await.unwrap();
+    assert!(status.exists && status.has_passkey && !status.this_device_holds_key);
+    for (credential, output) in [(&b"cred-1"[..], [0x43u8; 32]), (b"cred-2", prf)] {
+        let err = two
+            .c()
+            .approve_with_passkey(credential, &output)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::VaultKeyWrong), "{err}");
+    }
+    assert!(
+        !two.c().vault_status().await.unwrap().this_device_holds_key,
+        "a wrong PRF output leaves nothing behind"
+    );
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Waiting
+    );
+    two.c().approve_with_passkey(b"cred-1", &prf).await.unwrap();
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    assert!(two.c().vault_status().await.unwrap().this_device_holds_key);
+    assert!(
+        two.texts(&general)
+            .await
+            .contains(&"before the passkey".to_owned()),
+        "the old message is readable"
+    );
+
+    // Wrappers can be replaced: a recovery code in, the passkey out.
+    two.c().vault_create_recovery_code().await.unwrap();
+    two.c().vault_remove_wrapper(&wrapper.id).await.unwrap();
+    let kinds: Vec<_> = two
+        .c()
+        .vault_wrappers()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.kind)
+        .collect();
+    assert_eq!(kinds, [WrapperKind::Recovery]);
+    let err = two
+        .c()
+        .vault_restore_with_passkey(b"cred-1", &prf)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ChatError::VaultKeyWrong), "{err}");
+}
+
 // ---- moderation (chat spec v0.2 §2.12-§2.15) ------------------------------------------------
 
 /// Owner, moderator and member in one community: slow mode with its error and wait, timeouts,

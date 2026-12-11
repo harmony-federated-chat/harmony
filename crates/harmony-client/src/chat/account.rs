@@ -26,6 +26,17 @@ fn e2ee(err: E2eeError) -> ChatError {
     ChatError::from(err)
 }
 
+/// What opens the vault (spec §4.9.2).
+pub(crate) enum VaultSecret<'a> {
+    /// A recovery code.
+    Recovery(&'a str),
+    /// The PRF output of a passkey.
+    Passkey {
+        credential_id: &'a [u8],
+        prf_output: &'a [u8; 32],
+    },
+}
+
 impl<S: ClientStorage> ChatClient<S> {
     // ---- images ------------------------------------------------------------------
 
@@ -332,7 +343,8 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Adds a passkey (WebAuthn PRF) wrapper: `prf_output` is what the platform's PRF returned
-    /// for [`harmony_e2ee::vault::prf_salt`] (spec §4.9.2).
+    /// for [`harmony_e2ee::vault::prf_salt`] (spec §4.9.2). Makes the vault first if there is
+    /// none. Returns the wrapper.
     ///
     /// # Errors
     ///
@@ -342,7 +354,7 @@ impl<S: ClientStorage> ChatClient<S> {
         credential_id: &[u8],
         rp_id: &str,
         prf_output: &[u8; 32],
-    ) -> ChatResult<()> {
+    ) -> ChatResult<Wrapper> {
         self.ensure_vault().await?;
         let wrapper = self
             .engine()
@@ -361,7 +373,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 ),
             )
             .await?;
-        Ok(())
+        Ok(wrapper)
     }
 
     /// Uploads the keys this device has that the vault does not. Returns how many records
@@ -427,29 +439,80 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// If there is no vault or the code does not open it.
+    /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if the code does
+    /// not open it (nothing is kept then).
     pub async fn vault_restore_with_recovery_code(&self, code: &str) -> ChatResult<usize> {
-        let info = self
+        self.vault_unlock(VaultSecret::Recovery(code)).await?;
+        self.vault_download().await
+    }
+
+    /// Opens the vault with a passkey and imports its keys, like
+    /// [`Self::vault_restore_with_recovery_code`]: `prf_output` is what the platform's WebAuthn
+    /// PRF returned for the credential `credential_id` and [`harmony_e2ee::vault::prf_salt`]
+    /// (spec §4.9.2).
+    ///
+    /// # Errors
+    ///
+    /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if no passkey
+    /// wrapper of that credential opens with that output (nothing is kept then).
+    pub async fn vault_restore_with_passkey(
+        &self,
+        credential_id: &[u8],
+        prf_output: &[u8; 32],
+    ) -> ChatResult<usize> {
+        self.vault_unlock(VaultSecret::Passkey {
+            credential_id,
+            prf_output,
+        })
+        .await?;
+        self.vault_download().await
+    }
+
+    /// Opens the vault with `secret` and keeps its key on this device. Nothing is kept if it
+    /// does not open.
+    pub(crate) async fn vault_unlock(&self, secret: VaultSecret<'_>) -> ChatResult<()> {
+        let info = self.vault_info().await?.ok_or(ChatError::NoVault)?;
+        let mut engine = self.engine().lock().await;
+        match secret {
+            VaultSecret::Recovery(code) => engine.vault_unlock_recovery(&info, code),
+            VaultSecret::Passkey {
+                credential_id,
+                prf_output,
+            } => engine.vault_unlock_prf(&info, credential_id, prf_output),
+        }
+        .map_err(|e| match e {
+            E2eeError::VaultUnavailable => ChatError::VaultKeyWrong,
+            other => e2ee(other),
+        })?;
+        super::inner::Inner::save(&engine);
+        Ok(())
+    }
+
+    /// The wrappers of the vault (spec §4.9.1): each is one way to open it, a passkey (`prf`)
+    /// or a recovery code. Empty if there is no vault.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn vault_wrappers(&self) -> ChatResult<Vec<Wrapper>> {
+        Ok(self
             .vault_info()
             .await?
-            .ok_or_else(|| ChatError::protocol("there is no key backup to restore"))?;
-        {
-            let mut engine = self.engine().lock().await;
-            if engine.vault_id().map_err(e2ee)?.is_none() {
-                engine
-                    .vault_unlock_recovery(&info, code)
-                    .map_err(|e| match e {
-                        E2eeError::VaultUnavailable => {
-                            ChatError::protocol("that recovery code is not right")
-                        }
-                        other => e2ee(other),
-                    })?;
-                super::inner::Inner::save(&engine);
-            } else if engine.vault_unlock_recovery(&info, code).is_err() {
-                return Err(ChatError::protocol("that recovery code is not right"));
-            }
-        }
-        self.vault_download().await
+            .map(|info| info.wrappers)
+            .unwrap_or_default())
+    }
+
+    /// Removes the wrapper `id` from the vault: that passkey or recovery code no longer opens
+    /// it. The server keeps the last wrapper while the vault has records.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn vault_remove_wrapper(&self, id: &str) -> ChatResult<()> {
+        self.api()
+            .call(Method::DELETE, &format!("/vault/wrappers/{id}"), &[], None)
+            .await?;
+        Ok(())
     }
 
     /// Deletes the key backup from the provider. A sensitive action (core §6.6): the user

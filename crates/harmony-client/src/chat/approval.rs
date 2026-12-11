@@ -26,6 +26,7 @@ use harmony_e2ee::{ApprovalStatus, E2eeEngine, E2eeError};
 use reqwest::Method;
 use serde_json::{Value, json};
 
+use super::account::VaultSecret;
 use super::client::ChatClient;
 use super::error::{ChatError, ChatResult};
 use super::events::{Event, SignIn};
@@ -505,26 +506,46 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// If there is no vault, the code does not open it, or the actor never registered the
-    /// vault for approvals.
+    /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if the code does
+    /// not open it (nothing is kept then), or if the actor never registered the vault for
+    /// approvals.
     pub async fn approve_with_recovery_code(&self, code: &str) -> ChatResult<()> {
-        let info = self
-            .vault_info()
-            .await?
-            .ok_or_else(|| ChatError::protocol("there is no key backup to restore"))?;
-        let st = {
-            let mut engine = self.engine().lock().await;
-            engine
-                .vault_unlock_recovery(&info, code)
-                .map_err(|e| match e {
-                    E2eeError::VaultUnavailable => {
-                        ChatError::protocol("that recovery code is not right")
-                    }
-                    other => e2ee(other),
-                })?;
-            Inner::save(&engine);
-            engine.approve_self_with_vault("recovery").map_err(e2ee)?
-        };
+        self.approve_with_vault(VaultSecret::Recovery(code), "recovery")
+            .await
+    }
+
+    /// Opens the vault with a passkey, approves this device with it (§4.2.7, `via: passkey`)
+    /// and restores the backed-up keys, like [`Self::approve_with_recovery_code`]. `prf_output`
+    /// is what the platform's WebAuthn PRF returned for the credential `credential_id` and
+    /// [`harmony_e2ee::vault::prf_salt`] (§4.9.2). The spec's new device asks for the passkey
+    /// once no other device answered within 10 seconds (§4.9.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::approve_with_recovery_code`].
+    pub async fn approve_with_passkey(
+        &self,
+        credential_id: &[u8],
+        prf_output: &[u8; 32],
+    ) -> ChatResult<()> {
+        self.approve_with_vault(
+            VaultSecret::Passkey {
+                credential_id,
+                prf_output,
+            },
+            "passkey",
+        )
+        .await
+    }
+
+    async fn approve_with_vault(&self, secret: VaultSecret<'_>, via: &str) -> ChatResult<()> {
+        self.vault_unlock(secret).await?;
+        let st = self
+            .engine()
+            .lock()
+            .await
+            .approve_self_with_vault(via)
+            .map_err(e2ee)?;
         publish(self.api(), &[st], false).await?;
         self.inner.set_waiting(false);
         if let Err(err) = self.vault_download().await {
