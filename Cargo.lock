@@ -1343,6 +1343,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
