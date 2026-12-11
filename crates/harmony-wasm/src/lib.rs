@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+pub mod events;
 pub mod keystore;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]

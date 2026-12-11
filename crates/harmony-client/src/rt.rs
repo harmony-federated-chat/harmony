@@ -53,13 +53,21 @@ pub(crate) async fn sleep(duration: Duration) {
 
 /// Runs `future` for at most `duration`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
-    tokio::time::timeout(duration, future).await.map_err(|_| Elapsed)
+pub(crate) async fn timeout<F: Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, Elapsed> {
+    tokio::time::timeout(duration, future)
+        .await
+        .map_err(|_| Elapsed)
 }
 
 /// Runs `future` for at most `duration`.
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
+pub(crate) async fn timeout<F: Future>(
+    duration: Duration,
+    future: F,
+) -> Result<F::Output, Elapsed> {
     tokio::select! {
         output = future => Ok(output),
         () = sleep(duration) => Err(Elapsed),

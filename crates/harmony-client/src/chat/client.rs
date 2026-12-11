@@ -71,11 +71,7 @@ impl ChatClientConfig {
     }
 }
 
-/// The gateway URL of a server.
-pub(crate) fn gateway_url(server_url: &str) -> String {
-    let base = server_url.trim_end_matches('/').replacen("http", "ws", 1);
-    format!("{base}/.p2/core/v1/gateway")
-}
+pub(crate) use crate::gateway::gateway_url;
 
 /// The stream of [`Event`]s of a [`ChatClient`].
 #[derive(Debug)]

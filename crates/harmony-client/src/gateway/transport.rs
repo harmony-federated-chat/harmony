@@ -87,11 +87,19 @@ pub(crate) fn close_event_frame(code: u16, reason: &str) -> Frame {
     match code {
         1005 => Frame::Closed {
             code: None,
-            reason: if reason.is_empty() { "connection closed".into() } else { reason.into() },
+            reason: if reason.is_empty() {
+                "connection closed".into()
+            } else {
+                reason.into()
+            },
         },
         1006 => Frame::Closed {
             code: None,
-            reason: if reason.is_empty() { "connection lost".into() } else { reason.into() },
+            reason: if reason.is_empty() {
+                "connection lost".into()
+            } else {
+                reason.into()
+            },
         },
         _ => Frame::Closed {
             code: Some(code),

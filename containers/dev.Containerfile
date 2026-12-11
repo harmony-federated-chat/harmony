@@ -3,7 +3,8 @@
 
 # Development and CI toolchain: Rust, the WASM and Windows (mingw, for the portability check)
 # targets, Node and reuse, plus the system libraries the iced desktop client
-# (crates/harmony-desktop) builds against.
+# (crates/harmony-desktop) builds against, and wasm-bindgen for the JavaScript package of
+# harmony-wasm.
 FROM docker.io/library/node:26-bookworm-slim AS node
 
 FROM docker.io/library/rust:1.100.1-bookworm
@@ -24,4 +25,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && /opt/reuse/bin/pip install --no-cache-dir reuse==6.3.0 \
     && ln -s /opt/reuse/bin/reuse /usr/local/bin/reuse \
     && rm -rf /var/lib/apt/lists/*
+# Must be the version of the wasm-bindgen crate in Cargo.lock.
+RUN cargo install wasm-bindgen-cli --version 0.2.130 --locked \
+    && rm -rf /usr/local/cargo/registry
 WORKDIR /src

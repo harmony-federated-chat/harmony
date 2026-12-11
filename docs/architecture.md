@@ -18,6 +18,28 @@ skeleton exists.
 The web client (SvelteKit, `adapter-static`) lives in the harmony-web repository; the server serves its built files and
 needs no separate web host. Its notes: `docs/architecture.md` in harmony-web.
 
+### The client library in the browser (`harmony-wasm`)
+
+`harmony-wasm` exposes sign-in (`Login`, `SignedIn`), enrolment (`Session`), key storage
+(`WebKeyStore`) and the gateway (`Gateway`) to JavaScript; `make wasm-pkg` builds the package and
+`make wasm-smoke` runs it under Node against the compose stack. On wasm32, `harmony-client`
+builds its login, gateway and protocol modules; the chat client (`chat`), the loopback and
+step-up logins, `certs` and `tls` are native-only until they are ported.
+
+- **`Send` on wasm32.** The gateway traits use `MaybeSend`/`MaybeSync` and a `BoxFuture` that is
+  `Send` natively and not on wasm32 (`gateway::transport`). JavaScript values (`WebSocket`,
+  closures, promises) are not `Send`, and the browser has one thread, so a `Send` bound there
+  only forces wrappers that claim thread safety they cannot have (`unsafe impl Send`). The
+  `cfg`-gated bounds keep the native API and its compile-time checks unchanged and need no
+  unsafe code.
+- **Runtime.** There is no Tokio runtime in the browser. `harmony-client`'s `rt` module spawns
+  with Tokio natively and with `wasm_bindgen_futures::spawn_local` on wasm32, and sleeps with
+  `setTimeout`. Tokio's `sync` channels and `select!` work without a runtime; its timers do not,
+  so the gateway driver uses `rt::sleep` and `rt::timeout` instead.
+- **Keys.** `keystore::KeyStore` is an async trait over `StoredSession` (HSAT, PKCS #8 key,
+  ID-Cert). `WebStorageKeyStore` keeps it unencrypted in `localStorage`; the passkey-unlocked
+  vault (F1b) is another implementation of the same trait.
+
 ## Federation
 
 Servers never talk chat to each other; clients talk to each host directly. What

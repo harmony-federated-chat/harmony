@@ -29,6 +29,13 @@ pub use transport::{RootedConnector, TungsteniteConnection, TungsteniteConnector
 #[cfg(target_arch = "wasm32")]
 pub use transport::{WebSocketConnection, WebSocketConnector};
 
+/// The gateway URL of the home server at `server_url` (`https://` becomes `wss://`).
+#[must_use]
+pub fn gateway_url(server_url: &str) -> String {
+    let base = server_url.trim_end_matches('/').replacen("http", "ws", 1);
+    format!("{base}/.p2/core/v1/gateway")
+}
+
 /// Supplies the token for each new connection, so a reconnect after the token was renewed
 /// (an FSAT that expired, a rotated HSAT) uses the current one. Returns `None` if no token is
 /// available at the moment; the last known one is then used.

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# End-to-end check of the WebAssembly client (harmony-wasm) against the compose stack: brings the
+# stack up on spare ports, signs a Pocket ID user in the way a script can (one-time access token
+# instead of a passkey) and runs crates/harmony-wasm/tests/smoke.mjs under Node. That test signs in
+# through the authorize redirects, enrols the session (key and ID-Cert), keeps it in a Web
+# Storage, connects the gateway and waits for the event of a community it creates.
+#
+# WEB_DIR (default ../harmony-web) is the web client checkout the server image bundles.
+# SMOKE_KEEP=1 leaves the stack running for a look.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export WEB_DIR=${WEB_DIR:-../harmony-web}
+PODMAN=${PODMAN:-podman}
+COMPOSE=${COMPOSE:-$PODMAN compose}
+HARMONY_PORT=${SMOKE_HARMONY_PORT:-20010}
+POCKET_ID_PORT=${SMOKE_POCKET_ID_PORT:-20011}
+PROJECT=${SMOKE_PROJECT:-harmony-wasm-smoke}
+IMAGE=${IMAGE:-localhost/harmony-dev}
+TARGET_VOL=${CARGO_TARGET_VOL:-harmony-cargo-target}
+TIMEOUT=${SMOKE_TIMEOUT:-300}
+work=$(mktemp -d)
+envfile=$work/env
+cat > "$envfile" <<EOT
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+POCKET_ID_ENCRYPTION_KEY=$(openssl rand -base64 32)
+POCKET_ID_API_KEY=$(openssl rand -hex 32)
+ADMIN_EMAIL=admin@example.org
+HARMONY_PORT=$HARMONY_PORT
+POCKET_ID_PORT=$POCKET_ID_PORT
+POCKET_ID_APP_URL=http://localhost:$POCKET_ID_PORT
+EOT
+# Own image name, so the stack does not replace the image of other work.
+cat > "$work/override.yaml" <<EOT
+services:
+  harmony:
+    image: localhost/harmony-server:wasm-smoke
+EOT
+compose() { $COMPOSE -p "$PROJECT" -f compose.yaml -f "$work/override.yaml" --env-file "$envfile" "$@"; }
+
+cleanup() {
+    status=$?
+    [ "$status" -ne 0 ] && { echo "wasm smoke failed; logs follow" >&2; compose logs --tail 40 >&2 || true; }
+    if [ -z "${SMOKE_KEEP:-}" ]; then
+        compose down -v --remove-orphans >/dev/null 2>&1 || true
+    else
+        echo "SMOKE_KEEP set: stack $PROJECT left running" >&2
+    fi
+    rm -rf "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+
+base=http://localhost:$HARMONY_PORT
+api_key=$(sed -n 's/^POCKET_ID_API_KEY=//p' "$envfile")
+fetch() { curl -fsS --max-time 5 "$1"; }
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+pid_post() { curl -fsS --max-time 10 -X "$1" -H "Content-Type: application/json" -H "X-API-KEY: $api_key" -d "$3" "http://localhost:$POCKET_ID_PORT/api/$2"; }
+pid_api() { curl -fsS --max-time 5 -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/$1"; }
+in_dev() {
+    $PODMAN run --rm --network host --security-opt label=disable -v "$PWD":/src \
+        -v harmony-cargo-registry:/usr/local/cargo/registry -v "$TARGET_VOL":/cache/target \
+        -v "$work":/work -e CARGO_TARGET_DIR=/cache/target -w /src "$@"
+}
+
+# The package first: a build error should not wait for the stack.
+pkg=/cache/target/wasm-smoke-pkg
+in_dev "$IMAGE" sh -ec "cargo build -p harmony-wasm --target wasm32-unknown-unknown
+    wasm-bindgen --target nodejs --out-dir $pkg /cache/target/wasm32-unknown-unknown/debug/harmony_wasm.wasm"
+echo "ok: the nodejs package is built"
+
+compose down -v --remove-orphans >/dev/null 2>&1 || true
+# podman-compose cannot pass the web client as a build context, so the image is built here.
+$PODMAN build --format docker --build-context websrc="$WEB_DIR" \
+    -t localhost/harmony-server:wasm-smoke -f Containerfile .
+compose up -d
+deadline=$((SECONDS + TIMEOUT))
+until [ "$(fetch "$base/readyz" 2>/dev/null || true)" = ready ]; do
+    [ "$SECONDS" -ge "$deadline" ] && { echo "harmony did not become ready" >&2; exit 1; }; sleep 2
+done
+until fetch "http://localhost:$POCKET_ID_PORT/.well-known/openid-configuration" >/dev/null 2>&1; do
+    [ "$SECONDS" -ge "$deadline" ] && { echo "pocket-id did not start" >&2; exit 1; }; sleep 2
+done
+until compose logs harmony 2>&1 | grep -q "identity provider setup done"; do
+    [ "$SECONDS" -ge "$deadline" ] && { echo "harmony did not set Pocket ID up" >&2; exit 1; }; sleep 2
+done
+echo "ok: the stack is up"
+
+# A Pocket ID user, synced to Harmony, with an identity provider session in a cookie jar: the
+# browser's state once the user has signed in at Pocket ID.
+provider=$(pid_api oidc/clients/harmony/scim-service-provider | json "d['id']")
+id=$(pid_post POST users '{"username":"wasm","email":"wasm@example.org","emailVerified":true,"firstName":"Wasm","lastName":"Test","displayName":"Wasm Test","isAdmin":false}' | json "d['id']")
+curl -fsS --max-time 60 -X POST -H "X-API-KEY: $api_key" "http://localhost:$POCKET_ID_PORT/api/scim/service-provider/$provider/sync" >/dev/null
+wait=$((SECONDS + 60))
+until compose exec -T postgres psql -U harmony -d harmony -tA -c "SELECT count(*) FROM actors WHERE external_id = '$id' AND active" | grep -q '^1$'; do
+    [ "$SECONDS" -ge "$wait" ] && { echo "no actor for the test user" >&2; exit 1; }; sleep 2
+done
+otp=$(pid_post POST "users/$id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
+curl -fsS --max-time 10 -c "$work/idp.cookies" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
+echo "ok: the user has an identity provider session"
+
+in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e WASM_PKG=$pkg \
+    "$IMAGE" node crates/harmony-wasm/tests/smoke.mjs
+echo "wasm smoke test passed"

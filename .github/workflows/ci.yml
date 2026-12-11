@@ -75,5 +75,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - run: cargo build --workspace
       - run: cargo build -p harmony-wasm --target wasm32-unknown-unknown
+      # The JavaScript package; the CLI must be the wasm-bindgen version of Cargo.lock.
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: wasm-bindgen --target web --out-dir crates/harmony-wasm/pkg target/wasm32-unknown-unknown/debug/harmony_wasm.wasm
       - run: cargo build -p harmony-e2ee --target wasm32-unknown-unknown
       - run: cargo check -p harmony-client --target x86_64-pc-windows-gnu

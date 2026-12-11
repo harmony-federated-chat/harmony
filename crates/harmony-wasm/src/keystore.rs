@@ -6,8 +6,8 @@
 //!
 //! [`WebStorageKeyStore`] keeps them in a Web Storage (`localStorage`) as plain JSON; the
 //! encrypted vault unlocked with a passkey comes later (F1b) as another [`KeyStore`].
-//! [`MemoryKeyStore`] is for tests. The methods are async so that a store can use IndexedDB
-//! or WebCrypto.
+//! [`MemoryKeyStore`] is for tests. The methods are async so that a store can use
+//! `IndexedDB` or `WebCrypto`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -113,6 +113,10 @@ impl StoredSession {
     }
 
     /// The session as the text a store keeps.
+    ///
+    /// # Panics
+    ///
+    /// Never: a session is plain strings.
     #[must_use]
     pub fn encode(&self) -> String {
         let record = Record {
@@ -131,7 +135,10 @@ impl StoredSession {
         let record: Record = serde_json::from_str(text)
             .map_err(|e| KeyStoreError(format!("unreadable session: {e}")))?;
         if record.v != FORMAT {
-            return Err(KeyStoreError(format!("unknown session format {}", record.v)));
+            return Err(KeyStoreError(format!(
+                "unknown session format {}",
+                record.v
+            )));
         }
         Ok(record.session)
     }
@@ -140,8 +147,10 @@ impl StoredSession {
 /// Keeps sessions by name (for example one per account).
 pub trait KeyStore {
     /// The session saved under `name`, if any.
-    fn load<'a>(&'a self, name: &'a str)
-    -> LocalBoxFuture<'a, Result<Option<StoredSession>, KeyStoreError>>;
+    fn load<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Option<StoredSession>, KeyStoreError>>;
     /// Saves `session` under `name`, replacing what was there.
     fn save<'a>(
         &'a self,
@@ -193,6 +202,95 @@ impl KeyStore for MemoryKeyStore {
     }
 }
 
+/// The JavaScript side of [`WebStorageKeyStore`].
+#[cfg(target_arch = "wasm32")]
+mod js {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        /// Anything with the Web Storage methods: `localStorage`, `sessionStorage` or a
+        /// stand-in with `getItem`, `setItem` and `removeItem`.
+        #[wasm_bindgen(typescript_type = "Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>")]
+        #[derive(Clone)]
+        pub type StorageLike;
+
+        #[wasm_bindgen(method, catch, js_name = getItem)]
+        pub fn get_item(this: &StorageLike, key: &str) -> Result<Option<String>, JsValue>;
+
+        #[wasm_bindgen(method, catch, js_name = setItem)]
+        pub fn set_item(this: &StorageLike, key: &str, value: &str) -> Result<(), JsValue>;
+
+        #[wasm_bindgen(method, catch, js_name = removeItem)]
+        pub fn remove_item(this: &StorageLike, key: &str) -> Result<(), JsValue>;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use js::StorageLike;
+
+/// A store in a Web Storage (`localStorage`), unencrypted: anyone who can run script on the
+/// origin can read it. Each session is one item, `harmony.session.<name>`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
+pub struct WebStorageKeyStore {
+    storage: StorageLike,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebStorageKeyStore {
+    /// A store in `storage`.
+    #[must_use]
+    pub fn new(storage: StorageLike) -> Self {
+        Self { storage }
+    }
+
+    fn item(name: &str) -> String {
+        format!("harmony.session.{name}")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage_error(value: &wasm_bindgen::JsValue) -> KeyStoreError {
+    KeyStoreError(format!("web storage: {value:?}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+impl KeyStore for WebStorageKeyStore {
+    fn load<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Option<StoredSession>, KeyStoreError>> {
+        Box::pin(async move {
+            self.storage
+                .get_item(&Self::item(name))
+                .map_err(|e| storage_error(&e))?
+                .map(|text| StoredSession::decode(&text))
+                .transpose()
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a StoredSession,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            self.storage
+                .set_item(&Self::item(name), &session.encode())
+                .map_err(|e| storage_error(&e))
+        })
+    }
+
+    fn remove<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            self.storage
+                .remove_item(&Self::item(name))
+                .map_err(|e| storage_error(&e))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::task::{Context, Poll, Waker};
@@ -206,7 +304,10 @@ mod tests {
     /// Runs a future that never waits (the memory store's).
     fn ready<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
-        match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
             Poll::Ready(v) => v,
             Poll::Pending => panic!("the future waited"),
         }
@@ -225,8 +326,15 @@ mod tests {
         let home = IdCert::self_sign(&home_csr, &home_key, Serial::try_from(1).unwrap(), validity)
             .unwrap();
         let csr = IdCsr::actor(&fid, session_id, &key).unwrap();
-        let cert =
-            IdCert::issue(&csr, &home, &home_key, Serial::try_from(5).unwrap(), validity, 1).unwrap();
+        let cert = IdCert::issue(
+            &csr,
+            &home,
+            &home_key,
+            Serial::try_from(5).unwrap(),
+            validity,
+            1,
+        )
+        .unwrap();
         Enrollment {
             key,
             session_id: "d0123456789ab".parse().unwrap(),
@@ -246,11 +354,17 @@ mod tests {
         assert_eq!(s.session_id, "d0123456789ab");
         assert_eq!(s.hsat, "hsat-1");
         assert_eq!(s.server_url, "http://localhost:8080");
-        assert_eq!(s.signing_key().unwrap().verifying_key(), e.key.verifying_key());
+        assert_eq!(
+            s.signing_key().unwrap().verifying_key(),
+            e.key.verifying_key()
+        );
         assert_eq!(s.cert().unwrap(), e.cert);
         // Debug output shows no secret.
         let debug = format!("{s:?}");
-        assert!(!debug.contains("hsat-1") && !debug.contains("PRIVATE KEY"), "{debug}");
+        assert!(
+            !debug.contains("hsat-1") && !debug.contains("PRIVATE KEY"),
+            "{debug}"
+        );
     }
 
     #[test]

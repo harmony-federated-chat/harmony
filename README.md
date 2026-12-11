@@ -117,10 +117,13 @@ Other targets:
 - `fmt`, `lint`, `test`, `build`;
 - `test-db`: database tests against a throwaway PostgreSQL;
 - `image`: the server container image;
-- `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they build the image and need the harmony-web checkout, `WEB_DIR`).
+- `smoke` and `fed-smoke`: end-to-end runs of one and two servers (they build the image and need the harmony-web checkout, `WEB_DIR`);
+- `wasm-pkg`: the JavaScript package of `harmony-wasm` in `crates/harmony-wasm/pkg`;
+- `wasm-smoke`: sign-in, ID-Cert and gateway of the WebAssembly client under Node against the compose stack (needs `WEB_DIR` too).
 
 CI (`.github/workflows/`): `ci.yml` runs the same checks as `make check` on every push and pull
-request. `image.yml` builds the server image with the web client from harmony-web and publishes it
+request, and builds the JavaScript package of `harmony-wasm` with `wasm-bindgen`. The end-to-end
+runs (`smoke`, `fed-smoke`, `wasm-smoke`) need the compose stack and stay local. `image.yml` builds the server image with the web client from harmony-web and publishes it
 to `ghcr.io/harmony-federated-chat/harmony-server`: `main` and `sha-<commit>` on every push to main,
 `<version>` on `v*` tags, and a nightly rebuild of `main` so web client changes land. It reads
 harmony-web with the read-only deploy key in the `HARMONY_WEB_DEPLOY_KEY` secret.

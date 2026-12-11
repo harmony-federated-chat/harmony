@@ -21,7 +21,7 @@ RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:Z $(GIT_MOUNT) \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target -w /src $(IMAGE)
 
-.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke
+.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke
 
 dev-image:
 	$(PODMAN) build -t $(IMAGE) -f containers/dev.Containerfile containers
@@ -76,6 +76,20 @@ image:
 # End-to-end test of the compose stack.
 smoke:
 	PODMAN="$(PODMAN)" scripts/smoke.sh
+
+# The JavaScript package of harmony-wasm in crates/harmony-wasm/pkg (WASM_TARGET: web, bundler
+# or nodejs; see wasm-bindgen).
+WASM_TARGET ?= web
+wasm-pkg:
+	$(RUN) sh -ec 'cargo build -p harmony-wasm --target wasm32-unknown-unknown --release; \
+		wasm-bindgen --target $(WASM_TARGET) --out-dir crates/harmony-wasm/pkg \
+			/cache/target/wasm32-unknown-unknown/release/harmony_wasm.wasm'
+
+# End-to-end test of the WebAssembly client (sign-in, ID-Cert, gateway) under Node against the
+# compose stack, like the desktop smoke test.
+wasm-smoke:
+	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CARGO_TARGET_VOL="$(CARGO_TARGET_VOL)" WEB_DIR="$(WEB_DIR)" \
+		scripts/wasm-smoke.sh
 
 # Two full stacks (a.localhost, b.localhost) with a private test CA, to try and test
 # federation; see docs/federation-testing.md. Needs port 443 unless FED_HTTPS_PORT is set.

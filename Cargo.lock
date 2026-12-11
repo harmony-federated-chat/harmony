@@ -1335,10 +1335,13 @@ dependencies = [
  "harmony-client",
  "harmony-core",
  "harmony-markdown",
+ "js-sys",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

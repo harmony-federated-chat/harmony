@@ -86,6 +86,12 @@ impl PendingLogin {
         &self.authorize_url
     }
 
+    /// The home server's URL, without a trailing slash.
+    #[must_use]
+    pub fn server_url(&self) -> &str {
+        &self.base
+    }
+
     /// The redirect URI of this login.
     #[must_use]
     pub fn redirect_uri(&self) -> &str {
@@ -148,6 +154,10 @@ impl PendingLogin {
 
     /// The login as text, to keep while the browser is at the authorize URL (a web client's
     /// page is gone by then). It holds the PKCE verifier: keep it in session storage only.
+    ///
+    /// # Panics
+    ///
+    /// Never: a login is plain strings.
     #[must_use]
     pub fn to_saved(&self) -> String {
         serde_json::to_string(self).expect("a login is representable as JSON")
@@ -274,7 +284,10 @@ mod tests {
     #[test]
     fn a_callback_url_is_read_at_the_redirect_uri() {
         let login = pending();
-        let url = format!("http://127.0.0.1:5000/callback?code=abc&state={}", login.state);
+        let url = format!(
+            "http://127.0.0.1:5000/callback?code=abc&state={}",
+            login.state
+        );
         assert_eq!(login.parse_callback_url(&url).unwrap(), "abc");
         let elsewhere = format!("http://127.0.0.1:5000/other?code=abc&state={}", login.state);
         assert!(matches!(
