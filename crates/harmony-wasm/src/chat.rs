@@ -124,6 +124,19 @@ export type CommunityView = Record<string, unknown> & {
   channels: Channel[];
 };
 export type Invite = Record<string, unknown> & { code: string };
+/** A member of a community (harmony-chat §2.6). */
+export type Member = Record<string, unknown> & {
+  community_id: string;
+  fid: string;
+  nick: string | null;
+  roles: string[];
+  joined_at: number;
+};
+/** A page of a list; `next` is the cursor of the next page, absent on the last. */
+export interface Paged<T> {
+  items: T[];
+  next?: unknown;
+}
 
 /** The `name` of an `Error` a `ChatClient` promise rejects with, where the app reacts to it:
  * `StepUpRequired` (a sensitive action to confirm, with `nonce`), `NoVault` (the account has no
@@ -436,6 +449,11 @@ chat_methods! {
     /// Joins a community of the home server with an invite code.
     "acceptInvite" fn accept_invite(code: String) -> "Promise<Record<string, unknown>>" =
         |c| json(&c.accept_invite(&code).await.map_err(chat_error)?);
+
+    /// A page of the members of `community`, sorted by FID; `after` is the previous page's
+    /// `next`.
+    "listMembers" fn list_members(community: String, after: Option<String>) -> "Promise<Paged<Member>>" =
+        |c| json(&c.list_members(&community, after.as_deref(), None).await.map_err(chat_error)?);
 
     /// The account's DMs.
     "listDms" fn list_dms() -> "Promise<Channel[]>" =
