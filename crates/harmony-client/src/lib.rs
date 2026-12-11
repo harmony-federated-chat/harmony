@@ -3,10 +3,7 @@
 
 //! Client library for polyproto home servers.
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod certs;
-// The chat client (MLS groups, hosts, renewal tasks) is native-only until it is ported (F2).
-#[cfg(not(target_arch = "wasm32"))]
 pub mod chat;
 pub mod extensions;
 pub mod federation;

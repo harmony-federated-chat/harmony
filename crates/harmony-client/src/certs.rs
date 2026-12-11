@@ -15,7 +15,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::rt::Instant;
 
 use harmony_core::certs::{IdCert, IdCsr};
 use harmony_core::fid::Fid;
@@ -76,7 +78,9 @@ struct Shared {
 #[derive(Clone)]
 pub struct HttpCertResolver {
     shared: Arc<Shared>,
+    #[cfg(not(target_arch = "wasm32"))]
     runtime: tokio::runtime::Handle,
+    #[cfg(not(target_arch = "wasm32"))]
     blocking: bool,
 }
 
@@ -87,9 +91,7 @@ impl std::fmt::Debug for HttpCertResolver {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    crate::rt::unix_ms() / 1000
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
@@ -97,12 +99,13 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
 }
 
 impl HttpCertResolver {
-    /// A resolver that fetches with `http` (which decides which roots are trusted). Must be
-    /// created inside a Tokio runtime, whose handle runs the fetches.
+    /// A resolver that fetches with `http` (which decides which roots are trusted). Natively it
+    /// must be created inside a Tokio runtime, whose handle runs the fetches; on wasm32 they
+    /// run on the browser's event loop.
     ///
     /// # Panics
     ///
-    /// Outside a Tokio runtime.
+    /// Natively, outside a Tokio runtime.
     #[must_use]
     pub fn new(http: reqwest::Client) -> Self {
         Self {
@@ -112,7 +115,9 @@ impl HttpCertResolver {
                 state: Mutex::new(State::default()),
                 updated: Arc::new(Notify::new()),
             }),
+            #[cfg(not(target_arch = "wasm32"))]
             runtime: tokio::runtime::Handle::current(),
+            #[cfg(not(target_arch = "wasm32"))]
             blocking: false,
         }
     }
@@ -146,6 +151,7 @@ impl HttpCertResolver {
     /// [`Lookup::Pending`]. For callers that cannot ask again, such as processing a Welcome,
     /// which consumes the device's key package. Only on a multi-threaded Tokio runtime: the
     /// wait blocks a worker thread (`block_in_place`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub const fn blocking(mut self) -> Self {
         self.blocking = true;
@@ -242,6 +248,21 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
     shared.updated.notify_one();
 }
 
+impl HttpCertResolver {
+    /// Runs a fetch in the background: on the resolver's Tokio runtime natively (the engine may
+    /// ask from outside it), on the event loop on wasm32.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::unused_self))]
+    fn spawn(
+        &self,
+        task: impl std::future::Future<Output = ()> + crate::gateway::MaybeSend + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.runtime.spawn(task);
+        #[cfg(target_arch = "wasm32")]
+        crate::rt::spawn(task);
+    }
+}
+
 impl CertResolver for HttpCertResolver {
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
         let (key, session) = (fid.to_string(), session_id.to_string());
@@ -253,6 +274,7 @@ impl CertResolver for HttpCertResolver {
             .insert(key.clone())
         {
             let task = resolve_approvals(Arc::clone(&self.shared), fid.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
                 tokio::task::block_in_place(|| self.runtime.block_on(task));
                 return lock(&self.shared.state)
@@ -260,7 +282,7 @@ impl CertResolver for HttpCertResolver {
                     .get(&key)
                     .map_or(Lookup::Pending, |(s, _)| Lookup::Found(s.clone()));
             }
-            self.runtime.spawn(task);
+            self.spawn(task);
         }
         Lookup::Pending
     }
@@ -278,11 +300,12 @@ impl CertResolver for HttpCertResolver {
         if start && state.inflight.insert(key.clone()) {
             drop(state);
             let task = resolve(Arc::clone(&self.shared), fid.clone(), session_id.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
                 tokio::task::block_in_place(|| self.runtime.block_on(task));
                 return self.cached(&key).unwrap_or(Lookup::Pending);
             }
-            self.runtime.spawn(task);
+            self.spawn(task);
         }
         Lookup::Pending
     }

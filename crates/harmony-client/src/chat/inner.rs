@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::rt::Instant;
 
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace, ServerPayload};
 use harmony_core::namespace::Namespace;
@@ -309,7 +311,7 @@ impl<S: ClientStorage> Inner<S> {
                 self.refresh_channels().await?;
                 continue;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(250), changed).await;
+            let _ = crate::rt::timeout(Duration::from_millis(250), changed).await;
         }
     }
 
@@ -695,7 +697,7 @@ impl<S: ClientStorage> Inner<S> {
             ) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::rt::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -856,7 +858,7 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 Err(E2eeError::CertPending) if attempt < 10 => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::rt::sleep(Duration::from_millis(200)).await;
                 }
                 Err(err) => {
                     // Lost or corrupted state: rejoin with a fresh key (§4.4.7).
@@ -968,7 +970,7 @@ impl<S: ClientStorage> Inner<S> {
             match r {
                 Err(E2eeError::CertPending) if attempt < 40 => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::rt::sleep(Duration::from_millis(200)).await;
                 }
                 other => break other?,
             }
@@ -1173,7 +1175,7 @@ impl<S: ClientStorage> Inner<S> {
         if message.content == MessageContent::Pending(Pending::Key) {
             let this = Arc::clone(self);
             let channel = message.channel_id.clone();
-            tokio::spawn(async move {
+            crate::rt::spawn(async move {
                 if let Err(err) = this.ensure_history(&channel, false).await {
                     tracing::debug!(%err, "history request failed");
                 }

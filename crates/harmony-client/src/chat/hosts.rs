@@ -333,7 +333,7 @@ impl<S: ClientStorage> Registry<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(self.home_domain.clone(), Arc::clone(&inner));
-        tokio::spawn(Arc::clone(&inner).run(gateway_events));
+        crate::rt::spawn(Arc::clone(&inner).run(gateway_events));
         inner
     }
 
@@ -342,8 +342,7 @@ impl<S: ClientStorage> Registry<S> {
     pub(crate) fn host<'a>(
         self: &'a Arc<Self>,
         domain: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ChatResult<Arc<Inner<S>>>> + Send + 'a>>
-    {
+    ) -> crate::gateway::transport::BoxFuture<'a, ChatResult<Arc<Inner<S>>>> {
         // Boxed: opening a host spawns the task that may open another one.
         Box::pin(self.open(domain))
     }
@@ -371,7 +370,7 @@ impl<S: ClientStorage> Registry<S> {
         );
         config.token_provider = Some(super::auth::provider_of(&tokens));
         config.services = vec![super::SERVICE.to_owned()];
-        let (gateway, events) = GatewayClient::connect_native(config);
+        let (gateway, events) = super::connect_gateway(config);
         let inner = Arc::new(Inner::new(
             api,
             domain.to_owned(),
@@ -387,7 +386,7 @@ impl<S: ClientStorage> Registry<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(domain.to_owned(), Arc::clone(&inner));
-        tokio::spawn(Arc::clone(&inner).run(events));
+        crate::rt::spawn(Arc::clone(&inner).run(events));
         self.carry_read_receipt_opt_out(&inner).await;
         self.carry_status(&inner).await;
         Ok(inner)

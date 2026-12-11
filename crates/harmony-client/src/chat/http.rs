@@ -256,10 +256,11 @@ enum Body<'a> {
 /// The HTTP client: it trusts `HARMONY_EXTRA_CA_FILE` too (see [`crate::tls`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn client() -> ChatResult<reqwest::Client> {
-    crate::tls::http_client().map_err(ChatError::Transport)
+    super::http_client().map_err(ChatError::Transport)
 }
 
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::unnecessary_wraps)]
 fn client() -> ChatResult<reqwest::Client> {
     Ok(reqwest::Client::new())
 }

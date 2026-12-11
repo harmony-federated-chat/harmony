@@ -51,9 +51,7 @@ pub type PersonaSigner<'a> = &'a (dyn Fn(&str) -> Result<PersonaCert, String> + 
 /// A fresh ULID for a DM the caller creates with a persona (the certificate is scoped to it).
 fn new_dm_id() -> String {
     const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u128::from(u64::try_from(d.as_millis()).unwrap_or(0)));
+    let ms = u128::from(crate::rt::unix_ms());
     let value = (ms << 80) | (rand::random::<u128>() & ((1u128 << 80) - 1));
     (0..26)
         .map(|i| CROCKFORD[usize::try_from((value >> (5 * (25 - i))) & 31).unwrap_or(0)] as char)
@@ -314,15 +312,15 @@ impl<S: ClientStorage> ChatClient<S> {
         fid: &harmony_core::fid::Fid,
         session: &harmony_core::session_id::SessionId,
     ) -> Result<harmony_e2ee::SessionCerts, PersonaRejected> {
-        let deadline = std::time::Instant::now() + LOOKUP_WAIT;
+        let deadline = crate::rt::Instant::now() + LOOKUP_WAIT;
         loop {
             match self.resolver().session_certs(fid, session) {
                 Lookup::Found(certs) => return Ok(certs),
                 Lookup::NotFound => return Err(PersonaRejected::Unknown),
-                Lookup::Pending if std::time::Instant::now() >= deadline => {
+                Lookup::Pending if crate::rt::Instant::now() >= deadline => {
                     return Err(PersonaRejected::Unknown);
                 }
-                Lookup::Pending => tokio::time::sleep(Duration::from_millis(100)).await,
+                Lookup::Pending => crate::rt::sleep(Duration::from_millis(100)).await,
             }
         }
     }

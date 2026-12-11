@@ -114,7 +114,25 @@ pub async fn check_server(
 }
 
 pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    crate::rt::unix_ms()
+}
+
+/// The HTTP client of the chat client: natively with the roots of `HARMONY_EXTRA_CA_FILE`
+/// (`tls`), in the browser its `fetch`.
+#[cfg_attr(target_arch = "wasm32", allow(clippy::unnecessary_wraps))]
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::tls::http_client();
+    #[cfg(target_arch = "wasm32")]
+    Ok(reqwest::Client::new())
+}
+
+/// Connects a gateway on the platform's WebSocket: the native transport, or the browser's.
+pub(crate) fn connect_gateway(
+    config: crate::gateway::GatewayClientConfig,
+) -> (crate::gateway::GatewayClient, crate::gateway::GatewayEvents) {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::gateway::GatewayClient::connect_native(config);
+    #[cfg(target_arch = "wasm32")]
+    crate::gateway::GatewayClient::connect(crate::gateway::WebSocketConnector, config)
 }

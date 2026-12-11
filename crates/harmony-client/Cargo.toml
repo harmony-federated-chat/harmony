@@ -26,11 +26,11 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Linear-time regular expressions for the content rules of auto-moderation (chat spec §2.14b).
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 tracing = "0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

@@ -384,7 +384,7 @@ mod tests {
         // Classic catastrophic backtracking is linear here.
         let c = rules(rule(RuleKind::Regex, &[r"(a+)+$"], &[RuleAction::Block]));
         let text = format!("{}b", "a".repeat(100_000));
-        let start = std::time::Instant::now();
+        let start = crate::rt::Instant::now();
         assert!(c.first_match(&text, &[]).is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }

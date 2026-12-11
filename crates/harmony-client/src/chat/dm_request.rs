@@ -219,7 +219,7 @@ impl<S: ClientStorage> Registry<S> {
             match statement.verify(peer, &*self.resolver, super::now_ms()) {
                 Ok(()) => return Some(statement),
                 Err(E2eeError::CertPending) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::rt::sleep(Duration::from_millis(200)).await;
                 }
                 Err(err) => {
                     tracing::warn!(%err, %peer, "the request key does not verify");
@@ -321,7 +321,7 @@ impl<S: ClientStorage> Registry<S> {
                             break;
                         }
                         Err(E2eeError::CertPending) => {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            crate::rt::sleep(Duration::from_millis(200)).await;
                         }
                         Err(_) => break,
                     }

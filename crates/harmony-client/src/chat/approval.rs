@@ -13,7 +13,9 @@
 //! user compares ([`ChatClient::start_verification`]).
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::rt::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,6 +23,7 @@ use harmony_core::keys::VerifyingKey;
 use harmony_e2ee::approval::{ApprovalSet, ApprovalStatement};
 use harmony_e2ee::pairing::{self, MAX_ROUNDS, SECRET_LEN};
 use harmony_e2ee::{ApprovalStatus, E2eeEngine, E2eeError};
+#[cfg(not(target_arch = "wasm32"))]
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -110,7 +113,7 @@ pub(crate) async fn settle<S: ClientStorage>(
             match engine.migration_statements(resolver) {
                 Err(E2eeError::CertPending) if attempt < 40 => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    crate::rt::sleep(Duration::from_millis(100)).await;
                 }
                 other => break other.map_err(e2ee)?,
             }
@@ -342,7 +345,7 @@ async fn key_when_known<S: ClientStorage>(
         match engine.session_key(session, resolver) {
             Err(E2eeError::CertPending) if attempt < 50 => {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                crate::rt::sleep(Duration::from_millis(100)).await;
             }
             other => return other.map_err(e2ee),
         }
@@ -435,7 +438,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 &json!({ "session_id": session_id, "stage": "nonce", "value": b64(&nonce) }),
             )
             .await?;
-        if let Ok(Ok(code)) = tokio::time::timeout(CODE_WAIT, answer).await {
+        if let Ok(Ok(code)) = crate::rt::timeout(CODE_WAIT, answer).await {
             Ok(code)
         } else {
             self.inner.pairing().checks.remove(session_id);

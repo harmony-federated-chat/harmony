@@ -45,7 +45,7 @@ pub struct RenewingTokenSource {
     renewing: tokio::sync::Mutex<()>,
     retry: Duration,
     /// When the last renewal failed: requests do not hammer a server that is down.
-    failed_at: Mutex<Option<std::time::Instant>>,
+    failed_at: Mutex<Option<crate::rt::Instant>>,
 }
 
 impl std::fmt::Debug for RenewingTokenSource {
@@ -168,7 +168,7 @@ impl RenewingTokenSource {
                 *self
                     .failed_at
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
+                    .unwrap_or_else(PoisonError::into_inner) = Some(crate::rt::Instant::now());
                 return Err(e);
             }
         };
@@ -185,7 +185,7 @@ impl RenewingTokenSource {
         loop {
             let wait = due_in(&self.cert(), now()).min(MAX_SLEEP);
             if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
+                crate::rt::sleep(wait).await;
                 continue;
             }
             match self.renew_if_due().await {
@@ -202,7 +202,7 @@ impl RenewingTokenSource {
                 }
                 Err(e) => {
                     on_event(RenewEvent::Failed(e.to_string())).await;
-                    tokio::time::sleep(self.retry).await;
+                    crate::rt::sleep(self.retry).await;
                 }
             }
         }

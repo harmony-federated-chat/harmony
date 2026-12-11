@@ -31,7 +31,7 @@ use super::model::{
     Role, ServerInfo, Space,
 };
 use super::threads::SendTarget;
-use crate::gateway::{GatewayClient, GatewayClientConfig};
+use crate::gateway::GatewayClientConfig;
 
 /// Settings of a [`ChatClient`].
 #[derive(Debug, Clone)]
@@ -165,7 +165,7 @@ impl<S: ClientStorage> ChatClient<S> {
         resolver: Arc<dyn CertResolver + Send + Sync>,
     ) -> ChatResult<(Self, ChatEvents)> {
         // Refuse a server without a compatible harmony-chat before touching any credentials.
-        let http = crate::tls::http_client().map_err(ChatError::Transport)?;
+        let http = super::http_client().map_err(ChatError::Transport)?;
         super::check_server(&http, &config.server_url).await?;
         let (key, cert) = tokens.identity()?;
         let clock = || super::now_ms();
@@ -202,7 +202,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
         gateway_config.token_provider = Some(super::auth::provider_of(&tokens));
         gateway_config.services = vec![super::SERVICE.to_owned()];
-        let (gateway, gateway_events) = GatewayClient::connect_native(gateway_config);
+        let (gateway, gateway_events) = super::connect_gateway(gateway_config);
         let (tx, rx) = mpsc::unbounded_channel();
         // The home server is at `server_url`, whatever its domain: service discovery for
         // an actor of the home domain asks it.
@@ -1369,7 +1369,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Ok(e) => e,
                 Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
                     // Not in the group yet: the welcome is on its way.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::rt::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -1395,7 +1395,7 @@ impl<S: ClientStorage> ChatClient<S> {
                         host.set_group(channel_id, g);
                     }
                     host.catch_up(&envelope.group_id).await?;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    crate::rt::sleep(Duration::from_millis(150)).await;
                 }
                 Err(e) => return Err(e),
             }

@@ -212,7 +212,7 @@ impl<S: ClientStorage> Registry<S> {
     /// Starts the background reading of the inbox, for the `ready` and `inbox.item` events.
     pub(crate) fn process_inbox_soon(self: &Arc<Self>) {
         let registry = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             if let Err(err) = registry.process_inbox().await {
                 tracing::warn!(%err, "reading the inbox failed");
             }

@@ -4,7 +4,7 @@
 //! Persistence of the encryption engine. The engine writes into a [`Storage`]; the chat client
 //! calls [`Persist::persist`] after every operation that changed it.
 
-use harmony_e2ee::{MemoryStore, Storage, StorageError};
+use harmony_e2ee::{MemoryStore, StorageError};
 
 /// A storage that can write itself out.
 pub trait Persist {
@@ -29,7 +29,9 @@ pub use file::FileStore;
 mod file {
     use std::path::{Path, PathBuf};
 
-    use super::{MemoryStore, Persist, Storage, StorageError};
+    use harmony_e2ee::Storage;
+
+    use super::{MemoryStore, Persist, StorageError};
     use crate::seal::{self, SealKey};
 
     /// A file-backed store: one JSON file per device below a data directory, replaced
