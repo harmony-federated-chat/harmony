@@ -6,6 +6,7 @@ use harmony_core::{
     pkce,
 };
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
 use super::{Hsat, LoginError, base, check};
@@ -20,7 +21,7 @@ pub struct LoginOutcome {
 }
 
 /// A started login: the PKCE verifier and state of one authorization request.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingLogin {
     base: String,
     redirect_uri: String,
@@ -124,6 +125,41 @@ impl PendingLogin {
             return Err(LoginError::Denied(error));
         }
         code.ok_or_else(|| LoginError::Callback("no code".into()))
+    }
+
+    /// Reads the URL the browser was sent back to (the redirect URI with the callback's query)
+    /// and returns the authorization code.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse_callback`], and [`LoginError::Callback`] if `url` is not at the
+    /// redirect URI.
+    pub fn parse_callback_url(&self, url: &str) -> Result<String, LoginError> {
+        let bad = |why: &str| LoginError::Callback(why.into());
+        let mut url = Url::parse(url).map_err(|_| bad("not a URL"))?;
+        let query = url.query().unwrap_or_default().to_owned();
+        url.set_query(None);
+        url.set_fragment(None);
+        if url.as_str() != self.redirect_uri {
+            return Err(bad("not the redirect URI of this login"));
+        }
+        self.parse_callback(&query)
+    }
+
+    /// The login as text, to keep while the browser is at the authorize URL (a web client's
+    /// page is gone by then). It holds the PKCE verifier: keep it in session storage only.
+    #[must_use]
+    pub fn to_saved(&self) -> String {
+        serde_json::to_string(self).expect("a login is representable as JSON")
+    }
+
+    /// A login saved with [`Self::to_saved`].
+    ///
+    /// # Errors
+    ///
+    /// [`LoginError::Protocol`] if `saved` is not a saved login.
+    pub fn from_saved(saved: &str) -> Result<Self, LoginError> {
+        serde_json::from_str(saved).map_err(|e| LoginError::Protocol(format!("saved login: {e}")))
     }
 
     /// Redeems the code with the PKCE verifier for an HSAT.
@@ -233,6 +269,40 @@ mod tests {
             login.parse_callback(&none),
             Err(LoginError::Callback(_))
         ));
+    }
+
+    #[test]
+    fn a_callback_url_is_read_at_the_redirect_uri() {
+        let login = pending();
+        let url = format!("http://127.0.0.1:5000/callback?code=abc&state={}", login.state);
+        assert_eq!(login.parse_callback_url(&url).unwrap(), "abc");
+        let elsewhere = format!("http://127.0.0.1:5000/other?code=abc&state={}", login.state);
+        assert!(matches!(
+            login.parse_callback_url(&elsewhere),
+            Err(LoginError::Callback(_))
+        ));
+        assert!(matches!(
+            login.parse_callback_url("http://127.0.0.1:5000/callback?code=abc&state=x"),
+            Err(LoginError::Callback(_))
+        ));
+        assert!(matches!(
+            login.parse_callback_url("not a url"),
+            Err(LoginError::Callback(_))
+        ));
+    }
+
+    #[test]
+    fn a_saved_login_finishes_like_the_original() {
+        // A web client leaves the page for the authorize URL and comes back to a fresh one.
+        let login = pending();
+        let saved = login.to_saved();
+        let restored = PendingLogin::from_saved(&saved).unwrap();
+        assert_eq!(restored.authorize_url(), login.authorize_url());
+        assert_eq!(restored.redirect_uri(), login.redirect_uri());
+        assert_eq!(restored.verifier, login.verifier);
+        let ok = format!("code=abc&state={}", login.state);
+        assert_eq!(restored.parse_callback(&ok).unwrap(), "abc");
+        assert!(PendingLogin::from_saved("{}").is_err());
     }
 
     #[test]

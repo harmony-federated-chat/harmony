@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+pub mod keystore;
+
 /// The crate version, as set in `Cargo.toml`.
 #[must_use]
 pub const fn version() -> &'static str {

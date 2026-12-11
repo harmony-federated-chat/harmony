@@ -11,7 +11,6 @@ use harmony_core::gateway::{
     ServiceChannel,
 };
 use tokio::sync::mpsc;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use super::transport::{Connection, Connector, Frame};
 use super::{Command, GatewayClientConfig, GatewayEvent};
@@ -182,7 +181,7 @@ impl<C: Connector> Driver<C> {
 
     /// Sleeps for `delay`; true if the client was closed meanwhile.
     async fn sleep_or_shutdown(&mut self, delay: Duration) -> bool {
-        let sleep = tokio::time::sleep(delay);
+        let sleep = crate::rt::sleep(delay);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
@@ -209,7 +208,7 @@ impl<C: Connector> Driver<C> {
         };
 
         // Hello (core §10.7.2).
-        let interval = match timeout(self.config.hello_timeout, conn.recv()).await {
+        let interval = match crate::rt::timeout(self.config.hello_timeout, conn.recv()).await {
             Err(_) => return lost("timed out waiting for Hello".into()),
             Ok(Frame::Closed { code, reason }) => return Ended::Lost { code, reason },
             Ok(Frame::Text(text)) => match parse_server(&text) {
@@ -234,8 +233,8 @@ impl<C: Connector> Driver<C> {
             return lost("send failed".into());
         }
 
-        let mut beat = interval_at(Instant::now() + interval, interval);
-        beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // A heartbeat every `interval`; a late one delays the next (no catching up).
+        let mut beat = Box::pin(crate::rt::sleep(interval));
         let mut awaiting_ack = false;
         loop {
             tokio::select! {
@@ -274,7 +273,8 @@ impl<C: Connector> Driver<C> {
                         }
                     }
                 },
-                _ = beat.tick() => {
+                () = &mut beat => {
+                    beat.set(crate::rt::sleep(interval));
                     if awaiting_ack {
                         // The previous heartbeat was never acknowledged: the
                         // connection is dead.

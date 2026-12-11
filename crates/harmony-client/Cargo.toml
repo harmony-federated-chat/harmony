@@ -21,21 +21,28 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 url = "2"
-# Linear-time regular expressions for the content rules of auto-moderation (chat spec §2.14b).
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 rand = "0.8"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 thiserror = "2"
-tracing = "0.1"
-tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Linear-time regular expressions for the content rules of auto-moderation (chat spec §2.14b).
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
-tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "0.26"
+
+# The browser's WebSocket and event loop for the gateway, and its timers.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEvent", "Event"] }
 
 [dev-dependencies]
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }

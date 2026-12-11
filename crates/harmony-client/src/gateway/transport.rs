@@ -3,12 +3,43 @@
 
 //! The transport the gateway client runs on. The client logic only knows
 //! these traits, so a browser WebSocket can implement them for the WASM build.
+//!
+//! Native transports and futures are `Send`, because the client runs on a multi-threaded Tokio
+//! runtime. In the browser everything runs on one thread and JavaScript values are not `Send`,
+//! so on wasm32 the bounds are dropped: [`MaybeSend`], [`MaybeSync`] and [`BoxFuture`] mean
+//! `Send`, `Sync` and a `Send` future natively and nothing on wasm32 (docs/architecture.md).
 
 use std::future::Future;
 use std::pin::Pin;
 
-/// A boxed future.
+/// A boxed future. `Send` except on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// A boxed future. `Send` except on wasm32.
+#[cfg(target_arch = "wasm32")]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// `Send`, except on wasm32 where it holds for every type.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+/// `Send`, except on wasm32 where it holds for every type.
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// `Sync`, except on wasm32 where it holds for every type.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+/// `Sync`, except on wasm32 where it holds for every type.
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
 
 /// A transport failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,7 +62,7 @@ pub enum Frame {
 }
 
 /// An open WebSocket connection.
-pub trait Connection: Send + 'static {
+pub trait Connection: MaybeSend + 'static {
     /// Sends a text message.
     fn send_text(&mut self, text: String) -> BoxFuture<'_, Result<(), TransportError>>;
     /// Waits for the next frame. Must be cancel-safe. After a
@@ -42,11 +73,31 @@ pub trait Connection: Send + 'static {
 }
 
 /// Opens connections.
-pub trait Connector: Send + Sync + 'static {
+pub trait Connector: MaybeSend + MaybeSync + 'static {
     /// The connection type.
     type Conn: Connection;
     /// Opens a WebSocket connection to `url`.
     fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Self::Conn, TransportError>>;
+}
+
+/// The frame for a browser `CloseEvent`. Browsers report 1005 when the peer sent no code and
+/// 1006 when the connection dropped without a close frame; neither is a code the peer sent.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn close_event_frame(code: u16, reason: &str) -> Frame {
+    match code {
+        1005 => Frame::Closed {
+            code: None,
+            reason: if reason.is_empty() { "connection closed".into() } else { reason.into() },
+        },
+        1006 => Frame::Closed {
+            code: None,
+            reason: if reason.is_empty() { "connection lost".into() } else { reason.into() },
+        },
+        _ => Frame::Closed {
+            code: Some(code),
+            reason: reason.into(),
+        },
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -280,5 +331,188 @@ mod pem_tests {
         // An Ed25519 root may be unusable for TLS verification, but the bundle itself parses.
         let r = super::RootedConnector::new(Some(&dir.join("ca.pem")));
         assert!(r.is_ok(), "{r:?}");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use web::{WebSocketConnection, WebSocketConnector};
+
+/// The browser's `WebSocket` (also Node's global one), through `web-sys`.
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use tokio::sync::{mpsc, oneshot};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+    use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
+
+    use super::{BoxFuture, Connection, Connector, Frame, TransportError, close_event_frame};
+
+    /// Connects with the JavaScript `WebSocket`. The browser does TLS and picks the roots.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct WebSocketConnector;
+
+    /// An open browser WebSocket. Dropping it closes the socket.
+    pub struct WebSocketConnection {
+        socket: WebSocket,
+        frames: mpsc::UnboundedReceiver<Frame>,
+        /// The `Closed` frame once it arrived, repeated by every later `recv`.
+        closed: Option<Frame>,
+        // The handlers stay alive as long as the socket may call them.
+        _on_message: Closure<dyn FnMut(MessageEvent)>,
+        _on_close: Closure<dyn FnMut(CloseEvent)>,
+    }
+
+    impl std::fmt::Debug for WebSocketConnection {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WebSocketConnection")
+                .field("url", &self.socket.url())
+                .finish_non_exhaustive()
+        }
+    }
+
+    fn js_error(value: &wasm_bindgen::JsValue) -> TransportError {
+        TransportError(
+            value
+                .dyn_ref::<js_sys::Error>()
+                .map_or_else(|| format!("{value:?}"), |e| String::from(e.message())),
+        )
+    }
+
+    impl Connector for WebSocketConnector {
+        type Conn = WebSocketConnection;
+
+        fn connect<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> BoxFuture<'a, Result<WebSocketConnection, TransportError>> {
+            Box::pin(async move {
+                let socket = WebSocket::new(url).map_err(|e| js_error(&e))?;
+                let (tx, frames) = mpsc::unbounded_channel();
+                let on_message = {
+                    let tx = tx.clone();
+                    Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+                        // Binary messages are not part of the gateway protocol.
+                        if let Some(text) = event.data().as_string() {
+                            let _ = tx.send(Frame::Text(text));
+                        }
+                    })
+                };
+                let (opened_tx, opened) = oneshot::channel::<bool>();
+                let opened_tx = std::rc::Rc::new(std::cell::Cell::new(Some(opened_tx)));
+                let on_close = {
+                    let opened_tx = std::rc::Rc::clone(&opened_tx);
+                    Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+                        if let Some(o) = opened_tx.take() {
+                            let _ = o.send(false);
+                        }
+                        let _ = tx.send(close_event_frame(event.code(), &event.reason()));
+                    })
+                };
+                let on_open = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+                    if let Some(o) = opened_tx.take() {
+                        let _ = o.send(true);
+                    }
+                });
+                socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+                socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+                socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+                let mut conn = WebSocketConnection {
+                    socket,
+                    frames,
+                    closed: None,
+                    _on_message: on_message,
+                    _on_close: on_close,
+                };
+                // An error event is always followed by a close event, which reports it.
+                let open = opened.await.unwrap_or(false);
+                conn.socket.set_onopen(None);
+                drop(on_open);
+                if open {
+                    Ok(conn)
+                } else {
+                    let reason = match conn.recv().await {
+                        Frame::Closed { reason, .. } => reason,
+                        Frame::Text(_) => "closed before it opened".into(),
+                    };
+                    Err(TransportError(format!("cannot connect to {url}: {reason}")))
+                }
+            })
+        }
+    }
+
+    impl Connection for WebSocketConnection {
+        fn send_text(&mut self, text: String) -> BoxFuture<'_, Result<(), TransportError>> {
+            Box::pin(async move { self.socket.send_with_str(&text).map_err(|e| js_error(&e)) })
+        }
+
+        fn recv(&mut self) -> BoxFuture<'_, Frame> {
+            Box::pin(async move {
+                if let Some(closed) = &self.closed {
+                    return closed.clone();
+                }
+                let frame = self.frames.recv().await.unwrap_or(Frame::Closed {
+                    code: None,
+                    reason: "connection closed".into(),
+                });
+                if matches!(frame, Frame::Closed { .. }) {
+                    self.closed = Some(frame.clone());
+                }
+                frame
+            })
+        }
+
+        fn close(&mut self, code: u16, reason: &str) -> BoxFuture<'_, ()> {
+            let reason = reason.to_owned();
+            Box::pin(async move {
+                let _ = self.socket.close_with_code_and_reason(code, &reason);
+            })
+        }
+    }
+
+    impl Drop for WebSocketConnection {
+        fn drop(&mut self) {
+            // The closures go away with the connection: the socket must not call them after.
+            self.socket.set_onmessage(None);
+            self.socket.set_onclose(None);
+            let _ = self.socket.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, close_event_frame};
+
+    #[test]
+    fn browser_close_events_become_frames() {
+        assert_eq!(
+            close_event_frame(4004, "authentication failed"),
+            Frame::Closed {
+                code: Some(4004),
+                reason: "authentication failed".into()
+            }
+        );
+        assert_eq!(
+            close_event_frame(1000, ""),
+            Frame::Closed {
+                code: Some(1000),
+                reason: String::new()
+            }
+        );
+        // No status and abnormal closure are the browser's, not the peer's.
+        assert_eq!(
+            close_event_frame(1005, ""),
+            Frame::Closed {
+                code: None,
+                reason: "connection closed".into()
+            }
+        );
+        assert_eq!(
+            close_event_frame(1006, ""),
+            Frame::Closed {
+                code: None,
+                reason: "connection lost".into()
+            }
+        );
     }
 }

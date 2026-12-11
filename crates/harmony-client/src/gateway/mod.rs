@@ -23,22 +23,30 @@ use harmony_core::gateway::ServerPayload;
 use std::fmt;
 use tokio::sync::mpsc;
 
-pub use transport::{Connection, Connector, Frame, TransportError};
+pub use transport::{Connection, Connector, Frame, MaybeSend, MaybeSync, TransportError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{RootedConnector, TungsteniteConnection, TungsteniteConnector};
+#[cfg(target_arch = "wasm32")]
+pub use transport::{WebSocketConnection, WebSocketConnector};
 
 /// Supplies the token for each new connection, so a reconnect after the token was renewed
 /// (an FSAT that expired, a rotated HSAT) uses the current one. Returns `None` if no token is
 /// available at the moment; the last known one is then used.
 #[derive(Clone)]
-pub struct TokenProvider(
-    std::sync::Arc<dyn Fn() -> transport::BoxFuture<'static, Option<String>> + Send + Sync>,
-);
+pub struct TokenProvider(std::sync::Arc<ProviderFn>);
+
+#[cfg(not(target_arch = "wasm32"))]
+type ProviderFn = dyn Fn() -> transport::BoxFuture<'static, Option<String>> + Send + Sync;
+#[cfg(target_arch = "wasm32")]
+type ProviderFn = dyn Fn() -> transport::BoxFuture<'static, Option<String>>;
 
 impl TokenProvider {
     /// A provider from an async function.
     pub fn new(
-        f: impl Fn() -> transport::BoxFuture<'static, Option<String>> + Send + Sync + 'static,
+        f: impl Fn() -> transport::BoxFuture<'static, Option<String>>
+        + transport::MaybeSend
+        + transport::MaybeSync
+        + 'static,
     ) -> Self {
         Self(std::sync::Arc::new(f))
     }
@@ -155,14 +163,15 @@ pub struct GatewayClient {
 }
 
 impl GatewayClient {
-    /// Starts a client on `connector`. Must run inside a Tokio runtime.
+    /// Starts a client on `connector`. Natively it must run inside a Tokio runtime; on wasm32
+    /// it runs on the browser's event loop.
     pub fn connect<C: Connector>(
         connector: C,
         config: GatewayClientConfig,
     ) -> (Self, GatewayEvents) {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, rx) = mpsc::channel(256);
-        tokio::spawn(driver::run(connector, config, command_rx, event_tx));
+        crate::rt::spawn(driver::run(connector, config, command_rx, event_tx));
         (Self { commands }, GatewayEvents { rx })
     }
 

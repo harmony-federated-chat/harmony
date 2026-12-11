@@ -1216,6 +1216,7 @@ dependencies = [
  "harmony-core",
  "harmony-e2ee",
  "harmony-server",
+ "js-sys",
  "jsonwebtoken",
  "rand 0.8.8",
  "rcgen",
@@ -1233,6 +1234,9 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "webpki-roots 0.26.11",
 ]
 
@@ -1328,7 +1332,12 @@ dependencies = [
 name = "harmony-wasm"
 version = "0.0.0"
 dependencies = [
+ "harmony-client",
+ "harmony-core",
  "harmony-markdown",
+ "serde",
+ "serde_json",
+ "thiserror",
  "wasm-bindgen",
 ]
 

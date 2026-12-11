@@ -5,6 +5,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod certs;
+// The chat client (MLS groups, hosts, renewal tasks) is native-only until it is ported (F2).
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chat;
 pub mod extensions;
 pub mod federation;
@@ -13,6 +15,7 @@ pub mod keybackup;
 pub mod login;
 pub mod migration;
 pub mod personas;
+mod rt;
 pub mod seal;
 pub mod services;
 #[cfg(not(target_arch = "wasm32"))]
