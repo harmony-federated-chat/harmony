@@ -10,7 +10,8 @@
 //! // ... back at /auth/callback:
 //! const signedIn = await Login.restore(sessionStorage.getItem("login")).finish(location.href);
 //! const session = await signedIn.enroll();
-//! await new WebKeyStore(localStorage).save("default", session);
+//! const store = await WebKeyStore.open();
+//! await store.save("default", session);
 //! const gateway = Gateway.connect(session, (event) => console.log(event));
 //! gateway.subscribe("harmony-chat");
 //! ```
@@ -24,7 +25,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::events::event_json;
-use crate::keystore::{KeyStore, StorageLike, StoredSession, WebStorageKeyStore};
+use std::rc::Rc;
+
+use crate::keystore::{KeyStore, StoredSession};
+use crate::webstore::{WebStore, open_web_store};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
@@ -37,11 +41,11 @@ export type GatewayEvent =
   | { type: "closed"; code: number | null; reason: string };
 "#;
 
-fn js_error(err: impl std::fmt::Display) -> JsValue {
+pub(crate) fn js_error(err: impl std::fmt::Display) -> JsValue {
     JsError::new(&err.to_string()).into()
 }
 
-fn to_js(value: &serde_json::Value) -> JsValue {
+pub(crate) fn to_js(value: &serde_json::Value) -> JsValue {
     js_sys::JSON::parse(&value.to_string()).unwrap_or(JsValue::NULL)
 }
 
@@ -186,6 +190,12 @@ pub struct Session {
     stored: StoredSession,
 }
 
+impl Session {
+    pub(crate) const fn stored(&self) -> &StoredSession {
+        &self.stored
+    }
+}
+
 #[wasm_bindgen]
 impl Session {
     /// The home server's URL.
@@ -224,28 +234,42 @@ impl Session {
     }
 }
 
-/// Keeps sessions in a Web Storage (`localStorage`), unencrypted for now.
+/// Keeps sessions, and the chat client's encryption state, in an `IndexedDB` database,
+/// encrypted with the device's local storage key: a non-extractable AES-GCM key made when the
+/// database is first opened and kept in it (harmony-chat §4.6.2).
 #[wasm_bindgen]
 pub struct WebKeyStore {
-    inner: WebStorageKeyStore,
+    inner: Rc<WebStore>,
+}
+
+impl WebKeyStore {
+    pub(crate) fn inner(&self) -> Rc<WebStore> {
+        Rc::clone(&self.inner)
+    }
 }
 
 #[wasm_bindgen]
 impl WebKeyStore {
-    /// A store in `storage`: `localStorage` or anything with `getItem`, `setItem` and
-    /// `removeItem`.
-    #[wasm_bindgen(constructor)]
-    #[must_use]
-    pub fn new(storage: StorageLike) -> WebKeyStore {
-        Self {
-            inner: WebStorageKeyStore::new(storage),
-        }
+    /// Opens the store in the `IndexedDB` database `database` (default `"harmony"`), creating
+    /// it and its key the first time.
+    #[wasm_bindgen(unchecked_return_type = "Promise<WebKeyStore>")]
+    #[allow(clippy::needless_pass_by_value)] // wasm-bindgen has no `Option<&str>` parameters
+    pub fn open(database: Option<String>) -> js_sys::Promise {
+        future_to_promise(async move {
+            let store = open_web_store(database.as_deref().unwrap_or("harmony"))
+                .await
+                .map_err(js_error)?;
+            Ok(WebKeyStore {
+                inner: Rc::new(store),
+            }
+            .into())
+        })
     }
 
     /// The session saved under `name`, or `undefined`.
     #[wasm_bindgen(unchecked_return_type = "Promise<Session | undefined>")]
     pub fn load(&self, name: String) -> js_sys::Promise {
-        let store = self.inner.clone();
+        let store = Rc::clone(&self.inner);
         future_to_promise(async move {
             let stored = store.load(&name).await.map_err(js_error)?;
             Ok(stored.map_or(JsValue::UNDEFINED, |stored| Session { stored }.into()))
@@ -255,7 +279,7 @@ impl WebKeyStore {
     /// Saves `session` under `name`.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn save(&self, name: String, session: &Session) -> js_sys::Promise {
-        let (store, stored) = (self.inner.clone(), session.stored.clone());
+        let (store, stored) = (Rc::clone(&self.inner), session.stored.clone());
         future_to_promise(async move {
             store.save(&name, &stored).await.map_err(js_error)?;
             Ok(JsValue::UNDEFINED)
@@ -265,7 +289,7 @@ impl WebKeyStore {
     /// Forgets the session under `name`.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn remove(&self, name: String) -> js_sys::Promise {
-        let store = self.inner.clone();
+        let store = Rc::clone(&self.inner);
         future_to_promise(async move {
             store.remove(&name).await.map_err(js_error)?;
             Ok(JsValue::UNDEFINED)

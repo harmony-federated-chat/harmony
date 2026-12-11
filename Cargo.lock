@@ -1332,14 +1332,17 @@ dependencies = [
 name = "harmony-wasm"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "harmony-client",
  "harmony-core",
+ "harmony-e2ee",
  "harmony-markdown",
  "js-sys",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

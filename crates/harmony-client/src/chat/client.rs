@@ -95,7 +95,8 @@ impl Stream for ChatEvents {
 }
 
 /// Which messages to list (§5.9.1). At most one of `before`, `after`, `around`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct MessageQuery {
     /// Messages before this ID.
     pub before: Option<String>,

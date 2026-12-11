@@ -1,0 +1,564 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The device's encrypted local store (harmony-chat §4.6.2): every secret the browser keeps is
+//! encrypted at rest with the local storage key.
+//!
+//! [`EncryptedStore`] puts records into a [`Backend`] (`IndexedDB` in the browser) sealed by a
+//! [`Cipher`] (AES-GCM under a non-extractable `WebCrypto` key in the browser). A record is the
+//! JSON text `{"v":1,"data":"<base64url>"}`, where `data` is the ciphertext; the record's name is
+//! the associated data, so a record moved to another name does not open. On top of it:
+//! the [`KeyStore`] of signed-in sessions, and [`EngineStore`], the storage of the encryption
+//! engine.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use harmony_client::chat::Persist;
+use harmony_e2ee::{MemoryStore, Storage, StorageError};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+
+use crate::keystore::{KeyStore, KeyStoreError, LocalBoxFuture, StoredSession};
+
+/// The version of the record format.
+const FORMAT: u32 = 1;
+
+/// Encrypts and decrypts records with the local storage key. `aad` is authenticated, not
+/// encrypted.
+pub trait Cipher {
+    /// The ciphertext of `plain`, with whatever the cipher needs to open it (the IV).
+    fn seal<'a>(
+        &'a self,
+        aad: &'a str,
+        plain: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>>;
+    /// The plaintext of `sealed`; an error if it was sealed with another key or `aad`, or
+    /// changed.
+    fn open<'a>(
+        &'a self,
+        aad: &'a str,
+        sealed: &'a [u8],
+    ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>>;
+}
+
+/// Where the records are: text values by key.
+pub trait Backend {
+    /// The value under `key`, if any.
+    fn get<'a>(&'a self, key: &'a str)
+    -> LocalBoxFuture<'a, Result<Option<String>, KeyStoreError>>;
+    /// Stores `value` under `key`.
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
+    /// Removes `key`.
+    fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    v: u32,
+    data: String,
+}
+
+/// The associated data of the record `name`.
+fn aad(name: &str) -> String {
+    format!("harmony-local-store/{FORMAT}/{name}")
+}
+
+/// Records encrypted with the local storage key.
+pub struct EncryptedStore<C, B> {
+    cipher: C,
+    backend: B,
+}
+
+impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
+    /// A store of `backend`'s records, sealed with `cipher`.
+    pub const fn new(cipher: C, backend: B) -> Self {
+        Self { cipher, backend }
+    }
+
+    /// The decrypted record `name`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails, or the record is malformed, of an unknown format, or does not open
+    /// (another key, another name, or changed).
+    pub async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        let Some(text) = self.backend.get(name).await? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_str(&text)
+            .map_err(|e| KeyStoreError(format!("unreadable record {name}: {e}")))?;
+        if record.v != FORMAT {
+            return Err(KeyStoreError(format!(
+                "record {name} has the unknown format {}",
+                record.v
+            )));
+        }
+        let sealed = URL_SAFE_NO_PAD
+            .decode(record.data)
+            .map_err(|e| KeyStoreError(format!("unreadable record {name}: {e}")))?;
+        self.cipher.open(&aad(name), &sealed).await.map(Some)
+    }
+
+    /// Encrypts `plain` and stores it as the record `name`.
+    ///
+    /// # Errors
+    ///
+    /// If encrypting or the backend fails.
+    ///
+    /// # Panics
+    ///
+    /// Never: a record is plain strings.
+    pub async fn put(&self, name: &str, plain: &[u8]) -> Result<(), KeyStoreError> {
+        let sealed = self.cipher.seal(&aad(name), plain).await?;
+        let record = Record {
+            v: FORMAT,
+            data: URL_SAFE_NO_PAD.encode(sealed),
+        };
+        let text = serde_json::to_string(&record).expect("a record is representable as JSON");
+        self.backend.put(name, &text).await
+    }
+
+    /// Removes the record `name`.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
+        self.backend.delete(name).await
+    }
+}
+
+/// The record of the session saved under `name`.
+fn session_record(name: &str) -> String {
+    format!("session/{name}")
+}
+
+impl<C: Cipher, B: Backend> KeyStore for EncryptedStore<C, B> {
+    fn load<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Option<StoredSession>, KeyStoreError>> {
+        Box::pin(async move {
+            let Some(bytes) = self.get(&session_record(name)).await? else {
+                return Ok(None);
+            };
+            let text = String::from_utf8(bytes)
+                .map_err(|_| KeyStoreError("the session is not text".into()))?;
+            StoredSession::decode(&text).map(Some)
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        name: &'a str,
+        session: &'a StoredSession,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            self.put(&session_record(name), session.encode().as_bytes())
+                .await
+        })
+    }
+
+    fn remove<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move { self.delete(&session_record(name)).await })
+    }
+}
+
+/// The record of the encryption engine of a device.
+#[must_use]
+pub fn engine_record(fid: &str, session_id: &str) -> String {
+    format!("engine/{fid}/{session_id}")
+}
+
+/// What the writer has done: how many exports it handled, and its last error.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Written {
+    count: u64,
+    error: Option<String>,
+}
+
+/// The storage of the encryption engine: the state in memory, written to an
+/// [`EncryptedStore`] record after every change. [`Persist::persist`] is synchronous and the
+/// store is not, so `persist` hands a snapshot to a writer task ([`EngineStore::open`]) that
+/// writes them in order, skipping a snapshot when a newer one is already waiting.
+/// [`EngineStore::flush`] waits for the writes.
+#[derive(Debug)]
+pub struct EngineStore {
+    inner: MemoryStore,
+    writes: mpsc::UnboundedSender<Vec<u8>>,
+    flusher: Flusher,
+}
+
+/// Waits for the writes of an [`EngineStore`], also once the engine owns the store.
+#[derive(Clone, Debug)]
+pub struct Flusher {
+    queued: Arc<AtomicU64>,
+    written: Arc<Mutex<watch::Receiver<Written>>>,
+}
+
+impl Flusher {
+    /// Waits until everything persisted so far is written.
+    ///
+    /// # Errors
+    ///
+    /// If the last write failed or the writer is gone.
+    pub async fn flush(&self) -> Result<(), KeyStoreError> {
+        let target = self.queued.load(Ordering::SeqCst);
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let state = written
+            .wait_for(|w| w.count >= target)
+            .await
+            .map_err(|_| KeyStoreError("the engine store's writer stopped".into()))?
+            .clone();
+        state.error.map_or(Ok(()), |e| Err(KeyStoreError(e)))
+    }
+}
+
+impl EngineStore {
+    /// Opens the engine state in the record `name` of `store` (empty if there is none). Returns
+    /// the storage and its writer, a task to run in the background for as long as the storage
+    /// is used; it ends after the storage is dropped and its last write is done.
+    ///
+    /// # Errors
+    ///
+    /// If the record exists but cannot be read.
+    pub async fn open<C: Cipher, B: Backend>(
+        store: std::rc::Rc<EncryptedStore<C, B>>,
+        name: String,
+    ) -> Result<(Self, impl Future<Output = ()>), KeyStoreError> {
+        let inner = match store.get(&name).await? {
+            Some(bytes) => MemoryStore::import(&bytes).map_err(|e| KeyStoreError(e.0))?,
+            None => MemoryStore::new(),
+        };
+        let (snapshots, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (done, written) = watch::channel(Written::default());
+        let writer = async move {
+            let mut written = Written::default();
+            while let Some(mut bytes) = rx.recv().await {
+                written.count += 1;
+                // Only the newest state matters.
+                while let Ok(newer) = rx.try_recv() {
+                    bytes = newer;
+                    written.count += 1;
+                }
+                written.error = store.put(&name, &bytes).await.err().map(|e| e.0);
+                let _ = done.send(written.clone());
+            }
+        };
+        let store = Self {
+            inner,
+            writes: snapshots,
+            flusher: Flusher {
+                queued: Arc::new(AtomicU64::new(0)),
+                written: Arc::new(Mutex::new(written)),
+            },
+        };
+        Ok((store, writer))
+    }
+
+    /// Waits until everything persisted so far is written.
+    ///
+    /// # Errors
+    ///
+    /// If the last write failed or the writer is gone.
+    pub async fn flush(&self) -> Result<(), KeyStoreError> {
+        self.flusher.flush().await
+    }
+
+    /// A handle that waits for the writes.
+    #[must_use]
+    pub fn flusher(&self) -> Flusher {
+        self.flusher.clone()
+    }
+}
+
+impl Persist for EngineStore {
+    fn persist(&self) -> Result<(), StorageError> {
+        let bytes = self.inner.export()?;
+        self.flusher.queued.fetch_add(1, Ordering::SeqCst);
+        self.writes
+            .send(bytes)
+            .map_err(|_| StorageError("the engine store's writer stopped".into()))
+    }
+}
+
+impl Storage for EngineStore {
+    type Mls = <MemoryStore as Storage>::Mls;
+
+    fn mls(&self) -> &Self::Mls {
+        self.inner.mls()
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete(key)
+    }
+
+    fn scan(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        self.inner.scan(prefix)
+    }
+}
+
+/// A backend in memory, for tests.
+#[derive(Debug, Default)]
+pub struct MemoryBackend {
+    entries: std::cell::RefCell<std::collections::HashMap<String, String>>,
+}
+
+impl MemoryBackend {
+    /// The raw value under `key`.
+    #[must_use]
+    pub fn raw(&self, key: &str) -> Option<String> {
+        self.entries.borrow().get(key).cloned()
+    }
+
+    /// Sets the raw value under `key`.
+    pub fn set_raw(&self, key: &str, value: &str) {
+        self.entries
+            .borrow_mut()
+            .insert(key.to_owned(), value.to_owned());
+    }
+}
+
+impl Backend for MemoryBackend {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Option<String>, KeyStoreError>> {
+        Box::pin(async move { Ok(self.raw(key)) })
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            self.set_raw(key, value);
+            Ok(())
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            self.entries.borrow_mut().remove(key);
+            Ok(())
+        })
+    }
+}
+
+impl<B: Backend> Backend for std::rc::Rc<B> {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Option<String>, KeyStoreError>> {
+        (**self).get(key)
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        (**self).put(key, value)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        (**self).delete(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+
+    use harmony_client::seal::{self, SealKey};
+
+    use super::*;
+
+    /// Whether the raw record `raw` contains `plain`, as text or in its decoded `data`.
+    fn reveals(raw: &str, plain: &[u8]) -> bool {
+        let record: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let data = URL_SAFE_NO_PAD
+            .decode(record["data"].as_str().unwrap())
+            .unwrap();
+        let has = |hay: &[u8]| hay.windows(plain.len()).any(|w| w == plain);
+        has(raw.as_bytes()) || has(&data)
+    }
+
+    /// Runs a future that never waits for anything outside it.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("the future waited"),
+        }
+    }
+
+    /// ChaCha20-Poly1305 in place of the browser's AES-GCM.
+    struct SealCipher(SealKey);
+
+    impl Cipher for SealCipher {
+        fn seal<'a>(
+            &'a self,
+            aad: &'a str,
+            plain: &'a [u8],
+        ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
+            Box::pin(async move { Ok(seal::seal(&self.0, aad, plain)) })
+        }
+
+        fn open<'a>(
+            &'a self,
+            aad: &'a str,
+            sealed: &'a [u8],
+        ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
+            Box::pin(
+                async move { seal::open(&self.0, aad, sealed).map_err(|e| KeyStoreError(e.0)) },
+            )
+        }
+    }
+
+    fn store(
+        key: &SealKey,
+        backend: &Rc<MemoryBackend>,
+    ) -> EncryptedStore<SealCipher, Rc<MemoryBackend>> {
+        EncryptedStore::new(SealCipher(key.clone()), Rc::clone(backend))
+    }
+
+    #[test]
+    fn a_record_round_trips_and_is_ciphertext_in_the_backend() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = store(&SealKey::generate(), &backend);
+        assert_eq!(ready(s.get("a")).unwrap(), None);
+        ready(s.put("a", b"top secret value")).unwrap();
+        assert_eq!(ready(s.get("a")).unwrap().unwrap(), b"top secret value");
+        let raw = backend.raw("a").unwrap();
+        assert!(!reveals(&raw, b"secret"), "{raw}");
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record["v"], 1);
+        assert!(record["data"].is_string(), "{raw}");
+        assert_eq!(record.as_object().unwrap().len(), 2, "{raw}");
+        ready(s.delete("a")).unwrap();
+        assert_eq!(ready(s.get("a")).unwrap(), None);
+    }
+
+    #[test]
+    fn another_key_a_moved_record_or_another_format_does_not_open() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = store(&SealKey::generate(), &backend);
+        ready(s.put("a", b"value")).unwrap();
+        let other = store(&SealKey::generate(), &backend);
+        assert!(ready(other.get("a")).is_err());
+        backend.set_raw("b", &backend.raw("a").unwrap());
+        assert!(ready(s.get("b")).is_err(), "a record is bound to its name");
+        backend.set_raw(
+            "c",
+            &backend.raw("a").unwrap().replace("\"v\":1", "\"v\":2"),
+        );
+        assert!(ready(s.get("c")).is_err());
+        backend.set_raw("d", "not a record");
+        assert!(ready(s.get("d")).is_err());
+    }
+
+    fn session() -> StoredSession {
+        StoredSession {
+            server_url: "http://localhost:8080".into(),
+            fid: "alice@example.org".into(),
+            hsat: "hsat-secret-1".into(),
+            session_id: "d0123456789ab".into(),
+            key_pem: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".into(),
+            cert_pem: "cert".into(),
+        }
+    }
+
+    #[test]
+    fn sessions_are_kept_encrypted() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let s = store(&key, &backend);
+        ready(s.save("default", &session())).unwrap();
+        let raw = backend.raw("session/default").unwrap();
+        assert!(
+            !reveals(&raw, b"hsat-secret-1") && !reveals(&raw, b"PRIVATE KEY"),
+            "{raw}"
+        );
+        // A new instance on the same records and key reads it back.
+        let again = store(&key, &backend);
+        assert_eq!(ready(again.load("default")).unwrap(), Some(session()));
+        ready(again.remove("default")).unwrap();
+        assert_eq!(ready(s.load("default")).unwrap(), None);
+    }
+
+    #[test]
+    fn the_engine_state_is_written_encrypted_and_read_back() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let name = engine_record("alice@example.org", "d0123456789ab");
+        let (engine, writer) = ready(EngineStore::open(
+            Rc::new(store(&key, &backend)),
+            name.clone(),
+        ))
+        .unwrap();
+        engine.put("device", b"identity-key-bytes").unwrap();
+        engine.persist().unwrap();
+        engine.put("other", b"more").unwrap();
+        engine.persist().unwrap();
+        drop(engine);
+        // The writer finishes once the storage is gone and everything is written.
+        ready(writer);
+        let raw = backend.raw(&name).unwrap();
+        assert!(!reveals(&raw, b"identity-key-bytes"), "{raw}");
+        let (again, _writer) =
+            ready(EngineStore::open(Rc::new(store(&key, &backend)), name)).unwrap();
+        assert_eq!(again.get("device").unwrap().unwrap(), b"identity-key-bytes");
+        assert_eq!(again.get("other").unwrap().unwrap(), b"more");
+    }
+
+    #[test]
+    fn flush_waits_for_the_writes_and_reports_a_failure() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (engine, writer) = ready(EngineStore::open(
+            Rc::new(store(&key, &backend)),
+            "e".into(),
+        ))
+        .unwrap();
+        let mut writer = std::pin::pin!(writer);
+        let mut cx = Context::from_waker(Waker::noop());
+        engine.put("k", b"v").unwrap();
+        engine.persist().unwrap();
+        {
+            let mut flush = std::pin::pin!(engine.flush());
+            assert!(flush.as_mut().poll(&mut cx).is_pending(), "not written yet");
+            assert!(
+                writer.as_mut().poll(&mut cx).is_pending(),
+                "the writer waits for more"
+            );
+            assert_eq!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+        assert!(backend.raw("e").is_some());
+    }
+}

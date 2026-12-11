@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Chat messages and events as the JSON objects JavaScript receives. Members are named as on
+//! the wire of harmony-chat (`channel_id`, `created_at`), like the community and channel
+//! objects the client passes through unchanged.
+
+use harmony_client::chat::{Event, Message, MessageBody, MessageContent, Pending};
+use harmony_e2ee::{ApprovalStatus, Verification};
+use serde_json::{Value, json};
+
+fn to_value(value: &impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+/// `{text, format, reply_to, silent, verification, attachments}` of a decrypted body.
+#[must_use]
+pub fn body_json(body: &MessageBody) -> Value {
+    let verification = match body.verification {
+        Verification::CurrentVerified => "currentVerified",
+        Verification::HistoricallyVerified => "historicallyVerified",
+        Verification::RevokedAfter => "revokedAfter",
+    };
+    json!({
+        "text": body.text,
+        "format": body.format,
+        "reply_to": body.reply_to,
+        "silent": body.silent,
+        "verification": verification,
+        "attachments": to_value(&body.attachments),
+    })
+}
+
+/// A message: `state` is `ready` (with `body`), `pending` (with `pending`: `epoch`, `key` or
+/// `verify`; try again after a `keysUpdated` event) or `rejected` (with `reason`; never show).
+#[must_use]
+pub fn message_json(message: &Message) -> Value {
+    let mut out = json!({
+        "id": message.id,
+        "channel_id": message.channel_id,
+        "author": message.author,
+        "session_id": message.session_id,
+        "created_at": message.created_at,
+        "edited": message.edited,
+        "thread_id": message.thread_id,
+    });
+    let extra = match &message.content {
+        MessageContent::Ready(body) => json!({"state": "ready", "body": body_json(body)}),
+        MessageContent::Pending(why) => {
+            let why = match why {
+                Pending::Epoch => "epoch",
+                Pending::Key => "key",
+                Pending::Verify => "verify",
+            };
+            json!({"state": "pending", "pending": why})
+        }
+        MessageContent::Rejected(reason) => json!({"state": "rejected", "reason": reason}),
+    };
+    if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
+        out.extend(extra);
+    }
+    out
+}
+
+/// `approved`, `waiting` or `noRoot`.
+#[must_use]
+pub const fn approval_name(status: ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Approved => "approved",
+        ApprovalStatus::Waiting => "waiting",
+        ApprovalStatus::NoRoot => "noRoot",
+    }
+}
+
+/// The name of an event variant from its debug output (`MessageCreated(..)` → `MessageCreated`).
+fn variant_name(event: &Event) -> String {
+    let debug = format!("{event:?}");
+    let name: String = debug
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_ascii_lowercase().to_string() + chars.as_str()
+    })
+}
+
+/// The object for a chat event: `{type, ...}`. The events of messages, communities, channels,
+/// DMs, members and device approval have their fields; any other is `{type: "other", name}`.
+#[must_use]
+pub fn chat_event_json(event: &Event) -> Value {
+    match event {
+        Event::Connected { resumed } => json!({"type": "connected", "resumed": resumed}),
+        Event::Disconnected { reason } => json!({"type": "disconnected", "reason": reason}),
+        Event::Closed { reason } => json!({"type": "closed", "reason": reason}),
+        Event::MessageCreated(m) => json!({"type": "messageCreated", "message": message_json(m)}),
+        Event::MessageDecrypted(m) => {
+            json!({"type": "messageDecrypted", "message": message_json(m)})
+        }
+        Event::MessageUpdated {
+            channel_id,
+            message_id,
+            edit,
+        } => json!({
+            "type": "messageUpdated",
+            "channel_id": channel_id,
+            "message_id": message_id,
+            "body": edit.as_ref().map(body_json),
+        }),
+        Event::MessageDeleted { channel_id, id } => {
+            json!({"type": "messageDeleted", "channel_id": channel_id, "id": id})
+        }
+        Event::CommunityCreated(c) => json!({"type": "communityCreated", "community": to_value(c)}),
+        Event::CommunityUpdated(c) => json!({"type": "communityUpdated", "community": to_value(c)}),
+        Event::CommunityRemoved {
+            community_id,
+            reason,
+        } => json!({"type": "communityRemoved", "community_id": community_id, "reason": reason}),
+        Event::ChannelCreated(c) => json!({"type": "channelCreated", "channel": to_value(c)}),
+        Event::ChannelUpdated(c) => json!({"type": "channelUpdated", "channel": to_value(c)}),
+        Event::ChannelDeleted { id, community_id } => {
+            json!({"type": "channelDeleted", "id": id, "community_id": community_id})
+        }
+        Event::DmCreated(c) => json!({"type": "dmCreated", "channel": to_value(c)}),
+        Event::DmUpdated(c) => json!({"type": "dmUpdated", "channel": to_value(c)}),
+        Event::DmRemoved { id, reason } => json!({"type": "dmRemoved", "id": id, "reason": reason}),
+        Event::MemberJoined(m) => json!({"type": "memberJoined", "member": to_value(m)}),
+        Event::MemberRemoved { community_id, fid } => {
+            json!({"type": "memberRemoved", "community_id": community_id, "fid": fid})
+        }
+        Event::KeysUpdated => json!({"type": "keysUpdated"}),
+        Event::ApprovalNeeded => json!({"type": "approvalNeeded"}),
+        Event::DeviceApproved { session_id } => {
+            json!({"type": "deviceApproved", "session_id": session_id})
+        }
+        Event::NewSignIn(sign_in) => json!({"type": "newSignIn", "sign_in": to_value(sign_in)}),
+        Event::VerificationCode { session_id, code } => {
+            json!({"type": "verificationCode", "session_id": session_id, "code": code})
+        }
+        other => json!({"type": "other", "name": variant_name(other)}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harmony_e2ee::content::Envelope;
+
+    use super::*;
+
+    fn message(content: MessageContent) -> Message {
+        let envelope: Envelope = serde_json::from_value(json!({
+            "id": "m1", "channel_id": "c1", "kind": "message", "target_id": null,
+            "author": "alice@example.org", "session_id": "s1", "cert_serial": "0",
+            "group_id": "", "epoch": 0, "nonce": "", "ciphertext": "", "client_ref": "",
+            "client_ts": 0, "attachment_ids": [], "mention_hints": null, "reaction_tag": null,
+            "signature": "", "created_at": 5,
+        }))
+        .unwrap();
+        Message {
+            id: "m1".into(),
+            channel_id: "c1".into(),
+            author: "alice@example.org".into(),
+            session_id: "s1".into(),
+            created_at: 5,
+            content,
+            edited: false,
+            reactions: Vec::new(),
+            host_verification: harmony_client::chat::HostVerification::Current,
+            thread_id: None,
+            envelope,
+        }
+    }
+
+    #[test]
+    fn messages_show_their_state() {
+        let pending = message_json(&message(MessageContent::Pending(Pending::Key)));
+        assert_eq!(pending["state"], "pending");
+        assert_eq!(pending["pending"], "key");
+        assert_eq!(pending["channel_id"], "c1");
+        assert!(pending.get("body").is_none());
+        let rejected = message_json(&message(MessageContent::Rejected("bad".into())));
+        assert_eq!(rejected["state"], "rejected");
+        assert_eq!(rejected["reason"], "bad");
+    }
+
+    #[test]
+    fn events_are_tagged_and_unknown_ones_named() {
+        assert_eq!(
+            chat_event_json(&Event::VerificationCode {
+                session_id: "s2".into(),
+                code: "123456".into()
+            }),
+            json!({"type": "verificationCode", "session_id": "s2", "code": "123456"})
+        );
+        assert_eq!(
+            chat_event_json(&Event::KeysUpdated),
+            json!({"type": "keysUpdated"})
+        );
+        assert_eq!(
+            chat_event_json(&Event::Typing {
+                channel_id: "c".into(),
+                fid: "f".into(),
+                until: 1,
+            }),
+            json!({"type": "other", "name": "typing"})
+        );
+    }
+}

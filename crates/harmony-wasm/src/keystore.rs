@@ -4,9 +4,9 @@
 //! Where the browser keeps a signed-in session: the HSAT, the session's identity key and its
 //! ID-Cert, behind the [`KeyStore`] trait.
 //!
-//! [`WebStorageKeyStore`] keeps them in a Web Storage (`localStorage`) as plain JSON; the
-//! encrypted vault unlocked with a passkey comes later (F1b) as another [`KeyStore`].
-//! [`MemoryKeyStore`] is for tests. The methods are async so that a store can use
+//! The browser keeps them encrypted with the device's local storage key
+//! ([`crate::localstore::EncryptedStore`] on `IndexedDB` and `WebCrypto`); there is no plain
+//! store. [`MemoryKeyStore`] is for tests. The methods are async so that a store can use
 //! `IndexedDB` or `WebCrypto`.
 
 use std::cell::RefCell;
@@ -198,95 +198,6 @@ impl KeyStore for MemoryKeyStore {
         Box::pin(async move {
             self.entries.borrow_mut().remove(name);
             Ok(())
-        })
-    }
-}
-
-/// The JavaScript side of [`WebStorageKeyStore`].
-#[cfg(target_arch = "wasm32")]
-mod js {
-    use wasm_bindgen::prelude::*;
-
-    #[wasm_bindgen]
-    extern "C" {
-        /// Anything with the Web Storage methods: `localStorage`, `sessionStorage` or a
-        /// stand-in with `getItem`, `setItem` and `removeItem`.
-        #[wasm_bindgen(typescript_type = "Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>")]
-        #[derive(Clone)]
-        pub type StorageLike;
-
-        #[wasm_bindgen(method, catch, js_name = getItem)]
-        pub fn get_item(this: &StorageLike, key: &str) -> Result<Option<String>, JsValue>;
-
-        #[wasm_bindgen(method, catch, js_name = setItem)]
-        pub fn set_item(this: &StorageLike, key: &str, value: &str) -> Result<(), JsValue>;
-
-        #[wasm_bindgen(method, catch, js_name = removeItem)]
-        pub fn remove_item(this: &StorageLike, key: &str) -> Result<(), JsValue>;
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub use js::StorageLike;
-
-/// A store in a Web Storage (`localStorage`), unencrypted: anyone who can run script on the
-/// origin can read it. Each session is one item, `harmony.session.<name>`.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone)]
-pub struct WebStorageKeyStore {
-    storage: StorageLike,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl WebStorageKeyStore {
-    /// A store in `storage`.
-    #[must_use]
-    pub fn new(storage: StorageLike) -> Self {
-        Self { storage }
-    }
-
-    fn item(name: &str) -> String {
-        format!("harmony.session.{name}")
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn storage_error(value: &wasm_bindgen::JsValue) -> KeyStoreError {
-    KeyStoreError(format!("web storage: {value:?}"))
-}
-
-#[cfg(target_arch = "wasm32")]
-impl KeyStore for WebStorageKeyStore {
-    fn load<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> LocalBoxFuture<'a, Result<Option<StoredSession>, KeyStoreError>> {
-        Box::pin(async move {
-            self.storage
-                .get_item(&Self::item(name))
-                .map_err(|e| storage_error(&e))?
-                .map(|text| StoredSession::decode(&text))
-                .transpose()
-        })
-    }
-
-    fn save<'a>(
-        &'a self,
-        name: &'a str,
-        session: &'a StoredSession,
-    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
-        Box::pin(async move {
-            self.storage
-                .set_item(&Self::item(name), &session.encode())
-                .map_err(|e| storage_error(&e))
-        })
-    }
-
-    fn remove<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
-        Box::pin(async move {
-            self.storage
-                .remove_item(&Self::item(name))
-                .map_err(|e| storage_error(&e))
         })
     }
 }

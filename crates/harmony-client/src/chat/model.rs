@@ -463,7 +463,8 @@ pub struct NewRole {
 }
 
 /// Settings of a new invite.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NewInvite {
     /// Channel opened after joining.
     #[serde(skip_serializing_if = "Option::is_none")]
