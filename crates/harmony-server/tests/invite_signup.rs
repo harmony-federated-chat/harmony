@@ -200,9 +200,12 @@ async fn an_unreachable_identity_provider_is_a_clean_error() {
 
 #[tokio::test]
 async fn a_get_never_makes_a_token() {
+    // `GET /invite/<code>/signup` is the same page (where the web client sends someone
+    // without an account); only the form's POST makes a token.
     let w = world!();
     let (_, _, code) = invite(&w, json!({})).await;
-    let (status, ..) = w.root("GET", &format!("/invite/{code}/signup"), &[]).await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _, html) = w.root("GET", &format!("/invite/{code}/signup"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Create an account"), "{html}");
     assert!(w.signup.issued.lock().unwrap().is_empty());
 }

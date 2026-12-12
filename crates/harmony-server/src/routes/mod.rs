@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension as AxumExtension, Router,
-    routing::{get, post},
+    routing::get,
 };
 
 use crate::{
@@ -104,16 +104,20 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
     }
     gateway::register(&mut capabilities);
 
-    let app = Router::new()
+    let web = web::service(&state.config.web_dir);
+    let mut app = Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route(
             "/.well-known/polyproto-core",
             get(discovery::polyproto_core),
         )
-        // Invite links open in a browser: a server-rendered page, not the web client.
-        .route("/invite/{code}", get(invite_page::page))
-        .route("/invite/{code}/signup", post(invite_page::signup))
+        // The server's invite page, for people without an account: what the invite is for and,
+        // where allowed, a new account. The web client sends them here.
+        .route(
+            "/invite/{code}/signup",
+            get(invite_page::page).post(invite_page::signup),
+        )
         // What the device flow's verification URI shows (core §6.10).
         .route("/device", get(device::page))
         .nest(CORE_BASE_PATH, core::routes(&state))
@@ -121,13 +125,17 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         .nest(harmony_core::migration::RESOURCE_PATH, rawr::routes())
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
         .merge(gateway::gateway_router(state.gateway.clone()));
+    // An invite link in a browser opens the web client, which joins for a signed-in person. A
+    // server without one (API only) shows its own page there.
+    if web.is_none() {
+        app = app.route("/invite/{code}", get(invite_page::page));
+    }
     // Extensions are checked and mounted through the registry (core §13).
     let registry =
         ExtensionRegistry::new(extensions).unwrap_or_else(|e| panic!("invalid extension set: {e}"));
     let app = registry.mount(app, &mut capabilities);
 
     let config = Arc::clone(&state.config);
-    let web = web::service(&config.web_dir);
     let app = app
         .fallback(move |request| web::fallback(web.clone(), request))
         .layer(AxumExtension(Arc::new(capabilities)))

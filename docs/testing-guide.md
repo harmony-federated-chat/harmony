@@ -65,8 +65,9 @@ If a session ends (revoked, expired), the app returns to the sign-in screen with
 ### Invite links and new people
 
 An invite link also works for people without an account. Open `http://localhost:8080/invite/<code>`
-in a browser: the page shows what the invite is for and, if the server allows it, a **Create an
-account** button. It sends you to Pocket ID's signup page (a single-use token that expires after
+in a browser: the web client asks you to sign in and offers **No account yet?**, which leads to the
+server's page `/invite/<code>/signup`. It shows what the invite is for and, if the server allows it,
+a **Create an account** button. It sends you to Pocket ID's signup page (a single-use token that expires after
 15 minutes), where you choose a username and email and register a passkey. Then go back to the app
 and sign in; the invite is accepted by the first sign-in.
 

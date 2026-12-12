@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The invite link in a browser: `/invite/<code>` shows what the invite is for and, where
-//! this server allows it, offers to create an account (`HARMONY_ALLOW_INVITE_SIGNUPS`). The
+//! The invite link for people without an account: `/invite/<code>/signup` (and `/invite/<code>`
+//! on a server without the web client, which otherwise opens there and links here) shows what
+//! the invite is for and, where this server allows it, offers to create an account
+//! (`HARMONY_ALLOW_INVITE_SIGNUPS`). The
 //! button asks the identity provider for a single-use signup token and sends the browser to
 //! its signup page. See `signup` and docs/architecture.md.
 
@@ -175,7 +177,7 @@ fn signup_allowed(state: &AppState) -> bool {
     state.config.chat.allow_invite_signups && state.signup.is_some()
 }
 
-/// `GET /invite/<code>`.
+/// `GET /invite/<code>/signup`, and `GET /invite/<code>` without the web client.
 pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Response {
     let subject = match find(&state, &code).await {
         Ok(Some(subject)) => subject,

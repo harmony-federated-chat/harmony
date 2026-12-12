@@ -253,9 +253,12 @@ writes what differs, so it is a no-op on later starts. It makes sure that:
 A community invite or a personal DM link (`https://<host>/invite/<code>`) also creates accounts,
 unless the administrator turned it off with `HARMONY_ALLOW_INVITE_SIGNUPS=false`. The flow:
 
-1. The browser opens `GET /invite/<code>`, a server-rendered page (not the web client). For a valid
-   invite (not expired, uses left) it shows what the invite is for and, if signups are allowed,
-   a **Create an account** button.
+1. The browser opens `GET /invite/<code>`. Where the server bundles the web client, that is the
+   web client: a signed-in person joins there, and someone who is not signed in is offered
+   **No account yet?**, a link to `GET /invite/<code>/signup`. That is a server-rendered page
+   (also at `/invite/<code>` itself on a server without the web client). For a valid invite
+   (not expired, uses left) it shows what the invite is for and, if signups are allowed, a
+   **Create an account** button.
 2. The button is a `POST /invite/<code>/signup`. The server checks the rate limits (5 per address
    and 20 per invite and hour), then asks Pocket ID for a signup token: `POST /api/signup-tokens`
    with the API key, `{"ttl": "900s", "usageLimit": 1}`. The token is single-use and expires

@@ -42,6 +42,17 @@ async fn client_routes_fall_back_to_index() {
 }
 
 #[tokio::test]
+async fn invite_links_open_the_web_client() {
+    // With a web client, a browser that follows an invite link gets the app, which joins for
+    // a signed-in person and sends someone without an account to `/invite/<code>/signup`.
+    let dir = web_dir();
+    assert_eq!(
+        get(&dir, "/invite/abc123").await,
+        (StatusCode::OK, INDEX.to_owned())
+    );
+}
+
+#[tokio::test]
 async fn protocol_prefixes_never_fall_back() {
     let dir = web_dir();
     for path in [
