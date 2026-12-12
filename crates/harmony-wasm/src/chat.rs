@@ -33,8 +33,10 @@ use std::sync::Arc;
 
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient as Client, ChatClientConfig, ChatError, MessageQuery, NewInvite, StaticTokenSource,
+    ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
+    StaticTokenSource,
 };
+use harmony_e2ee::attachment::AttachmentRef;
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::vault::{Wrapper, WrapperKind};
 use serde::Serialize;
@@ -66,10 +68,50 @@ export interface ChatMessage {
     reply_to: string | null;
     silent: boolean;
     verification: "currentVerified" | "historicallyVerified" | "revokedAfter";
-    attachments: unknown[];
+    attachments: AttachmentRef[];
   };
+  /** One entry per emoji: how many reacted and whether this account did. `tag` is for
+   * `listReactors`; `emoji` is null if it could not be read. */
+  reactions: { tag: string; emoji: string | null; count: number; me: boolean }[];
   pending?: "epoch" | "key" | "verify";
   reason?: string;
+}
+
+/** An attachment of a message body, with the key material `downloadAttachment` needs; pass it
+ * back unchanged. */
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  width: number | null;
+  height: number | null;
+  [key: string]: unknown;
+}
+
+/** A pinned message. */
+export interface Pin {
+  pinned_by: string;
+  pinned_at: number;
+  message: ChatMessage;
+}
+
+/** The last message read in a channel, and the unread mentions. */
+export interface ReadState {
+  channel_id: string;
+  last_read_id: string | null;
+  mention_count: number;
+}
+
+/** An account's profile; `avatar` and `banner` are image IDs for `downloadActorImage`. */
+export interface Profile {
+  fid: string;
+  display_name: string | null;
+  avatar: string | null;
+  bot: boolean;
+  bio: string | null;
+  banner: string | null;
+  created_at: number | null;
 }
 
 /** A page of messages, oldest first. */
@@ -189,6 +231,11 @@ export type ChatEvent =
   | { type: "deviceApproved"; session_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
+  | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; fid: string; count: number }
+  | { type: "reactionRemoved"; channel_id: string; message_id: string; tag: string; fid: string; count: number }
+  | { type: "typing"; channel_id: string; fid: string; until: number }
+  | { type: "presence"; fid: string; status: string }
+  | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
   | { type: "other"; name: string };
 "#;
@@ -389,6 +436,36 @@ fn arg<T: serde::de::DeserializeOwned + Default>(value: &JsValue) -> Result<T, J
     serde_json::from_str(&String::from(text)).map_err(js_error)
 }
 
+/// The message `sendMessage` sends: its text, the message it replies to and the attachments
+/// (`uploadAttachment`'s results) it carries.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct DraftArg {
+    text: String,
+    reply_to: Option<String>,
+    attachments: Vec<AttachmentRef>,
+}
+
+/// The bytes as a JavaScript `Uint8Array`.
+fn bytes_js(bytes: &[u8]) -> JsValue {
+    js_sys::Uint8Array::from(bytes).into()
+}
+
+/// The pins of a channel as `Pin[]`.
+fn pins_json(pins: &[harmony_client::chat::Pin]) -> JsValue {
+    let items: Vec<_> = pins
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "pinned_by": p.pinned_by,
+                "pinned_at": p.pinned_at,
+                "message": message_json(&p.message),
+            })
+        })
+        .collect();
+    to_js(&serde_json::Value::Array(items))
+}
+
 /// A page of messages as `MessagePage`.
 fn page_json(page: &harmony_client::chat::MessagePage) -> JsValue {
     let items: Vec<_> = page.items.iter().map(message_json).collect();
@@ -491,6 +568,114 @@ chat_methods! {
     /// Sends a text message (Markdown), encrypted, to the channel or DM `channel`.
     "sendText" fn send_text(channel: String, text: String) -> "Promise<ChatMessage>" =
         |c| Ok(to_js(&message_json(&c.send_text(&channel, &text).await.map_err(chat_error)?)));
+
+    /// Sends a message (`draft`: `text`, `reply_to`, `attachments` as `uploadAttachment`
+    /// returned them), encrypted, to the channel or DM `channel`.
+    "sendMessage" fn send_message(channel: String, draft: JsValue) -> "Promise<ChatMessage>" = |c| {
+        let draft: DraftArg = arg(&draft)?;
+        let draft = MessageDraft {
+            text: draft.text,
+            reply_to: draft.reply_to,
+            attachments: draft.attachments,
+            ..MessageDraft::default()
+        };
+        Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
+    };
+
+    /// Edits one of this account's messages.
+    "editMessage" fn edit_message(channel: String, message: String, text: String) -> "Promise<void>" = |c| {
+        c.edit_message(&channel, &message, &text).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Deletes a message (an own one, or any with the permission).
+    "deleteMessage" fn delete_message(channel: String, message: String) -> "Promise<void>" = |c| {
+        c.delete_message(&channel, &message).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Reacts to a message with `emoji`.
+    "addReaction" fn add_reaction(channel: String, message: String, emoji: String) -> "Promise<void>" = |c| {
+        c.add_reaction(&channel, &message, &emoji).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Takes this account's reaction `emoji` back.
+    "removeReaction" fn remove_reaction(channel: String, message: String, emoji: String) -> "Promise<void>" = |c| {
+        c.remove_reaction(&channel, &message, &emoji).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Who reacted to a message with the reaction `tag` (a `ChatMessage.reactions` entry's).
+    "listReactors" fn list_reactors(channel: String, message: String, tag: String) -> "Promise<string[]>" =
+        |c| json(&c.list_reactors(&channel, &message, &tag).await.map_err(chat_error)?);
+
+    /// Encrypts and uploads `data` for a message of `channel`; send the result as an entry of
+    /// `sendMessage`'s `attachments`.
+    "uploadAttachment" fn upload_attachment(
+        channel: String, name: String, mime: String, data: Vec<u8>
+    ) -> "Promise<AttachmentRef>" =
+        |c| json(&c.upload_attachment(&channel, &name, &mime, &data).await.map_err(chat_error)?);
+
+    /// Downloads and decrypts an attachment of a message body.
+    "downloadAttachment" fn download_attachment(
+        #[wasm_bindgen(unchecked_param_type = "AttachmentRef")] attachment: JsValue
+    ) -> "Promise<Uint8Array>" = |c| {
+        let attachment: AttachmentRef = serde_json::from_str(&String::from(
+            js_sys::JSON::stringify(&attachment).map_err(|_| js_error("not JSON"))?,
+        ))
+        .map_err(js_error)?;
+        Ok(bytes_js(&c.download_attachment(&attachment).await.map_err(chat_error)?))
+    };
+
+    /// The pinned messages of a channel or DM, newest pin first.
+    "listPins" fn list_pins(channel: String) -> "Promise<Pin[]>" =
+        |c| Ok(pins_json(&c.list_pins(&channel).await.map_err(chat_error)?));
+
+    /// Pins a message.
+    "pinMessage" fn pin_message(channel: String, message: String) -> "Promise<void>" = |c| {
+        c.pin_message(&channel, &message).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Unpins a message.
+    "unpinMessage" fn unpin_message(channel: String, message: String) -> "Promise<void>" = |c| {
+        c.unpin_message(&channel, &message).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Tells the channel's members this account is typing (they see it for a few seconds).
+    "sendTyping" fn send_typing(channel: String) -> "Promise<void>" = |c| {
+        c.typing(&channel).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Sets the presence: `online`, `idle`, `dnd` or `offline` (invisible).
+    "setPresence" fn set_presence(status: String) -> "Promise<void>" = |c| {
+        c.set_presence(&status);
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The read state of every channel and DM: the last read message and the unread mentions.
+    "listReadStates" fn list_read_states() -> "Promise<ReadState[]>" =
+        |c| json(&c.list_read_states().await.map_err(chat_error)?);
+
+    /// Marks the channel or DM read up to `message`.
+    "markRead" fn mark_read(channel: String, message: String) -> "Promise<ReadState>" =
+        |c| json(&c.mark_read(&channel, &message).await.map_err(chat_error)?);
+
+    /// The profile of an account (display name, avatar and banner image IDs).
+    "getProfile" fn get_profile(fid: String) -> "Promise<Profile>" =
+        |c| json(&c.get_profile(&fid).await.map_err(chat_error)?);
+
+    /// The bytes of an image of an account (avatar, banner), from its provider's server.
+    "downloadActorImage" fn download_actor_image(fid: String, id: String) -> "Promise<Uint8Array>" =
+        |c| Ok(bytes_js(&c.download_actor_image(&fid, &id).await.map_err(chat_error)?));
+
+    /// The bytes of a community's image (icon, banner) kept by the server of `scope` (the
+    /// community's ID).
+    "downloadImage" fn download_image(scope: String, id: String) -> "Promise<Uint8Array>" =
+        |c| Ok(bytes_js(&c.download_image_for(&scope, &id).await.map_err(chat_error)?));
 
     /// Lists messages of the channel or DM `channel` (`query`: a `MessageQuery`), decrypted
     /// where possible.

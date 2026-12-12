@@ -43,6 +43,9 @@ pub fn message_json(message: &Message) -> Value {
         "created_at": message.created_at,
         "edited": message.edited,
         "thread_id": message.thread_id,
+        "reactions": message.reactions.iter().map(|r| json!({
+            "tag": r.tag, "emoji": r.emoji, "count": r.count, "me": r.me,
+        })).collect::<Vec<_>>(),
     });
     let extra = match &message.content {
         MessageContent::Ready(body) => json!({"state": "ready", "body": body_json(body)}),
@@ -138,6 +141,30 @@ pub fn chat_event_json(event: &Event) -> Value {
             json!({"type": "verificationCode", "session_id": session_id, "code": code})
         }
         Event::DmRequest(request) => json!({"type": "dmRequest", "request": to_value(request)}),
+        Event::ReactionAdded {
+            channel_id,
+            message_id,
+            tag,
+            emoji,
+            fid,
+            count,
+        } => json!({"type": "reactionAdded", "channel_id": channel_id, "message_id": message_id,
+            "tag": tag, "emoji": emoji, "fid": fid, "count": count}),
+        Event::ReactionRemoved {
+            channel_id,
+            message_id,
+            tag,
+            fid,
+            count,
+        } => json!({"type": "reactionRemoved", "channel_id": channel_id, "message_id": message_id,
+            "tag": tag, "fid": fid, "count": count}),
+        Event::Typing {
+            channel_id,
+            fid,
+            until,
+        } => json!({"type": "typing", "channel_id": channel_id, "fid": fid, "until": until}),
+        Event::Presence(p) => json!({"type": "presence", "fid": p.fid, "status": p.status}),
+        Event::ReadStateUpdated(state) => json!({"type": "readStateUpdated", "state": to_value(state)}),
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }
@@ -198,12 +225,77 @@ mod tests {
             json!({"type": "keysUpdated"})
         );
         assert_eq!(
+            chat_event_json(&Event::StatusUpdated(Default::default())),
+            json!({"type": "other", "name": "statusUpdated"})
+        );
+    }
+
+    #[test]
+    fn typing_presence_reactions_and_read_state_have_their_fields() {
+        assert_eq!(
             chat_event_json(&Event::Typing {
                 channel_id: "c".into(),
                 fid: "f".into(),
-                until: 1,
+                until: 9,
             }),
-            json!({"type": "other", "name": "typing"})
+            json!({"type": "typing", "channel_id": "c", "fid": "f", "until": 9})
+        );
+        let presence = harmony_client::chat::Presence {
+            fid: "f".into(),
+            status: "idle".into(),
+            custom_status: None,
+            activity: None,
+        };
+        assert_eq!(
+            chat_event_json(&Event::Presence(presence)),
+            json!({"type": "presence", "fid": "f", "status": "idle"})
+        );
+        assert_eq!(
+            chat_event_json(&Event::ReactionAdded {
+                channel_id: "c".into(),
+                message_id: "m".into(),
+                tag: "t".into(),
+                emoji: Some("x".into()),
+                fid: "f".into(),
+                count: 2,
+            }),
+            json!({"type": "reactionAdded", "channel_id": "c", "message_id": "m", "tag": "t",
+                "emoji": "x", "fid": "f", "count": 2})
+        );
+        assert_eq!(
+            chat_event_json(&Event::ReactionRemoved {
+                channel_id: "c".into(),
+                message_id: "m".into(),
+                tag: "t".into(),
+                fid: "f".into(),
+                count: 1,
+            }),
+            json!({"type": "reactionRemoved", "channel_id": "c", "message_id": "m", "tag": "t",
+                "fid": "f", "count": 1})
+        );
+        assert_eq!(
+            chat_event_json(&Event::ReadStateUpdated(harmony_client::chat::ReadState {
+                channel_id: "c".into(),
+                last_read_id: Some("m".into()),
+                mention_count: 1,
+            })),
+            json!({"type": "readStateUpdated", "state":
+                {"channel_id": "c", "last_read_id": "m", "mention_count": 1}})
+        );
+    }
+
+    #[test]
+    fn a_message_lists_its_reactions() {
+        let mut m = message(MessageContent::Rejected("x".into()));
+        m.reactions = vec![harmony_client::chat::Reaction {
+            tag: "t".into(),
+            emoji: Some("x".into()),
+            count: 2,
+            me: true,
+        }];
+        assert_eq!(
+            message_json(&m)["reactions"],
+            json!([{"tag": "t", "emoji": "x", "count": 2, "me": true}])
         );
     }
 
