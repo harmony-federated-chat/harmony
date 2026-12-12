@@ -57,6 +57,45 @@ pub fn apply(router: Router, config: &Config) -> Router {
                 .layer(RequestDecompressionLayer::new())
                 .layer(RequestBodyLimitLayer::new(hard_limit)),
         )
+        .layer(middleware::from_fn(browser_move_cors))
+}
+
+/// The routes a web client calls on another server to finish an account move (core §6.8, §12.2.1):
+/// the key trial and the confirmation of a redirect.
+const BROWSER_MOVE_PATHS: [&str; 2] =
+    ["/.p2/core/v1/session/auth", "/.p2/core/v1/redirect/confirm"];
+
+/// CORS for exactly [`BROWSER_MOVE_PATHS`], so that a browser on the new account's origin can
+/// finish a move on the old server. They take a bearer token in a header, never a cookie, so any
+/// origin may call them and credentials stay off. No other route is opened.
+async fn browser_move_cors(request: Request, next: Next) -> Response {
+    if !BROWSER_MOVE_PATHS.contains(&request.uri().path()) {
+        return next.run(request).await;
+    }
+    let mut response = if request.method() == axum::http::Method::OPTIONS {
+        let mut preflight = StatusCode::NO_CONTENT.into_response();
+        let h = preflight.headers_mut();
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        preflight
+    } else {
+        next.run(request).await
+    };
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
 }
 
 /// Turns the bare error responses of axum and the tower layers (404, 405, 408,

@@ -137,7 +137,10 @@ impl ChatClient {
         let Some(pid) = pid else {
             match place {
                 Place::Community(id) => {
-                    self.client.clear_member_persona(id).await.map_err(chat_error)?;
+                    self.client
+                        .clear_member_persona(id)
+                        .await
+                        .map_err(chat_error)?;
                 }
                 Place::Dm(id) => {
                     self.client.clear_dm_persona(id).await.map_err(chat_error)?;
@@ -160,14 +163,21 @@ impl ChatClient {
         let (key, now) = (&self.key, now_secs());
         match place {
             Place::Community(c) => {
-                let cert = personas::community_cert(key, &fid, &session, &serial, id, profile, c, now)
-                    .map_err(js_error)?;
-                self.client.set_member_persona(c, &cert).await.map_err(chat_error)?;
+                let cert =
+                    personas::community_cert(key, &fid, &session, &serial, id, profile, c, now)
+                        .map_err(js_error)?;
+                self.client
+                    .set_member_persona(c, &cert)
+                    .await
+                    .map_err(chat_error)?;
             }
             Place::Dm(d) => {
                 let cert = personas::dm_cert(key, &fid, &session, &serial, id, profile, d, now)
                     .map_err(js_error)?;
-                self.client.set_dm_persona(d, &cert).await.map_err(chat_error)?;
+                self.client
+                    .set_dm_persona(d, &cert)
+                    .await
+                    .map_err(chat_error)?;
             }
         }
         Ok(())
@@ -214,7 +224,9 @@ impl ChatClient {
             let persona = list.iter().find(|p| p.pid == pid && !drop);
             match persona.and_then(|p| p.profile().ok()) {
                 Some(profile) => {
-                    let _ = self.present_with(&place, cert.statement().pid(), profile).await;
+                    let _ = self
+                        .present_with(&place, cert.statement().pid(), profile)
+                        .await;
                 }
                 None => {
                     let _ = self.present(&place, None).await;
@@ -269,7 +281,10 @@ impl ChatClient {
         let this = self.clone_handle();
         future_to_promise(async move {
             this.reissue(Some(&pid), true).await;
-            this.personas_client()?.delete(&pid).await.map_err(login_error)?;
+            this.personas_client()?
+                .delete(&pid)
+                .await
+                .map_err(login_error)?;
             undefined()
         })
     }
@@ -312,7 +327,8 @@ impl ChatClient {
     pub fn set_community_persona(&self, community: String, pid: Option<String>) -> js_sys::Promise {
         let this = self.clone_handle();
         future_to_promise(async move {
-            this.present(&Place::Community(community), pid.as_deref()).await?;
+            this.present(&Place::Community(community), pid.as_deref())
+                .await?;
             undefined()
         })
     }
@@ -370,7 +386,12 @@ impl ChatClient {
 
     /// Makes a bot with its first key: `{bot, secret}`. A sensitive action.
     #[wasm_bindgen(js_name = createBot, unchecked_return_type = "Promise<{ bot: BotRecord; secret: string }>")]
-    pub fn create_bot(&self, username: String, name: String, proof: Option<String>) -> js_sys::Promise {
+    pub fn create_bot(
+        &self,
+        username: String,
+        name: String,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             let made = account?
@@ -409,7 +430,12 @@ impl ChatClient {
 
     /// Revokes an API key of a bot. A sensitive action.
     #[wasm_bindgen(js_name = deleteBotKey, unchecked_return_type = "Promise<void>")]
-    pub fn delete_bot_key(&self, id: String, key: String, proof: Option<String>) -> js_sys::Promise {
+    pub fn delete_bot_key(
+        &self,
+        id: String,
+        key: String,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             account?
@@ -426,7 +452,9 @@ impl ChatClient {
     #[wasm_bindgen(js_name = adminLoginLinks, unchecked_return_type = "Promise<AdminLoginLinkRecord[]>")]
     pub fn admin_login_links(&self) -> js_sys::Promise {
         let account = self.account_client();
-        future_to_promise(async move { json(&account?.admin_login_links().await.map_err(login_error)?) })
+        future_to_promise(
+            async move { json(&account?.admin_login_links().await.map_err(login_error)?) },
+        )
     }
 
     /// One page of the users (administrators only).
@@ -434,7 +462,12 @@ impl ChatClient {
     pub fn admin_users(&self, search: String, page: u32) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.users(&search, u64::from(page)).await.map_err(login_error)?)
+            json(
+                &account?
+                    .users(&search, u64::from(page))
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
@@ -447,10 +480,20 @@ impl ChatClient {
 
     /// Makes a user.
     #[wasm_bindgen(js_name = adminCreateUser, unchecked_return_type = "Promise<AdminUserRecord>")]
-    pub fn admin_create_user(&self, username: String, email: String, name: String) -> js_sys::Promise {
+    pub fn admin_create_user(
+        &self,
+        username: String,
+        email: String,
+        name: String,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.create_user(&username, &email, &name).await.map_err(login_error)?)
+            json(
+                &account?
+                    .create_user(&username, &email, &name)
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
@@ -459,18 +502,30 @@ impl ChatClient {
     pub fn admin_update_user(&self, id: String, name: String, email: String) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.update_user(&id, Some(&name), Some(&email)).await.map_err(login_error)?)
+            json(
+                &account?
+                    .update_user(&id, Some(&name), Some(&email))
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
     /// Disables or enables a user. Disabling is a sensitive action.
     #[wasm_bindgen(js_name = adminSetDisabled, unchecked_return_type = "Promise<AdminUserRecord>")]
-    pub fn admin_set_disabled(&self, id: String, disabled: bool, proof: Option<String>) -> js_sys::Promise {
+    pub fn admin_set_disabled(
+        &self,
+        id: String,
+        disabled: bool,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             let account = account?;
             let user = if disabled {
-                account.disable_user(&StepUpPrompt::with_proof(proof), &id).await
+                account
+                    .disable_user(&StepUpPrompt::with_proof(proof), &id)
+                    .await
             } else {
                 account.enable_user(&id).await
             };
@@ -483,7 +538,12 @@ impl ChatClient {
     pub fn admin_set_admin(&self, id: String, admin: bool) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.set_user_admin(&id, admin).await.map_err(login_error)?)
+            json(
+                &account?
+                    .set_user_admin(&id, admin)
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
@@ -505,13 +565,23 @@ impl ChatClient {
     pub fn admin_user_login_link(&self, id: String, minutes: u32) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.user_login_link(&id, Some(u64::from(minutes))).await.map_err(login_error)?)
+            json(
+                &account?
+                    .user_login_link(&id, Some(u64::from(minutes)))
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
     /// Removes a passkey of a user. A sensitive action.
     #[wasm_bindgen(js_name = adminRemovePasskey, unchecked_return_type = "Promise<void>")]
-    pub fn admin_remove_passkey(&self, id: String, passkey: String, proof: Option<String>) -> js_sys::Promise {
+    pub fn admin_remove_passkey(
+        &self,
+        id: String,
+        passkey: String,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             account?
@@ -524,7 +594,12 @@ impl ChatClient {
 
     /// Signs one session of a user out, or all of them (`session` is `null`). A sensitive action.
     #[wasm_bindgen(js_name = adminRevokeSessions, unchecked_return_type = "Promise<void>")]
-    pub fn admin_revoke_sessions(&self, id: String, session: Option<String>, proof: Option<String>) -> js_sys::Promise {
+    pub fn admin_revoke_sessions(
+        &self,
+        id: String,
+        session: Option<String>,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             let (account, prompt) = (account?, StepUpPrompt::with_proof(proof));
@@ -549,7 +624,12 @@ impl ChatClient {
     pub fn admin_create_signup_link(&self, hours: u32, uses: u32) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            json(&account?.create_signup_link(u64::from(hours), u64::from(uses)).await.map_err(login_error)?)
+            json(
+                &account?
+                    .create_signup_link(u64::from(hours), u64::from(uses))
+                    .await
+                    .map_err(login_error)?,
+            )
         })
     }
 
@@ -558,7 +638,10 @@ impl ChatClient {
     pub fn admin_delete_signup_link(&self, id: String) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
-            account?.delete_signup_link(&id).await.map_err(login_error)?;
+            account?
+                .delete_signup_link(&id)
+                .await
+                .map_err(login_error)?;
             undefined()
         })
     }
