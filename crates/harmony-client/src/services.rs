@@ -77,13 +77,10 @@ pub struct Promotion {
     pub new_primary: String,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::ServicesClient;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::authed;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
     use harmony_core::services::{Service, ServiceName, ServiceUrl};

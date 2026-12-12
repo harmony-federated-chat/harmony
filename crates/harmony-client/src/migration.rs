@@ -72,10 +72,8 @@ pub fn resign_archive(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::{MigrationClient, Page, RawrRef, new_export_name};
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::time::Duration;
 
@@ -466,7 +464,7 @@ mod native {
                             Ok(wait) => {
                                 total += count;
                                 if let Some(wait) = wait {
-                                    tokio::time::sleep(wait).await;
+                                    crate::rt::sleep(wait).await;
                                 }
                                 break;
                             }
@@ -479,7 +477,7 @@ mod native {
                                     .next()
                                     .and_then(|s| s.parse().ok())
                                     .unwrap_or(1);
-                                tokio::time::sleep(Duration::from_secs(secs)).await;
+                                crate::rt::sleep(Duration::from_secs(secs)).await;
                             }
                             Err(other) => return Err(other),
                         }

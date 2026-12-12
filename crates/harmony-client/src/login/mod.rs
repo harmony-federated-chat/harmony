@@ -23,11 +23,9 @@
 //! - [`DeviceLogin`] and [`DeviceApprover`] are the device authorization flow (§6.10).
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
 
-#[cfg(not(target_arch = "wasm32"))]
 mod account;
 #[cfg(not(target_arch = "wasm32"))]
 mod automation;
-#[cfg(not(target_arch = "wasm32"))]
 mod device;
 mod enroll;
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,14 +36,12 @@ mod renew;
 mod sessions;
 mod stepup;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use account::{
     AccessLink, AccountClient, AccountUser, AdminLoginLink, Me, Passkey, ServerSettings,
     SignupLink, UserDetail, UserList,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};
-#[cfg(not(target_arch = "wasm32"))]
 pub use device::{DeviceApprover, DeviceLogin, DevicePoll};
 pub use enroll::{Enrollment, enroll};
 #[cfg(not(target_arch = "wasm32"))]

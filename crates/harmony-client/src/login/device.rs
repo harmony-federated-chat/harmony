@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use crate::rt::Instant;
 use harmony_core::{
     auth::{CLIENT_HINT_MAX_CHARS, TokenResponse},
     device_auth::{
@@ -18,7 +19,6 @@ use harmony_core::{
         DeviceErrorBody, DevicePreview, DeviceTokenRequest, UserCodeRequest,
     },
 };
-use tokio::time::Instant;
 
 use super::{
     Hsat, LoginError, LoginOutcome, StepUpPrompt, base, check, ensure_success, run_sensitive,
@@ -141,7 +141,7 @@ impl DeviceLogin {
         let deadline = Instant::now() + wait;
         loop {
             // The first poll comes after one interval, as the spec's loop does.
-            tokio::time::sleep(self.interval).await;
+            crate::rt::sleep(self.interval).await;
             if Instant::now() >= deadline {
                 return Err(LoginError::Timeout);
             }

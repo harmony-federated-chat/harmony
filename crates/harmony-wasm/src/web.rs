@@ -210,6 +210,16 @@ pub struct SignedIn {
     record: SessionRecord,
 }
 
+impl SignedIn {
+    pub(crate) fn new(server_url: String, outcome: harmony_client::login::LoginOutcome) -> Self {
+        Self {
+            server_url,
+            hsat: outcome.hsat,
+            record: outcome.session,
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl SignedIn {
     /// The home server's URL.

@@ -252,7 +252,7 @@ export type ChatEvent =
   | { type: "other"; name: string };
 "#;
 
-fn json<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
     serde_json::to_value(value)
         .map(|v| to_js(&v))
         .map_err(js_error)
@@ -262,10 +262,10 @@ fn json<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
 /// with, encrypted with the device's local storage key.
 #[wasm_bindgen]
 pub struct ChatClient {
-    client: Client<EngineStore>,
+    pub(crate) client: Client<EngineStore>,
     flusher: Flusher,
-    server_url: String,
-    hsat: String,
+    pub(crate) server_url: String,
+    pub(crate) hsat: String,
 }
 
 #[wasm_bindgen]
@@ -425,7 +425,7 @@ macro_rules! chat_methods {
 /// `StepUpRequired` and has the challenge's `nonce`, for `StepUp.start`; the key backup's
 /// errors are named too (`ChatErrorName`).
 #[allow(clippy::needless_pass_by_value)] // for `map_err`
-fn chat_error(err: ChatError) -> JsValue {
+pub(crate) fn chat_error(err: ChatError) -> JsValue {
     match &err {
         ChatError::StepUpRequired { nonce } => {
             let js = named_error("StepUpRequired", &err.to_string());
@@ -440,7 +440,7 @@ fn chat_error(err: ChatError) -> JsValue {
 
 /// A JSON object argument (`MessageQuery`, `NewInvite`, ...) as its Rust type; `undefined` and
 /// `null` are the type's default.
-fn arg<T: serde::de::DeserializeOwned + Default>(value: &JsValue) -> Result<T, JsValue> {
+pub(crate) fn arg<T: serde::de::DeserializeOwned + Default>(value: &JsValue) -> Result<T, JsValue> {
     if value.is_undefined() || value.is_null() {
         return Ok(T::default());
     }
@@ -460,7 +460,7 @@ struct DraftArg {
 }
 
 /// The bytes as a JavaScript `Uint8Array`.
-fn bytes_js(bytes: &[u8]) -> JsValue {
+pub(crate) fn bytes_js(bytes: &[u8]) -> JsValue {
     js_sys::Uint8Array::from(bytes).into()
 }
 
@@ -688,6 +688,36 @@ chat_methods! {
     /// Marks the channel or DM read up to `message`.
     "markRead" fn mark_read(channel: String, message: String) -> "Promise<ReadState>" =
         |c| json(&c.mark_read(&channel, &message).await.map_err(chat_error)?);
+
+    /// This account's custom status and activity.
+    "status" fn status() -> "Promise<UserStatusValue>" =
+        |c| json(&c.status().await.map_err(chat_error)?);
+
+    /// Uploads an image (avatar, banner) to the account's provider; returns its image ID.
+    "uploadImage" fn upload_image(data: Vec<u8>, mime: String) -> "Promise<string>" =
+        |c| Ok(JsValue::from_str(&c.upload_image(&data, &mime).await.map_err(chat_error)?));
+
+    /// Uses the uploaded image as the account's avatar (`null`: removes it).
+    "setAvatar" fn set_avatar(image: Option<String>) -> "Promise<void>" = |c| {
+        c.set_avatar(image.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Uses the uploaded image as the account's banner (`null`: removes it).
+    "setBanner" fn set_banner(image: Option<String>) -> "Promise<void>" = |c| {
+        c.set_banner(image.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Sets the account's bio (`null`: clears it).
+    "setBio" fn set_bio(bio: Option<String>) -> "Promise<void>" = |c| {
+        c.set_bio(bio.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// One member of a community, with their roles and when they joined.
+    "getMember" fn get_member(community: String, fid: String) -> "Promise<Member>" =
+        |c| json(&c.get_member(&community, &fid).await.map_err(chat_error)?);
 
     /// The profile of an account (display name, avatar and banner image IDs).
     "getProfile" fn get_profile(fid: String) -> "Promise<Profile>" =
