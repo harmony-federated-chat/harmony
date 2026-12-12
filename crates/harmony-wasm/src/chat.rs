@@ -69,6 +69,8 @@ export interface ChatMessage {
     silent: boolean;
     verification: "currentVerified" | "historicallyVerified" | "revokedAfter";
     attachments: AttachmentRef[];
+    /** The id of the community sticker this message is, if any. */
+    sticker: string | null;
   };
   /** One entry per emoji: how many reacted and whether this account did. `tag` is for
    * `listReactors`; `emoji` is null if it could not be read. */
@@ -87,6 +89,31 @@ export interface AttachmentRef {
   width: number | null;
   height: number | null;
   [key: string]: unknown;
+}
+
+/** A custom emoji of a community; its image is `downloadImage(community, id)`. */
+export interface CustomEmoji {
+  id: string;
+  community_id: string;
+  name: string;
+  animated: boolean;
+  mime: string;
+  size: number;
+  created_by: string;
+  created_at: number;
+}
+
+/** A sticker of a community; its image is `downloadImage(community, id)`. */
+export interface Sticker {
+  id: string;
+  community_id: string;
+  name: string;
+  description: string | null;
+  animated: boolean;
+  mime: string;
+  size: number;
+  created_by: string;
+  created_at: number;
 }
 
 /** A pinned message. */
@@ -457,6 +484,7 @@ struct DraftArg {
     reply_to: Option<String>,
     attachments: Vec<AttachmentRef>,
     mentions: harmony_client::chat::Mentions,
+    sticker: Option<String>,
 }
 
 /// The bytes as a JavaScript `Uint8Array`.
@@ -591,6 +619,7 @@ chat_methods! {
             reply_to: draft.reply_to,
             attachments: draft.attachments,
             mentions: draft.mentions,
+            sticker: draft.sticker,
             ..MessageDraft::default()
         };
         Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
@@ -731,6 +760,53 @@ chat_methods! {
     /// community's ID).
     "downloadImage" fn download_image(scope: String, id: String) -> "Promise<Uint8Array>" =
         |c| Ok(bytes_js(&c.download_image_for(&scope, &id).await.map_err(chat_error)?));
+
+    /// The custom emoji of a community, by name.
+    "listEmoji" fn list_emoji(community: String) -> "Promise<CustomEmoji[]>" =
+        |c| json(&c.list_emoji(&community).await.map_err(chat_error)?);
+
+    /// Adds an emoji from a PNG, GIF or WebP of at most 512 KiB (needs `MANAGE_EXPRESSIONS`).
+    "createEmoji" fn create_emoji(
+        community: String, name: String, mime: String, data: Vec<u8>
+    ) -> "Promise<CustomEmoji>" =
+        |c| json(&c.create_emoji(&community, &name, &data, &mime).await.map_err(chat_error)?);
+
+    /// Renames an emoji.
+    "renameEmoji" fn rename_emoji(community: String, id: String, name: String) -> "Promise<CustomEmoji>" =
+        |c| json(&c.rename_emoji(&community, &id, &name).await.map_err(chat_error)?);
+
+    /// Deletes an emoji.
+    "deleteEmoji" fn delete_emoji(community: String, id: String) -> "Promise<void>" = |c| {
+        c.delete_emoji(&community, &id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The stickers of a community, by name.
+    "listStickers" fn list_stickers(community: String) -> "Promise<Sticker[]>" =
+        |c| json(&c.list_stickers(&community).await.map_err(chat_error)?);
+
+    /// Adds a sticker from a PNG, GIF or WebP (needs `MANAGE_EXPRESSIONS`).
+    "createSticker" fn create_sticker(
+        community: String, name: String, description: Option<String>, mime: String, data: Vec<u8>
+    ) -> "Promise<Sticker>" = |c| {
+        let description = description.filter(|d| !d.is_empty());
+        json(&c.create_sticker(&community, &name, description.as_deref(), &data, &mime)
+            .await.map_err(chat_error)?)
+    };
+
+    /// Renames a sticker and sets its description (empty removes it).
+    "updateSticker" fn update_sticker(
+        community: String, id: String, name: String, description: String
+    ) -> "Promise<Sticker>" = |c| {
+        let description = Some(Some(description.as_str()).filter(|d| !d.is_empty()));
+        json(&c.update_sticker(&community, &id, Some(&name), description).await.map_err(chat_error)?)
+    };
+
+    /// Deletes a sticker.
+    "deleteSticker" fn delete_sticker(community: String, id: String) -> "Promise<void>" = |c| {
+        c.delete_sticker(&community, &id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
 
     /// Lists messages of the channel or DM `channel` (`query`: a `MessageQuery`), decrypted
     /// where possible.

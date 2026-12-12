@@ -13,7 +13,7 @@ fn to_value(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// `{text, format, reply_to, silent, verification, attachments}` of a decrypted body.
+/// `{text, format, reply_to, silent, verification, attachments, sticker}` of a decrypted body.
 #[must_use]
 pub fn body_json(body: &MessageBody) -> Value {
     let verification = match body.verification {
@@ -28,6 +28,7 @@ pub fn body_json(body: &MessageBody) -> Value {
         "silent": body.silent,
         "verification": verification,
         "attachments": to_value(&body.attachments),
+        "sticker": body.sticker,
     })
 }
 
