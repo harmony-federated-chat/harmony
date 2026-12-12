@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- harmony-wasm: thread and forum-post methods (list, start, post, send, update, delete, read state) and live thread events, for the web client.
 - Chat spec split into `docs/spec/chat/`, one file per part; `harmony-chat.md` is the index.
 
 - DM message requests (chat spec §3.3.1, §4.3.8, v0.2): a DM from someone new waits as a request
