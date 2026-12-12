@@ -1673,8 +1673,26 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(adopted)
     }
 
+    /// Drops the DM request keys newer than the published one `key_id`: this device made them,
+    /// and another device published its key first (§4.3.8). The published key, once here, is
+    /// the current one again.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn discard_request_keys_after(&self, key_id: &str) -> Result<(), E2eeError> {
+        for k in self.stored_request_keys()? {
+            if k.key_id.as_str() > key_id {
+                self.storage
+                    .delete(&format!("{REQUEST_KEY_PREFIX}{}", k.key_id))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Makes a new DM request key, the current one from now on (the first one, or a rotation
-    /// after a device was removed, §4.3.8). Publish the statement, and send the messages.
+    /// after a device was removed, §4.3.8). Publish the statement and, once it is published,
+    /// send the messages.
     ///
     /// # Errors
     ///
@@ -1687,6 +1705,25 @@ impl<S: Storage> E2eeEngine<S> {
             private: B64(pair.private_bytes().to_vec()),
         })?;
         let statement = self.sign_request_key(&pair)?;
+        let messages = self.request_key_share()?;
+        Ok(RequestKeyUpdate {
+            pair,
+            statement,
+            messages,
+        })
+    }
+
+    /// A `request_key` application message with the current DM request key for the actor's
+    /// other devices in the personal group (§4.3.8), made in the group's current epoch. None
+    /// without a key, a personal group, or another device in it.
+    ///
+    /// # Errors
+    ///
+    /// If storage or the personal group fails.
+    pub fn request_key_share(&mut self) -> Result<Vec<AppMessageRequest>, E2eeError> {
+        let Some(pair) = self.request_key()? else {
+            return Ok(Vec::new());
+        };
         let mut messages = Vec::new();
         if let Some(gid) = self.device.personal_group.clone()
             && let Some(mut group) = self.load_group(&gid)?
@@ -1709,11 +1746,7 @@ impl<S: Storage> E2eeEngine<S> {
                 messages.push(self.app_message(&mut group, &body, to, None, None)?);
             }
         }
-        Ok(RequestKeyUpdate {
-            pair,
-            statement,
-            messages,
-        })
+        Ok(messages)
     }
 
     fn sign_request_key(&self, pair: &RequestKeyPair) -> Result<RequestKeyStatement, E2eeError> {

@@ -194,7 +194,7 @@ async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
     shared.updated.notify_one();
 }
 
-fn names_session(statements: &[ApprovalStatement], session: &str) -> bool {
+pub(crate) fn names_session(statements: &[ApprovalStatement], session: &str) -> bool {
     statements
         .iter()
         .any(|s| s.session_id.as_deref() == Some(session))

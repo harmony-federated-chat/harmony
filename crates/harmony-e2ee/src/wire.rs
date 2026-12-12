@@ -196,8 +196,10 @@ pub struct AppMessageRequest {
     /// Target devices.
     pub recipients: Vec<DeviceRef>,
     /// For `history_share`: the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_request_id: Option<String>,
     /// For `history_share`: the entries covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fulfills: Option<Vec<FulfillEntry>>,
 }
 

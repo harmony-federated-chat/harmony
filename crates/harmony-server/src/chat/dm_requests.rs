@@ -593,8 +593,8 @@ async fn put_request_key(
     let issued = i64::try_from(st.issued_at).unwrap_or(i64::MAX);
     let stored = sqlx::query(
         "INSERT INTO chat_request_keys (fid, key_id, issued_at, statement) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (fid) DO UPDATE SET key_id = $2, issued_at = $3, statement = $4 \
-         WHERE chat_request_keys.issued_at < $3",
+         ON CONFLICT (fid) DO UPDATE SET issued_at = $3, statement = $4 \
+         WHERE chat_request_keys.key_id = $2 AND chat_request_keys.issued_at < $3",
     )
     .bind(&caller.fid)
     .bind(&st.key_id)
@@ -604,12 +604,25 @@ async fn put_request_key(
     .await?
     .rows_affected();
     if stored == 0 {
+        // Another key, or a newer statement of this one, is published: the first device to
+        // publish after a removal makes the actor's key (§4.3.8).
         return Err(ChatError::new(
             ChatCode::AlreadyExists,
-            "a newer request key is published",
+            "another request key, or a newer statement of it, is published",
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Unpublishes the DM request key of `fid` after one of its devices was removed (spec §4.3.8):
+/// the removed device holds it. The first remaining device to publish a new key makes the
+/// actor's next one.
+pub(crate) async fn unpublish_request_key(state: &ChatState, fid: &str) -> ChatResult<()> {
+    sqlx::query("DELETE FROM chat_request_keys WHERE fid = $1")
+        .bind(fid)
+        .execute(state.pool())
+        .await?;
+    Ok(())
 }
 
 /// `GET /actors/{fid}/request-key`: public, like device approvals (spec §5.10.7).

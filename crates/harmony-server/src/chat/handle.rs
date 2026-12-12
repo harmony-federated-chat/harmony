@@ -15,7 +15,7 @@ use super::{
     auth::Caller,
     communities::full_view,
     error::{ChatError, ChatResult},
-    mls, profile, readstate, scope,
+    keys, mls, profile, readstate, scope,
     state::ChatState,
 };
 use crate::gateway::{BoxFuture, GatewayState, Handled, ServiceHooks, SessionKey};
@@ -46,6 +46,7 @@ impl ChatHandle {
             .publish_session(fid, session, "ready", ready)
             .await;
         mls::forward_waiting(&self.state, fid, session).await?;
+        keys::personal_group_on_connect(&self.state, &caller).await?;
         scope::reconcile_actor(&self.state, fid).await
     }
 
@@ -77,6 +78,9 @@ impl ChatHandle {
     ///
     /// The database error.
     pub async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
+        // The device holds the actor's DM request key: the next device to be ready makes a new
+        // one (§4.3.8).
+        super::dm_requests::unpublish_request_key(&self.state, fid).await?;
         self.state.device_retired(fid, session).await
     }
 

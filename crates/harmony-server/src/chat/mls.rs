@@ -950,8 +950,17 @@ struct AppMessageBody {
     message: String,
     recipients: Vec<DeviceRef>,
     history_request_id: Option<String>,
-    #[serde(default)]
+    /// Null or absent for messages other than `history_share`.
+    #[serde(default, deserialize_with = "null_as_empty")]
     fulfills: Vec<Fulfil>,
+}
+
+fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 async fn post_app_message(

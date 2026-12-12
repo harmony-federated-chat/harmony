@@ -315,6 +315,7 @@ async fn store(
         .await?;
     }
     if before.as_ref().is_some_and(|b| b.root != after.root) {
+        super::dm_requests::unpublish_request_key(state, &caller.fid).await?;
         state
             .publish(
                 std::slice::from_ref(&caller.fid),

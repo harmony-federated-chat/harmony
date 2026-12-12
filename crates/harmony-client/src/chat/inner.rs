@@ -473,6 +473,9 @@ impl<S: ClientStorage> Inner<S> {
                 // Another device started fresh: this one may no longer be approved.
                 if data["session_id"].as_str() != Some(self.me.session_id.as_str()) {
                     self.set_waiting(true);
+                } else if let Err(err) = self.ensure_request_key().await {
+                    // The provider unpublished the DM request key: the new root makes the next.
+                    tracing::warn!(%err, "rotating the DM request key failed");
                 }
                 self.emit(Event::DevicesReset {
                     fid: self.me.fid.clone(),
@@ -505,10 +508,13 @@ impl<S: ClientStorage> Inner<S> {
                         data: data.clone(),
                     }),
                 );
-                if name == "device.remove" && self.home {
-                    // A device is gone: a new DM request key keeps it from opening requests
-                    // (spec §4.3.8).
-                    if let Err(err) = self.rotate_request_key().await {
+                if name == "device.remove"
+                    && self.home
+                    && data["session_id"].as_str() != Some(self.me.session_id.as_str())
+                {
+                    // A device is gone and the provider unpublished the DM request key it
+                    // holds: the first remaining device to publish a new one wins (spec §4.3.8).
+                    if let Err(err) = self.ensure_request_key().await {
                         tracing::warn!(%err, "rotating the DM request key failed");
                     }
                 }
@@ -691,13 +697,16 @@ impl<S: ClientStorage> Inner<S> {
             return;
         };
         for _ in 0..40 {
-            // Its certificates, and its actor's approval statements (§4.2.7).
+            // Its certificates, and its actor's approval statements (§4.2.7) once they name it
+            // (or the actor has none): the host adds approved devices only, and statements
+            // fetched a moment before the approval are fetched again shortly.
             if !matches!(
                 self.resolver.session_certs(&fid, &session),
                 harmony_e2ee::Lookup::Pending
-            ) && !matches!(
+            ) && matches!(
                 self.resolver.approvals(&fid, &session),
-                harmony_e2ee::Lookup::Pending
+                harmony_e2ee::Lookup::Found(s)
+                    if s.is_empty() || crate::certs::names_session(&s, &device.session_id)
             ) {
                 return;
             }

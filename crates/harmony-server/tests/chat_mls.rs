@@ -468,6 +468,18 @@ async fn application_messages_and_history_requests() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, pending) = w.get(&bob, "/mls/messages").await;
     assert!(pending["items"].as_array().unwrap().is_empty());
+    // Other targeted messages (a device sync, a request key) carry no history fields; null is
+    // the same as leaving them out.
+    let (status, sent) = w
+        .post(
+            &alice,
+            &format!("/mls/groups/{gid}/messages"),
+            json!({ "epoch": 0, "message": blob("device_sync"),
+                    "recipients": [{ "fid": bob.fid, "session_id": bob.session }],
+                    "history_request_id": null, "fulfills": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
     // Broadcasts, non-members and stale epochs are refused.
     let (status, _) = w
         .post(
@@ -764,4 +776,39 @@ async fn a_group_lost_because_the_device_was_offline_is_asked_for_when_it_connec
         .get(&alice, &format!("/mls/groups?community_id={id}"))
         .await;
     assert_eq!(groups["items"][0]["group"]["group_id"], gid);
+}
+
+#[tokio::test]
+async fn a_personal_group_lost_because_the_device_was_offline_is_asked_for_when_it_connects() {
+    let w = world!();
+    let alice = w.user();
+    // A client posts its first key packages (and its approval root) before its gateway
+    // connection is up: the personal group's `mls.group_needed` reaches nobody.
+    w.events.set_unreachable(&alice.fid, &alice.session, true);
+    w.post(
+        &alice,
+        "/mls/key-packages",
+        json!({ "key_packages": [b64u(b"kp-a")], "last_resort": b64u(b"lr-a") }),
+    )
+    .await;
+    assert!(w.group_lease(&alice).is_none(), "nobody could be asked");
+
+    // The device subscribes: the host sends the pending lease again, and the group can form.
+    w.events.set_unreachable(&alice.fid, &alice.session, false);
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    let lease = w.group_lease(&alice).expect("asked again");
+    let gid = w.make_group(&alice).await;
+    let (_, groups) = w.get(&alice, "/mls/groups").await;
+    assert_eq!(groups["items"][0]["group"]["group_id"], gid, "{groups}");
+
+    // Once the group is there, connecting again asks for nothing.
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    assert!(w.group_lease(&alice).is_none(), "{lease} was used");
 }

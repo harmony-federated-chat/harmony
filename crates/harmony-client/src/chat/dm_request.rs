@@ -92,82 +92,96 @@ fn is_not_found(err: &ChatError) -> bool {
 }
 
 impl<S: ClientStorage> Inner<S> {
-    /// Publishes this actor's DM request key if it has none or a newer one than the published
-    /// one (spec §4.3.8). Called by the home connection when it is ready. Devices still waiting
-    /// for approval publish nothing.
+    /// Makes sure the actor has a published DM request key and this device uses it (spec
+    /// §4.3.8). Called by the home connection when it is ready and after a device of the actor
+    /// was removed (the provider then unpublishes the key). With a key published, this device
+    /// drops keys of its own that lost to it; the device that made it shares it here. With none,
+    /// this device makes one: the first device to publish wins, and only the winner shares its
+    /// key. Devices still waiting for approval publish nothing.
     pub(crate) async fn ensure_request_key(&self) -> ChatResult<()> {
         if !self.home || self.is_waiting() {
             return Ok(());
         }
-        let published: Option<RequestKeyStatement> = match self
+        if let Some(published) = self.published_request_key().await? {
+            return self.keep_request_key(&published).await;
+        }
+        let statement = {
+            let mut engine = self.engine.lock().await;
+            let update = engine.rotate_request_key().map_err(ChatError::crypto)?;
+            Self::save(&engine);
+            update.statement
+        };
+        match self.publish_request_key(&statement).await {
+            Ok(()) => self.share_request_key().await,
+            // Another device published first: its key is the actor's.
+            Err(e) if e.code() == Some(&ChatErrorCode::AlreadyExists) => {
+                match self.published_request_key().await? {
+                    Some(published) => self.keep_request_key(&published).await,
+                    None => Ok(()),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn published_request_key(&self) -> ChatResult<Option<RequestKeyStatement>> {
+        match self
             .api
             .get(&format!("/actors/{}/request-key", self.me.fid))
             .await
         {
-            Ok(v) => serde_json::from_value(v["statement"].clone()).ok(),
-            Err(e) if is_not_found(&e) => None,
-            Err(e) => return Err(e),
-        };
-        let mut engine = self.engine.lock().await;
-        let mine = engine.request_key().map_err(ChatError::crypto)?;
-        let (statement, messages) = match (&mine, &published) {
-            (Some(k), Some(p)) if p.key_id >= k.key_id => return Ok(()),
-            (Some(_), _) => (
-                engine
-                    .request_key_statement()
-                    .map_err(ChatError::crypto)?
-                    .ok_or_else(|| ChatError::protocol("the request key is gone"))?,
-                Vec::new(),
-            ),
-            // Another device made the published key: its device sync brings it here.
-            (None, Some(_)) => return Ok(()),
-            (None, None) => {
-                let update = engine.rotate_request_key().map_err(ChatError::crypto)?;
-                (update.statement, update.messages)
-            }
-        };
-        Self::save(&engine);
-        drop(engine);
-        self.publish_request_key(&statement).await?;
-        for m in &messages {
-            self.post_app(m).await?;
+            Ok(v) => Ok(serde_json::from_value(v["statement"].clone()).ok()),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
         }
+    }
+
+    /// Drops this device's keys that are newer than the published one: they were never
+    /// published, and the published one is to be the current key here.
+    async fn keep_request_key(&self, published: &RequestKeyStatement) -> ChatResult<()> {
+        let engine = self.engine.lock().await;
+        engine
+            .discard_request_keys_after(&published.key_id)
+            .map_err(ChatError::crypto)?;
+        Self::save(&engine);
         Ok(())
     }
 
-    /// Makes a new request key and publishes it, after a device of the actor was removed
-    /// (spec §4.3.8).
-    pub(crate) async fn rotate_request_key(&self) -> ChatResult<()> {
-        if !self.home || self.is_waiting() {
-            return Ok(());
+    /// Sends the current DM request key to the actor's other devices in the personal group,
+    /// catching up with the group when a commit (such as the removal of a device) moved it on.
+    async fn share_request_key(&self) -> ChatResult<()> {
+        for _ in 0..CERT_TRIES {
+            let messages = {
+                let mut engine = self.engine.lock().await;
+                let messages = engine.request_key_share().map_err(ChatError::crypto)?;
+                Self::save(&engine);
+                messages
+            };
+            let Some(m) = messages.first() else {
+                return Ok(());
+            };
+            match self.post_app(m).await {
+                Err(ChatError::Api {
+                    code: ChatErrorCode::StaleEpoch,
+                    ..
+                }) => {
+                    self.catch_up(&m.group_id).await?;
+                    crate::rt::sleep(Duration::from_millis(150)).await;
+                }
+                other => return other,
+            }
         }
-        let update = {
-            let mut engine = self.engine.lock().await;
-            let update = engine.rotate_request_key().map_err(ChatError::crypto)?;
-            Self::save(&engine);
-            update
-        };
-        self.publish_request_key(&update.statement).await?;
-        for m in &update.messages {
-            self.post_app(m).await?;
-        }
-        Ok(())
+        Err(ChatError::Timeout(
+            "the request key could not be shared in the current epoch".into(),
+        ))
     }
 
     async fn publish_request_key(&self, statement: &RequestKeyStatement) -> ChatResult<()> {
         let body = json!({ "statement": statement });
-        match self
-            .api
+        self.api
             .call(Method::PUT, "/me/request-key", &[], Some(&body))
             .await
-        {
-            // A newer key is already published: ours is not the one to use.
-            Err(ChatError::Api {
-                code: ChatErrorCode::AlreadyExists,
-                ..
-            }) => Ok(()),
-            other => other.map(|_| ()),
-        }
+            .map(|_| ())
     }
 }
 

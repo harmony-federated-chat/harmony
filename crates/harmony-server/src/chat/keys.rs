@@ -230,13 +230,53 @@ pub(crate) async fn ensure_personal_group(state: &ChatState, caller: &Caller) ->
             &caller.fid,
             &caller.session,
             "mls.group_needed",
-            json!({
-                "lease_id": id, "kind": "personal", "community_id": null, "scope_id": null,
-                "channel_id": null, "expires_at": expires_at,
-            }),
+            personal_lease(&id, expires_at),
         )
         .await;
     Ok(())
+}
+
+/// When a device connects, asks again for its actor's personal group if the first ask never
+/// reached it (spec §4.3.7): `mls.group_needed` goes to the device's session only, and a client
+/// posts its approval root and first key packages before its gateway connection is up. A lease
+/// still pending for this device is sent again; with none, a new one is made.
+pub(crate) async fn personal_group_on_connect(
+    state: &ChatState,
+    caller: &Caller,
+) -> ChatResult<()> {
+    if !caller.local || !device_approved(state, caller).await? {
+        return Ok(());
+    }
+    let pending: Option<(String, i64)> = sqlx::query_as(
+        "SELECT id, expires_at FROM chat_leases WHERE kind = 'group_needed' AND group_kind = 'personal' \
+         AND fid = $1 AND device_session = $2 AND NOT used AND expires_at > $3 \
+         AND NOT EXISTS (SELECT 1 FROM chat_groups WHERE kind = 'personal' AND fid = $1 AND NOT archived) \
+         ORDER BY expires_at DESC LIMIT 1",
+    )
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .bind(now_ms())
+    .fetch_optional(state.pool())
+    .await?;
+    let Some((id, expires_at)) = pending else {
+        return ensure_personal_group(state, caller).await;
+    };
+    state
+        .publish_session(
+            &caller.fid,
+            &caller.session,
+            "mls.group_needed",
+            personal_lease(&id, expires_at),
+        )
+        .await;
+    Ok(())
+}
+
+fn personal_lease(id: &str, expires_at: i64) -> Value {
+    json!({
+        "lease_id": id, "kind": "personal", "community_id": null, "scope_id": null,
+        "channel_id": null, "expires_at": expires_at,
+    })
 }
 
 async fn count(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
@@ -430,6 +470,8 @@ async fn retire(
         .bind(&session)
         .execute(state.pool())
         .await?;
+    // Before `device.remove`: the devices that hear it make the next key.
+    super::dm_requests::unpublish_request_key(&state, &caller.fid).await?;
     state
         .publish(
             std::slice::from_ref(&caller.fid),

@@ -255,7 +255,12 @@ impl World {
 
     /// A new device of `fid`, approved by the actor's first device (§4.2.7).
     async fn device(&mut self, fid: &str) -> Dev {
-        let mut dev = self.unapproved_device(fid).await;
+        self.device_as(fid, format!("s{}", hex(6))).await
+    }
+
+    /// Like [`Self::device`], with the session ID `session`.
+    async fn device_as(&mut self, fid: &str, session: String) -> Dev {
+        let mut dev = self.unapproved_device_as(fid, session).await;
         match self.approvers.get(fid) {
             None => {
                 assert_eq!(
@@ -1724,6 +1729,119 @@ async fn ignored_and_blocked_requests_stay_quiet_and_settings_skip_the_list() {
     alice.stop();
     bob.stop();
     eve.stop();
+}
+
+/// A stranger `from` sends a request with a first message to `to`; returns the DM's ID.
+async fn send_request(from: &Dev, to: &str) -> String {
+    from.c()
+        .create_dm_with(&[to], None, None, Some("psst"))
+        .await
+        .unwrap()
+        .id
+}
+
+/// The request in DM `id` opens, with its first message, on each of `devs`.
+async fn preview_opens(id: &str, devs: &[&Dev], when: &str) {
+    for dev in devs {
+        let (c, id) = (dev.c().clone(), id.to_owned());
+        eventually(
+            &format!("the preview opens on {} {when}", dev.session),
+            || {
+                let (c, id) = (c.clone(), id.clone());
+                async move {
+                    c.list_dm_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.channel_id == id && r.message.is_some())
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Waits for `devs` to see the removal of `session`.
+async fn removed(devs: &mut [&mut Dev], session: &str) {
+    for dev in devs {
+        dev.expect(|e| {
+            matches!(e, Event::DeviceRemoved { session_id, .. } if session_id == session)
+                .then_some(())
+        })
+        .await;
+    }
+}
+
+/// After a device is removed, the new DM request key reaches every remaining device, so a
+/// stranger's request opens on all of them (spec §4.3.8). Both remaining devices see the removal
+/// and race to rotate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_preview_opens_on_every_remaining_device_after_a_removal() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let mut a1 = w.device(&alice_fid).await;
+    let mut a2 = w.device(&alice_fid).await;
+    let mut a3 = w.device(&alice_fid).await;
+    let eve_fid = w.actor();
+    let mut eve = w.device(&eve_fid).await;
+    // The personal group formed and the first key reached every device.
+    preview_opens(
+        &send_request(&eve, &alice_fid).await,
+        &[&a1, &a2, &a3],
+        "before",
+    )
+    .await;
+
+    a1.c().retire_device(&a3.session).await.unwrap();
+    removed(&mut [&mut a1, &mut a2], &a3.session.clone()).await;
+    let mallory_fid = w.actor();
+    let mut mallory = w.device(&mallory_fid).await;
+    preview_opens(
+        &send_request(&mallory, &alice_fid).await,
+        &[&a1, &a2],
+        "after",
+    )
+    .await;
+    for d in [&mut a1, &mut a2, &mut a3, &mut eve, &mut mallory] {
+        d.stop();
+    }
+}
+
+/// The device that would rotate first is offline when another one is removed: a device that is
+/// online rotates, and the offline one gets the new key when it comes back (spec §4.3.8).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_preview_opens_after_a_removal_while_a_device_is_offline() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    // The lowest session ID: a leader chosen by session ID would be this one.
+    let mut a1 = w.device_as(&alice_fid, "s000000".to_owned()).await;
+    let mut a2 = w.device(&alice_fid).await;
+    let a3 = w.device(&alice_fid).await;
+    let eve_fid = w.actor();
+    let mut eve = w.device(&eve_fid).await;
+    preview_opens(
+        &send_request(&eve, &alice_fid).await,
+        &[&a1, &a2, &a3],
+        "before",
+    )
+    .await;
+
+    a1.stop();
+    a2.c().retire_device(&a3.session).await.unwrap();
+    removed(&mut [&mut a2], &a3.session.clone()).await;
+    let mallory_fid = w.actor();
+    let mut mallory = w.device(&mallory_fid).await;
+    let dm = send_request(&mallory, &alice_fid).await;
+    preview_opens(&dm, &[&a2], "after").await;
+    a1.boot(&w).await;
+    preview_opens(&dm, &[&a1], "back online").await;
+    for d in [&mut a1, &mut a2, &mut eve, &mut mallory] {
+        d.stop();
+    }
 }
 
 /// Roles can be moved in the hierarchy; the host keeps positions unique and `@everyone` at 0.

@@ -640,19 +640,18 @@ async fn the_request_key_is_published_with_a_statement_of_an_approved_device() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // A newer statement replaces it; an older one does not.
-    let next = RequestKeyPair::generate(&ulid()).unwrap();
-    let newer = RequestKeyStatement::sign(
+    // A newer statement of the same key replaces it; an older one does not.
+    let refreshed = RequestKeyStatement::sign(
         &bob.key,
         &bob.fid,
         &bob.session,
         &bob.serial,
-        &next,
+        &pair,
         now() + 1000,
     )
     .unwrap();
     let (status, _) = w
-        .put(&bob, "/me/request-key", json!({ "statement": newer }))
+        .put(&bob, "/me/request-key", json!({ "statement": refreshed }))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let older =
@@ -662,6 +661,26 @@ async fn the_request_key_is_published_with_a_statement_of_an_approved_device() {
         .put(&bob, "/me/request-key", json!({ "statement": older }))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Another key while one is published: the first one stays (another device was first).
+    let next = RequestKeyPair::generate(&ulid()).unwrap();
+    let competing = RequestKeyStatement::sign(
+        &bob.key,
+        &bob.fid,
+        &bob.session,
+        &bob.serial,
+        &next,
+        now() + 2000,
+    )
+    .unwrap();
+    let (status, body) = w
+        .put(&bob, "/me/request-key", json!({ "statement": competing }))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "ALREADY_EXISTS"),
+        "{body}"
+    );
     let (_, got) = w
         .call(
             None,
@@ -670,7 +689,57 @@ async fn the_request_key_is_published_with_a_statement_of_an_approved_device() {
             None,
         )
         .await;
-    assert_eq!(got["statement"]["key_id"], next.key_id);
+    assert_eq!(got["statement"]["key_id"], pair.key_id);
+}
+
+#[tokio::test]
+async fn removing_a_device_unpublishes_the_request_key_and_the_first_new_one_wins() {
+    let w = world!();
+    let bob = w.user();
+    let phone = w.device_of(&bob);
+    w.get(&phone, "/mls/key-packages/count").await;
+    let statement = |u: &User, pair: &RequestKeyPair| {
+        json!({ "statement":
+            RequestKeyStatement::sign(&u.key, &u.fid, &u.session, &u.serial, pair, now()).unwrap() })
+    };
+    let first = RequestKeyPair::generate(&ulid()).unwrap();
+    let (status, _) = w
+        .put(&bob, "/me/request-key", statement(&bob, &first))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let laptop = w.device_of(&bob);
+    w.get(&laptop, "/mls/key-packages/count").await;
+
+    // The phone is retired: the key it holds is no longer served.
+    let (status, _) = w
+        .post(
+            &bob,
+            &format!("/me/devices/{}/retire", phone.session),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let path = format!("/actors/{}/request-key", bob.fid);
+    let (status, _) = w.call(None, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unpublished");
+
+    // Two remaining devices race to rotate: the first one's key is the actor's.
+    let (a, b) = (
+        RequestKeyPair::generate(&ulid()).unwrap(),
+        RequestKeyPair::generate(&ulid()).unwrap(),
+    );
+    let (status, _) = w
+        .put(&laptop, "/me/request-key", statement(&laptop, &b))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = w.put(&bob, "/me/request-key", statement(&bob, &a)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "ALREADY_EXISTS"),
+        "{body}"
+    );
+    let (_, got) = w.call(None, "GET", &path, None).await;
+    assert_eq!(got["statement"]["key_id"], b.key_id);
 }
 
 #[tokio::test]
