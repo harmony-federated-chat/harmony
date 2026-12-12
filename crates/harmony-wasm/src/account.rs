@@ -73,6 +73,7 @@ fn login_error(err: LoginError) -> JsValue {
     js_error(&err)
 }
 
+#[allow(clippy::unnecessary_wraps)] // the promise bodies return `Result`
 fn undefined() -> Result<JsValue, JsValue> {
     Ok(JsValue::UNDEFINED)
 }
@@ -331,7 +332,9 @@ pub fn qr_code(text: &str) -> JsValue {
         .map(|c| u8::from(c == Color::Dark))
         .collect();
     let out = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&out, &"size".into(), &(code.width() as u32).into());
+    #[allow(clippy::cast_possible_truncation)] // a QR code is at most 177 modules wide
+    let size = code.width() as u32;
+    let _ = js_sys::Reflect::set(&out, &"size".into(), &size.into());
     let _ = js_sys::Reflect::set(
         &out,
         &"modules".into(),
