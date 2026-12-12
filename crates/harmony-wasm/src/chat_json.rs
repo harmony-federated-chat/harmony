@@ -221,6 +221,28 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::PinRemoved { channel_id, .. } => {
             json!({"type": "pinsChanged", "channel_id": channel_id})
         }
+        Event::ThreadCreated(thread) | Event::ThreadUpdated(thread) => {
+            json!({"type": "threadChanged", "thread": to_value(thread)})
+        }
+        Event::ThreadDeleted {
+            channel_id,
+            thread_id,
+            ..
+        } => json!({"type": "threadRemoved", "channel_id": channel_id, "thread_id": thread_id}),
+        Event::ThreadReadStateUpdated(state) => json!({
+            "type": "threadReadState", "thread_id": state.thread_id,
+            "channel_id": state.channel_id, "last_read_id": state.last_read_id,
+            "mention_count": state.mention_count,
+        }),
+        Event::ThreadReadReceipt {
+            thread_id,
+            channel_id,
+            fid,
+            last_read_id,
+        } => json!({
+            "type": "threadReadReceipt", "thread_id": thread_id, "channel_id": channel_id,
+            "fid": fid, "last_read_id": last_read_id,
+        }),
         Event::EmojiCreated(_)
         | Event::EmojiUpdated(_)
         | Event::EmojiDeleted { .. }
@@ -305,6 +327,36 @@ mod tests {
             )),
             json!({"type": "statusUpdated", "status": {"custom": null, "activity": null}})
         );
+    }
+
+    #[test]
+    fn thread_events_carry_the_thread_and_its_channel() {
+        let removed = Event::ThreadDeleted {
+            channel_id: "c".into(),
+            thread_id: "t".into(),
+            community_id: None,
+        };
+        assert_eq!(
+            chat_event_json(&removed),
+            json!({"type": "threadRemoved", "channel_id": "c", "thread_id": "t"})
+        );
+        let receipt = Event::ThreadReadReceipt {
+            thread_id: "t".into(),
+            channel_id: "c".into(),
+            fid: "f".into(),
+            last_read_id: None,
+        };
+        assert_eq!(
+            chat_event_json(&receipt)["type"],
+            json!("threadReadReceipt")
+        );
+        let thread: harmony_client::chat::Thread = serde_json::from_value(
+            json!({"id": "t", "channel_id": "c", "name": "Plans", "owner": "f"}),
+        )
+        .unwrap();
+        let e = chat_event_json(&Event::ThreadCreated(thread));
+        assert_eq!(e["type"], json!("threadChanged"));
+        assert_eq!(e["thread"]["name"], json!("Plans"));
     }
 
     #[test]

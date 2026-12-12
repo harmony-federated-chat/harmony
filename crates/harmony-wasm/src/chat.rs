@@ -116,6 +116,40 @@ export interface Sticker {
   created_at: number;
 }
 
+/** A thread or forum post (harmony-chat §2.18.1). */
+export interface ChatThread {
+  id: string;
+  channel_id: string;
+  community_id?: string | null;
+  name: string;
+  owner: string;
+  origin_message_id?: string | null;
+  first_message_id?: string | null;
+  archived: boolean;
+  locked: boolean;
+  auto_archive_minutes: number;
+  last_activity_at: number;
+  last_message_id?: string | null;
+  message_count: number;
+  created_at: number;
+  last_read_id?: string | null;
+  mention_count: number;
+}
+
+/** Where another member stopped reading a thread. */
+export interface ThreadReadPosition {
+  fid: string;
+  last_read_id: string;
+}
+
+/** What to change of a thread. */
+export interface ThreadPatch {
+  name?: string;
+  archived?: boolean;
+  locked?: boolean;
+  auto_archive_minutes?: number;
+}
+
 /** A pinned message. */
 export interface Pin {
   pinned_by: string;
@@ -367,6 +401,10 @@ export type ChatEvent =
   | { type: "typing"; channel_id: string; fid: string; until: number }
   | { type: "presence"; fid: string; status: string }
   | { type: "pinsChanged"; channel_id: string }
+  | { type: "threadChanged"; thread: ChatThread }
+  | { type: "threadRemoved"; channel_id: string; thread_id: string }
+  | { type: "threadReadState"; thread_id: string; channel_id: string; last_read_id: string | null; mention_count: number }
+  | { type: "threadReadReceipt"; thread_id: string; channel_id: string; fid: string; last_read_id: string | null }
   | { type: "expressionsChanged"; community_id: string }
   | { type: "webhooksChanged"; community_id: string }
   | { type: "ready"; presences: { fid: string; status: string }[] }
@@ -583,6 +621,29 @@ struct DraftArg {
     sticker: Option<String>,
 }
 
+/// The `ThreadPatch` of JavaScript.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct PatchArg {
+    name: Option<String>,
+    archived: Option<bool>,
+    locked: Option<bool>,
+    auto_archive_minutes: Option<u32>,
+}
+
+/// A `MessageDraft` from the JSON of `sendMessage`'s `draft` argument.
+fn draft_of(draft: &JsValue) -> Result<MessageDraft, JsValue> {
+    let draft: DraftArg = arg(draft)?;
+    Ok(MessageDraft {
+        text: draft.text,
+        reply_to: draft.reply_to,
+        attachments: draft.attachments,
+        mentions: draft.mentions,
+        sticker: draft.sticker,
+        ..MessageDraft::default()
+    })
+}
+
 /// The bytes as a JavaScript `Uint8Array`.
 pub(crate) fn bytes_js(bytes: &[u8]) -> JsValue {
     js_sys::Uint8Array::from(bytes).into()
@@ -720,6 +781,67 @@ chat_methods! {
         };
         Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
     };
+
+    /// The threads (or forum posts) of a channel, newest activity first; `before` is the
+    /// `last_activity_at` of the oldest one known (50 per page). Archived ones are included.
+    "listThreads" fn list_threads(channel: String, before: Option<f64>) -> "Promise<ChatThread[]>" =
+        |c| json(&c.list_threads_before(&channel, None, before.map(|b| b as i64))
+            .await.map_err(chat_error)?);
+
+    /// Starts a thread named `name` from a message of the channel.
+    "startThread" fn start_thread(channel: String, message: String, name: String)
+        -> "Promise<ChatThread>" =
+        |c| json(&c.start_thread(&channel, &message, &name, None).await.map_err(chat_error)?);
+
+    /// Posts to a forum channel: the title and the first message (`draft` as `sendMessage`).
+    /// Answers the new post.
+    "createForumPost" fn create_forum_post(channel: String, title: String, draft: JsValue)
+        -> "Promise<ChatThread>" = |c| {
+        let draft = draft_of(&draft)?;
+        let (thread, _) = c.create_forum_post(&channel, &title, &draft, None)
+            .await.map_err(chat_error)?;
+        json(&thread)
+    };
+
+    /// Sends a message to a thread (`draft` as `sendMessage`).
+    "sendThreadMessage" fn send_thread_message(channel: String, thread: String, draft: JsValue)
+        -> "Promise<ChatMessage>" = |c| {
+        let draft = draft_of(&draft)?;
+        Ok(to_js(&message_json(
+            &c.send_thread_message(&channel, &thread, &draft).await.map_err(chat_error)?,
+        )))
+    };
+
+    /// Renames, archives or locks a thread (`patch`: a `ThreadPatch`).
+    "updateThread" fn update_thread(channel: String, thread: String, patch: JsValue)
+        -> "Promise<ChatThread>" = |c| {
+        let patch: PatchArg = arg(&patch)?;
+        let patch = harmony_client::chat::ThreadPatch {
+            name: patch.name,
+            archived: patch.archived,
+            locked: patch.locked,
+            auto_archive_minutes: patch.auto_archive_minutes,
+        };
+        json(&c.update_thread(&channel, &thread, &patch).await.map_err(chat_error)?)
+    };
+
+    /// Deletes a thread with its messages.
+    "deleteThread" fn delete_thread(channel: String, thread: String) -> "Promise<void>" = |c| {
+        c.delete_thread(&channel, &thread).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Marks a thread read up to `message`.
+    "markThreadRead" fn mark_thread_read(channel: String, thread: String, message: String)
+        -> "Promise<void>" = |c| {
+        c.mark_thread_read(&channel, &thread, &message).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Where the others stopped reading a thread.
+    "threadReadPositions" fn thread_read_positions(channel: String, thread: String)
+        -> "Promise<ThreadReadPosition[]>" =
+        |c| json(&c.thread_read_positions(&channel, &thread).await.map_err(chat_error)?);
 
     /// Edits one of this account's messages.
     "editMessage" fn edit_message(channel: String, message: String, text: String) -> "Promise<void>" = |c| {
