@@ -49,6 +49,8 @@ export interface AccountMe {
 }
 /** A one-time login link: `token` is the code inside it; `expires_at` is in UNIX seconds. */
 export interface AccessLink { url: string; token: string; expires_at: number }
+/** One entry of the account's service table (core §7.2). */
+export interface AccountService { service: string; url: string; primary: boolean }
 /** What a code of another device would approve. */
 export interface SignInPreview { client_hint: string | null; expires_in: number }
 /** The activity of a status. */
@@ -231,6 +233,22 @@ impl ChatClient {
                 .await
                 .map_err(login_error)?;
             undefined()
+        })
+    }
+
+    /// The services the account `fid` offers (core §7.2), the primary provider first.
+    #[wasm_bindgen(js_name = listServices, unchecked_return_type = "Promise<AccountService[]>")]
+    pub fn list_services(&self, fid: String) -> js_sys::Promise {
+        let server_url = self.server_url.clone();
+        future_to_promise(async move {
+            let fid = fid.parse().map_err(|_| js_error("not an address"))?;
+            let list = harmony_client::services::discover(&Self::http(), &server_url, &fid, None)
+                .await
+                .map_err(login_error)?;
+            json(&list
+                .iter()
+                .map(|s| json!({"service": s.service.to_string(), "url": s.url.to_string(), "primary": s.primary}))
+                .collect::<Vec<_>>())
         })
     }
 
