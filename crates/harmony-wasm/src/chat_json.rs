@@ -167,6 +167,16 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::ReadStateUpdated(state) => {
             json!({"type": "readStateUpdated", "state": to_value(state)})
         }
+        Event::PinAdded(pin) => json!({"type": "pinsChanged", "channel_id": pin.channel_id}),
+        Event::PinRemoved { channel_id, .. } => json!({"type": "pinsChanged", "channel_id": channel_id}),
+        Event::Ready(ready) => {
+            let presences: Vec<Value> = ready
+                .presences
+                .iter()
+                .map(|p| json!({"fid": p.fid, "status": p.status}))
+                .collect();
+            json!({"type": "ready", "presences": presences})
+        }
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }
@@ -231,6 +241,32 @@ mod tests {
                 harmony_client::chat::UserStatus::default()
             )),
             json!({"type": "other", "name": "statusUpdated"})
+        );
+    }
+
+    #[test]
+    fn pins_changing_names_the_channel() {
+        let removed = Event::PinRemoved {
+            channel_id: "c".into(),
+            message_id: "m".into(),
+            by: "f".into(),
+        };
+        assert_eq!(
+            chat_event_json(&removed),
+            json!({"type": "pinsChanged", "channel_id": "c"})
+        );
+    }
+
+    #[test]
+    fn ready_carries_the_presences() {
+        let ready: harmony_client::chat::Ready = serde_json::from_value(json!({
+            "fid": "a@x", "session_id": "s",
+            "presences": [{"fid": "b@x", "status": "online"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            chat_event_json(&Event::Ready(Box::new(ready))),
+            json!({"type": "ready", "presences": [{"fid": "b@x", "status": "online"}]})
         );
     }
 

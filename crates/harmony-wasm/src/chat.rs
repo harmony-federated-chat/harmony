@@ -157,6 +157,16 @@ export interface DmRequest {
   message: { text: string; sent_at: number; signature_checked: boolean } | null;
 }
 
+/** The slash commands of one bot (harmony-chat §2.20.3). */
+export interface BotCommands {
+  bot: string;
+  commands: {
+    name: string;
+    description: string;
+    options: { name: string; description: string; type: string; required: boolean }[];
+  }[];
+}
+
 /** Communities, channels, invites and members are the objects of the harmony-chat API
  * (docs/spec/harmony-chat.md), passed through as the server sends them. */
 export type Community = Record<string, unknown> & { id: string; name: string };
@@ -235,6 +245,8 @@ export type ChatEvent =
   | { type: "reactionRemoved"; channel_id: string; message_id: string; tag: string; fid: string; count: number }
   | { type: "typing"; channel_id: string; fid: string; until: number }
   | { type: "presence"; fid: string; status: string }
+  | { type: "pinsChanged"; channel_id: string }
+  | { type: "ready"; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
   | { type: "other"; name: string };
@@ -444,6 +456,7 @@ struct DraftArg {
     text: String,
     reply_to: Option<String>,
     attachments: Vec<AttachmentRef>,
+    mentions: harmony_client::chat::Mentions,
 }
 
 /// The bytes as a JavaScript `Uint8Array`.
@@ -577,6 +590,7 @@ chat_methods! {
             text: draft.text,
             reply_to: draft.reply_to,
             attachments: draft.attachments,
+            mentions: draft.mentions,
             ..MessageDraft::default()
         };
         Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
@@ -649,6 +663,17 @@ chat_methods! {
         c.typing(&channel).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
+
+    /// Looks at a community (or at none): the server then sends who of its members is online,
+    /// and their typing. Each connection starts with no focus.
+    "focus" fn focus(community: Option<String>) -> "Promise<void>" = |c| {
+        c.focus(community.as_deref());
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The slash commands of the bots in a community.
+    "listCommands" fn list_commands(community: String) -> "Promise<BotCommands[]>" =
+        |c| json(&c.list_commands(&community).await.map_err(chat_error)?);
 
     /// Sets the presence: `online`, `idle`, `dnd` or `offline` (invisible).
     "setPresence" fn set_presence(status: String) -> "Promise<void>" = |c| {
