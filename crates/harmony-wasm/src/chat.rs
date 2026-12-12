@@ -424,9 +424,13 @@ pub(crate) fn json<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub struct ChatClient {
     pub(crate) client: Client<EngineStore>,
-    flusher: Flusher,
+    pub(crate) flusher: Flusher,
     pub(crate) server_url: String,
     pub(crate) hsat: String,
+    /// The session's key and ID-Cert: they sign persona certificates and the key trial of an
+    /// account move.
+    pub(crate) key: harmony_core::keys::SigningKey,
+    pub(crate) cert: harmony_core::certs::IdCert,
 }
 
 #[wasm_bindgen]
@@ -456,7 +460,11 @@ impl ChatClient {
             let flusher = engine.flusher();
             let resolver = HttpCertResolver::new(reqwest::Client::new())
                 .with_server(&fid.host(), &stored.server_url);
-            let tokens = Arc::new(StaticTokenSource::new(stored.hsat.clone(), key, cert));
+            let tokens = Arc::new(StaticTokenSource::new(
+                stored.hsat.clone(),
+                key.clone(),
+                cert.clone(),
+            ));
             let config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
             let updated = resolver.updated();
             let (client, mut events) = Client::start(config, tokens, engine, Arc::new(resolver))
@@ -476,6 +484,8 @@ impl ChatClient {
                 flusher,
                 server_url: stored.server_url,
                 hsat: stored.hsat,
+                key,
+                cert,
             }
             .into())
         })
@@ -780,6 +790,14 @@ chat_methods! {
             ..MessageDraft::default()
         };
         Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
+    };
+
+    /// Sends a bot command as a command invocation (harmony-chat §2.20.4), not as plain text:
+    /// `command` is `{bot, name, options}`, `options` mapping an option's name to a string or a
+    /// number. The message carries the `/name key:value` text as its fallback.
+    "sendCommand" fn send_command(channel: String, command: JsValue) -> "Promise<ChatMessage>" = |c| {
+        let command: harmony_client::chat::CommandUse = arg(&command)?;
+        Ok(to_js(&message_json(&c.send_command(&channel, command).await.map_err(chat_error)?)))
     };
 
     /// The threads (or forum posts) of a channel, newest activity first; `before` is the

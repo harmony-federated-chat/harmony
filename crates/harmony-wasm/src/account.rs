@@ -66,7 +66,7 @@ export interface QrCode { size: number; modules: Uint8Array }
 /// A sign-in error as a JavaScript `Error`, named `StepUpRequired` (with `nonce`) when the
 /// user must confirm at the identity provider first.
 #[allow(clippy::needless_pass_by_value)] // for `map_err`
-fn login_error(err: LoginError) -> JsValue {
+pub(crate) fn login_error(err: LoginError) -> JsValue {
     if let LoginError::StepUpRequired { nonce } = &err {
         let js = named_error("StepUpRequired", &err.to_string());
         let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
@@ -81,16 +81,16 @@ fn login_error(err: LoginError) -> JsValue {
 }
 
 #[allow(clippy::unnecessary_wraps)] // the promise bodies return `Result`
-fn undefined() -> Result<JsValue, JsValue> {
+pub(crate) fn undefined() -> Result<JsValue, JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 
 impl ChatClient {
-    fn http() -> reqwest::Client {
+    pub(crate) fn http() -> reqwest::Client {
         reqwest::Client::new()
     }
 
-    fn token(&self) -> Hsat {
+    pub(crate) fn token(&self) -> Hsat {
         Hsat::new(self.hsat.clone())
     }
 
@@ -98,11 +98,11 @@ impl ChatClient {
         SessionsClient::new(Self::http(), &self.server_url, self.token()).map_err(js_error)
     }
 
-    fn account(&self) -> Result<AccountClient, JsValue> {
+    pub(crate) fn account(&self) -> Result<AccountClient, JsValue> {
         AccountClient::new(Self::http(), &self.server_url, self.token()).map_err(js_error)
     }
 
-    fn migration(&self) -> Result<MigrationClient, JsValue> {
+    pub(crate) fn migration(&self) -> Result<MigrationClient, JsValue> {
         MigrationClient::new(Self::http(), &self.server_url, self.token()).map_err(js_error)
     }
 

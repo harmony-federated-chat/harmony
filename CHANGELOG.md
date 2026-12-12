@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- harmony-wasm: personas (list, create, edit, picture, delete, present in a community or DM, verify, renew), bots and their keys, the server administration (users, signup links, settings, login links), moving the account, and `sendCommand`, for the web client. `PersonasClient` and the bot calls of `AccountClient` now build for wasm32.
 - harmony-wasm: thread and forum-post methods (list, start, post, send, update, delete, read state) and live thread events, for the web client.
 - Chat spec split into `docs/spec/chat/`, one file per part; `harmony-chat.md` is the index.
 

@@ -11,13 +11,13 @@ use harmony_core::{
     device_auth::BOT_TOKEN_PATH,
 };
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{AccountClient, Hsat, LoginError, LoginOutcome, StepUpPrompt, base, check};
 
 /// An API key without its secret.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BotKey {
     pub id: String,
     pub name: String,
@@ -30,7 +30,7 @@ pub struct BotKey {
 }
 
 /// An automated actor of the signed-in person.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Bot {
     pub id: String,
     /// The localpart of its FID.

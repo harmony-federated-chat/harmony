@@ -24,7 +24,6 @@
 //! - [`enroll`] makes the session's key and has the server issue its first ID-Cert.
 
 mod account;
-#[cfg(not(target_arch = "wasm32"))]
 mod automation;
 mod device;
 mod enroll;
@@ -40,7 +39,6 @@ pub use account::{
     AccessLink, AccountClient, AccountUser, AdminLoginLink, Me, Passkey, ServerSettings,
     SignupLink, UserDetail, UserList,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};
 pub use device::{DeviceApprover, DeviceLogin, DevicePoll};
 pub use enroll::{Enrollment, enroll};

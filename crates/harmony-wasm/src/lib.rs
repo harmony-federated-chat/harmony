@@ -4,6 +4,8 @@
 #[cfg(target_arch = "wasm32")]
 pub mod account;
 #[cfg(target_arch = "wasm32")]
+pub mod admin;
+#[cfg(target_arch = "wasm32")]
 pub mod chat;
 pub mod chat_json;
 pub mod events;

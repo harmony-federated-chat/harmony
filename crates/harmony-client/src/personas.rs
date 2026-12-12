@@ -63,7 +63,6 @@ impl Persona {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct List {
     items: Vec<Persona>,
@@ -193,10 +192,8 @@ fn scoped_cert(
     PersonaCert::sign(key, statement)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::PersonasClient;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use reqwest::Method;
     use serde_json::{Value, json};

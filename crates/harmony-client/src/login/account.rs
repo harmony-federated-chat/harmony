@@ -18,7 +18,7 @@ use harmony_core::auth::SessionRecord;
 pub const BASE_PATH: &str = "/.p2/harmony-admin/v0";
 
 /// A user as the administration shows them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AccountUser {
     pub id: String,
     pub username: String,
@@ -35,7 +35,7 @@ pub struct AccountUser {
 }
 
 /// A passkey.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Passkey {
     pub id: String,
     pub name: String,
@@ -43,7 +43,7 @@ pub struct Passkey {
 }
 
 /// The signed-in user's own account.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Me {
     pub user: AccountUser,
     /// Whether the administration is open to them.
@@ -52,7 +52,7 @@ pub struct Me {
 }
 
 /// A one-time login link.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AccessLink {
     pub url: String,
     /// The code inside the link, for typing it in.
@@ -62,7 +62,7 @@ pub struct AccessLink {
 }
 
 /// A login link a server administrator made for the caller (`GET /me/login-links`).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AdminLoginLink {
     /// `admin`.
     pub kind: String,
@@ -82,7 +82,7 @@ struct AdminLoginLinks {
 }
 
 /// One page of users.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UserList {
     pub users: Vec<AccountUser>,
     pub total: u64,
@@ -91,7 +91,7 @@ pub struct UserList {
 }
 
 /// One user with their passkeys and sessions.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UserDetail {
     pub user: AccountUser,
     pub passkeys: Vec<Passkey>,
@@ -99,7 +99,7 @@ pub struct UserDetail {
 }
 
 /// A signup link.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SignupLink {
     pub id: String,
     pub url: String,
