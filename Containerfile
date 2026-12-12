@@ -40,12 +40,13 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/harmony-core/Cargo.toml crates/harmony-core/
 COPY crates/harmony-client/Cargo.toml crates/harmony-client/
 COPY crates/harmony-wasm/Cargo.toml crates/harmony-wasm/
+COPY crates/harmony-highlight-wasm/Cargo.toml crates/harmony-highlight-wasm/
 COPY crates/harmony-e2ee/Cargo.toml crates/harmony-e2ee/
 COPY crates/harmony-markdown/Cargo.toml crates/harmony-markdown/
 COPY crates/harmony-server/Cargo.toml crates/harmony-server/
 # Build the dependencies first, against empty crates, so this layer is cached
 # until a manifest changes.
-RUN for c in core client wasm e2ee markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
+RUN for c in core client wasm highlight-wasm e2ee markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
     && mkdir -p crates/harmony-server/src \
     && touch crates/harmony-server/src/lib.rs \
     && echo 'fn main() {}' > crates/harmony-server/src/main.rs \

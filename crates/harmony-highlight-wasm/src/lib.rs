@@ -28,7 +28,12 @@ pub struct Span {
 }
 
 fn plain(t: &str) -> Span {
-    Span { t: t.to_owned(), c: None, b: false, i: false }
+    Span {
+        t: t.to_owned(),
+        c: None,
+        b: false,
+        i: false,
+    }
 }
 
 /// The runs of `code`, coloured by the syntax of `lang` (plain when it is unknown or missing).
@@ -82,7 +87,10 @@ mod tests {
         let code = "fn main() {}\nlet x = 1;";
         let spans = highlight("Rust", code);
         assert!(spans.iter().any(|s| s.c.is_some()), "no colours");
-        assert!(spans.iter().all(|s| s.c.as_deref().is_none_or(|c| c.len() == 7 && c.starts_with('#'))));
+        assert!(spans.iter().all(|s| {
+            s.c.as_deref()
+                .is_none_or(|c| c.len() == 7 && c.starts_with('#'))
+        }));
         assert_eq!(joined(&spans), code);
     }
 
