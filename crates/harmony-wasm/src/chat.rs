@@ -305,6 +305,7 @@ export type ChatEvent =
   | { type: "dmRemoved"; id: string; reason: string }
   | { type: "memberJoined"; member: Record<string, unknown> }
   | { type: "memberRemoved"; community_id: string; fid: string }
+  | { type: "communityChanged"; community_id: string }
   | { type: "keysUpdated" }
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }

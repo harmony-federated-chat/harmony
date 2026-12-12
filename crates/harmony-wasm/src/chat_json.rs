@@ -5,7 +5,7 @@
 //! the wire of harmony-chat (`channel_id`, `created_at`), like the community and channel
 //! objects the client passes through unchanged.
 
-use harmony_client::chat::{Event, Message, MessageBody, MessageContent, Pending};
+use harmony_client::chat::{Event, Member, Message, MessageBody, MessageContent, Pending, Role};
 use harmony_e2ee::{ApprovalStatus, Verification};
 use serde_json::{Value, json};
 
@@ -145,6 +145,13 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::MemberJoined(m) => json!({"type": "memberJoined", "member": to_value(m)}),
         Event::MemberRemoved { community_id, fid } => {
             json!({"type": "memberRemoved", "community_id": community_id, "fid": fid})
+        }
+        // Roles and a member's roles changed: the community's structure and permissions load again.
+        Event::MemberUpdated(Member { community_id, .. })
+        | Event::RoleCreated(Role { community_id, .. })
+        | Event::RoleUpdated(Role { community_id, .. })
+        | Event::RoleDeleted { community_id, .. } => {
+            json!({"type": "communityChanged", "community_id": community_id})
         }
         Event::KeysUpdated => json!({"type": "keysUpdated"}),
         Event::ApprovalNeeded => json!({"type": "approvalNeeded"}),
