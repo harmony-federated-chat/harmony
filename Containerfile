@@ -13,9 +13,14 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+# The code highlighter is a module of its own, which the web client loads on the first code block.
+# Built one after the other, so that the features of its dependencies don't change harmony-wasm.
 RUN cargo build --release --locked -p harmony-wasm --target wasm32-unknown-unknown \
     && wasm-bindgen --target web --out-dir /pkg \
-        target/wasm32-unknown-unknown/release/harmony_wasm.wasm
+        target/wasm32-unknown-unknown/release/harmony_wasm.wasm \
+    && cargo build --release --locked -p harmony-highlight-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --out-dir /pkg-highlight \
+        target/wasm32-unknown-unknown/release/harmony_highlight_wasm.wasm
 
 FROM docker.io/library/node:26-bookworm-slim AS web
 WORKDIR /web
@@ -24,8 +29,9 @@ COPY --from=websrc package.json package-lock.json ./
 RUN npm ci
 COPY --from=websrc . ./
 # This image's harmony-wasm, in place of any package the checkout has.
-RUN rm -rf src/lib/wasm
+RUN rm -rf src/lib/wasm src/lib/wasm-highlight
 COPY --from=wasm /pkg src/lib/wasm
+COPY --from=wasm /pkg-highlight src/lib/wasm-highlight
 RUN npm run build
 
 FROM docker.io/library/rust:1.100.1-bookworm AS server

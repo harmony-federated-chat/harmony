@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-highlight-wasm"
+description = "Syntax colouring of code blocks for the web client, a WebAssembly module of its own"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The same syntaxes (two-face's extended set) and theme as the desktop, which highlights through
+# iced's highlighter. Kept out of harmony-wasm: the syntax dumps add about 2 MB, which the
+# browser loads only when the first code block is shown.
+syntect = { version = "5.3", default-features = false, features = ["default-themes", "parsing", "regex-fancy"] }
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"

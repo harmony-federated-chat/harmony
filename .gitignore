@@ -3,6 +3,7 @@
 
 target/
 crates/harmony-wasm/pkg/
+crates/harmony-highlight-wasm/pkg/
 .env
 .fed/
 crates/harmony-wasm/tests/node_modules/
