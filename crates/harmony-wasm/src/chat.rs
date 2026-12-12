@@ -34,7 +34,7 @@ use std::sync::Arc;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
-    StaticTokenSource,
+    NotificationLevel, NotificationUpdate, Space, StaticTokenSource,
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::attachment::AttachmentRef;
@@ -156,6 +156,57 @@ export interface MessageQuery {
   /** 1 to 100, default 50. */
   limit?: number;
   thread_id?: string;
+}
+
+/** A space-list entry (harmony-chat §5.2): a community, a DM or a folder of the rail. */
+export interface Space {
+  key: string;
+  host: string;
+  kind: "community" | "dm" | "folder";
+  id: string;
+  position: number;
+  name?: string;
+  color?: string;
+  folder?: string;
+  pinned?: string[];
+}
+
+/** One notification setting: `level` null inherits; `muted_until` is a time in ms. */
+export interface NotificationSetting {
+  community_id: string | null;
+  channel_id: string | null;
+  level: "all" | "mentions" | "none" | null;
+  muted_until: number | null;
+}
+
+export interface NotificationSettings {
+  communities: NotificationSetting[];
+  channels: NotificationSetting[];
+}
+
+/** A change to a notification setting: a missing field stays, `null` clears it. */
+export interface NotificationUpdate {
+  level?: "all" | "mentions" | "none" | null;
+  muted_until?: number | null;
+}
+
+/** Where someone stopped reading a channel (a read receipt, §2.10.1). */
+export interface ReadPosition {
+  fid: string;
+  last_read_id: string;
+  read_at: number | null;
+}
+
+export interface ReadReceiptPrefs {
+  send: boolean;
+  overrides: Record<string, boolean>;
+}
+
+/** Who may start a DM with the account (`dm_from`: `everyone`, `shared_community`,
+ * `nobody` or as the server says) and the per-community switches. */
+export interface DmSettings {
+  dm_from: string;
+  communities: Record<string, boolean>;
 }
 
 /** A sign-in of the own account (harmony-chat §4.2.7). Its labels come from the server and
@@ -1176,4 +1227,113 @@ chat_methods! {
     /// Creates a community on another server `domain`.
     "createCommunityOn" fn create_community_on(domain: String, name: String) -> "Promise<CommunityView>" =
         |c| json(&c.create_community_on(&domain, &name).await.map_err(chat_error)?);
+}
+
+chat_methods! {
+    /// The account's space list: the rail's folders and communities, and the pinned channels.
+    "listSpaces" fn list_spaces() -> "Promise<Space[]>" =
+        |c| json(&c.list_spaces().await.map_err(chat_error)?);
+
+    /// Adds or replaces a space of the list.
+    "putSpace" fn put_space(space: JsValue) -> "Promise<Space>" = |c| {
+        let space: Space = serde_json::from_value(value_arg(&space)?).map_err(js_error)?;
+        json(&c.put_space(&space).await.map_err(chat_error)?)
+    };
+
+    /// Removes a space (a folder dissolves: its communities stay).
+    "deleteSpace" fn delete_space(key: String) -> "Promise<void>" = |c| {
+        c.delete_space(&key).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Every notification setting of the account.
+    "notificationSettings" fn notification_settings() -> "Promise<NotificationSettings>" =
+        |c| json(&c.notification_settings().await.map_err(chat_error)?);
+
+    /// Changes the notification setting of a community.
+    "setCommunityNotifications" fn set_community_notifications(community: String, update: JsValue)
+        -> "Promise<NotificationSetting>" = |c| {
+        let update = notification_update(&value_arg(&update)?)?;
+        json(&c.set_community_notifications(&community, &update).await.map_err(chat_error)?)
+    };
+
+    /// Changes the notification setting of a channel or DM.
+    "setChannelNotifications" fn set_channel_notifications(channel: String, update: JsValue)
+        -> "Promise<NotificationSetting>" = |c| {
+        let update = notification_update(&value_arg(&update)?)?;
+        json(&c.set_channel_notifications(&channel, &update).await.map_err(chat_error)?)
+    };
+
+    /// Where the others stopped reading `channel` (up to `max` entries).
+    "readPositions" fn read_positions(channel: String, max: u32) -> "Promise<ReadPosition[]>" =
+        |c| json(&c.read_positions(&channel, max as usize).await.map_err(chat_error)?);
+
+    /// Whether this account shares its read positions, and the per-DM overrides.
+    "readReceiptPrefs" fn read_receipt_prefs() -> "Promise<ReadReceiptPrefs>" =
+        |c| json(&c.read_receipt_prefs().await.map_err(chat_error)?);
+
+    /// Shares (or stops sharing) this account's read positions.
+    "setReadReceipts" fn set_read_receipts(send: bool) -> "Promise<ReadReceiptPrefs>" =
+        |c| json(&c.set_read_receipts(send).await.map_err(chat_error)?);
+
+    /// Overrides the sharing in one DM (`null` removes the override).
+    "setDmReadReceipts" fn set_dm_read_receipts(dm: String, send: Option<bool>)
+        -> "Promise<ReadReceiptPrefs>" =
+        |c| json(&c.set_dm_read_receipts(&dm, send).await.map_err(chat_error)?);
+
+    /// Ignores (or un-ignores) a message request.
+    "ignoreDmRequest" fn ignore_dm_request(request: String, ignored: bool) -> "Promise<void>" = |c| {
+        c.ignore_dm_request(&request, ignored).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Blocks the sender of a message request; with `report` it is reported too.
+    "blockDmRequest" fn block_dm_request(request: String, report: bool) -> "Promise<void>" = |c| {
+        c.block_dm_request(&request, report.then_some("")).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Who may message this account.
+    "dmSettings" fn dm_settings() -> "Promise<DmSettings>" =
+        |c| json(&c.dm_settings().await.map_err(chat_error)?);
+
+    /// Sets who may message this account.
+    "setDmFrom" fn set_dm_from(value: String) -> "Promise<DmSettings>" =
+        |c| json(&c.set_dm_from(&value).await.map_err(chat_error)?);
+
+    /// Allows or forbids DMs from the members of a community (`null`: the default).
+    "setCommunityDms" fn set_community_dms(community: String, allow: Option<bool>)
+        -> "Promise<DmSettings>" =
+        |c| json(&c.set_community_dms(&community, allow).await.map_err(chat_error)?);
+
+    /// Makes a personal invite link (a DM invite).
+    "createDmInvite" fn create_dm_invite() -> "Promise<Invite>" =
+        |c| json(&c.create_dm_invite(&NewInvite::default()).await.map_err(chat_error)?);
+
+    /// The account's personal invite links.
+    "listDmInvites" fn list_dm_invites() -> "Promise<Invite[]>" =
+        |c| json(&c.list_dm_invites().await.map_err(chat_error)?);
+
+    /// Revokes an invite (community or personal) by its code.
+    "revokeInvite" fn revoke_invite(code: String) -> "Promise<void>" = |c| {
+        c.revoke_invite(&code).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+}
+
+/// The `NotificationUpdate` of a JSON object: a field that is missing stays, `null` clears it.
+fn notification_update(value: &serde_json::Value) -> Result<NotificationUpdate, JsValue> {
+    let mut update = NotificationUpdate::default();
+    if let Some(level) = value.get("level") {
+        let level = if level.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value::<NotificationLevel>(level.clone()).map_err(js_error)?)
+        };
+        update = update.level(level);
+    }
+    if let Some(until) = value.get("muted_until") {
+        update = update.muted_until(until.as_i64());
+    }
+    Ok(update)
 }

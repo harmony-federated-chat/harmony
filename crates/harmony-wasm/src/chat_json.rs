@@ -202,6 +202,16 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::ReadStateUpdated(state) => {
             json!({"type": "readStateUpdated", "state": to_value(state)})
         }
+        Event::SpacesUpdated(items) => json!({"type": "spacesUpdated", "items": to_value(items)}),
+        Event::NotificationSettingsUpdated(change) => json!({
+            "type": "notificationSettingsUpdated", "scope": change.scope, "id": change.id,
+            "community_id": change.community_id, "level": change.level,
+            "muted_until": change.muted_until,
+        }),
+        Event::ReadReceipt { channel_id, fid, last_read_id, read_at } => json!({
+            "type": "readReceipt", "channel_id": channel_id, "fid": fid,
+            "last_read_id": last_read_id, "read_at": read_at,
+        }),
         Event::PinAdded(pin) => json!({"type": "pinsChanged", "channel_id": pin.channel_id}),
         Event::PinRemoved { channel_id, .. } => {
             json!({"type": "pinsChanged", "channel_id": channel_id})
