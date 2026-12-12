@@ -273,6 +273,7 @@ export type ChatEvent =
   | { type: "typing"; channel_id: string; fid: string; until: number }
   | { type: "presence"; fid: string; status: string }
   | { type: "pinsChanged"; channel_id: string }
+  | { type: "expressionsChanged"; community_id: string }
   | { type: "ready"; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }

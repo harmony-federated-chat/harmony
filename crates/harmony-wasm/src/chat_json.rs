@@ -32,6 +32,19 @@ pub fn body_json(body: &MessageBody) -> Value {
     })
 }
 
+/// `expressionsChanged`: an emoji or sticker of the community was added, renamed or deleted.
+fn expressions_changed(event: &Event) -> Value {
+    let community_id = match event {
+        Event::EmojiCreated(e) | Event::EmojiUpdated(e) => &e.community_id,
+        Event::StickerCreated(s) | Event::StickerUpdated(s) => &s.community_id,
+        Event::EmojiDeleted { community_id, .. } | Event::StickerDeleted { community_id, .. } => {
+            community_id
+        }
+        _ => unreachable!("only emoji and sticker events come here"),
+    };
+    json!({"type": "expressionsChanged", "community_id": community_id})
+}
+
 /// A message: `state` is `ready` (with `body`), `pending` (with `pending`: `epoch`, `key` or
 /// `verify`; try again after a `keysUpdated` event) or `rejected` (with `reason`; never show).
 #[must_use]
@@ -92,6 +105,7 @@ fn variant_name(event: &Event) -> String {
 /// The object for a chat event: `{type, ...}`. The events of messages, communities, channels,
 /// DMs, members and device approval have their fields; any other is `{type: "other", name}`.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one arm per event
 pub fn chat_event_json(event: &Event) -> Value {
     match event {
         Event::Connected { resumed } => json!({"type": "connected", "resumed": resumed}),
@@ -178,6 +192,12 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::PinRemoved { channel_id, .. } => {
             json!({"type": "pinsChanged", "channel_id": channel_id})
         }
+        Event::EmojiCreated(_)
+        | Event::EmojiUpdated(_)
+        | Event::EmojiDeleted { .. }
+        | Event::StickerCreated(_)
+        | Event::StickerUpdated(_)
+        | Event::StickerDeleted { .. } => expressions_changed(event),
         Event::Ready(ready) => {
             let presences: Vec<Value> = ready
                 .presences
@@ -269,6 +289,21 @@ mod tests {
             chat_event_json(&removed),
             json!({"type": "pinsChanged", "channel_id": "c"})
         );
+    }
+
+    #[test]
+    fn emoji_and_sticker_changes_name_the_community() {
+        let emoji: harmony_client::chat::CustomEmoji =
+            serde_json::from_value(json!({"id": "e", "community_id": "g", "name": "party"}))
+                .unwrap();
+        let want = json!({"type": "expressionsChanged", "community_id": "g"});
+        assert_eq!(chat_event_json(&Event::EmojiCreated(emoji.clone())), want);
+        assert_eq!(chat_event_json(&Event::EmojiUpdated(emoji)), want);
+        let gone = Event::StickerDeleted {
+            community_id: "g".into(),
+            id: "s".into(),
+        };
+        assert_eq!(chat_event_json(&gone), want);
     }
 
     #[test]

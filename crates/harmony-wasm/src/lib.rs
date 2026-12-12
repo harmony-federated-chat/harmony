@@ -36,6 +36,13 @@ pub fn markdown_to_plain_text(text: &str) -> String {
     harmony_markdown::parse(text).to_plain_text()
 }
 
+/// Like [`markdown_to_plain_text`], with the display names of mentioned people (`name_of` gets
+/// the fid).
+#[must_use]
+pub fn markdown_to_plain_text_with(text: &str, name_of: &dyn Fn(&str) -> Option<String>) -> String {
+    harmony_markdown::parse(text).to_plain_text_with(name_of)
+}
+
 /// The JavaScript names of the functions above (`parseMarkdown`, `markdownPlainText`).
 #[cfg(target_arch = "wasm32")]
 mod js {
@@ -49,8 +56,16 @@ mod js {
 
     #[wasm_bindgen(js_name = markdownPlainText)]
     #[must_use]
-    pub fn markdown_plain_text(text: &str) -> String {
-        super::markdown_to_plain_text(text)
+    pub fn markdown_plain_text(text: &str, names: wasm_bindgen::JsValue) -> String {
+        // `names`: an optional object of display names by fid.
+        if !names.is_object() {
+            return super::markdown_to_plain_text(text);
+        }
+        super::markdown_to_plain_text_with(text, &|fid| {
+            js_sys::Reflect::get(&names, &fid.into())
+                .ok()
+                .and_then(|v| v.as_string())
+        })
     }
 }
 
@@ -68,5 +83,14 @@ mod tests {
             r#"[{"t":"paragraph","c":[{"t":"strong","c":[{"t":"text","v":"a"}]}]}]"#
         );
         assert_eq!(super::markdown_to_plain_text("**a** ||b||"), "a ▮▮▮");
+    }
+
+    #[test]
+    fn plain_text_can_name_the_mentioned_people() {
+        let name = |f: &str| (f == "u-ada").then(|| "Ada".to_owned());
+        assert_eq!(
+            super::markdown_to_plain_text_with("hi <@u-ada> <@u-x>", &name),
+            "hi @Ada @u-x"
+        );
     }
 }
