@@ -227,7 +227,9 @@ mod tests {
             json!({"type": "keysUpdated"})
         );
         assert_eq!(
-            chat_event_json(&Event::StatusUpdated(Default::default())),
+            chat_event_json(&Event::StatusUpdated(
+                harmony_client::chat::UserStatus::default()
+            )),
             json!({"type": "other", "name": "statusUpdated"})
         );
     }
