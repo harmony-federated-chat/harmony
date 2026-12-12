@@ -13,9 +13,14 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+# The code highlighter is a module of its own, which the web client loads on the first code block.
+# Built one after the other, so that the features of its dependencies don't change harmony-wasm.
 RUN cargo build --release --locked -p harmony-wasm --target wasm32-unknown-unknown \
     && wasm-bindgen --target web --out-dir /pkg \
-        target/wasm32-unknown-unknown/release/harmony_wasm.wasm
+        target/wasm32-unknown-unknown/release/harmony_wasm.wasm \
+    && cargo build --release --locked -p harmony-highlight-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --out-dir /pkg-highlight \
+        target/wasm32-unknown-unknown/release/harmony_highlight_wasm.wasm
 
 FROM docker.io/library/node:26-bookworm-slim AS web
 WORKDIR /web
@@ -24,8 +29,9 @@ COPY --from=websrc package.json package-lock.json ./
 RUN npm ci
 COPY --from=websrc . ./
 # This image's harmony-wasm, in place of any package the checkout has.
-RUN rm -rf src/lib/wasm
+RUN rm -rf src/lib/wasm src/lib/wasm-highlight
 COPY --from=wasm /pkg src/lib/wasm
+COPY --from=wasm /pkg-highlight src/lib/wasm-highlight
 RUN npm run build
 
 FROM docker.io/library/rust:1.100.1-bookworm AS server
@@ -34,12 +40,13 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/harmony-core/Cargo.toml crates/harmony-core/
 COPY crates/harmony-client/Cargo.toml crates/harmony-client/
 COPY crates/harmony-wasm/Cargo.toml crates/harmony-wasm/
+COPY crates/harmony-highlight-wasm/Cargo.toml crates/harmony-highlight-wasm/
 COPY crates/harmony-e2ee/Cargo.toml crates/harmony-e2ee/
 COPY crates/harmony-markdown/Cargo.toml crates/harmony-markdown/
 COPY crates/harmony-server/Cargo.toml crates/harmony-server/
 # Build the dependencies first, against empty crates, so this layer is cached
 # until a manifest changes.
-RUN for c in core client wasm e2ee markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
+RUN for c in core client wasm highlight-wasm e2ee markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
     && mkdir -p crates/harmony-server/src \
     && touch crates/harmony-server/src/lib.rs \
     && echo 'fn main() {}' > crates/harmony-server/src/main.rs \
