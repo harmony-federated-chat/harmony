@@ -211,6 +211,48 @@ export type Member = Record<string, unknown> & {
   roles: string[];
   joined_at: number;
 };
+/** A role of a community (harmony-chat §2.3); `permissions` is a decimal bitset. */
+export type Role = Record<string, unknown> & {
+  id: string;
+  name: string;
+  position: number;
+  permissions: string;
+};
+/** A report with what the reporter's client sent: `evidence_view` is the reported message's id,
+ * author and text, when the evidence can be read. */
+export type Report = Record<string, unknown> & {
+  id: string;
+  channel_id: string;
+  reporter: string;
+  reason: string;
+  status: string;
+  evidence_view: { message_id: string | null; author: string; text: string } | null;
+};
+/** An entry of the audit log (`changes` as the server sends them). */
+export interface AuditEntry {
+  id: string;
+  actor: string;
+  action: string;
+  target_id: string | null;
+  changes: unknown;
+  reason: string | null;
+  created_at: number;
+}
+/** A webhook; `url` of a just created one is the only place its token can be read. */
+export type Webhook = Record<string, unknown> & {
+  id: string;
+  community_id: string;
+  channel_id: string;
+  name: string;
+  avatar_url: string | null;
+};
+export type CreatedWebhook = Webhook & { url: string };
+/** The community's content rules (chat spec §2.15b). */
+export type ContentRules = Record<string, unknown> & { version: number; rules: Record<string, unknown>[] };
+/** The part of `GET /server` the app reads: who may create communities. */
+export interface ServerInfo {
+  community_creation: { local: string; foreign: string; foreign_allow: string[] };
+}
 /** A page of a list; `next` is the cursor of the next page, absent on the last. */
 export interface Paged<T> {
   items: T[];
@@ -927,4 +969,205 @@ chat_methods! {
     /// On an approved device: the same with a recovery code.
     "restoreWithRecoveryCode" fn restore_with_recovery_code(code: String) -> "Promise<number>" =
         |c| Ok(JsValue::from(c.vault_restore_with_recovery_code(&code).await.map_err(chat_error)?));
+}
+
+/// A report as JSON, with `evidence_view` (the message the evidence shows).
+fn report_json(report: &harmony_client::chat::Report) -> Result<JsValue, JsValue> {
+    let mut value = serde_json::to_value(report).map_err(js_error)?;
+    let view = report.evidence_view().map(|v| {
+        serde_json::json!({ "message_id": v.message_id, "author": v.author, "text": v.text })
+    });
+    value["evidence_view"] = view.unwrap_or(serde_json::Value::Null);
+    Ok(to_js(&value))
+}
+
+/// A JSON argument that must be present, as a `serde_json::Value`.
+fn value_arg(value: &JsValue) -> Result<serde_json::Value, JsValue> {
+    let text = js_sys::JSON::stringify(value).map_err(|_| js_error("an argument is not JSON"))?;
+    serde_json::from_str(&String::from(text)).map_err(js_error)
+}
+
+// Community and channel management, roles, moderation and webhooks (the desktop's community
+// dialogs, roles, channel order, permissions and moderation screens).
+chat_methods! {
+    /// Changes the community's name and description (needs `MANAGE_COMMUNITY`).
+    "updateCommunity" fn update_community(id: String, name: Option<String>, description: Option<String>)
+        -> "Promise<Community>" =
+        |c| json(&c.update_community(&id, name.as_deref(), description.as_deref()).await.map_err(chat_error)?);
+
+    /// Deletes the community (the owner only).
+    "deleteCommunity" fn delete_community(id: String) -> "Promise<void>" = |c| {
+        c.delete_community(&id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Uses the uploaded image (`uploadImage`) as the community's icon (`null`: removes it).
+    "setCommunityIcon" fn set_community_icon(id: String, image: Option<String>) -> "Promise<Community>" =
+        |c| json(&c.set_community_icon(&id, image.as_deref()).await.map_err(chat_error)?);
+
+    /// Uses the uploaded image as the community's banner (`null`: removes it).
+    "setCommunityBanner" fn set_community_banner(id: String, image: Option<String>) -> "Promise<Community>" =
+        |c| json(&c.set_community_banner(&id, image.as_deref()).await.map_err(chat_error)?);
+
+    /// Creates a channel (`kind`: `text`, `announcement`, `forum` or `category`).
+    "createChannel" fn create_channel(
+        community: String, kind: String, name: String, topic: Option<String>, parent: Option<String>
+    ) -> "Promise<Channel>" = |c| {
+        let new = harmony_client::chat::NewChannel { kind, name, topic, parent_id: parent };
+        json(&c.create_channel(&community, &new).await.map_err(chat_error)?)
+    };
+
+    /// Changes a channel or category: `patch` has any of `name`, `topic`, `overwrites`,
+    /// `inherit_overwrites`.
+    "updateChannel" fn update_channel(id: String, patch: JsValue) -> "Promise<Channel>" =
+        |c| json(&c.update_channel(&id, &value_arg(&patch)?).await.map_err(chat_error)?);
+
+    /// Orders the channels and categories: `placements` is `{ id, position, parent }[]`.
+    "repositionChannels" fn reposition_channels(community: String, placements: JsValue) -> "Promise<Channel[]>" = |c| {
+        #[derive(serde::Deserialize)]
+        struct Placement {
+            id: String,
+            position: i32,
+            #[serde(default)]
+            parent: Option<String>,
+        }
+        let list: Vec<Placement> = serde_json::from_value(value_arg(&placements)?).map_err(js_error)?;
+        let items: Vec<(String, i32, Option<String>)> =
+            list.into_iter().map(|p| (p.id, p.position, p.parent)).collect();
+        json(&c.reposition_channels(&community, &items).await.map_err(chat_error)?)
+    };
+
+    /// Deletes a channel or category.
+    "deleteChannel" fn delete_channel(id: String) -> "Promise<void>" = |c| {
+        c.delete_channel(&id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The roles of a community (with `@everyone`, whose id is the community's).
+    "listRoles" fn list_roles(community: String) -> "Promise<Role[]>" =
+        |c| json(&c.list_roles(&community).await.map_err(chat_error)?);
+
+    /// Makes a role (needs `MANAGE_ROLES`).
+    "createRole" fn create_role(community: String, name: String) -> "Promise<Role>" = |c| {
+        let new = harmony_client::chat::NewRole { name, ..Default::default() };
+        json(&c.create_role(&community, &new).await.map_err(chat_error)?)
+    };
+
+    /// Changes a role: `patch` has any of `name`, `permissions` (decimal string), `color`
+    /// (number or null), `hoist`, `mentionable`.
+    "updateRole" fn update_role(id: String, patch: JsValue) -> "Promise<Role>" =
+        |c| json(&c.update_role(&id, &value_arg(&patch)?).await.map_err(chat_error)?);
+
+    /// Orders roles: `positions` is `[roleId, position][]`.
+    "repositionRoles" fn reposition_roles(community: String, positions: JsValue) -> "Promise<Role[]>" = |c| {
+        let list: Vec<(String, i32)> = serde_json::from_value(value_arg(&positions)?).map_err(js_error)?;
+        json(&c.reposition_roles(&community, &list).await.map_err(chat_error)?)
+    };
+
+    /// Deletes a role.
+    "deleteRole" fn delete_role(id: String) -> "Promise<void>" = |c| {
+        c.delete_role(&id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Sets the roles of a member (their ids, without `@everyone`).
+    "setMemberRoles" fn set_member_roles(community: String, fid: String, roles: Vec<String>) -> "Promise<Member>" =
+        |c| json(&c.update_member(&community, &fid, None, Some(&roles)).await.map_err(chat_error)?);
+
+    /// Removes a member from the community.
+    "kickMember" fn kick_member(community: String, fid: String) -> "Promise<void>" = |c| {
+        c.kick_member(&community, &fid).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Bans a member.
+    "banMember" fn ban_member(community: String, fid: String, reason: Option<String>) -> "Promise<void>" = |c| {
+        c.ban_member(&community, &fid, reason.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Mutes a member until `until` (milliseconds since 1970).
+    "timeoutMember" fn timeout_member(
+        community: String, fid: String, until: f64, reason: Option<String>
+    ) -> "Promise<void>" = |c| {
+        c.timeout_member(&community, &fid, until as u64, reason.as_deref()).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Reports a message to the community's moderators (`reason`: `spam`, `harassment`, ...).
+    "reportMessage" fn report_message(
+        channel: String, message: String, reason: String, comment: Option<String>
+    ) -> "Promise<Report>" = |c| {
+        report_json(&c.report_message(&channel, &message, &reason, comment.as_deref()).await.map_err(chat_error)?)
+    };
+
+    /// The reports of a community (needs `MODERATE_REPORTS`).
+    "listReports" fn list_reports(community: String) -> "Promise<Report[]>" = |c| {
+        let page = c.list_reports(&community, None).await.map_err(chat_error)?;
+        let out = js_sys::Array::new();
+        for r in &page.items {
+            out.push(&report_json(r)?);
+        }
+        Ok(out.into())
+    };
+
+    /// Closes a report as resolved or dismissed, with a note.
+    "resolveReport" fn resolve_report(id: String, resolved: bool, note: Option<String>) -> "Promise<Report>" =
+        |c| report_json(&c.resolve_report(&id, resolved, note.as_deref()).await.map_err(chat_error)?);
+
+    /// A page of the audit log, newest first; `before` is the previous page's `next`.
+    "auditLog" fn audit_log(community: String, before: Option<String>) -> "Promise<Paged<AuditEntry>>" = |c| {
+        let query = harmony_client::chat::AuditQuery { before, limit: Some(50), ..Default::default() };
+        json(&c.audit_log(&community, &query).await.map_err(chat_error)?)
+    };
+
+    /// Sets a channel's slow mode in seconds (0: off).
+    "setSlowmode" fn set_slowmode(channel: String, seconds: u32) -> "Promise<Channel>" =
+        |c| json(&c.set_slowmode(&channel, seconds).await.map_err(chat_error)?);
+
+    /// The content rules in force in a channel (`null`: none).
+    "contentRules" fn content_rules(channel: String) -> "Promise<ContentRules | null>" =
+        |c| json(&c.content_rules(&channel).await.map_err(chat_error)?);
+
+    /// Sets the content rules of the channels (validated first).
+    "setContentRules" fn set_content_rules(channels: Vec<String>, rules: JsValue) -> "Promise<void>" = |c| {
+        let rules: harmony_client::chat::ContentRules =
+            serde_json::from_value(value_arg(&rules)?).map_err(js_error)?;
+        rules.validate().map_err(js_error)?;
+        c.set_content_rules(&channels, &rules).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The webhooks of a community (needs `MANAGE_WEBHOOKS`).
+    "listWebhooks" fn list_webhooks(community: String) -> "Promise<Webhook[]>" =
+        |c| json(&c.list_webhooks(&community).await.map_err(chat_error)?);
+
+    /// Makes a webhook for a channel; the returned `url` carries its secret and is shown once.
+    "createWebhook" fn create_webhook(
+        community: String, channel: String, name: String, avatar_url: Option<String>
+    ) -> "Promise<CreatedWebhook>" = |c| {
+        let made = c.create_webhook(&community, &channel, &name, avatar_url.as_deref())
+            .await.map_err(chat_error)?;
+        let mut value = serde_json::to_value(&made.webhook).map_err(js_error)?;
+        value["url"] = serde_json::Value::String(made.url);
+        Ok(to_js(&value))
+    };
+
+    /// Renames a webhook.
+    "renameWebhook" fn rename_webhook(community: String, id: String, name: String) -> "Promise<Webhook>" =
+        |c| json(&c.update_webhook(&community, &id, Some(&name), None).await.map_err(chat_error)?);
+
+    /// Deletes a webhook.
+    "deleteWebhook" fn delete_webhook(community: String, id: String) -> "Promise<void>" = |c| {
+        c.delete_webhook(&community, &id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// What `domain`'s server says about itself (who may create communities).
+    "serverInfoOn" fn server_info_on(domain: String) -> "Promise<ServerInfo>" =
+        |c| json(&c.server_info_on(&domain).await.map_err(chat_error)?);
+
+    /// Creates a community on another server `domain`.
+    "createCommunityOn" fn create_community_on(domain: String, name: String) -> "Promise<CommunityView>" =
+        |c| json(&c.create_community_on(&domain, &name).await.map_err(chat_error)?);
 }
