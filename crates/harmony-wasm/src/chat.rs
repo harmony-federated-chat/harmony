@@ -1306,6 +1306,15 @@ chat_methods! {
         -> "Promise<DmSettings>" =
         |c| json(&c.set_community_dms(&community, allow).await.map_err(chat_error)?);
 
+    /// The 1:1 DM with `peer`, if there is one (on this or their server).
+    "findDm" fn find_dm(peer: String) -> "Promise<Channel | null>" =
+        |c| json(&c.find_dm(&peer).await.map_err(chat_error)?);
+
+    /// Starts a DM with `peer` whose first message is `first` (it becomes the message request
+    /// if they do not know the account yet); an existing DM is returned as it is.
+    "startDm" fn start_dm(peer: String, first: String) -> "Promise<Channel>" =
+        |c| json(&c.start_dm_with(&peer, None, Some(&first)).await.map_err(chat_error)?);
+
     /// Makes a personal invite link (a DM invite).
     "createDmInvite" fn create_dm_invite() -> "Promise<Invite>" =
         |c| json(&c.create_dm_invite(&NewInvite::default()).await.map_err(chat_error)?);
@@ -1313,6 +1322,11 @@ chat_methods! {
     /// The account's personal invite links.
     "listDmInvites" fn list_dm_invites() -> "Promise<Invite[]>" =
         |c| json(&c.list_dm_invites().await.map_err(chat_error)?);
+
+    /// Opens the DM with the person who made the personal invite link `code` (of the server
+    /// `domain`).
+    "acceptDmInvite" fn accept_dm_invite(domain: String, code: String) -> "Promise<Channel>" =
+        |c| json(&c.accept_dm_invite_on(&domain, &code).await.map_err(chat_error)?);
 
     /// Revokes an invite (community or personal) by its code.
     "revokeInvite" fn revoke_invite(code: String) -> "Promise<void>" = |c| {

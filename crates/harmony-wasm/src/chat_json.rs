@@ -208,7 +208,12 @@ pub fn chat_event_json(event: &Event) -> Value {
             "community_id": change.community_id, "level": change.level,
             "muted_until": change.muted_until,
         }),
-        Event::ReadReceipt { channel_id, fid, last_read_id, read_at } => json!({
+        Event::ReadReceipt {
+            channel_id,
+            fid,
+            last_read_id,
+            read_at,
+        } => json!({
             "type": "readReceipt", "channel_id": channel_id, "fid": fid,
             "last_read_id": last_read_id, "read_at": read_at,
         }),
