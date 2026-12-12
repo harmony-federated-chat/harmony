@@ -168,7 +168,9 @@ pub fn chat_event_json(event: &Event) -> Value {
             json!({"type": "readStateUpdated", "state": to_value(state)})
         }
         Event::PinAdded(pin) => json!({"type": "pinsChanged", "channel_id": pin.channel_id}),
-        Event::PinRemoved { channel_id, .. } => json!({"type": "pinsChanged", "channel_id": channel_id}),
+        Event::PinRemoved { channel_id, .. } => {
+            json!({"type": "pinsChanged", "channel_id": channel_id})
+        }
         Event::Ready(ready) => {
             let presences: Vec<Value> = ready
                 .presences
