@@ -553,10 +553,12 @@ impl<S: ClientStorage> Inner<S> {
         if let Err(err) = self.sync_mls(&groups).await {
             tracing::warn!(%err, "resynchronising the encryption state failed");
         }
-        self.emit(Event::Ready(Box::new(ready)));
+        // Publish the DM request key before saying ready: a request sent right after `Ready`
+        // must find a key, or it arrives without its sealed first message (spec §4.3.8).
         if let Err(err) = self.ensure_request_key().await {
             tracing::warn!(%err, "publishing the DM request key failed");
         }
+        self.emit(Event::Ready(Box::new(ready)));
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);
             // Offer a commitment, so that an approved device can compare codes with this one.
