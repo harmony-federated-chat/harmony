@@ -36,8 +36,8 @@ use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
     StaticTokenSource,
 };
-use harmony_e2ee::attachment::AttachmentRef;
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
+use harmony_e2ee::attachment::AttachmentRef;
 use harmony_e2ee::vault::{Wrapper, WrapperKind};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;

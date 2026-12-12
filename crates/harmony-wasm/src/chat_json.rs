@@ -164,7 +164,9 @@ pub fn chat_event_json(event: &Event) -> Value {
             until,
         } => json!({"type": "typing", "channel_id": channel_id, "fid": fid, "until": until}),
         Event::Presence(p) => json!({"type": "presence", "fid": p.fid, "status": p.status}),
-        Event::ReadStateUpdated(state) => json!({"type": "readStateUpdated", "state": to_value(state)}),
+        Event::ReadStateUpdated(state) => {
+            json!({"type": "readStateUpdated", "state": to_value(state)})
+        }
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }
