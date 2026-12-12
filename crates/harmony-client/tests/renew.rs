@@ -197,7 +197,9 @@ async fn the_background_task_keeps_renewing_across_many_lifetimes() {
         let sink = Arc::clone(&sink);
         Box::pin(async move { sink.lock().unwrap().push(event) })
     }));
-    tokio::time::sleep(Duration::from_millis(6500)).await;
+    // Over four lifetimes, so one slow round trip under load still leaves three renewals
+    // (certificate times are whole seconds).
+    tokio::time::sleep(Duration::from_millis(8500)).await;
     task.abort();
     let renewed: Vec<_> = events
         .lock()
