@@ -72,7 +72,12 @@ fn login_error(err: LoginError) -> JsValue {
         let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
         return js;
     }
-    js_error(&err)
+    // The device flow's two ends, which the app words differently.
+    match &err {
+        LoginError::Denied(_) => named_error("SignInRefused", &err.to_string()),
+        LoginError::Timeout => named_error("SignInExpired", &err.to_string()),
+        _ => js_error(&err),
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)] // the promise bodies return `Result`
@@ -437,7 +442,7 @@ impl DeviceSignIn {
             let mut login = inner.borrow().clone();
             let polled = login.poll().await;
             *inner.borrow_mut() = login;
-            match polled.map_err(js_error)? {
+            match polled.map_err(login_error)? {
                 DevicePoll::Pending => undefined(),
                 DevicePoll::Approved(outcome) => Ok(SignedIn::new(server_url, outcome).into()),
             }
