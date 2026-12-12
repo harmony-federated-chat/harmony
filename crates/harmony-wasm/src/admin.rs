@@ -343,6 +343,42 @@ impl ChatClient {
         })
     }
 
+    /// Starts a DM with `peer` whose first message is `first`, presenting persona `pid` from the
+    /// first moment (the request the peer reads shows the persona, not the account). A DM that
+    /// exists already is returned as it is; the caller then sets the persona on it.
+    #[wasm_bindgen(js_name = startDmAs, unchecked_return_type = "Promise<Channel>")]
+    pub fn start_dm_as(&self, peer: String, first: String, pid: String) -> js_sys::Promise {
+        let this = self.clone_handle();
+        future_to_promise(async move {
+            let (fid, session) = this.me()?;
+            let serial = this.cert.serial();
+            let (id, profile) = own_persona(&this.personas_client()?, &pid).await?;
+            let now = now_secs();
+            let sign = |scope: &str| {
+                let dm = scope
+                    .strip_prefix("dm:")
+                    .ok_or("unexpected persona scope")?;
+                personas::dm_cert(
+                    &this.key,
+                    &fid,
+                    &session,
+                    &serial,
+                    &id,
+                    profile.clone(),
+                    dm,
+                    now,
+                )
+                .map_err(|e| e.to_string())
+            };
+            let channel = this
+                .client
+                .start_dm_with(&peer, Some(&sign), Some(&first))
+                .await
+                .map_err(chat_error)?;
+            json(&channel)
+        })
+    }
+
     /// Gives the places whose persona certificate is half spent a fresh one.
     #[wasm_bindgen(js_name = renewPersonas, unchecked_return_type = "Promise<void>")]
     pub fn renew_personas(&self) -> js_sys::Promise {
