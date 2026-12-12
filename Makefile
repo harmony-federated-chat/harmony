@@ -12,11 +12,11 @@ CARGO_TARGET_VOL ?= harmony-cargo-target
 GIT_COMMON := $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 GIT_MOUNT  := $(if $(filter-out $(CURDIR)/.git,$(GIT_COMMON)),--security-opt label=disable -v "$(GIT_COMMON)":"$(GIT_COMMON)":ro)
 
-RUN_NET = $(PODMAN) run --rm -v "$(CURDIR)":/src:Z \
+RUN_NET = $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target -w /src --network $$net
-RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:Z $(GIT_MOUNT) \
+RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:z $(GIT_MOUNT) \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target -w /src $(IMAGE)
