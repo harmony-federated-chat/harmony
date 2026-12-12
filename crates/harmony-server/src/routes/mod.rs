@@ -29,10 +29,7 @@ mod web;
 
 use std::sync::Arc;
 
-use axum::{
-    Extension as AxumExtension, Router,
-    routing::get,
-};
+use axum::{Extension as AxumExtension, Router, routing::get};
 
 use crate::{
     AppState,
