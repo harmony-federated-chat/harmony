@@ -317,6 +317,7 @@ export type ChatEvent =
   | { type: "presence"; fid: string; status: string }
   | { type: "pinsChanged"; channel_id: string }
   | { type: "expressionsChanged"; community_id: string }
+  | { type: "webhooksChanged"; community_id: string }
   | { type: "ready"; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
@@ -1101,6 +1102,10 @@ chat_methods! {
     ) -> "Promise<Report>" = |c| {
         report_json(&c.report_message(&channel, &message, &reason, comment.as_deref()).await.map_err(chat_error)?)
     };
+
+    /// Reports a message that a content rule matched, naming the rule (one open report per message).
+    "reportAutomodMatch" fn report_automod_match(channel: String, message: String, rule: String) -> "Promise<Report>" =
+        |c| report_json(&c.report_automod_match(&channel, &message, &rule).await.map_err(chat_error)?);
 
     /// The reports of a community (needs `MODERATE_REPORTS`).
     "listReports" fn list_reports(community: String) -> "Promise<Report[]>" = |c| {

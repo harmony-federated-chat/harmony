@@ -43,7 +43,38 @@ pub fn markdown_to_plain_text_with(text: &str, name_of: &dyn Fn(&str) -> Option<
     harmony_markdown::parse(text).to_plain_text_with(name_of)
 }
 
-/// The JavaScript names of the functions above (`parseMarkdown`, `markdownPlainText`).
+/// The content rules (`rules_json`: the `ContentRules` of a channel) that apply to `text` from
+/// a sender with `roles`, as the first rule that `pick` takes. A malformed rule set matches nothing.
+fn first_rule(
+    rules_json: &str,
+    text: &str,
+    roles: &[String],
+    pick: fn(&harmony_client::chat::ContentRule) -> bool,
+) -> Option<String> {
+    let rules: harmony_client::chat::ContentRules = serde_json::from_str(rules_json).ok()?;
+    let compiled = rules.compile();
+    compiled
+        .matches(text, roles)
+        .into_iter()
+        .find(|r| pick(r))
+        .map(|r| r.name.clone())
+}
+
+/// The name of the first rule that makes the sender's app refuse `text`: the courtesy check
+/// before sending (spec §2.14).
+#[must_use]
+pub fn blocking_rule(rules_json: &str, text: &str, roles: &[String]) -> Option<String> {
+    first_rule(rules_json, text, roles, |r| r.blocks())
+}
+
+/// The name of the first rule that files a report when a moderator's app reads `text`.
+#[must_use]
+pub fn flagging_rule(rules_json: &str, text: &str) -> Option<String> {
+    first_rule(rules_json, text, &[], |r| r.flags())
+}
+
+/// The JavaScript names of the functions above (`parseMarkdown`, `markdownPlainText`,
+/// `blockingRule`, `flaggingRule`).
 #[cfg(target_arch = "wasm32")]
 mod js {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -66,6 +97,18 @@ mod js {
                 .ok()
                 .and_then(|v| v.as_string())
         })
+    }
+
+    #[wasm_bindgen(js_name = blockingRule)]
+    #[must_use]
+    pub fn blocking_rule(rules_json: &str, text: &str, roles: Vec<String>) -> Option<String> {
+        super::blocking_rule(rules_json, text, &roles)
+    }
+
+    #[wasm_bindgen(js_name = flaggingRule)]
+    #[must_use]
+    pub fn flagging_rule(rules_json: &str, text: &str) -> Option<String> {
+        super::flagging_rule(rules_json, text)
     }
 }
 
@@ -92,5 +135,34 @@ mod tests {
             super::markdown_to_plain_text_with("hi <@u-ada> <@u-x>", &name),
             "hi @Ada @u-x"
         );
+    }
+
+    const RULES: &str = r#"{"version":1,"rules":[
+        {"id":"a","name":"No ads","kind":"keyword","patterns":["buy now"],"actions":["block"]},
+        {"id":"b","name":"Watch","kind":"keyword","patterns":["hmm"],"actions":["flag"],"exempt_roles":["mods"]}]}"#;
+
+    #[test]
+    fn a_blocking_rule_names_itself_and_flag_only_rules_do_not_block() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            super::blocking_rule(RULES, "BUY NOW cheap", &none).as_deref(),
+            Some("No ads")
+        );
+        assert_eq!(super::blocking_rule(RULES, "hmm", &none), None);
+        assert_eq!(super::blocking_rule(RULES, "hello", &none), None);
+        assert_eq!(super::blocking_rule("not json", "buy now", &none), None);
+    }
+
+    #[test]
+    fn a_flagging_rule_names_the_first_rule_that_reports() {
+        assert_eq!(
+            super::flagging_rule(RULES, "hmm ok").as_deref(),
+            Some("Watch")
+        );
+        assert_eq!(
+            super::flagging_rule(RULES, "buy now").as_deref(),
+            Some("No ads")
+        );
+        assert_eq!(super::flagging_rule(RULES, "fine"), None);
     }
 }

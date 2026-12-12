@@ -5,7 +5,9 @@
 //! the wire of harmony-chat (`channel_id`, `created_at`), like the community and channel
 //! objects the client passes through unchanged.
 
-use harmony_client::chat::{Event, Member, Message, MessageBody, MessageContent, Pending, Role};
+use harmony_client::chat::{
+    Event, Member, Message, MessageBody, MessageContent, Pending, Role, Webhook,
+};
 use harmony_e2ee::{ApprovalStatus, Verification};
 use serde_json::{Value, json};
 
@@ -152,6 +154,11 @@ pub fn chat_event_json(event: &Event) -> Value {
         | Event::RoleUpdated(Role { community_id, .. })
         | Event::RoleDeleted { community_id, .. } => {
             json!({"type": "communityChanged", "community_id": community_id})
+        }
+        // A webhook was created, renamed or deleted: the list loads again.
+        Event::WebhookUpdated(Webhook { community_id, .. })
+        | Event::WebhookDeleted { community_id, .. } => {
+            json!({"type": "webhooksChanged", "community_id": community_id})
         }
         Event::KeysUpdated => json!({"type": "keysUpdated"}),
         Event::ApprovalNeeded => json!({"type": "approvalNeeded"}),
@@ -309,6 +316,21 @@ mod tests {
         let gone = Event::StickerDeleted {
             community_id: "g".into(),
             id: "s".into(),
+        };
+        assert_eq!(chat_event_json(&gone), want);
+    }
+
+    #[test]
+    fn webhook_changes_name_the_community() {
+        let hook: Webhook = serde_json::from_value(
+            json!({"id": "w", "community_id": "g", "channel_id": "c", "name": "CI", "created_by": "a@x", "created_at": 1}),
+        )
+        .unwrap();
+        let want = json!({"type": "webhooksChanged", "community_id": "g"});
+        assert_eq!(chat_event_json(&Event::WebhookUpdated(hook)), want);
+        let gone = Event::WebhookDeleted {
+            community_id: "g".into(),
+            id: "w".into(),
         };
         assert_eq!(chat_event_json(&gone), want);
     }
