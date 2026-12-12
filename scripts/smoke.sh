@@ -360,9 +360,10 @@ new_invite() { # max uses; prints the code
     echo "$code"
 }
 invite=$(new_invite 1)
-fetch "$base/invite/$invite" | grep -q "Create an account"
-echo "ok: the invite page offers an account"
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/invite/$invite/signup")" = 405 ]
+# With the web client bundled, /invite/<code> is the web app; the server's page is /invite/<code>/signup.
+fetch "$base/invite/$invite" | grep -q "Create an account" && { echo "/invite/<code> should serve the web app" >&2; exit 1; }
+fetch "$base/invite/$invite/signup" | grep -q "Create an account"
+echo "ok: the invite link opens the web app, and its signup page offers an account"
 signup_url=$(curl -s --max-time 15 -o /dev/null -w '%{redirect_url}' -X POST "$base/invite/$invite/signup")
 case "$signup_url" in "http://localhost:$POCKET_ID_PORT/st/"*) ;; *) echo "signup did not redirect to Pocket ID: $signup_url" >&2; exit 1 ;; esac
 signup_token=${signup_url##*/st/}
@@ -401,7 +402,7 @@ echo "HARMONY_ALLOW_INVITE_SIGNUPS=false" >> "$envfile"
 compose up -d harmony >/dev/null
 wait_for "harmony /readyz with signups off" "$base/readyz"
 off_invite=$(new_invite 5)
-fetch "$base/invite/$off_invite" | grep -q "Create an account" && { echo "the button is still there" >&2; exit 1; }
+fetch "$base/invite/$off_invite/signup" | grep -q "Create an account" && { echo "the button is still there" >&2; exit 1; }
 [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/invite/$off_invite/signup")" = 403 ]
 [ "$(curl -fsS "$chat/invites/$off_invite" | json "d['signup_available']")" = False ]
 echo "ok: with HARMONY_ALLOW_INVITE_SIGNUPS=false the page hides the option and the server refuses it"
