@@ -4,12 +4,28 @@
 # Harmony server image: the home server binary plus the built web client.
 # Build with `podman build --format docker .` so that HEALTHCHECK is kept.
 
+# The client library for the web client: harmony-wasm and its JavaScript package. A web client
+# built without it refuses to start.
+FROM docker.io/library/rust:1.100.1-bookworm AS wasm
+# Must be the version of the wasm-bindgen crate in Cargo.lock.
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked
+WORKDIR /src
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN cargo build --release --locked -p harmony-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --out-dir /pkg \
+        target/wasm32-unknown-unknown/release/harmony_wasm.wasm
+
 FROM docker.io/library/node:26-bookworm-slim AS web
 WORKDIR /web
 # The web client lives in the harmony-web repo: pass it as `--build-context websrc=../harmony-web`.
 COPY --from=websrc package.json package-lock.json ./
 RUN npm ci
 COPY --from=websrc . ./
+# This image's harmony-wasm, in place of any package the checkout has.
+RUN rm -rf src/lib/wasm
+COPY --from=wasm /pkg src/lib/wasm
 RUN npm run build
 
 FROM docker.io/library/rust:1.100.1-bookworm AS server
