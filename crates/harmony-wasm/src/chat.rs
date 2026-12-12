@@ -407,6 +407,7 @@ export type ChatEvent =
   | { type: "threadReadReceipt"; thread_id: string; channel_id: string; fid: string; last_read_id: string | null }
   | { type: "expressionsChanged"; community_id: string }
   | { type: "webhooksChanged"; community_id: string }
+  | { type: "commandsUpdated"; community_id: string; bot: string; commands: BotCommands["commands"] }
   | { type: "ready"; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }

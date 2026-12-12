@@ -160,6 +160,14 @@ pub fn chat_event_json(event: &Event) -> Value {
         | Event::WebhookDeleted { community_id, .. } => {
             json!({"type": "webhooksChanged", "community_id": community_id})
         }
+        Event::CommandsUpdated {
+            community_id,
+            bot,
+            commands,
+        } => json!({
+            "type": "commandsUpdated", "community_id": community_id, "bot": bot,
+            "commands": commands,
+        }),
         Event::KeysUpdated => json!({"type": "keysUpdated"}),
         Event::ApprovalNeeded => json!({"type": "approvalNeeded"}),
         Event::DeviceApproved { session_id } => {
@@ -385,6 +393,22 @@ mod tests {
             id: "s".into(),
         };
         assert_eq!(chat_event_json(&gone), want);
+    }
+
+    #[test]
+    fn a_bots_new_commands_come_with_their_bot_and_community() {
+        let event = Event::CommandsUpdated {
+            community_id: "g".into(),
+            bot: "b@x".into(),
+            commands: serde_json::from_value(
+                json!([{"name": "roll", "description": "Roll", "options": []}]),
+            )
+            .unwrap(),
+        };
+        let got = chat_event_json(&event);
+        assert_eq!(got["type"], "commandsUpdated");
+        assert_eq!(got["bot"], "b@x");
+        assert_eq!(got["commands"][0]["name"], "roll");
     }
 
     #[test]
