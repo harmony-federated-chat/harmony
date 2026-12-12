@@ -975,9 +975,9 @@ chat_methods! {
 /// A report as JSON, with `evidence_view` (the message the evidence shows).
 fn report_json(report: &harmony_client::chat::Report) -> Result<JsValue, JsValue> {
     let mut value = serde_json::to_value(report).map_err(js_error)?;
-    let view = report.evidence_view().map(|v| {
-        serde_json::json!({ "message_id": v.message_id, "author": v.author, "text": v.text })
-    });
+    let view = report.evidence_view().map(
+        |v| serde_json::json!({ "message_id": v.message_id, "author": v.author, "text": v.text }),
+    );
     value["evidence_view"] = view.unwrap_or(serde_json::Value::Null);
     Ok(to_js(&value))
 }
