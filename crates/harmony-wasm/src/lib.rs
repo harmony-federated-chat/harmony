@@ -51,8 +51,8 @@ fn first_rule(
     roles: &[String],
     pick: fn(&harmony_client::chat::ContentRule) -> bool,
 ) -> Option<String> {
-    let rules: harmony_client::chat::ContentRules = serde_json::from_str(rules_json).ok()?;
-    let compiled = rules.compile();
+    let set: harmony_client::chat::ContentRules = serde_json::from_str(rules_json).ok()?;
+    let compiled = set.compile();
     compiled
         .matches(text, roles)
         .into_iter()
@@ -64,13 +64,23 @@ fn first_rule(
 /// before sending (spec §2.14).
 #[must_use]
 pub fn blocking_rule(rules_json: &str, text: &str, roles: &[String]) -> Option<String> {
-    first_rule(rules_json, text, roles, |r| r.blocks())
+    first_rule(
+        rules_json,
+        text,
+        roles,
+        harmony_client::chat::ContentRule::blocks,
+    )
 }
 
 /// The name of the first rule that files a report when a moderator's app reads `text`.
 #[must_use]
 pub fn flagging_rule(rules_json: &str, text: &str) -> Option<String> {
-    first_rule(rules_json, text, &[], |r| r.flags())
+    first_rule(
+        rules_json,
+        text,
+        &[],
+        harmony_client::chat::ContentRule::flags,
+    )
 }
 
 /// The JavaScript names of the functions above (`parseMarkdown`, `markdownPlainText`,
