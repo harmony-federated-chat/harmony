@@ -574,6 +574,12 @@ chat_methods! {
         c.vault_remove_wrapper(&id).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
+    /// Deletes the account's key backup. A sensitive action, as `approveDevice`: without
+    /// `proof` it may reject with `StepUpRequired`.
+    "deleteVault" fn delete_vault(proof: Option<String>) -> "Promise<void>" = |c| {
+        c.delete_vault(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
     /// Uploads the keys this device has that the backup does not; returns how many records.
     /// Nothing without the backup's key. The spec asks for at most every 5 minutes.
     "backUpKeys" fn back_up_keys() -> "Promise<number>" =

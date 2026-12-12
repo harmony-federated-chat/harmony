@@ -98,7 +98,7 @@ login, the device flow, account and bot administration, and `tls`.
   and `createRecoveryCode()` (opt-in, spec Q2), then `backUpKeys()` (records of the history
   keys; the spec asks for at most every 5 minutes, the app schedules it); `vaultStatus()` and
   `vaultWrappers()` show on any device, a fresh one too, whether there is a backup and how it
-  opens; `removeVaultWrapper(id)`. A new device signs in and waits for approval (appendix A, "New
+  opens; `removeVaultWrapper(id)`; `deleteVault(proof?)` (sensitive, step-up as `approveDevice`). A new device signs in and waits for approval (appendix A, "New
   device"): another device approves it, or, after about 10 seconds without one, the app calls
   `approveWithPasskey(provider)` or `approveWithRecoveryCode(code)`, which open the vault,
   approve the device with the vault approver key (§4.2.7, `via: passkey`/`recovery`) and
