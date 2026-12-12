@@ -357,6 +357,11 @@ for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", 
 }
 step("the stores hold only ciphertext and a non-extractable key");
 
+// Signing out ends the session on the server: its token stops working.
+await a4.chat.logout();
+await assert.rejects(a4.chat.listCommunities());
+step("signing out revokes the session on the server");
+
 for (const client of [a1, a2, a3, a4, b2]) client.chat.close();
 clearTimeout(timeout);
 process.exit(0);

@@ -299,6 +299,21 @@ impl ChatClient {
         self.client.new_device_link_secret()
     }
 
+    /// Signs this session out on the server: its token stops working. Call `close` and forget
+    /// the saved session afterwards.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn logout(&self) -> js_sys::Promise {
+        let (server_url, hsat) = (self.server_url.clone(), self.hsat.clone());
+        future_to_promise(async move {
+            SessionsClient::new(reqwest::Client::new(), &server_url, Hsat::new(hsat))
+                .map_err(js_error)?
+                .logout()
+                .await
+                .map_err(js_error)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Refuses the waiting device `sessionId`: signs that session out.
     #[wasm_bindgen(js_name = refuseDevice, unchecked_return_type = "Promise<void>")]
     pub fn refuse_device(
