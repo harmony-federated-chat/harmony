@@ -86,7 +86,22 @@ export interface PeerMedia {
   connectionState(): "new" | "connecting" | "connected" | "disconnected" | "failed" | "closed";
   /** New ICE servers (TURN credentials refreshed) for the next restart. */
   setIceServers(servers: VoiceIceServer[]): void;
+  /** The room's SFrame keys of the media group's current epoch (harmony-voice §6): on joining
+   * once the device is in the group, then after every epoch change. Post them to the transform
+   * worker's `SframeContext.setKeys` (harmony-sframe-wasm). Until the first call, send no media
+   * and show the room as connecting. */
+  setMediaKeys(keys: VoiceKeyUpdate): void;
   close(): void;
+}
+/** One epoch's media keys; `epoch_secret` is 64 hex digits. Secret: never log or persist it. */
+export interface VoiceKeyUpdate {
+  channel_id: string;
+  connection_id: string;
+  group_id: string;
+  epoch: number;
+  epoch_secret: string;
+  own_leaf: number | null;
+  members: { leaf: number; fid: string; session_id: string }[];
 }
 /** Voice events of the chat client's `onEvent` callback; every one has `host`. */
 export type VoiceEvent =
@@ -218,6 +233,15 @@ impl PeerMedia for JsMedia {
     fn set_ice_servers(&self, servers: Vec<IceServer>) {
         if let Ok(value) = serde_json::to_value(&servers)
             && let Ok(method) = js_sys::Reflect::get(&self.0, &"setIceServers".into())
+            && let Ok(method) = method.dyn_into::<js_sys::Function>()
+        {
+            let _ = method.call1(&self.0, &to_js(&value));
+        }
+    }
+
+    fn set_media_keys(&self, keys: harmony_client::chat::KeyUpdate) {
+        if let Ok(value) = serde_json::to_value(&keys)
+            && let Ok(method) = js_sys::Reflect::get(&self.0, &"setMediaKeys".into())
             && let Ok(method) = method.dyn_into::<js_sys::Function>()
         {
             let _ = method.call1(&self.0, &to_js(&value));
@@ -495,6 +519,18 @@ impl ChatClient {
         future_to_promise(async move {
             c.voice_media_state(&channel, MediaState::parse(&state))
                 .await;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The transform worker got a frame of a media epoch it has no keys for yet
+    /// (`future_epoch`): fetches the missing commits of the room's group, then calls
+    /// `setMediaKeys` again if the epoch moved (harmony-voice §6.4).
+    #[wasm_bindgen(js_name = "voiceMediaCatchUp", unchecked_return_type = "Promise<void>")]
+    pub fn voice_media_catch_up(&self, channel: String) -> js_sys::Promise {
+        let c = self.client.clone();
+        future_to_promise(async move {
+            c.voice_media_catch_up(&channel).await.map_err(chat_error)?;
             Ok(JsValue::UNDEFINED)
         })
     }

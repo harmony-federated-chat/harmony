@@ -828,3 +828,29 @@ fn keeper_answers_history_requests_first() {
     let _ = AppMessageOutcome::Ignored;
     let _ = dref("x@y.example", "s");
 }
+
+/// harmony-voice §6.2: every member derives the same media secret of a room, bound to the room
+/// and the epoch; C-7: a removed device derives none of the next epoch's.
+#[test]
+fn c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal() {
+    const VOICE: &str = "01JE7R5C0000000000000VOICE";
+    let (mut w, [a1, _a2, b1, c1, c2, c3], gid) = community();
+    let ma = w.engine(&a1).media_secret(&gid, VOICE).unwrap();
+    let mb = w.engine(&b1).media_secret(&gid, VOICE).unwrap();
+    assert_eq!((ma.epoch, mb.epoch), (2, 2));
+    assert_eq!(ma.secret, mb.secret);
+    assert_ne!(ma.own_leaf, mb.own_leaf);
+    let members = w.engine(&b1).group_members(&gid).unwrap();
+    let own = members.iter().find(|m| m.leaf_index == mb.own_leaf).unwrap();
+    assert_eq!(own.device.as_ref(), Some(&b1));
+    // Bound to the room: another channel of the same group has another secret.
+    assert_ne!(w.engine(&a1).media_secret(&gid, GENERAL).unwrap().secret, ma.secret);
+    // Kick carol: a new epoch, a new secret, and carol has none.
+    w.reconcile(&gid, &a1, &[], &[c1.clone(), c2.clone(), c3.clone()], false)
+        .unwrap();
+    w.pump();
+    let after = w.engine(&b1).media_secret(&gid, VOICE).unwrap();
+    assert_eq!(after.epoch, 3);
+    assert_ne!(after.secret, ma.secret);
+    assert!(w.engine(&c1).media_secret(&gid, VOICE).is_err());
+}

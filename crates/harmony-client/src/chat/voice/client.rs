@@ -57,6 +57,17 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
+    /// Fetches the commits of the room's media group this device has missed, then hands the
+    /// media its current keys (§6.4). Call it when the receiver gets a frame of an epoch it
+    /// does not have yet ([`harmony_sframe::Error::FutureEpoch`]).
+    ///
+    /// # Errors
+    ///
+    /// If the commits cannot be fetched.
+    pub async fn voice_media_catch_up(&self, channel_id: &str) -> ChatResult<()> {
+        self.on_id(channel_id).voice_media_catch_up(channel_id).await
+    }
+
     /// Leaves the room and closes the media.
     ///
     /// # Errors

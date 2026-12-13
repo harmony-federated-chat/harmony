@@ -79,6 +79,26 @@ pub struct GroupMember {
     pub signature_key: B64,
 }
 
+/// A room's SFrame epoch secret (harmony-voice §6.2).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MediaSecret {
+    /// The group's epoch.
+    pub epoch: u64,
+    /// `MLS-Exporter("harmony-voice.v0 sframe", channel_id, 32)`.
+    pub secret: [u8; 32],
+    /// This device's leaf.
+    pub own_leaf: u32,
+}
+
+impl std::fmt::Debug for MediaSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaSecret")
+            .field("epoch", &self.epoch)
+            .field("own_leaf", &self.own_leaf)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where this device stands in its actor's approval tree (§4.2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalStatus {
@@ -760,6 +780,31 @@ impl<S: Storage> E2eeEngine<S> {
                 signature_key: B64(m.signature_key.clone()),
             })
             .collect())
+    }
+
+    /// The media key material of the voice room `channel_id` in the group's current epoch
+    /// (harmony-voice §6.2).
+    ///
+    /// # Errors
+    ///
+    /// If the group is unknown or this device is not in it.
+    pub fn media_secret(&self, gid: &B64, channel_id: &str) -> Result<MediaSecret, E2eeError> {
+        let group = self.active_group(gid)?;
+        let exported = group
+            .export_secret(
+                &self.crypto,
+                crate::labels::EXPORTER_MEDIA,
+                channel_id.as_bytes(),
+                32,
+            )
+            .map_err(E2eeError::mls)?;
+        let mut secret = [0; 32];
+        secret.copy_from_slice(exported.as_slice());
+        Ok(MediaSecret {
+            epoch: group.epoch().as_u64(),
+            secret,
+            own_leaf: group.own_leaf_index().u32(),
+        })
     }
 
     /// The personal group, once known.

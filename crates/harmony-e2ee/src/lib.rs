@@ -43,7 +43,7 @@ pub mod wire;
 pub use b64::B64;
 pub use engine::{
     AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine,
-    EnvelopeDraft, GroupMember, Joined, ReadyContent, ReconcileOutcome, RequestKeyUpdate,
+    EnvelopeDraft, GroupMember, Joined, MediaSecret, ReadyContent, ReconcileOutcome, RequestKeyUpdate,
     Verification,
 };
 pub use error::E2eeError;
@@ -64,6 +64,8 @@ pub const CREDENTIAL_TYPE: u16 = 0xF4A2;
 pub mod labels {
     /// MLS exporter label of the scope history secret (§4.6.1).
     pub const EXPORTER_HISTORY: &str = "harmony-chat.v0 history";
+    /// MLS exporter label of a voice room's SFrame epoch secret (harmony-voice §6.2).
+    pub const EXPORTER_MEDIA: &str = "harmony-voice.v0 sframe";
     /// HKDF info prefix of a channel history key (§4.6.1).
     pub const CHANNEL_KEY: &[u8] = b"harmony-chat.v0 channel";
     /// HKDF info of the reaction tag key (§4.7.4).

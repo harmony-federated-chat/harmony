@@ -16,6 +16,7 @@ mod sdp;
 mod session;
 
 pub use event::VoiceEvent;
+pub use harmony_sframe::{KeyUpdate, MediaMember};
 pub use host::{MediaFactory, MediaMaker};
 pub use media::{LocalOffer, LocalTrack, MediaState, PeerMedia};
 pub use model::{

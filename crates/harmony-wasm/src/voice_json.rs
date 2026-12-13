@@ -284,6 +284,7 @@ mod tests {
             "voiceNegotiationNeeded",
             "voiceMediaState",
             "voiceRestartIce",
+            "voiceMediaCatchUp",
             "voiceLocalCandidate",
             "voiceSubscribe",
             "getCall",

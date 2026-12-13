@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, IceServer, JoinOptions, LocalOffer, LocalTrack, MediaFactory, MediaState, Message,
+    FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack, MediaFactory, MediaState, Message,
     MessageContent, MessageDraft, MessageQuery, ModerationPatch, NewChannel, NewInvite,
     NotificationLevel, NotificationUpdate, PeerMedia, Pending, StaticTokenSource, StatusEmoji,
     StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
@@ -2485,6 +2485,7 @@ async fn notification_settings_sync_across_devices() {
 struct ScriptedMedia {
     log: std::sync::Mutex<Vec<String>>,
     camera: std::sync::atomic::AtomicBool,
+    keys: std::sync::Mutex<Vec<KeyUpdate>>,
 }
 
 impl ScriptedMedia {
@@ -2492,7 +2493,12 @@ impl ScriptedMedia {
         Arc::new(Self {
             log: std::sync::Mutex::default(),
             camera: std::sync::atomic::AtomicBool::new(false),
+            keys: std::sync::Mutex::default(),
         })
+    }
+
+    fn keys(&self) -> Vec<KeyUpdate> {
+        self.keys.lock().unwrap().clone()
     }
 
     fn log(&self) -> Vec<String> {
@@ -2576,6 +2582,10 @@ impl PeerMedia for Media {
     }
 
     fn set_ice_servers(&self, _servers: Vec<IceServer>) {}
+
+    fn set_media_keys(&self, keys: KeyUpdate) {
+        self.0.keys.lock().unwrap().push(keys);
+    }
 
     fn close(&self) {
         self.0.note("close");
@@ -2852,4 +2862,106 @@ async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
         .await;
     assert_eq!(reason, "disconnected");
     assert!(bob.c().voice_own().is_none());
+}
+
+// ---- media encryption (V1f) ---------------------------------------------------------------
+
+/// The newest key update `media` got, once it is at least at `epoch`.
+async fn keys_at(media: &Arc<ScriptedMedia>, epoch: u64) -> KeyUpdate {
+    eventually(&format!("media keys of epoch {epoch}"), || {
+        let found = media.keys().last().is_some_and(|k| k.epoch >= epoch);
+        async move { found }
+    })
+    .await;
+    media.keys().last().unwrap().clone()
+}
+
+/// harmony-voice §6.2, §6.4, C-4 end to end: on joining, each device's media gets the room's
+/// keys of the scope group's epoch, the same for both; a commit to the group (a member joins the
+/// community) brings new keys of the next epoch, and frames of each epoch decrypt on the other
+/// side with the source the host names.
+#[tokio::test]
+async fn voice_media_keys_follow_the_scope_group_epochs() {
+    use harmony_sframe::{Codec, MediaCrypto, TrackSource};
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b, c) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let bob = w.device(&b).await;
+    let carol = w.device(&c).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "lounge").await;
+
+    let alice_media = ScriptedMedia::new();
+    let alice_join = alice
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory_of(alice_media.clone()))
+        .await
+        .unwrap();
+    let bob_media = ScriptedMedia::new();
+    let bob_join = bob
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory_of(bob_media.clone()))
+        .await
+        .unwrap();
+    // Bob's keys come once he is in the scope group; Alice gets the commit that added him.
+    let kb = keys_at(&bob_media, 0).await;
+    let ka = keys_at(&alice_media, kb.epoch).await;
+    assert_eq!(ka.channel_id, room);
+    assert_eq!(ka.connection_id, alice_join.state.connection_id);
+    assert_eq!(kb.connection_id, bob_join.state.connection_id);
+    assert_eq!((&ka.group_id, ka.epoch), (&kb.group_id, kb.epoch));
+    assert_eq!(ka.epoch_secret, kb.epoch_secret);
+    assert_ne!(ka.own_leaf, kb.own_leaf);
+    assert!(ka.own_leaf.is_some());
+    for (fid, session) in [(&alice.fid, &alice.session), (&bob.fid, &bob.session)] {
+        assert!(
+            ka.members
+                .iter()
+                .any(|m| &m.fid == fid && &m.session_id == session),
+            "{fid} in the media group"
+        );
+    }
+
+    let alice_source = TrackSource {
+        connection_id: ka.connection_id.clone(),
+        fid: alice.fid.clone(),
+        session_id: alice.session.clone(),
+    };
+    let mut tx = MediaCrypto::new();
+    let mut rx = MediaCrypto::new();
+    tx.set_keys(&ka, 0);
+    rx.set_keys(&kb, 0);
+    let frame = vec![0xfc, 1, 2, 3, 4, 5];
+    let old = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
+    assert_eq!(
+        rx.receiver.decrypt_frame(Codec::Opus, &old, &alice_source, 0),
+        Ok(frame.clone())
+    );
+
+    // Carol joins the community: a commit to the scope group, new keys for both.
+    join(&alice, &community, &carol).await;
+    let ka2 = keys_at(&alice_media, ka.epoch + 1).await;
+    let kb2 = keys_at(&bob_media, ka.epoch + 1).await;
+    assert_eq!(ka2.epoch, kb2.epoch);
+    assert_eq!(ka2.epoch_secret, kb2.epoch_secret);
+    assert_ne!(ka2.epoch_secret, ka.epoch_secret);
+    assert!(ka2.members.iter().any(|m| m.fid == carol.fid));
+    tx.set_keys(&ka2, 1_000);
+    rx.set_keys(&kb2, 1_000);
+    let new = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
+    for f in [&old, &new] {
+        assert_eq!(
+            rx.receiver.decrypt_frame(Codec::Opus, f, &alice_source, 2_000),
+            Ok(frame.clone())
+        );
+    }
+    // A receiver that saw a frame of a newer epoch asks for the commits; nothing is missing here.
+    bob.c().voice_media_catch_up(&room).await.unwrap();
+    assert_eq!(bob_media.keys().last().unwrap().epoch, kb2.epoch);
+
+    alice.c().voice_leave(&room).await.unwrap();
+    bob.c().voice_leave(&room).await.unwrap();
 }

@@ -83,6 +83,9 @@ impl PeerMedia for FakeMedia {
     fn set_ice_servers(&self, servers: Vec<IceServer>) {
         self.note(format!("set_ice_servers {}", servers.len()));
     }
+    fn set_media_keys(&self, keys: harmony_sframe::KeyUpdate) {
+        self.note(format!("set_media_keys {}", keys.epoch));
+    }
     fn close(&self) {
         self.note("close");
     }

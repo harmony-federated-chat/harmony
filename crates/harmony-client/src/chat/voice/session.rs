@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use harmony_sframe::KeyUpdate;
+
 use super::media::{LocalOffer, MediaState, PeerMedia, SessionIo};
 use super::model::{IceServer, LayerChoice, TrackInfo};
 use super::negotiate::{Negotiator, Refusal};
@@ -35,6 +37,8 @@ pub(crate) struct VoiceSession {
     neg: StdMutex<Negotiator>,
     tracks: StdMutex<Vec<TrackInfo>>,
     closed: AtomicBool,
+    /// The media group and epoch of the keys the media has last been given.
+    keys: StdMutex<Option<(String, u64)>>,
     retry_after: Duration,
     disconnect_grace: Duration,
 }
@@ -57,9 +61,29 @@ impl VoiceSession {
             neg: StdMutex::new(Negotiator::new()),
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
+            keys: StdMutex::default(),
             retry_after: RETRY_AFTER,
             disconnect_grace: DISCONNECT_GRACE,
         })
+    }
+
+    /// Hands the media the room's keys of an epoch, unless it has them already (§6.4).
+    pub(crate) fn set_media_keys(&self, update: KeyUpdate) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let id = (update.group_id.clone(), update.epoch);
+        {
+            let mut last = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.as_ref() == Some(&id) {
+                return;
+            }
+            *last = Some(id);
+        }
+        self.media.set_media_keys(update);
     }
 
     #[cfg(test)]

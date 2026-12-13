@@ -86,9 +86,9 @@ pub use storage::FileStore;
 pub use storage::Persist;
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 pub use voice::{
-    Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, LayerChoice, LocalOffer,
-    LocalTrack, MediaFactory, MediaMaker, MediaState, ModerationPatch, PeerMedia, Speaking,
-    TrackInfo, VoiceEvent, VoiceState, rewrite_msid,
+    Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, KeyUpdate, LayerChoice,
+    LocalOffer, LocalTrack, MediaFactory, MediaMaker, MediaMember, MediaState, ModerationPatch,
+    PeerMedia, Speaking, TrackInfo, VoiceEvent, VoiceState, rewrite_msid,
 };
 
 /// The gateway service name of harmony-voice (spec §8.1).

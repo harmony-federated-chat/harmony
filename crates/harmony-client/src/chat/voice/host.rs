@@ -13,6 +13,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use harmony_sframe::{KeyUpdate, MediaMember};
+
 use super::cache::VoiceCache;
 use super::media::{PeerMedia, SessionIo};
 use super::model::{
@@ -421,8 +423,56 @@ impl<S: ClientStorage> Inner<S> {
             connection_id: info.state.connection_id.clone(),
         });
         self.spawn_ice_refresh(&session, info.expires_at);
+        self.voice_push_keys().await;
         session.start().await;
         Ok(info)
+    }
+
+    /// Hands the media of this host's voice session the room's keys of its media group's
+    /// current epoch (§6.1, §6.2): the voice channel's scope group or the DM's group, whichever
+    /// the cached channel names now (a scope change switches groups, §6.4). Nothing while this
+    /// device is not in the group yet (C-8).
+    pub(crate) async fn voice_push_keys(&self) {
+        let Some(session) = self.voice_session() else {
+            return;
+        };
+        let Some(gid) = self.media_group(&session.channel_id) else {
+            return;
+        };
+        let (secret, members) = {
+            let engine = self.engine.lock().await;
+            let Ok(secret) = engine.media_secret(&gid, &session.channel_id) else {
+                return;
+            };
+            (secret, engine.group_members(&gid).unwrap_or_default())
+        };
+        session.set_media_keys(KeyUpdate {
+            channel_id: session.channel_id.clone(),
+            connection_id: session.connection_id.clone(),
+            group_id: gid.to_b64u(),
+            epoch: secret.epoch,
+            epoch_secret: secret.secret,
+            own_leaf: Some(secret.own_leaf),
+            members: members
+                .into_iter()
+                .filter_map(|m| {
+                    let d = m.device?;
+                    Some(MediaMember {
+                        leaf: m.leaf_index,
+                        fid: d.fid,
+                        session_id: d.session_id,
+                    })
+                })
+                .collect(),
+        });
+    }
+
+    pub(crate) async fn voice_media_catch_up(&self, channel_id: &str) -> ChatResult<()> {
+        if let Some(gid) = self.media_group(channel_id) {
+            self.catch_up(&gid).await?;
+        }
+        self.voice_push_keys().await;
+        Ok(())
     }
 
     /// Leaves the room: `DELETE .../voice`, and closes the media.

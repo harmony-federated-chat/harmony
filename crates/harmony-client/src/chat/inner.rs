@@ -155,6 +155,7 @@ impl<S: ClientStorage> Inner<S> {
     /// New keys arrived: tell the application and retry the messages announced as pending.
     pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
+        self.voice_push_keys().await;
         let resets = self.engine.lock().await.take_approval_resets();
         for fid in resets.unwrap_or_default() {
             self.emit(Event::DevicesReset { fid });
@@ -319,6 +320,15 @@ impl<S: ClientStorage> Inner<S> {
             }
             let _ = crate::rt::timeout(Duration::from_millis(250), changed).await;
         }
+    }
+
+    /// The MLS group the cache names for the channel, without waiting.
+    pub(crate) fn media_group(&self, channel_id: &str) -> Option<B64> {
+        self.cached(channel_id)?
+            .group_id
+            .as_deref()
+            .and_then(B64::decode)
+            .map(B64)
     }
 
     pub(crate) fn set_group(&self, channel_id: &str, group_id: &str) {
@@ -496,6 +506,8 @@ impl<S: ClientStorage> Inner<S> {
                     "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
                         if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
                             self.remember(&c);
+                            // A voice channel's scope may have changed (harmony-voice §6.4).
+                            self.voice_push_keys().await;
                         }
                     }
                     "channel.delete" => {

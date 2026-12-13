@@ -21,6 +21,8 @@
 
 use crate::gateway::transport::{BoxFuture, MaybeSend, MaybeSync};
 
+use harmony_sframe::KeyUpdate;
+
 use super::model::IceServer;
 use crate::chat::ChatResult;
 
@@ -103,6 +105,13 @@ pub trait PeerMedia: MaybeSend + MaybeSync + 'static {
 
     /// New STUN/TURN credentials (§5.3): use them for the next ICE restart.
     fn set_ice_servers(&self, servers: Vec<IceServer>);
+
+    /// The room's SFrame keys of the media group's current epoch (§6.2, §6.4): sent once the
+    /// device is in the group after joining, and after every epoch change while connected. Give
+    /// them to the engine's [`harmony_sframe::MediaCrypto`] (the web client: post them to the
+    /// transform worker). Until the first update the engine sends no media and shows the room
+    /// as connecting (C-8).
+    fn set_media_keys(&self, keys: KeyUpdate);
 
     /// Closes the `PeerConnection` and stops the media.
     fn close(&self);
