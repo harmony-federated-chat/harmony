@@ -417,3 +417,41 @@ fn continuity_defaults_follow_the_spec_and_can_be_tuned() {
     let err = load(None, &[DB, ("HARMONY_CONTINUITY_ATTEMPTS", "0")]).unwrap_err();
     assert!(err.contains("HARMONY_CONTINUITY_ATTEMPTS"), "{err}");
 }
+
+#[test]
+fn voice_media_defaults_and_settings() {
+    let db = DB;
+    let config = load(None, &[db]).unwrap();
+    let media = config.voice_media.expect("on by default");
+    assert_eq!(media.port, 7882);
+    assert!(media.bind.is_unspecified());
+    assert!(media.public_ips.is_empty());
+
+    let config = load(
+        None,
+        &[
+            db,
+            ("HARMONY_VOICE_MEDIA_PORT", "40000"),
+            ("HARMONY_VOICE_MEDIA_BIND", "127.0.0.1"),
+            ("HARMONY_VOICE_PUBLIC_IPS", "203.0.113.7, 2001:db8::7"),
+        ],
+    )
+    .unwrap();
+    let media = config.voice_media.unwrap();
+    assert_eq!(media.port, 40000);
+    assert_eq!(media.bind.to_string(), "127.0.0.1");
+    let ips: Vec<String> = media.public_ips.iter().map(ToString::to_string).collect();
+    assert_eq!(ips, ["203.0.113.7", "2001:db8::7"]);
+
+    // Off with HARMONY_VOICE_MEDIA=false, and with voice itself off.
+    assert!(load(None, &[db, ("HARMONY_VOICE_MEDIA", "false")]).unwrap().voice_media.is_none());
+    assert!(load(None, &[db, ("HARMONY_VOICE", "false")]).unwrap().voice_media.is_none());
+
+    let err = load(
+        None,
+        &[db, ("HARMONY_VOICE_PUBLIC_IPS", "example.org"), ("HARMONY_VOICE_MEDIA_BIND", "x")],
+    )
+    .unwrap_err();
+    assert!(err.contains("HARMONY_VOICE_PUBLIC_IPS"), "{err}");
+    assert!(err.contains("HARMONY_VOICE_MEDIA_BIND"), "{err}");
+}

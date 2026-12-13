@@ -109,6 +109,9 @@ pub struct Config {
     pub federation: FederationConfig,
     /// Migrations (core §12).
     pub migration: MigrationConfig,
+    /// The voice media server (harmony-voice §4, §5.1). `None` when voice or its media are off:
+    /// voice state still works, signalling answers `UNAVAILABLE`.
+    pub voice_media: Option<crate::voice::MediaConfig>,
 }
 
 /// Migration settings (core §12): the limits a server imposes on re-signing (§12.4.2), and `RawR`.
@@ -687,6 +690,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         let chat = self.chat();
         let federation = self.federation();
         let migration = self.migration();
+        let voice_media = self.voice_media(chat.voice);
 
         Config {
             listen,
@@ -707,7 +711,49 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             chat,
             federation,
             migration,
+            voice_media,
         }
+    }
+
+    /// `HARMONY_VOICE_MEDIA` (default true), `HARMONY_VOICE_MEDIA_BIND` (default 0.0.0.0),
+    /// `HARMONY_VOICE_MEDIA_PORT` (UDP and TCP, default 7882) and `HARMONY_VOICE_PUBLIC_IPS`
+    /// (comma-separated addresses to advertise; default the bind address, or the address of
+    /// the default route).
+    fn voice_media(&mut self, voice: bool) -> Option<crate::voice::MediaConfig> {
+        let defaults = crate::voice::MediaConfig::default();
+        let enabled = self.flag("HARMONY_VOICE_MEDIA", None, true);
+        let bind = match self.text("HARMONY_VOICE_MEDIA_BIND", None) {
+            None => defaults.bind,
+            Some(raw) => raw.trim().parse().unwrap_or_else(|_| {
+                self.problems.push(format!(
+                    "HARMONY_VOICE_MEDIA_BIND must be an IP address, got {raw:?}"
+                ));
+                defaults.bind
+            }),
+        };
+        let port = self.number("HARMONY_VOICE_MEDIA_PORT", None, u64::from(defaults.port));
+        let port = u16::try_from(port).unwrap_or_else(|_| {
+            self.problems
+                .push(format!("HARMONY_VOICE_MEDIA_PORT must be a port number, got {port}"));
+            defaults.port
+        });
+        let mut public_ips = Vec::new();
+        if let Some(raw) = self.text("HARMONY_VOICE_PUBLIC_IPS", None) {
+            for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                match part.parse() {
+                    Ok(ip) => public_ips.push(ip),
+                    Err(_) => self.problems.push(format!(
+                        "HARMONY_VOICE_PUBLIC_IPS must list IP addresses, got {part:?}"
+                    )),
+                }
+            }
+        }
+        (voice && enabled).then_some(crate::voice::MediaConfig {
+            bind,
+            port,
+            public_ips,
+            ..defaults
+        })
     }
 
     fn identity(&mut self) -> IdentityConfig {

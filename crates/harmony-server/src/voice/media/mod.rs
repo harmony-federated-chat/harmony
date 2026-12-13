@@ -66,6 +66,7 @@ pub struct MediaSfu {
     sink: Arc<OnceLock<SfuSink>>,
     udp: SocketAddr,
     tcp: SocketAddr,
+    public: Vec<IpAddr>,
 }
 
 impl std::fmt::Debug for MediaSfu {
@@ -85,7 +86,7 @@ impl MediaSfu {
     /// When a port cannot be bound or no address to advertise is found.
     pub async fn start(config: MediaConfig) -> std::io::Result<Arc<Self>> {
         let sockets = net::bind(&config).await?;
-        let (udp, tcp) = (sockets.udp_addr, sockets.tcp_addr);
+        let (udp, tcp, public) = (sockets.udp_addr, sockets.tcp_addr, sockets.public.clone());
         let sink = Arc::new(OnceLock::new());
         let commands = engine::spawn(config, sockets, sink.clone());
         Ok(Arc::new(Self {
@@ -93,6 +94,7 @@ impl MediaSfu {
             sink,
             udp,
             tcp,
+            public,
         }))
     }
 
@@ -106,6 +108,12 @@ impl MediaSfu {
     #[must_use]
     pub const fn tcp_addr(&self) -> SocketAddr {
         self.tcp
+    }
+
+    /// The addresses offered as candidates.
+    #[must_use]
+    pub fn public_ips(&self) -> &[IpAddr] {
+        &self.public
     }
 
     /// Runs `command` in the engine and waits for its reply.

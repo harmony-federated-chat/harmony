@@ -83,10 +83,14 @@ pub fn router(state: AppState) -> Router {
         ));
     }
     extensions.push(chat);
-    // harmony-voice (rooms, voice state, signalling) on top of chat. No media server yet (V1c).
+    // harmony-voice (rooms, voice state, signalling) on top of chat, with the media server the
+    // binary started (none: signalling answers UNAVAILABLE).
     if state.config.chat.voice {
-        let (voice, voice_handle) =
-            crate::voice::extension_with_handle(&handle, crate::voice::VoiceServices::new(&state));
+        let mut services = crate::voice::VoiceServices::new(&state);
+        if let Some(sfu) = state.voice_sfu.clone() {
+            services = services.with_sfu(sfu);
+        }
+        let (voice, voice_handle) = crate::voice::extension_with_handle(&handle, services);
         voice_handle.install(&state.gateway);
         extensions.push(voice);
     }

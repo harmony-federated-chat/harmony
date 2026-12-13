@@ -70,7 +70,26 @@ async fn run() -> Result<(), String> {
         public_url = %config.public_url,
         "harmony-server listening"
     );
-    let state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
+    // The voice media server (harmony-voice §4): one UDP and one TCP port for every room.
+    let voice_sfu = match config.voice_media.clone() {
+        Some(media) => {
+            let sfu = harmony_server::voice::MediaSfu::start(media.clone())
+                .await
+                .map_err(|err| format!("voice media on {}:{}: {err}", media.bind, media.port))?;
+            tracing::info!(
+                udp = %sfu.udp_addr(),
+                tcp = %sfu.tcp_addr(),
+                public = ?sfu.public_ips(),
+                "voice media server listening"
+            );
+            Some(sfu)
+        }
+        None => None,
+    };
+    let mut state = AppState::new(config, pool.clone()).with_identity(Arc::clone(&identity));
+    if let Some(sfu) = voice_sfu {
+        state = state.with_voice_sfu(sfu);
+    }
     identity.spawn_renewal(pool, state.gateway.hub().clone());
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     // Actors that were active before services existed become discoverable for chat (core §7.2).

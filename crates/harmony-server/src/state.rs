@@ -45,6 +45,9 @@ pub struct AppState {
     pub signup_limits: Arc<crate::chat::RateLimiter>,
     /// The extensions that store messages, for migrations (core §12).
     pub migration: Arc<crate::migration::Migration>,
+    /// The voice media server, when one is running (started by the binary from
+    /// [`Config::voice_media`]); without one, voice signalling answers `UNAVAILABLE`.
+    pub voice_sfu: Option<Arc<dyn crate::voice::Sfu>>,
 }
 
 impl AppState {
@@ -116,8 +119,16 @@ impl AppState {
             tokens,
             signup,
             signup_limits: Arc::new(crate::chat::RateLimiter::default()),
+            voice_sfu: None,
             migration,
         }
+    }
+
+    /// Uses `sfu` as the voice media server.
+    #[must_use]
+    pub fn with_voice_sfu(mut self, sfu: Arc<dyn crate::voice::Sfu>) -> Self {
+        self.voice_sfu = Some(sfu);
+        self
     }
 
     /// Replaces who makes signup tokens, for example with a fake in tests.

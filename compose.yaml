@@ -15,7 +15,12 @@ services:
     restart: unless-stopped
     ports:
       - "${HARMONY_PORT:-8080}:8080"
+      # Voice media: the same number inside and outside, because clients are told the port.
+      - "${HARMONY_VOICE_MEDIA_PORT:-7882}:${HARMONY_VOICE_MEDIA_PORT:-7882}/udp"
+      - "${HARMONY_VOICE_MEDIA_PORT:-7882}:${HARMONY_VOICE_MEDIA_PORT:-7882}/tcp"
     environment:
+      HARMONY_VOICE_MEDIA_PORT: ${HARMONY_VOICE_MEDIA_PORT:-7882}
+      HARMONY_VOICE_PUBLIC_IPS: ${HARMONY_VOICE_PUBLIC_IPS:-127.0.0.1}
       HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/harmony
       HARMONY_DOMAIN: ${HARMONY_DOMAIN:-localhost}
       HARMONY_PUBLIC_URL: ${HARMONY_PUBLIC_URL:-http://localhost:${HARMONY_PORT:-8080}}
