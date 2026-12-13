@@ -151,13 +151,12 @@ impl Codec {
 /// and is dropped by both sides.
 #[must_use]
 pub fn clear_prefix_len(codec: Codec, frame: &[u8]) -> usize {
-    let n = match codec {
+    match codec {
         Codec::Opus => 1,
         // Bit 0 of the frame tag is the inverse keyframe flag (RFC 6386 §9.1).
         Codec::Vp8 => match frame.first() {
             Some(tag) if tag & 1 == 0 => 10,
             _ => 3,
         },
-    };
-    n
+    }
 }
