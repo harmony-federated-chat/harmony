@@ -3,8 +3,8 @@
 
 //! A browser finishing an account move on another server calls the old server across origins: the
 //! key trial (`GET` and `POST /session/auth`) and `POST /redirect/confirm`, with a bearer token and
-//! no cookies. Exactly those routes answer the preflight and carry the CORS header; no other
-//! route does.
+//! no cookies. Every protocol route answers the preflight and carries the CORS header (a web app calls other
+//! servers directly; token-authenticated, no cookies).
 
 mod common;
 
@@ -77,17 +77,38 @@ async fn their_answers_carry_the_origin_header() {
 }
 
 #[tokio::test]
-async fn other_routes_stay_closed_to_other_origins() {
-    let response = common::with_config(&[])
-        .oneshot(preflight("/.p2/core/v1/export", "POST"))
-        .await
-        .unwrap();
-    assert!(
-        response
-            .headers()
-            .get("access-control-allow-origin")
-            .is_none()
-    );
+async fn every_protocol_route_answers_the_preflight_for_other_servers() {
+    // A web app on one server calls the others directly: DMs, profiles, read states, push.
+    for (path, method) in [
+        ("/.p2/core/v1/export", "POST"),
+        ("/.p2/core/v1/dms", "GET"),
+        ("/.p2/core/v1/me/read-states", "GET"),
+        ("/.p2/core/v1/actors/a@b.example/profile", "GET"),
+        ("/.p2/core/v1/push/subscriptions/x", "DELETE"),
+        ("/.p2/core/v1/profile", "PUT"),
+        ("/.p2/core/v1/profile", "PATCH"),
+        ("/.well-known/p2", "GET"),
+    ] {
+        let response = common::with_config(&[])
+            .oneshot(preflight(path, method))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+        let h = response.headers();
+        assert_eq!(h["access-control-allow-origin"], "*", "{path}");
+        assert!(
+            h["access-control-allow-methods"]
+                .to_str()
+                .unwrap()
+                .contains(method),
+            "{path}"
+        );
+        assert!(h.get("access-control-allow-credentials").is_none());
+    }
+}
+
+#[tokio::test]
+async fn operational_routes_stay_closed_to_other_origins() {
     let response = common::with_config(&[])
         .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
         .await

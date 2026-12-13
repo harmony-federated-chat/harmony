@@ -57,31 +57,33 @@ pub fn apply(router: Router, config: &Config) -> Router {
                 .layer(RequestDecompressionLayer::new())
                 .layer(RequestBodyLimitLayer::new(hard_limit)),
         )
-        .layer(middleware::from_fn(browser_move_cors))
+        .layer(middleware::from_fn(browser_cors))
 }
 
-/// The routes a web client calls on another server to finish an account move (core §6.8, §12.2.1):
-/// the key trial and the confirmation of a redirect.
-const BROWSER_MOVE_PATHS: [&str; 2] =
-    ["/.p2/core/v1/session/auth", "/.p2/core/v1/redirect/confirm"];
-
-/// CORS for exactly [`BROWSER_MOVE_PATHS`], so that a browser on the new account's origin can
-/// finish a move on the old server. They take a bearer token in a header, never a cookie, so any
-/// origin may call them and credentials stay off. No other route is opened.
-async fn browser_move_cors(request: Request, next: Next) -> Response {
-    if !BROWSER_MOVE_PATHS.contains(&request.uri().path()) {
+/// CORS for every protocol route (`/.p2/` and `/.well-known/`), so that a web app served from one
+/// server can call the others directly (DMs, profiles, read states, push, account moves). The
+/// routes take a bearer token in a header, never a cookie, so any origin may call them and
+/// credentials stay off. The spec has no allowed-origins policy. Operational and static routes
+/// are not opened.
+async fn browser_cors(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if !(path.starts_with("/.p2/") || path.starts_with("/.well-known/")) {
         return next.run(request).await;
     }
     let mut response = if request.method() == axum::http::Method::OPTIONS {
+        let requested = request
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .cloned();
         let mut preflight = StatusCode::NO_CONTENT.into_response();
         let h = preflight.headers_mut();
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, OPTIONS"),
+            HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, content-type"),
+            requested.unwrap_or(HeaderValue::from_static("authorization, content-type")),
         );
         h.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -91,8 +93,13 @@ async fn browser_move_cors(request: Request, next: Next) -> Response {
     } else {
         next.run(request).await
     };
-    response.headers_mut().insert(
+    let h = response.headers_mut();
+    h.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("*"),
     );
     response
