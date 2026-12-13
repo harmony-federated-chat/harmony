@@ -6,7 +6,7 @@
 //! objects the client passes through unchanged.
 
 use harmony_client::chat::{
-    Event, Member, Message, MessageBody, MessageContent, Pending, Role, Webhook,
+    Event, Member, Message, MessageBody, MessageContent, Pending, Role, SubscriptionKeys, Webhook,
 };
 use harmony_e2ee::{ApprovalStatus, Verification};
 use serde_json::{Value, json};
@@ -272,6 +272,29 @@ pub fn chat_event_json(event: &Event) -> Value {
         }
         other => json!({"type": "other", "name": variant_name(other)}),
     }
+}
+
+/// The keys of a browser `PushSubscription` (`p256dh` and `auth`, base64url as `toJSON()` gives
+/// them) for registering it; the private key stays in the browser.
+pub fn push_keys(p256dh: &str, auth: &str) -> Result<SubscriptionKeys, String> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let decode = |name: &str, value: &str| {
+        B64.decode(value.trim_end_matches('='))
+            .map_err(|_| format!("{name}: not base64url"))
+    };
+    let public = decode("p256dh", p256dh)?;
+    let auth = decode("auth", auth)?;
+    if public.len() != 65 {
+        return Err("p256dh: not a 65-byte P-256 key".into());
+    }
+    if auth.len() != 16 {
+        return Err("auth: not 16 bytes".into());
+    }
+    Ok(SubscriptionKeys {
+        secret: Vec::new(),
+        public,
+        auth,
+    })
 }
 
 #[cfg(test)]
@@ -540,5 +563,25 @@ mod tests {
                 "message": {"text": "hi", "sent_at": 6, "signature_checked": true},
             }})
         );
+    }
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+
+    #[test]
+    fn push_keys_decode_a_browser_subscription() {
+        let keys = harmony_client::chat::generate_push_keys();
+        let got = push_keys(&B64.encode(&keys.public), &B64.encode(&keys.auth)).unwrap();
+        assert_eq!(got.public, keys.public);
+        assert_eq!(got.auth, keys.auth);
+    }
+
+    #[test]
+    fn push_keys_refuse_damaged_input() {
+        let keys = harmony_client::chat::generate_push_keys();
+        let (p, a) = (B64.encode(&keys.public), B64.encode(&keys.auth));
+        assert!(push_keys("!!", &a).is_err());
+        assert!(push_keys(&p, "!!").is_err());
+        assert!(push_keys(&B64.encode([1u8; 10]), &a).is_err());
+        assert!(push_keys(&p, &B64.encode([1u8; 3])).is_err());
     }
 }

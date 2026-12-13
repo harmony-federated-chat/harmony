@@ -43,7 +43,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::chat_json::{approval_name, chat_event_json, message_json};
+use crate::chat_json::{approval_name, chat_event_json, message_json, push_keys};
 use crate::localstore::{EngineStore, Flusher, engine_record};
 use crate::prf::{self, named_error};
 use crate::web::{Session, WebKeyStore, js_error, to_js};
@@ -211,6 +211,14 @@ export interface NotificationSetting {
   channel_id: string | null;
   level: "all" | "mentions" | "none" | null;
   muted_until: number | null;
+}
+
+/** A push subscription of this account at a host. */
+export interface PushSubscription {
+  id: string;
+  session_id: string;
+  endpoint: string;
+  created_at: number;
 }
 
 export interface NotificationSettings {
@@ -1403,6 +1411,40 @@ chat_methods! {
         -> "Promise<NotificationSetting>" = |c| {
         let update = notification_update(&value_arg(&update)?)?;
         json(&c.set_channel_notifications(&channel, &update).await.map_err(chat_error)?)
+    };
+
+    /// The VAPID public key (65 bytes, the browser's `applicationServerKey`) of the home server,
+    /// or of the host that serves community or channel `host_id`.
+    "vapidKey" fn vapid_key(host_id: Option<String>) -> "Promise<Uint8Array>" = |c| {
+        let key = match host_id {
+            Some(id) => c.vapid_key_on(&id).await,
+            None => c.vapid_key().await,
+        };
+        Ok(bytes_js(&key.map_err(chat_error)?))
+    };
+
+    /// Registers this device's browser push subscription (`endpoint`, and `p256dh` and `auth`
+    /// in base64url as `PushSubscription.toJSON()` has them) at the home server, or at the host
+    /// that serves community or channel `host_id`.
+    "registerPushSubscription" fn register_push_subscription(
+        endpoint: String, p256dh: String, auth: String, host_id: Option<String>
+    ) -> "Promise<PushSubscription>" = |c| {
+        let keys = push_keys(&p256dh, &auth).map_err(|e| js_error(&e))?;
+        let sub = match host_id {
+            Some(id) => c.register_push_subscription_on(&id, &endpoint, &keys).await,
+            None => c.register_push_subscription(&endpoint, &keys).await,
+        };
+        json(&sub.map_err(chat_error)?)
+    };
+
+    /// The push subscriptions of the account's devices at the home server.
+    "pushSubscriptions" fn push_subscriptions() -> "Promise<PushSubscription[]>" =
+        |c| json(&c.push_subscriptions().await.map_err(chat_error)?);
+
+    /// Deletes a push subscription of the account at the home server.
+    "deletePushSubscription" fn delete_push_subscription(id: String) -> "Promise<void>" = |c| {
+        c.delete_push_subscription(&id).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
     };
 
     /// Where the others stopped reading `channel` (up to `max` entries).
