@@ -4,13 +4,18 @@
 # All targets run inside the dev container. Override with PODMAN=docker etc.
 PODMAN ?= $(shell command -v podman >/dev/null 2>&1 && echo podman || echo distrobox-host-exec podman)
 IMAGE  := localhost/harmony-dev
-# Separate target caches let parallel worktrees build without blocking each other.
-CARGO_TARGET_VOL ?= harmony-cargo-target
+# Separate target caches let parallel worktrees build without blocking each other: in a git worktree
+# the default is harmony-target-<branch>, in the main checkout the shared harmony-cargo-target. Override
+# with CARGO_TARGET_VOL=... `make prune-caches` (run first by `make check`) removes unused caches of
+# branches that no worktree has, and unused ones over CACHE_MAX_GB (default 50).
 # In a git worktree, .git points into the main repo's git dir. Mounting that dir at the same path
 # lets tools in the container (reuse) see the repository and its .gitignore. SELinux labelling is
 # disabled for those runs so the shared git dir is never relabelled.
 GIT_COMMON := $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-GIT_MOUNT  := $(if $(filter-out $(CURDIR)/.git,$(GIT_COMMON)),--security-opt label=disable -v "$(GIT_COMMON)":"$(GIT_COMMON)":ro)
+IN_WORKTREE := $(filter-out $(CURDIR)/.git,$(GIT_COMMON))
+GIT_MOUNT  := $(if $(IN_WORKTREE),--security-opt label=disable -v "$(GIT_COMMON)":"$(GIT_COMMON)":ro)
+BRANCH_VOL := $(shell git branch --show-current 2>/dev/null | tr / -)
+CARGO_TARGET_VOL ?= $(if $(and $(IN_WORKTREE),$(BRANCH_VOL)),harmony-target-$(BRANCH_VOL),harmony-cargo-target)
 
 RUN_NET = $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
@@ -21,7 +26,7 @@ RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:z $(GIT_MOUNT) \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target -w /src $(IMAGE)
 
-.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke
+.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke prune-caches
 
 dev-image:
 	$(PODMAN) build -t $(IMAGE) -f containers/dev.Containerfile containers
@@ -120,4 +125,7 @@ interop:
 check-windows:
 	$(RUN) cargo check -p harmony-client --target x86_64-pc-windows-gnu
 
-check: lint test test-db build check-windows
+prune-caches:
+	PODMAN="$(PODMAN)" scripts/prune-target-caches.sh
+
+check: prune-caches lint test test-db build check-windows
