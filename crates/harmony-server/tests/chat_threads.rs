@@ -605,7 +605,7 @@ async fn new_communities_allow_threads_and_dms_have_none() {
         .iter()
         .find(|r| r["id"] == view["community"]["id"])
         .unwrap();
-    assert_eq!(everyone["permissions"], "201344063");
+    assert_eq!(everyone["permissions"], "203179071");
 
     // A thread cannot start in a DM.
     let (s, dm) = w
