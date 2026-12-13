@@ -276,6 +276,10 @@ pub fn chat_event_json(event: &Event) -> Value {
 
 /// The keys of a browser `PushSubscription` (`p256dh` and `auth`, base64url as `toJSON()` gives
 /// them) for registering it; the private key stays in the browser.
+///
+/// # Errors
+///
+/// A message for a key that is not base64url or has the wrong length.
 pub fn push_keys(p256dh: &str, auth: &str) -> Result<SubscriptionKeys, String> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     let decode = |name: &str, value: &str| {
