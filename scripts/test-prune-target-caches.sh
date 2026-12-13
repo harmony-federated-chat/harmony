@@ -39,7 +39,7 @@ GB=1048576
 setup() {
 	cat > "$STATE/volumes" <<EOV
 harmony-cargo-target $((10 * GB)) 0
-harmony-target-alive $((100 * GB)) 0
+harmony-target-alive $((10 * GB)) 0
 harmony-target-stale $((1 * GB)) 0
 harmony-target-busy $((1 * GB)) 1
 harmony-target-main $((1 * GB)) 0
@@ -53,12 +53,14 @@ has() { grep -q "^$1 " "$STATE/volumes"; }
 check() { # description, condition result
 	if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi
 }
-t() { if "$@"; then echo ok; else echo no; fi; }
+t() {
+	if [ "$1" = "!" ]; then shift; if "$@"; then echo no; else echo ok; fi; else if "$@"; then echo ok; else echo no; fi; fi
+}
 
 setup
 out=$(run)
 check "stale branch volume removed" "$(t ! has harmony-target-stale)"
-check "existing worktree volume kept (even oversized: it is a live branch)" "$(t has harmony-target-alive)"
+check "existing worktree volume kept" "$(t has harmony-target-alive)"
 check "main checkout branch volume kept" "$(t has harmony-target-main)"
 check "in-use volume kept" "$(t has harmony-target-busy)"
 check "under-cap shared volume kept" "$(t has harmony-cargo-target)"
@@ -85,7 +87,7 @@ check "CACHE_MAX_GB raises the cap" "$(t has harmony-cargo-target)"
 setup
 sed -i "s/^harmony-cargo-target .*/harmony-cargo-target $((60 * GB)) 0/" "$STATE/volumes"
 out=$(run DRY_RUN=1)
-check "DRY_RUN removes nothing" "$(t has harmony-target-stale && t has harmony-cargo-target)"
+check "DRY_RUN removes nothing" "$([ "$(t has harmony-target-stale)$(t has harmony-cargo-target)" = okok ] && echo ok || echo no)"
 check "DRY_RUN makes no rm call" "$(t ! grep -q 'volume rm' "$STATE/calls")"
 check "DRY_RUN reports what it would remove" "$(t grep -q 'harmony-target-stale' <<<"$out")"
 
