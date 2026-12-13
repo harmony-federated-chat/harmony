@@ -428,3 +428,41 @@ async fn subscribe_sends_the_layer_choices_and_close_closes_the_media_once() {
     s.start().await;
     assert_eq!(media.log(), ["close"], "a closed session does nothing");
 }
+
+#[tokio::test]
+async fn a_brief_disconnect_that_recovers_does_not_restart_ice() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
+    media.set_state(MediaState::Disconnected);
+    s.ice_state_changed(MediaState::Disconnected).await;
+    assert_eq!(
+        io.sent("rtc.offer").len(),
+        1,
+        "no restart while it may recover"
+    );
+    media.set_state(MediaState::Connected);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 1, "it recovered: no restart");
+}
+
+#[tokio::test]
+async fn a_disconnect_that_lasts_restarts_ice_after_the_grace() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
+    media.set_state(MediaState::Disconnected);
+    s.ice_state_changed(MediaState::Disconnected).await;
+    assert_eq!(io.sent("rtc.offer").len(), 1);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+    assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
+}

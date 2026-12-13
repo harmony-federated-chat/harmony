@@ -20,6 +20,9 @@ use super::{VoiceEvent, sdp};
 /// How long to wait for the host's own offer after it refused ours as busy, before offering
 /// again anyway.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
+/// How long a `disconnected` path may recover by itself before ICE is restarted (§4.7: the host
+/// waits 30 s, browsers often recover a brief loss on their own).
+const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 
 /// One voice connection's negotiation with the host's SFU.
 pub(crate) struct VoiceSession {
@@ -33,6 +36,7 @@ pub(crate) struct VoiceSession {
     tracks: StdMutex<Vec<TrackInfo>>,
     closed: AtomicBool,
     retry_after: Duration,
+    disconnect_grace: Duration,
 }
 
 impl VoiceSession {
@@ -54,6 +58,7 @@ impl VoiceSession {
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
             retry_after: RETRY_AFTER,
+            disconnect_grace: DISCONNECT_GRACE,
         })
     }
 
@@ -61,6 +66,7 @@ impl VoiceSession {
     pub(crate) fn with_retry_after(self: Arc<Self>, d: Duration) -> Arc<Self> {
         let mut this = Arc::try_unwrap(self).unwrap_or_else(|_| unreachable!());
         this.retry_after = d;
+        this.disconnect_grace = d;
         Arc::new(this)
     }
 
@@ -92,10 +98,26 @@ impl VoiceSession {
         self.pump().await;
     }
 
-    /// The `PeerConnection`'s state changed: a lost or failed path restarts ICE.
+    /// The `PeerConnection`'s state changed: a failed path restarts ICE at once; a disconnected
+    /// one only if it has not recovered by itself after [`DISCONNECT_GRACE`].
     pub(crate) async fn ice_state_changed(self: &Arc<Self>, state: MediaState) {
-        if matches!(state, MediaState::Disconnected | MediaState::Failed) {
-            self.restart_ice().await;
+        match state {
+            MediaState::Failed => self.restart_ice().await,
+            MediaState::Disconnected => {
+                let this = Arc::clone(self);
+                crate::rt::spawn(async move {
+                    crate::rt::sleep(this.disconnect_grace).await;
+                    if !this.closed()
+                        && matches!(
+                            this.media.state(),
+                            MediaState::Disconnected | MediaState::Failed
+                        )
+                    {
+                        this.restart_ice().await;
+                    }
+                });
+            }
+            _ => {}
         }
     }
 
