@@ -612,3 +612,115 @@ async fn s59_ice_over_tcp_only() {
     stream(&w, &mut [&mut a, &mut b], 0, 1000, false).await;
     assert!(b.c.received_on(&audio).len() > 10, "audio over TCP");
 }
+
+/// ICE restart (harmony-voice §5, V1c): a client offer that restarts ICE is answered, the
+/// connection comes back and media keeps flowing to the other participant.
+#[tokio::test]
+async fn an_ice_restart_keeps_the_media_flowing() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    let audio = wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "audio").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 500, false).await;
+    let before = b.c.received_on(&audio).len();
+    assert!(before > 5, "audio before the restart");
+
+    let (sdp, seq) = a.c.renegotiate();
+    command(
+        &w,
+        &owner,
+        "rtc.offer",
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": seq }),
+    )
+    .await
+    .expect("the restart offer is accepted");
+    let answer = answer_for(&w, &a, seq).expect("the restart is answered");
+    a.c.accept_answer(&answer).await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1500, false).await;
+    assert!(
+        b.c.received_on(&audio).len() > before + 20,
+        "no audio after the ICE restart"
+    );
+}
+
+/// CPU time (user + system) of this process in seconds, from `/proc/self/stat`.
+fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after = stat.rsplit(')').next().unwrap_or_default();
+    let f: Vec<&str> = after.split_whitespace().collect();
+    // Fields 14 and 15 of the line are utime and stime (in clock ticks, 100 per second).
+    let tick = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (tick(11) + tick(12)) / 100.0
+}
+
+/// Load check (harmony-voice §10, V1c): a full room of 25 and two more rooms of 8, every
+/// participant sending audio, one sending camera; all receive. Records CPU and first-packet
+/// latency (printed), with no limit beyond "everyone receives". Run on demand:
+/// `cargo test -p harmony-server --test voice_media load_ -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "load check, run on demand"]
+async fn load_a_full_room_and_two_more_rooms_all_receive() {
+    let w = media_world!();
+    let owner = w.user();
+    let big_members: Vec<User> = (0..24).map(|_| w.user()).collect();
+    let refs: Vec<&User> = big_members.iter().collect();
+    let big = lounge(&w, &owner, &refs).await;
+    let mut rooms: Vec<(String, Vec<Peer>)> = Vec::new();
+    let mut big_peers = vec![join(&w, &owner, &big, Transport::Udp, &["q", "h", "f"]).await];
+    for u in &big_members {
+        big_peers.push(join(&w, u, &big, Transport::Udp, &[]).await);
+    }
+    rooms.push((big, big_peers));
+    for _ in 0..2 {
+        let o = w.user();
+        let ms: Vec<User> = (0..7).map(|_| w.user()).collect();
+        let rs: Vec<&User> = ms.iter().collect();
+        let cid = lounge(&w, &o, &rs).await;
+        let mut peers = vec![join(&w, &o, &cid, Transport::Udp, &[]).await];
+        for u in &ms {
+            peers.push(join(&w, u, &cid, Transport::Udp, &[]).await);
+        }
+        rooms.push((cid, peers));
+    }
+    let total: usize = rooms.iter().map(|(_, p)| p.len()).sum();
+    let (cpu0, wall0) = (cpu_seconds(), Instant::now());
+    {
+        let mut all: Vec<&mut Peer> = rooms.iter_mut().flat_map(|(_, p)| p.iter_mut()).collect();
+        let t = Instant::now();
+        while !all.iter().all(|p| p.c.connected) {
+            assert!(t.elapsed() < Duration::from_secs(60), "not all connected");
+            step(&w, &mut all, 20 * total as u64).await;
+        }
+        eprintln!("load: {total} participants connected in {:?}", t.elapsed());
+        // Everybody sends audio for 3 s; the first participant of the big room also video.
+        let t = Instant::now();
+        let mut first_at: Option<Duration> = None;
+        while t.elapsed() < Duration::from_secs(3) {
+            for p in all.iter_mut() {
+                p.c.send_audio(-30);
+            }
+            all[0].c.send_video(&[]);
+            step(&w, &mut all, 20 * total as u64).await;
+            if first_at.is_none() && all[1].c.received.iter().any(|r| r.is_audio()) {
+                first_at = Some(t.elapsed());
+            }
+        }
+        eprintln!("load: first audio at the second participant after {first_at:?}");
+    }
+    let wall = wall0.elapsed().as_secs_f64();
+    let cpu = cpu_seconds() - cpu0;
+    eprintln!(
+        "load: {total} participants, wall {wall:.1} s, process CPU {cpu:.1} s (includes the {total} clients)"
+    );
+    // Every participant receives audio of every other participant of the room.
+    for (_, peers) in &rooms {
+        for p in peers {
+            let heard = p.c.received.iter().filter(|r| r.is_audio()).count();
+            assert!(heard > 0, "{} received no audio", p.conn);
+        }
+    }
+}

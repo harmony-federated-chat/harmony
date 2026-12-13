@@ -91,3 +91,32 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Chat §2.11 profile pages and personas (v0.2) | Implemented (server, SDK, desktop); persona hides the root profile, not the FID (core §8.1) | `tests/chat_profiles.rs`, `tests/chat_personas.rs`, `chat_federation_e2e` |
 | Chat §2.12–2.15 audit log, slow mode, timeouts, auto-moderation (v0.2) | Implemented (server, SDK, desktop); content rules are client-enforced; new-member rule counts community time only for foreign actors | `tests/chat_moderation.rs`, `chat_e2e`, `chat_federation_e2e`, desktop `real::tests` |
 | Chat §3.3.1 DM message requests, §4.3.8 DM request key (v0.2) | Implemented (server, e2ee, SDK, desktop); `friends` value of `dm_from` reserved, not implemented | `tests/chat_dm_requests.rs`, e2ee `tests/dm_request.rs`, `chat_e2e`, `chat_federation_e2e` |
+
+## Harmony voice (harmony-voice, spec branch `v1a`): §11.1 coverage matrix
+
+Every case id of §11.1 and the test that covers it (filled in by V1l, 2026-12-14). Test names start with the case id
+(`sNN_...`, `cN_...`); the files are in `crates/harmony-server/tests/` unless a path is given. Server cases need
+`HARMONY_TEST_DATABASE_URL` (`make test-db-only T="-p harmony-server --test voice"`).
+
+| Case | Covered by |
+|---|---|
+| S-1 .. S-21 | `voice.rs`: `s1_` .. `s21_` (one test per id; S-1 also `chat_communities.rs`). S-16 and S-18 run with short test timers (5 s, grace) |
+| S-30 .. S-39 | `voice_calls.rs`: `s30_` .. `s39_` (S-37 with a fake push service; S-33, S-38 with short timers) |
+| S-50 .. S-59 | `voice_media.rs`: `s50_` .. `s59_`, real SFU (str0m) with str0m clients on loopback; S-59 is ICE-TCP only |
+| S-60 | `voice.rs`: `s60_ice_servers_carry_turn_credentials_when_configured` (HMAC and expiry), `..._are_rate_limited_per_session`, `s60_without_turn_the_list_is_empty`; `scripts/turn-smoke.sh` (coturn accepts them) |
+| S-61 | `scripts/turn-smoke.sh` (coturn `denied-peer-ip`, 403 Forbidden IP); no in-process test, the rule is coturn configuration |
+| C-1, C-2, C-3 | `crates/harmony-sframe/tests/conformance.rs`: `c1_`, `c2_`, `c3_` (two tests) |
+| C-4 | `crates/harmony-sframe/tests/conformance.rs`: `c4_` (two tests); end to end `crates/harmony-client/tests/chat_e2e.rs` `voice_media_keys_follow_the_scope_group_epochs` |
+| C-5, C-6 | `conformance.rs`: `c5_`, `c6_` |
+| C-7 | `crates/harmony-e2ee/tests/sim.rs`: `c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal` |
+| C-8 | engine side (no keys: nothing sent, nothing decrypted) in `c6_` and `conformance.rs`; the "connecting" state shown by the clients is not tested separately (web and desktop e2e only check "Voice connected") |
+
+Beyond §11.1, V1l added (see the V1l task): `voice_media.rs` `an_ice_restart_keeps_the_media_flowing` and the on-demand
+`load_a_full_room_and_two_more_rooms_all_receive` (25 + 2x8 in three rooms: 41 participants connected in 1.4 s, whole run 2.4 s CPU
+including the 41 clients); the desktop's `real::fedstack` voice phase (`scripts/desktop-fed-smoke.sh` in harmony-desktop): bob of
+server B in alice's voice channel on A, camera and screen both ways, and a DM call across the servers with ringing; the continuity
+rule (restricted profile ends voice) in `voice.rs` `entering_the_restricted_continuity_profile_ends_the_connection`.
+Not covered end to end: killing the gateway mid-call (resume and rejoin are unit tests in `harmony-client` `session_tests.rs` and the
+server-side S-18), PeerConnection reuse on move (client rejoins with the same media factory, `host.rs`; S-15 on the server), the
+screen-share limits of §10 (1080p, 60 fps, 6 Mbit/s are encoder settings of the clients, unit-tested there, not checked against
+a real capture), TURN-only through the stack (needs a coturn in the fed stack; `make test-turn` in harmony-desktop does it in process).
