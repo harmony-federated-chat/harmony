@@ -460,10 +460,8 @@ impl<S: ClientStorage> ChatClient<S> {
             let _ = self.registry.host(&space.host).await;
         }
         for host in self.registry.all().into_iter().filter(|h| !h.home) {
-            let other: Result<Paged<Community>, _> = host
-                .api
-                .typed(Method::GET, "/communities", &[], None)
-                .await;
+            let other: Result<Paged<Community>, _> =
+                host.api.typed(Method::GET, "/communities", &[], None).await;
             if let Ok(page) = other {
                 for c in page.items {
                     if !all.iter().any(|known| known.id == c.id) {

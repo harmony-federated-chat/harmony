@@ -1836,3 +1836,96 @@ async fn a_member_of_another_server_receives_a_webhook_message() {
     alice_c.close();
     bob_c.close();
 }
+
+/// A TCP forwarder in front of `target` that can be switched off: then it drops every
+/// connection, open ones included, like a server that went away.
+async fn switchable_proxy(target: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let target = target.trim_start_matches("http://").to_owned();
+    let (down, watch) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            let mut watch = watch.clone();
+            if *watch.borrow() {
+                continue;
+            }
+            let target = target.clone();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = watch.wait_for(|d| *d) => {}
+                }
+            });
+        }
+    });
+    (url, down)
+}
+
+#[tokio::test]
+async fn a_host_that_went_away_does_not_break_the_account_wide_lists() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    for (node, actor) in [(&a, &alice), (&b, &bob)] {
+        directory.add(node, actor);
+    }
+    // Alice reaches b.test through a proxy that she can lose; Bob goes direct.
+    let (proxy_url, down) = switchable_proxy(&urls["b.test"]).await;
+    let mut alice_urls = urls.clone();
+    alice_urls.insert("b.test".to_owned(), proxy_url);
+    let (alice_c, _alice_ev) = start("a.test", &alice, &alice_urls, &directory).await;
+    let (bob_c, _bob_ev) = start("b.test", &bob, &urls, &directory).await;
+
+    // Bob's DM lives on b.test; Alice learns of it and connects to b.test.
+    let dm = bob_c.create_dm(&["alice@a.test"], None).await.unwrap();
+    bob_c
+        .post_inbox("alice@a.test", "b.test", &dm.id)
+        .await
+        .unwrap();
+    expect_dm(&alice_c, &dm.id).await;
+    assert!(
+        alice_c
+            .list_dms(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|d| d.id == dm.id)
+    );
+
+    // b.test goes away: everything of Alice's home server still lists.
+    down.send(true).unwrap();
+    assert!(
+        alice_c
+            .list_dms(None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| d.id != dm.id)
+    );
+    alice_c.all_dms().await.unwrap();
+    alice_c.list_communities().await.unwrap();
+    alice_c.list_read_states().await.unwrap();
+    alice_c.notification_settings().await.unwrap();
+    alice_c.push_subscriptions().await.unwrap();
+    alice_c.close();
+    bob_c.close();
+}
