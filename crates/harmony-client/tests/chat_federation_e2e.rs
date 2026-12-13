@@ -1929,3 +1929,43 @@ async fn a_host_that_went_away_does_not_break_the_account_wide_lists() {
     alice_c.close();
     bob_c.close();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_listed_from_another_server_opens_there() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        directory,
+        urls,
+        actors: (alice, _),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Over there").await.unwrap();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    alice_c.close();
+
+    // A fresh start (a reload of the web app) knows nothing of where the community lives
+    // until the list says so; opening it must then ask b.test, not the home server.
+    let (fresh, _ev) = start("a.test", &alice, &urls, &directory).await;
+    // Something else (here an invite preview; in the app a DM there) connects b.test.
+    fresh
+        .preview_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    let listed = fresh.list_communities().await.unwrap();
+    assert!(listed.iter().any(|c| c.id == view.community.id));
+    let opened = fresh.get_community(&view.community.id).await.unwrap();
+    assert_eq!(opened.community.id, view.community.id);
+    fresh.close();
+    bob_c.close();
+}

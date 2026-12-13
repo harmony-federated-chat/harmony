@@ -468,6 +468,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 host.api.typed(Method::GET, "/communities", &[], None).await;
             if let Ok(page) = other {
                 for c in page.items {
+                    // Later calls on the community (open, edit, leave) go to this host.
+                    host.route(&c.id);
                     if !all.iter().any(|known| known.id == c.id) {
                         all.push(c);
                     }
