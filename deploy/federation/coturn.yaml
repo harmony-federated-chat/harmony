@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# A coturn for the federation test stack (FED_EXTRA_COMPOSE=deploy/federation/coturn.yaml), shared
+# by both servers: set FED_TURN_URLS=turn:127.0.0.1:$FED_TURN_PORT?transport=udp,turn:127.0.0.1:$FED_TURN_PORT?transport=tcp
+# and FED_TURN_SECRET to the same value here. It runs on the host network so that the relayed
+# addresses are on this machine, where the SFUs advertise 127.0.0.1; it may relay to loopback.
+services:
+  coturn:
+    image: ${COTURN_IMAGE:-docker.io/coturn/coturn:latest}
+    network_mode: host
+    entrypoint: ["turnserver"]
+    command:
+      - --use-auth-secret
+      - --static-auth-secret=${FED_TURN_SECRET:?}
+      - --realm=harmony.test
+      - --listening-port=${FED_TURN_PORT:-3478}
+      - --listening-ip=127.0.0.1
+      - --relay-ip=127.0.0.1
+      - --min-port=${FED_TURN_MIN_PORT:-20100}
+      - --max-port=${FED_TURN_MAX_PORT:-20140}
+      - --fingerprint
+      - --no-multicast-peers
+      - --no-tls
+      - --no-dtls
+      - --allowed-peer-ip=127.0.0.1

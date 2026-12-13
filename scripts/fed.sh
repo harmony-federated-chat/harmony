@@ -20,7 +20,8 @@
 # port of each server's voice media server, default 7882 / 7883), FED_VOICE_PUBLIC_IPS (address
 # the SFU advertises, default 127.0.0.1), FED_TURN_URLS / FED_TURN_SECRET (an existing TURN
 # server for voice; default none), FED_ALLOW_A/B and FED_BLOCK_A/B (server-wide
-# federation lists), COMPOSE (default: "$PODMAN compose").
+# federation lists), FED_CREATION_FOREIGN (nobody/allowlist/everyone: foreign communities on both
+# servers, default nobody), FED_EXTRA_COMPOSE (a compose file layered on top, e.g. coturn.yaml), COMPOSE (default: "$PODMAN compose").
 
 set -euo pipefail
 
@@ -37,6 +38,8 @@ export FED_CACHE_TTL_SECS=${FED_CACHE_TTL_SECS:-3600}
 export FED_SFU_A_PORT=${FED_SFU_A_PORT:-7882} FED_SFU_B_PORT=${FED_SFU_B_PORT:-7883}
 export FED_VOICE_PUBLIC_IPS=${FED_VOICE_PUBLIC_IPS:-127.0.0.1}
 export FED_TURN_URLS=${FED_TURN_URLS:-} FED_TURN_SECRET=${FED_TURN_SECRET:-}
+export FED_CREATION_FOREIGN=${FED_CREATION_FOREIGN:-}
+export FED_TURN_PORT=${FED_TURN_PORT:-3478} FED_TURN_MIN_PORT=${FED_TURN_MIN_PORT:-20100} FED_TURN_MAX_PORT=${FED_TURN_MAX_PORT:-20140}
 export FED_ALLOW_A=${FED_ALLOW_A:-} FED_ALLOW_B=${FED_ALLOW_B:-}
 export FED_BLOCK_A=${FED_BLOCK_A:-} FED_BLOCK_B=${FED_BLOCK_B:-}
 export FED_IMAGE=${FED_IMAGE:-localhost/harmony-server:fed}
@@ -49,7 +52,8 @@ else
 fi
 FILE=$ROOT/deploy/federation/compose.yaml
 
-compose() { $COMPOSE -p "$FED_PROJECT" -f "$FILE" --env-file "$FED_DIR/env" "$@"; }
+# FED_EXTRA_COMPOSE: another compose file layered on top (e.g. deploy/federation/coturn.yaml).
+compose() { $COMPOSE -p "$FED_PROJECT" -f "$FILE" ${FED_EXTRA_COMPOSE:+-f "$FED_EXTRA_COMPOSE"} --env-file "$FED_DIR/env" "$@"; }
 
 make_ca() {
     [ -f "$FED_DIR/ca.pem" ] && return
@@ -95,7 +99,7 @@ EOT
         cat "$FED_DIR/secrets.env"
         for v in FED_DIR FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS \
             FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B FED_PORT_SUFFIX FED_EXTRA_PORT FED_IMAGE \
-            FED_SFU_A_PORT FED_SFU_B_PORT FED_VOICE_PUBLIC_IPS FED_TURN_URLS FED_TURN_SECRET; do
+            FED_SFU_A_PORT FED_SFU_B_PORT FED_VOICE_PUBLIC_IPS FED_TURN_URLS FED_TURN_SECRET FED_CREATION_FOREIGN FED_TURN_PORT FED_TURN_MIN_PORT FED_TURN_MAX_PORT; do
             echo "$v=${!v}"
         done
     } > "$FED_DIR/env"
