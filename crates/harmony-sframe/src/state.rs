@@ -250,11 +250,16 @@ impl Receiver {
         });
         // At most MAX_PAST_EPOCHS past epochs per group, the oldest go first.
         self.held.sort_by(|a, b| {
-            (a.group_id != *group, &a.group_id, std::cmp::Reverse(a.epoch)).cmp(&(
-                b.group_id != *group,
-                &b.group_id,
-                std::cmp::Reverse(b.epoch),
-            ))
+            (
+                a.group_id != *group,
+                &a.group_id,
+                std::cmp::Reverse(a.epoch),
+            )
+                .cmp(&(
+                    b.group_id != *group,
+                    &b.group_id,
+                    std::cmp::Reverse(b.epoch),
+                ))
         });
         let mut past: HashMap<String, usize> = HashMap::new();
         self.held.retain(|h| {
@@ -300,7 +305,11 @@ impl Receiver {
         let (leaf, low) = split_kid(k).ok_or(Error::Malformed)?;
         let mut err = None;
         // `held` is ordered: the current group first, newest epoch first.
-        for h in self.held.iter_mut().filter(|h| h.epoch.to_be_bytes()[7] == low) {
+        for h in self
+            .held
+            .iter_mut()
+            .filter(|h| h.epoch.to_be_bytes()[7] == low)
+        {
             let named = h.members.iter().any(|m| {
                 m.leaf == leaf && m.fid == source.fid && m.session_id == source.session_id
             });
@@ -367,7 +376,8 @@ impl Receiver {
         // A frame shorter than its prefix went out whole as prefix with an empty plaintext
         // (§6.3): then exactly a header and a tag follow it.
         for p in (0..n).rev() {
-            let fits = decode_header(&frame[p..]).is_ok_and(|(_, _, h)| frame.len() == p + h + TAG_LEN);
+            let fits =
+                decode_header(&frame[p..]).is_ok_and(|(_, _, h)| frame.len() == p + h + TAG_LEN);
             if fits && let Ok(out) = self.decrypt_at(p, frame, source) {
                 return Ok(out);
             }

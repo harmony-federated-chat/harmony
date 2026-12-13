@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "harmony-sframe-wasm"
+description = "SFrame media encryption for the web client's transform worker, a WebAssembly module of its own"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Kept out of harmony-wasm: the worker that transforms every encoded frame loads only this small
+# module, not the chat client with MLS.
+harmony-sframe = { path = "../harmony-sframe" }
+serde_json = "1"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

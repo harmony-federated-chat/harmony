@@ -25,8 +25,8 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack, MediaFactory, MediaState, Message,
-    MessageContent, MessageDraft, MessageQuery, ModerationPatch, NewChannel, NewInvite,
+    FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack, MediaFactory, MediaState,
+    Message, MessageContent, MessageDraft, MessageQuery, ModerationPatch, NewChannel, NewInvite,
     NotificationLevel, NotificationUpdate, PeerMedia, Pending, StaticTokenSource, StatusEmoji,
     StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
 };
@@ -2897,7 +2897,11 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
     let alice_media = ScriptedMedia::new();
     let alice_join = alice
         .c()
-        .voice_join(&room, JoinOptions::default(), factory_of(alice_media.clone()))
+        .voice_join(
+            &room,
+            JoinOptions::default(),
+            factory_of(alice_media.clone()),
+        )
         .await
         .unwrap();
     let bob_media = ScriptedMedia::new();
@@ -2937,7 +2941,8 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
     let frame = vec![0xfc, 1, 2, 3, 4, 5];
     let old = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
     assert_eq!(
-        rx.receiver.decrypt_frame(Codec::Opus, &old, &alice_source, 0),
+        rx.receiver
+            .decrypt_frame(Codec::Opus, &old, &alice_source, 0),
         Ok(frame.clone())
     );
 
@@ -2954,7 +2959,8 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
     let new = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
     for f in [&old, &new] {
         assert_eq!(
-            rx.receiver.decrypt_frame(Codec::Opus, f, &alice_source, 2_000),
+            rx.receiver
+                .decrypt_frame(Codec::Opus, f, &alice_source, 2_000),
             Ok(frame.clone())
         );
     }

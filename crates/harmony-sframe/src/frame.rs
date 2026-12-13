@@ -29,6 +29,10 @@ fn cipher(ks: &KeySalt) -> Aes128Gcm {
 }
 
 /// The SFrame header of `kid` and `ctr`.
+///
+/// # Panics
+///
+/// Never: every length involved is fixed.
 #[must_use]
 pub fn encode_header(kid: u64, ctr: u64) -> Vec<u8> {
     let mut out = vec![0u8];
@@ -78,6 +82,10 @@ pub fn decode_header(data: &[u8]) -> Result<(u64, u64, usize), Error> {
 }
 
 /// `header || AEAD ciphertext` of `plaintext`, with `header || metadata` as AAD.
+///
+/// # Panics
+///
+/// Never: every length involved is fixed.
 #[must_use]
 pub fn encrypt(ks: &KeySalt, kid: u64, ctr: u64, metadata: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut out = encode_header(kid, ctr);

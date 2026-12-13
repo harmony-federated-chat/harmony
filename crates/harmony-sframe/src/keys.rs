@@ -11,6 +11,10 @@ use crate::{CIPHER_SUITE, SENDER_LABEL};
 
 /// A sender's `base_key` in an epoch: `HKDF-Expand-SHA256(epoch_secret, "harmony-voice.v0
 /// sender" || 0x00 || uint32_be(leaf) || connection_id, 32)`.
+///
+/// # Panics
+///
+/// Never: every length involved is fixed.
 #[must_use]
 pub fn base_key(epoch_secret: &[u8; 32], leaf: u32, connection_id: &str) -> [u8; 32] {
     let hk = Hkdf::<Sha256>::from_prk(epoch_secret).expect("32 bytes is a SHA-256 PRK");
@@ -20,7 +24,8 @@ pub fn base_key(epoch_secret: &[u8; 32], leaf: u32, connection_id: &str) -> [u8;
     info.extend_from_slice(&leaf.to_be_bytes());
     info.extend_from_slice(connection_id.as_bytes());
     let mut out = [0; 32];
-    hk.expand(&info, &mut out).expect("32 bytes is a valid HKDF length");
+    hk.expand(&info, &mut out)
+        .expect("32 bytes is a valid HKDF length");
     out
 }
 
@@ -45,6 +50,10 @@ pub struct KeySalt {
 
 impl KeySalt {
     /// `derive_key_salt(KID, base_key)` of RFC 9605 §4.4.2 for suite `0x0004`.
+    ///
+    /// # Panics
+    ///
+    /// Never: every length involved is fixed.
     #[must_use]
     pub fn derive(kid: u64, base_key: &[u8]) -> Self {
         // An empty HKDF salt is the same HMAC key as the default of zeros.

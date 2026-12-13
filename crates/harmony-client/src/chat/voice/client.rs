@@ -65,7 +65,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the commits cannot be fetched.
     pub async fn voice_media_catch_up(&self, channel_id: &str) -> ChatResult<()> {
-        self.on_id(channel_id).voice_media_catch_up(channel_id).await
+        self.on_id(channel_id)
+            .voice_media_catch_up(channel_id)
+            .await
     }
 
     /// Leaves the room and closes the media.

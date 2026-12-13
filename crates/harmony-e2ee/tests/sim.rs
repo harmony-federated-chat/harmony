@@ -841,10 +841,16 @@ fn c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal() {
     assert_eq!(ma.secret, mb.secret);
     assert_ne!(ma.own_leaf, mb.own_leaf);
     let members = w.engine(&b1).group_members(&gid).unwrap();
-    let own = members.iter().find(|m| m.leaf_index == mb.own_leaf).unwrap();
+    let own = members
+        .iter()
+        .find(|m| m.leaf_index == mb.own_leaf)
+        .unwrap();
     assert_eq!(own.device.as_ref(), Some(&b1));
     // Bound to the room: another channel of the same group has another secret.
-    assert_ne!(w.engine(&a1).media_secret(&gid, GENERAL).unwrap().secret, ma.secret);
+    assert_ne!(
+        w.engine(&a1).media_secret(&gid, GENERAL).unwrap().secret,
+        ma.secret
+    );
     // Kick carol: a new epoch, a new secret, and carol has none.
     w.reconcile(&gid, &a1, &[], &[c1.clone(), c2.clone(), c3.clone()], false)
         .unwrap();

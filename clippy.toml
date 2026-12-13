@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+# Names that clippy's doc_markdown would otherwise want in backticks.
+doc-valid-idents = ["SFrame", ".."]

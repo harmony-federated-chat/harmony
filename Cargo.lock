@@ -1463,6 +1463,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-sframe-wasm"
+version = "0.0.0"
+dependencies = [
+ "harmony-sframe",
+ "js-sys",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "harmony-wasm"
 version = "0.0.0"
 dependencies = [

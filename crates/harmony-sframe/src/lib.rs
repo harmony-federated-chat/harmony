@@ -25,9 +25,7 @@ mod state;
 
 pub use frame::{Codec, clear_prefix_len, decode_header, decrypt, encode_header, encrypt};
 pub use keys::{KeySalt, base_key, kid, split_kid};
-pub use state::{
-    FutureBuffer, KeyUpdate, MediaCrypto, MediaMember, Receiver, Sender, TrackSource,
-};
+pub use state::{FutureBuffer, KeyUpdate, MediaCrypto, MediaMember, Receiver, Sender, TrackSource};
 
 /// SFrame cipher suite `AES_128_GCM_SHA256_128` (RFC 9605 §4.5), the only one of v0.1.
 pub const CIPHER_SUITE: u16 = 0x0004;

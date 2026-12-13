@@ -79,4 +79,8 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: wasm-bindgen --target web --out-dir crates/harmony-wasm/pkg target/wasm32-unknown-unknown/debug/harmony_wasm.wasm
       - run: cargo build -p harmony-e2ee --target wasm32-unknown-unknown
+      # The SFrame conformance tests (voice C-1 to C-6) and the worker module, on wasm under Node.
+      - run: cargo test -p harmony-sframe -p harmony-sframe-wasm --target wasm32-unknown-unknown
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
       - run: cargo check -p harmony-client --target x86_64-pc-windows-gnu

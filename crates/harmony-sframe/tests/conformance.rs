@@ -4,12 +4,15 @@
 //! harmony-voice client conformance cases C-1 to C-6 (§11.1) for the media encryption, and the
 //! key derivation vectors of §11.2.
 
+// Test secrets are made of truncated numbers on purpose.
+#![allow(clippy::cast_possible_truncation)]
+
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use harmony_sframe::{
-    Codec, Error, FutureBuffer, KeyUpdate, MediaCrypto, MediaMember, Receiver, Sender,
-    TrackSource, base_key, decode_header, kid, split_kid,
+    Codec, Error, FutureBuffer, KeyUpdate, MediaCrypto, MediaMember, Receiver, Sender, TrackSource,
+    base_key, decode_header, kid, split_kid,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -131,7 +134,11 @@ fn c1_key_derivation_vectors() {
         ),
     ];
     for (leaf, conn, epoch, key, k) in vectors {
-        assert_eq!(base_key(&SECRET, leaf, conn).to_vec(), hex(key), "leaf {leaf}");
+        assert_eq!(
+            base_key(&SECRET, leaf, conn).to_vec(),
+            hex(key),
+            "leaf {leaf}"
+        );
         assert_eq!(kid(leaf, epoch), k);
         assert_eq!(split_kid(k), Some((leaf, (epoch % 256) as u8)));
     }
@@ -176,7 +183,10 @@ fn c3_vp8_clear_prefix_is_plain_and_authenticated() {
         assert_eq!(k, kid(0, 7));
         // The rest is SFrame: the payload is not in the clear, and the tag is there.
         assert_eq!(sent.len(), plain.len() + hlen + 16);
-        assert_ne!(sent[prefix + hlen..prefix + hlen + 8], plain[prefix..prefix + 8]);
+        assert_ne!(
+            sent[prefix + hlen..prefix + hlen + 8],
+            plain[prefix..prefix + 8]
+        );
         assert_eq!(
             rx.decrypt_frame(Codec::Vp8, &sent, &alice_source(), 0),
             Ok(plain.clone())
@@ -187,7 +197,8 @@ fn c3_vp8_clear_prefix_is_plain_and_authenticated() {
             bad[i] ^= 0x40;
             // Bit 0 of the first byte is the keyframe flag; keep it so the prefix length stays.
             assert!(
-                rx.decrypt_frame(Codec::Vp8, &bad, &alice_source(), 0).is_err(),
+                rx.decrypt_frame(Codec::Vp8, &bad, &alice_source(), 0)
+                    .is_err(),
                 "tampered byte {i}"
             );
         }
@@ -203,7 +214,10 @@ fn c3_vp8_clear_prefix_is_plain_and_authenticated() {
     assert_eq!(sent[0], opus()[0]);
     let mut bad = sent.clone();
     bad[0] ^= 0x08;
-    assert!(rx.decrypt_frame(Codec::Opus, &bad, &alice_source(), 0).is_err());
+    assert!(
+        rx.decrypt_frame(Codec::Opus, &bad, &alice_source(), 0)
+            .is_err()
+    );
     // A frame shorter than its prefix goes out whole as prefix, with an empty plaintext.
     let short = vec![0x50, 0x2d, 0x00, 0x9d];
     let sent = tx.encrypt_frame(Codec::Vp8, &short).unwrap();
@@ -220,7 +234,10 @@ fn c3_counter_runs_across_tracks_and_resets_with_the_key() {
     tx.set_keys(&update("g", 1, Some(0), ALICE_CONN));
     let ctr = |f: &[u8], p: usize| decode_header(&f[p..]).unwrap().1;
     assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap(), 1), 0);
-    assert_eq!(ctr(&tx.encrypt_frame(Codec::Vp8, &vp8_delta()).unwrap(), 3), 1);
+    assert_eq!(
+        ctr(&tx.encrypt_frame(Codec::Vp8, &vp8_delta()).unwrap(), 3),
+        1
+    );
     assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap(), 1), 2);
     tx.set_keys(&update("g", 2, Some(0), ALICE_CONN));
     assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap(), 1), 0);
@@ -242,14 +259,23 @@ fn c4_epoch_switch_keeps_past_epochs_10_s_and_at_most_3() {
     rx.set_keys(&update("g", 256, Some(1), BOB_CONN), 1_000);
     // Both epochs decrypt for 10 s after the receiver moved on.
     for now in [1_000, 6_000, 11_000] {
-        assert_eq!(rx.decrypt_frame(Codec::Opus, &old, &alice_source(), now), Ok(opus()));
-        assert_eq!(rx.decrypt_frame(Codec::Opus, &new, &alice_source(), now), Ok(opus()));
+        assert_eq!(
+            rx.decrypt_frame(Codec::Opus, &old, &alice_source(), now),
+            Ok(opus())
+        );
+        assert_eq!(
+            rx.decrypt_frame(Codec::Opus, &new, &alice_source(), now),
+            Ok(opus())
+        );
     }
     assert_eq!(
         rx.decrypt_frame(Codec::Opus, &old, &alice_source(), 11_001),
         Err(Error::UnknownEpoch)
     );
-    assert_eq!(rx.decrypt_frame(Codec::Opus, &new, &alice_source(), 11_001), Ok(opus()));
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &new, &alice_source(), 11_001),
+        Ok(opus())
+    );
 
     // Four quick commits: only the last 3 past epochs stay.
     let mut frames = vec![(256, new)];
@@ -288,8 +314,14 @@ fn c4_scope_change_tries_the_new_group_first_and_the_old_one_10_s() {
         rx.epochs(100),
         [("new".to_owned(), 4), ("old".to_owned(), 4)]
     );
-    assert_eq!(rx.decrypt_frame(Codec::Opus, &after, &alice_source(), 200), Ok(opus()));
-    assert_eq!(rx.decrypt_frame(Codec::Opus, &before, &alice_source(), 200), Ok(opus()));
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &after, &alice_source(), 200),
+        Ok(opus())
+    );
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &before, &alice_source(), 200),
+        Ok(opus())
+    );
     // After 10 s only the new group's key is left for that KID: the old frame fails.
     assert_eq!(
         rx.decrypt_frame(Codec::Opus, &before, &alice_source(), 10_101),
