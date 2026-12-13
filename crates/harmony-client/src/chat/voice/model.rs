@@ -115,15 +115,26 @@ pub struct Speaking {
 }
 
 /// Options of a join (§2.3).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct JoinOptions {
     /// Join muted.
     pub self_mute: bool,
     /// Join deafened.
     pub self_deaf: bool,
-    /// Ring the other participants of a DM (§3.2).
+    /// Ring the other participants of a DM when this join starts the call (§3.2). On by
+    /// default, as on the host.
     pub ring: bool,
+}
+
+impl Default for JoinOptions {
+    fn default() -> Self {
+        Self {
+            self_mute: false,
+            self_deaf: false,
+            ring: true,
+        }
+    }
 }
 
 /// A moderator's change to someone's voice state, or a move (§2.5).

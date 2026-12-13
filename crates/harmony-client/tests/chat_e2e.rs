@@ -2779,6 +2779,188 @@ async fn a_scripted_client_joins_renegotiates_and_leaves_a_voice_channel() {
     bob.c().voice_leave(&room).await.unwrap();
 }
 
+/// Joins `channel` (a DM) once its MLS group exists on the host.
+async fn join_dm_call(dev: &Dev, channel: &str, media: &Arc<ScriptedMedia>) {
+    for _ in 0..50 {
+        match dev
+            .c()
+            .voice_join(channel, JoinOptions::default(), factory_of(media.clone()))
+            .await
+        {
+            Ok(_) => return,
+            Err(err)
+                if matches!(
+                    err.code(),
+                    Some(harmony_client::chat::ChatErrorCode::GroupPending)
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("joining the call failed: {err}"),
+        }
+    }
+    panic!("the DM never got its group");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_call_rings_is_declined_answered_and_leaves_a_record() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let mut alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let dm = alice
+        .c()
+        .create_dm_with(&[&b], None, None, Some("hello"))
+        .await
+        .unwrap();
+    let request = bob
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    bob.c().accept_dm_request(&request.id).await.unwrap();
+    // Both devices listen on the voice channel of the host before the call starts.
+    assert!(alice.c().voice_available(&dm.id).await);
+    assert!(bob.c().voice_available(&dm.id).await);
+
+    // Alice calls with the default options: Bob's client is rung.
+    let alice_media = ScriptedMedia::new();
+    join_dm_call(&alice, &dm.id, &alice_media).await;
+    let ring = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::CallRing { call, muted },
+                ..
+            } => Some((call.clone(), *muted)),
+            _ => None,
+        })
+        .await;
+    assert_eq!(ring.0["channel_id"], dm.id);
+    assert_eq!(ring.0["started_by"], a);
+    assert_eq!(ring.0["ringing"], serde_json::json!([b]));
+    assert!(!ring.1);
+    let call_id = ring.0["id"].as_str().unwrap().to_owned();
+    assert_eq!(bob.c().call_get(&dm.id).await.unwrap()["id"], call_id);
+
+    // Bob declines: his device is told, Alice's cache shows it, and ringing again is limited.
+    bob.c().call_decline(&dm.id).await.unwrap();
+    let reason = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::CallRingStop { reason, .. },
+                ..
+            } => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(reason, "declined");
+    eventually("alice sees the decline", || {
+        let declined = alice
+            .c()
+            .voice_calls()
+            .iter()
+            .any(|c| c["declined"] == serde_json::json!([b]));
+        async move { declined }
+    })
+    .await;
+    assert!(alice.c().call_ring(&dm.id, &[]).await.is_err());
+
+    // Bob joins the live call: both are participants.
+    let bob_media = ScriptedMedia::new();
+    join_dm_call(&bob, &dm.id, &bob_media).await;
+    eventually("alice sees two participants", || {
+        let two = alice
+            .c()
+            .voice_calls()
+            .iter()
+            .any(|c| c["participants"].as_array().is_some_and(|p| p.len() == 2));
+        async move { two }
+    })
+    .await;
+    assert_eq!(
+        alice.c().call_get(&dm.id).await.unwrap()["joined"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Both leave: the call ends and leaves a record.
+    bob.c().voice_leave(&dm.id).await.unwrap();
+    alice.c().voice_leave(&dm.id).await.unwrap();
+    eventually("the call has ended", || {
+        let gone = alice.c().voice_calls().is_empty();
+        async move { gone }
+    })
+    .await;
+    assert!(alice.c().call_get(&dm.id).await.is_err());
+    let page = alice.c().calls_list(&dm.id, None, None).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0]["id"], call_id);
+    assert_eq!(page.items[0]["declined"], serde_json::json!([b]));
+    assert!(page.next.is_none());
+    alice.stop();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_call_started_with_ring_false_does_not_ring() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let mut alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let dm = alice
+        .c()
+        .create_dm_with(&[&b], None, None, Some("hello"))
+        .await
+        .unwrap();
+    let request = bob
+        .expect(|e| match e {
+            Event::DmRequest(r) if r.channel_id == dm.id => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    bob.c().accept_dm_request(&request.id).await.unwrap();
+    assert!(bob.c().voice_available(&dm.id).await);
+    let media = ScriptedMedia::new();
+    let silent = JoinOptions {
+        ring: false,
+        ..JoinOptions::default()
+    };
+    loop {
+        match alice
+            .c()
+            .voice_join(&dm.id, silent.clone(), factory_of(media.clone()))
+            .await
+        {
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.code(),
+                    Some(harmony_client::chat::ChatErrorCode::GroupPending)
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("{err}"),
+        }
+    }
+    eventually("bob sees the call", || {
+        let seen = bob.c().voice_calls().len() == 1;
+        async move { seen }
+    })
+    .await;
+    assert_eq!(bob.c().voice_calls()[0]["ringing"], serde_json::json!([]));
+    alice.c().voice_leave(&dm.id).await.unwrap();
+    alice.stop();
+    bob.stop();
+}
+
 #[tokio::test]
 async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
     let Some(mut w) = World::new().await else {

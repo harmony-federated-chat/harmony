@@ -342,7 +342,9 @@ impl<S: ClientStorage> Inner<S> {
             to_channel_id: to.clone(),
             by: data["by"].as_str().map(str::to_owned),
         });
-        if let (Some((options, factory)), Some(to)) = (rejoin, to) {
+        if let (Some((mut options, factory)), Some(to)) = (rejoin, to) {
+            // Moving into a DM never starts a ring of its own.
+            options.ring = false;
             let this = Arc::clone(self);
             crate::rt::spawn(async move {
                 if let Err(err) = this.voice_join(&to, options, factory).await {
@@ -354,9 +356,11 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Joins `channel_id` again with the options and media factory of the lost connection.
     async fn voice_rejoin(self: &Arc<Self>, channel_id: &str) {
-        let Some((options, factory)) = lock(&self.voice.rejoin).take() else {
+        let Some((mut options, factory)) = lock(&self.voice.rejoin).take() else {
             return;
         };
+        // Joining again after a lost connection must not ring everyone a second time.
+        options.ring = false;
         if let Err(err) = self.voice_join(channel_id, options, factory).await {
             tracing::warn!(%err, "joining again failed");
         }
@@ -388,10 +392,9 @@ impl<S: ClientStorage> Inner<S> {
         factory: MediaFactory,
     ) -> ChatResult<JoinInfo> {
         self.voice_ready().await?;
-        let mut body = json!({ "self_mute": options.self_mute, "self_deaf": options.self_deaf });
-        if options.ring {
-            body["ring"] = json!(true);
-        }
+        let body = json!({
+            "self_mute": options.self_mute, "self_deaf": options.self_deaf, "ring": options.ring,
+        });
         let api = self.voice_api();
         let path = format!("/channels/{channel_id}/voice");
         let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
@@ -645,8 +648,7 @@ impl<S: ClientStorage> Inner<S> {
         Ok(serde_json::from_value(answer["items"].clone()).unwrap_or_default())
     }
 
-    // The DM call routes (§7) exist in the spec; the V1b server has none of them yet (V1h), so
-    // these answer 404 until it does.
+    // The DM call routes (§7, server since V1h).
 
     pub(crate) async fn call_get(&self, channel_id: &str) -> ChatResult<Call> {
         self.voice_api()
