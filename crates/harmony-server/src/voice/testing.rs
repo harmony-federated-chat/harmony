@@ -11,7 +11,9 @@ use std::{
 
 use serde_json::Value;
 
-use super::sfu::{Enforcement, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind};
+use super::sfu::{
+    Enforcement, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,
+};
 use crate::gateway::BoxFuture;
 
 /// One participant as the fake SFU sees it.
@@ -47,6 +49,8 @@ pub enum FakeCall {
 pub struct FakeSfu {
     participants: Mutex<BTreeMap<String, FakeParticipant>>,
     calls: Mutex<Vec<FakeCall>>,
+    /// The receive-track maps `resync` reports, by receiving connection.
+    maps: Mutex<BTreeMap<String, Vec<TrackMapping>>>,
     sink: OnceLock<SfuSink>,
 }
 
@@ -87,6 +91,11 @@ impl FakeSfu {
             }
             _ => false,
         }
+    }
+
+    /// Sets the receive-track map that `resync` reports for a connection.
+    pub fn set_tracks(&self, connection_id: &str, tracks: Vec<TrackMapping>) {
+        lock(&self.maps).insert(connection_id.to_owned(), tracks);
     }
 
     /// Emits an event as a real SFU would, and waits until it was dispatched.
@@ -192,5 +201,32 @@ impl Sfu for FakeSfu {
     fn subscribe(&self, connection_id: &str, data: &Value) -> BoxFuture<'_, Result<(), SfuError>> {
         lock(&self.calls).push(FakeCall::Subscribe(connection_id.to_owned(), data.clone()));
         Box::pin(async { Ok(()) })
+    }
+
+    fn resync(&self, connection_id: &str) -> BoxFuture<'_, ()> {
+        let connection_id = connection_id.to_owned();
+        Box::pin(async move {
+            let Some(room) = lock(&self.participants)
+                .get(&connection_id)
+                .map(|p| p.room.clone())
+            else {
+                return;
+            };
+            let tracks = lock(&self.maps)
+                .get(&connection_id)
+                .cloned()
+                .unwrap_or_default();
+            self.emit(SfuEvent::Tracks {
+                connection_id,
+                tracks,
+            })
+            .await;
+            self.emit(SfuEvent::Speaking {
+                room,
+                speaking: Vec::new(),
+                active: None,
+            })
+            .await;
+        })
     }
 }

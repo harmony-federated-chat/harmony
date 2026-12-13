@@ -5,7 +5,7 @@
 //! and resumption of gateway connections, and the `rtc.*` commands (§8).
 
 use harmony_core::{
-    gateway::{Envelope, GatewayNamespace},
+    gateway::{ContinuityProfile, Envelope, GatewayNamespace},
     namespace::Namespace,
 };
 use serde_json::{Value, json};
@@ -61,8 +61,20 @@ impl VoiceHandle {
     }
 
     /// The device resumed its gateway session (§4.7): its connection stays.
-    pub fn gateway_resumed(&self, fid: &str, session: &str) {
-        self.voice.resumed(fid, session);
+    pub async fn gateway_resumed(&self, fid: &str, session: &str) {
+        self.voice.resumed(fid, session).await;
+    }
+
+    /// The session's continuity profile changed (core §11.2; `None`: normal rules). A
+    /// connection whose session enters the restricted profile ends with reason `permission`
+    /// (voice §9.2).
+    pub async fn continuity_changed(
+        &self,
+        fid: &str,
+        session: &str,
+        profile: Option<ContinuityProfile>,
+    ) {
+        self.voice.continuity_changed(fid, session, profile).await;
     }
 
     /// The device was retired: its connection ends (reason `permission`).
@@ -152,8 +164,20 @@ impl ServiceHooks for VoiceHandle {
     fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if services.iter().any(|s| s == super::SERVICE) {
-                self.gateway_resumed(&key.fid.to_string(), key.session.as_ref());
+                self.gateway_resumed(&key.fid.to_string(), key.session.as_ref())
+                    .await;
             }
+        })
+    }
+
+    fn continuity_changed<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        profile: Option<ContinuityProfile>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.continuity_changed(&key.fid.to_string(), key.session.as_ref(), profile)
+                .await;
         })
     }
 }

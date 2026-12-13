@@ -266,6 +266,13 @@ pub trait Sfu: Send + Sync + 'static {
 
     /// Layer selection (`rtc.subscribe`, §4.5): the command's `data`.
     fn subscribe(&self, connection_id: &str, data: &Value) -> BoxFuture<'_, Result<(), SfuError>>;
+
+    /// The connection's device resumed its gateway session (§8.4): emit a fresh
+    /// [`SfuEvent::Tracks`] with the connection's complete receive-track map and a
+    /// [`SfuEvent::Speaking`] with its room's current speaking set, before returning. The voice
+    /// module sends `voice.speaking` to the whole room, as for any speaking change. Emit nothing
+    /// for an unknown connection.
+    fn resync(&self, connection_id: &str) -> BoxFuture<'_, ()>;
 }
 
 /// The SFU of a server without media support yet: rooms and voice state work, signalling is
@@ -338,5 +345,9 @@ impl Sfu for NoSfu {
                 "this server has no media server".into(),
             ))
         })
+    }
+
+    fn resync(&self, _connection_id: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 }

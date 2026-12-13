@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harmony_core::gateway::ContinuityProfile;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -63,8 +64,6 @@ struct Conn {
     connected: bool,
     /// Bumped on every connected/disconnected change, so a stale timer does nothing.
     media_epoch: u64,
-    /// Joined through a move (§2.5): `CONNECT` is not re-checked.
-    moved_in: bool,
     /// The `seq` of the host's outstanding offer (glare, §4.2 rule 4).
     host_offer: Option<u64>,
     /// When the recent signalling commands came (§4.2 rule 7).
@@ -359,17 +358,37 @@ impl Inner {
         });
     }
 
-    pub(crate) fn resumed(&self, fid: &str, session: &str) {
-        let mut rooms = self.rooms();
-        let sub = rooms
-            .subs
-            .entry((fid.to_owned(), session.to_owned()))
-            .or_insert(Sub {
-                attached: true,
-                epoch: 0,
-            });
-        sub.attached = true;
-        sub.epoch += 1;
+    /// The device resumed: its connections stay, and the SFU resends their `rtc.tracks` and
+    /// the rooms' `voice.speaking` (§8.4).
+    pub(crate) async fn resumed(&self, fid: &str, session: &str) {
+        {
+            let mut rooms = self.rooms();
+            let sub = rooms
+                .subs
+                .entry((fid.to_owned(), session.to_owned()))
+                .or_insert(Sub {
+                    attached: true,
+                    epoch: 0,
+                });
+            sub.attached = true;
+            sub.epoch += 1;
+        }
+        for id in self.device_conns(fid, session) {
+            self.sfu.resync(&id).await;
+        }
+    }
+
+    /// The session entered the restricted continuity profile: it cannot be in a room
+    /// (§9.2). Other profiles change nothing here.
+    pub(crate) async fn continuity_changed(
+        &self,
+        fid: &str,
+        session: &str,
+        profile: Option<ContinuityProfile>,
+    ) {
+        if profile == Some(ContinuityProfile::Restricted) {
+            self.end_device(fid, session, "permission").await;
+        }
     }
 
     /// `voice.ready` (§8.2): every connection in a channel the device can view.
@@ -476,8 +495,11 @@ impl Inner {
     /// `LIMIT_REACHED` if the room is full; `fid`'s own connections do not count, since a join
     /// replaces them.
     fn check_room(&self, channel_id: &str, fid: &str) -> Result<(), ChatError> {
-        let count = self
-            .rooms()
+        self.room_full(&self.rooms(), channel_id, fid)
+    }
+
+    fn room_full(&self, rooms: &Rooms, channel_id: &str, fid: &str) -> Result<(), ChatError> {
+        let count = rooms
             .conns
             .values()
             .filter(|c| c.state.channel_id == channel_id && c.state.fid != fid)
@@ -603,17 +625,6 @@ impl Inner {
             ));
         }
         self.check_room(channel_id, &caller.fid)?;
-        // One room per actor per host (§2.3).
-        let old: Vec<String> = self
-            .rooms()
-            .conns
-            .iter()
-            .filter(|(_, c)| c.state.fid == caller.fid)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in old {
-            self.end(&id, "replaced", None, None).await;
-        }
         let (server_mute, server_deaf) = stored(&self.chat, &community_id, &caller.fid).await?;
         let connection_id = ulid();
         let state = VoiceState {
@@ -642,12 +653,28 @@ impl Inner {
             video: access.has(perms::VIDEO),
             connected: false,
             media_epoch: 0,
-            moved_in,
             host_offer: None,
             signals: VecDeque::new(),
         };
         let enforcement = conn.enforcement();
-        self.rooms().conns.insert(connection_id.clone(), conn);
+        // The limit check and the insert share one critical section, so simultaneous joins
+        // cannot exceed the limit. One room per actor per host (§2.3): the actor's other
+        // connections are replaced.
+        let old: Vec<String> = {
+            let mut rooms = self.rooms();
+            self.room_full(&rooms, channel_id, &caller.fid)?;
+            let old = rooms
+                .conns
+                .iter()
+                .filter(|(_, c)| c.state.fid == caller.fid)
+                .map(|(id, _)| id.clone())
+                .collect();
+            rooms.conns.insert(connection_id.clone(), conn);
+            old
+        };
+        for id in old {
+            self.end(&id, "replaced", None, None).await;
+        }
         self.to_viewers(
             channel_id,
             Some(&community_id),
@@ -953,13 +980,13 @@ impl Inner {
     async fn recheck(&self) {
         let now = Instant::now();
         self.rooms().moves.retain(|_, until| *until > now);
-        let snapshot: Vec<(String, VoiceState, bool, bool)> = self
+        let snapshot: Vec<(String, VoiceState, bool)> = self
             .rooms()
             .conns
             .iter()
-            .map(|(id, c)| (id.clone(), c.state.clone(), c.moved_in, c.video))
+            .map(|(id, c)| (id.clone(), c.state.clone(), c.video))
             .collect();
-        for (id, state, moved_in, video) in snapshot {
+        for (id, state, video) in snapshot {
             let pool = self.chat.pool();
             match access::channel(pool, &state.channel_id).await {
                 Ok(Some(_)) => {}
@@ -988,7 +1015,7 @@ impl Inner {
                 ),
                 None => false,
             };
-            if timed_out || (!moved_in && !access.has(perms::CONNECT)) {
+            if timed_out || !access.has(perms::CONNECT) {
                 self.end(&id, "permission", None, None).await;
                 continue;
             }

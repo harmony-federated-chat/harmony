@@ -203,6 +203,9 @@ async fn transition(
         ContinuityState::event(before, after)
     };
     tracing::info!(fid = %s.fid, ?before, ?after, "continuity mode changed");
+    if let Some(hooks) = state.gateway.hooks() {
+        hooks.continuity_changed(&key, after.profile()).await;
+    }
     if let Some(event) = event {
         hub.publish_to_session(&key, envelope(event)).await;
     }

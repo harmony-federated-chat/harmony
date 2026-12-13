@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
+use harmony_core::gateway::ContinuityProfile;
 use harmony_server::{
     chat::perms,
     voice::{SfuEvent, TrackKind, TrackMapping, VoiceSettings, testing::FakeCall},
@@ -655,7 +656,7 @@ async fn s18_a_closed_gateway_ends_the_connection_after_the_grace() {
     voice.gateway_closed(&member.fid, &member.session);
     voice.gateway_closed(&resumer.fid, &resumer.session);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    voice.gateway_resumed(&resumer.fid, &resumer.session);
+    voice.gateway_resumed(&resumer.fid, &resumer.session).await;
     let is_remove = |e: &Value| e["connection_id"] == conn;
     assert!(
         events(&w, &owner, "voice_state.remove")
@@ -957,4 +958,149 @@ async fn signalling_is_routed_between_device_and_sfu() {
     );
     assert_eq!(events(&w, &member, "voice.speaking").len(), 1);
     assert!(events(&w, &outsider, "voice.speaking").is_empty());
+}
+
+fn small_room(limit: usize) -> VoiceSettings {
+    VoiceSettings {
+        room_limit: limit,
+        ..World::voice_settings()
+    }
+}
+
+#[tokio::test]
+async fn a_move_into_a_full_room_is_refused() {
+    let Some(w) = World::voice_timed(small_room(2)).await else {
+        return;
+    };
+    let owner = w.user();
+    let (a, b, target) = (w.user(), w.user(), w.user());
+    let room = setup(&w, &owner, &[&a, &b, &target]).await;
+    let other = voice_channel(&w, &owner, &room.id, json!([])).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MOVE_MEMBERS).await;
+    enter(&w, &a, &other).await;
+    enter(&w, &b, &other).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "channel_id": other }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code(&body), "LIMIT_REACHED");
+    assert_eq!(participants(&w, &owner, &room.lounge).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_moved_in_participant_who_loses_connect_is_disconnected() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let other = voice_channel(&w, &owner, &room.id, json!([])).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MOVE_MEMBERS).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "channel_id": other }),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = join(&w, &target, &other, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let conn = body["state"]["connection_id"].as_str().unwrap().to_owned();
+    let (status, body) = w
+        .patch(
+            &owner,
+            &format!("/channels/{other}"),
+            json!({ "overwrites": [{ "type": "role", "id": room.id, "allow": "0", "deny": perms::CONNECT.to_string() }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = wait_for(
+        &w,
+        &target,
+        "voice.disconnect",
+        Duration::from_secs(5),
+        |e| e["connection_id"] == conn,
+    )
+    .await
+    .expect("voice.disconnect after losing CONNECT");
+    assert_eq!(found["reason"], "permission");
+}
+
+#[tokio::test]
+async fn entering_the_restricted_continuity_profile_ends_the_connection() {
+    let w = world!();
+    let owner = w.user();
+    let (stays, goes) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&stays, &goes]).await;
+    let kept = enter(&w, &stays, &room.lounge).await;
+    let conn = enter(&w, &goes, &room.lounge).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(
+            &stays.fid,
+            &stays.session,
+            Some(ContinuityProfile::Availability),
+        )
+        .await;
+    voice
+        .continuity_changed(
+            &goes.fid,
+            &goes.session,
+            Some(ContinuityProfile::Restricted),
+        )
+        .await;
+    let found = events(&w, &goes, "voice.disconnect");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["reason"], "permission");
+    assert_eq!(found[0]["connection_id"], conn);
+    let left = participants(&w, &owner, &room.lounge).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["connection_id"], kept);
+}
+
+#[tokio::test]
+async fn a_resumed_device_gets_fresh_tracks_and_speaking() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    enter(&w, &member, &room.lounge).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&member.fid, &member.session);
+    assert!(events(&w, &member, "rtc.tracks").is_empty());
+    voice.gateway_resumed(&member.fid, &member.session).await;
+    assert_eq!(events(&w, &member, "rtc.tracks").len(), 1);
+    let speaking = events(&w, &member, "voice.speaking");
+    assert_eq!(speaking.len(), 1, "{speaking:?}");
+    assert_eq!(speaking[0]["channel_id"], room.lounge);
+}
+
+#[tokio::test]
+async fn simultaneous_joins_cannot_exceed_the_room_limit() {
+    let Some(w) = World::voice_timed(small_room(3)).await else {
+        return;
+    };
+    let owner = w.user();
+    let (a, b, c) = (w.user(), w.user(), w.user());
+    let room = setup(&w, &owner, &[&a, &b, &c]).await;
+    enter(&w, &owner, &room.lounge).await;
+    enter(&w, &a, &room.lounge).await;
+    subscribe(&w, &b).await;
+    subscribe(&w, &c).await;
+    let body = json!({ "self_mute": false, "self_deaf": false });
+    let (rb, rc) = tokio::join!(
+        join(&w, &b, &room.lounge, body.clone()),
+        join(&w, &c, &room.lounge, body.clone()),
+    );
+    let ok = [&rb, &rc].iter().filter(|r| r.0 == StatusCode::OK).count();
+    assert_eq!(ok, 1, "{rb:?} {rc:?}");
+    assert_eq!(participants(&w, &owner, &room.lounge).await.len(), 3);
 }

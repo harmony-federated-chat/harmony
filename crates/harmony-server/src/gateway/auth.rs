@@ -190,6 +190,16 @@ pub trait ServiceHooks: Send + Sync + 'static {
     fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
+
+    /// The session `key` was moved to the continuity `profile` (`None`: back to normal
+    /// rules), core §11.2.
+    fn continuity_changed<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _profile: Option<ContinuityProfile>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Several extensions' hooks, called in order.
@@ -247,6 +257,18 @@ impl ServiceHooks for HookChain {
         Box::pin(async move {
             for hooks in &self.0 {
                 hooks.resumed(key, services).await;
+            }
+        })
+    }
+
+    fn continuity_changed<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        profile: Option<ContinuityProfile>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.continuity_changed(key, profile).await;
             }
         })
     }
