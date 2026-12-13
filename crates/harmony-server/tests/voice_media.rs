@@ -1,0 +1,552 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! harmony-voice media and signalling conformance (harmony-voice §11.1, cases S-50 to S-59)
+//! against the real SFU ([`MediaSfu`], str0m) on loopback, with str0m-based in-process clients.
+//! Test names start with the case id. Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(clippy::too_many_lines, clippy::doc_markdown)]
+
+mod chat_support;
+mod rtc_client;
+
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::http::StatusCode;
+use chat_support::{User, World};
+use harmony_server::voice::{MediaConfig, MediaSfu};
+use rtc_client::{RtcClient, Transport};
+use serde_json::{Value, json};
+
+async fn media_world() -> Option<World> {
+    let sfu = MediaSfu::start(MediaConfig {
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        public_ips: Vec::new(),
+        initial_bitrate: 10_000_000,
+    })
+    .await
+    .expect("the SFU starts");
+    World::voice_media(sfu).await
+}
+
+macro_rules! media_world {
+    () => {
+        match media_world().await {
+            Some(w) => w,
+            None => return,
+        }
+    };
+}
+
+/// A community with a voice channel; returns the channel id.
+async fn lounge(w: &World, owner: &User, members: &[&User]) -> String {
+    let view = w.community(owner, "Media club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    w.make_group(owner).await;
+    for m in members {
+        w.join(owner, &id, m).await;
+    }
+    let (status, body) = w
+        .post(
+            owner,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "voice", "name": "Lounge" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// A participant with its client.
+struct Peer {
+    u: User,
+    conn: String,
+    c: RtcClient,
+    /// The last host offer answered.
+    answered: u64,
+    /// Answer host offers in [`step`].
+    auto_answer: bool,
+}
+
+fn events(w: &World, u: &User, name: &str) -> Vec<Value> {
+    w.voice_events.for_session(&u.fid, &u.session, name)
+}
+
+async fn command(w: &World, u: &User, name: &str, data: Value) -> Result<(), String> {
+    w.voice
+        .as_ref()
+        .unwrap()
+        .command(&u.fid, &u.session, name, &data)
+        .await
+        .map_err(|e| {
+            eprintln!("{name} refused: {e:?}");
+            e.code().as_str().to_owned()
+        })
+}
+
+/// The host's `rtc.answer` to the client offer `seq`, if it came.
+fn answer_for(w: &World, p: &Peer, seq: u64) -> Option<String> {
+    events(w, &p.u, "rtc.answer")
+        .into_iter()
+        .find(|e| e["connection_id"] == p.conn.as_str() && e["seq"] == seq)
+        .map(|e| e["sdp"].as_str().unwrap().to_owned())
+}
+
+/// Subscribes, joins `cid` and sends the first offer; returns the participant and the result
+/// of the offer command.
+async fn try_join(
+    w: &World,
+    u: &User,
+    cid: &str,
+    transport: Transport,
+    h264: bool,
+    rids: &[&str],
+) -> (Peer, Result<(), String>) {
+    w.voice.as_ref().unwrap().subscribe(&u.fid, &u.session).await;
+    let (status, body) = w
+        .voice_call(
+            u,
+            "POST",
+            &format!("/channels/{cid}/voice"),
+            Some(json!({ "self_mute": false, "self_deaf": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let conn = body["state"]["connection_id"].as_str().unwrap().to_owned();
+    let mut c = RtcClient::new(transport, h264).await;
+    let (sdp, seq) = c.offer(&conn, true, rids);
+    let result = command(
+        w,
+        u,
+        "rtc.offer",
+        json!({ "connection_id": conn, "sdp": sdp, "seq": seq }),
+    )
+    .await;
+    let mut peer = Peer {
+        u: u.clone(),
+        conn,
+        c,
+        answered: 0,
+        auto_answer: true,
+    };
+    if result.is_ok() {
+        let answer = answer_for(w, &peer, seq).expect("an rtc.answer");
+        peer.c.accept_answer(&answer).await;
+    }
+    (peer, result)
+}
+
+async fn join(w: &World, u: &User, cid: &str, transport: Transport, rids: &[&str]) -> Peer {
+    let (peer, result) = try_join(w, u, cid, transport, false, rids).await;
+    result.expect("the offer is accepted");
+    peer
+}
+
+/// The host offers to `p` not answered yet.
+fn host_offers(w: &World, p: &Peer) -> Vec<(u64, String)> {
+    events(w, &p.u, "rtc.offer")
+        .into_iter()
+        .filter(|e| e["connection_id"] == p.conn.as_str())
+        .map(|e| (e["seq"].as_u64().unwrap(), e["sdp"].as_str().unwrap().to_owned()))
+        .filter(|(seq, _)| *seq > p.answered)
+        .collect()
+}
+
+/// Answers the newest unanswered host offer.
+async fn answer_host(w: &World, p: &mut Peer) -> bool {
+    let Some((seq, sdp)) = host_offers(w, p).pop() else {
+        return false;
+    };
+    let answer = p.c.accept_offer(&sdp).await;
+    p.answered = seq;
+    command(
+        w,
+        &p.u,
+        "rtc.answer",
+        json!({ "connection_id": p.conn, "sdp": answer, "seq": seq }),
+    )
+    .await
+    .expect("the answer is accepted");
+    true
+}
+
+/// Runs every client for about `ms`, answering host offers.
+async fn step(w: &World, peers: &mut [&mut Peer], ms: u64) {
+    let share = Duration::from_millis((ms / peers.len() as u64).max(1));
+    for p in peers.iter_mut() {
+        if p.auto_answer {
+            answer_host(w, p).await;
+        }
+        p.c.pump(share).await;
+    }
+}
+
+/// Runs the clients until all are connected.
+async fn connect(w: &World, peers: &mut [&mut Peer]) {
+    let start = Instant::now();
+    while !peers.iter().all(|p| p.c.connected) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "ICE and DTLS did not complete"
+        );
+        step(w, peers, 20).await;
+    }
+}
+
+/// The receive-track map of `p`: `(mid, source, track)`.
+fn tracks(w: &World, p: &Peer) -> Vec<(String, String, String)> {
+    events(w, &p.u, "rtc.tracks")
+        .last()
+        .map(|e| {
+            e["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    (
+                        t["mid"].as_str().unwrap().to_owned(),
+                        t["source"].as_str().unwrap().to_owned(),
+                        t["track"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The mid at `p` of `source`'s `track`.
+fn mid_of(w: &World, p: &Peer, source: &Peer, track: &str) -> Option<String> {
+    tracks(w, p)
+        .into_iter()
+        .find(|(_, s, t)| *s == source.conn && t == track)
+        .map(|(mid, _, _)| mid)
+}
+
+/// Runs until `p` has `source`'s `track` mapped and negotiated; returns its mid.
+async fn wait_track(w: &World, peers: &mut [&mut Peer], p: usize, source: &str, track: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let found = tracks(w, peers[p])
+            .into_iter()
+            .find(|(_, s, t)| s == source && t == track)
+            .map(|(mid, _, _)| mid);
+        if let Some(mid) = found {
+            if host_offers(w, peers[p]).is_empty() && peers[p].answered > 0 {
+                return mid;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no {track} of {source}");
+        step(w, peers, 20).await;
+    }
+}
+
+/// Sends media from `sender` every 20 ms for `ms` while running every client.
+async fn stream(w: &World, peers: &mut [&mut Peer], sender: usize, ms: u64, video: bool) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(ms) {
+        peers[sender].c.send_audio(-30);
+        if video {
+            peers[sender].c.send_video(&[]);
+        }
+        step(w, peers, 20).await;
+    }
+}
+
+async fn subscribe_layer(w: &World, p: &Peer, mid: &str, layer: &str) {
+    command(
+        w,
+        &p.u,
+        "rtc.subscribe",
+        json!({ "connection_id": p.conn, "tracks": [ { "mid": mid, "layer": layer } ] }),
+    )
+    .await
+    .expect("subscribe");
+}
+
+#[tokio::test]
+async fn s50_opus_audio_and_simulcast_vp8_camera_are_accepted() {
+    let w = media_world!();
+    let owner = w.user();
+    let cid = lounge(&w, &owner, &[]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &["q", "h", "f"]).await;
+    let answer = answer_for(&w, &a, 1).unwrap();
+    assert!(answer.contains("opus/48000/2"), "{answer}");
+    assert!(answer.contains("VP8/90000"), "{answer}");
+    assert!(!answer.contains("H264"), "{answer}");
+    assert!(answer.contains("a=simulcast:recv"), "{answer}");
+    assert!(answer.contains("a=ice-lite"), "{answer}");
+    let (status, body) = w
+        .voice_call(&owner, "GET", &format!("/channels/{cid}/voice"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let me = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["connection_id"] == a.conn.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(me["camera"], true, "{me}");
+    connect(&w, &mut [&mut a]).await;
+}
+
+#[tokio::test]
+async fn s51_an_h264_only_camera_is_refused() {
+    let w = media_world!();
+    let owner = w.user();
+    let cid = lounge(&w, &owner, &[]).await;
+    let (_a, result) = try_join(&w, &owner, &cid, Transport::Udp, true, &["q", "h", "f"]).await;
+    assert_eq!(result, Err("VALIDATION_FAILED".to_owned()));
+}
+
+#[tokio::test]
+async fn s52_tracks_come_before_the_offer_that_adds_them() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &["q", "h", "f"]).await;
+    connect(&w, &mut [&mut a]).await;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &["q", "h", "f"]).await;
+    let source = b.conn.clone();
+    let audio = wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+    let camera = mid_of(&w, &a, &b, "camera").expect("b's camera mapped at a");
+    // In a's dispatches: the rtc.tracks naming both comes before the offer adding them.
+    let log = w.voice_events.of_session(&owner.fid, &owner.session);
+    let tracks_at = log
+        .iter()
+        .position(|(t, d)| {
+            t == "rtc.tracks"
+                && d["tracks"].as_array().unwrap().iter().any(|x| x["mid"] == audio.as_str())
+                && d["tracks"].as_array().unwrap().iter().any(|x| x["mid"] == camera.as_str())
+        })
+        .expect("rtc.tracks with b's audio and camera");
+    let offer_at = log
+        .iter()
+        .position(|(t, d)| {
+            t == "rtc.offer"
+                && d["sdp"].as_str().unwrap().contains(&format!("a=mid:{audio}\r\n"))
+                && d["sdp"].as_str().unwrap().contains(&format!("a=mid:{camera}\r\n"))
+        })
+        .expect("a host offer adding them");
+    assert!(tracks_at < offer_at, "rtc.tracks at {tracks_at}, rtc.offer at {offer_at}");
+    // The map names the sender.
+    let entry = events(&w, &owner, "rtc.tracks").last().unwrap()["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["mid"] == camera.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["fid"], other.fid.as_str());
+    assert_eq!(entry["session_id"], other.session.as_str());
+    // And b receives a's tracks the same way.
+    let a_conn = a.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "camera").await;
+}
+
+#[tokio::test]
+async fn s53_a_client_offer_during_a_host_offer_is_ignored() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a]).await;
+    a.auto_answer = false;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    // Wait for the host's offer to a (b's audio).
+    let start = Instant::now();
+    while host_offers(&w, &a).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no host offer");
+        step(&w, &mut [&mut a, &mut b], 20).await;
+    }
+    // a offers its camera meanwhile: ignored, no answer.
+    let (sdp, seq) = a.c.offer(&a.conn.clone(), true, &["q", "h", "f"]);
+    command(
+        &w,
+        &owner,
+        "rtc.offer",
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": seq }),
+    )
+    .await
+    .expect("ignored, not refused");
+    step(&w, &mut [&mut a, &mut b], 300).await;
+    assert!(answer_for(&w, &a, seq).is_none(), "the host answered during its own offer");
+    // a (polite) answers the host, then offers again: now it is answered.
+    assert!(answer_host(&w, &mut a).await);
+    let (sdp, seq) = a.c.offer(&a.conn.clone(), true, &["q", "h", "f"]);
+    command(
+        &w,
+        &owner,
+        "rtc.offer",
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": seq }),
+    )
+    .await
+    .expect("accepted");
+    let answer = answer_for(&w, &a, seq).expect("answered");
+    a.c.accept_answer(&answer).await;
+    a.auto_answer = true;
+    // b gets a's camera, and media flows both ways.
+    let a_conn = a.conn.clone();
+    let camera = wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "camera").await;
+    let mut peers = [&mut a, &mut b];
+    stream(&w, &mut peers, 0, 800, true).await;
+    assert!(!b.c.received_on(&camera).is_empty(), "no camera packets at b");
+}
+
+/// Two participants: a sends a 3-layer camera, b receives it. Returns them and the camera's
+/// mid at b, with media flowing.
+async fn camera_pair(w: &World) -> (Peer, Peer, String) {
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(w, &owner, &[&other]).await;
+    let mut a = join(w, &owner, &cid, Transport::Udp, &["q", "h", "f"]).await;
+    let mut b = join(w, &other, &cid, Transport::Udp, &[]).await;
+    connect(w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    let camera = wait_track(w, &mut [&mut a, &mut b], 1, &a_conn, "camera").await;
+    (a, b, camera)
+}
+
+#[tokio::test]
+async fn s54_a_q_subscription_forwards_only_q() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    subscribe_layer(&w, &b, &camera, "q").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1500, true).await;
+    let got = b.c.received_on(&camera);
+    assert!(got.len() > 10, "only {} camera packets", got.len());
+    let layers: Vec<char> = got.iter().filter_map(rtc_client::Received::layer).collect();
+    assert!(layers.iter().all(|l| *l == 'q'), "{layers:?}");
+    assert!(got[0].keyframe(), "forwarding starts at a keyframe");
+}
+
+#[tokio::test]
+async fn s55_an_off_subscription_forwards_nothing() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
+    assert!(!b.c.received_on(&camera).is_empty(), "the default layer flows first");
+    subscribe_layer(&w, &b, &camera, "off").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 300, true).await;
+    let before = b.c.received_on(&camera).len();
+    let audio_before = b.c.received.iter().filter(|r| r.is_audio()).count();
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
+    assert_eq!(b.c.received_on(&camera).len(), before, "camera packets while off");
+    assert!(
+        b.c.received.iter().filter(|r| r.is_audio()).count() > audio_before + 10,
+        "audio keeps flowing"
+    );
+}
+
+#[tokio::test]
+async fn s56_switching_up_requests_a_keyframe_and_starts_with_one() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
+    assert!(b.c.received_on(&camera).iter().all(|r| r.layer() == Some('q')));
+    let requests_before = a.c.keyframe_requests.len();
+    let seen = b.c.received_on(&camera).len();
+    subscribe_layer(&w, &b, &camera, "f").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1500, true).await;
+    let requests: Vec<_> = a.c.keyframe_requests[requests_before..]
+        .iter()
+        .map(|r| r.as_ref().map(|r| r.to_string()))
+        .collect();
+    assert!(requests.contains(&Some("f".to_owned())), "{requests:?}");
+    let after: Vec<_> = b.c.received_on(&camera)[seen..].to_vec();
+    let first_f = after
+        .iter()
+        .position(|r| r.layer() == Some('f'))
+        .expect("f is forwarded");
+    assert!(after[first_f].keyframe(), "the first f packet is a keyframe");
+    assert!(
+        after[first_f..].iter().all(|r| r.layer() == Some('f')),
+        "only f after the switch"
+    );
+    // Sequence numbers stay continuous across the switch.
+    let seqs: Vec<u64> = after.iter().map(|r| r.seq).collect();
+    assert!(seqs.windows(2).all(|p| p[1] > p[0]), "{seqs:?}");
+}
+
+#[tokio::test]
+async fn s57_speaking_follows_the_audio_level() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "audio").await;
+    let speaking = |w: &World| -> Option<bool> {
+        events(w, &other, "voice.speaking").last().map(|e| {
+            e["speaking"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == a_conn.as_str())
+        })
+    };
+    let start = Instant::now();
+    let mut started = None;
+    while start.elapsed() < Duration::from_millis(300) {
+        a.c.send_audio(-20);
+        step(&w, &mut [&mut a, &mut b], 20).await;
+        if started.is_none() && speaking(&w) == Some(true) {
+            started = Some(start.elapsed());
+        }
+    }
+    let last_loud = start.elapsed();
+    let mut stopped = None;
+    while start.elapsed() < Duration::from_millis(2000) {
+        a.c.send_audio(-127);
+        step(&w, &mut [&mut a, &mut b], 20).await;
+        if started.is_none() && speaking(&w) == Some(true) {
+            started = Some(start.elapsed());
+        }
+        if started.is_some() && stopped.is_none() && speaking(&w) == Some(false) {
+            stopped = Some(start.elapsed());
+        }
+    }
+    let started = started.expect("a was never speaking");
+    let stopped = stopped.expect("a never stopped speaking");
+    assert!(started < Duration::from_millis(400), "{started:?}");
+    assert!(stopped >= last_loud + Duration::from_millis(400), "{stopped:?} vs {last_loud:?}");
+    let last = events(&w, &other, "voice.speaking").last().unwrap().clone();
+    assert_eq!(last["channel_id"], cid.as_str());
+}
+
+#[tokio::test]
+async fn s58_forwarded_payloads_are_byte_identical() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    subscribe_layer(&w, &b, &camera, "f").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1500, true).await;
+    let audio = mid_of(&w, &b, &a, "audio").unwrap();
+    let sent: std::collections::HashSet<Arc<[u8]>> = a.c.sent.iter().cloned().collect();
+    for mid in [&audio, &camera] {
+        let got = b.c.received_on(mid);
+        assert!(got.len() > 10, "only {} packets on {mid}", got.len());
+        for r in got {
+            assert!(sent.contains(&r.payload), "a payload changed: {:?}", r.payload);
+        }
+    }
+}
+
+#[tokio::test]
+async fn s59_ice_over_tcp_only() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Tcp, &[]).await;
+    let mut b = join(&w, &other, &cid, Transport::Tcp, &[]).await;
+    connect(&w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    let audio = wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "audio").await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, false).await;
+    assert!(b.c.received_on(&audio).len() > 10, "audio over TCP");
+}

@@ -171,7 +171,13 @@ impl World {
 
     /// A world whose voice extension uses `settings` (shorter timeouts).
     pub async fn voice_timed(settings: harmony_server::voice::VoiceSettings) -> Option<Self> {
-        Self::build_voice(false, MlsPolicy::Trusting, false, |_| {}, settings).await
+        Self::build_voice(false, MlsPolicy::Trusting, false, |_| {}, settings, None).await
+    }
+
+    /// A world whose voice extension uses `sfu` as its media server.
+    pub async fn voice_media(sfu: Arc<dyn harmony_server::voice::Sfu>) -> Option<Self> {
+        let settings = Self::voice_settings();
+        Self::build_voice(false, MlsPolicy::Trusting, false, |_| {}, settings, Some(sfu)).await
     }
 
     /// The voice settings of test worlds: the spec's limits and timeouts, with a fast
@@ -202,7 +208,7 @@ impl World {
         approvals: bool,
         adjust: impl FnOnce(&mut ChatConfig),
     ) -> Option<Self> {
-        Self::build_voice(exclusive, policy, approvals, adjust, Self::voice_settings()).await
+        Self::build_voice(exclusive, policy, approvals, adjust, Self::voice_settings(), None).await
     }
 
     async fn build_voice(
@@ -211,6 +217,7 @@ impl World {
         approvals: bool,
         adjust: impl FnOnce(&mut ChatConfig),
         voice_settings: harmony_server::voice::VoiceSettings,
+        media: Option<Arc<dyn harmony_server::voice::Sfu>>,
     ) -> Option<Self> {
         let guard = if exclusive {
             Guard::Exclusive(SWEEP_LOCK.write().await)
@@ -274,7 +281,7 @@ impl World {
                 &handle,
                 harmony_server::voice::VoiceServices::new(&state)
                     .with_events(voice_events.clone())
-                    .with_sfu(sfu.clone())
+                    .with_sfu(media.unwrap_or_else(|| sfu.clone()))
                     .with_settings(voice_settings),
             );
             extensions.push(extension);

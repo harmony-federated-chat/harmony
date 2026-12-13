@@ -1,0 +1,1213 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The SFU engine: one task that owns every participant's `Rtc`, the rooms and the routing of
+//! packets between them. Everything here is synchronous; the task loop only waits for commands,
+//! packets and timers.
+//!
+//! Negotiation per participant (§4.2): its first offer carries only its send tracks; the host
+//! then offers the other participants' tracks, announcing them with `rtc.tracks` first. The
+//! host never has two offers outstanding: changes wait until the client answered (and, right
+//! after a client offer, until that answer reached the client).
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+use str0m::{
+    Candidate, Event, IceConnectionState, Input, Output, Rtc,
+    bwe::{Bitrate, BweKind},
+    change::{SdpAnswer, SdpOffer, SdpPendingOffer},
+    format::Codec,
+    media::{Direction, KeyframeRequestKind, MediaKind, Mid},
+    net::{Protocol, Receive, TcpType},
+    rtp::{ExtensionValues, RtpPacket, RtpWrite, SeqNo},
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+};
+
+use super::{
+    MediaConfig,
+    layers::{self, Layer, PliLimiter, Rewriter},
+    net::{self, NetIn, Sockets},
+    offer,
+    speaking::SpeakingRoom,
+};
+use crate::voice::sfu::{
+    Enforcement, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,
+};
+
+/// After a client offer, the host waits this long before its own offer to the same client, so
+/// the client has the `rtc.answer` first (§4.2 rule 4 needs no glare here).
+const HOLD_AFTER_CLIENT_OFFER: Duration = Duration::from_millis(100);
+/// How often speaking sets are checked.
+const TICK: Duration = Duration::from_millis(50);
+/// How often forwarded layers are re-chosen.
+const RELAYER_EVERY: Duration = Duration::from_millis(200);
+/// A layer the sender sent nothing on for this long is not being sent.
+const LAYER_IDLE: Duration = Duration::from_secs(1);
+
+/// A request from the [`super::MediaSfu`] methods.
+pub(super) enum Command {
+    Add(SfuParticipant, oneshot::Sender<Result<(), SfuError>>),
+    Enforce(String, Enforcement, oneshot::Sender<()>),
+    Remove(String, oneshot::Sender<()>),
+    Offer {
+        id: String,
+        sdp: String,
+        reply: oneshot::Sender<Result<String, SfuError>>,
+    },
+    Answer {
+        id: String,
+        sdp: String,
+        seq: u64,
+        reply: oneshot::Sender<Result<(), SfuError>>,
+    },
+    Candidate(String, Option<String>, oneshot::Sender<Result<(), SfuError>>),
+    Subscribe(String, Value, oneshot::Sender<Result<(), SfuError>>),
+    Resync(String, oneshot::Sender<()>),
+    Flush(oneshot::Sender<()>),
+}
+
+/// An item of the ordered queue to the voice module.
+pub(super) enum Emit {
+    Event(SfuEvent),
+    Flush(oneshot::Sender<()>),
+}
+
+/// Starts the engine, the network tasks and the event queue.
+pub(super) fn spawn(
+    config: MediaConfig,
+    sockets: Sockets,
+    sink: Arc<OnceLock<SfuSink>>,
+) -> mpsc::UnboundedSender<Command> {
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let (net_tx, net_rx) = mpsc::channel(4096);
+    let (emit, emit_rx) = mpsc::unbounded_channel();
+    let Sockets {
+        udp,
+        tcp,
+        udp_addr,
+        tcp_addr,
+        public,
+    } = sockets;
+    net::spawn(udp.clone(), tcp, net_tx);
+    tokio::spawn(emit_all(sink, emit_rx));
+    let engine = Engine::new(&config, udp, udp_addr.port(), tcp_addr.port(), &public, emit);
+    tokio::spawn(engine.run(command_rx, net_rx));
+    commands
+}
+
+/// Hands queued events to the voice module one by one, in order.
+async fn emit_all(
+    sink: Arc<OnceLock<SfuSink>>,
+    mut queue: mpsc::UnboundedReceiver<Emit>,
+) {
+    while let Some(item) = queue.recv().await {
+        match item {
+            Emit::Event(event) => {
+                if let Some(sink) = sink.get() {
+                    sink.emit(event).await;
+                }
+            }
+            Emit::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+/// Bytes received on one layer over the last second.
+#[derive(Debug, Default)]
+struct Rate {
+    samples: VecDeque<(Instant, usize)>,
+}
+
+impl Rate {
+    fn add(&mut self, now: Instant, bytes: usize) {
+        self.samples.push_back((now, bytes));
+        self.trim(now);
+    }
+
+    fn trim(&mut self, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > LAYER_IDLE)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bits per second over the window; `None` when nothing arrived in it.
+    fn bps(&mut self, now: Instant) -> Option<u64> {
+        self.trim(now);
+        if self.samples.is_empty() {
+            return None;
+        }
+        let bytes: usize = self.samples.iter().map(|(_, b)| b).sum();
+        Some(u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(8))
+    }
+}
+
+/// A send track of a participant.
+#[derive(Debug)]
+struct Source {
+    mid: Mid,
+    kind: TrackKind,
+    /// Simulcast layers; empty: one layer, treated as [`Layer::F`].
+    layers: Vec<Layer>,
+    rates: HashMap<Layer, Rate>,
+    pli: PliLimiter,
+}
+
+/// Where a receive transceiver is in the negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutState {
+    /// In the outstanding host offer.
+    Offered,
+    /// Negotiated; media is forwarded.
+    Live,
+    /// The source track is gone; the transceiver still has to be stopped.
+    Gone,
+    /// Stopped in the outstanding host offer.
+    Stopping,
+}
+
+/// A receive track of a participant: another participant's send track.
+#[derive(Debug)]
+struct Out {
+    source: String,
+    kind: TrackKind,
+    mid: Mid,
+    state: OutState,
+    /// What the receiver asked for (`rtc.subscribe`); `None` is `off`.
+    requested: Option<Layer>,
+    /// The layer being forwarded.
+    current: Option<Layer>,
+    /// The layer to switch to at its next keyframe.
+    target: Option<Layer>,
+    rewriter: Rewriter,
+}
+
+impl Out {
+    fn mapped(&self) -> bool {
+        matches!(self.state, OutState::Offered | OutState::Live)
+    }
+}
+
+/// A host offer waiting for the client's answer.
+struct Outstanding {
+    seq: u64,
+    pending: SdpPendingOffer,
+}
+
+/// One participant: its PeerConnection and what flows through it.
+struct Peer {
+    room: String,
+    enforcement: Enforcement,
+    rtc: Rtc,
+    next: Instant,
+    /// Whether ICE and DTLS are up, as last reported to the voice module.
+    connected: bool,
+    /// DTLS completed once.
+    dtls: bool,
+    /// The client's first offer was accepted, so the host may offer.
+    ready: bool,
+    sends: Vec<Source>,
+    outs: Vec<Out>,
+    offer: Option<Outstanding>,
+    seq: u64,
+    hold_until: Option<Instant>,
+    needs_offer: bool,
+    /// The receiver's bandwidth estimate (TWCC), bit/s.
+    bwe: Option<u64>,
+    dead: bool,
+}
+
+/// A media packet on its way to the receivers.
+struct Packet {
+    source: String,
+    kind: TrackKind,
+    layer: Layer,
+    keyframe: bool,
+    seq: u64,
+    time: u32,
+    marker: bool,
+    arrival: Instant,
+    ext: ExtensionValues,
+    payload: Arc<[u8]>,
+}
+
+struct Engine {
+    udp: Arc<UdpSocket>,
+    /// The host candidates every PeerConnection offers.
+    candidates: Vec<Candidate>,
+    initial_bitrate: u64,
+    peers: HashMap<String, Peer>,
+    rooms: HashMap<String, (BTreeSet<String>, SpeakingRoom)>,
+    /// Remote addresses already tied to a participant.
+    routes: HashMap<(Protocol, SocketAddr), String>,
+    tcp: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+    emit: mpsc::UnboundedSender<Emit>,
+    /// Participants with output to poll.
+    dirty: BTreeSet<String>,
+    last_relayer: Instant,
+}
+
+impl Engine {
+    fn new(
+        config: &MediaConfig,
+        udp: Arc<UdpSocket>,
+        udp_port: u16,
+        tcp_port: u16,
+        public: &[IpAddr],
+        emit: mpsc::UnboundedSender<Emit>,
+    ) -> Self {
+        let mut candidates = Vec::new();
+        for ip in public {
+            if let Ok(c) = Candidate::host(SocketAddr::new(*ip, udp_port), "udp") {
+                candidates.push(c);
+            }
+            if let Ok(c) = Candidate::builder()
+                .tcp()
+                .host(SocketAddr::new(*ip, tcp_port))
+                .tcptype(TcpType::Passive)
+                .build()
+            {
+                candidates.push(c);
+            }
+        }
+        Self {
+            udp,
+            candidates,
+            initial_bitrate: config.initial_bitrate,
+            peers: HashMap::new(),
+            rooms: HashMap::new(),
+            routes: HashMap::new(),
+            tcp: HashMap::new(),
+            emit,
+            dirty: BTreeSet::new(),
+            last_relayer: Instant::now(),
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut net: mpsc::Receiver<NetIn>,
+    ) {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let next = self
+                .peers
+                .values()
+                .filter(|p| !p.dead)
+                .map(|p| p.next)
+                .min()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.command(command),
+                    None => return,
+                },
+                input = net.recv() => match input {
+                    Some(input) => self.net(input),
+                    None => return,
+                },
+                _ = tick.tick() => self.tick(),
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(next)) => {
+                    self.timeouts();
+                }
+            }
+            self.settle();
+        }
+    }
+
+    fn send(&self, event: SfuEvent) {
+        let _ = self.emit.send(Emit::Event(event));
+    }
+
+    // ---- commands ----
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Add(participant, reply) => {
+                let _ = reply.send(self.add(participant));
+            }
+            Command::Enforce(id, enforcement, reply) => {
+                self.enforce(&id, enforcement);
+                let _ = reply.send(());
+            }
+            Command::Remove(id, reply) => {
+                self.remove(&id);
+                let _ = reply.send(());
+            }
+            Command::Offer { id, sdp, reply } => {
+                let _ = reply.send(self.client_offer(&id, &sdp));
+            }
+            Command::Answer {
+                id,
+                sdp,
+                seq,
+                reply,
+            } => {
+                let _ = reply.send(self.client_answer(&id, &sdp, seq));
+            }
+            Command::Candidate(id, candidate, reply) => {
+                let _ = reply.send(self.candidate(&id, candidate.as_deref()));
+            }
+            Command::Subscribe(id, data, reply) => {
+                let _ = reply.send(self.subscribe(&id, &data));
+            }
+            Command::Resync(id, reply) => {
+                self.resync(&id);
+                let _ = reply.send(());
+            }
+            Command::Flush(reply) => {
+                let _ = self.emit.send(Emit::Flush(reply));
+            }
+        }
+    }
+
+    fn add(&mut self, p: SfuParticipant) -> Result<(), SfuError> {
+        if self.peers.contains_key(&p.connection_id) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut rtc = Rtc::builder()
+            .set_ice_lite(true)
+            .set_rtp_mode(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
+            .enable_bwe(Some(Bitrate::bps(self.initial_bitrate)))
+            .build(now);
+        for candidate in &self.candidates {
+            rtc.add_local_candidate(candidate.clone());
+        }
+        self.rooms
+            .entry(p.room.clone())
+            .or_default()
+            .0
+            .insert(p.connection_id.clone());
+        self.peers.insert(
+            p.connection_id,
+            Peer {
+                room: p.room,
+                enforcement: p.enforcement,
+                rtc,
+                next: now,
+                connected: false,
+                dtls: false,
+                ready: false,
+                sends: Vec::new(),
+                outs: Vec::new(),
+                offer: None,
+                seq: 0,
+                hold_until: None,
+                needs_offer: false,
+                bwe: None,
+                dead: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn enforce(&mut self, id: &str, enforcement: Enforcement) {
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        peer.enforcement = enforcement;
+        if !enforcement.send_audio {
+            if let Some((_, speaking)) = self.rooms.get_mut(&peer.room) {
+                speaking.silence(id);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some(mut peer) = self.peers.remove(id) else {
+            return;
+        };
+        peer.rtc.disconnect();
+        self.routes.retain(|_, owner| owner != id);
+        self.dirty.remove(id);
+        if let Some((members, speaking)) = self.rooms.get_mut(&peer.room) {
+            members.remove(id);
+            speaking.remove(id);
+            if members.is_empty() {
+                self.rooms.remove(&peer.room);
+            }
+        }
+        // Its tracks leave every other participant's map now (before its voice_state.remove).
+        let receivers: Vec<String> = self.room_members(&peer.room);
+        for receiver in receivers {
+            let Some(r) = self.peers.get_mut(&receiver) else {
+                continue;
+            };
+            let mut changed = false;
+            for out in r.outs.iter_mut().filter(|o| o.source == id && o.mapped()) {
+                // Stopped in the next host offer (after the outstanding one, if any).
+                out.state = OutState::Gone;
+                changed = true;
+            }
+            if changed {
+                r.needs_offer = true;
+                let tracks = Self::mapping(r);
+                self.send(SfuEvent::Tracks {
+                    connection_id: receiver,
+                    tracks,
+                });
+            }
+        }
+    }
+
+    fn client_offer(&mut self, id: &str, sdp: &str) -> Result<String, SfuError> {
+        let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
+        if peer.offer.is_some() {
+            // The voice module ignores client offers during a host offer (§4.2 rule 4); one
+            // that slips through before it saw the host offer is refused here.
+            return Err(SfuError::Unavailable("a host offer is outstanding".into()));
+        }
+        let tracks =
+            offer::send_tracks(sdp, id, peer.enforcement.video).map_err(SfuError::Invalid)?;
+        let parsed = SdpOffer::from_sdp_string(sdp)
+            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
+        let answer = peer
+            .rtc
+            .sdp_api()
+            .accept_offer(parsed)
+            .map_err(|e| SfuError::Invalid(format!("the offer cannot be accepted: {e}")))?;
+        let before: Vec<(Mid, TrackKind)> = peer.sends.iter().map(|s| (s.mid, s.kind)).collect();
+        let mut old: Vec<Source> = std::mem::take(&mut peer.sends);
+        for t in tracks {
+            let mid = Mid::from(t.mid.as_str());
+            let source = match old.iter().position(|s| s.mid == mid && s.kind == t.kind) {
+                Some(i) => {
+                    let mut s = old.swap_remove(i);
+                    s.layers = t.layers;
+                    s
+                }
+                None => Source {
+                    mid,
+                    kind: t.kind,
+                    layers: t.layers,
+                    rates: HashMap::new(),
+                    pli: PliLimiter::default(),
+                },
+            };
+            peer.sends.push(source);
+        }
+        let after: Vec<(Mid, TrackKind)> = peer.sends.iter().map(|s| (s.mid, s.kind)).collect();
+        peer.ready = true;
+        peer.needs_offer = true;
+        peer.hold_until = Some(Instant::now() + HOLD_AFTER_CLIENT_OFFER);
+        let room = peer.room.clone();
+        self.dirty.insert(id.to_owned());
+        if before != after {
+            let kinds: Vec<TrackKind> = after.iter().map(|(_, k)| *k).collect();
+            for receiver in self.room_members(&room) {
+                if receiver == id {
+                    continue;
+                }
+                if let Some(r) = self.peers.get_mut(&receiver) {
+                    let mut changed = false;
+                    for out in r.outs.iter_mut().filter(|o| o.source == id && o.mapped()) {
+                        if !kinds.contains(&out.kind) {
+                            out.state = OutState::Gone;
+                            changed = true;
+                        }
+                    }
+                    r.needs_offer = true;
+                    if changed {
+                        let tracks = Self::mapping(r);
+                        self.send(SfuEvent::Tracks {
+                            connection_id: receiver,
+                            tracks,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(answer.to_sdp_string())
+    }
+
+    fn client_answer(&mut self, id: &str, sdp: &str, seq: u64) -> Result<(), SfuError> {
+        let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
+        let Some(outstanding) = peer.offer.take_if(|o| o.seq == seq) else {
+            return Err(SfuError::Invalid(format!(
+                "seq {seq} is not the outstanding host offer"
+            )));
+        };
+        let answer = SdpAnswer::from_sdp_string(sdp)
+            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
+        peer.rtc
+            .sdp_api()
+            .accept_answer(outstanding.pending, answer)
+            .map_err(|e| SfuError::Invalid(format!("the answer cannot be accepted: {e}")))?;
+        peer.outs.retain(|o| o.state != OutState::Stopping);
+        for out in &mut peer.outs {
+            if out.state == OutState::Offered {
+                out.state = OutState::Live;
+            }
+        }
+        self.dirty.insert(id.to_owned());
+        self.relayer(id, Instant::now());
+        Ok(())
+    }
+
+    fn candidate(&mut self, id: &str, candidate: Option<&str>) -> Result<(), SfuError> {
+        let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
+        let Some(line) = candidate else {
+            return Ok(());
+        };
+        let line = line.strip_prefix("a=").unwrap_or(line);
+        if line.is_empty() {
+            return Ok(());
+        }
+        let c = Candidate::from_sdp_string(line)
+            .map_err(|e| SfuError::Invalid(format!("the candidate cannot be read: {e}")))?;
+        peer.rtc.add_remote_candidate(c);
+        self.dirty.insert(id.to_owned());
+        Ok(())
+    }
+
+    fn subscribe(&mut self, id: &str, data: &Value) -> Result<(), SfuError> {
+        let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
+        let list = data
+            .get("tracks")
+            .and_then(Value::as_array)
+            .ok_or_else(|| SfuError::Invalid("tracks must be a list".into()))?;
+        let mut wanted = Vec::new();
+        for item in list {
+            let mid = item.get("mid").and_then(Value::as_str);
+            let layer = item
+                .get("layer")
+                .and_then(Value::as_str)
+                .and_then(Layer::parse_request);
+            let (Some(mid), Some(layer)) = (mid, layer) else {
+                return Err(SfuError::Invalid(
+                    "each track needs a mid and a layer (q, h, f or off)".into(),
+                ));
+            };
+            let Some(index) = peer
+                .outs
+                .iter()
+                .position(|o| *o.mid == *mid && o.mapped() && o.kind.is_video())
+            else {
+                return Err(SfuError::Invalid(format!("no received video track {mid}")));
+            };
+            wanted.push((index, layer));
+        }
+        for (index, layer) in wanted {
+            peer.outs[index].requested = layer;
+        }
+        self.relayer(id, Instant::now());
+        Ok(())
+    }
+
+    fn resync(&mut self, id: &str) {
+        let Some(peer) = self.peers.get(id) else {
+            return;
+        };
+        let tracks = Self::mapping(peer);
+        let room = peer.room.clone();
+        self.send(SfuEvent::Tracks {
+            connection_id: id.to_owned(),
+            tracks,
+        });
+        if let Some((_, speaking)) = self.rooms.get(&room) {
+            let (speaking, active) = speaking.current();
+            self.send(SfuEvent::Speaking {
+                room,
+                speaking,
+                active,
+            });
+        }
+    }
+
+    // ---- network ----
+
+    fn net(&mut self, input: NetIn) {
+        match input {
+            NetIn::Packet {
+                proto,
+                source,
+                data,
+            } => self.packet(proto, source, &data),
+            NetIn::TcpOpen { peer, writer } => {
+                self.tcp.insert(peer, writer);
+            }
+            NetIn::TcpClosed { peer } => {
+                self.tcp.remove(&peer);
+                self.routes.remove(&(Protocol::Tcp, peer));
+            }
+        }
+    }
+
+    /// The local address str0m sees a packet arrive on: the matching host candidate.
+    fn destination(&self, proto: Protocol, source: SocketAddr) -> Option<SocketAddr> {
+        let same_family = |c: &&Candidate| c.addr().is_ipv4() == source.is_ipv4();
+        let matching = |c: &&Candidate| c.proto() == proto;
+        self.candidates
+            .iter()
+            .filter(matching)
+            .find(same_family)
+            .or_else(|| self.candidates.iter().find(matching))
+            .map(Candidate::addr)
+    }
+
+    fn packet(&mut self, proto: Protocol, source: SocketAddr, data: &[u8]) {
+        let Some(destination) = self.destination(proto, source) else {
+            return;
+        };
+        let Ok(receive) = Receive::new(proto, source, destination, data) else {
+            return;
+        };
+        let now = Instant::now();
+        let input = Input::Receive(now, receive);
+        let known = self
+            .routes
+            .get(&(proto, source))
+            .filter(|id| self.peers.get(*id).is_some_and(|p| p.rtc.accepts(&input)))
+            .cloned();
+        let id = known.or_else(|| {
+            self.peers
+                .iter()
+                .find(|(_, p)| !p.dead && p.rtc.accepts(&input))
+                .map(|(id, _)| id.clone())
+        });
+        let Some(id) = id else {
+            return;
+        };
+        self.routes.insert((proto, source), id.clone());
+        if let Some(peer) = self.peers.get_mut(&id) {
+            if peer.rtc.handle_input(input).is_err() {
+                peer.dead = true;
+            }
+            self.dirty.insert(id);
+        }
+    }
+
+    fn transmit(&self, proto: Protocol, destination: SocketAddr, contents: &[u8]) {
+        match proto {
+            Protocol::Udp => {
+                let _ = self.udp.try_send_to(contents, destination);
+            }
+            _ => {
+                if let Some(writer) = self.tcp.get(&destination) {
+                    let _ = writer.try_send(contents.to_vec());
+                }
+            }
+        }
+    }
+
+    // ---- timers ----
+
+    fn timeouts(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.dead && p.next <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                if peer.rtc.handle_input(Input::Timeout(now)).is_err() {
+                    peer.dead = true;
+                }
+            }
+            self.dirty.insert(id);
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let changes: Vec<(String, Vec<String>, Option<String>)> = self
+            .rooms
+            .iter_mut()
+            .filter_map(|(room, (_, speaking))| {
+                speaking
+                    .poll(now)
+                    .map(|(set, active)| (room.clone(), set, active))
+            })
+            .collect();
+        for (room, speaking, active) in changes {
+            self.send(SfuEvent::Speaking {
+                room,
+                speaking,
+                active,
+            });
+        }
+        if now.saturating_duration_since(self.last_relayer) >= RELAYER_EVERY {
+            self.last_relayer = now;
+            let ids: Vec<String> = self.peers.keys().cloned().collect();
+            for id in ids {
+                self.relayer(&id, now);
+            }
+        }
+        self.timeouts();
+    }
+
+    // ---- polling and events ----
+
+    /// Polls every participant with pending work, forwards what they produced, and sends the
+    /// host offers that are due.
+    fn settle(&mut self) {
+        self.poll_dirty();
+        let due: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                p.needs_offer
+                    && p.ready
+                    && p.offer.is_none()
+                    && !p.dead
+                    && p.hold_until.is_none_or(|t| Instant::now() >= t)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.negotiate(&id);
+        }
+        self.poll_dirty();
+    }
+
+    fn poll_dirty(&mut self) {
+        while let Some(id) = self.dirty.pop_first() {
+            let events = self.poll(&id);
+            for event in events {
+                self.event(&id, event);
+            }
+        }
+    }
+
+    /// Drains one participant's output: sends its packets, returns its events.
+    fn poll(&mut self, id: &str) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        let Some(peer) = self.peers.get_mut(id) else {
+            return events;
+        };
+        if peer.dead {
+            return events;
+        }
+        loop {
+            match peer.rtc.poll_output() {
+                Ok(Output::Timeout(t)) => {
+                    peer.next = t;
+                    break;
+                }
+                Ok(Output::Transmit(t)) => {
+                    transmits.push((t.proto, t.destination, t.contents.to_vec()));
+                }
+                Ok(Output::Event(e)) => events.push(e),
+                Err(_) => {
+                    peer.dead = true;
+                    break;
+                }
+            }
+        }
+        let dead = peer.dead || !peer.rtc.is_alive();
+        for (proto, destination, contents) in transmits {
+            self.transmit(proto, destination, &contents);
+        }
+        if dead {
+            self.died(id);
+        }
+        events
+    }
+
+    fn died(&mut self, id: &str) {
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        peer.dead = true;
+        if peer.connected {
+            peer.connected = false;
+            self.send(SfuEvent::Disconnected {
+                connection_id: id.to_owned(),
+            });
+        }
+    }
+
+    fn event(&mut self, id: &str, event: Event) {
+        match event {
+            Event::Connected => {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    peer.dtls = true;
+                    self.up(id, true);
+                }
+            }
+            Event::IceConnectionStateChange(state) => match state {
+                IceConnectionState::Disconnected => self.up(id, false),
+                IceConnectionState::Connected | IceConnectionState::Completed => {
+                    if self.peers.get(id).is_some_and(|p| p.dtls) {
+                        self.up(id, true);
+                    }
+                }
+                _ => {}
+            },
+            Event::Closed => self.died(id),
+            Event::RtpPacket(packet) => self.forward(id, packet),
+            Event::KeyframeRequest(request) => {
+                let found = self.peers.get(id).and_then(|p| {
+                    p.outs
+                        .iter()
+                        .find(|o| o.mid == request.mid && o.state == OutState::Live)
+                        .map(|o| (o.source.clone(), o.kind, o.current))
+                });
+                if let Some((source, kind, Some(layer))) = found {
+                    self.request_keyframe(&source, kind, layer, Instant::now());
+                }
+            }
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                if let Some(peer) = self.peers.get_mut(id) {
+                    peer.bwe = Some(estimate.as_u64());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn up(&mut self, id: &str, up: bool) {
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        if peer.connected == up {
+            return;
+        }
+        peer.connected = up;
+        let connection_id = id.to_owned();
+        self.send(if up {
+            SfuEvent::Connected { connection_id }
+        } else {
+            SfuEvent::Disconnected { connection_id }
+        });
+    }
+
+    // ---- forwarding ----
+
+    fn forward(&mut self, id: &str, packet: RtpPacket) {
+        let now = Instant::now();
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        let stream = peer
+            .rtc
+            .direct_api()
+            .stream_rx(&packet.header.ssrc)
+            .map(|s| (s.mid(), s.rid()));
+        let Some((mid, rid)) = stream else {
+            return;
+        };
+        let Some(source) = peer.sends.iter_mut().find(|s| s.mid == mid) else {
+            return;
+        };
+        let kind = source.kind;
+        let allowed = if kind.is_video() {
+            peer.enforcement.video
+        } else {
+            peer.enforcement.send_audio
+        };
+        if !allowed {
+            return;
+        }
+        let layer = rid
+            .and_then(|r| Layer::from_rid(&r))
+            .unwrap_or(Layer::F);
+        source
+            .rates
+            .entry(layer)
+            .or_default()
+            .add(now, packet.payload.len());
+        let room = peer.room.clone();
+        if kind == TrackKind::Audio {
+            if let (Some(level), Some((_, speaking))) =
+                (packet.header.ext_vals.audio_level, self.rooms.get_mut(&room))
+            {
+                speaking.packet(id, level, now);
+            }
+        }
+        let ext = ExtensionValues {
+            audio_level: packet.header.ext_vals.audio_level,
+            voice_activity: packet.header.ext_vals.voice_activity,
+            video_orientation: packet.header.ext_vals.video_orientation,
+            ..ExtensionValues::default()
+        };
+        let p = Packet {
+            source: id.to_owned(),
+            kind,
+            layer,
+            keyframe: kind.is_video() && layers::is_vp8_keyframe(&packet.payload),
+            seq: *packet.seq_no,
+            time: packet.header.timestamp,
+            marker: packet.header.marker,
+            arrival: packet.timestamp,
+            ext,
+            payload: packet.payload,
+        };
+        for receiver in self.room_members(&room) {
+            if receiver == id {
+                continue;
+            }
+            if let Some(r) = self.peers.get_mut(&receiver) {
+                if Self::deliver(r, &p) {
+                    self.dirty.insert(receiver);
+                }
+            }
+        }
+    }
+
+    /// Writes `p` to the receiver's transceiver for it, if it should get it now.
+    fn deliver(r: &mut Peer, p: &Packet) -> bool {
+        if !r.connected {
+            return false;
+        }
+        if !p.kind.is_video() && !r.enforcement.receive_audio {
+            return false;
+        }
+        let codec = if p.kind.is_video() {
+            Codec::Vp8
+        } else {
+            Codec::Opus
+        };
+        let Some(pt) = r
+            .rtc
+            .codec_config()
+            .find(|c| c.spec().codec == codec)
+            .map(str0m::format::PayloadParams::pt)
+        else {
+            return false;
+        };
+        let Some(out) = r
+            .outs
+            .iter_mut()
+            .find(|o| o.source == p.source && o.kind == p.kind && o.state == OutState::Live)
+        else {
+            return false;
+        };
+        if p.kind.is_video() {
+            if out.current != Some(p.layer) {
+                if out.target == Some(p.layer) && p.keyframe {
+                    out.current = Some(p.layer);
+                    out.rewriter.switch(p.seq, p.time);
+                } else {
+                    return false;
+                }
+            }
+        }
+        let (seq, time) = out.rewriter.map(p.seq, p.time);
+        let mid = out.mid;
+        let mut api = r.rtc.direct_api();
+        let Some(stream) = api.stream_tx_by_mid(mid, None) else {
+            return false;
+        };
+        stream.write_rtp(
+            RtpWrite::new(pt, SeqNo::from(seq), time, p.arrival, p.payload.clone())
+                .marker(p.marker)
+                .ext_vals(p.ext.clone())
+                .nackable(p.kind.is_video()),
+        );
+        true
+    }
+
+    /// Re-chooses the forwarded layer of each of `id`'s received video tracks (§4.5) and asks
+    /// senders for the keyframes a switch needs.
+    fn relayer(&mut self, id: &str, now: Instant) {
+        let Some(r) = self.peers.get(id) else {
+            return;
+        };
+        let active = r
+            .outs
+            .iter()
+            .filter(|o| o.state == OutState::Live && o.kind.is_video() && o.requested.is_some())
+            .count()
+            .max(1);
+        let budget = r.bwe.map(|b| b / active as u64);
+        let mut plans = Vec::new();
+        for (i, out) in r.outs.iter().enumerate() {
+            if out.state != OutState::Live || !out.kind.is_video() {
+                continue;
+            }
+            plans.push((i, out.source.clone(), out.kind, out.requested));
+        }
+        let mut requests = Vec::new();
+        for (i, source, kind, requested) in plans {
+            let sending = self.sending(&source, kind, now);
+            let target = layers::choose(requested, &sending, budget);
+            let Some(r) = self.peers.get_mut(id) else {
+                return;
+            };
+            let out = &mut r.outs[i];
+            out.target = target;
+            if target.is_none() {
+                out.current = None;
+            } else if target != out.current {
+                requests.push((source, kind, target.unwrap_or(Layer::F)));
+            }
+        }
+        for (source, kind, layer) in requests {
+            self.request_keyframe(&source, kind, layer, now);
+        }
+    }
+
+    /// The layers `source` currently sends on its `kind` track, with their bit rates.
+    fn sending(&mut self, source: &str, kind: TrackKind, now: Instant) -> Vec<(Layer, u64)> {
+        let Some(peer) = self.peers.get_mut(source) else {
+            return Vec::new();
+        };
+        let Some(track) = peer.sends.iter_mut().find(|s| s.kind == kind) else {
+            return Vec::new();
+        };
+        track
+            .rates
+            .iter_mut()
+            .filter_map(|(layer, rate)| rate.bps(now).map(|bps| (*layer, bps)))
+            .collect()
+    }
+
+    /// Sends a PLI for `layer` of `source`'s `kind` track, at most one per layer per second.
+    fn request_keyframe(&mut self, source: &str, kind: TrackKind, layer: Layer, now: Instant) {
+        let Some(peer) = self.peers.get_mut(source) else {
+            return;
+        };
+        let Some(track) = peer.sends.iter_mut().find(|s| s.kind == kind) else {
+            return;
+        };
+        if !track.pli.allow(layer, now) {
+            return;
+        }
+        let rid = (!track.layers.is_empty()).then(|| str0m::media::Rid::from(layer.rid()));
+        let mid = track.mid;
+        if let Some(stream) = peer.rtc.direct_api().stream_rx_by_mid(mid, rid) {
+            stream.request_keyframe(KeyframeRequestKind::Pli);
+            self.dirty.insert(source.to_owned());
+        }
+    }
+
+    // ---- negotiation ----
+
+    fn room_members(&self, room: &str) -> Vec<String> {
+        self.rooms
+            .get(room)
+            .map(|(members, _)| members.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The receive-track map of a participant (`rtc.tracks`).
+    fn mapping(peer: &Peer) -> Vec<TrackMapping> {
+        peer.outs
+            .iter()
+            .filter(|o| o.mapped())
+            .map(|o| TrackMapping {
+                mid: o.mid.to_string(),
+                source: o.source.clone(),
+                track: o.kind,
+            })
+            .collect()
+    }
+
+    /// Sends a host offer that brings `id`'s receive tracks in line with the room, announcing
+    /// added tracks with `rtc.tracks` first (§4.2 rule 2).
+    fn negotiate(&mut self, id: &str) {
+        let Some(room) = self.peers.get(id).map(|p| p.room.clone()) else {
+            return;
+        };
+        // What the participant should receive: every other participant's send tracks.
+        let mut want: Vec<(String, TrackKind)> = Vec::new();
+        for other in self.room_members(&room) {
+            if other == id {
+                continue;
+            }
+            if let Some(p) = self.peers.get(&other) {
+                want.extend(p.sends.iter().map(|s| (other.clone(), s.kind)));
+            }
+        }
+        let Some(peer) = self.peers.get_mut(id) else {
+            return;
+        };
+        peer.needs_offer = false;
+        for out in &mut peer.outs {
+            if out.mapped() && !want.contains(&(out.source.clone(), out.kind)) {
+                out.state = OutState::Gone;
+            }
+        }
+        let adds: Vec<(String, TrackKind)> = want
+            .into_iter()
+            .filter(|(s, k)| !peer.outs.iter().any(|o| o.mapped() && o.source == *s && o.kind == *k))
+            .collect();
+        let stops: Vec<usize> = peer
+            .outs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.state == OutState::Gone)
+            .map(|(i, _)| i)
+            .collect();
+        if adds.is_empty() && stops.is_empty() {
+            return;
+        }
+        let mut api = peer.rtc.sdp_api();
+        for &i in &stops {
+            api.stop_media(peer.outs[i].mid);
+        }
+        let mut added = Vec::new();
+        for (source, kind) in adds {
+            let media = if kind.is_video() {
+                MediaKind::Video
+            } else {
+                MediaKind::Audio
+            };
+            let mid = api.add_media(
+                media,
+                Direction::SendOnly,
+                Some(source.clone()),
+                Some(kind.as_str().to_owned()),
+                None,
+            );
+            added.push(Out {
+                source,
+                kind,
+                mid,
+                state: OutState::Offered,
+                requested: match kind {
+                    TrackKind::Camera => Some(Layer::Q),
+                    _ => Some(Layer::F),
+                },
+                current: None,
+                target: None,
+                rewriter: Rewriter::default(),
+            });
+        }
+        let Some((offer, pending)) = api.apply() else {
+            return;
+        };
+        for &i in &stops {
+            peer.outs[i].state = OutState::Stopping;
+        }
+        peer.outs.extend(added);
+        peer.seq += 1;
+        let seq = peer.seq;
+        peer.offer = Some(Outstanding { seq, pending });
+        let tracks = Self::mapping(peer);
+        self.dirty.insert(id.to_owned());
+        self.send(SfuEvent::Tracks {
+            connection_id: id.to_owned(),
+            tracks,
+        });
+        self.send(SfuEvent::Offer {
+            connection_id: id.to_owned(),
+            sdp: offer.to_sdp_string(),
+            seq,
+        });
+    }
+}

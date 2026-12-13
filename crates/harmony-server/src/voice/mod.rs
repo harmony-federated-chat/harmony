@@ -10,7 +10,8 @@
 //! connection and ends with it); only server mute and deafen are stored (§2.2).
 //!
 //! Seams to the rest of the server:
-//! - [`Sfu`] is the media server; [`NoSfu`] until V1c, [`testing::FakeSfu`] in tests.
+//! - [`Sfu`] is the media server: [`MediaSfu`] (str0m), [`NoSfu`] when media is off,
+//!   [`testing::FakeSfu`] in tests.
 //! - [`VoiceEvents`] delivers dispatches; the default publishes through the gateway hub.
 //! - [`VoiceHandle`] is for the gateway glue: subscriptions, connection ends, commands.
 //!
@@ -29,6 +30,7 @@
 
 mod events;
 mod handle;
+pub mod media;
 mod routes;
 mod sdp;
 mod sfu;
@@ -41,6 +43,7 @@ pub use events::{
     GatewayVoiceEvents, RecordingVoiceEvents, VoiceEventRecord, VoiceEvents, envelope,
 };
 pub use handle::VoiceHandle;
+pub use media::{MediaConfig, MediaSfu};
 pub use sdp::{MAX_SDP, send_tracks};
 pub use sfu::{
     Enforcement, NoSfu, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,
