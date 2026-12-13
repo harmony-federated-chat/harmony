@@ -218,13 +218,15 @@ fn c3_vp8_clear_prefix_is_plain_and_authenticated() {
         rx.decrypt_frame(Codec::Opus, &bad, &alice_source(), 0)
             .is_err()
     );
-    // A frame shorter than its prefix goes out whole as prefix, with an empty plaintext.
+    // A frame shorter than its prefix is not a valid VP8/Opus frame (§6.3): the sender drops it.
     let short = vec![0x50, 0x2d, 0x00, 0x9d];
-    let sent = tx.encrypt_frame(Codec::Vp8, &short).unwrap();
-    assert_eq!(sent[..4], short[..]);
+    assert_eq!(tx.encrypt_frame(Codec::Vp8, &short), Err(Error::Malformed));
+    assert_eq!(tx.encrypt_frame(Codec::Opus, &[]), Err(Error::Malformed));
+    // A received frame too short for its prefix, a header and a tag is dropped, never guessed at.
+    let sent = tx.encrypt_frame(Codec::Vp8, &vp8_keyframe()).unwrap();
     assert_eq!(
-        rx.decrypt_frame(Codec::Vp8, &sent, &alice_source(), 0),
-        Ok(short)
+        rx.decrypt_frame(Codec::Vp8, &sent[..12], &alice_source(), 0),
+        Err(Error::Malformed)
     );
 }
 

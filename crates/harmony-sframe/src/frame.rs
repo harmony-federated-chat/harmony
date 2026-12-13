@@ -147,7 +147,8 @@ impl Codec {
 }
 
 /// How many leading bytes of `frame` stay in the clear (§6.3): Opus 1 (the TOC byte), VP8 10 on
-/// keyframes and 3 on delta frames; never more than the frame.
+/// keyframes and 3 on delta frames. A frame shorter than this is not a valid frame of the codec
+/// and is dropped by both sides.
 #[must_use]
 pub fn clear_prefix_len(codec: Codec, frame: &[u8]) -> usize {
     let n = match codec {
@@ -158,5 +159,5 @@ pub fn clear_prefix_len(codec: Codec, frame: &[u8]) -> usize {
             _ => 3,
         },
     };
-    n.min(frame.len())
+    n
 }

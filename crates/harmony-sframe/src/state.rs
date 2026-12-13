@@ -177,7 +177,11 @@ impl Sender {
         if key.ctr == u64::MAX {
             return Err(Error::CounterExhausted);
         }
-        let (prefix, rest) = frame.split_at(clear_prefix_len(codec, frame));
+        let n = clear_prefix_len(codec, frame);
+        if frame.len() < n {
+            return Err(Error::Malformed);
+        }
+        let (prefix, rest) = frame.split_at(n);
         let sframe = encrypt(&key.ks, key.kid, key.ctr, prefix, rest);
         key.ctr += 1;
         let mut out = Vec::with_capacity(prefix.len() + sframe.len());
@@ -369,20 +373,10 @@ impl Receiver {
             return Err(Error::NoKey);
         }
         let n = clear_prefix_len(codec, frame);
-        let first = self.decrypt_at(n, frame, source);
-        if first.is_ok() {
-            return first;
+        if frame.len() < n + 1 + TAG_LEN {
+            return Err(Error::Malformed);
         }
-        // A frame shorter than its prefix went out whole as prefix with an empty plaintext
-        // (§6.3): then exactly a header and a tag follow it.
-        for p in (0..n).rev() {
-            let fits =
-                decode_header(&frame[p..]).is_ok_and(|(_, _, h)| frame.len() == p + h + TAG_LEN);
-            if fits && let Ok(out) = self.decrypt_at(p, frame, source) {
-                return Ok(out);
-            }
-        }
-        first
+        self.decrypt_at(n, frame, source)
     }
 }
 
