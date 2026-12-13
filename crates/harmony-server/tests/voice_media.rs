@@ -700,12 +700,12 @@ async fn load_a_full_room_and_two_more_rooms_all_receive() {
         let t = Instant::now();
         let mut first_at: Option<Duration> = None;
         while t.elapsed() < Duration::from_secs(3) {
-            for p in all.iter_mut() {
+            for p in &mut all {
                 p.c.send_audio(-30);
             }
             all[0].c.send_video(&[]);
             step(&w, &mut all, 20 * total as u64).await;
-            if first_at.is_none() && all[1].c.received.iter().any(|r| r.is_audio()) {
+            if first_at.is_none() && all[1].c.received.iter().any(rtc_client::Received::is_audio) {
                 first_at = Some(t.elapsed());
             }
         }
