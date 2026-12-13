@@ -37,6 +37,13 @@ pub enum Event {
     },
     /// The initial state after (re)subscribing. Rebuild everything from it.
     Ready(Box<Ready>),
+    /// Something happened in voice on `host` (harmony-voice).
+    Voice {
+        /// The host's domain.
+        host: String,
+        /// What happened.
+        event: super::VoiceEvent,
+    },
     /// A host's continuity mode changed (core §11.3): the actor's home server cannot be reached
     /// from `host`, which therefore limits this session. `Normal` means everything works again.
     ContinuityChanged {

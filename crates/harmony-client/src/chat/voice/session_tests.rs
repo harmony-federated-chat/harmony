@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Unit tests of [`super::VoiceSession`]: the signalling state machine against a scripted media
+//! engine and a recording gateway.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::VoiceSession;
+use super::VoiceEvent;
+use crate::chat::{ChatError, ChatResult};
+use crate::chat::voice::media::{LocalOffer, LocalTrack, MediaState, PeerMedia, SessionIo};
+use crate::chat::voice::model::{IceServer, LayerChoice};
+use crate::gateway::transport::BoxFuture;
+
+#[derive(Default)]
+struct FakeMedia {
+    log: Mutex<Vec<String>>,
+    state: Mutex<Option<MediaState>>,
+    fail_answer: Mutex<bool>,
+}
+
+impl FakeMedia {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+    fn note(&self, s: impl Into<String>) {
+        self.log.lock().unwrap().push(s.into());
+    }
+    fn set_state(&self, s: MediaState) {
+        *self.state.lock().unwrap() = Some(s);
+    }
+}
+
+impl PeerMedia for FakeMedia {
+    fn create_offer(&self, ice_restart: bool) -> BoxFuture<'_, ChatResult<LocalOffer>> {
+        self.note(format!("create_offer restart={ice_restart}"));
+        Box::pin(async move {
+            Ok(LocalOffer {
+                sdp: "v=0\r\nm=audio 9 X\r\na=mid:0\r\na=msid:rnd-stream rnd-track\r\n".into(),
+                tracks: vec![LocalTrack {
+                    mid: "0".into(),
+                    track: "audio".into(),
+                }],
+            })
+        })
+    }
+    fn accept_offer(&self, sdp: String) -> BoxFuture<'_, ChatResult<String>> {
+        self.note(format!("accept_offer {sdp}"));
+        let fail = *self.fail_answer.lock().unwrap();
+        Box::pin(async move {
+            if fail {
+                Err(ChatError::protocol("bad offer"))
+            } else {
+                Ok("answer-sdp".to_owned())
+            }
+        })
+    }
+    fn accept_answer(&self, sdp: String) -> BoxFuture<'_, ChatResult<()>> {
+        self.note(format!("accept_answer {sdp}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback(&self) -> BoxFuture<'_, ChatResult<()>> {
+        self.note("rollback");
+        Box::pin(async { Ok(()) })
+    }
+    fn add_candidate(
+        &self,
+        candidate: Option<String>,
+        sdp_mid: Option<String>,
+    ) -> BoxFuture<'_, ChatResult<()>> {
+        self.note(format!("add_candidate {candidate:?} {sdp_mid:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn state(&self) -> MediaState {
+        self.state.lock().unwrap().unwrap_or(MediaState::New)
+    }
+    fn set_ice_servers(&self, servers: Vec<IceServer>) {
+        self.note(format!("set_ice_servers {}", servers.len()));
+    }
+    fn close(&self) {
+        self.note("close");
+    }
+}
+
+#[derive(Default)]
+struct RecIo {
+    sent: Mutex<Vec<(String, Value)>>,
+    events: Mutex<Vec<VoiceEvent>>,
+}
+
+impl RecIo {
+    fn sent(&self, name: &str) -> Vec<Value> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, d)| d.clone())
+            .collect()
+    }
+    fn events(&self) -> Vec<VoiceEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl SessionIo for RecIo {
+    fn send(&self, name: &str, data: Value) {
+        self.sent.lock().unwrap().push((name.to_owned(), data));
+    }
+    fn emit(&self, event: VoiceEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn session() -> (Arc<VoiceSession>, Arc<FakeMedia>, Arc<RecIo>) {
+    let media = Arc::new(FakeMedia::default());
+    let io = Arc::new(RecIo::default());
+    let s = VoiceSession::new("ch1", "conn1", media.clone(), io.clone())
+        .with_retry_after(Duration::from_millis(40));
+    (s, media, io)
+}
+
+fn host_offer(seq: u64) -> Value {
+    json!({ "connection_id": "conn1", "sdp": format!("host-offer-{seq}"), "seq": seq })
+}
+
+#[tokio::test]
+async fn the_first_offer_is_the_send_tracks_with_the_msid_rewritten() {
+    let (s, media, io) = session();
+    s.start().await;
+    assert_eq!(media.log(), ["create_offer restart=false"]);
+    let offers = io.sent("rtc.offer");
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0]["seq"], 1);
+    assert_eq!(offers[0]["connection_id"], "conn1");
+    let sdp = offers[0]["sdp"].as_str().unwrap();
+    assert!(sdp.contains("a=msid:conn1 audio"), "{sdp}");
+    assert!(!sdp.contains("rnd-"), "{sdp}");
+}
+
+#[tokio::test]
+async fn the_hosts_answer_is_applied_and_a_stale_one_is_not() {
+    let (s, media, _io) = session();
+    s.start().await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({ "connection_id": "conn1", "sdp": "late", "seq": 9 }),
+    )
+    .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({ "connection_id": "conn1", "sdp": "ans1", "seq": 1 }),
+    )
+    .await;
+    assert_eq!(media.log(), ["create_offer restart=false", "accept_answer ans1"]);
+}
+
+#[tokio::test]
+async fn every_host_offer_is_answered_with_its_seq() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
+        .await;
+    s.on_dispatch("rtc.offer", &host_offer(4)).await;
+    assert_eq!(media.log().last().unwrap(), "accept_offer host-offer-4");
+    let answers = io.sent("rtc.answer");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["seq"], 4);
+    assert_eq!(answers[0]["sdp"], "answer-sdp");
+    assert_eq!(answers[0]["connection_id"], "conn1");
+}
+
+#[tokio::test]
+async fn glare_rolls_the_own_offer_back_answers_and_offers_again() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    assert_eq!(
+        media.log(),
+        [
+            "create_offer restart=false",
+            "rollback",
+            "accept_offer host-offer-1",
+            "create_offer restart=false"
+        ],
+        "polite: roll back, answer the host, then offer again"
+    );
+    assert_eq!(io.sent("rtc.answer").len(), 1);
+    let offers = io.sent("rtc.offer");
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1]["seq"], 2, "the second offer has the next seq");
+    // The host ignored our first offer: no answer comes for seq 1, a late one is dropped.
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "x", "seq": 1}))
+        .await;
+    assert!(!media.log().iter().any(|l| l == "accept_answer x"));
+}
+
+#[tokio::test]
+async fn a_failing_accept_reports_and_does_not_answer() {
+    let (s, media, io) = session();
+    *media.fail_answer.lock().unwrap() = true;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    assert!(io.sent("rtc.answer").is_empty());
+    assert!(matches!(
+        io.events().last(),
+        Some(VoiceEvent::SignalError { command, code, .. }) if command == "rtc.offer" && code == "MEDIA"
+    ));
+}
+
+#[tokio::test]
+async fn messages_for_another_connection_are_ignored() {
+    let (s, media, io) = session();
+    s.on_dispatch(
+        "rtc.offer",
+        &json!({ "connection_id": "other", "sdp": "x", "seq": 1 }),
+    )
+    .await;
+    s.on_dispatch("rtc.candidate", &json!({ "connection_id": "other", "candidate": "c" }))
+        .await;
+    assert!(media.log().is_empty());
+    assert!(io.sent("rtc.answer").is_empty());
+}
+
+#[tokio::test]
+async fn validation_failed_keeps_the_previous_description_and_reports() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_command_error("rtc.offer", "VALIDATION_FAILED", &json!({ "reason": "no VP8" }))
+        .await;
+    assert_eq!(media.log(), ["create_offer restart=false", "rollback"]);
+    assert_eq!(io.sent("rtc.offer").len(), 1, "no automatic retry");
+    assert!(matches!(
+        io.events().last(),
+        Some(VoiceEvent::SignalError { code, reason, .. }) if code == "VALIDATION_FAILED" && reason == "no VP8"
+    ));
+}
+
+#[tokio::test]
+async fn unavailable_retries_after_the_host_offer_was_answered() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({})).await;
+    assert_eq!(io.sent("rtc.offer").len(), 1, "waits for the host's offer");
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    let offers = io.sent("rtc.offer");
+    assert_eq!(offers.len(), 2, "offers again once the host offer is answered");
+    assert_eq!(media.log().iter().filter(|l| *l == "rollback").count(), 1);
+    assert!(
+        !io.events().iter().any(|e| matches!(e, VoiceEvent::SignalError { .. })),
+        "a retried refusal is not an error"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_without_a_host_offer_retries_after_a_pause() {
+    let (s, _media, io) = session();
+    s.start().await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+}
+
+#[tokio::test]
+async fn a_change_while_the_offer_is_outstanding_is_offered_after_its_answer() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.negotiation_needed().await;
+    assert_eq!(io.sent("rtc.offer").len(), 1);
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
+        .await;
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+    assert_eq!(io.sent("rtc.offer")[1]["seq"], 2);
+    assert_eq!(media.log().iter().filter(|l| l.starts_with("create_offer")).count(), 2);
+}
+
+#[tokio::test]
+async fn ice_failure_restarts_ice_with_a_new_offer() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
+        .await;
+    s.ice_state_changed(MediaState::Connected).await;
+    assert_eq!(io.sent("rtc.offer").len(), 1, "a healthy connection is left alone");
+    s.ice_state_changed(MediaState::Failed).await;
+    assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+}
+
+#[tokio::test]
+async fn a_resume_restarts_ice_only_when_the_connection_is_not_connected() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
+        .await;
+    media.set_state(MediaState::Connected);
+    s.resumed().await;
+    assert_eq!(io.sent("rtc.offer").len(), 1);
+    media.set_state(MediaState::Disconnected);
+    s.resumed().await;
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+    assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
+}
+
+#[tokio::test]
+async fn an_ice_restart_met_by_a_host_offer_is_rolled_back_and_offered_again_as_a_restart() {
+    let (s, media, _io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
+        .await;
+    s.restart_ice().await;
+    s.on_dispatch("rtc.offer", &host_offer(2)).await;
+    let log = media.log();
+    let tail: Vec<_> = log.iter().rev().take(4).rev().cloned().collect();
+    assert_eq!(
+        tail,
+        [
+            "create_offer restart=true",
+            "rollback",
+            "accept_offer host-offer-2",
+            "create_offer restart=true"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tracks_layers_and_candidates_reach_the_application_and_the_media() {
+    let (s, media, io) = session();
+    s.on_dispatch(
+        "rtc.tracks",
+        &json!({ "connection_id": "conn1", "tracks": [
+            { "mid": "3", "source": "x2", "fid": "bob@a", "session_id": "s", "track": "camera" }] }),
+    )
+    .await;
+    assert_eq!(s.tracks().len(), 1);
+    assert!(matches!(io.events().last(), Some(VoiceEvent::Tracks { tracks, .. }) if tracks[0].mid == "3"));
+    s.on_dispatch(
+        "rtc.layers",
+        &json!({ "connection_id": "conn1", "mid": "1", "active": ["q", "h"] }),
+    )
+    .await;
+    assert!(matches!(io.events().last(), Some(VoiceEvent::Layers { active, .. }) if active == &["q", "h"]));
+    s.on_dispatch(
+        "rtc.candidate",
+        &json!({ "connection_id": "conn1", "candidate": "cand", "sdp_mid": "0" }),
+    )
+    .await;
+    assert_eq!(media.log().last().unwrap(), "add_candidate Some(\"cand\") Some(\"0\")");
+    s.send_candidate(Some("local".into()), Some("0".into()));
+    s.send_candidate(None, None);
+    let sent = io.sent("rtc.candidate");
+    assert_eq!(sent[0]["candidate"], "local");
+    assert!(sent[1]["candidate"].is_null());
+}
+
+#[tokio::test]
+async fn subscribe_sends_the_layer_choices_and_close_closes_the_media_once() {
+    let (s, media, io) = session();
+    s.subscribe(&[LayerChoice {
+        mid: "3".into(),
+        layer: "h".into(),
+    }]);
+    let sent = io.sent("rtc.subscribe");
+    assert_eq!(sent[0]["connection_id"], "conn1");
+    assert_eq!(sent[0]["tracks"][0], json!({"mid": "3", "layer": "h"}));
+    s.close();
+    s.close();
+    assert_eq!(media.log(), ["close"]);
+    s.start().await;
+    assert_eq!(media.log(), ["close"], "a closed session does nothing");
+}

@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The signalling driver of one voice connection (harmony-voice §4.2, §4.7): it turns the
+//! host's `rtc.*` dispatches and the media engine's reports into offers, answers and
+//! rollbacks, with the client polite.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use super::media::{LocalOffer, MediaState, PeerMedia, SessionIo};
+use super::model::{IceServer, LayerChoice, TrackInfo};
+use super::negotiate::{Negotiator, Refusal};
+use super::{VoiceEvent, sdp};
+
+/// How long to wait for the host's own offer after it refused ours as busy, before offering
+/// again anyway.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+/// One voice connection's negotiation with the host's SFU.
+pub(crate) struct VoiceSession {
+    pub(crate) channel_id: String,
+    pub(crate) connection_id: String,
+    media: Arc<dyn PeerMedia>,
+    io: Arc<dyn SessionIo>,
+    /// Serialises the SDP operations of the media engine.
+    op: Mutex<()>,
+    neg: StdMutex<Negotiator>,
+    tracks: StdMutex<Vec<TrackInfo>>,
+    closed: AtomicBool,
+    retry_after: Duration,
+}
+
+impl VoiceSession {
+    pub(crate) fn new(
+        channel_id: &str,
+        connection_id: &str,
+        media: Arc<dyn PeerMedia>,
+        io: Arc<dyn SessionIo>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            channel_id: channel_id.to_owned(),
+            connection_id: connection_id.to_owned(),
+            media,
+            io,
+            op: Mutex::new(()),
+            neg: StdMutex::new(Negotiator::new()),
+            tracks: StdMutex::default(),
+            closed: AtomicBool::new(false),
+            retry_after: RETRY_AFTER,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry_after(self: Arc<Self>, d: Duration) -> Arc<Self> {
+        let mut this = Arc::try_unwrap(self).unwrap_or_else(|_| unreachable!());
+        this.retry_after = d;
+        Arc::new(this)
+    }
+
+    fn neg(&self) -> std::sync::MutexGuard<'_, Negotiator> {
+        self.neg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Sends the first offer (§4.2 rule 1).
+    pub(crate) async fn start(self: &Arc<Self>) {
+        self.neg().want_offer();
+        self.pump().await;
+    }
+
+    /// The media's set of send tracks changed (add or remove a camera or screen share).
+    pub(crate) async fn negotiation_needed(self: &Arc<Self>) {
+        self.neg().want_offer();
+        self.pump().await;
+    }
+
+    /// Offers with new ICE credentials (§4.7).
+    pub(crate) async fn restart_ice(self: &Arc<Self>) {
+        self.neg().want_restart();
+        self.pump().await;
+    }
+
+    /// The PeerConnection's state changed: a lost or failed path restarts ICE.
+    pub(crate) async fn ice_state_changed(self: &Arc<Self>, state: MediaState) {
+        if matches!(state, MediaState::Disconnected | MediaState::Failed) {
+            self.restart_ice().await;
+        }
+    }
+
+    /// The gateway resumed: `rtc.*` may have been dropped from the replay (§8.4), so restart ICE
+    /// unless the media still flows.
+    pub(crate) async fn resumed(self: &Arc<Self>) {
+        if !matches!(
+            self.media.state(),
+            MediaState::Connected | MediaState::New | MediaState::Connecting
+        ) {
+            self.restart_ice().await;
+        }
+    }
+
+    /// Makes the offer that is due, if one is and none is outstanding. One offer is made at a
+    /// time and sent before the media engine is used for anything else, so a host offer that
+    /// arrives meanwhile finds our offer outstanding and rolls it back.
+    async fn pump(self: &Arc<Self>) {
+        if self.closed() {
+            return;
+        }
+        let _op = self.op.lock().await;
+        let Some(restart) = self.neg().take_offer() else {
+            return;
+        };
+        match self.media.create_offer(restart).await {
+            Ok(LocalOffer { sdp, tracks }) => {
+                let sdp = sdp::rewrite_msid(&sdp, &self.connection_id, &tracks);
+                let seq = self.neg().offer_sent(restart);
+                self.io.send(
+                    "rtc.offer",
+                    json!({ "connection_id": self.connection_id, "sdp": sdp, "seq": seq }),
+                );
+            }
+            Err(err) => {
+                self.neg().offer_failed(restart);
+                self.media_error("rtc.offer", &err.to_string());
+            }
+        }
+    }
+
+    fn media_error(&self, command: &str, reason: &str) {
+        self.io.emit(VoiceEvent::SignalError {
+            command: command.to_owned(),
+            code: "MEDIA".to_owned(),
+            reason: reason.to_owned(),
+        });
+    }
+
+    /// A `rtc.*` dispatch of the host.
+    pub(crate) async fn on_dispatch(self: &Arc<Self>, name: &str, data: &Value) {
+        if self.closed() || data["connection_id"].as_str() != Some(&self.connection_id) {
+            return;
+        }
+        let text = |key: &str| data[key].as_str().map(str::to_owned);
+        match name {
+            "rtc.offer" => self.on_offer(&text("sdp").unwrap_or_default(), data["seq"].as_u64()).await,
+            "rtc.answer" => {
+                let _op = self.op.lock().await;
+                if self.neg().host_answer(data["seq"].as_u64().unwrap_or(0))
+                    && let Err(err) = self.media.accept_answer(text("sdp").unwrap_or_default()).await
+                {
+                    self.media_error("rtc.answer", &err.to_string());
+                }
+                drop(_op);
+                self.pump().await;
+            }
+            "rtc.candidate" => {
+                if let Err(err) = self.media.add_candidate(text("candidate"), text("sdp_mid")).await {
+                    tracing::debug!(%err, "remote candidate refused");
+                }
+            }
+            "rtc.tracks" => {
+                let tracks: Vec<TrackInfo> =
+                    serde_json::from_value(data["tracks"].clone()).unwrap_or_default();
+                *self
+                    .tracks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = tracks.clone();
+                self.io.emit(VoiceEvent::Tracks {
+                    connection_id: self.connection_id.clone(),
+                    tracks,
+                });
+            }
+            "rtc.layers" => self.io.emit(VoiceEvent::Layers {
+                mid: text("mid").unwrap_or_default(),
+                active: serde_json::from_value(data["active"].clone()).unwrap_or_default(),
+            }),
+            _ => {}
+        }
+    }
+
+    async fn on_offer(self: &Arc<Self>, sdp: &str, seq: Option<u64>) {
+        let Some(seq) = seq else { return };
+        {
+            let _op = self.op.lock().await;
+            // Perfect negotiation, client polite (§4.2 rule 4): our own offer, if outstanding,
+            // yields and is made again after the answer.
+            if self.neg().host_offer()
+                && let Err(err) = self.media.rollback().await
+            {
+                self.media_error("rtc.offer", &err.to_string());
+            }
+            match self.media.accept_offer(sdp.to_owned()).await {
+                Ok(answer) => self.io.send(
+                    "rtc.answer",
+                    json!({ "connection_id": self.connection_id, "sdp": answer, "seq": seq }),
+                ),
+                Err(err) => self.media_error("rtc.offer", &err.to_string()),
+            }
+            self.neg().host_offer_done();
+        }
+        self.pump().await;
+    }
+
+    /// The host refused a command of ours (Command Error `code`, with `details`).
+    pub(crate) async fn on_command_error(
+        self: &Arc<Self>,
+        command: &str,
+        code: &str,
+        details: &Value,
+    ) {
+        if self.closed() || command != "rtc.offer" {
+            return;
+        }
+        let refusal = {
+            let _op = self.op.lock().await;
+            let refusal = self.neg().offer_refused(code);
+            if refusal != Refusal::Stale
+                && let Err(err) = self.media.rollback().await
+            {
+                self.media_error("rtc.offer", &err.to_string());
+            }
+            refusal
+        };
+        match refusal {
+            Refusal::Stale => {}
+            Refusal::GiveUp => self.io.emit(VoiceEvent::SignalError {
+                command: command.to_owned(),
+                code: code.to_owned(),
+                reason: details["reason"].as_str().unwrap_or_default().to_owned(),
+            }),
+            Refusal::RetryAfterHostOffer => {
+                // The host's offer normally follows at once; if it does not, offer anyway.
+                let this = Arc::clone(self);
+                crate::rt::spawn(async move {
+                    crate::rt::sleep(this.retry_after).await;
+                    this.neg().retry_timeout();
+                    this.pump().await;
+                });
+            }
+        }
+    }
+
+    /// A local ICE candidate (`None`: end of candidates), trickled to the host.
+    pub(crate) fn send_candidate(&self, candidate: Option<String>, sdp_mid: Option<String>) {
+        if !self.closed() {
+            self.io.send(
+                "rtc.candidate",
+                json!({ "connection_id": self.connection_id, "candidate": candidate, "sdp_mid": sdp_mid }),
+            );
+        }
+    }
+
+    /// Chooses the simulcast layer of received video tracks (§4.5).
+    pub(crate) fn subscribe(&self, choices: &[LayerChoice]) {
+        if !self.closed() {
+            self.io.send(
+                "rtc.subscribe",
+                json!({ "connection_id": self.connection_id, "tracks": choices }),
+            );
+        }
+    }
+
+    pub(crate) fn tracks(&self) -> Vec<TrackInfo> {
+        self.tracks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_ice_servers(&self, servers: Vec<IceServer>) {
+        self.media.set_ice_servers(servers);
+    }
+
+    /// Ends the session and closes the media. Idempotent.
+    pub(crate) fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.media.close();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

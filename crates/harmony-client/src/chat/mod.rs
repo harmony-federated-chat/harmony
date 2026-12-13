@@ -39,6 +39,7 @@ mod renew;
 mod status;
 mod storage;
 mod threads;
+mod voice;
 
 pub use account::REPORT_REASONS;
 pub use auth::{StaticTokenSource, TokenSource};
@@ -84,6 +85,17 @@ pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate
 pub use storage::FileStore;
 pub use storage::Persist;
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
+pub use voice::{
+    Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, LayerChoice, LocalOffer,
+    LocalTrack, MediaState, ModerationPatch, PeerMedia, Speaking, TrackInfo, VoiceEvent,
+    VoiceState, rewrite_msid,
+};
+
+/// The gateway service name of harmony-voice (spec §8.1).
+pub const VOICE_SERVICE: &str = "harmony-voice";
+
+/// The versions of harmony-voice this client speaks (core §13.4 syntax).
+pub const VOICE_SUPPORTED_VERSIONS: &str = "0.1";
 
 /// The gateway service name of the extension (spec §6.1).
 pub const SERVICE: &str = "harmony-chat";
