@@ -15,6 +15,9 @@ pub mod personas;
 mod rt;
 pub mod seal;
 pub mod services;
+/// SFrame (harmony-voice §6), re-exported for media engines outside this repository (the
+/// desktop's), which get the harmony crates through this one.
+pub use harmony_sframe as sframe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
 
