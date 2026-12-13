@@ -140,10 +140,12 @@ impl Negotiator {
         self.wait_for_host = false;
     }
 
+    #[cfg(test)]
     pub(crate) const fn waiting_for_host(&self) -> bool {
         self.wait_for_host
     }
 
+    #[cfg(test)]
     pub(crate) const fn has_outstanding(&self) -> bool {
         self.outstanding.is_some()
     }

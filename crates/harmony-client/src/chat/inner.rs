@@ -69,6 +69,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) pairing: StdMutex<super::approval::Pairing>,
     /// What the host last said about this session's continuity mode (core §11.3).
     continuity: StdMutex<harmony_core::continuity::ContinuityState>,
+    /// harmony-voice: the host's voice state and this device's connection.
+    pub(crate) voice: super::voice::VoiceHost,
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -142,6 +144,7 @@ impl<S: ClientStorage> Inner<S> {
             waiting: std::sync::atomic::AtomicBool::new(false),
             pairing: StdMutex::default(),
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
+            voice: super::voice::VoiceHost::default(),
         }
     }
 
@@ -341,6 +344,7 @@ impl<S: ClientStorage> Inner<S> {
                         self.set_continuity(harmony_core::continuity::ContinuityState::Normal);
                     }
                     self.emit(Event::Connected { resumed });
+                    self.voice_connected(resumed);
                 }
                 GatewayEvent::Disconnected { reason, .. } => {
                     self.emit(Event::Disconnected { reason });
@@ -398,6 +402,10 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_extension(self: &Arc<Self>, env: GwEnvelope) {
+        if env.n == GatewayNamespace::Extension(super::voice::voice_namespace()) {
+            self.on_voice(env).await;
+            return;
+        }
         if env.n != GatewayNamespace::Extension(chat_namespace()) {
             return;
         }

@@ -1,0 +1,622 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! The voice client of one host connection: capability probe, the `harmony-voice` service
+//! channel, the HTTP routes (§7) and the session of this device's connection.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use harmony_core::gateway::{Envelope, GatewayNamespace};
+use reqwest::Method;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+use super::cache::VoiceCache;
+use super::media::{PeerMedia, SessionIo};
+use super::model::{
+    Call, CallPage, IceServers, JoinInfo, JoinOptions, ModerationPatch, Speaking, VoiceState,
+};
+use super::session::VoiceSession;
+use super::{BASE_PATH, VoiceEvent, voice_namespace};
+use crate::chat::error::{ChatError, ChatResult};
+use crate::chat::events::Event;
+use crate::chat::http::Api;
+use crate::chat::inner::{ClientStorage, Inner};
+use crate::gateway::GatewayClient;
+use crate::gateway::transport::{BoxFuture, MaybeSend, MaybeSync};
+
+/// How long a join waits for `voice.ready` of the new service channel (§8.1).
+const READY_WAIT: Duration = Duration::from_secs(10);
+/// Renew ICE credentials this long before they expire.
+const ICE_MARGIN_MS: u64 = 5 * 60 * 1000;
+
+/// Makes the media engine of a new connection from the join's answer (its ICE servers). Kept
+/// by the client to join again after a move or a lost connection. Any closure
+/// `Fn(JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>>` is one.
+pub trait MediaMaker: MaybeSend + MaybeSync + 'static {
+    /// Makes the PeerConnection for the connection `join` describes.
+    fn make(&self, join: JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>>;
+}
+
+impl<F> MediaMaker for F
+where
+    F: Fn(JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>> + MaybeSend + MaybeSync + 'static,
+{
+    fn make(&self, join: JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>> {
+        self(join)
+    }
+}
+
+/// A shared [`MediaMaker`].
+pub type MediaFactory = Arc<dyn MediaMaker>;
+
+struct Active {
+    session: Arc<VoiceSession>,
+    options: JoinOptions,
+    factory: MediaFactory,
+}
+
+/// What a host connection keeps for voice.
+#[derive(Default)]
+pub(crate) struct VoiceHost {
+    cache: StdMutex<VoiceCache>,
+    /// Whether the host lists `harmony-voice` (probed once).
+    available: StdMutex<Option<bool>>,
+    active: StdMutex<Option<Active>>,
+    /// What a join again after a lost connection needs, once the session is gone.
+    pub(crate) rejoin: StdMutex<Option<(JoinOptions, MediaFactory)>>,
+    ready: Notify,
+    subscribed: AtomicBool,
+}
+
+/// The gateway side of a session.
+struct HostIo {
+    gateway: GatewayClient,
+    events: mpsc::UnboundedSender<Event>,
+    host: String,
+}
+
+impl SessionIo for HostIo {
+    fn send(&self, name: &str, data: Value) {
+        self.gateway.send(Envelope::new(
+            GatewayNamespace::Extension(voice_namespace()),
+            1,
+            Some(json!({ "t": name, "data": data })),
+        ));
+    }
+
+    fn emit(&self, event: VoiceEvent) {
+        let _ = self.events.send(Event::Voice {
+            host: self.host.clone(),
+            event,
+        });
+    }
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl<S: ClientStorage> Inner<S> {
+    fn voice_api(&self) -> Api {
+        self.api.with_base(BASE_PATH)
+    }
+
+    fn voice_io(&self) -> Arc<HostIo> {
+        Arc::new(HostIo {
+            gateway: self.gateway.clone(),
+            events: self.events.clone(),
+            host: self.host.clone(),
+        })
+    }
+
+    pub(crate) fn voice_session(&self) -> Option<Arc<VoiceSession>> {
+        lock(&self.voice.active)
+            .as_ref()
+            .map(|a| Arc::clone(&a.session))
+    }
+
+    /// Whether the host lists `harmony-voice` in a version this client speaks (§1.2). Asked
+    /// once.
+    pub(crate) async fn voice_available(&self) -> bool {
+        if let Some(known) = *lock(&self.voice.available) {
+            return known;
+        }
+        let found = async {
+            let caps = crate::extensions::fetch(self.api.http(), self.api.server())
+                .await
+                .ok()?;
+            let wanted = crate::chat::VOICE_SUPPORTED_VERSIONS.parse().ok()?;
+            caps.negotiate(crate::chat::VOICE_SERVICE, &wanted).ok()
+        }
+        .await
+        .is_some();
+        *lock(&self.voice.available) = Some(found);
+        found
+    }
+
+    /// A connection to the host opened: on a fresh session, subscribe the voice service
+    /// channel when the host has voice (§8.1); after a resume, tell the session.
+    pub(crate) fn voice_connected(self: &Arc<Self>, resumed: bool) {
+        let this = Arc::clone(self);
+        crate::rt::spawn(async move {
+            if resumed {
+                if let Some(session) = this.voice_session() {
+                    session.resumed().await;
+                }
+            } else if this.voice_available().await {
+                this.voice_subscribe_channel();
+            }
+        });
+    }
+
+    fn voice_subscribe_channel(&self) {
+        if !self.voice.subscribed.swap(true, Ordering::SeqCst) {
+            self.gateway.subscribe(crate::chat::VOICE_SERVICE);
+        }
+    }
+
+    /// Subscribes the service channel (if not yet) and waits for `voice.ready`.
+    async fn voice_ready(&self) -> ChatResult<()> {
+        if !self.voice_available().await {
+            return Err(ChatError::protocol(format!(
+                "{} does not offer voice",
+                self.host
+            )));
+        }
+        let waiting = self.voice.ready.notified();
+        tokio::pin!(waiting);
+        waiting.as_mut().enable();
+        if lock(&self.voice.cache).is_ready() {
+            return Ok(());
+        }
+        self.voice_subscribe_channel();
+        crate::rt::timeout(READY_WAIT, waiting)
+            .await
+            .map_err(|_| ChatError::Timeout("voice.ready".to_owned()))
+    }
+
+    // ---- gateway ---------------------------------------------------------------
+
+    pub(crate) async fn on_voice(self: &Arc<Self>, env: Envelope) {
+        let d = env.d.unwrap_or(Value::Null);
+        let name = d["t"].as_str().unwrap_or_default().to_owned();
+        match env.op {
+            0 => self.voice_dispatch(&name, &d["data"]).await,
+            2 => {
+                let code = d["code"].as_str().unwrap_or_default();
+                match self.voice_session() {
+                    Some(session) if name.starts_with("rtc.") => {
+                        session.on_command_error(&name, code, &d["details"]).await;
+                    }
+                    _ => self.emit(Event::Voice {
+                        host: self.host.clone(),
+                        event: VoiceEvent::SignalError {
+                            command: name,
+                            code: code.to_owned(),
+                            reason: d["details"]["reason"]
+                                .as_str()
+                                .or_else(|| d["message"].as_str())
+                                .unwrap_or_default()
+                                .to_owned(),
+                        },
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn voice_emit(&self, event: VoiceEvent) {
+        self.emit(Event::Voice {
+            host: self.host.clone(),
+            event,
+        });
+    }
+
+    async fn voice_dispatch(self: &Arc<Self>, name: &str, data: &Value) {
+        match name {
+            "voice.ready" => {
+                let ready = lock(&self.voice.cache).ready(data);
+                self.voice_emit(VoiceEvent::Ready);
+                self.voice.ready.notify_waiters();
+                self.voice_check_own(ready.own);
+            }
+            "voice_state.update" => {
+                let state = lock(&self.voice.cache).update(data);
+                if let Some(state) = state {
+                    self.voice_emit(VoiceEvent::StateUpdated(state));
+                }
+            }
+            "voice_state.remove" => {
+                let gone = lock(&self.voice.cache).remove(data);
+                self.voice_emit(VoiceEvent::StateRemoved {
+                    channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+                    connection_id: data["connection_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    fid: data["fid"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| gone.map(|g| g.fid))
+                        .unwrap_or_default(),
+                    reason: data["reason"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            "voice.speaking" => {
+                let speaking = lock(&self.voice.cache).set_speaking(data);
+                if let Some(speaking) = speaking {
+                    self.voice_emit(VoiceEvent::Speaking(speaking));
+                }
+            }
+            "voice.disconnect" => self.on_voice_disconnect(data).await,
+            "call.create" | "call.update" | "call.end" => {
+                lock(&self.voice.cache).call_event(name, data);
+                self.voice_emit(VoiceEvent::Call {
+                    name: name.to_owned(),
+                    call: data.clone(),
+                });
+            }
+            "call.ring" => self.voice_emit(VoiceEvent::CallRing {
+                call: data["call"].clone(),
+                muted: data["muted"].as_bool().unwrap_or(false),
+            }),
+            "call.ring_stop" => self.voice_emit(VoiceEvent::CallRingStop {
+                channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+                call_id: data["call_id"].as_str().unwrap_or_default().to_owned(),
+                reason: data["reason"].as_str().unwrap_or_default().to_owned(),
+            }),
+            "call.missed" => self.voice_emit(VoiceEvent::CallMissed {
+                channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+                call_id: data["call_id"].as_str().unwrap_or_default().to_owned(),
+                from: data["from"].as_str().unwrap_or_default().to_owned(),
+            }),
+            n if n.starts_with("rtc.") => {
+                if let Some(session) = self.voice_session() {
+                    session.on_dispatch(n, data).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `voice.ready` after a gateway reconnect that could not resume (§4.7): if the host no
+    /// longer has our connection, the session is gone; join again.
+    fn voice_check_own(self: &Arc<Self>, own: Option<VoiceState>) {
+        let active = lock(&self.voice.active);
+        let Some(a) = active.as_ref() else { return };
+        if own.is_some_and(|o| o.connection_id == a.session.connection_id) {
+            return;
+        }
+        let channel_id = a.session.channel_id.clone();
+        drop(active);
+        let this = Arc::clone(self);
+        crate::rt::spawn(async move {
+            this.voice_end(&channel_id);
+            this.voice_emit(VoiceEvent::Lost {
+                channel_id: channel_id.clone(),
+            });
+            this.voice_rejoin(&channel_id).await;
+        });
+    }
+
+    /// The host ended this device's connection (§8.2).
+    async fn on_voice_disconnect(self: &Arc<Self>, data: &Value) {
+        let connection_id = data["connection_id"].as_str().unwrap_or_default();
+        let channel_id = data["channel_id"].as_str().unwrap_or_default();
+        let ours = self
+            .voice_session()
+            .is_some_and(|s| s.connection_id == connection_id);
+        let to = data["to_channel_id"].as_str().map(str::to_owned);
+        let reason = data["reason"].as_str().unwrap_or_default().to_owned();
+        let rejoin = if ours {
+            // The moved device joins the new room with the same media factory (§2.5).
+            self.voice_end(channel_id);
+            lock(&self.voice.rejoin)
+                .take()
+                .filter(|_| reason == "moved" && to.is_some())
+        } else {
+            None
+        };
+        self.voice_emit(VoiceEvent::Disconnected {
+            channel_id: channel_id.to_owned(),
+            connection_id: connection_id.to_owned(),
+            reason,
+            to_channel_id: to.clone(),
+            by: data["by"].as_str().map(str::to_owned),
+        });
+        if let (Some((options, factory)), Some(to)) = (rejoin, to) {
+            let this = Arc::clone(self);
+            crate::rt::spawn(async move {
+                if let Err(err) = this.voice_join(&to, options, factory).await {
+                    tracing::warn!(%err, "joining the room moved to failed");
+                }
+            });
+        }
+    }
+
+    /// Joins `channel_id` again with the options and media factory of the lost connection.
+    async fn voice_rejoin(self: &Arc<Self>, channel_id: &str) {
+        let Some((options, factory)) = lock(&self.voice.rejoin).take() else {
+            return;
+        };
+        if let Err(err) = self.voice_join(channel_id, options, factory).await {
+            tracing::warn!(%err, "joining again failed");
+        }
+    }
+
+    /// Drops the session of `channel_id` and closes its media. The factory stays for a rejoin.
+    fn voice_end(&self, channel_id: &str) {
+        let mut active = lock(&self.voice.active);
+        if active
+            .as_ref()
+            .is_some_and(|a| a.session.channel_id == channel_id)
+            && let Some(a) = active.take()
+        {
+            a.session.close();
+            // Keep what a rejoin needs without a live session.
+            drop(active);
+            *lock(&self.voice.rejoin) = Some((a.options, a.factory));
+        }
+    }
+
+    // ---- calls from the application -----------------------------------------------
+
+    /// Joins the voice channel (or DM call) `channel_id`: `POST .../voice`, then the media
+    /// engine `factory` makes from the answer, then the first offer (§2.3, §4.2).
+    pub(crate) async fn voice_join(
+        self: &Arc<Self>,
+        channel_id: &str,
+        options: JoinOptions,
+        factory: MediaFactory,
+    ) -> ChatResult<JoinInfo> {
+        self.voice_ready().await?;
+        let mut body = json!({ "self_mute": options.self_mute, "self_deaf": options.self_deaf });
+        if options.ring {
+            body["ring"] = json!(true);
+        }
+        let api = self.voice_api();
+        let path = format!("/channels/{channel_id}/voice");
+        let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
+        lock(&self.voice.cache).joined(&info.state, &info.participants);
+        let media = match factory.make(info.clone()).await {
+            Ok(media) => media,
+            Err(err) => {
+                // The host holds a connection now: give it back.
+                let _ = api.call(Method::DELETE, &path, &[], None).await;
+                return Err(err);
+            }
+        };
+        let session = VoiceSession::new(
+            channel_id,
+            &info.state.connection_id,
+            media,
+            self.voice_io(),
+        );
+        let old = lock(&self.voice.active).replace(Active {
+            session: Arc::clone(&session),
+            options,
+            factory,
+        });
+        if let Some(old) = old {
+            old.session.close();
+        }
+        self.voice_emit(VoiceEvent::Joined {
+            channel_id: channel_id.to_owned(),
+            connection_id: info.state.connection_id.clone(),
+        });
+        self.spawn_ice_refresh(&session, info.expires_at);
+        session.start().await;
+        Ok(info)
+    }
+
+    /// Leaves the room: `DELETE .../voice`, and closes the media.
+    pub(crate) async fn voice_leave(&self, channel_id: &str) -> ChatResult<()> {
+        let ours = self
+            .voice_session()
+            .filter(|s| s.channel_id == channel_id)
+            .map(|s| s.connection_id.clone());
+        if ours.is_some() {
+            self.voice_end(channel_id);
+            *lock(&self.voice.rejoin) = None;
+        }
+        self.voice_api()
+            .call(Method::DELETE, &format!("/channels/{channel_id}/voice"), &[], None)
+            .await?;
+        if let Some(connection_id) = ours {
+            // The host's `voice_state.remove` follows; the cache must not show us in the room
+            // in the meantime.
+            lock(&self.voice.cache)
+                .remove(&json!({ "channel_id": channel_id, "connection_id": connection_id }));
+        }
+        Ok(())
+    }
+
+    /// Fetches fresh credentials a little before the join's expire (§5.3) and hands them to
+    /// the media engine for its next ICE restart.
+    fn spawn_ice_refresh(self: &Arc<Self>, session: &Arc<VoiceSession>, expires_at: u64) {
+        if expires_at == 0 {
+            return;
+        }
+        let (this, session) = (Arc::downgrade(self), Arc::downgrade(session));
+        crate::rt::spawn(async move {
+            let mut expires_at = expires_at;
+            loop {
+                let wait = expires_at
+                    .saturating_sub(crate::chat::now_ms())
+                    .saturating_sub(ICE_MARGIN_MS)
+                    .max(30_000);
+                crate::rt::sleep(Duration::from_millis(wait)).await;
+                let (Some(this), Some(session)) = (this.upgrade(), session.upgrade()) else {
+                    return;
+                };
+                if this.voice_session().is_none_or(|s| !Arc::ptr_eq(&s, &session)) {
+                    return;
+                }
+                match this.voice_ice_servers().await {
+                    Ok(fresh) => {
+                        expires_at = fresh.expires_at;
+                        session.set_ice_servers(fresh.ice_servers);
+                        if expires_at == 0 {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "refreshing the ICE servers failed");
+                        expires_at = crate::chat::now_ms() + 60_000 + ICE_MARGIN_MS;
+                    }
+                }
+            }
+        });
+    }
+
+    /// `GET /ice-servers` (§5.3).
+    pub(crate) async fn voice_ice_servers(&self) -> ChatResult<IceServers> {
+        self.voice_api()
+            .typed(Method::GET, "/ice-servers", &[], None)
+            .await
+    }
+
+    pub(crate) async fn voice_set_self(
+        &self,
+        channel_id: &str,
+        self_mute: Option<bool>,
+        self_deaf: Option<bool>,
+    ) -> ChatResult<VoiceState> {
+        let body = json!({ "self_mute": self_mute, "self_deaf": self_deaf });
+        let body = Value::Object(
+            body.as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let state: VoiceState = self
+            .voice_api()
+            .typed(Method::PATCH, &format!("/channels/{channel_id}/voice/me"), &[], Some(&body))
+            .await?;
+        lock(&self.voice.cache).update(&serde_json::to_value(&state).unwrap_or_default());
+        Ok(state)
+    }
+
+    /// `PATCH /channels/{cid}/voice/{fid}`: server mute or deafen (§2.5), or move (`to`:
+    /// `Some(Some(channel))`) or disconnect (`Some(None)`) a participant. A disconnect or a move
+    /// answers `None`.
+    pub(crate) async fn voice_moderate(
+        &self,
+        channel_id: &str,
+        fid: &str,
+        patch: &ModerationPatch,
+        to: Option<Option<&str>>,
+    ) -> ChatResult<Option<VoiceState>> {
+        let mut body = serde_json::to_value(patch).map_err(|e| ChatError::protocol(e.to_string()))?;
+        if let Some(to) = to {
+            body["channel_id"] = json!(to);
+        }
+        let answer = self
+            .voice_api()
+            .call(Method::PATCH, &format!("/channels/{channel_id}/voice/{fid}"), &[], Some(&body))
+            .await?;
+        Ok(serde_json::from_value(answer).ok())
+    }
+
+    /// `PATCH /communities/{id}/members/{fid}/voice`: the stored server mute and deafen of a
+    /// member who is not connected (§2.5). Returns `(server_mute, server_deaf)`.
+    pub(crate) async fn voice_member(
+        &self,
+        community_id: &str,
+        fid: &str,
+        patch: &ModerationPatch,
+    ) -> ChatResult<(bool, bool)> {
+        let body = serde_json::to_value(patch).map_err(|e| ChatError::protocol(e.to_string()))?;
+        let answer = self
+            .voice_api()
+            .call(
+                Method::PATCH,
+                &format!("/communities/{community_id}/members/{fid}/voice"),
+                &[],
+                Some(&body),
+            )
+            .await?;
+        Ok((
+            answer["server_mute"].as_bool().unwrap_or(false),
+            answer["server_deaf"].as_bool().unwrap_or(false),
+        ))
+    }
+
+    /// `GET /channels/{cid}/voice`: the participants as the host lists them now.
+    pub(crate) async fn voice_participants(&self, channel_id: &str) -> ChatResult<Vec<VoiceState>> {
+        let answer = self
+            .voice_api()
+            .call(Method::GET, &format!("/channels/{channel_id}/voice"), &[], None)
+            .await?;
+        Ok(serde_json::from_value(answer["items"].clone()).unwrap_or_default())
+    }
+
+    // The DM call routes (§7) exist in the spec; the V1b server has none of them yet (V1h), so
+    // these answer 404 until it does.
+
+    pub(crate) async fn call_get(&self, channel_id: &str) -> ChatResult<Call> {
+        self.voice_api()
+            .call(Method::GET, &format!("/channels/{channel_id}/call"), &[], None)
+            .await
+    }
+
+    pub(crate) async fn call_ring(&self, channel_id: &str, fids: &[String]) -> ChatResult<Call> {
+        let body = if fids.is_empty() { json!({}) } else { json!({ "fids": fids }) };
+        self.voice_api()
+            .call(Method::POST, &format!("/channels/{channel_id}/call/ring"), &[], Some(&body))
+            .await
+    }
+
+    pub(crate) async fn call_decline(&self, channel_id: &str) -> ChatResult<()> {
+        self.voice_api()
+            .call(Method::POST, &format!("/channels/{channel_id}/call/decline"), &[], None)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn calls_list(
+        &self,
+        channel_id: &str,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> ChatResult<CallPage> {
+        let mut query = Vec::new();
+        if let Some(after) = after {
+            query.push(("after", after.to_owned()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        self.voice_api()
+            .typed(Method::GET, &format!("/channels/{channel_id}/calls"), &query, None)
+            .await
+    }
+
+    // ---- reads ------------------------------------------------------------------
+
+    pub(crate) fn voice_room(&self, channel_id: &str) -> Vec<VoiceState> {
+        lock(&self.voice.cache).room(channel_id)
+    }
+
+    pub(crate) fn voice_busy_rooms(&self) -> Vec<String> {
+        lock(&self.voice.cache).busy_rooms()
+    }
+
+    pub(crate) fn voice_speaking(&self, channel_id: &str) -> Option<Speaking> {
+        lock(&self.voice.cache).speaking(channel_id)
+    }
+
+    pub(crate) fn voice_calls(&self) -> Vec<Call> {
+        lock(&self.voice.cache).calls()
+    }
+
+    pub(crate) fn voice_own(&self) -> Option<VoiceState> {
+        lock(&self.voice.cache).own()
+    }
+}

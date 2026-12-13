@@ -50,6 +50,23 @@ impl Api {
             .map_err(|e| ChatError::Transport(format!("upgrading the session: {e}")))
     }
 
+    /// The same server and credentials under another extension's base path (harmony-voice).
+    pub(crate) fn with_base(&self, base_path: &str) -> Self {
+        Self {
+            base: format!("{}{base_path}", self.server),
+            ..self.clone()
+        }
+    }
+
+    /// The server's URL without the extension's path.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub(crate) fn new(server_url: &str, tokens: Arc<dyn TokenSource>) -> ChatResult<Self> {
         let server = server_url.trim_end_matches('/');
         let url = reqwest::Url::parse(server)

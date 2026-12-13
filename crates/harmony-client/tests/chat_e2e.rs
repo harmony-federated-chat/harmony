@@ -27,7 +27,8 @@ use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
     FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, NotificationLevel,
     NotificationUpdate, Pending, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
-    generate_push_keys,
+    generate_push_keys, IceServer, JoinOptions, LocalOffer, LocalTrack, MediaFactory, MediaState,
+    ModerationPatch, NewChannel, PeerMedia, VoiceEvent,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -181,6 +182,8 @@ struct World {
     pool: sqlx::PgPool,
     data: tempfile::TempDir,
     _attachments: tempfile::TempDir,
+    /// The voice media server of the world, to script the host's side of the signalling.
+    sfu: Arc<harmony_server::voice::testing::FakeSfu>,
 }
 
 fn hex(n: usize) -> String {
@@ -216,7 +219,10 @@ impl World {
         let gateway = GatewayState::new(
             config.gateway.clone(),
             tokens.clone(),
-            Arc::new(StaticServices::new([harmony_server::chat::SERVICE])),
+            Arc::new(StaticServices::new([
+                harmony_server::chat::SERVICE,
+                harmony_server::voice::SERVICE,
+            ])),
         );
         let state = AppState::new(config, pool.clone()).with_gateway(gateway);
         let mut settings = state.config.chat.clone();
@@ -228,7 +234,14 @@ impl World {
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         handle.install(&state.gateway);
-        let app = harmony_server::router_with(state, vec![extension]);
+        // harmony-voice with a media server that moves no media but checks the signalling.
+        let sfu = Arc::new(harmony_server::voice::testing::FakeSfu::default());
+        let (voice_extension, voice_handle) = harmony_server::voice::extension_with_handle(
+            &handle,
+            harmony_server::voice::VoiceServices::new(&state).with_sfu(sfu.clone()),
+        );
+        voice_handle.install(&state.gateway);
+        let app = harmony_server::router_with(state, vec![extension, voice_extension]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -246,6 +259,7 @@ impl World {
             pool,
             data: tempfile::tempdir().unwrap(),
             _attachments: attachments,
+            sfu,
         })
     }
 
@@ -2461,4 +2475,362 @@ async fn notification_settings_sync_across_devices() {
     );
     phone.stop();
     laptop.stop();
+}
+
+
+// ---- voice (V1e) ------------------------------------------------------------------------
+
+/// A scripted media engine: it makes SDP of the shape a browser makes (random stream and
+/// track ids in the msid, which core must rewrite), answers the host's offers, and records what
+/// core asked of it.
+struct ScriptedMedia {
+    log: std::sync::Mutex<Vec<String>>,
+    camera: std::sync::atomic::AtomicBool,
+}
+
+impl ScriptedMedia {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            log: std::sync::Mutex::default(),
+            camera: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn note(&self, what: impl Into<String>) {
+        self.log.lock().unwrap().push(what.into());
+    }
+}
+
+struct Media(Arc<ScriptedMedia>);
+
+impl PeerMedia for Media {
+    fn create_offer(
+        &self,
+        ice_restart: bool,
+    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<LocalOffer>>
+    {
+        self.0.note(format!("create_offer restart={ice_restart}"));
+        let camera = self.0.camera.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            let mut sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\n\
+                           a=msid:{rnd-stream} {rnd-audio}\r\n"
+                .to_owned();
+            let mut tracks = vec![LocalTrack {
+                mid: "0".into(),
+                track: "audio".into(),
+            }];
+            if camera {
+                sdp += "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=sendonly\r\n\
+                        a=msid:{rnd-stream} {rnd-video}\r\n";
+                tracks.push(LocalTrack {
+                    mid: "1".into(),
+                    track: "camera".into(),
+                });
+            }
+            Ok(LocalOffer { sdp, tracks })
+        })
+    }
+
+    fn accept_offer(
+        &self,
+        sdp: String,
+    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<String>>
+    {
+        self.0.note(format!("accept_offer {sdp}"));
+        Box::pin(async { Ok("v=0\r\ns=client-answer\r\n".to_owned()) })
+    }
+
+    fn accept_answer(
+        &self,
+        sdp: String,
+    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<()>>
+    {
+        self.0.note(format!("accept_answer {}", sdp.trim()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn rollback(
+        &self,
+    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<()>>
+    {
+        self.0.note("rollback");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn add_candidate(
+        &self,
+        _candidate: Option<String>,
+        _sdp_mid: Option<String>,
+    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<()>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn state(&self) -> MediaState {
+        MediaState::Connected
+    }
+
+    fn set_ice_servers(&self, _servers: Vec<IceServer>) {}
+
+    fn close(&self) {
+        self.0.note("close");
+    }
+}
+
+/// A factory that hands out `media` (and notes which connection it was made for).
+fn factory_of(media: Arc<ScriptedMedia>) -> MediaFactory {
+    Arc::new(move |join: harmony_client::chat::JoinInfo| {
+        media.note(format!("made for {}", join.state.connection_id));
+        let engine: Arc<dyn PeerMedia> = Arc::new(Media(media.clone()));
+        Box::pin(async move { Ok(engine) })
+            as harmony_client::gateway::transport::BoxFuture<'static, _>
+    })
+}
+
+async fn voice_channel(owner: &Dev, community: &str, name: &str) -> String {
+    owner
+        .c()
+        .create_channel(
+            community,
+            &NewChannel {
+                kind: "voice".into(),
+                name: name.into(),
+                topic: None,
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+async fn media_log_has(media: &Arc<ScriptedMedia>, what: &str) {
+    let what = what.to_owned();
+    eventually(&format!("the media log has {what}"), || {
+        let found = media.log().iter().any(|l| l.contains(&what));
+        async move { found }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_scripted_client_joins_renegotiates_and_leaves_a_voice_channel() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let mut alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "lounge").await;
+
+    // The host lists voice, and the client knows it.
+    assert!(alice.c().voice_available(&room).await);
+
+    // Alice joins: the join answer comes first, then the media is made, then the first offer.
+    let alice_media = ScriptedMedia::new();
+    let info = alice
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory_of(alice_media.clone()))
+        .await
+        .unwrap();
+    let alice_conn = info.state.connection_id.clone();
+    assert_eq!(info.state.fid, a);
+    assert!(alice_media.log()[0].starts_with("made for "));
+    // The server accepted the first offer: its msid was rewritten to `<connection_id> audio`
+    // (it refuses any other), and the answer is applied.
+    media_log_has(&alice_media, "accept_answer v=0").await;
+    let first = w.sfu.calls().into_iter().find_map(|c| match c {
+        harmony_server::voice::testing::FakeCall::Offer(conn, sdp, seq) if conn == alice_conn => {
+            Some((sdp, seq))
+        }
+        _ => None,
+    });
+    let (sdp, seq) = first.expect("the SFU got the first offer");
+    assert_eq!(seq, 1);
+    assert!(sdp.contains(&format!("a=msid:{alice_conn} audio")), "{sdp}");
+    assert!(!sdp.contains("rnd-"), "{sdp}");
+
+    // Bob joins; both caches show both participants.
+    let bob_media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&room, JoinOptions::default(), factory_of(bob_media.clone()))
+        .await
+        .unwrap();
+    eventually("alice sees bob in the room", || {
+        let n = alice.c().voice_room(&room).len();
+        async move { n == 2 }
+    })
+    .await;
+    assert_eq!(bob.c().voice_room(&room).len(), 2);
+    assert_eq!(alice.c().voice_own().unwrap().connection_id, alice_conn);
+
+    // Alice starts her camera: a second offer with two send tracks (seq 2).
+    alice_media
+        .camera
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    alice.c().voice_negotiation_needed(&room).await;
+    eventually("the SFU got the offer with the camera", || {
+        let offers = w
+            .sfu
+            .calls()
+            .into_iter()
+            .filter(|c| {
+                matches!(c, harmony_server::voice::testing::FakeCall::Offer(conn, sdp, 2)
+                    if *conn == alice_conn && sdp.contains(&format!("a=msid:{alice_conn} camera")))
+            })
+            .count();
+        async move { offers == 1 }
+    })
+    .await;
+    media_log_has(&alice_media, "accept_answer v=0\r\ns=fake-answer 2").await;
+
+    // The host offers (a participant joined): the client answers with the host's seq.
+    w.sfu
+        .emit(harmony_server::voice::SfuEvent::Offer {
+            connection_id: alice_conn.clone(),
+            sdp: "v=0\r\ns=host-offer\r\n".into(),
+            seq: 1,
+        })
+        .await;
+    media_log_has(&alice_media, "accept_offer v=0").await;
+    eventually("the SFU got the client's answer", || {
+        let answered = w.sfu.calls().into_iter().any(|c| {
+            matches!(c, harmony_server::voice::testing::FakeCall::Answer(conn, _, 1) if conn == alice_conn)
+        });
+        async move { answered }
+    })
+    .await;
+
+    // Tracks the host maps arrive as an event and in the cache.
+    w.sfu
+        .emit(harmony_server::voice::SfuEvent::Tracks {
+            connection_id: alice_conn.clone(),
+            tracks: vec![harmony_server::voice::TrackMapping {
+                mid: "3".into(),
+                source: bob.c().voice_own().unwrap().connection_id,
+                track: harmony_server::voice::TrackKind::Camera,
+            }],
+        })
+        .await;
+    let tracks = alice
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::Tracks { tracks, .. },
+                ..
+            } if !tracks.is_empty() => Some(tracks.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(tracks[0].mid, "3");
+    assert_eq!(tracks[0].track, "camera");
+    assert_eq!(alice.c().voice_tracks(&room).len(), 1);
+
+    // Mute: Bob's cache follows.
+    alice
+        .c()
+        .voice_set_self(&room, Some(true), None)
+        .await
+        .unwrap();
+    eventually("bob sees alice muted", || {
+        let muted = bob
+            .c()
+            .voice_room(&room)
+            .iter()
+            .any(|s| s.fid == a && s.self_mute);
+        async move { muted }
+    })
+    .await;
+
+    // Leaving closes the media and the room empties for Bob.
+    alice.c().voice_leave(&room).await.unwrap();
+    media_log_has(&alice_media, "close").await;
+    bob.expect(|e| match e {
+        Event::Voice {
+            event: VoiceEvent::StateRemoved { reason, fid, .. },
+            ..
+        } if *fid == a => Some(reason.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob.c().voice_room(&room).len(), 1);
+    assert!(alice.c().voice_own().is_none());
+    assert!(!w.sfu.connections().contains(&alice_conn));
+    bob.c().voice_leave(&room).await.unwrap();
+}
+
+#[tokio::test]
+async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let mut alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&one, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let first_conn = bob.c().voice_own().unwrap().connection_id;
+
+    // The owner server-mutes Bob.
+    alice
+        .c()
+        .voice_moderate(
+            &one,
+            &b,
+            &ModerationPatch {
+                server_mute: Some(true),
+                server_deaf: None,
+            },
+        )
+        .await
+        .unwrap();
+    eventually("bob's own state shows the server mute", || {
+        let muted = bob.c().voice_own().is_some_and(|s| s.server_mute);
+        async move { muted }
+    })
+    .await;
+
+    // Moving Bob ends his connection; the client joins the new room by itself, with a new
+    // connection and a new media engine from the same factory.
+    alice.c().voice_move(&one, &b, &two).await.unwrap();
+    let (to, conn) = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::Joined { channel_id, connection_id },
+                ..
+            } if *channel_id == two => Some((channel_id.clone(), connection_id.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(to, two);
+    assert_ne!(conn, first_conn);
+    assert!(media.log().iter().filter(|l| l.starts_with("made for")).count() == 2);
+    assert!(media.log().iter().any(|l| l == "close"), "the first engine was closed");
+    media_log_has(&media, "accept_answer v=0").await;
+
+    // A disconnect ends the connection and closes the media, no rejoin.
+    alice.c().voice_disconnect(&two, &b).await.unwrap();
+    let reason = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::Disconnected { reason, .. },
+                ..
+            } => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(reason, "disconnected");
+    assert!(bob.c().voice_own().is_none());
 }

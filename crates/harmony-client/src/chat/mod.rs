@@ -86,6 +86,7 @@ pub use storage::FileStore;
 pub use storage::Persist;
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 pub use voice::{
+    MediaFactory, MediaMaker,
     Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, LayerChoice, LocalOffer,
     LocalTrack, MediaState, ModerationPatch, PeerMedia, Speaking, TrackInfo, VoiceEvent,
     VoiceState, rewrite_msid,

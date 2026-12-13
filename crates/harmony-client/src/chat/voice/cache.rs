@@ -149,6 +149,7 @@ impl VoiceCache {
         self.rooms.values().find_map(|r| r.get(id).cloned())
     }
 
+    #[cfg(test)]
     pub(crate) fn own_connection(&self) -> Option<&str> {
         self.own.as_deref()
     }
