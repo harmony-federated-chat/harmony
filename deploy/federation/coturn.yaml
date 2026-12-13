@@ -22,5 +22,4 @@ services:
       - --fingerprint
       - --no-multicast-peers
       - --no-tls
-      - --no-dtls
       - --allowed-peer-ip=127.0.0.1
