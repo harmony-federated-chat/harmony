@@ -571,6 +571,8 @@ struct Job {
     payload: Vec<u8>,
     urgent: bool,
     topic: String,
+    /// Seconds the push service keeps the message.
+    ttl: u32,
 }
 
 enum Outcome {
@@ -688,6 +690,7 @@ impl ChatState {
                 payload: payload.to_string().into_bytes(),
                 urgent: kind.urgent(),
                 topic: topic.clone(),
+                ttl: TTL_SECS,
             };
             let state = self.clone();
             tokio::spawn(async move { state.deliver(job).await });
@@ -695,11 +698,87 @@ impl ChatState {
         Ok(())
     }
 
+    /// Whether a ring for `fid` in the DM `channel_id` is silent: the DM is muted or its level
+    /// is `none`, or the actor is on do-not-disturb (voice §3.2).
+    pub(crate) async fn call_muted(&self, fid: &str, channel_id: &str) -> bool {
+        if self.presence().effective(fid) == "dnd" {
+            return true;
+        }
+        let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT level, muted_until FROM chat_notification_settings \
+             WHERE fid = $1 AND scope = 'channel' AND scope_id = $2",
+        )
+        .bind(fid)
+        .bind(channel_id)
+        .fetch_optional(self.pool())
+        .await
+        .unwrap_or(None);
+        row.is_some_and(|(level, until)| {
+            level.as_deref() == Some("none") || until.is_some_and(|t| t > now_ms())
+        })
+    }
+
+    /// Sends a call push (voice §3.5): kind `call` to the devices of `fid` with a subscription
+    /// and no live gateway connection, or `call_end` to `only` (the devices that got `call`).
+    /// Urgent, TTL 60 s, one topic per call, never coalesced. Returns the sessions pushed to.
+    pub(crate) async fn push_call(
+        &self,
+        fid: &str,
+        kind: &str,
+        channel_id: &str,
+        call_id: &str,
+        only: Option<&[String]>,
+    ) -> Vec<String> {
+        let subs: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, session_id, endpoint, p256dh, auth FROM chat_push_subscriptions \
+             WHERE fid = $1",
+        )
+        .bind(fid)
+        .fetch_all(self.pool())
+        .await
+        .unwrap_or_default();
+        let topic = B64.encode(&Sha256::digest(call_id.as_bytes())[..24]);
+        let payload = json!({
+            "v": 1, "kind": kind, "channel_id": channel_id, "call_id": call_id,
+        })
+        .to_string()
+        .into_bytes();
+        let mut sent = Vec::new();
+        for (sub_id, session, endpoint, p256dh, auth) in subs {
+            let wanted = match only {
+                Some(sessions) => sessions.contains(&session),
+                None => !self.presence().is_connected(fid, &session),
+            };
+            let (Ok(p256dh), Ok(auth)) = (B64.decode(&p256dh), B64.decode(&auth)) else {
+                continue;
+            };
+            if !wanted {
+                continue;
+            }
+            let job = Job {
+                sub_id,
+                endpoint,
+                p256dh,
+                auth,
+                payload: payload.clone(),
+                urgent: true,
+                topic: topic.clone(),
+                ttl: 60,
+            };
+            sent.push(session);
+            let state = self.clone();
+            tokio::spawn(async move { state.deliver(job).await });
+        }
+        sent
+    }
+
     /// Sends a push once; a retryable failure is stored for the due-job sender (spec §2.21.6).
     async fn deliver(&self, job: Job) {
         match self.attempt(&job).await {
             Outcome::Done | Outcome::Drop => {}
             Outcome::Gone => self.forget_subscription(&job.sub_id).await,
+            // A call push is worthless once its TTL has passed: no retries (voice §3.5).
+            Outcome::Retry(_) if job.ttl < TTL_SECS => {}
             Outcome::Retry(after) => {
                 let now = now_ms();
                 let wait = after.unwrap_or(BACKOFF[0]);
@@ -807,6 +886,7 @@ impl ChatState {
                         payload,
                         urgent,
                         topic,
+                        ttl: TTL_SECS,
                     };
                     self.attempt(&job).await
                 }
@@ -866,7 +946,7 @@ impl ChatState {
             .header("Authorization", auth)
             .header("Content-Encoding", "aes128gcm")
             .header("Content-Type", "application/octet-stream")
-            .header("TTL", TTL_SECS.to_string())
+            .header("TTL", job.ttl.to_string())
             .header("Urgency", if job.urgent { "high" } else { "normal" })
             .header("Topic", &job.topic)
             .body(body.to_vec())

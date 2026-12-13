@@ -91,12 +91,17 @@ struct Sub {
 
 type Device = (String, String);
 
+mod calls;
+pub(crate) use calls::{CallsQuery, RingBody};
+
 #[derive(Default)]
 struct Rooms {
     conns: HashMap<String, Conn>,
     subs: HashMap<Device, Sub>,
     /// Moves granted (§2.5): `(fid, channel)` may join without `CONNECT` until then.
     moves: HashMap<Device, Instant>,
+    /// The live DM calls, by channel (§3).
+    calls: HashMap<String, calls::Call>,
 }
 
 pub(crate) struct Inner {
@@ -128,8 +133,7 @@ pub(crate) struct JoinBody {
     self_mute: bool,
     #[serde(default)]
     self_deaf: bool,
-    /// Ringing in DMs (§3.2); calls come later, so it is ignored.
-    #[allow(dead_code)]
+    /// Ringing in DMs (§3.2); default true.
     ring: Option<bool>,
 }
 
@@ -426,7 +430,7 @@ impl Inner {
                 items.push(state);
             }
         }
-        json!({ "voice_states": items, "calls": [], "self": own })
+        json!({ "voice_states": items, "calls": self.ready_calls(fid).await, "self": own })
     }
 
     // ---- connections ----
@@ -480,6 +484,9 @@ impl Inner {
             &removed,
         )
         .await;
+        if s.community_id.is_none() {
+            self.call_left(&s.channel_id).await;
+        }
         Some(s)
     }
 
@@ -607,20 +614,25 @@ impl Inner {
         body: JoinBody,
     ) -> Result<Value, ChatError> {
         let access = access::channel_access(&self.chat, &caller.fid, channel_id).await?;
-        match access.channel.kind.as_str() {
-            "voice" => {}
-            "dm" | "group_dm" => {
-                return Err(ChatError::unsupported("calls in DMs are not available yet"));
-            }
+        let is_dm = match access.channel.kind.as_str() {
+            "voice" => false,
+            "dm" | "group_dm" => true,
             _ => return Err(ChatError::unsupported("not a voice channel")),
+        };
+        // A DM call has no community: no CONNECT, SPEAK or VIDEO permissions, no timeouts and
+        // no server mute (§3).
+        let community_id = if is_dm {
+            None
+        } else {
+            let community = access.community.as_ref().ok_or_else(ChatError::not_found)?;
+            Some(community.community.id.clone())
+        };
+        if let Some(community_id) = &community_id {
+            if !self.take_move(&caller.fid, channel_id) {
+                access.require(perms::CONNECT)?;
+            }
+            moderation::check_not_timed_out(&self.chat, community_id, &caller.fid).await?;
         }
-        let community = access.community.as_ref().ok_or_else(ChatError::not_found)?;
-        let community_id = community.community.id.clone();
-        let moved_in = self.take_move(&caller.fid, channel_id);
-        if !moved_in {
-            access.require(perms::CONNECT)?;
-        }
-        moderation::check_not_timed_out(&self.chat, &community_id, &caller.fid).await?;
         let device = (caller.fid.clone(), caller.session.clone());
         let live = self.rooms().subs.get(&device).is_some_and(|s| s.attached);
         if !live {
@@ -646,11 +658,14 @@ impl Inner {
             ));
         }
         self.check_room(channel_id, &caller.fid)?;
-        let (server_mute, server_deaf) = stored(&self.chat, &community_id, &caller.fid).await?;
+        let (server_mute, server_deaf) = match &community_id {
+            Some(id) => stored(&self.chat, id, &caller.fid).await?,
+            None => (false, false),
+        };
         let connection_id = ulid();
         let state = VoiceState {
             channel_id: channel_id.to_owned(),
-            community_id: Some(community_id.clone()),
+            community_id: community_id.clone(),
             connection_id: connection_id.clone(),
             fid: caller.fid.clone(),
             session_id: caller.session.clone(),
@@ -658,7 +673,7 @@ impl Inner {
             self_deaf: body.self_deaf,
             server_mute,
             server_deaf,
-            suppress: !access.has(perms::SPEAK),
+            suppress: !is_dm && !access.has(perms::SPEAK),
             camera: false,
             screen: false,
             screen_audio: false,
@@ -671,7 +686,7 @@ impl Inner {
         };
         let conn = Conn {
             state: state.clone(),
-            video: access.has(perms::VIDEO),
+            video: is_dm || access.has(perms::VIDEO),
             connected: false,
             media_epoch: 0,
             host_offer: None,
@@ -698,7 +713,7 @@ impl Inner {
         }
         self.to_viewers(
             channel_id,
-            Some(&community_id),
+            community_id.as_deref(),
             "voice_state.update",
             &json!(state),
         )
@@ -718,10 +733,17 @@ impl Inner {
             return Err(sfu_error(err));
         }
         self.watch_media(&connection_id, 0);
+        let call = if is_dm {
+            let ring = body.ring.unwrap_or(true);
+            self.call_joined(&caller.fid, channel_id, &access.recipients, ring)
+                .await
+        } else {
+            Value::Null
+        };
         let ice = self.ice_servers();
         Ok(json!({
             "state": state, "participants": self.states_in(channel_id),
-            "ice_servers": ice["ice_servers"], "expires_at": ice["expires_at"], "call": null,
+            "ice_servers": ice["ice_servers"], "expires_at": ice["expires_at"], "call": call,
         }))
     }
 
@@ -1036,8 +1058,12 @@ impl Inner {
                 ),
                 None => false,
             };
-            if timed_out || !access.has(perms::CONNECT) {
+            let dm = state.community_id.is_none();
+            if timed_out || (!dm && !access.has(perms::CONNECT)) {
                 self.end(&id, "permission", None, None).await;
+                continue;
+            }
+            if dm {
                 continue;
             }
             let suppress = !access.has(perms::SPEAK);

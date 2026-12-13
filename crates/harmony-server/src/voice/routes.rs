@@ -5,15 +5,15 @@
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use harmony_core::gateway::ContinuityProfile;
 use serde_json::Value;
 
-use super::state::{JoinBody, ModerateBody, SelfBody, Voice};
+use super::state::{CallsQuery, JoinBody, ModerateBody, RingBody, SelfBody, Voice};
 use crate::chat::{
     Caller, ChatError,
     auth::{ChatJson, authenticate},
@@ -26,6 +26,10 @@ pub(crate) fn routes() -> Router<Voice> {
         .route("/channels/{cid}/voice/me", patch(patch_self))
         .route("/channels/{cid}/voice/{fid}", patch(moderate))
         .route("/communities/{id}/members/{fid}/voice", patch(member_flags))
+        .route("/channels/{cid}/call", get(call))
+        .route("/channels/{cid}/call/ring", post(call_ring))
+        .route("/channels/{cid}/call/decline", post(call_decline))
+        .route("/channels/{cid}/calls", get(calls))
 }
 
 /// What a session under a continuity profile may do here (§9.2): read, and in the
@@ -116,4 +120,39 @@ async fn member_flags(
     ChatJson(body): ChatJson<ModerateBody>,
 ) -> Result<Json<Value>, ChatError> {
     voice.member_flags(&caller, &id, &fid, body).await.map(Json)
+}
+
+async fn call(
+    State(voice): State<Voice>,
+    VoiceCaller(caller): VoiceCaller,
+    Path(cid): Path<String>,
+) -> Result<Json<Value>, ChatError> {
+    voice.call_get(&caller, &cid).await.map(Json)
+}
+
+async fn call_ring(
+    State(voice): State<Voice>,
+    VoiceCaller(caller): VoiceCaller,
+    Path(cid): Path<String>,
+    ChatJson(body): ChatJson<RingBody>,
+) -> Result<Json<Value>, ChatError> {
+    voice.call_ring(&caller, &cid, body).await.map(Json)
+}
+
+async fn call_decline(
+    State(voice): State<Voice>,
+    VoiceCaller(caller): VoiceCaller,
+    Path(cid): Path<String>,
+) -> Result<StatusCode, ChatError> {
+    voice.call_decline(&caller, &cid).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn calls(
+    State(voice): State<Voice>,
+    VoiceCaller(caller): VoiceCaller,
+    Path(cid): Path<String>,
+    Query(query): Query<CallsQuery>,
+) -> Result<Json<Value>, ChatError> {
+    voice.calls_list(&caller, &cid, query).await.map(Json)
 }

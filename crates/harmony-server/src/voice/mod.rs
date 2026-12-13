@@ -15,8 +15,7 @@
 //! - [`VoiceEvents`] delivers dispatches; the default publishes through the gateway hub.
 //! - [`VoiceHandle`] is for the gateway glue: subscriptions, connection ends, commands.
 //!
-//! Not yet here: DM and group-DM calls (§3, V1h; `ring` is ignored and joining a DM answers
-//! `UNSUPPORTED`), TURN credentials (§5.3, with `HARMONY_VOICE_TURN_*`).
+//! DM and group-DM calls (§3) are `state/calls.rs`: ringing, call records, call pushes.
 
 #![allow(
     clippy::missing_errors_doc,
@@ -65,7 +64,6 @@ pub const BASE_PATH: &str = "/.p2/harmony-voice/v0";
 pub const VERSION: &str = "0.1.0";
 
 /// Every route: method and path relative to [`BASE_PATH`]. Listed in the capabilities response.
-/// The call routes of §7 come with DM calls (V1h).
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/ice-servers"),
     ("GET", "/channels/{cid}/voice"),
@@ -74,6 +72,10 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("PATCH", "/channels/{cid}/voice/me"),
     ("PATCH", "/channels/{cid}/voice/{fid}"),
     ("PATCH", "/communities/{id}/members/{fid}/voice"),
+    ("GET", "/channels/{cid}/call"),
+    ("POST", "/channels/{cid}/call/ring"),
+    ("POST", "/channels/{cid}/call/decline"),
+    ("GET", "/channels/{cid}/calls"),
 ];
 
 /// Limits and timings (§10). The defaults are the spec's; tests shorten the timings.
@@ -98,6 +100,14 @@ pub struct VoiceSettings {
     pub ice_limit: (usize, Duration),
     /// The TURN server whose credentials are issued; none: the list is empty (§5.3).
     pub turn: Option<TurnConfig>,
+    /// How long a DM participant is rung before the ring times out (§3.3). Default 60 s.
+    pub ring_timeout: Duration,
+    /// A participant is rung at most once per this interval per call (§3.2). Default 10 s.
+    pub ring_interval: Duration,
+    /// A call with one participant and nobody ringing ends after this (§3.4). Default 5 min.
+    pub lone_timeout: Duration,
+    /// How long ended calls are kept as records (§3.4). Default 90 days.
+    pub call_retention: Duration,
 }
 
 impl Default for VoiceSettings {
@@ -111,6 +121,10 @@ impl Default for VoiceSettings {
             signal_limit: (50, Duration::from_secs(10)),
             ice_limit: (10, Duration::from_secs(60)),
             turn: None,
+            ring_timeout: Duration::from_secs(60),
+            ring_interval: Duration::from_secs(10),
+            lone_timeout: Duration::from_secs(300),
+            call_retention: Duration::from_hours(90 * 24),
         }
     }
 }
