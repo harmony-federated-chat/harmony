@@ -83,6 +83,13 @@ pub fn router(state: AppState) -> Router {
         ));
     }
     extensions.push(chat);
+    // harmony-voice (rooms, voice state, signalling) on top of chat. No media server yet (V1c).
+    if state.config.chat.voice {
+        let (voice, voice_handle) =
+            crate::voice::extension_with_handle(&handle, crate::voice::VoiceServices::new(&state));
+        voice_handle.install(&state.gateway);
+        extensions.push(voice);
+    }
     extensions.push(crate::admin::extension());
     router_with(state, extensions)
 }

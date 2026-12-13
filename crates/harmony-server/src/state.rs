@@ -88,7 +88,10 @@ impl AppState {
         let gateway = GatewayState::new(
             config.gateway.clone(),
             gateway_tokens,
-            Arc::new(StaticServices::new([crate::chat::SERVICE])),
+            Arc::new(StaticServices::new(
+                std::iter::once(crate::chat::SERVICE)
+                    .chain(config.chat.voice.then_some(crate::voice::SERVICE)),
+            )),
         )
         .with_greeter(Arc::new(
             crate::federation::continuity::ContinuityGreeter::new(

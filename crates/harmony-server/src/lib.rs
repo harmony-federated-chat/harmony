@@ -28,6 +28,7 @@ pub mod signup;
 mod state;
 pub mod telemetry;
 pub mod tls;
+pub mod voice;
 
 pub use capabilities::{Capability, Endpoint, Extension};
 pub use config::{

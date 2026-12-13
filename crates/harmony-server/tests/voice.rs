@@ -1,0 +1,960 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! harmony-voice server conformance (harmony-voice §11.1, cases S-1 to S-21) and the signalling
+//! plumbing to the media server, against the fake SFU. Test names start with the case id.
+//! Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(
+    clippy::too_many_lines,
+    clippy::doc_markdown,
+    clippy::assert_is_empty,
+    clippy::format_push_string
+)]
+
+mod chat_support;
+
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use chat_support::{User, World, code};
+use harmony_server::{
+    chat::perms,
+    voice::{SfuEvent, TrackKind, TrackMapping, VoiceSettings, testing::FakeCall},
+};
+use serde_json::{Value, json};
+
+/// A community with an MLS group for its public scope and a voice channel `lounge`.
+struct Room {
+    id: String,
+    general: String,
+    group: String,
+    lounge: String,
+}
+
+async fn voice_channel(w: &World, owner: &User, community: &str, overwrites: Value) -> String {
+    let (status, body) = w
+        .post(
+            owner,
+            &format!("/communities/{community}/channels"),
+            json!({ "type": "voice", "name": "Lounge", "overwrites": overwrites }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+async fn setup(w: &World, owner: &User, members: &[&User]) -> Room {
+    let view = w.community(owner, "Voice club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let general = World::general(&view);
+    let group = w.make_group(owner).await;
+    for m in members {
+        w.join(owner, &id, m).await;
+    }
+    let lounge = voice_channel(w, owner, &id, json!([])).await;
+    Room {
+        id,
+        general,
+        group,
+        lounge,
+    }
+}
+
+async fn subscribe(w: &World, u: &User) {
+    w.voice
+        .as_ref()
+        .unwrap()
+        .subscribe(&u.fid, &u.session)
+        .await;
+}
+
+async fn join(w: &World, u: &User, cid: &str, body: Value) -> (StatusCode, Value) {
+    w.voice_call(u, "POST", &format!("/channels/{cid}/voice"), Some(body))
+        .await
+}
+
+/// Subscribes and joins; returns the connection id.
+async fn enter(w: &World, u: &User, cid: &str) -> String {
+    subscribe(w, u).await;
+    let (status, body) = join(w, u, cid, json!({ "self_mute": false, "self_deaf": false })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["state"]["connection_id"].as_str().unwrap().to_owned()
+}
+
+fn events(w: &World, u: &User, name: &str) -> Vec<Value> {
+    w.voice_events.for_session(&u.fid, &u.session, name)
+}
+
+/// Waits up to `within` for a dispatch `name` to `u` that `pred` accepts.
+async fn wait_for(
+    w: &World,
+    u: &User,
+    name: &str,
+    within: Duration,
+    pred: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = events(w, u, name).into_iter().find(|e| pred(e)) {
+            return Some(found);
+        }
+        if start.elapsed() > within {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn set_everyone(w: &World, owner: &User, community: &str, bits: u64) {
+    let (status, body) = w
+        .patch(
+            owner,
+            &format!("/roles/{community}"),
+            json!({ "permissions": bits.to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn participants(w: &World, u: &User, cid: &str) -> Vec<Value> {
+    let (status, body) = w
+        .voice_call(u, "GET", &format!("/channels/{cid}/voice"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"].as_array().unwrap().clone()
+}
+
+async fn command(w: &World, u: &User, name: &str, data: Value) -> Result<(), String> {
+    w.voice
+        .as_ref()
+        .unwrap()
+        .command(&u.fid, &u.session, name, &data)
+        .await
+        .map_err(|e| e.code().as_str().to_owned())
+}
+
+/// A moderator with `bits` through a role.
+async fn moderator(w: &World, owner: &User, room: &Room, bits: u64) -> (User, String) {
+    let m = w.user();
+    w.join(owner, &room.id, &m).await;
+    let role = w.role(owner, &room.id, "Mods", bits).await;
+    w.give_role(owner, &room.id, &m, &[&role]).await;
+    (m, role)
+}
+
+async fn moderate(
+    w: &World,
+    by: &User,
+    cid: &str,
+    target: &User,
+    body: Value,
+) -> (StatusCode, Value) {
+    w.voice_call(
+        by,
+        "PATCH",
+        &format!("/channels/{cid}/voice/{}", target.fid),
+        Some(body),
+    )
+    .await
+}
+
+const VOICE_BITS: u64 = perms::DEFAULT_EVERYONE | perms::VOICE_EVERYONE;
+
+#[tokio::test]
+async fn s1_without_voice_a_voice_channel_is_unsupported() {
+    let w = world!(|c: &mut harmony_server::ChatConfig| c.voice = false);
+    let owner = w.user();
+    let view = w.community(&owner, "No voice").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let (status, body) = w
+        .post(
+            &owner,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "voice", "name": "Lounge" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(code(&body), "UNSUPPORTED");
+    // And the defaults stay the chat ones.
+    let everyone = view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(everyone["permissions"], perms::DEFAULT_EVERYONE.to_string());
+}
+
+#[tokio::test]
+async fn s2_a_voice_channel_shares_the_public_scope_group() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    let (status, view) = w.get(&owner, &format!("/communities/{}", room.id)).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let channels = view["channels"].as_array().unwrap();
+    let group_of =
+        |cid: &str| channels.iter().find(|c| c["id"] == cid).unwrap()["group_id"].clone();
+    assert_eq!(group_of(&room.general), json!(room.group));
+    assert_eq!(group_of(&room.lounge), json!(room.group));
+    let lounge = channels.iter().find(|c| c["id"] == room.lounge).unwrap();
+    assert_eq!(lounge["type"], "voice");
+    // New communities give @everyone CONNECT | SPEAK | VIDEO.
+    let everyone = view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room.id)
+        .unwrap()
+        .clone();
+    assert_eq!(everyone["permissions"], VOICE_BITS.to_string());
+}
+
+#[tokio::test]
+async fn s3_joining_without_connect_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    set_everyone(&w, &owner, &room.id, perms::DEFAULT_EVERYONE).await;
+    subscribe(&w, &member).await;
+    let (status, body) = join(
+        &w,
+        &member,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code(&body), "MISSING_PERMISSION");
+    assert_eq!(body["details"]["permission"], "CONNECT");
+}
+
+#[tokio::test]
+async fn s4_joining_without_a_voice_gateway_subscription_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    let (status, body) = join(
+        &w,
+        &owner,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "GATEWAY_REQUIRED");
+    // A closed gateway connection is not a live subscription either.
+    subscribe(&w, &owner).await;
+    w.voice
+        .as_ref()
+        .unwrap()
+        .gateway_closed(&owner.fid, &owner.session);
+    let (status, body) = join(
+        &w,
+        &owner,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{status} {body}");
+}
+
+#[tokio::test]
+async fn s5_an_unapproved_device_cannot_join() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let owner = w.user();
+    // The first device is approved (as if it had published the approval root, chat §4.2.7).
+    w.get(&owner, "/mls/key-packages/count").await;
+    sqlx::query("UPDATE chat_devices SET approved = true WHERE fid = $1 AND session_id = $2")
+        .bind(&owner.fid)
+        .bind(&owner.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let room = setup(&w, &owner, &[]).await;
+    let laptop = w.device_of(&owner);
+    subscribe(&w, &laptop).await;
+    let (status, body) = join(
+        &w,
+        &laptop,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "NOT_ENTITLED");
+}
+
+#[tokio::test]
+async fn s6_the_26th_participant_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let members: Vec<User> = (0..25).map(|_| w.user()).collect();
+    let refs: Vec<&User> = members.iter().collect();
+    let room = setup(&w, &owner, &refs).await;
+    enter(&w, &owner, &room.lounge).await;
+    for m in &members[..24] {
+        enter(&w, m, &room.lounge).await;
+    }
+    let last = &members[24];
+    subscribe(&w, last).await;
+    let (status, body) = join(
+        &w,
+        last,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(code(&body), "LIMIT_REACHED");
+    assert_eq!(body["details"]["limit"], "room_participants");
+}
+
+#[tokio::test]
+async fn s7_joining_from_another_device_replaces_the_connection() {
+    let w = world!();
+    let owner = w.user();
+    let alice = w.user();
+    let room = setup(&w, &owner, &[&alice]).await;
+    let other = voice_channel(&w, &owner, &room.id, json!([])).await;
+    subscribe(&w, &owner).await;
+    let phone = enter(&w, &alice, &room.lounge).await;
+    let laptop = w.device_of(&alice);
+    let new = enter(&w, &laptop, &other).await;
+
+    let disconnect = events(&w, &alice, "voice.disconnect");
+    assert_eq!(disconnect.len(), 1, "{disconnect:?}");
+    assert_eq!(disconnect[0]["reason"], "replaced");
+    assert_eq!(disconnect[0]["connection_id"], phone);
+
+    let seen: Vec<(String, Value)> = w
+        .voice_events
+        .of_session(&owner.fid, &owner.session)
+        .into_iter()
+        .filter(|(_, d)| d["fid"] == alice.fid)
+        .collect();
+    let remove = seen
+        .iter()
+        .position(|(t, d)| t == "voice_state.remove" && d["connection_id"] == phone)
+        .expect("a remove for the old connection");
+    let update = seen
+        .iter()
+        .position(|(t, d)| t == "voice_state.update" && d["connection_id"] == new)
+        .expect("an update for the new connection");
+    assert!(remove < update, "{seen:?}");
+    assert_eq!(seen[remove].1["reason"], "replaced");
+    assert!(participants(&w, &owner, &room.lounge).await.is_empty());
+}
+
+#[tokio::test]
+async fn s8_self_deaf_implies_self_mute() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    subscribe(&w, &owner).await;
+    let (status, body) = join(
+        &w,
+        &owner,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["self_deaf"], true);
+    assert_eq!(body["state"]["self_mute"], true);
+    assert_eq!(body["state"]["community_id"], room.id);
+    assert_eq!(body["state"]["verification"], "currentVerified");
+    assert_eq!(body["participants"].as_array().unwrap().len(), 1);
+    assert!(body["ice_servers"].is_array());
+}
+
+#[tokio::test]
+async fn s9_without_speak_a_participant_is_suppressed() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    set_everyone(&w, &owner, &room.id, VOICE_BITS & !perms::SPEAK).await;
+    let quiet = enter(&w, &member, &room.lounge).await;
+    let loud = enter(&w, &owner, &room.lounge).await;
+    let state = participants(&w, &owner, &room.lounge)
+        .await
+        .into_iter()
+        .find(|s| s["connection_id"] == quiet)
+        .unwrap();
+    assert_eq!(state["suppress"], true);
+    assert!(
+        !w.sfu.forwards_audio(&quiet, &loud),
+        "no audio from a suppressed participant"
+    );
+    assert!(w.sfu.forwards_audio(&loud, &quiet));
+}
+
+fn offer(conn: &str, tracks: &[&str]) -> String {
+    let mut sdp = "v=0\r\n".to_owned();
+    for t in tracks {
+        sdp.push_str(&format!(
+            "m=x 9 UDP/TLS/RTP/SAVPF 96\r\na=msid:{conn} {t}\r\n"
+        ));
+    }
+    sdp
+}
+
+#[tokio::test]
+async fn s10_a_camera_without_video_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    set_everyone(&w, &owner, &room.id, VOICE_BITS & !perms::VIDEO).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let result = command(
+        &w,
+        &member,
+        "rtc.offer",
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio", "camera"]), "seq": 1 }),
+    )
+    .await;
+    assert_eq!(result, Err("VALIDATION_FAILED".to_owned()));
+    let state = &participants(&w, &member, &room.lounge).await[0];
+    assert_eq!(state["camera"], false);
+    // Audio alone is fine.
+    command(
+        &w,
+        &member,
+        "rtc.offer",
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 2 }),
+    )
+    .await
+    .unwrap();
+    let answer = events(&w, &member, "rtc.answer");
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0]["seq"], 2);
+}
+
+#[tokio::test]
+async fn s11_server_mute_persists_across_rejoin() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MUTE_MEMBERS).await;
+    let mod_conn = enter(&w, &moderator, &room.lounge).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "server_mute": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["server_mute"], true);
+
+    let (status, _) = w
+        .voice_call(
+            &target,
+            "DELETE",
+            &format!("/channels/{}/voice", room.lounge),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = join(
+        &w,
+        &target,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["server_mute"], true);
+    let conn = body["state"]["connection_id"].as_str().unwrap();
+    assert!(!w.sfu.forwards_audio(conn, &mod_conn));
+    assert!(w.sfu.forwards_audio(&mod_conn, conn));
+}
+
+#[tokio::test]
+async fn s12_a_server_deafened_participant_receives_no_audio() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::DEAFEN_MEMBERS).await;
+    let mod_conn = enter(&w, &moderator, &room.lounge).await;
+    let conn = enter(&w, &target, &room.lounge).await;
+    assert!(w.sfu.forwards_audio(&mod_conn, &conn));
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "server_deaf": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["server_deaf"], true);
+    assert!(!w.sfu.forwards_audio(&mod_conn, &conn));
+    assert!(!w.sfu.participant(&conn).unwrap().enforcement.receive_audio);
+}
+
+#[tokio::test]
+async fn s13_muting_a_member_not_below_the_caller_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let (moderator, role) = moderator(&w, &owner, &room, perms::MUTE_MEMBERS).await;
+    w.give_role(&owner, &room.id, &target, &[&role]).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "server_mute": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code(&body), "ROLE_HIERARCHY");
+}
+
+#[tokio::test]
+async fn s14_moving_to_a_channel_the_target_cannot_join_is_refused() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let closed = voice_channel(
+        &w,
+        &owner,
+        &room.id,
+        json!([{ "type": "role", "id": room.id, "allow": "0", "deny": perms::CONNECT.to_string() }]),
+    )
+    .await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MOVE_MEMBERS).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "channel_id": closed }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code(&body), "MISSING_PERMISSION");
+    assert_eq!(participants(&w, &owner, &room.lounge).await.len(), 1);
+}
+
+#[tokio::test]
+async fn s15_a_moved_participant_rejoins_the_target() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let other = voice_channel(&w, &owner, &room.id, json!([])).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MOVE_MEMBERS).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "channel_id": other }),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let disconnect = events(&w, &target, "voice.disconnect");
+    assert_eq!(disconnect.len(), 1, "{disconnect:?}");
+    assert_eq!(disconnect[0]["reason"], "moved");
+    assert_eq!(disconnect[0]["to_channel_id"], other);
+    assert_eq!(disconnect[0]["by"], moderator.fid);
+    let (status, body) = join(
+        &w,
+        &target,
+        &other,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["channel_id"], other);
+}
+
+#[tokio::test]
+async fn s16_losing_view_channel_disconnects_within_5_seconds() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let (status, body) = w
+        .patch(
+            &owner,
+            &format!("/channels/{}", room.lounge),
+            json!({ "overwrites": [{ "type": "role", "id": room.id, "allow": "0", "deny": perms::VIEW_CHANNEL.to_string() }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(5),
+        |e| e["connection_id"] == conn,
+    )
+    .await
+    .expect("voice.disconnect within 5 s");
+    assert_eq!(found["reason"], "permission");
+    assert!(w.sfu.participant(&conn).is_none(), "the SFU dropped it");
+}
+
+#[tokio::test]
+async fn s17_deleting_a_voice_channel_disconnects_everyone() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    enter(&w, &owner, &room.lounge).await;
+    enter(&w, &member, &room.lounge).await;
+    let (status, body) = w
+        .delete(&owner, &format!("/channels/{}", room.lounge))
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    for u in [&owner, &member] {
+        let found = wait_for(&w, u, "voice.disconnect", Duration::from_secs(5), |_| true)
+            .await
+            .expect("voice.disconnect");
+        assert_eq!(found["reason"], "channel_deleted");
+    }
+}
+
+#[tokio::test]
+async fn s18_a_closed_gateway_ends_the_connection_after_the_grace() {
+    let settings = VoiceSettings {
+        gateway_grace: Duration::from_millis(600),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let owner = w.user();
+    let member = w.user();
+    let resumer = w.user();
+    let room = setup(&w, &owner, &[&member, &resumer]).await;
+    subscribe(&w, &owner).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let kept = enter(&w, &resumer, &room.lounge).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&member.fid, &member.session);
+    voice.gateway_closed(&resumer.fid, &resumer.session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    voice.gateway_resumed(&resumer.fid, &resumer.session);
+    let is_remove = |e: &Value| e["connection_id"] == conn;
+    assert!(
+        events(&w, &owner, "voice_state.remove")
+            .iter()
+            .all(|e| !is_remove(e)),
+        "not before the grace ends"
+    );
+    let removed = wait_for(
+        &w,
+        &owner,
+        "voice_state.remove",
+        Duration::from_secs(3),
+        is_remove,
+    )
+    .await
+    .expect("voice_state.remove after the grace");
+    assert_eq!(removed["reason"], "timeout");
+    let left: Vec<Value> = participants(&w, &owner, &room.lounge).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        left[0]["connection_id"], kept,
+        "a resumed gateway keeps its connection"
+    );
+}
+
+#[tokio::test]
+async fn s19_a_connection_without_ice_times_out() {
+    let settings = VoiceSettings {
+        connect_timeout: Duration::from_millis(600),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let idle = enter(&w, &member, &room.lounge).await;
+    let live = enter(&w, &owner, &room.lounge).await;
+    w.sfu.connect(&live).await;
+    let found = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(3),
+        |e| e["connection_id"] == idle,
+    )
+    .await
+    .expect("voice.disconnect after the setup timeout");
+    assert_eq!(found["reason"], "timeout");
+    let left = participants(&w, &owner, &room.lounge).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["connection_id"], live);
+}
+
+#[tokio::test]
+async fn s20_a_voice_channel_holds_no_messages() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    let env = w.envelope(&owner, &room.lounge, &room.group, 0);
+    let (status, body) = w.send_envelope(&owner, &room.lounge, &env).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(code(&body), "UNSUPPORTED");
+}
+
+#[tokio::test]
+async fn s21_each_moderation_action_writes_one_audit_entry() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    enter(&w, &target, &room.lounge).await;
+    for body in [
+        json!({ "server_mute": true }),
+        json!({ "server_deaf": true }),
+        json!({ "channel_id": null }),
+    ] {
+        let (status, reply) = moderate(&w, &owner, &room.lounge, &target, body).await;
+        assert!(status.is_success(), "{status} {reply}");
+    }
+    let (status, log) = w
+        .get(
+            &owner,
+            &format!("/communities/{}/audit-log?limit=100", room.id),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let entries: Vec<&Value> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"].as_str().unwrap().starts_with("voice."))
+        .collect();
+    let of = |action: &str| -> Vec<&&Value> {
+        entries.iter().filter(|e| e["action"] == action).collect()
+    };
+    assert_eq!(of("voice.mute").len(), 1, "{entries:?}");
+    assert_eq!(of("voice.deafen").len(), 1);
+    assert_eq!(of("voice.disconnect").len(), 1);
+    let mute = of("voice.mute")[0];
+    assert_eq!(mute["target_type"], "member");
+    assert_eq!(mute["target_id"], target.fid);
+    assert_eq!(
+        mute["changes"]["server_mute"],
+        json!({ "old": false, "new": true })
+    );
+    assert_eq!(
+        of("voice.disconnect")[0]["changes"]["channel_id"],
+        room.lounge
+    );
+    assert_eq!(
+        events(&w, &target, "voice.disconnect")[0]["reason"],
+        "disconnected"
+    );
+}
+
+// ---- beyond §11.1: ready, self state, stored moderation and the signalling plumbing ----
+
+#[tokio::test]
+async fn ready_lists_the_rooms_the_device_can_view() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &owner, &room.lounge).await;
+    subscribe(&w, &member).await;
+    let ready = events(&w, &member, "voice.ready");
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0]["voice_states"][0]["connection_id"], conn);
+    assert_eq!(ready[0]["self"], Value::Null);
+    assert_eq!(ready[0]["calls"], json!([]));
+    let mine = events(&w, &owner, "voice.ready");
+    assert_eq!(mine[0]["self"], Value::Null, "subscribed before joining");
+}
+
+#[tokio::test]
+async fn self_state_changes_reach_viewers() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    subscribe(&w, &owner).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let (status, body) = w
+        .voice_call(
+            &member,
+            "PATCH",
+            &format!("/channels/{}/voice/me", room.lounge),
+            Some(json!({ "self_deaf": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["self_mute"], true);
+    assert!(
+        !w.sfu.participant(&conn).unwrap().enforcement.send_audio,
+        "self mute is enforced too"
+    );
+    let updates = events(&w, &owner, "voice_state.update");
+    assert_eq!(updates.last().unwrap()["self_deaf"], true);
+}
+
+#[tokio::test]
+async fn server_mute_can_be_set_for_a_member_who_is_not_connected() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let (status, body) = w
+        .voice_call(
+            &owner,
+            "PATCH",
+            &format!("/communities/{}/members/{}/voice", room.id, target.fid),
+            Some(json!({ "server_mute": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "server_mute": true, "server_deaf": false }));
+    subscribe(&w, &target).await;
+    let (_, body) = join(
+        &w,
+        &target,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    )
+    .await;
+    assert_eq!(body["state"]["server_mute"], true);
+}
+
+#[tokio::test]
+async fn signalling_is_routed_between_device_and_sfu() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let outsider = w.user();
+    let room = setup(&w, &owner, &[&member, &outsider]).await;
+    subscribe(&w, &outsider).await;
+    let a = enter(&w, &owner, &room.lounge).await;
+    let b = enter(&w, &member, &room.lounge).await;
+
+    // Only the device's current connection is accepted.
+    let wrong = command(
+        &w,
+        &member,
+        "rtc.candidate",
+        json!({ "connection_id": a, "candidate": null }),
+    )
+    .await;
+    assert_eq!(wrong, Err("NOT_FOUND".to_owned()));
+    assert_eq!(
+        command(&w, &member, "rtc.dance", json!({})).await,
+        Err("UNSUPPORTED".to_owned())
+    );
+
+    // A client offer with a camera sets `camera` once the SFU accepted it.
+    command(
+        &w,
+        &member,
+        "rtc.offer",
+        json!({ "connection_id": b, "sdp": offer(&b, &["audio", "camera"]), "seq": 1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(events(&w, &member, "rtc.answer")[0]["connection_id"], b);
+    let updated = events(&w, &owner, "voice_state.update");
+    assert_eq!(updated.last().unwrap()["camera"], true);
+
+    // Host events go to the device, with the sender's identity added to the track map.
+    w.sfu
+        .emit(SfuEvent::Tracks {
+            connection_id: a.clone(),
+            tracks: vec![TrackMapping {
+                mid: "3".into(),
+                source: b.clone(),
+                track: TrackKind::Camera,
+            }],
+        })
+        .await;
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: a.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    let tracks = events(&w, &owner, "rtc.tracks");
+    assert_eq!(
+        tracks[0]["tracks"][0],
+        json!({ "mid": "3", "source": b, "fid": member.fid, "session_id": member.session, "track": "camera" })
+    );
+    assert_eq!(events(&w, &owner, "rtc.offer")[0]["seq"], 1);
+
+    // Glare: while the host's offer is outstanding, a client offer is ignored.
+    command(
+        &w,
+        &owner,
+        "rtc.offer",
+        json!({ "connection_id": a, "sdp": offer(&a, &["audio"]), "seq": 1 }),
+    )
+    .await
+    .unwrap();
+    let offers = |w: &World| {
+        w.sfu
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, FakeCall::Offer(id, _, _) if *id == a))
+            .count()
+    };
+    assert_eq!(offers(&w), 0);
+    command(
+        &w,
+        &owner,
+        "rtc.answer",
+        json!({ "connection_id": a, "sdp": "v=0 answer", "seq": 1 }),
+    )
+    .await
+    .unwrap();
+    command(
+        &w,
+        &owner,
+        "rtc.offer",
+        json!({ "connection_id": a, "sdp": offer(&a, &["audio"]), "seq": 2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offers(&w), 1);
+
+    // Speaking goes to the room only (VQ8).
+    w.sfu
+        .emit(SfuEvent::Speaking {
+            room: room.lounge.clone(),
+            speaking: vec![b.clone()],
+            active: Some(b.clone()),
+        })
+        .await;
+    assert_eq!(
+        events(&w, &owner, "voice.speaking")[0]["speaking"],
+        json!([b])
+    );
+    assert_eq!(events(&w, &member, "voice.speaking").len(), 1);
+    assert!(events(&w, &outsider, "voice.speaking").is_empty());
+}

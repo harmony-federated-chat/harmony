@@ -1,0 +1,1225 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Rooms, connections and voice state (harmony-voice §2), the gateway subscriptions they are
+//! bound to (§2.3, §4.7), moderation (§2.5) and the routing of signalling between devices and
+//! the [`Sfu`] (§4.2).
+//!
+//! Everything but server mute and deafen lives in memory: a connection belongs to a gateway
+//! connection, so it cannot outlive a restart. One lock guards it; it is never held across an
+//! `await`, so the SFU may call back from inside any call.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::{Duration, Instant},
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{
+    VoiceServices, VoiceSettings,
+    events::VoiceEvents,
+    sdp,
+    sfu::{
+        Enforcement, Sfu, SfuError, SfuEvent, SfuEventHandler, SfuParticipant, SfuSink, TrackKind,
+    },
+};
+use crate::{
+    chat::{
+        Caller, ChatCode, ChatError, ChatState, access, audit, members, moderation, now_ms, perms,
+        scope, ulid,
+    },
+    gateway::BoxFuture,
+};
+
+/// A participant's state (§2.2), as sent to clients.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct VoiceState {
+    channel_id: String,
+    community_id: Option<String>,
+    connection_id: String,
+    fid: String,
+    session_id: String,
+    self_mute: bool,
+    self_deaf: bool,
+    server_mute: bool,
+    server_deaf: bool,
+    suppress: bool,
+    camera: bool,
+    screen: bool,
+    screen_audio: bool,
+    joined_at: i64,
+    verification: &'static str,
+}
+
+/// One connection (§1.3).
+struct Conn {
+    state: VoiceState,
+    /// `VIDEO` in the channel (§2.5).
+    video: bool,
+    /// ICE and DTLS are up (§2.3, §4.7).
+    connected: bool,
+    /// Bumped on every connected/disconnected change, so a stale timer does nothing.
+    media_epoch: u64,
+    /// Joined through a move (§2.5): `CONNECT` is not re-checked.
+    moved_in: bool,
+    /// The `seq` of the host's outstanding offer (glare, §4.2 rule 4).
+    host_offer: Option<u64>,
+    /// When the recent signalling commands came (§4.2 rule 7).
+    signals: VecDeque<Instant>,
+}
+
+impl Conn {
+    const fn enforcement(&self) -> Enforcement {
+        let s = &self.state;
+        Enforcement {
+            send_audio: !(s.self_mute || s.server_mute || s.suppress),
+            receive_audio: !s.server_deaf,
+            video: self.video,
+        }
+    }
+}
+
+/// A device's `harmony-voice` subscription.
+struct Sub {
+    /// Its gateway connection is up.
+    attached: bool,
+    /// Bumped on every attach and detach, so a stale timer does nothing.
+    epoch: u64,
+}
+
+type Device = (String, String);
+
+#[derive(Default)]
+struct Rooms {
+    conns: HashMap<String, Conn>,
+    subs: HashMap<Device, Sub>,
+    /// Moves granted (§2.5): `(fid, channel)` may join without `CONNECT` until then.
+    moves: HashMap<Device, Instant>,
+}
+
+pub(crate) struct Inner {
+    me: Weak<Inner>,
+    chat: ChatState,
+    events: Arc<dyn VoiceEvents>,
+    sfu: Arc<dyn Sfu>,
+    settings: VoiceSettings,
+    rooms: Mutex<Rooms>,
+}
+
+/// The voice extension's state. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct Voice(Arc<Inner>);
+
+impl std::ops::Deref for Voice {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+/// Body of `POST /channels/{cid}/voice`.
+#[derive(serde::Deserialize)]
+pub(crate) struct JoinBody {
+    #[serde(default)]
+    self_mute: bool,
+    #[serde(default)]
+    self_deaf: bool,
+    /// Ringing in DMs (§3.2); calls come later, so it is ignored.
+    #[allow(dead_code)]
+    ring: Option<bool>,
+}
+
+/// Body of `PATCH /channels/{cid}/voice/me`.
+#[derive(serde::Deserialize)]
+pub(crate) struct SelfBody {
+    self_mute: Option<bool>,
+    self_deaf: Option<bool>,
+}
+
+/// Body of the moderation routes.
+#[derive(serde::Deserialize)]
+pub(crate) struct ModerateBody {
+    server_mute: Option<bool>,
+    server_deaf: Option<bool>,
+    #[serde(default, deserialize_with = "crate::chat::util::double_option")]
+    channel_id: Option<Option<String>>,
+}
+
+fn sfu_error(err: SfuError) -> ChatError {
+    match err {
+        SfuError::Invalid(reason) => ChatError::new(
+            ChatCode::ValidationFailed,
+            "the media server refused the SDP",
+        )
+        .with("reason", reason),
+        SfuError::UnknownConnection => ChatError::not_found(),
+        SfuError::Unavailable(message) => ChatError::new(ChatCode::Unavailable, message),
+    }
+}
+
+fn invalid_offer(reason: impl Into<String>) -> ChatError {
+    ChatError::new(ChatCode::ValidationFailed, "the offer cannot be accepted")
+        .with("reason", reason.into())
+}
+
+fn text<'a>(data: &'a Value, field: &str) -> Result<&'a str, ChatError> {
+    data.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ChatError::validation(field, "required string"))
+}
+
+fn seq(data: &Value) -> Result<u64, ChatError> {
+    data.get("seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ChatError::validation("seq", "required number"))
+}
+
+/// The stored server mute and deafen of a member (§2.2).
+async fn stored(
+    chat: &ChatState,
+    community_id: &str,
+    fid: &str,
+) -> Result<(bool, bool), ChatError> {
+    Ok(sqlx::query_as::<_, (bool, bool)>(
+        "SELECT server_mute, server_deaf FROM voice_member_states WHERE community_id = $1 AND fid = $2",
+    )
+    .bind(community_id)
+    .bind(fid)
+    .fetch_optional(chat.pool())
+    .await?
+    .unwrap_or((false, false)))
+}
+
+impl Voice {
+    pub(crate) fn new(chat: ChatState, services: VoiceServices) -> Self {
+        let inner = Arc::new_cyclic(|me| Inner {
+            me: me.clone(),
+            chat,
+            events: services.events,
+            sfu: services.sfu,
+            settings: services.settings,
+            rooms: Mutex::default(),
+        });
+        let sink = SfuSink::default();
+        let handler: Weak<dyn SfuEventHandler> = Arc::downgrade(&inner) as Weak<Inner>;
+        sink.connect(handler);
+        inner.sfu.attach(sink);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let weak = Arc::downgrade(&inner);
+            let period = inner.settings.recheck_period;
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(period).await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    inner.recheck().await;
+                }
+            });
+        }
+        Self(inner)
+    }
+}
+
+impl Inner {
+    pub(crate) const fn chat(&self) -> &ChatState {
+        &self.chat
+    }
+
+    fn rooms(&self) -> MutexGuard<'_, Rooms> {
+        self.rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn with_conn<R>(&self, id: &str, f: impl FnOnce(&mut Conn) -> R) -> Option<R> {
+        self.rooms().conns.get_mut(id).map(f)
+    }
+
+    /// Runs `task` after `wait`, if there is a runtime and the state still exists.
+    fn after<F, Fut>(&self, wait: Duration, task: F)
+    where
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                task(me).await;
+            });
+        }
+    }
+
+    // ---- delivery ----
+
+    async fn send(&self, fid: &str, session: &str, name: &str, data: &Value) {
+        self.events.to_session(fid, session, name, data).await;
+    }
+
+    /// Subscribed devices of the actors who can view the channel; after a deletion, of every
+    /// member of its community.
+    async fn viewer_devices(&self, channel_id: &str, community_id: Option<&str>) -> Vec<Device> {
+        if self.rooms().subs.is_empty() {
+            return Vec::new();
+        }
+        let pool = self.chat.pool();
+        let fids = match access::channel(pool, channel_id).await {
+            Ok(Some(channel)) => access::channel_viewers(&self.chat, &channel)
+                .await
+                .unwrap_or_default(),
+            _ => match community_id {
+                Some(id) => access::member_fids(pool, id).await.unwrap_or_default(),
+                None => Vec::new(),
+            },
+        };
+        let mut devices: Vec<Device> = self
+            .rooms()
+            .subs
+            .keys()
+            .filter(|(fid, _)| fids.contains(fid))
+            .cloned()
+            .collect();
+        devices.sort();
+        devices
+    }
+
+    async fn to_viewers(
+        &self,
+        channel_id: &str,
+        community_id: Option<&str>,
+        name: &str,
+        data: &Value,
+    ) {
+        for (fid, session) in self.viewer_devices(channel_id, community_id).await {
+            self.send(&fid, &session, name, data).await;
+        }
+    }
+
+    // ---- gateway ----
+
+    pub(crate) async fn subscribed(&self, fid: &str, session: &str) {
+        {
+            let mut rooms = self.rooms();
+            let sub = rooms
+                .subs
+                .entry((fid.to_owned(), session.to_owned()))
+                .or_insert(Sub {
+                    attached: true,
+                    epoch: 0,
+                });
+            sub.attached = true;
+            sub.epoch += 1;
+        }
+        let ready = self.ready(fid, session).await;
+        self.send(fid, session, "voice.ready", &ready).await;
+    }
+
+    pub(crate) async fn unsubscribed(&self, fid: &str, session: &str) {
+        self.rooms()
+            .subs
+            .remove(&(fid.to_owned(), session.to_owned()));
+        self.end_device(fid, session, "disconnected").await;
+    }
+
+    pub(crate) async fn retired(&self, fid: &str, session: &str) {
+        self.rooms()
+            .subs
+            .remove(&(fid.to_owned(), session.to_owned()));
+        self.end_device(fid, session, "permission").await;
+    }
+
+    /// The gateway connection closed: the room connection ends unless it resumes in time.
+    pub(crate) fn detached(&self, fid: &str, session: &str) {
+        let key = (fid.to_owned(), session.to_owned());
+        let epoch = {
+            let mut rooms = self.rooms();
+            let Some(sub) = rooms.subs.get_mut(&key) else {
+                return;
+            };
+            sub.attached = false;
+            sub.epoch += 1;
+            sub.epoch
+        };
+        self.after(self.settings.gateway_grace, move |me| async move {
+            let lost = me
+                .rooms()
+                .subs
+                .get(&key)
+                .is_some_and(|s| !s.attached && s.epoch == epoch);
+            if lost {
+                me.end_device(&key.0, &key.1, "timeout").await;
+            }
+        });
+    }
+
+    pub(crate) fn resumed(&self, fid: &str, session: &str) {
+        let mut rooms = self.rooms();
+        let sub = rooms
+            .subs
+            .entry((fid.to_owned(), session.to_owned()))
+            .or_insert(Sub {
+                attached: true,
+                epoch: 0,
+            });
+        sub.attached = true;
+        sub.epoch += 1;
+    }
+
+    /// `voice.ready` (§8.2): every connection in a channel the device can view.
+    async fn ready(&self, fid: &str, session: &str) -> Value {
+        let mut states: Vec<VoiceState> = self
+            .rooms()
+            .conns
+            .values()
+            .map(|c| c.state.clone())
+            .collect();
+        states.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        let own = states
+            .iter()
+            .find(|s| s.fid == fid && s.session_id == session)
+            .cloned();
+        let mut visible: HashMap<String, bool> = HashMap::new();
+        let mut items = Vec::new();
+        for state in states {
+            let can_view = match visible.get(&state.channel_id) {
+                Some(v) => *v,
+                None => {
+                    let v = access::channel_access(&self.chat, fid, &state.channel_id)
+                        .await
+                        .is_ok();
+                    visible.insert(state.channel_id.clone(), v);
+                    v
+                }
+            };
+            if can_view {
+                items.push(state);
+            }
+        }
+        json!({ "voice_states": items, "calls": [], "self": own })
+    }
+
+    // ---- connections ----
+
+    fn device_conns(&self, fid: &str, session: &str) -> Vec<String> {
+        self.rooms()
+            .conns
+            .iter()
+            .filter(|(_, c)| c.state.fid == fid && c.state.session_id == session)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    async fn end_device(&self, fid: &str, session: &str, reason: &str) {
+        for id in self.device_conns(fid, session) {
+            self.end(&id, reason, None, None).await;
+        }
+    }
+
+    /// Ends a connection: the SFU drops it, the device hears `voice.disconnect` (unless it
+    /// left), and viewers `voice_state.remove` (§2.3, §8.2).
+    async fn end(
+        &self,
+        id: &str,
+        reason: &str,
+        to: Option<&str>,
+        by: Option<&str>,
+    ) -> Option<VoiceState> {
+        let conn = self.rooms().conns.remove(id)?;
+        self.sfu.remove(id).await;
+        let s = conn.state;
+        if reason != "left" {
+            let mut data = json!({ "channel_id": s.channel_id, "connection_id": s.connection_id, "reason": reason });
+            if let Some(to) = to {
+                data["to_channel_id"] = json!(to);
+            }
+            if let Some(by) = by {
+                data["by"] = json!(by);
+            }
+            self.send(&s.fid, &s.session_id, "voice.disconnect", &data)
+                .await;
+        }
+        let removed = json!({
+            "channel_id": s.channel_id, "connection_id": s.connection_id, "fid": s.fid,
+            "session_id": s.session_id, "reason": reason,
+        });
+        self.to_viewers(
+            &s.channel_id,
+            s.community_id.as_deref(),
+            "voice_state.remove",
+            &removed,
+        )
+        .await;
+        Some(s)
+    }
+
+    /// Ends the connection with reason `timeout` unless media is up by `connect_timeout`
+    /// (§2.3, §4.7).
+    fn watch_media(&self, id: &str, epoch: u64) {
+        let id = id.to_owned();
+        self.after(self.settings.connect_timeout, move |me| async move {
+            let stale = me
+                .with_conn(&id, |c| !c.connected && c.media_epoch == epoch)
+                .unwrap_or(false);
+            if stale {
+                me.end(&id, "timeout", None, None).await;
+            }
+        });
+    }
+
+    /// `LIMIT_REACHED` if the room is full; `fid`'s own connections do not count, since a join
+    /// replaces them.
+    fn check_room(&self, channel_id: &str, fid: &str) -> Result<(), ChatError> {
+        let count = self
+            .rooms()
+            .conns
+            .values()
+            .filter(|c| c.state.channel_id == channel_id && c.state.fid != fid)
+            .count();
+        if count >= self.settings.room_limit {
+            return Err(ChatError::limit("room_participants"));
+        }
+        Ok(())
+    }
+
+    fn take_move(&self, fid: &str, channel_id: &str) -> bool {
+        self.rooms()
+            .moves
+            .remove(&(fid.to_owned(), channel_id.to_owned()))
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// Applies a change to a connection, tells the SFU the new flags and, if `publish`, the
+    /// viewers the new state.
+    async fn change(
+        &self,
+        id: &str,
+        publish: bool,
+        f: impl FnOnce(&mut Conn),
+    ) -> Option<VoiceState> {
+        let (state, enforcement) = self.with_conn(id, |c| {
+            f(c);
+            (c.state.clone(), c.enforcement())
+        })?;
+        self.sfu.enforce(id, enforcement).await;
+        if publish {
+            self.to_viewers(
+                &state.channel_id,
+                state.community_id.as_deref(),
+                "voice_state.update",
+                &json!(state),
+            )
+            .await;
+        }
+        Some(state)
+    }
+
+    fn states_in(&self, channel_id: &str) -> Vec<VoiceState> {
+        let mut states: Vec<VoiceState> = self
+            .rooms()
+            .conns
+            .values()
+            .filter(|c| c.state.channel_id == channel_id)
+            .map(|c| c.state.clone())
+            .collect();
+        states.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        states
+    }
+
+    fn conn_of(&self, channel_id: &str, fid: &str, session: Option<&str>) -> Option<String> {
+        self.rooms()
+            .conns
+            .iter()
+            .find(|(_, c)| {
+                c.state.channel_id == channel_id
+                    && c.state.fid == fid
+                    && session.is_none_or(|s| c.state.session_id == s)
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    // ---- routes ----
+
+    pub(crate) fn ice_servers() -> Value {
+        // TURN is not configured yet (§5.3): clients use direct UDP and TCP.
+        json!({ "ice_servers": [], "expires_at": now_ms() + 3_600_000 })
+    }
+
+    pub(crate) async fn list(&self, caller: &Caller, channel_id: &str) -> Result<Value, ChatError> {
+        access::channel_access(&self.chat, &caller.fid, channel_id).await?;
+        Ok(json!({ "items": self.states_in(channel_id) }))
+    }
+
+    /// `POST /channels/{cid}/voice` (§2.3).
+    pub(crate) async fn join(
+        &self,
+        caller: &Caller,
+        channel_id: &str,
+        body: JoinBody,
+    ) -> Result<Value, ChatError> {
+        let access = access::channel_access(&self.chat, &caller.fid, channel_id).await?;
+        match access.channel.kind.as_str() {
+            "voice" => {}
+            "dm" | "group_dm" => {
+                return Err(ChatError::unsupported("calls in DMs are not available yet"));
+            }
+            _ => return Err(ChatError::unsupported("not a voice channel")),
+        }
+        let community = access.community.as_ref().ok_or_else(ChatError::not_found)?;
+        let community_id = community.community.id.clone();
+        let moved_in = self.take_move(&caller.fid, channel_id);
+        if !moved_in {
+            access.require(perms::CONNECT)?;
+        }
+        moderation::check_not_timed_out(&self.chat, &community_id, &caller.fid).await?;
+        let device = (caller.fid.clone(), caller.session.clone());
+        let live = self.rooms().subs.get(&device).is_some_and(|s| s.attached);
+        if !live {
+            return Err(ChatError::new(
+                ChatCode::GatewayRequired,
+                "subscribe to the harmony-voice gateway service channel first",
+            ));
+        }
+        let group = match &access.channel.group_id {
+            Some(id) => scope::group(&self.chat, id).await?,
+            None => None,
+        }
+        .ok_or_else(|| {
+            ChatError::new(ChatCode::GroupPending, "the channel has no MLS group yet")
+        })?;
+        if !scope::desired_devices(&self.chat, &group)
+            .await?
+            .contains(&device)
+        {
+            return Err(ChatError::new(
+                ChatCode::NotEntitled,
+                "this device is not entitled to the channel's group",
+            ));
+        }
+        self.check_room(channel_id, &caller.fid)?;
+        // One room per actor per host (§2.3).
+        let old: Vec<String> = self
+            .rooms()
+            .conns
+            .iter()
+            .filter(|(_, c)| c.state.fid == caller.fid)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old {
+            self.end(&id, "replaced", None, None).await;
+        }
+        let (server_mute, server_deaf) = stored(&self.chat, &community_id, &caller.fid).await?;
+        let connection_id = ulid();
+        let state = VoiceState {
+            channel_id: channel_id.to_owned(),
+            community_id: Some(community_id.clone()),
+            connection_id: connection_id.clone(),
+            fid: caller.fid.clone(),
+            session_id: caller.session.clone(),
+            self_mute: body.self_mute || body.self_deaf,
+            self_deaf: body.self_deaf,
+            server_mute,
+            server_deaf,
+            suppress: !access.has(perms::SPEAK),
+            camera: false,
+            screen: false,
+            screen_audio: false,
+            joined_at: now_ms(),
+            verification: if caller.continuity.is_some() {
+                "degradedContinuity"
+            } else {
+                "currentVerified"
+            },
+        };
+        let conn = Conn {
+            state: state.clone(),
+            video: access.has(perms::VIDEO),
+            connected: false,
+            media_epoch: 0,
+            moved_in,
+            host_offer: None,
+            signals: VecDeque::new(),
+        };
+        let enforcement = conn.enforcement();
+        self.rooms().conns.insert(connection_id.clone(), conn);
+        self.to_viewers(
+            channel_id,
+            Some(&community_id),
+            "voice_state.update",
+            &json!(state),
+        )
+        .await;
+        let added = self
+            .sfu
+            .add(SfuParticipant {
+                room: channel_id.to_owned(),
+                connection_id: connection_id.clone(),
+                fid: caller.fid.clone(),
+                session_id: caller.session.clone(),
+                enforcement,
+            })
+            .await;
+        if let Err(err) = added {
+            self.end(&connection_id, "disconnected", None, None).await;
+            return Err(sfu_error(err));
+        }
+        self.watch_media(&connection_id, 0);
+        let ice = Self::ice_servers();
+        Ok(json!({
+            "state": state, "participants": self.states_in(channel_id),
+            "ice_servers": ice["ice_servers"], "expires_at": ice["expires_at"], "call": null,
+        }))
+    }
+
+    /// `DELETE /channels/{cid}/voice`.
+    pub(crate) async fn leave(&self, caller: &Caller, channel_id: &str) -> Result<(), ChatError> {
+        let id = self
+            .conn_of(channel_id, &caller.fid, Some(&caller.session))
+            .ok_or_else(ChatError::not_found)?;
+        self.end(&id, "left", None, None).await;
+        Ok(())
+    }
+
+    /// `PATCH /channels/{cid}/voice/me` (§2.4).
+    pub(crate) async fn patch_self(
+        &self,
+        caller: &Caller,
+        channel_id: &str,
+        body: SelfBody,
+    ) -> Result<Value, ChatError> {
+        let id = self
+            .conn_of(channel_id, &caller.fid, Some(&caller.session))
+            .ok_or_else(ChatError::not_found)?;
+        let state = self
+            .change(&id, true, |c| {
+                if let Some(mute) = body.self_mute {
+                    c.state.self_mute = mute;
+                }
+                if let Some(deaf) = body.self_deaf {
+                    c.state.self_deaf = deaf;
+                }
+                c.state.self_mute |= c.state.self_deaf;
+            })
+            .await
+            .ok_or_else(ChatError::not_found)?;
+        Ok(json!(state))
+    }
+
+    /// Stores server mute and deafen of a member, applies them to its live connections and
+    /// writes the audit entries (§2.2, §2.5).
+    async fn set_server_flags(
+        &self,
+        caller: &Caller,
+        community_id: &str,
+        fid: &str,
+        mute: Option<bool>,
+        deaf: Option<bool>,
+        channel_id: Option<&str>,
+    ) -> Result<(bool, bool), ChatError> {
+        let (old_mute, old_deaf) = stored(&self.chat, community_id, fid).await?;
+        let (new_mute, new_deaf) = (mute.unwrap_or(old_mute), deaf.unwrap_or(old_deaf));
+        sqlx::query(
+            "INSERT INTO voice_member_states (community_id, fid, server_mute, server_deaf) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (community_id, fid) DO UPDATE SET server_mute = $3, server_deaf = $4",
+        )
+        .bind(community_id)
+        .bind(fid)
+        .bind(new_mute)
+        .bind(new_deaf)
+        .execute(self.chat.pool())
+        .await?;
+        let live: Vec<String> = self
+            .rooms()
+            .conns
+            .iter()
+            .filter(|(_, c)| {
+                c.state.fid == fid && c.state.community_id.as_deref() == Some(community_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in live {
+            self.change(&id, true, |c| {
+                c.state.server_mute = new_mute;
+                c.state.server_deaf = new_deaf;
+            })
+            .await;
+        }
+        for (action, field, old, new) in [
+            ("voice.mute", "server_mute", old_mute, new_mute),
+            ("voice.deafen", "server_deaf", old_deaf, new_deaf),
+        ] {
+            if old != new {
+                self.audit(
+                    caller,
+                    community_id,
+                    fid,
+                    channel_id,
+                    action,
+                    json!({ field: { "old": old, "new": new } }),
+                )
+                .await?;
+            }
+        }
+        Ok((new_mute, new_deaf))
+    }
+
+    async fn audit(
+        &self,
+        caller: &Caller,
+        community_id: &str,
+        fid: &str,
+        channel_id: Option<&str>,
+        action: &str,
+        changes: Value,
+    ) -> Result<(), ChatError> {
+        audit::record(
+            &self.chat,
+            community_id,
+            audit::Entry {
+                actor: &caller.fid,
+                action,
+                target_type: "member",
+                target_id: Some(fid),
+                channel_id,
+                changes: Some(changes),
+                ..audit::Entry::default()
+            },
+        )
+        .await
+    }
+
+    /// `PATCH /channels/{cid}/voice/{fid}` (§2.5). `None` answers 204 (a disconnect).
+    pub(crate) async fn moderate(
+        &self,
+        caller: &Caller,
+        channel_id: &str,
+        fid: &str,
+        body: ModerateBody,
+    ) -> Result<Option<Value>, ChatError> {
+        let access = access::channel_access(&self.chat, &caller.fid, channel_id).await?;
+        let Some(community) = access
+            .community
+            .as_ref()
+            .filter(|_| access.channel.kind == "voice")
+        else {
+            return Err(ChatError::validation(
+                "channel",
+                "not a community voice channel",
+            ));
+        };
+        let community_id = community.community.id.clone();
+        let id = self
+            .conn_of(channel_id, fid, None)
+            .ok_or_else(ChatError::not_found)?;
+        if body.server_mute.is_some() {
+            access.require(perms::MUTE_MEMBERS)?;
+        }
+        if body.server_deaf.is_some() {
+            access.require(perms::DEAFEN_MEMBERS)?;
+        }
+        if body.channel_id.is_some() {
+            access.require(perms::MOVE_MEMBERS)?;
+        }
+        let target = access::member(self.chat.pool(), &community_id, fid)
+            .await?
+            .ok_or_else(ChatError::not_found)?;
+        members::check_target(community, &target)?;
+        if let Some(Some(to)) = &body.channel_id {
+            let dest = access::channel(self.chat.pool(), to).await?;
+            if !dest.is_some_and(|c| {
+                c.kind == "voice" && c.community_id.as_deref() == Some(&community_id)
+            }) {
+                return Err(ChatError::validation(
+                    "channel_id",
+                    "must be a voice channel of this community",
+                ));
+            }
+            access::channel_access(&self.chat, &caller.fid, to)
+                .await?
+                .require(perms::MOVE_MEMBERS)?;
+            access::channel_access(&self.chat, fid, to)
+                .await
+                .map_err(|_| ChatError::missing_permission("CONNECT"))?
+                .require(perms::CONNECT)?;
+            self.check_room(to, fid)?;
+        }
+        if body.server_mute.is_some() || body.server_deaf.is_some() {
+            self.set_server_flags(
+                caller,
+                &community_id,
+                fid,
+                body.server_mute,
+                body.server_deaf,
+                Some(channel_id),
+            )
+            .await?;
+        }
+        match body.channel_id {
+            None => {
+                let state = self
+                    .with_conn(&id, |c| c.state.clone())
+                    .ok_or_else(ChatError::not_found)?;
+                Ok(Some(json!(state)))
+            }
+            Some(None) => {
+                self.end(&id, "disconnected", None, Some(&caller.fid)).await;
+                self.audit(
+                    caller,
+                    &community_id,
+                    fid,
+                    Some(channel_id),
+                    "voice.disconnect",
+                    json!({ "channel_id": channel_id }),
+                )
+                .await?;
+                Ok(None)
+            }
+            Some(Some(to)) => {
+                self.rooms().moves.insert(
+                    (fid.to_owned(), to.clone()),
+                    Instant::now() + self.settings.move_grace,
+                );
+                let state = self.end(&id, "moved", Some(&to), Some(&caller.fid)).await;
+                self.audit(
+                    caller,
+                    &community_id,
+                    fid,
+                    Some(channel_id),
+                    "voice.move",
+                    json!({ "channel_id": { "old": channel_id, "new": to } }),
+                )
+                .await?;
+                Ok(state.map(|s| json!(s)))
+            }
+        }
+    }
+
+    /// `PATCH /communities/{id}/members/{fid}/voice` (§2.5): for a member who is not connected.
+    pub(crate) async fn member_flags(
+        &self,
+        caller: &Caller,
+        community_id: &str,
+        fid: &str,
+        body: ModerateBody,
+    ) -> Result<Value, ChatError> {
+        let community = access::community_access(&self.chat, &caller.fid, community_id).await?;
+        let pool = self.chat.pool();
+        // The permission must hold in some voice channel of the community.
+        let mut bits = community.base;
+        for channel in access::channels(pool, community_id).await? {
+            if channel.kind == "voice" {
+                let overwrites = access::effective_overwrites(pool, &channel).await?;
+                bits |= access::channel_permissions(
+                    &community.community,
+                    community.base,
+                    &community.member,
+                    &overwrites,
+                );
+            }
+        }
+        for (wanted, bit) in [
+            (body.server_mute.is_some(), perms::MUTE_MEMBERS),
+            (body.server_deaf.is_some(), perms::DEAFEN_MEMBERS),
+        ] {
+            if wanted && !perms::is_all(bits) && bits & bit == 0 {
+                return Err(ChatError::missing_permission(perms::name(bit)));
+            }
+        }
+        let target = access::member(pool, community_id, fid)
+            .await?
+            .ok_or_else(ChatError::not_found)?;
+        members::check_target(&community, &target)?;
+        let (mute, deaf) = self
+            .set_server_flags(
+                caller,
+                community_id,
+                fid,
+                body.server_mute,
+                body.server_deaf,
+                None,
+            )
+            .await?;
+        Ok(json!({ "server_mute": mute, "server_deaf": deaf }))
+    }
+
+    // ---- permission re-check (§2.1, §2.5) ----
+
+    async fn recheck(&self) {
+        let now = Instant::now();
+        self.rooms().moves.retain(|_, until| *until > now);
+        let snapshot: Vec<(String, VoiceState, bool, bool)> = self
+            .rooms()
+            .conns
+            .iter()
+            .map(|(id, c)| (id.clone(), c.state.clone(), c.moved_in, c.video))
+            .collect();
+        for (id, state, moved_in, video) in snapshot {
+            let pool = self.chat.pool();
+            match access::channel(pool, &state.channel_id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    self.end(&id, "channel_deleted", None, None).await;
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            let access = match access::channel_access(&self.chat, &state.fid, &state.channel_id)
+                .await
+            {
+                Ok(access) => access,
+                Err(err)
+                    if matches!(err.code(), ChatCode::NotFound | ChatCode::MissingPermission) =>
+                {
+                    self.end(&id, "permission", None, None).await;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let timed_out = match &state.community_id {
+                Some(community) => matches!(
+                    moderation::check_not_timed_out(&self.chat, community, &state.fid).await,
+                    Err(err) if err.code() == ChatCode::MemberTimedOut
+                ),
+                None => false,
+            };
+            if timed_out || (!moved_in && !access.has(perms::CONNECT)) {
+                self.end(&id, "permission", None, None).await;
+                continue;
+            }
+            let suppress = !access.has(perms::SPEAK);
+            let may_video = access.has(perms::VIDEO);
+            if suppress != state.suppress || may_video != video {
+                self.change(&id, suppress != state.suppress, |c| {
+                    c.state.suppress = suppress;
+                    c.video = may_video;
+                })
+                .await;
+            }
+        }
+    }
+
+    // ---- signalling (§4.2, §8.3) ----
+
+    pub(crate) async fn command(
+        &self,
+        fid: &str,
+        session: &str,
+        name: &str,
+        data: &Value,
+    ) -> Result<(), ChatError> {
+        if !matches!(
+            name,
+            "rtc.offer" | "rtc.answer" | "rtc.candidate" | "rtc.subscribe"
+        ) {
+            return Err(ChatError::unsupported(format!("unknown command {name}")));
+        }
+        let id = text(data, "connection_id")?.to_owned();
+        let (limit, window) = self.settings.signal_limit;
+        let checked = {
+            let mut rooms = self.rooms();
+            match rooms.conns.get_mut(&id) {
+                Some(c) if c.state.fid == fid && c.state.session_id == session => {
+                    let now = Instant::now();
+                    while c
+                        .signals
+                        .front()
+                        .is_some_and(|t| now.duration_since(*t) > window)
+                    {
+                        c.signals.pop_front();
+                    }
+                    if c.signals.len() >= limit {
+                        Err(ChatError::rate_limited(window.as_secs()))
+                    } else {
+                        c.signals.push_back(now);
+                        Ok((c.video, c.host_offer))
+                    }
+                }
+                _ => Err(ChatError::not_found()),
+            }
+        };
+        let (video, host_offer) = checked?;
+        match name {
+            "rtc.offer" => {
+                let sdp = text(data, "sdp")?;
+                let seq = seq(data)?;
+                // The host is impolite: a client offer during its own is ignored (rule 4).
+                if host_offer.is_some() {
+                    return Ok(());
+                }
+                let tracks = sdp::send_tracks(sdp, &id).map_err(invalid_offer)?;
+                if !video && tracks.iter().any(|t| t.is_video()) {
+                    return Err(invalid_offer("camera and screen need the VIDEO permission"));
+                }
+                let answer = self
+                    .sfu
+                    .offer(&id, sdp, seq, &tracks)
+                    .await
+                    .map_err(sfu_error)?;
+                self.send(
+                    fid,
+                    session,
+                    "rtc.answer",
+                    &json!({ "connection_id": id, "sdp": answer, "seq": seq }),
+                )
+                .await;
+                let has = |kind| tracks.contains(&kind);
+                let changed = self
+                    .with_conn(&id, |c| {
+                        let before = (c.state.camera, c.state.screen, c.state.screen_audio);
+                        c.state.camera = has(TrackKind::Camera);
+                        c.state.screen = has(TrackKind::Screen);
+                        c.state.screen_audio = has(TrackKind::ScreenAudio);
+                        (before != (c.state.camera, c.state.screen, c.state.screen_audio))
+                            .then(|| c.state.clone())
+                    })
+                    .flatten();
+                if let Some(state) = changed {
+                    self.to_viewers(
+                        &state.channel_id,
+                        state.community_id.as_deref(),
+                        "voice_state.update",
+                        &json!(state),
+                    )
+                    .await;
+                }
+                Ok(())
+            }
+            "rtc.answer" => {
+                let sdp = text(data, "sdp")?;
+                if sdp.len() > sdp::MAX_SDP {
+                    return Err(invalid_offer("the SDP is larger than 64 KiB"));
+                }
+                let seq = seq(data)?;
+                self.with_conn(&id, |c| {
+                    if c.host_offer == Some(seq) {
+                        c.host_offer = None;
+                    }
+                });
+                self.sfu.answer(&id, sdp, seq).await.map_err(sfu_error)
+            }
+            "rtc.candidate" => {
+                let candidate = data.get("candidate").and_then(Value::as_str);
+                let sdp_mid = data.get("sdp_mid").and_then(Value::as_str);
+                self.sfu
+                    .candidate(&id, candidate, sdp_mid)
+                    .await
+                    .map_err(sfu_error)
+            }
+            _ => self.sfu.subscribe(&id, data).await.map_err(sfu_error),
+        }
+    }
+
+    fn device_of(&self, id: &str) -> Option<Device> {
+        self.with_conn(id, |c| (c.state.fid.clone(), c.state.session_id.clone()))
+    }
+
+    async fn on_sfu(&self, event: SfuEvent) {
+        match event {
+            SfuEvent::Connected { connection_id } => {
+                self.with_conn(&connection_id, |c| {
+                    c.connected = true;
+                    c.media_epoch += 1;
+                });
+            }
+            SfuEvent::Disconnected { connection_id } => {
+                let epoch = self.with_conn(&connection_id, |c| {
+                    c.connected = false;
+                    c.media_epoch += 1;
+                    c.media_epoch
+                });
+                if let Some(epoch) = epoch {
+                    self.watch_media(&connection_id, epoch);
+                }
+            }
+            SfuEvent::Offer {
+                connection_id,
+                sdp,
+                seq,
+            } => {
+                let device = self.with_conn(&connection_id, |c| {
+                    c.host_offer = Some(seq);
+                    (c.state.fid.clone(), c.state.session_id.clone())
+                });
+                if let Some((fid, session)) = device {
+                    let data = json!({ "connection_id": connection_id, "sdp": sdp, "seq": seq });
+                    self.send(&fid, &session, "rtc.offer", &data).await;
+                }
+            }
+            SfuEvent::Candidate {
+                connection_id,
+                candidate,
+                sdp_mid,
+            } => {
+                if let Some((fid, session)) = self.device_of(&connection_id) {
+                    let data = json!({ "connection_id": connection_id, "candidate": candidate, "sdp_mid": sdp_mid });
+                    self.send(&fid, &session, "rtc.candidate", &data).await;
+                }
+            }
+            SfuEvent::Tracks {
+                connection_id,
+                tracks,
+            } => {
+                let Some((fid, session)) = self.device_of(&connection_id) else {
+                    return;
+                };
+                let list: Vec<Value> = {
+                    let rooms = self.rooms();
+                    tracks
+                        .iter()
+                        .filter_map(|t| {
+                            let source = rooms.conns.get(&t.source)?;
+                            Some(json!({
+                                "mid": t.mid, "source": t.source, "fid": source.state.fid,
+                                "session_id": source.state.session_id, "track": t.track.as_str(),
+                            }))
+                        })
+                        .collect()
+                };
+                let data = json!({ "connection_id": connection_id, "tracks": list });
+                self.send(&fid, &session, "rtc.tracks", &data).await;
+            }
+            SfuEvent::Layers {
+                connection_id,
+                data,
+            } => {
+                if let Some((fid, session)) = self.device_of(&connection_id) {
+                    let mut data = if data.is_object() {
+                        data
+                    } else {
+                        json!({ "layers": data })
+                    };
+                    data["connection_id"] = json!(connection_id);
+                    self.send(&fid, &session, "rtc.layers", &data).await;
+                }
+            }
+            SfuEvent::Speaking {
+                room,
+                speaking,
+                active,
+            } => {
+                // Only the room's participants (§2.6, VQ8).
+                let devices: Vec<Device> = self
+                    .states_in(&room)
+                    .into_iter()
+                    .map(|s| (s.fid, s.session_id))
+                    .collect();
+                let data = json!({ "channel_id": room, "speaking": speaking, "active": active });
+                for (fid, session) in devices {
+                    self.send(&fid, &session, "voice.speaking", &data).await;
+                }
+            }
+        }
+    }
+}
+
+impl SfuEventHandler for Inner {
+    fn handle(&self, event: SfuEvent) -> BoxFuture<'_, ()> {
+        Box::pin(self.on_sfu(event))
+    }
+}

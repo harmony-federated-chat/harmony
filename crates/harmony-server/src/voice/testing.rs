@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! An in-memory [`Sfu`] for tests: it moves no media, but records what the voice module asked
+//! for and models what a real SFU would forward under the [`Enforcement`] flags.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
+
+use serde_json::Value;
+
+use super::sfu::{Enforcement, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind};
+use crate::gateway::BoxFuture;
+
+/// One participant as the fake SFU sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeParticipant {
+    /// The room.
+    pub room: String,
+    /// The device.
+    pub fid: String,
+    /// The device's session.
+    pub session_id: String,
+    /// The current flags.
+    pub enforcement: Enforcement,
+    /// The send tracks of the last accepted offer.
+    pub tracks: Vec<TrackKind>,
+}
+
+/// Every signalling call the fake SFU received, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FakeCall {
+    /// `offer(connection_id, sdp, seq)`.
+    Offer(String, String, u64),
+    /// `answer(connection_id, sdp, seq)`.
+    Answer(String, String, u64),
+    /// `candidate(connection_id, candidate, sdp_mid)`.
+    Candidate(String, Option<String>, Option<String>),
+    /// `subscribe(connection_id, data)`.
+    Subscribe(String, Value),
+}
+
+/// The fake SFU.
+#[derive(Debug, Default)]
+pub struct FakeSfu {
+    participants: Mutex<BTreeMap<String, FakeParticipant>>,
+    calls: Mutex<Vec<FakeCall>>,
+    sink: OnceLock<SfuSink>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl FakeSfu {
+    /// The participant of a connection, if the SFU has it.
+    #[must_use]
+    pub fn participant(&self, connection_id: &str) -> Option<FakeParticipant> {
+        lock(&self.participants).get(connection_id).cloned()
+    }
+
+    /// The connections the SFU has.
+    #[must_use]
+    pub fn connections(&self) -> Vec<String> {
+        lock(&self.participants).keys().cloned().collect()
+    }
+
+    /// The signalling calls so far.
+    #[must_use]
+    pub fn calls(&self) -> Vec<FakeCall> {
+        lock(&self.calls).clone()
+    }
+
+    /// Whether audio `from` sends would reach `to` (§2.2): both in one room, `from` may be
+    /// heard and `to` may hear.
+    #[must_use]
+    pub fn forwards_audio(&self, from: &str, to: &str) -> bool {
+        let participants = lock(&self.participants);
+        match (participants.get(from), participants.get(to)) {
+            (Some(f), Some(t)) => {
+                from != to
+                    && f.room == t.room
+                    && f.enforcement.send_audio
+                    && t.enforcement.receive_audio
+            }
+            _ => false,
+        }
+    }
+
+    /// Emits an event as a real SFU would, and waits until it was dispatched.
+    pub async fn emit(&self, event: SfuEvent) {
+        if let Some(sink) = self.sink.get() {
+            sink.emit(event).await;
+        }
+    }
+
+    /// Reports ICE and DTLS done for a connection.
+    pub async fn connect(&self, connection_id: &str) {
+        self.emit(SfuEvent::Connected {
+            connection_id: connection_id.to_owned(),
+        })
+        .await;
+    }
+}
+
+impl Sfu for FakeSfu {
+    fn attach(&self, sink: SfuSink) {
+        let _ = self.sink.set(sink);
+    }
+
+    fn add(&self, participant: SfuParticipant) -> BoxFuture<'_, Result<(), SfuError>> {
+        lock(&self.participants).insert(
+            participant.connection_id.clone(),
+            FakeParticipant {
+                room: participant.room,
+                fid: participant.fid,
+                session_id: participant.session_id,
+                enforcement: participant.enforcement,
+                tracks: Vec::new(),
+            },
+        );
+        Box::pin(async { Ok(()) })
+    }
+
+    fn enforce(&self, connection_id: &str, enforcement: Enforcement) -> BoxFuture<'_, ()> {
+        if let Some(p) = lock(&self.participants).get_mut(connection_id) {
+            p.enforcement = enforcement;
+        }
+        Box::pin(async {})
+    }
+
+    fn remove(&self, connection_id: &str) -> BoxFuture<'_, ()> {
+        lock(&self.participants).remove(connection_id);
+        Box::pin(async {})
+    }
+
+    fn offer(
+        &self,
+        connection_id: &str,
+        sdp: &str,
+        seq: u64,
+        tracks: &[TrackKind],
+    ) -> BoxFuture<'_, Result<String, SfuError>> {
+        lock(&self.calls).push(FakeCall::Offer(
+            connection_id.to_owned(),
+            sdp.to_owned(),
+            seq,
+        ));
+        let result = match lock(&self.participants).get_mut(connection_id) {
+            None => Err(SfuError::UnknownConnection),
+            Some(p) if !p.enforcement.video && tracks.iter().any(|t| t.is_video()) => Err(
+                SfuError::Invalid("video tracks need the VIDEO permission".to_owned()),
+            ),
+            Some(p) => {
+                p.tracks = tracks.to_vec();
+                Ok(format!("v=0\r\ns=fake-answer {seq}\r\n"))
+            }
+        };
+        Box::pin(async move { result })
+    }
+
+    fn answer(
+        &self,
+        connection_id: &str,
+        sdp: &str,
+        seq: u64,
+    ) -> BoxFuture<'_, Result<(), SfuError>> {
+        lock(&self.calls).push(FakeCall::Answer(
+            connection_id.to_owned(),
+            sdp.to_owned(),
+            seq,
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn candidate(
+        &self,
+        connection_id: &str,
+        candidate: Option<&str>,
+        sdp_mid: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), SfuError>> {
+        lock(&self.calls).push(FakeCall::Candidate(
+            connection_id.to_owned(),
+            candidate.map(str::to_owned),
+            sdp_mid.map(str::to_owned),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn subscribe(&self, connection_id: &str, data: &Value) -> BoxFuture<'_, Result<(), SfuError>> {
+        lock(&self.calls).push(FakeCall::Subscribe(connection_id.to_owned(), data.clone()));
+        Box::pin(async { Ok(()) })
+    }
+}

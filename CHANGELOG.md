@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Server: harmony-voice v0.1 without media (V1b): `voice` channels (scope group like text), `CONNECT | SPEAK | VIDEO` for `@everyone` (new communities, and once for existing ones), in-memory voice state bound to the gateway connection, the HTTP routes of voice §7 (join, leave, self state, moderation with stored server mute and deafen, move, audit entries), the `harmony-voice` gateway channel (`voice.ready`, `voice_state.*`, `voice.disconnect`, `voice.speaking`) and `rtc.*` signalling routed to an `Sfu` trait. 30-second setup and gateway timeouts; permission loss disconnects within 5 s. Calls in DMs and TURN credentials come later. Gateway: several extensions can install hooks (`GatewayState::add_hooks`). `HARMONY_VOICE=false` turns it off.
 - Build: worktrees use their own `harmony-target-<branch>` cargo cache by default; `make prune-caches` (run first by `make check`) removes unused build-cache volumes of finished branches and unused ones over 50 GB.
 
 - harmony-wasm: `startDmAs`, a DM started as a persona carries it in the request; `commandsUpdated` event.

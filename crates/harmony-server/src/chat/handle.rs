@@ -31,6 +31,11 @@ impl ChatHandle {
         Self { state }
     }
 
+    /// The extension's state, for extensions built on harmony-chat (harmony-voice).
+    pub(crate) const fn state(&self) -> &ChatState {
+        &self.state
+    }
+
     /// Call when a device subscribes to the `harmony-chat` service channel, after the ACK:
     /// registers its presence, forwards waiting history requests and sends `ready` (§6.3.1).
     ///

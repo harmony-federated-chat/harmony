@@ -121,6 +121,10 @@ pub struct World {
     pub admins: Arc<harmony_server::chat::testing::StaticAdmins>,
     pub pool: PgPool,
     pub handle: harmony_server::chat::ChatHandle,
+    /// The voice extension, when the world has it (`ChatConfig::voice`).
+    pub voice: Option<harmony_server::voice::VoiceHandle>,
+    pub sfu: Arc<harmony_server::voice::testing::FakeSfu>,
+    pub voice_events: Arc<harmony_server::voice::RecordingVoiceEvents>,
     pub dir: tempfile::TempDir,
     _guard: Guard,
 }
@@ -165,6 +169,20 @@ impl World {
         Self::build_full(false, MlsPolicy::Trusting, true, |_| {}).await
     }
 
+    /// A world whose voice extension uses `settings` (shorter timeouts).
+    pub async fn voice_timed(settings: harmony_server::voice::VoiceSettings) -> Option<Self> {
+        Self::build_voice(false, MlsPolicy::Trusting, false, |_| {}, settings).await
+    }
+
+    /// The voice settings of test worlds: the spec's limits and timeouts, with a fast
+    /// permission re-check.
+    pub fn voice_settings() -> harmony_server::voice::VoiceSettings {
+        harmony_server::voice::VoiceSettings {
+            recheck_period: std::time::Duration::from_millis(200),
+            ..harmony_server::voice::VoiceSettings::default()
+        }
+    }
+
     async fn build(exclusive: bool, adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
         Self::build_with(exclusive, MlsPolicy::Trusting, adjust).await
     }
@@ -183,6 +201,16 @@ impl World {
         policy: MlsPolicy,
         approvals: bool,
         adjust: impl FnOnce(&mut ChatConfig),
+    ) -> Option<Self> {
+        Self::build_voice(exclusive, policy, approvals, adjust, Self::voice_settings()).await
+    }
+
+    async fn build_voice(
+        exclusive: bool,
+        policy: MlsPolicy,
+        approvals: bool,
+        adjust: impl FnOnce(&mut ChatConfig),
+        voice_settings: harmony_server::voice::VoiceSettings,
     ) -> Option<Self> {
         let guard = if exclusive {
             Guard::Exclusive(SWEEP_LOCK.write().await)
@@ -221,6 +249,7 @@ impl World {
         settings.storage_dir = dir.path().to_path_buf();
         adjust(&mut settings);
         config.chat = settings.clone();
+        let config_voice = settings.voice;
         let signup = Arc::new(FakeSignup::default());
         let state = AppState::new(config, pool.clone()).with_signup_issuer(signup.clone());
         let events = Arc::new(RecordingEvents::default());
@@ -237,7 +266,21 @@ impl World {
             .with_device_approval(approvals)
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
-        let app = harmony_server::router_with(state, vec![extension]);
+        let sfu = Arc::new(harmony_server::voice::testing::FakeSfu::default());
+        let voice_events = Arc::new(harmony_server::voice::RecordingVoiceEvents::default());
+        let mut extensions = vec![extension];
+        let voice = config_voice.then(|| {
+            let (extension, voice) = harmony_server::voice::extension_with_handle(
+                &handle,
+                harmony_server::voice::VoiceServices::new(&state)
+                    .with_events(voice_events.clone())
+                    .with_sfu(sfu.clone())
+                    .with_settings(voice_settings),
+            );
+            extensions.push(extension);
+            voice
+        });
+        let app = harmony_server::router_with(state, extensions);
         Some(Self {
             app,
             signup,
@@ -247,6 +290,9 @@ impl World {
             admins,
             pool,
             handle,
+            voice,
+            sfu,
+            voice_events,
             dir,
             _guard: guard,
         })
@@ -378,6 +424,39 @@ impl World {
             status,
             headers,
             String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    /// A JSON request to the voice extension (`path` relative to its base path).
+    pub async fn voice_call(
+        &self,
+        u: &User,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(format!("{}{path}", harmony_server::voice::BASE_PATH))
+            .header("authorization", format!("Bearer {}", u.token));
+        let body = match body {
+            Some(b) => {
+                request = request.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&b).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
     }
 

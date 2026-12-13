@@ -22,11 +22,11 @@
     clippy::type_complexity
 )]
 
-mod access;
+pub(crate) mod access;
 mod approvals;
 mod attachments;
-mod audit;
-mod auth;
+pub(crate) mod audit;
+pub(crate) mod auth;
 mod certs;
 mod channels;
 mod communities;
@@ -39,18 +39,18 @@ mod error;
 mod events;
 mod expressions;
 mod handle;
-mod ids;
+pub(crate) mod ids;
 mod integrations;
 mod invites;
 mod keys;
-mod members;
+pub(crate) mod members;
 mod messages;
 pub mod migration;
 mod mls;
 mod mls_check;
 pub(crate) use mls::COMMIT_BODY_LIMIT;
-mod model;
-mod moderation;
+pub(crate) mod model;
+pub(crate) mod moderation;
 pub mod perms;
 mod pins;
 mod presence;
@@ -60,13 +60,13 @@ mod readstate;
 mod receipts;
 mod reports;
 mod roles;
-mod scope;
+pub(crate) mod scope;
 mod sensitive;
 mod state;
 mod status;
 pub mod testing;
 mod threads;
-mod util;
+pub(crate) mod util;
 mod vault;
 
 use axum::Router;
