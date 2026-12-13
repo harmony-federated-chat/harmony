@@ -4,16 +4,18 @@
 //! Unit tests of [`super::VoiceSession`]: the signalling state machine against a scripted media
 //! engine and a recording gateway.
 
+#![allow(clippy::assert_is_empty)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::VoiceSession;
 use super::VoiceEvent;
-use crate::chat::{ChatError, ChatResult};
+use super::VoiceSession;
 use crate::chat::voice::media::{LocalOffer, LocalTrack, MediaState, PeerMedia, SessionIo};
 use crate::chat::voice::model::{IceServer, LayerChoice};
+use crate::chat::{ChatError, ChatResult};
 use crate::gateway::transport::BoxFuture;
 
 #[derive(Default)]
@@ -156,15 +158,21 @@ async fn the_hosts_answer_is_applied_and_a_stale_one_is_not() {
         &json!({ "connection_id": "conn1", "sdp": "ans1", "seq": 1 }),
     )
     .await;
-    assert_eq!(media.log(), ["create_offer restart=false", "accept_answer ans1"]);
+    assert_eq!(
+        media.log(),
+        ["create_offer restart=false", "accept_answer ans1"]
+    );
 }
 
 #[tokio::test]
 async fn every_host_offer_is_answered_with_its_seq() {
     let (s, media, io) = session();
     s.start().await;
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
     s.on_dispatch("rtc.offer", &host_offer(4)).await;
     assert_eq!(media.log().last().unwrap(), "accept_offer host-offer-4");
     let answers = io.sent("rtc.answer");
@@ -194,8 +202,11 @@ async fn glare_rolls_the_own_offer_back_answers_and_offers_again() {
     assert_eq!(offers.len(), 2);
     assert_eq!(offers[1]["seq"], 2, "the second offer has the next seq");
     // The host ignored our first offer: no answer comes for seq 1, a late one is dropped.
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "x", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "x", "seq": 1}),
+    )
+    .await;
     assert!(!media.log().iter().any(|l| l == "accept_answer x"));
 }
 
@@ -219,8 +230,11 @@ async fn messages_for_another_connection_are_ignored() {
         &json!({ "connection_id": "other", "sdp": "x", "seq": 1 }),
     )
     .await;
-    s.on_dispatch("rtc.candidate", &json!({ "connection_id": "other", "candidate": "c" }))
-        .await;
+    s.on_dispatch(
+        "rtc.candidate",
+        &json!({ "connection_id": "other", "candidate": "c" }),
+    )
+    .await;
     assert!(media.log().is_empty());
     assert!(io.sent("rtc.answer").is_empty());
 }
@@ -229,8 +243,12 @@ async fn messages_for_another_connection_are_ignored() {
 async fn validation_failed_keeps_the_previous_description_and_reports() {
     let (s, media, io) = session();
     s.start().await;
-    s.on_command_error("rtc.offer", "VALIDATION_FAILED", &json!({ "reason": "no VP8" }))
-        .await;
+    s.on_command_error(
+        "rtc.offer",
+        "VALIDATION_FAILED",
+        &json!({ "reason": "no VP8" }),
+    )
+    .await;
     assert_eq!(media.log(), ["create_offer restart=false", "rollback"]);
     assert_eq!(io.sent("rtc.offer").len(), 1, "no automatic retry");
     assert!(matches!(
@@ -243,14 +261,21 @@ async fn validation_failed_keeps_the_previous_description_and_reports() {
 async fn unavailable_retries_after_the_host_offer_was_answered() {
     let (s, media, io) = session();
     s.start().await;
-    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({})).await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({}))
+        .await;
     assert_eq!(io.sent("rtc.offer").len(), 1, "waits for the host's offer");
     s.on_dispatch("rtc.offer", &host_offer(1)).await;
     let offers = io.sent("rtc.offer");
-    assert_eq!(offers.len(), 2, "offers again once the host offer is answered");
+    assert_eq!(
+        offers.len(),
+        2,
+        "offers again once the host offer is answered"
+    );
     assert_eq!(media.log().iter().filter(|l| *l == "rollback").count(), 1);
     assert!(
-        !io.events().iter().any(|e| matches!(e, VoiceEvent::SignalError { .. })),
+        !io.events()
+            .iter()
+            .any(|e| matches!(e, VoiceEvent::SignalError { .. })),
         "a retried refusal is not an error"
     );
 }
@@ -259,7 +284,8 @@ async fn unavailable_retries_after_the_host_offer_was_answered() {
 async fn unavailable_without_a_host_offer_retries_after_a_pause() {
     let (s, _media, io) = session();
     s.start().await;
-    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({})).await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({}))
+        .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(io.sent("rtc.offer").len(), 2);
 }
@@ -270,21 +296,38 @@ async fn a_change_while_the_offer_is_outstanding_is_offered_after_its_answer() {
     s.start().await;
     s.negotiation_needed().await;
     assert_eq!(io.sent("rtc.offer").len(), 1);
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
     assert_eq!(io.sent("rtc.offer").len(), 2);
     assert_eq!(io.sent("rtc.offer")[1]["seq"], 2);
-    assert_eq!(media.log().iter().filter(|l| l.starts_with("create_offer")).count(), 2);
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("create_offer"))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn ice_failure_restarts_ice_with_a_new_offer() {
     let (s, media, io) = session();
     s.start().await;
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
     s.ice_state_changed(MediaState::Connected).await;
-    assert_eq!(io.sent("rtc.offer").len(), 1, "a healthy connection is left alone");
+    assert_eq!(
+        io.sent("rtc.offer").len(),
+        1,
+        "a healthy connection is left alone"
+    );
     s.ice_state_changed(MediaState::Failed).await;
     assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
     assert_eq!(io.sent("rtc.offer").len(), 2);
@@ -294,8 +337,11 @@ async fn ice_failure_restarts_ice_with_a_new_offer() {
 async fn a_resume_restarts_ice_only_when_the_connection_is_not_connected() {
     let (s, media, io) = session();
     s.start().await;
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
     media.set_state(MediaState::Connected);
     s.resumed().await;
     assert_eq!(io.sent("rtc.offer").len(), 1);
@@ -309,8 +355,11 @@ async fn a_resume_restarts_ice_only_when_the_connection_is_not_connected() {
 async fn an_ice_restart_met_by_a_host_offer_is_rolled_back_and_offered_again_as_a_restart() {
     let (s, media, _io) = session();
     s.start().await;
-    s.on_dispatch("rtc.answer", &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}))
-        .await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
     s.restart_ice().await;
     s.on_dispatch("rtc.offer", &host_offer(2)).await;
     let log = media.log();
@@ -336,20 +385,27 @@ async fn tracks_layers_and_candidates_reach_the_application_and_the_media() {
     )
     .await;
     assert_eq!(s.tracks().len(), 1);
-    assert!(matches!(io.events().last(), Some(VoiceEvent::Tracks { tracks, .. }) if tracks[0].mid == "3"));
+    assert!(
+        matches!(io.events().last(), Some(VoiceEvent::Tracks { tracks, .. }) if tracks[0].mid == "3")
+    );
     s.on_dispatch(
         "rtc.layers",
         &json!({ "connection_id": "conn1", "mid": "1", "active": ["q", "h"] }),
     )
     .await;
-    assert!(matches!(io.events().last(), Some(VoiceEvent::Layers { active, .. }) if active == &["q", "h"]));
+    assert!(
+        matches!(io.events().last(), Some(VoiceEvent::Layers { active, .. }) if active == &["q", "h"])
+    );
     s.on_dispatch(
         "rtc.candidate",
         &json!({ "connection_id": "conn1", "candidate": "cand", "sdp_mid": "0" }),
     )
     .await;
-    assert_eq!(media.log().last().unwrap(), "add_candidate Some(\"cand\") Some(\"0\")");
-    s.send_candidate(Some("local".into()), Some("0".into()));
+    assert_eq!(
+        media.log().last().unwrap(),
+        "add_candidate Some(\"cand\") Some(\"0\")"
+    );
+    s.send_candidate(Some("local"), Some("0"));
     s.send_candidate(None, None);
     let sent = io.sent("rtc.candidate");
     assert_eq!(sent[0]["candidate"], "local");

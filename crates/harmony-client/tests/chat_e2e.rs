@@ -25,10 +25,10 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, Message, MessageContent, MessageDraft, MessageQuery, NewInvite, NotificationLevel,
-    NotificationUpdate, Pending, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
-    generate_push_keys, IceServer, JoinOptions, LocalOffer, LocalTrack, MediaFactory, MediaState,
-    ModerationPatch, NewChannel, PeerMedia, VoiceEvent,
+    FileStore, IceServer, JoinOptions, LocalOffer, LocalTrack, MediaFactory, MediaState, Message,
+    MessageContent, MessageDraft, MessageQuery, ModerationPatch, NewChannel, NewInvite,
+    NotificationLevel, NotificationUpdate, PeerMedia, Pending, StaticTokenSource, StatusEmoji,
+    StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -2477,7 +2477,6 @@ async fn notification_settings_sync_across_devices() {
     laptop.stop();
 }
 
-
 // ---- voice (V1e) ------------------------------------------------------------------------
 
 /// A scripted media engine: it makes SDP of the shape a browser makes (random stream and
@@ -2511,8 +2510,10 @@ impl PeerMedia for Media {
     fn create_offer(
         &self,
         ice_restart: bool,
-    ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<LocalOffer>>
-    {
+    ) -> harmony_client::gateway::transport::BoxFuture<
+        '_,
+        harmony_client::chat::ChatResult<LocalOffer>,
+    > {
         self.0.note(format!("create_offer restart={ice_restart}"));
         let camera = self.0.camera.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
@@ -2636,7 +2637,11 @@ async fn a_scripted_client_joins_renegotiates_and_leaves_a_voice_channel() {
     let alice_media = ScriptedMedia::new();
     let info = alice
         .c()
-        .voice_join(&room, JoinOptions::default(), factory_of(alice_media.clone()))
+        .voice_join(
+            &room,
+            JoinOptions::default(),
+            factory_of(alice_media.clone()),
+        )
         .await
         .unwrap();
     let alice_conn = info.state.connection_id.clone();
@@ -2770,7 +2775,7 @@ async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
         return;
     };
     let (a, b) = (w.actor(), w.actor());
-    let mut alice = w.device(&a).await;
+    let alice = w.device(&a).await;
     let mut bob = w.device(&b).await;
     let (community, _) = community(&alice).await;
     join(&alice, &community, &bob).await;
@@ -2808,7 +2813,11 @@ async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
     let (to, conn) = bob
         .expect(|e| match e {
             Event::Voice {
-                event: VoiceEvent::Joined { channel_id, connection_id },
+                event:
+                    VoiceEvent::Joined {
+                        channel_id,
+                        connection_id,
+                    },
                 ..
             } if *channel_id == two => Some((channel_id.clone(), connection_id.clone())),
             _ => None,
@@ -2816,8 +2825,18 @@ async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
         .await;
     assert_eq!(to, two);
     assert_ne!(conn, first_conn);
-    assert!(media.log().iter().filter(|l| l.starts_with("made for")).count() == 2);
-    assert!(media.log().iter().any(|l| l == "close"), "the first engine was closed");
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("made for"))
+            .count(),
+        2
+    );
+    assert!(
+        media.log().iter().any(|l| l == "close"),
+        "the first engine was closed"
+    );
     media_log_has(&media, "accept_answer v=0").await;
 
     // A disconnect ends the connection and closes the media, no rejoin.

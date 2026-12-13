@@ -36,13 +36,16 @@ const ICE_MARGIN_MS: u64 = 5 * 60 * 1000;
 /// by the client to join again after a move or a lost connection. Any closure
 /// `Fn(JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>>` is one.
 pub trait MediaMaker: MaybeSend + MaybeSync + 'static {
-    /// Makes the PeerConnection for the connection `join` describes.
+    /// Makes the `PeerConnection` for the connection `join` describes.
     fn make(&self, join: JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>>;
 }
 
 impl<F> MediaMaker for F
 where
-    F: Fn(JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>> + MaybeSend + MaybeSync + 'static,
+    F: Fn(JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>>
+        + MaybeSend
+        + MaybeSync
+        + 'static,
 {
     fn make(&self, join: JoinInfo) -> BoxFuture<'static, ChatResult<Arc<dyn PeerMedia>>> {
         self(join)
@@ -56,6 +59,15 @@ struct Active {
     session: Arc<VoiceSession>,
     options: JoinOptions,
     factory: MediaFactory,
+}
+
+/// Where a moderator sends a participant (§2.5).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Target<'a> {
+    /// Another voice channel of the community.
+    Room(&'a str),
+    /// Out of voice: a disconnect.
+    Nowhere,
 }
 
 /// What a host connection keeps for voice.
@@ -252,7 +264,7 @@ impl<S: ClientStorage> Inner<S> {
                     self.voice_emit(VoiceEvent::Speaking(speaking));
                 }
             }
-            "voice.disconnect" => self.on_voice_disconnect(data).await,
+            "voice.disconnect" => self.on_voice_disconnect(data),
             "call.create" | "call.update" | "call.end" => {
                 lock(&self.voice.cache).call_event(name, data);
                 self.voice_emit(VoiceEvent::Call {
@@ -304,7 +316,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// The host ended this device's connection (§8.2).
-    async fn on_voice_disconnect(self: &Arc<Self>, data: &Value) {
+    fn on_voice_disconnect(self: &Arc<Self>, data: &Value) {
         let connection_id = data["connection_id"].as_str().unwrap_or_default();
         let channel_id = data["channel_id"].as_str().unwrap_or_default();
         let ours = self
@@ -424,7 +436,12 @@ impl<S: ClientStorage> Inner<S> {
             *lock(&self.voice.rejoin) = None;
         }
         self.voice_api()
-            .call(Method::DELETE, &format!("/channels/{channel_id}/voice"), &[], None)
+            .call(
+                Method::DELETE,
+                &format!("/channels/{channel_id}/voice"),
+                &[],
+                None,
+            )
             .await?;
         if let Some(connection_id) = ours {
             // The host's `voice_state.remove` follows; the cache must not show us in the room
@@ -453,7 +470,10 @@ impl<S: ClientStorage> Inner<S> {
                 let (Some(this), Some(session)) = (this.upgrade(), session.upgrade()) else {
                     return;
                 };
-                if this.voice_session().is_none_or(|s| !Arc::ptr_eq(&s, &session)) {
+                if this
+                    .voice_session()
+                    .is_none_or(|s| !Arc::ptr_eq(&s, &session))
+                {
                     return;
                 }
                 match this.voice_ice_servers().await {
@@ -497,7 +517,12 @@ impl<S: ClientStorage> Inner<S> {
         );
         let state: VoiceState = self
             .voice_api()
-            .typed(Method::PATCH, &format!("/channels/{channel_id}/voice/me"), &[], Some(&body))
+            .typed(
+                Method::PATCH,
+                &format!("/channels/{channel_id}/voice/me"),
+                &[],
+                Some(&body),
+            )
             .await?;
         lock(&self.voice.cache).update(&serde_json::to_value(&state).unwrap_or_default());
         Ok(state)
@@ -511,15 +536,23 @@ impl<S: ClientStorage> Inner<S> {
         channel_id: &str,
         fid: &str,
         patch: &ModerationPatch,
-        to: Option<Option<&str>>,
+        to: Option<Target<'_>>,
     ) -> ChatResult<Option<VoiceState>> {
-        let mut body = serde_json::to_value(patch).map_err(|e| ChatError::protocol(e.to_string()))?;
-        if let Some(to) = to {
-            body["channel_id"] = json!(to);
+        let mut body =
+            serde_json::to_value(patch).map_err(|e| ChatError::protocol(e.to_string()))?;
+        match to {
+            Some(Target::Room(room)) => body["channel_id"] = json!(room),
+            Some(Target::Nowhere) => body["channel_id"] = Value::Null,
+            None => {}
         }
         let answer = self
             .voice_api()
-            .call(Method::PATCH, &format!("/channels/{channel_id}/voice/{fid}"), &[], Some(&body))
+            .call(
+                Method::PATCH,
+                &format!("/channels/{channel_id}/voice/{fid}"),
+                &[],
+                Some(&body),
+            )
             .await?;
         Ok(serde_json::from_value(answer).ok())
     }
@@ -552,7 +585,12 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn voice_participants(&self, channel_id: &str) -> ChatResult<Vec<VoiceState>> {
         let answer = self
             .voice_api()
-            .call(Method::GET, &format!("/channels/{channel_id}/voice"), &[], None)
+            .call(
+                Method::GET,
+                &format!("/channels/{channel_id}/voice"),
+                &[],
+                None,
+            )
             .await?;
         Ok(serde_json::from_value(answer["items"].clone()).unwrap_or_default())
     }
@@ -562,20 +600,39 @@ impl<S: ClientStorage> Inner<S> {
 
     pub(crate) async fn call_get(&self, channel_id: &str) -> ChatResult<Call> {
         self.voice_api()
-            .call(Method::GET, &format!("/channels/{channel_id}/call"), &[], None)
+            .call(
+                Method::GET,
+                &format!("/channels/{channel_id}/call"),
+                &[],
+                None,
+            )
             .await
     }
 
     pub(crate) async fn call_ring(&self, channel_id: &str, fids: &[String]) -> ChatResult<Call> {
-        let body = if fids.is_empty() { json!({}) } else { json!({ "fids": fids }) };
+        let body = if fids.is_empty() {
+            json!({})
+        } else {
+            json!({ "fids": fids })
+        };
         self.voice_api()
-            .call(Method::POST, &format!("/channels/{channel_id}/call/ring"), &[], Some(&body))
+            .call(
+                Method::POST,
+                &format!("/channels/{channel_id}/call/ring"),
+                &[],
+                Some(&body),
+            )
             .await
     }
 
     pub(crate) async fn call_decline(&self, channel_id: &str) -> ChatResult<()> {
         self.voice_api()
-            .call(Method::POST, &format!("/channels/{channel_id}/call/decline"), &[], None)
+            .call(
+                Method::POST,
+                &format!("/channels/{channel_id}/call/decline"),
+                &[],
+                None,
+            )
             .await?;
         Ok(())
     }
@@ -594,7 +651,12 @@ impl<S: ClientStorage> Inner<S> {
             query.push(("limit", limit.to_string()));
         }
         self.voice_api()
-            .typed(Method::GET, &format!("/channels/{channel_id}/calls"), &query, None)
+            .typed(
+                Method::GET,
+                &format!("/channels/{channel_id}/calls"),
+                &query,
+                None,
+            )
             .await
     }
 

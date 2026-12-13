@@ -79,7 +79,10 @@ mod tests {
         assert!(out.contains("a=msid:conn1 audio\r\n"), "{out}");
         assert!(out.contains("a=ssrc:111 msid:conn1 audio\r\n"), "{out}");
         assert!(out.contains("a=ssrc:111 cname:x\r\n"));
-        assert!(out.contains("a=msid:conn1 camera\r\n"), "mid after msid: {out}");
+        assert!(
+            out.contains("a=msid:conn1 camera\r\n"),
+            "mid after msid: {out}"
+        );
         assert!(!out.contains("random"), "{out}");
         assert_eq!(out.matches("\r\n").count(), sdp.matches("\r\n").count());
     }

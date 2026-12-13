@@ -78,7 +78,9 @@ impl Negotiator {
 
     /// The offer taken could not be made.
     pub(crate) fn offer_failed(&mut self, restart: bool) {
-        self.want = self.want.max(if restart { Want::Restart } else { Want::Offer });
+        self.want = self
+            .want
+            .max(if restart { Want::Restart } else { Want::Offer });
     }
 
     /// The offer was sent: its `seq`.
@@ -188,8 +190,15 @@ mod tests {
         n.take_offer();
         n.offer_sent(false);
         assert!(n.host_offer(), "the outstanding offer is rolled back");
-        assert!(!n.host_answer(1), "no answer will come for the offer rolled back");
-        assert_eq!(n.take_offer(), Some(false), "the own change is offered again");
+        assert!(
+            !n.host_answer(1),
+            "no answer will come for the offer rolled back"
+        );
+        assert_eq!(
+            n.take_offer(),
+            Some(false),
+            "the own change is offered again"
+        );
         assert!(!n.host_offer(), "nothing outstanding, nothing to roll back");
     }
 

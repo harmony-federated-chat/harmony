@@ -10,6 +10,7 @@ use serde_json::Value;
 pub type Call = Value;
 
 /// One participant's stay in a room (§2.2).
+#[allow(clippy::struct_excessive_bools)] // the wire object has these flags
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VoiceState {
@@ -45,7 +46,7 @@ pub struct VoiceState {
     pub verification: String,
 }
 
-/// A STUN or TURN server for the PeerConnection (§5.3).
+/// A STUN or TURN server for the `PeerConnection` (§5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct IceServer {
@@ -63,11 +64,11 @@ pub struct IceServer {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct JoinInfo {
-    /// The new VoiceState of this device.
+    /// The new `VoiceState` of this device.
     pub state: VoiceState,
     /// Everyone in the room, including this device.
     pub participants: Vec<VoiceState>,
-    /// STUN and TURN servers for the PeerConnection.
+    /// STUN and TURN servers for the `PeerConnection`.
     pub ice_servers: Vec<IceServer>,
     /// When the ICE credentials expire (unix ms; 0 when the host sent none).
     pub expires_at: u64,

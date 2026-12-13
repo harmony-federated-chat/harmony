@@ -36,6 +36,8 @@ pub(crate) struct VoiceSession {
 }
 
 impl VoiceSession {
+    // On wasm32 the media engine is the page's object, which is not `Send`.
+    #[allow(clippy::arc_with_non_send_sync)]
     pub(crate) fn new(
         channel_id: &str,
         connection_id: &str,
@@ -90,7 +92,7 @@ impl VoiceSession {
         self.pump().await;
     }
 
-    /// The PeerConnection's state changed: a lost or failed path restarts ICE.
+    /// The `PeerConnection`'s state changed: a lost or failed path restarts ICE.
     pub(crate) async fn ice_state_changed(self: &Arc<Self>, state: MediaState) {
         if matches!(state, MediaState::Disconnected | MediaState::Failed) {
             self.restart_ice().await;
@@ -150,29 +152,39 @@ impl VoiceSession {
         }
         let text = |key: &str| data[key].as_str().map(str::to_owned);
         match name {
-            "rtc.offer" => self.on_offer(&text("sdp").unwrap_or_default(), data["seq"].as_u64()).await,
+            "rtc.offer" => {
+                self.on_offer(&text("sdp").unwrap_or_default(), data["seq"].as_u64())
+                    .await;
+            }
             "rtc.answer" => {
-                let _op = self.op.lock().await;
+                let op = self.op.lock().await;
                 if self.neg().host_answer(data["seq"].as_u64().unwrap_or(0))
-                    && let Err(err) = self.media.accept_answer(text("sdp").unwrap_or_default()).await
+                    && let Err(err) = self
+                        .media
+                        .accept_answer(text("sdp").unwrap_or_default())
+                        .await
                 {
                     self.media_error("rtc.answer", &err.to_string());
                 }
-                drop(_op);
+                drop(op);
                 self.pump().await;
             }
             "rtc.candidate" => {
-                if let Err(err) = self.media.add_candidate(text("candidate"), text("sdp_mid")).await {
+                if let Err(err) = self
+                    .media
+                    .add_candidate(text("candidate"), text("sdp_mid"))
+                    .await
+                {
                     tracing::debug!(%err, "remote candidate refused");
                 }
             }
             "rtc.tracks" => {
                 let tracks: Vec<TrackInfo> =
                     serde_json::from_value(data["tracks"].clone()).unwrap_or_default();
-                *self
-                    .tracks
+                self.tracks
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = tracks.clone();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone_from(&tracks);
                 self.io.emit(VoiceEvent::Tracks {
                     connection_id: self.connection_id.clone(),
                     tracks,
@@ -249,7 +261,7 @@ impl VoiceSession {
     }
 
     /// A local ICE candidate (`None`: end of candidates), trickled to the host.
-    pub(crate) fn send_candidate(&self, candidate: Option<String>, sdp_mid: Option<String>) {
+    pub(crate) fn send_candidate(&self, candidate: Option<&str>, sdp_mid: Option<&str>) {
         if !self.closed() {
             self.io.send(
                 "rtc.candidate",

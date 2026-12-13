@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use super::host::MediaFactory;
+use super::host::{MediaFactory, Target};
 use super::media::MediaState;
 use super::model::{
     Call, CallPage, IceServers, JoinInfo, JoinOptions, LayerChoice, ModerationPatch, Speaking,
@@ -39,7 +39,7 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Joins a voice channel or the call of a DM: the host's answer has the ICE servers; the
-    /// `factory` makes the PeerConnection from it, and the first offer is sent. The client
+    /// `factory` makes the `PeerConnection` from it, and the first offer is sent. The client
     /// keeps `factory` to join again when the host moves this device or the connection is lost.
     ///
     /// # Errors
@@ -111,7 +111,12 @@ impl<S: ClientStorage> ChatClient<S> {
         to_channel_id: &str,
     ) -> ChatResult<()> {
         self.on_id(channel_id)
-            .voice_moderate(channel_id, fid, &ModerationPatch::default(), Some(Some(to_channel_id)))
+            .voice_moderate(
+                channel_id,
+                fid,
+                &ModerationPatch::default(),
+                Some(Target::Room(to_channel_id)),
+            )
             .await?;
         Ok(())
     }
@@ -123,7 +128,12 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the permission is missing.
     pub async fn voice_disconnect(&self, channel_id: &str, fid: &str) -> ChatResult<()> {
         self.on_id(channel_id)
-            .voice_moderate(channel_id, fid, &ModerationPatch::default(), Some(None))
+            .voice_moderate(
+                channel_id,
+                fid,
+                &ModerationPatch::default(),
+                Some(Target::Nowhere),
+            )
             .await?;
         Ok(())
     }
@@ -203,8 +213,7 @@ impl<S: ClientStorage> ChatClient<S> {
     #[must_use]
     pub fn voice_tracks(&self, channel_id: &str) -> Vec<TrackInfo> {
         self.session_in(channel_id)
-            .map(|s| s.tracks())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |s| s.tracks())
     }
 
     /// The live DM calls on every connected host, as the hosts sent them.
@@ -233,7 +242,7 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
-    /// The PeerConnection's state changed. A `disconnected` or `failed` one restarts ICE with
+    /// The `PeerConnection`'s state changed. A `disconnected` or `failed` one restarts ICE with
     /// a new offer (§4.7); call it after the engine's own grace period.
     pub async fn voice_media_state(&self, channel_id: &str, state: MediaState) {
         if let Some(s) = self.session_in(channel_id) {
@@ -252,8 +261,8 @@ impl<S: ClientStorage> ChatClient<S> {
     pub fn voice_local_candidate(
         &self,
         channel_id: &str,
-        candidate: Option<String>,
-        sdp_mid: Option<String>,
+        candidate: Option<&str>,
+        sdp_mid: Option<&str>,
     ) {
         if let Some(s) = self.session_in(channel_id) {
             s.send_candidate(candidate, sdp_mid);
@@ -312,4 +321,3 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 }
-

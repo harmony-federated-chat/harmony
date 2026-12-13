@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! The voice client (harmony-spec `harmony-voice.md`): voice state, joining and leaving rooms,
-//! and the signalling that negotiates a PeerConnection with the host's SFU. The media engine
+//! and the signalling that negotiates a `PeerConnection` with the host's SFU. The media engine
 //! sits behind [`PeerMedia`].
 
 mod cache;

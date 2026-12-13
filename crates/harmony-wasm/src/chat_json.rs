@@ -270,6 +270,7 @@ pub fn chat_event_json(event: &Event) -> Value {
                 .collect();
             json!({"type": "ready", "presences": presences})
         }
+        Event::Voice { host, event } => crate::voice_json::voice_event_json(host, event),
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }

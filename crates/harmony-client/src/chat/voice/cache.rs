@@ -38,8 +38,8 @@ impl VoiceCache {
     pub(crate) fn ready(&mut self, data: &Value) -> Readied {
         self.rooms.clear();
         self.speaking.clear();
-        let states: Vec<VoiceState> = serde_json::from_value(data["voice_states"].clone())
-            .unwrap_or_default();
+        let states: Vec<VoiceState> =
+            serde_json::from_value(data["voice_states"].clone()).unwrap_or_default();
         for state in states {
             self.insert(state);
         }
@@ -122,11 +122,9 @@ impl VoiceCache {
         let mut states: Vec<_> = self
             .rooms
             .get(channel_id)
-            .map(|r| r.values().cloned().collect())
-            .unwrap_or_default();
-        states.sort_by(|a, b| {
-            (a.joined_at, &a.connection_id).cmp(&(b.joined_at, &b.connection_id))
-        });
+            .map_or_else(Vec::new, |r| r.values().cloned().collect());
+        states
+            .sort_by(|a, b| (a.joined_at, &a.connection_id).cmp(&(b.joined_at, &b.connection_id)));
         states
     }
 
@@ -157,6 +155,8 @@ impl VoiceCache {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::assert_is_empty)]
+
     use serde_json::json;
 
     use super::*;
@@ -211,7 +211,10 @@ mod tests {
             .unwrap();
         assert_eq!(gone.fid, "bob@a");
         assert!(c.room("c1").is_empty());
-        assert!(c.remove(&json!({ "channel_id": "c1", "connection_id": "x2" })).is_none());
+        assert!(
+            c.remove(&json!({ "channel_id": "c1", "connection_id": "x2" }))
+                .is_none()
+        );
         assert!(c.update(&json!({ "nonsense": 1 })).is_none());
     }
 

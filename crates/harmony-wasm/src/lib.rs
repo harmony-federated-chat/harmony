@@ -15,6 +15,9 @@ pub mod logger;
 #[cfg(target_arch = "wasm32")]
 pub mod prf;
 #[cfg(target_arch = "wasm32")]
+pub mod voice;
+pub mod voice_json;
+#[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
 pub mod webstore;

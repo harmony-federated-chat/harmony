@@ -3,13 +3,13 @@
 
 //! The media side of a voice connection, behind a small trait. Core drives the protocol (state,
 //! signalling, perfect negotiation, resume, ICE restart); the media engine does what only it
-//! can: make and apply SDP, hold the PeerConnection, capture and render.
+//! can: make and apply SDP, hold the `PeerConnection`, capture and render.
 //!
 //! The web client implements [`PeerMedia`] with the browser's `RTCPeerConnection` (in
 //! `harmony-wasm`, from a JavaScript object); the desktop client plugs in a str0m client.
 //!
 //! What the engine must do, so the host accepts its offers (harmony-voice §4.2 to §4.5):
-//! - one PeerConnection, `max-bundle`, `rtcp-mux`; Opus for audio and VP8 for video (set the
+//! - one `PeerConnection`, `max-bundle`, `rtcp-mux`; Opus for audio and VP8 for video (set the
 //!   codec preferences; an H.264-only offer is refused);
 //! - send tracks are declared with transceivers: `audio`, `camera` (simulcast rids `q`, `h`,
 //!   `f`, or `q`, `h` for at most 640x360), `screen` (one encoding, or `h`, `f`) and
@@ -42,7 +42,7 @@ pub struct LocalOffer {
     pub tracks: Vec<LocalTrack>,
 }
 
-/// The state of the PeerConnection as far as core cares (the `connectionState` of browsers).
+/// The state of the `PeerConnection` as far as core cares (the `connectionState` of browsers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaState {
     /// Created, nothing negotiated yet.
@@ -74,7 +74,7 @@ impl MediaState {
     }
 }
 
-/// A PeerConnection with the room's host, driven by core. Every method may be called from
+/// A `PeerConnection` with the room's host, driven by core. Every method may be called from
 /// any task; core never calls two of the SDP methods at once.
 pub trait PeerMedia: MaybeSend + MaybeSync + 'static {
     /// Makes an offer and sets it as the local description (`setLocalDescription()`), with new
@@ -104,7 +104,7 @@ pub trait PeerMedia: MaybeSend + MaybeSync + 'static {
     /// New STUN/TURN credentials (§5.3): use them for the next ICE restart.
     fn set_ice_servers(&self, servers: Vec<IceServer>);
 
-    /// Closes the PeerConnection and stops the media.
+    /// Closes the `PeerConnection` and stops the media.
     fn close(&self);
 }
 
