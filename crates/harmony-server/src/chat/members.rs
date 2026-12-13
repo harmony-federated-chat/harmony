@@ -386,6 +386,12 @@ async fn ban(
     .bind(now)
     .execute(state.pool())
     .await?;
+    // A ban clears stored server mute and deafen (harmony-voice §2.2).
+    sqlx::query("DELETE FROM voice_member_states WHERE community_id = $1 AND fid = $2")
+        .bind(&id)
+        .bind(&fid)
+        .execute(state.pool())
+        .await?;
     if delete_seconds > 0 {
         super::messages::purge_author(&state, &id, &fid, now - delete_seconds * 1000).await?;
     }

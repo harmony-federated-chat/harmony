@@ -200,6 +200,7 @@ impl Default for FederationConfig {
 
 /// Settings of the harmony-chat extension (spec §7: the limits marked configurable).
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ChatConfig {
     /// Where encrypted attachment blobs are stored.
     pub storage_dir: PathBuf,
@@ -228,6 +229,9 @@ pub struct ChatConfig {
     /// Whether push endpoints may be plain `http` or name loopback and private addresses
     /// (spec §2.21.1). For development and tests only. Default false.
     pub push_allow_local_endpoints: bool,
+    /// Whether the server implements harmony-voice (voice channels, its routes and gateway
+    /// service). Default true.
+    pub voice: bool,
 }
 
 /// Which of this server's own users may create communities.
@@ -341,6 +345,7 @@ impl Default for ChatConfig {
             audit_retention_days: 90,
             push_coalesce_secs: 30,
             push_allow_local_endpoints: false,
+            voice: true,
         }
     }
 }
@@ -945,6 +950,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             None,
             defaults.push_allow_local_endpoints,
         );
+        let voice = self.flag("HARMONY_VOICE", None, defaults.voice);
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
@@ -960,6 +966,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             audit_retention_days,
             push_coalesce_secs,
             push_allow_local_endpoints,
+            voice,
         }
     }
 

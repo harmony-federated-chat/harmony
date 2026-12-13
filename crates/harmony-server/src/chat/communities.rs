@@ -67,6 +67,16 @@ async fn check_image(field: &str, state: &ChatState, image: Option<&str>) -> Cha
     Ok(())
 }
 
+/// The permissions of a new community's `@everyone`: the chat defaults, plus `CONNECT | SPEAK |
+/// VIDEO` on a host that implements harmony-voice (chat §2.5.1, harmony-voice §2.1).
+fn everyone_defaults(state: &ChatState) -> u64 {
+    if state.settings().voice {
+        DEFAULT_EVERYONE | perms::VOICE_EVERYONE
+    } else {
+        DEFAULT_EVERYONE
+    }
+}
+
 async fn create(
     State(state): State<ChatState>,
     caller: Caller,
@@ -105,7 +115,7 @@ async fn create(
          VALUES ($1, $1, '@everyone', 0, $2)",
     )
     .bind(&id)
-    .bind(i64::try_from(DEFAULT_EVERYONE).unwrap_or(0))
+    .bind(i64::try_from(everyone_defaults(&state)).unwrap_or(0))
     .execute(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, $3)")

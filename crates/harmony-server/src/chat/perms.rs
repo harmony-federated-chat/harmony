@@ -23,6 +23,18 @@ pub const CHANGE_NICKNAME: u64 = 1 << 14;
 pub const MANAGE_NICKNAMES: u64 = 1 << 15;
 pub const MODERATE_REPORTS: u64 = 1 << 16;
 pub const VIEW_AUDIT_LOG: u64 = 1 << 17;
+/// Join a voice channel (harmony-voice §2.5).
+pub const CONNECT: u64 = 1 << 18;
+/// Be audible in a voice channel (harmony-voice §2.5).
+pub const SPEAK: u64 = 1 << 19;
+/// Send camera and screen share in a voice channel (harmony-voice §2.5).
+pub const VIDEO: u64 = 1 << 20;
+/// Server-mute others in voice (harmony-voice §2.5).
+pub const MUTE_MEMBERS: u64 = 1 << 21;
+/// Server-deafen others in voice (harmony-voice §2.5).
+pub const DEAFEN_MEMBERS: u64 = 1 << 22;
+/// Move others between voice channels, or disconnect them (harmony-voice §2.5).
+pub const MOVE_MEMBERS: u64 = 1 << 23;
 /// Create, rename and delete custom emoji and stickers (spec §2.16, v0.2).
 pub const MANAGE_EXPRESSIONS: u64 = 1 << 24;
 /// Pin and unpin messages (spec §2.17, v0.2).
@@ -55,10 +67,12 @@ pub const DEFAULT_EVERYONE: u64 = VIEW_CHANNEL
     | CHANGE_NICKNAME
     | CREATE_THREADS
     | SEND_MESSAGES_IN_THREADS;
+/// What a host that implements harmony-voice adds to `@everyone` (harmony-voice §2.1).
+pub const VOICE_EVERYONE: u64 = CONNECT | SPEAK | VIDEO;
 /// Permissions every DM participant has (bits 0-7, 10 and 25).
 pub const DM_PERMISSIONS: u64 = 0xFF | CREATE_INVITE | PIN_MESSAGES;
 
-const NAMES: [(u64, &str); 26] = [
+const NAMES: [(u64, &str); 32] = [
     (VIEW_CHANNEL, "VIEW_CHANNEL"),
     (SEND_MESSAGES, "SEND_MESSAGES"),
     (READ_MESSAGE_HISTORY, "READ_MESSAGE_HISTORY"),
@@ -77,6 +91,12 @@ const NAMES: [(u64, &str); 26] = [
     (MANAGE_NICKNAMES, "MANAGE_NICKNAMES"),
     (MODERATE_REPORTS, "MODERATE_REPORTS"),
     (VIEW_AUDIT_LOG, "VIEW_AUDIT_LOG"),
+    (CONNECT, "CONNECT"),
+    (SPEAK, "SPEAK"),
+    (VIDEO, "VIDEO"),
+    (MUTE_MEMBERS, "MUTE_MEMBERS"),
+    (DEAFEN_MEMBERS, "DEAFEN_MEMBERS"),
+    (MOVE_MEMBERS, "MOVE_MEMBERS"),
     (MANAGE_EXPRESSIONS, "MANAGE_EXPRESSIONS"),
     (PIN_MESSAGES, "PIN_MESSAGES"),
     (CREATE_THREADS, "CREATE_THREADS"),

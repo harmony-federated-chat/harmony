@@ -192,6 +192,66 @@ pub trait ServiceHooks: Send + Sync + 'static {
     }
 }
 
+/// Several extensions' hooks, called in order.
+pub(crate) struct HookChain(pub Vec<std::sync::Arc<dyn ServiceHooks>>);
+
+impl ServiceHooks for HookChain {
+    fn subscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.subscribed(key, service).await;
+            }
+        })
+    }
+
+    fn unsubscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.unsubscribed(key, service).await;
+            }
+        })
+    }
+
+    fn command<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        envelope: &'a Envelope,
+    ) -> BoxFuture<'a, Handled> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                if let Handled::Yes(reply) = hooks.command(key, envelope).await {
+                    return Handled::Yes(reply);
+                }
+            }
+            Handled::No
+        })
+    }
+
+    fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.disconnected(key).await;
+            }
+        })
+    }
+
+    fn device_retired<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.device_retired(key).await;
+            }
+        })
+    }
+
+    fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.resumed(key, services).await;
+            }
+        })
+    }
+}
+
 /// Events a session is sent right after it identified (not when it resumes),
 /// for things it may have missed while it was away, such as a server
 /// certificate change (core §9.3).

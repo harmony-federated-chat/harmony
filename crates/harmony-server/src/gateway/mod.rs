@@ -85,7 +85,7 @@ struct StateInner {
     hub: GatewayHub,
     authenticator: Arc<dyn SessionAuthenticator>,
     policy: Arc<dyn ServicePolicy>,
-    hooks: std::sync::RwLock<Option<Arc<dyn ServiceHooks>>>,
+    hooks: std::sync::RwLock<Vec<Arc<dyn ServiceHooks>>>,
     greeter: Arc<dyn Greeter>,
     sweeper_started: AtomicBool,
 }
@@ -129,7 +129,7 @@ impl GatewayState {
                 hub,
                 authenticator,
                 policy,
-                hooks: std::sync::RwLock::new(None),
+                hooks: std::sync::RwLock::new(Vec::new()),
                 greeter: Arc::new(Silent),
                 sweeper_started: AtomicBool::new(false),
             }),
@@ -177,21 +177,38 @@ impl GatewayState {
     }
 
     /// Installs the hooks of the extension that owns the service channel. A later call
-    /// replaces the earlier hooks.
+    /// replaces all earlier hooks.
     pub fn set_hooks(&self, hooks: Arc<dyn ServiceHooks>) {
         *self
             .inner
             .hooks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hooks);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![hooks];
+    }
+
+    /// Adds the hooks of another extension that owns a service channel. Every installed hook
+    /// hears every subscription and connection event, in the order they were installed; a
+    /// command goes to the first that handles it.
+    pub fn add_hooks(&self, hooks: Arc<dyn ServiceHooks>) {
+        self.inner
+            .hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hooks);
     }
 
     pub(crate) fn hooks(&self) -> Option<Arc<dyn ServiceHooks>> {
-        self.inner
+        let hooks = self
+            .inner
             .hooks
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        match hooks.len() {
+            0 => None,
+            1 => hooks.into_iter().next(),
+            _ => Some(Arc::new(auth::HookChain(hooks))),
+        }
     }
 
     pub(crate) fn config(&self) -> &GatewayConfig {

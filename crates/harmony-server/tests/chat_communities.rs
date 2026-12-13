@@ -45,7 +45,8 @@ async fn creating_a_community_makes_the_defaults() {
         .find(|r| r["id"] == id)
         .unwrap();
     assert_eq!(everyone["name"], "@everyone");
-    assert_eq!(everyone["permissions"], "201344063");
+    // The chat defaults plus CONNECT | SPEAK | VIDEO of harmony-voice (chat §2.5.1).
+    assert_eq!(everyone["permissions"], "203179071");
     assert_eq!(everyone["position"], 0);
     let types: Vec<_> = view["channels"]
         .as_array()
@@ -349,10 +350,10 @@ async fn channels_create_edit_delete_and_overwrites() {
             json!({ "type": "voice", "name": "v" }),
         )
         .await;
-    assert_eq!(
-        (status, code(&body)),
-        (StatusCode::NOT_IMPLEMENTED, "UNSUPPORTED")
-    );
+    // A host with harmony-voice accepts voice channels (harmony-voice §2.1; S-1 covers one
+    // without it).
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["type"], "voice");
     let (status, body) = w
         .post(
             &alice,

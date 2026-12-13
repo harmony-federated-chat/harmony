@@ -679,6 +679,11 @@ async fn send(
     ChatJson(req): ChatJson<EnvelopeRequest>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    if access.channel.kind == "voice" {
+        return Err(ChatError::unsupported(
+            "voice channels hold no messages in harmony-voice v0.1",
+        ));
+    }
     // Where the message goes decides which permission it needs (spec §2.18).
     let thread = if let Some(tid) = &q.thread_id {
         let thread = threads::load_in(&state, &cid, tid).await?;

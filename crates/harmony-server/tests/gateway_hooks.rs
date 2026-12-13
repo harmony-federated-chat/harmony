@@ -212,3 +212,39 @@ async fn unsubscribing_reaches_the_hook() {
     }
     eventually(&rec, "unsubscribed a@example.org chat").await;
 }
+
+#[tokio::test]
+async fn hooks_of_several_extensions_all_hear_the_session() {
+    let key = SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap());
+    let state = GatewayState::new(
+        GatewayConfig::default(),
+        Arc::new(Tokens(HashMap::from([("t".to_owned(), key)]))),
+        Arc::new(StaticServices::new(["chat", "voice"])),
+    );
+    let (first, second) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));
+    state.set_hooks(first.clone());
+    state.add_hooks(second.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
+    let app = gateway_router::<()>(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut raw = Raw::open(&url).await;
+    raw.send(&ClientPayload::Identify(Identify { token: "t".into() }))
+        .await;
+    raw.recv().await.unwrap(); // Identify ACK
+    raw.send(&ClientPayload::ServiceChannel(ServiceChannel {
+        action: ChannelAction::Subscribe,
+        service: "voice".into(),
+    }))
+    .await;
+    raw.recv().await.unwrap(); // Service Channel ACK
+    eventually(&first, "subscribed a@example.org voice").await;
+    eventually(&second, "subscribed a@example.org voice").await;
+    drop(raw);
+    eventually(&first, "disconnected a@example.org").await;
+    eventually(&second, "disconnected a@example.org").await;
+}

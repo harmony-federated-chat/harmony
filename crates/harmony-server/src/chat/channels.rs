@@ -83,6 +83,8 @@ async fn create(
     access.require(perms::MANAGE_CHANNELS)?;
     match body.kind.as_str() {
         "text" | "announcement" | "forum" | "category" => {}
+        // A voice channel is a channel like a text one (harmony-voice §2.1).
+        "voice" if state.settings().voice => {}
         "voice" => {
             return Err(ChatError::unsupported(
                 "voice channels are not available in v0.1",

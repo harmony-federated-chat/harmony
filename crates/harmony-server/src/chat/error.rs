@@ -42,6 +42,8 @@ pub enum ChatCode {
     SlowMode,
     MemberTimedOut,
     AutomodBlocked,
+    /// harmony-voice §7: the device has no live `harmony-voice` gateway subscription.
+    GatewayRequired,
 }
 
 impl ChatCode {
@@ -76,6 +78,7 @@ impl ChatCode {
             Self::SlowMode => "SLOWMODE",
             Self::MemberTimedOut => "MEMBER_TIMED_OUT",
             Self::AutomodBlocked => "AUTOMOD_BLOCKED",
+            Self::GatewayRequired => "GATEWAY_REQUIRED",
         }
     }
 
@@ -100,7 +103,8 @@ impl ChatCode {
             | Self::CommitConflict
             | Self::NotEntitled
             | Self::AlreadyExists
-            | Self::DmRequestPending => StatusCode::CONFLICT,
+            | Self::DmRequestPending
+            | Self::GatewayRequired => StatusCode::CONFLICT,
             Self::InviteInvalid => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CertUnverifiable => StatusCode::UNPROCESSABLE_ENTITY,
@@ -140,6 +144,12 @@ impl ChatError {
     #[must_use]
     pub const fn code(&self) -> ChatCode {
         self.code
+    }
+
+    /// The `details` object of the error.
+    #[must_use]
+    pub const fn details(&self) -> &Map<String, Value> {
+        &self.details
     }
 
     /// The client-visible message.

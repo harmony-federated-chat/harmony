@@ -75,15 +75,27 @@ impl FromRequestParts<ChatState> for Caller {
     type Rejection = ChatError;
 
     async fn from_request_parts(parts: &mut Parts, state: &ChatState) -> Result<Self, ChatError> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .ok_or_else(ChatError::unauthorized)?;
-        let AuthenticatedSession { key, continuity } = state
+        authenticate(parts, state, continuity_allows).await
+    }
+}
+
+/// Authenticates the bearer token of a request. `allows` says what a session under a
+/// continuity profile may do on the routes of the calling extension.
+pub(crate) async fn authenticate(
+    parts: &Parts,
+    state: &ChatState,
+    allows: fn(ContinuityProfile, &Method, &str) -> bool,
+) -> Result<Caller, ChatError> {
+    let token = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(ChatError::unauthorized)?;
+    let AuthenticatedSession { key, continuity } =
+        state
             .auth()
             .authenticate(token)
             .await
@@ -94,27 +106,26 @@ impl FromRequestParts<ChatState> for Caller {
                     "authentication is temporarily unavailable",
                 ),
             })?;
-        // Baseline sessions have no use for chat (core §6.4).
-        if continuity == Some(ContinuityProfile::Baseline) {
-            return Err(ChatError::unauthorized());
-        }
-        if let Some(profile) = continuity
-            && !continuity_allows(profile, &parts.method, parts.uri.path())
-        {
-            return Err(ChatError::new(
-                ChatCode::ContinuityRestricted,
-                "the actor's home server cannot be reached, so this session may only do what its continuity profile allows",
-            ));
-        }
-        let caller = Self {
-            fid: key.fid.to_string(),
-            session: key.session.to_string(),
-            local: key.fid.host().eq_ignore_ascii_case(&state.config().domain),
-            continuity,
-        };
-        state.touch_device(&caller).await?;
-        Ok(caller)
+    // Baseline sessions have no use for chat (core §6.4).
+    if continuity == Some(ContinuityProfile::Baseline) {
+        return Err(ChatError::unauthorized());
     }
+    if let Some(profile) = continuity
+        && !allows(profile, &parts.method, parts.uri.path())
+    {
+        return Err(ChatError::new(
+            ChatCode::ContinuityRestricted,
+            "the actor's home server cannot be reached, so this session may only do what its continuity profile allows",
+        ));
+    }
+    let caller = Caller {
+        fid: key.fid.to_string(),
+        session: key.session.to_string(),
+        local: key.fid.host().eq_ignore_ascii_case(&state.config().domain),
+        continuity,
+    };
+    state.touch_device(&caller).await?;
+    Ok(caller)
 }
 
 /// A caller who may or may not have sent a token: `None` without an `Authorization` header, a
