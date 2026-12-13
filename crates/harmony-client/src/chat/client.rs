@@ -58,7 +58,11 @@ impl ChatClientConfig {
             .map_err(|e| ChatError::protocol(format!("server URL: {e}")))?;
         Ok(Self {
             server_url: server_url.trim_end_matches('/').to_owned(),
-            host: url.host_str().unwrap_or_default().to_owned(),
+            // The name FIDs and communities use: with the port of an `https://` address.
+            host: super::hosts::with_url_port(
+                url.host_str().unwrap_or_default().to_owned(),
+                server_url,
+            ),
             gateway_url: None,
             server_urls: std::collections::HashMap::new(),
         })
@@ -2028,5 +2032,18 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::ChatClientConfig;
+
+    #[test]
+    fn the_home_host_carries_the_port_of_an_https_address_like_the_fids_do() {
+        let host = |url| ChatClientConfig::new(url).unwrap().host;
+        assert_eq!(host("https://a.localhost:8443"), "a.localhost:8443");
+        assert_eq!(host("https://chat.example.org"), "chat.example.org");
+        assert_eq!(host("http://localhost:8080"), "localhost");
     }
 }
