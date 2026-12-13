@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Build: worktrees use their own `harmony-target-<branch>` cargo cache by default; `make prune-caches` (run first by `make check`) removes unused build-cache volumes of finished branches and unused ones over 50 GB.
 
 - harmony-wasm: `startDmAs`, a DM started as a persona carries it in the request; `commandsUpdated` event.
 - Server: CORS (any origin, no credentials) for exactly the routes a browser needs to finish an account move on the old server: `GET` and `POST /session/auth` and `POST /redirect/confirm`.
