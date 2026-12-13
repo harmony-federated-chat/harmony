@@ -105,6 +105,7 @@ pub(crate) struct Inner {
     events: Arc<dyn VoiceEvents>,
     sfu: Arc<dyn Sfu>,
     settings: VoiceSettings,
+    ice_limiter: super::turn::IceLimiter,
     rooms: Mutex<Rooms>,
 }
 
@@ -200,6 +201,10 @@ impl Voice {
             chat,
             events: services.events,
             sfu: services.sfu,
+            ice_limiter: super::turn::IceLimiter::new(
+                services.settings.ice_limit.0,
+                services.settings.ice_limit.1,
+            ),
             settings: services.settings,
             rooms: Mutex::default(),
         });
@@ -568,9 +573,25 @@ impl Inner {
 
     // ---- routes ----
 
-    pub(crate) fn ice_servers() -> Value {
-        // TURN is not configured yet (§5.3): clients use direct UDP and TCP.
-        json!({ "ice_servers": [], "expires_at": now_ms() + 3_600_000 })
+    /// Credentials for the configured TURN server; an empty list without one (§5.3).
+    pub(crate) fn ice_servers(&self) -> Value {
+        let now = now_ms();
+        match &self.settings.turn {
+            Some(turn) => {
+                let (servers, expires_at) = turn.issue(now);
+                json!({ "ice_servers": servers, "expires_at": expires_at })
+            }
+            None => json!({ "ice_servers": [], "expires_at": now + 3_600_000 }),
+        }
+    }
+
+    /// `GET /ice-servers`: rate limited per session.
+    pub(crate) fn ice_servers_for(&self, caller: &Caller) -> Result<Value, ChatError> {
+        if self.ice_limiter.allow(&caller.session, Instant::now()) {
+            Ok(self.ice_servers())
+        } else {
+            Err(ChatError::rate_limited(60))
+        }
     }
 
     pub(crate) async fn list(&self, caller: &Caller, channel_id: &str) -> Result<Value, ChatError> {
@@ -697,7 +718,7 @@ impl Inner {
             return Err(sfu_error(err));
         }
         self.watch_media(&connection_id, 0);
-        let ice = Self::ice_servers();
+        let ice = self.ice_servers();
         Ok(json!({
             "state": state, "participants": self.states_in(channel_id),
             "ice_servers": ice["ice_servers"], "expires_at": ice["expires_at"], "call": null,

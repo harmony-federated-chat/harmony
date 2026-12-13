@@ -469,3 +469,55 @@ fn voice_media_defaults_and_settings() {
     assert!(err.contains("HARMONY_VOICE_PUBLIC_IPS"), "{err}");
     assert!(err.contains("HARMONY_VOICE_MEDIA_BIND"), "{err}");
 }
+
+#[test]
+fn voice_turn_is_off_by_default_and_configured_by_env() {
+    assert!(load(None, &[DB]).unwrap().voice_turn.is_none());
+    let config = load(
+        None,
+        &[
+            DB,
+            (
+                "HARMONY_VOICE_TURN_URLS",
+                "turn:t.example.org:3478?transport=udp, turns:t.example.org:5349?transport=tcp",
+            ),
+            ("HARMONY_VOICE_TURN_SECRET", "s3cret"),
+        ],
+    )
+    .unwrap();
+    let turn = config.voice_turn.unwrap();
+    assert_eq!(turn.urls.len(), 2);
+    assert_eq!(turn.secret, "s3cret");
+    assert_eq!(turn.ttl, Duration::from_secs(3600));
+
+    let config = load(
+        None,
+        &[
+            DB,
+            ("HARMONY_VOICE_TURN_URLS", "turn:t:3478"),
+            ("HARMONY_VOICE_TURN_SECRET", "x"),
+            ("HARMONY_VOICE_TURN_TTL_SECS", "600"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.voice_turn.unwrap().ttl, Duration::from_secs(600));
+
+    for bad in [
+        vec![("HARMONY_VOICE_TURN_URLS", "turn:t:3478")],
+        vec![("HARMONY_VOICE_TURN_SECRET", "x")],
+        vec![
+            ("HARMONY_VOICE_TURN_URLS", "http://t"),
+            ("HARMONY_VOICE_TURN_SECRET", "x"),
+        ],
+        vec![
+            ("HARMONY_VOICE_TURN_URLS", "turn:t"),
+            ("HARMONY_VOICE_TURN_SECRET", "x"),
+            ("HARMONY_VOICE_TURN_TTL_SECS", "100000"),
+        ],
+    ] {
+        let mut vars = vec![DB];
+        vars.extend(bad);
+        let err = load(None, &vars).unwrap_err();
+        assert!(err.contains("HARMONY_VOICE_TURN"), "{err}");
+    }
+}

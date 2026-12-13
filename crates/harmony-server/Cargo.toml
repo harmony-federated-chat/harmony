@@ -20,6 +20,9 @@ harmony-core = { path = "../harmony-core" }
 harmony-e2ee = { path = "../harmony-e2ee" }
 base64 = "0.22"
 sha2 = "0.10"
+# TURN REST credentials (harmony-voice §5.3).
+hmac = "0.12"
+sha1 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "json"] }
 rand = "0.8"
 # TLS for outbound HTTPS (federation, OIDC): aws-lc-rs for the hybrid X25519MLKEM768 key exchange.

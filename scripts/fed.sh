@@ -16,7 +16,10 @@
 # default harmony-fed), FED_HTTPS_PORT (host port of the proxy, default 443; another port
 # becomes part of the servers' names: a.localhost:8443, alice@a.localhost:8443),
 # POCKET_ID_A_PORT / POCKET_ID_B_PORT (default 1411 / 1412), FED_CACHE_TTL_SECS (home
-# server cache validity, default 3600), FED_ALLOW_A/B and FED_BLOCK_A/B (server-wide
+# server cache validity, default 3600), FED_SFU_A_PORT / FED_SFU_B_PORT (published UDP+TCP
+# port of each server's voice media server, default 7882 / 7883), FED_VOICE_PUBLIC_IPS (address
+# the SFU advertises, default 127.0.0.1), FED_TURN_URLS / FED_TURN_SECRET (an existing TURN
+# server for voice; default none), FED_ALLOW_A/B and FED_BLOCK_A/B (server-wide
 # federation lists), COMPOSE (default: "$PODMAN compose").
 
 set -euo pipefail
@@ -31,6 +34,9 @@ export FED_HTTPS_PORT=${FED_HTTPS_PORT:-443}
 export POCKET_ID_A_PORT=${POCKET_ID_A_PORT:-1411}
 export POCKET_ID_B_PORT=${POCKET_ID_B_PORT:-1412}
 export FED_CACHE_TTL_SECS=${FED_CACHE_TTL_SECS:-3600}
+export FED_SFU_A_PORT=${FED_SFU_A_PORT:-7882} FED_SFU_B_PORT=${FED_SFU_B_PORT:-7883}
+export FED_VOICE_PUBLIC_IPS=${FED_VOICE_PUBLIC_IPS:-127.0.0.1}
+export FED_TURN_URLS=${FED_TURN_URLS:-} FED_TURN_SECRET=${FED_TURN_SECRET:-}
 export FED_ALLOW_A=${FED_ALLOW_A:-} FED_ALLOW_B=${FED_ALLOW_B:-}
 export FED_BLOCK_A=${FED_BLOCK_A:-} FED_BLOCK_B=${FED_BLOCK_B:-}
 export FED_IMAGE=${FED_IMAGE:-localhost/harmony-server:fed}
@@ -88,7 +94,8 @@ EOT
     {
         cat "$FED_DIR/secrets.env"
         for v in FED_DIR FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS \
-            FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B FED_PORT_SUFFIX FED_EXTRA_PORT FED_IMAGE; do
+            FED_ALLOW_A FED_ALLOW_B FED_BLOCK_A FED_BLOCK_B FED_PORT_SUFFIX FED_EXTRA_PORT FED_IMAGE \
+            FED_SFU_A_PORT FED_SFU_B_PORT FED_VOICE_PUBLIC_IPS FED_TURN_URLS FED_TURN_SECRET; do
             echo "$v=${!v}"
         done
     } > "$FED_DIR/env"
@@ -134,7 +141,8 @@ EOT
         compose logs "$@"
         ;;
     env)
-        for v in FED_DIR FED_PROJECT FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS; do
+        for v in FED_DIR FED_PROJECT FED_HTTPS_PORT POCKET_ID_A_PORT POCKET_ID_B_PORT FED_CACHE_TTL_SECS \
+            FED_SFU_A_PORT FED_SFU_B_PORT; do
             echo "$v=${!v}"
         done
         ;;

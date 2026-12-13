@@ -16,7 +16,7 @@
 //! - [`VoiceHandle`] is for the gateway glue: subscriptions, connection ends, commands.
 //!
 //! Not yet here: DM and group-DM calls (§3, V1h; `ring` is ignored and joining a DM answers
-//! `UNSUPPORTED`), TURN credentials (`GET /ice-servers` returns an empty list, §5.3).
+//! `UNSUPPORTED`), TURN credentials (§5.3, with `HARMONY_VOICE_TURN_*`).
 
 #![allow(
     clippy::missing_errors_doc,
@@ -36,6 +36,7 @@ mod sdp;
 mod sfu;
 mod state;
 pub mod testing;
+pub mod turn;
 
 use std::{sync::Arc, time::Duration};
 
@@ -48,6 +49,7 @@ pub use sdp::{MAX_SDP, send_tracks};
 pub use sfu::{
     Enforcement, NoSfu, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,
 };
+pub use turn::TurnConfig;
 
 use crate::{
     AppState,
@@ -92,6 +94,10 @@ pub struct VoiceSettings {
     pub move_grace: Duration,
     /// Signalling commands per connection per window (§4.2 rule 7): 50 per 10 s.
     pub signal_limit: (usize, Duration),
+    /// `GET /ice-servers` requests per session per window (§5.3): 10 per minute.
+    pub ice_limit: (usize, Duration),
+    /// The TURN server whose credentials are issued; none: the list is empty (§5.3).
+    pub turn: Option<TurnConfig>,
 }
 
 impl Default for VoiceSettings {
@@ -103,6 +109,8 @@ impl Default for VoiceSettings {
             recheck_period: Duration::from_secs(2),
             move_grace: Duration::from_secs(10),
             signal_limit: (50, Duration::from_secs(10)),
+            ice_limit: (10, Duration::from_secs(60)),
+            turn: None,
         }
     }
 }
@@ -130,7 +138,10 @@ impl VoiceServices {
         Self {
             events: Arc::new(GatewayVoiceEvents(state.gateway.hub().clone())),
             sfu: Arc::new(NoSfu),
-            settings: VoiceSettings::default(),
+            settings: VoiceSettings {
+                turn: state.config.voice_turn.clone(),
+                ..VoiceSettings::default()
+            },
         }
     }
 

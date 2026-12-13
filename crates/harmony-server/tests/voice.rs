@@ -1104,3 +1104,89 @@ async fn simultaneous_joins_cannot_exceed_the_room_limit() {
     assert_eq!(ok, 1, "{rb:?} {rc:?}");
     assert_eq!(participants(&w, &owner, &room.lounge).await.len(), 3);
 }
+
+fn turn_world_settings(limit: usize) -> VoiceSettings {
+    VoiceSettings {
+        turn: Some(harmony_server::voice::TurnConfig::new(
+            vec![
+                "turn:turn.example.org:3478?transport=udp".into(),
+                "turns:turn.example.org:5349?transport=tcp".into(),
+            ],
+            "s3cret".into(),
+        )),
+        ice_limit: (limit, Duration::from_secs(60)),
+        ..World::voice_settings()
+    }
+}
+
+#[tokio::test]
+async fn s60_ice_servers_carry_turn_credentials_when_configured() {
+    let Some(w) = World::voice_timed(turn_world_settings(10)).await else {
+        return;
+    };
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    let (status, body) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = &body["ice_servers"][0];
+    assert_eq!(entry["urls"].as_array().unwrap().len(), 2);
+    let username = entry["username"].as_str().unwrap();
+    let (expiry, id) = username.split_once(':').unwrap();
+    let expiry: i64 = expiry.parse().unwrap();
+    let now = chrono_free_now_secs();
+    assert!(expiry > now && expiry <= now + 24 * 3600, "{username}");
+    assert!(
+        !username.contains(&owner.fid),
+        "the id must not reveal the actor"
+    );
+    assert!(!id.contains(&owner.fid));
+    assert_eq!(
+        entry["credential"],
+        harmony_server::voice::turn::credential("s3cret", username)
+    );
+    assert_eq!(body["expires_at"].as_i64().unwrap() / 1000, expiry);
+
+    // The join response carries credentials too (§2.3).
+    subscribe(&w, &owner).await;
+    let (status, body) = join(&w, &owner, &room.lounge, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ice_servers"][0]["urls"].as_array().unwrap().len(), 2);
+    assert!(body["ice_servers"][0]["username"].is_string());
+}
+
+#[tokio::test]
+async fn s60_ice_servers_are_rate_limited_per_session() {
+    let Some(w) = World::voice_timed(turn_world_settings(3)).await else {
+        return;
+    };
+    let owner = w.user();
+    let other = w.user();
+    for _ in 0..3 {
+        let (status, _) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, body) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(code(&body), "RATE_LIMITED");
+    let (status, _) = w.voice_call(&other, "GET", "/ice-servers", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn s60_without_turn_the_list_is_empty() {
+    let world = world!();
+    let owner = world.user();
+    let (status, body) = world.voice_call(&owner, "GET", "/ice-servers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ice_servers"], json!([]));
+}
+
+fn chrono_free_now_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}

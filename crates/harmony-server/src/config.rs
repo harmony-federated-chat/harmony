@@ -112,6 +112,9 @@ pub struct Config {
     /// The voice media server (harmony-voice §4, §5.1). `None` when voice or its media are off:
     /// voice state still works, signalling answers `UNAVAILABLE`.
     pub voice_media: Option<crate::voice::MediaConfig>,
+    /// The TURN server whose credentials `GET /ice-servers` issues (harmony-voice §5.3). `None`:
+    /// the list is empty and clients use direct UDP and TCP.
+    pub voice_turn: Option<crate::voice::TurnConfig>,
 }
 
 /// Migration settings (core §12): the limits a server imposes on re-signing (§12.4.2), and `RawR`.
@@ -691,6 +694,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         let federation = self.federation();
         let migration = self.migration();
         let voice_media = self.voice_media(chat.voice);
+        let voice_turn = self.voice_turn(chat.voice);
 
         Config {
             listen,
@@ -712,6 +716,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             federation,
             migration,
             voice_media,
+            voice_turn,
         }
     }
 
@@ -754,6 +759,53 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             port,
             public_ips,
             ..defaults
+        })
+    }
+
+    /// `HARMONY_VOICE_TURN_URLS` (comma-separated `turn:`/`turns:` URLs) with
+    /// `HARMONY_VOICE_TURN_SECRET` (the TURN server's `static-auth-secret`) turn TURN on;
+    /// `HARMONY_VOICE_TURN_TTL_SECS` (default 3600, at most 86400) is the credential lifetime.
+    /// Either of the first two without the other is an error.
+    fn voice_turn(&mut self, voice: bool) -> Option<crate::voice::TurnConfig> {
+        let urls = self.text("HARMONY_VOICE_TURN_URLS", None);
+        let secret = self.text("HARMONY_VOICE_TURN_SECRET", None);
+        let ttl = self.number("HARMONY_VOICE_TURN_TTL_SECS", None, 3600);
+        let max = crate::voice::turn::MAX_TTL.as_secs();
+        if ttl == 0 || ttl > max {
+            self.problems.push(format!(
+                "HARMONY_VOICE_TURN_TTL_SECS must be between 1 and {max}, got {ttl}"
+            ));
+        }
+        let (urls, secret) = match (urls, secret) {
+            (None, None) => return None,
+            (Some(urls), Some(secret)) => (urls, secret),
+            _ => {
+                self.problems.push(
+                    "HARMONY_VOICE_TURN_URLS and HARMONY_VOICE_TURN_SECRET must be set together"
+                        .to_owned(),
+                );
+                return None;
+            }
+        };
+        let urls: Vec<String> = urls
+            .split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if urls.is_empty()
+            || urls
+                .iter()
+                .any(|u| !u.starts_with("turn:") && !u.starts_with("turns:"))
+        {
+            self.problems
+                .push("HARMONY_VOICE_TURN_URLS must list turn: or turns: URLs".to_owned());
+            return None;
+        }
+        voice.then(|| crate::voice::TurnConfig {
+            urls,
+            secret,
+            ttl: Duration::from_secs(ttl.clamp(1, max)),
         })
     }
 

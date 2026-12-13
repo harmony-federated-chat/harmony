@@ -62,6 +62,17 @@ services:
       HARMONY_CACHE_TTL_SECS: ${FED_CACHE_TTL_SECS:-3600}
       HARMONY_FEDERATION_ALLOW: ${FED_ALLOW_A:-}
       HARMONY_FEDERATION_BLOCK: ${FED_BLOCK_A:-}
+      # Voice media (harmony-voice §4): the SFU's port is published on the same number outside,
+      # because the host puts it into the ICE candidates it sends. Clients on this machine reach
+      # it at the public address 127.0.0.1.
+      HARMONY_VOICE_MEDIA_PORT: ${FED_SFU_A_PORT:-7882}
+      HARMONY_VOICE_PUBLIC_IPS: ${FED_VOICE_PUBLIC_IPS:-127.0.0.1}
+      # Optional TURN server (§5.3); both empty: no TURN, clients use direct UDP and TCP.
+      HARMONY_VOICE_TURN_URLS: ${FED_TURN_URLS:-}
+      HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET:-}
+    ports:
+      - "${FED_SFU_A_PORT:-7882}:${FED_SFU_A_PORT:-7882}/udp"
+      - "${FED_SFU_A_PORT:-7882}:${FED_SFU_A_PORT:-7882}/tcp"
     volumes:
       - harmony-data-a:/var/lib/harmony
       - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z
@@ -95,6 +106,17 @@ services:
       HARMONY_CACHE_TTL_SECS: ${FED_CACHE_TTL_SECS:-3600}
       HARMONY_FEDERATION_ALLOW: ${FED_ALLOW_B:-}
       HARMONY_FEDERATION_BLOCK: ${FED_BLOCK_B:-}
+      # Voice media (harmony-voice §4): the SFU's port is published on the same number outside,
+      # because the host puts it into the ICE candidates it sends. Clients on this machine reach
+      # it at the public address 127.0.0.1.
+      HARMONY_VOICE_MEDIA_PORT: ${FED_SFU_B_PORT:-7883}
+      HARMONY_VOICE_PUBLIC_IPS: ${FED_VOICE_PUBLIC_IPS:-127.0.0.1}
+      # Optional TURN server (§5.3); both empty: no TURN, clients use direct UDP and TCP.
+      HARMONY_VOICE_TURN_URLS: ${FED_TURN_URLS:-}
+      HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET:-}
+    ports:
+      - "${FED_SFU_B_PORT:-7883}:${FED_SFU_B_PORT:-7883}/udp"
+      - "${FED_SFU_B_PORT:-7883}:${FED_SFU_B_PORT:-7883}/tcp"
     volumes:
       - harmony-data-b:/var/lib/harmony
       - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z

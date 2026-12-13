@@ -32,6 +32,7 @@ workdir=$(mktemp -d)
 export FED_DIR=$workdir/fed
 export FED_PROJECT=${FED_SMOKE_PROJECT:-harmony-fed-smoke}
 export FED_HTTPS_PORT=$PORT POCKET_ID_A_PORT=$PA POCKET_ID_B_PORT=$PB FED_CACHE_TTL_SECS=$TTL
+export FED_SFU_A_PORT=${FED_SMOKE_SFU_A_PORT:-19882} FED_SFU_B_PORT=${FED_SMOKE_SFU_B_PORT:-19883}
 export PODMAN
 fed() { scripts/fed.sh "$@"; }
 

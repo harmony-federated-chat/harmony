@@ -55,8 +55,11 @@ impl FromRequestParts<Voice> for VoiceCaller {
     }
 }
 
-async fn ice_servers(VoiceCaller(_): VoiceCaller) -> Json<Value> {
-    Json(super::state::Inner::ice_servers())
+async fn ice_servers(
+    State(voice): State<Voice>,
+    VoiceCaller(caller): VoiceCaller,
+) -> Result<Json<Value>, ChatError> {
+    voice.ice_servers_for(&caller).map(Json)
 }
 
 async fn list(
