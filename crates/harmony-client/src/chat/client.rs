@@ -438,18 +438,41 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(view)
     }
 
-    /// The communities this actor is a member of.
+    /// The communities this actor is a member of, on every host: the home server's, those the
+    /// space list names on other servers (their hosts are connected first), and those of any
+    /// other connected host. A host that cannot be reached is skipped.
     ///
     /// # Errors
     ///
-    /// On any API error.
+    /// If the home server's list cannot be read.
     pub async fn list_communities(&self) -> ChatResult<Vec<Community>> {
         let page: Paged<Community> = self
             .inner
             .api
             .typed(Method::GET, "/communities", &[], None)
             .await?;
-        Ok(page.items)
+        let mut all = page.items;
+        let spaces = self.list_spaces().await.unwrap_or_default();
+        for space in spaces
+            .iter()
+            .filter(|s| s.kind == "community" && s.host != self.registry.home_domain)
+        {
+            let _ = self.registry.host(&space.host).await;
+        }
+        for host in self.registry.all().into_iter().filter(|h| !h.home) {
+            let other: Result<Paged<Community>, _> = host
+                .api
+                .typed(Method::GET, "/communities", &[], None)
+                .await;
+            if let Ok(page) = other {
+                for c in page.items {
+                    if !all.iter().any(|known| known.id == c.id) {
+                        all.push(c);
+                    }
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// A community with the channels the caller can view.
@@ -1177,24 +1200,6 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(c)
     }
 
-    /// The DMs that include this actor, optionally only those with `with`.
-    ///
-    /// # Errors
-    ///
-    /// On any API error.
-    pub async fn list_dms(&self, with: Option<&str>) -> ChatResult<Vec<Channel>> {
-        let query: Vec<(&str, String)> = with.map(|w| ("with", w.to_owned())).into_iter().collect();
-        let page: Paged<Channel> = self
-            .inner
-            .api
-            .typed(Method::GET, "/dms", &query, None)
-            .await?;
-        for c in &page.items {
-            self.inner.remember(c);
-        }
-        Ok(page.items)
-    }
-
     /// Adds a participant to a group DM.
     ///
     /// # Errors
@@ -1786,19 +1791,25 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
-    /// The read states of all channels.
+    /// The read states of all channels on every host. A remote host that cannot be reached is
+    /// skipped.
     ///
     /// # Errors
     ///
-    /// On any API error.
+    /// If the home server's states cannot be read.
     pub async fn list_read_states(&self) -> ChatResult<Vec<ReadState>> {
         let mut all = Vec::new();
         for host in self.registry.all() {
-            let page: Paged<ReadState> = host
+            let page: Result<Paged<ReadState>, _> = host
                 .api
                 .typed(Method::GET, "/me/read-states", &[], None)
-                .await?;
-            all.extend(page.items);
+                .await;
+            // One host being down must not hide the others' states; the home one is required.
+            match page {
+                Ok(page) => all.extend(page.items),
+                Err(e) if host.home => return Err(e),
+                Err(_) => {}
+            }
         }
         Ok(all)
     }

@@ -213,49 +213,83 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
-    /// The push subscriptions of every device of the actor at the home server.
+    /// The push subscriptions of every device of the actor, on every connected host. A remote
+    /// host that cannot be reached is skipped.
     ///
     /// # Errors
     ///
-    /// Network or host errors.
+    /// If the home server's list cannot be read.
     pub async fn push_subscriptions(&self) -> ChatResult<Vec<PushSubscription>> {
-        let v = self
-            .inner
-            .api
-            .call(Method::GET, "/me/push-subscriptions", &[], None)
-            .await?;
-        serde_json::from_value(v["items"].clone())
-            .map_err(|e| ChatError::protocol(format!("/me/push-subscriptions: {e}")))
+        let mut all = Vec::new();
+        for host in self.registry.all() {
+            let listed = host
+                .api
+                .call(Method::GET, "/me/push-subscriptions", &[], None)
+                .await
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<PushSubscription>>(v["items"].clone())
+                        .map_err(|e| ChatError::protocol(format!("/me/push-subscriptions: {e}")))
+                });
+            match listed {
+                Ok(items) => all.extend(items),
+                Err(e) if host.home => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(all)
     }
 
-    /// Deletes a push subscription of the actor at the home server.
+    /// Deletes a push subscription of the actor, on whichever connected host holds it.
     ///
     /// # Errors
     ///
-    /// `NOT_FOUND` if it is not the actor's.
+    /// `NOT_FOUND` if no host knows it as the actor's.
     pub async fn delete_push_subscription(&self, id: &str) -> ChatResult<()> {
-        self.inner
-            .api
-            .call(
-                Method::DELETE,
-                &format!("/me/push-subscriptions/{id}"),
-                &[],
-                None,
-            )
-            .await
-            .map(|_| ())
+        let mut result = Err(ChatError::protocol("no host"));
+        // The home server first, then the others.
+        let mut hosts = self.registry.all();
+        hosts.sort_by_key(|h| !h.home);
+        for host in hosts {
+            result = host
+                .api
+                .call(
+                    Method::DELETE,
+                    &format!("/me/push-subscriptions/{id}"),
+                    &[],
+                    None,
+                )
+                .await
+                .map(|_| ());
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
-    /// Every notification setting of the actor at the home server.
+    /// Every notification setting of the actor, merged from every connected host. A remote
+    /// host that cannot be reached is skipped.
     ///
     /// # Errors
     ///
-    /// Network or host errors.
+    /// If the home server's settings cannot be read.
     pub async fn notification_settings(&self) -> ChatResult<NotificationSettings> {
-        self.inner
-            .api
-            .typed(Method::GET, "/me/notification-settings", &[], None)
-            .await
+        let mut merged = NotificationSettings::default();
+        for host in self.registry.all() {
+            let got: ChatResult<NotificationSettings> = host
+                .api
+                .typed(Method::GET, "/me/notification-settings", &[], None)
+                .await;
+            match got {
+                Ok(s) => {
+                    merged.communities.extend(s.communities);
+                    merged.channels.extend(s.channels);
+                }
+                Err(e) if host.home => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(merged)
     }
 
     /// Changes the setting of a community.

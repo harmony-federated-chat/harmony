@@ -457,6 +457,10 @@ async fn a_dm_race_converges_on_the_oldest_dm() {
             [first.id.as_str()],
             "the empty duplicate is hidden"
         );
+        // `list_dms` asks every host too, so a client cannot list only the home server's.
+        let listed = c.list_dms(None).await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].id, first.id);
     }
     // A duplicate that holds messages stays listed.
     bob_c.send_text(&second.id, "still here").await.unwrap();

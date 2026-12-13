@@ -441,16 +441,17 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(Some(found))
     }
 
-    /// All the DMs of this actor: those of the home server, those the space list names on
-    /// other servers (their hosts are connected first), and those of any other connected
-    /// host. One DM per pair of actors, see [`canonical_dms`].
+    /// Every DM of this actor on every host, requests included (§3.3.1): those of the home
+    /// server, those the space list names on other servers (their hosts are connected first),
+    /// and those of any other connected host. A host that cannot be reached is skipped. `with`
+    /// keeps only the DMs that include that actor. One DM per pair of actors, see
+    /// [`canonical_dms`].
     ///
     /// # Errors
     ///
     /// If the home server's list cannot be read.
-    pub async fn all_dms(&self) -> ChatResult<Vec<Channel>> {
-        let mut all = self.registry.dms_on(&self.inner, None).await?;
-        all.retain(|c| !c.request);
+    pub async fn list_dms(&self, with: Option<&str>) -> ChatResult<Vec<Channel>> {
+        let mut all = self.registry.dms_on(&self.inner, with).await?;
         let spaces = self.list_spaces().await.unwrap_or_default();
         for space in spaces
             .iter()
@@ -459,12 +460,23 @@ impl<S: ClientStorage> ChatClient<S> {
             let _ = self.registry.host(&space.host).await;
         }
         for host in self.registry.all().into_iter().filter(|h| !h.home) {
-            if let Ok(dms) = self.registry.dms_on(&host, None).await {
-                // Requests wait in the requests list (§3.3.1), not in the DM list.
-                all.extend(dms.into_iter().filter(|c| !c.request));
+            if let Ok(dms) = self.registry.dms_on(&host, with).await {
+                all.extend(dms);
             }
         }
         Ok(canonical_dms(all))
+    }
+
+    /// The DM list of this actor: [`Self::list_dms`] without the requests, which wait in the
+    /// requests list (§3.3.1).
+    ///
+    /// # Errors
+    ///
+    /// If the home server's list cannot be read.
+    pub async fn all_dms(&self) -> ChatResult<Vec<Channel>> {
+        let mut all = self.list_dms(None).await?;
+        all.retain(|c| !c.request);
+        Ok(all)
     }
 }
 
