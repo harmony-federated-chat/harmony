@@ -764,9 +764,10 @@ chat_methods! {
     "listMembers" fn list_members(community: String, after: Option<String>) -> "Promise<Paged<Member>>" =
         |c| json(&c.list_members(&community, after.as_deref(), None).await.map_err(chat_error)?);
 
-    /// The account's DMs.
+    /// The account's DMs: those on the home server and those hosted on other servers (like the
+    /// desktop, via `all_dms`), one per pair of actors, without requests.
     "listDms" fn list_dms() -> "Promise<Channel[]>" =
-        |c| json(&c.list_dms(None).await.map_err(chat_error)?);
+        |c| json(&c.all_dms().await.map_err(chat_error)?);
 
     /// Creates a DM with `recipients` (FIDs).
     "createDm" fn create_dm(recipients: Vec<String>) -> "Promise<Channel>" = |c| {
