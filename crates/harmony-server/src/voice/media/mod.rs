@@ -88,7 +88,7 @@ impl MediaSfu {
         let sockets = net::bind(&config).await?;
         let (udp, tcp, public) = (sockets.udp_addr, sockets.tcp_addr, sockets.public.clone());
         let sink = Arc::new(OnceLock::new());
-        let commands = engine::spawn(config, sockets, sink.clone());
+        let commands = engine::spawn(&config, sockets, sink.clone());
         Ok(Arc::new(Self {
             commands,
             sink,
@@ -142,7 +142,8 @@ impl Sfu for MediaSfu {
 
     fn add(&self, participant: SfuParticipant) -> BoxFuture<'_, Result<(), SfuError>> {
         Box::pin(async move {
-            self.ask(|tx| engine::Command::Add(participant, tx)).await??;
+            self.ask(|tx| engine::Command::Add(participant, tx))
+                .await??;
             self.flush().await;
             Ok(())
         })
@@ -194,8 +195,13 @@ impl Sfu for MediaSfu {
     ) -> BoxFuture<'_, Result<(), SfuError>> {
         let (id, sdp) = (connection_id.to_owned(), sdp.to_owned());
         Box::pin(async move {
-            self.ask(|tx| engine::Command::Answer { id, sdp, seq, reply: tx })
-                .await??;
+            self.ask(|tx| engine::Command::Answer {
+                id,
+                sdp,
+                seq,
+                reply: tx,
+            })
+            .await??;
             self.flush().await;
             Ok(())
         })

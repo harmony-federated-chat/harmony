@@ -59,7 +59,11 @@ impl Layer {
 /// sends nothing at most `requested`, its lowest layer. `requested == None` (`off`) forwards
 /// nothing.
 #[must_use]
-pub fn choose(requested: Option<Layer>, sending: &[(Layer, u64)], budget: Option<u64>) -> Option<Layer> {
+pub fn choose(
+    requested: Option<Layer>,
+    sending: &[(Layer, u64)],
+    budget: Option<u64>,
+) -> Option<Layer> {
     let requested = requested?;
     let mut layers: Vec<(Layer, u64)> = sending.to_vec();
     layers.sort_unstable_by_key(|(layer, _)| *layer);
@@ -157,9 +161,7 @@ impl Rewriter {
             None => (0, 0),
             Some((last_seq, last_time)) => (
                 last_seq.wrapping_add(1).wrapping_sub(seq),
-                last_time
-                    .wrapping_add(Self::SWITCH_GAP)
-                    .wrapping_sub(time),
+                last_time.wrapping_add(Self::SWITCH_GAP).wrapping_sub(time),
             ),
         });
     }
@@ -199,10 +201,23 @@ mod tests {
 
     #[test]
     fn choose_respects_the_bandwidth_budget() {
-        let rates = [(Layer::Q, 150_000), (Layer::H, 500_000), (Layer::F, 1_500_000)];
-        assert_eq!(choose(Some(Layer::F), &rates, Some(2_000_000)), Some(Layer::F));
-        assert_eq!(choose(Some(Layer::F), &rates, Some(1_000_000)), Some(Layer::H));
-        assert_eq!(choose(Some(Layer::F), &rates, Some(200_000)), Some(Layer::Q));
+        let rates = [
+            (Layer::Q, 150_000),
+            (Layer::H, 500_000),
+            (Layer::F, 1_500_000),
+        ];
+        assert_eq!(
+            choose(Some(Layer::F), &rates, Some(2_000_000)),
+            Some(Layer::F)
+        );
+        assert_eq!(
+            choose(Some(Layer::F), &rates, Some(1_000_000)),
+            Some(Layer::H)
+        );
+        assert_eq!(
+            choose(Some(Layer::F), &rates, Some(200_000)),
+            Some(Layer::Q)
+        );
         // Even `q` does not fit: still the lowest, never nothing.
         assert_eq!(choose(Some(Layer::F), &rates, Some(10_000)), Some(Layer::Q));
         // Unknown rates (0) always fit.
@@ -230,8 +245,12 @@ mod tests {
         // Start of partition 1, not 0.
         assert!(!is_vp8_keyframe(&[0x11, 0x00, 0x00, 0x00]));
         // Extended descriptor: X=1, I=1 with a 15-bit picture id (M=1), L=1, T=1: 5 bytes.
-        assert!(is_vp8_keyframe(&[0x90, 0xe0, 0x80, 0x01, 0x05, 0x20, 0x00, 0x9d]));
-        assert!(!is_vp8_keyframe(&[0x90, 0xe0, 0x80, 0x01, 0x05, 0x20, 0x01, 0x9d]));
+        assert!(is_vp8_keyframe(&[
+            0x90, 0xe0, 0x80, 0x01, 0x05, 0x20, 0x00, 0x9d
+        ]));
+        assert!(!is_vp8_keyframe(&[
+            0x90, 0xe0, 0x80, 0x01, 0x05, 0x20, 0x01, 0x9d
+        ]));
         // Extended with a 7-bit picture id only: 3 bytes.
         assert!(is_vp8_keyframe(&[0x90, 0x80, 0x05, 0x00]));
         // Truncated.
@@ -245,7 +264,10 @@ mod tests {
         let t = Instant::now();
         assert!(limiter.allow(Layer::F, t));
         assert!(!limiter.allow(Layer::F, t + Duration::from_millis(500)));
-        assert!(limiter.allow(Layer::H, t + Duration::from_millis(500)), "own budget");
+        assert!(
+            limiter.allow(Layer::H, t + Duration::from_millis(500)),
+            "own budget"
+        );
         assert!(limiter.allow(Layer::F, t + Duration::from_millis(1000)));
     }
 

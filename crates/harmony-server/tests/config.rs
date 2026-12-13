@@ -425,7 +425,7 @@ fn voice_media_defaults_and_settings() {
     let media = config.voice_media.expect("on by default");
     assert_eq!(media.port, 7882);
     assert!(media.bind.is_unspecified());
-    assert!(media.public_ips.is_empty());
+    assert_eq!(media.public_ips, Vec::<std::net::IpAddr>::new());
 
     let config = load(
         None,
@@ -444,12 +444,26 @@ fn voice_media_defaults_and_settings() {
     assert_eq!(ips, ["203.0.113.7", "2001:db8::7"]);
 
     // Off with HARMONY_VOICE_MEDIA=false, and with voice itself off.
-    assert!(load(None, &[db, ("HARMONY_VOICE_MEDIA", "false")]).unwrap().voice_media.is_none());
-    assert!(load(None, &[db, ("HARMONY_VOICE", "false")]).unwrap().voice_media.is_none());
+    assert!(
+        load(None, &[db, ("HARMONY_VOICE_MEDIA", "false")])
+            .unwrap()
+            .voice_media
+            .is_none()
+    );
+    assert!(
+        load(None, &[db, ("HARMONY_VOICE", "false")])
+            .unwrap()
+            .voice_media
+            .is_none()
+    );
 
     let err = load(
         None,
-        &[db, ("HARMONY_VOICE_PUBLIC_IPS", "example.org"), ("HARMONY_VOICE_MEDIA_BIND", "x")],
+        &[
+            db,
+            ("HARMONY_VOICE_PUBLIC_IPS", "example.org"),
+            ("HARMONY_VOICE_MEDIA_BIND", "x"),
+        ],
     )
     .unwrap_err();
     assert!(err.contains("HARMONY_VOICE_PUBLIC_IPS"), "{err}");

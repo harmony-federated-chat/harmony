@@ -112,10 +112,9 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         loop {
-            let (n, source) = match udp.recv_from(&mut buf).await {
-                Ok(r) => r,
-                // ICMP errors of earlier sends (Windows, Linux with IP_RECVERR) end up here.
-                Err(_) => continue,
+            // Errors are ICMP reports of earlier sends (Windows, Linux with IP_RECVERR).
+            let Ok((n, source)) = udp.recv_from(&mut buf).await else {
+                continue;
             };
             let packet = NetIn::Packet {
                 proto: Protocol::Udp,

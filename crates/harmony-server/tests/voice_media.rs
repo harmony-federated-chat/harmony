@@ -107,7 +107,11 @@ async fn try_join(
     h264: bool,
     rids: &[&str],
 ) -> (Peer, Result<(), String>) {
-    w.voice.as_ref().unwrap().subscribe(&u.fid, &u.session).await;
+    w.voice
+        .as_ref()
+        .unwrap()
+        .subscribe(&u.fid, &u.session)
+        .await;
     let (status, body) = w
         .voice_call(
             u,
@@ -152,7 +156,12 @@ fn host_offers(w: &World, p: &Peer) -> Vec<(u64, String)> {
     events(w, &p.u, "rtc.offer")
         .into_iter()
         .filter(|e| e["connection_id"] == p.conn.as_str())
-        .map(|e| (e["seq"].as_u64().unwrap(), e["sdp"].as_str().unwrap().to_owned()))
+        .map(|e| {
+            (
+                e["seq"].as_u64().unwrap(),
+                e["sdp"].as_str().unwrap().to_owned(),
+            )
+        })
         .filter(|(seq, _)| *seq > p.answered)
         .collect()
 }
@@ -202,7 +211,7 @@ async fn connect(w: &World, peers: &mut [&mut Peer]) {
 fn tracks(w: &World, p: &Peer) -> Vec<(String, String, String)> {
     events(w, &p.u, "rtc.tracks")
         .last()
-        .map(|e| {
+        .map_or_else(Vec::new, |e| {
             e["tracks"]
                 .as_array()
                 .unwrap()
@@ -216,7 +225,6 @@ fn tracks(w: &World, p: &Peer) -> Vec<(String, String, String)> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The mid at `p` of `source`'s `track`.
@@ -228,19 +236,29 @@ fn mid_of(w: &World, p: &Peer, source: &Peer, track: &str) -> Option<String> {
 }
 
 /// Runs until `p` has `source`'s `track` mapped and negotiated; returns its mid.
-async fn wait_track(w: &World, peers: &mut [&mut Peer], p: usize, source: &str, track: &str) -> String {
+async fn wait_track(
+    w: &World,
+    peers: &mut [&mut Peer],
+    p: usize,
+    source: &str,
+    track: &str,
+) -> String {
     let start = Instant::now();
     loop {
         let found = tracks(w, peers[p])
             .into_iter()
             .find(|(_, s, t)| s == source && t == track)
             .map(|(mid, _, _)| mid);
-        if let Some(mid) = found {
-            if host_offers(w, peers[p]).is_empty() && peers[p].answered > 0 {
-                return mid;
-            }
+        if let Some(mid) = found
+            && host_offers(w, peers[p]).is_empty()
+            && peers[p].answered > 0
+        {
+            return mid;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no {track} of {source}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no {track} of {source}"
+        );
         step(w, peers, 20).await;
     }
 }
@@ -321,19 +339,36 @@ async fn s52_tracks_come_before_the_offer_that_adds_them() {
         .iter()
         .position(|(t, d)| {
             t == "rtc.tracks"
-                && d["tracks"].as_array().unwrap().iter().any(|x| x["mid"] == audio.as_str())
-                && d["tracks"].as_array().unwrap().iter().any(|x| x["mid"] == camera.as_str())
+                && d["tracks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x["mid"] == audio.as_str())
+                && d["tracks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x["mid"] == camera.as_str())
         })
         .expect("rtc.tracks with b's audio and camera");
     let offer_at = log
         .iter()
         .position(|(t, d)| {
             t == "rtc.offer"
-                && d["sdp"].as_str().unwrap().contains(&format!("a=mid:{audio}\r\n"))
-                && d["sdp"].as_str().unwrap().contains(&format!("a=mid:{camera}\r\n"))
+                && d["sdp"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("a=mid:{audio}\r\n"))
+                && d["sdp"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("a=mid:{camera}\r\n"))
         })
         .expect("a host offer adding them");
-    assert!(tracks_at < offer_at, "rtc.tracks at {tracks_at}, rtc.offer at {offer_at}");
+    assert!(
+        tracks_at < offer_at,
+        "rtc.tracks at {tracks_at}, rtc.offer at {offer_at}"
+    );
     // The map names the sender.
     let entry = events(&w, &owner, "rtc.tracks").last().unwrap()["tracks"]
         .as_array()
@@ -375,7 +410,10 @@ async fn s53_a_client_offer_during_a_host_offer_is_ignored() {
     .await
     .expect("ignored, not refused");
     step(&w, &mut [&mut a, &mut b], 300).await;
-    assert!(answer_for(&w, &a, seq).is_none(), "the host answered during its own offer");
+    assert!(
+        answer_for(&w, &a, seq).is_none(),
+        "the host answered during its own offer"
+    );
     // a (polite) answers the host, then offers again: now it is answered.
     assert!(answer_host(&w, &mut a).await);
     let (sdp, seq) = a.c.offer(&a.conn.clone(), true, &["q", "h", "f"]);
@@ -395,7 +433,10 @@ async fn s53_a_client_offer_during_a_host_offer_is_ignored() {
     let camera = wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "camera").await;
     let mut peers = [&mut a, &mut b];
     stream(&w, &mut peers, 0, 800, true).await;
-    assert!(!b.c.received_on(&camera).is_empty(), "no camera packets at b");
+    assert!(
+        !b.c.received_on(&camera).is_empty(),
+        "no camera packets at b"
+    );
 }
 
 /// Two participants: a sends a 3-layer camera, b receives it. Returns them and the camera's
@@ -429,13 +470,20 @@ async fn s55_an_off_subscription_forwards_nothing() {
     let w = media_world!();
     let (mut a, mut b, camera) = camera_pair(&w).await;
     stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
-    assert!(!b.c.received_on(&camera).is_empty(), "the default layer flows first");
+    assert!(
+        !b.c.received_on(&camera).is_empty(),
+        "the default layer flows first"
+    );
     subscribe_layer(&w, &b, &camera, "off").await;
     stream(&w, &mut [&mut a, &mut b], 0, 300, true).await;
     let before = b.c.received_on(&camera).len();
     let audio_before = b.c.received.iter().filter(|r| r.is_audio()).count();
     stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
-    assert_eq!(b.c.received_on(&camera).len(), before, "camera packets while off");
+    assert_eq!(
+        b.c.received_on(&camera).len(),
+        before,
+        "camera packets while off"
+    );
     assert!(
         b.c.received.iter().filter(|r| r.is_audio()).count() > audio_before + 10,
         "audio keeps flowing"
@@ -447,14 +495,18 @@ async fn s56_switching_up_requests_a_keyframe_and_starts_with_one() {
     let w = media_world!();
     let (mut a, mut b, camera) = camera_pair(&w).await;
     stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
-    assert!(b.c.received_on(&camera).iter().all(|r| r.layer() == Some('q')));
+    assert!(
+        b.c.received_on(&camera)
+            .iter()
+            .all(|r| r.layer() == Some('q'))
+    );
     let requests_before = a.c.keyframe_requests.len();
     let seen = b.c.received_on(&camera).len();
     subscribe_layer(&w, &b, &camera, "f").await;
     stream(&w, &mut [&mut a, &mut b], 0, 1500, true).await;
     let requests: Vec<_> = a.c.keyframe_requests[requests_before..]
         .iter()
-        .map(|r| r.as_ref().map(|r| r.to_string()))
+        .map(|r| r.as_ref().map(ToString::to_string))
         .collect();
     assert!(requests.contains(&Some("f".to_owned())), "{requests:?}");
     let after: Vec<_> = b.c.received_on(&camera)[seen..].to_vec();
@@ -462,7 +514,10 @@ async fn s56_switching_up_requests_a_keyframe_and_starts_with_one() {
         .iter()
         .position(|r| r.layer() == Some('f'))
         .expect("f is forwarded");
-    assert!(after[first_f].keyframe(), "the first f packet is a keyframe");
+    assert!(
+        after[first_f].keyframe(),
+        "the first f packet is a keyframe"
+    );
     assert!(
         after[first_f..].iter().all(|r| r.layer() == Some('f')),
         "only f after the switch"
@@ -515,7 +570,10 @@ async fn s57_speaking_follows_the_audio_level() {
     let started = started.expect("a was never speaking");
     let stopped = stopped.expect("a never stopped speaking");
     assert!(started < Duration::from_millis(400), "{started:?}");
-    assert!(stopped >= last_loud + Duration::from_millis(400), "{stopped:?} vs {last_loud:?}");
+    assert!(
+        stopped >= last_loud + Duration::from_millis(400),
+        "{stopped:?} vs {last_loud:?}"
+    );
     let last = events(&w, &other, "voice.speaking").last().unwrap().clone();
     assert_eq!(last["channel_id"], cid.as_str());
 }
@@ -532,7 +590,11 @@ async fn s58_forwarded_payloads_are_byte_identical() {
         let got = b.c.received_on(mid);
         assert!(got.len() > 10, "only {} packets on {mid}", got.len());
         for r in got {
-            assert!(sent.contains(&r.payload), "a payload changed: {:?}", r.payload);
+            assert!(
+                sent.contains(&r.payload),
+                "a payload changed: {:?}",
+                r.payload
+            );
         }
     }
 }

@@ -69,7 +69,11 @@ pub(super) enum Command {
         seq: u64,
         reply: oneshot::Sender<Result<(), SfuError>>,
     },
-    Candidate(String, Option<String>, oneshot::Sender<Result<(), SfuError>>),
+    Candidate(
+        String,
+        Option<String>,
+        oneshot::Sender<Result<(), SfuError>>,
+    ),
     Subscribe(String, Value, oneshot::Sender<Result<(), SfuError>>),
     Resync(String, oneshot::Sender<()>),
     Flush(oneshot::Sender<()>),
@@ -83,7 +87,7 @@ pub(super) enum Emit {
 
 /// Starts the engine, the network tasks and the event queue.
 pub(super) fn spawn(
-    config: MediaConfig,
+    config: &MediaConfig,
     sockets: Sockets,
     sink: Arc<OnceLock<SfuSink>>,
 ) -> mpsc::UnboundedSender<Command> {
@@ -99,16 +103,13 @@ pub(super) fn spawn(
     } = sockets;
     net::spawn(udp.clone(), tcp, net_tx);
     tokio::spawn(emit_all(sink, emit_rx));
-    let engine = Engine::new(&config, udp, udp_addr.port(), tcp_addr.port(), &public, emit);
+    let engine = Engine::new(config, udp, udp_addr.port(), tcp_addr.port(), &public, emit);
     tokio::spawn(engine.run(command_rx, net_rx));
     commands
 }
 
 /// Hands queued events to the voice module one by one, in order.
-async fn emit_all(
-    sink: Arc<OnceLock<SfuSink>>,
-    mut queue: mpsc::UnboundedReceiver<Emit>,
-) {
+async fn emit_all(sink: Arc<OnceLock<SfuSink>>, mut queue: mpsc::UnboundedReceiver<Emit>) {
     while let Some(item) = queue.recv().await {
         match item {
             Emit::Event(event) => {
@@ -306,7 +307,7 @@ impl Engine {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let next = self
+            let wake = self
                 .peers
                 .values()
                 .filter(|p| !p.dead)
@@ -323,7 +324,7 @@ impl Engine {
                     None => return,
                 },
                 _ = tick.tick() => self.tick(),
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(next)) => {
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {
                     self.timeouts();
                 }
             }
@@ -340,7 +341,8 @@ impl Engine {
     fn command(&mut self, command: Command) {
         match command {
             Command::Add(participant, reply) => {
-                let _ = reply.send(self.add(participant));
+                self.add(participant);
+                let _ = reply.send(Ok(()));
             }
             Command::Enforce(id, enforcement, reply) => {
                 self.enforce(&id, enforcement);
@@ -377,9 +379,9 @@ impl Engine {
         }
     }
 
-    fn add(&mut self, p: SfuParticipant) -> Result<(), SfuError> {
+    fn add(&mut self, p: SfuParticipant) {
         if self.peers.contains_key(&p.connection_id) {
-            return Ok(());
+            return;
         }
         let now = Instant::now();
         let mut rtc = Rtc::builder()
@@ -418,7 +420,6 @@ impl Engine {
                 dead: false,
             },
         );
-        Ok(())
     }
 
     fn enforce(&mut self, id: &str, enforcement: Enforcement) {
@@ -426,10 +427,10 @@ impl Engine {
             return;
         };
         peer.enforcement = enforcement;
-        if !enforcement.send_audio {
-            if let Some((_, speaking)) = self.rooms.get_mut(&peer.room) {
-                speaking.silence(id);
-            }
+        if !enforcement.send_audio
+            && let Some((_, speaking)) = self.rooms.get_mut(&peer.room)
+        {
+            speaking.silence(id);
         }
     }
 
@@ -721,10 +722,10 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
-            if let Some(peer) = self.peers.get_mut(&id) {
-                if peer.rtc.handle_input(Input::Timeout(now)).is_err() {
-                    peer.dead = true;
-                }
+            if let Some(peer) = self.peers.get_mut(&id)
+                && peer.rtc.handle_input(Input::Timeout(now)).is_err()
+            {
+                peer.dead = true;
             }
             self.dirty.insert(id);
         }
@@ -850,10 +851,10 @@ impl Engine {
             }
             Event::IceConnectionStateChange(state) => match state {
                 IceConnectionState::Disconnected => self.up(id, false),
-                IceConnectionState::Connected | IceConnectionState::Completed => {
-                    if self.peers.get(id).is_some_and(|p| p.dtls) {
-                        self.up(id, true);
-                    }
+                IceConnectionState::Connected | IceConnectionState::Completed
+                    if self.peers.get(id).is_some_and(|p| p.dtls) =>
+                {
+                    self.up(id, true);
                 }
                 _ => {}
             },
@@ -922,21 +923,20 @@ impl Engine {
         if !allowed {
             return;
         }
-        let layer = rid
-            .and_then(|r| Layer::from_rid(&r))
-            .unwrap_or(Layer::F);
+        let layer = rid.and_then(|r| Layer::from_rid(&r)).unwrap_or(Layer::F);
         source
             .rates
             .entry(layer)
             .or_default()
             .add(now, packet.payload.len());
         let room = peer.room.clone();
-        if kind == TrackKind::Audio {
-            if let (Some(level), Some((_, speaking))) =
-                (packet.header.ext_vals.audio_level, self.rooms.get_mut(&room))
-            {
-                speaking.packet(id, level, now);
-            }
+        if kind == TrackKind::Audio
+            && let (Some(level), Some((_, speaking))) = (
+                packet.header.ext_vals.audio_level,
+                self.rooms.get_mut(&room),
+            )
+        {
+            speaking.packet(id, level, now);
         }
         let ext = ExtensionValues {
             audio_level: packet.header.ext_vals.audio_level,
@@ -960,10 +960,10 @@ impl Engine {
             if receiver == id {
                 continue;
             }
-            if let Some(r) = self.peers.get_mut(&receiver) {
-                if Self::deliver(r, &p) {
-                    self.dirty.insert(receiver);
-                }
+            if let Some(r) = self.peers.get_mut(&receiver)
+                && Self::deliver(r, &p)
+            {
+                self.dirty.insert(receiver);
             }
         }
     }
@@ -996,15 +996,13 @@ impl Engine {
         else {
             return false;
         };
-        if p.kind.is_video() {
-            if out.current != Some(p.layer) {
-                if out.target == Some(p.layer) && p.keyframe {
-                    out.current = Some(p.layer);
-                    out.rewriter.switch(p.seq, p.time);
-                } else {
-                    return false;
-                }
+        if p.kind.is_video() && out.current != Some(p.layer) {
+            // Switch layers only at a keyframe of the target (§4.5).
+            if out.target != Some(p.layer) || !p.keyframe {
+                return false;
             }
+            out.current = Some(p.layer);
+            out.rewriter.switch(p.seq, p.time);
         }
         let (seq, time) = out.rewriter.map(p.seq, p.time);
         let mid = out.mid;
@@ -1100,8 +1098,7 @@ impl Engine {
     fn room_members(&self, room: &str) -> Vec<String> {
         self.rooms
             .get(room)
-            .map(|(members, _)| members.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |(members, _)| members.iter().cloned().collect())
     }
 
     /// The receive-track map of a participant (`rtc.tracks`).
@@ -1144,7 +1141,12 @@ impl Engine {
         }
         let adds: Vec<(String, TrackKind)> = want
             .into_iter()
-            .filter(|(s, k)| !peer.outs.iter().any(|o| o.mapped() && o.source == *s && o.kind == *k))
+            .filter(|(s, k)| {
+                !peer
+                    .outs
+                    .iter()
+                    .any(|o| o.mapped() && o.source == *s && o.kind == *k)
+            })
             .collect();
         let stops: Vec<usize> = peer
             .outs

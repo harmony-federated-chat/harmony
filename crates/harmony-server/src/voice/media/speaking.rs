@@ -162,6 +162,7 @@ impl SpeakingRoom {
 }
 
 #[cfg(test)]
+#[allow(clippy::assert_is_empty, clippy::type_complexity)]
 mod tests {
     use super::*;
 

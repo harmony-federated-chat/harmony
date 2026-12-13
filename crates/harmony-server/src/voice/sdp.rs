@@ -66,7 +66,8 @@ mod tests {
         );
         assert!(send_tracks(sdp, "c2").is_err(), "foreign stream id");
         // A receive section of a re-offer carries the host's msid of another participant.
-        let reoffer = format!("{sdp}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\na=msid:c9 camera\r\n");
+        let reoffer =
+            format!("{sdp}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\na=msid:c9 camera\r\n");
         assert_eq!(send_tracks(&reoffer, "c1").unwrap().len(), 2);
         assert!(send_tracks("m=audio\na=msid:c1 audio\nm=audio\na=msid:c1 audio\n", "c1").is_err());
         assert!(send_tracks("a=msid:c1 mic\n", "c1").is_err());

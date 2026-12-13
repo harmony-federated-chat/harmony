@@ -733,8 +733,9 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         };
         let port = self.number("HARMONY_VOICE_MEDIA_PORT", None, u64::from(defaults.port));
         let port = u16::try_from(port).unwrap_or_else(|_| {
-            self.problems
-                .push(format!("HARMONY_VOICE_MEDIA_PORT must be a port number, got {port}"));
+            self.problems.push(format!(
+                "HARMONY_VOICE_MEDIA_PORT must be a port number, got {port}"
+            ));
             defaults.port
         });
         let mut public_ips = Vec::new();

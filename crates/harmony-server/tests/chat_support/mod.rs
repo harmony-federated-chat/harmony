@@ -177,7 +177,15 @@ impl World {
     /// A world whose voice extension uses `sfu` as its media server.
     pub async fn voice_media(sfu: Arc<dyn harmony_server::voice::Sfu>) -> Option<Self> {
         let settings = Self::voice_settings();
-        Self::build_voice(false, MlsPolicy::Trusting, false, |_| {}, settings, Some(sfu)).await
+        Self::build_voice(
+            false,
+            MlsPolicy::Trusting,
+            false,
+            |_| {},
+            settings,
+            Some(sfu),
+        )
+        .await
     }
 
     /// The voice settings of test worlds: the spec's limits and timeouts, with a fast
@@ -208,7 +216,15 @@ impl World {
         approvals: bool,
         adjust: impl FnOnce(&mut ChatConfig),
     ) -> Option<Self> {
-        Self::build_voice(exclusive, policy, approvals, adjust, Self::voice_settings(), None).await
+        Self::build_voice(
+            exclusive,
+            policy,
+            approvals,
+            adjust,
+            Self::voice_settings(),
+            None,
+        )
+        .await
     }
 
     async fn build_voice(

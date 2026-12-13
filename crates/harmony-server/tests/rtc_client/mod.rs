@@ -71,7 +71,7 @@ fn video_parts(p: &[u8]) -> Option<(char, bool)> {
 }
 
 pub struct RtcClient {
-    rtc: Rtc,
+    rtc: Box<Rtc>,
     transport: Transport,
     udp: Option<Arc<UdpSocket>>,
     /// The local candidate address packets are reported to.
@@ -106,7 +106,7 @@ impl RtcClient {
         } else {
             builder.enable_vp8(true)
         };
-        let mut rtc = builder.build(Instant::now());
+        let mut rtc = Box::new(builder.build(Instant::now()));
         let (udp, local) = match transport {
             Transport::Udp => {
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -243,7 +243,9 @@ impl RtcClient {
             })
             .find_map(|l| {
                 let f: Vec<&str> = l.split_whitespace().collect();
-                format!("{}:{}", f.get(4)?, f.get(5)?).parse::<SocketAddr>().ok()
+                format!("{}:{}", f.get(4)?, f.get(5)?)
+                    .parse::<SocketAddr>()
+                    .ok()
             })
             .expect("a TCP candidate in the host's SDP");
         let stream = TcpStream::connect(target).await.unwrap();
@@ -262,7 +264,9 @@ impl RtcClient {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
-                let Ok(len) = read.read_u16().await else { return };
+                let Ok(len) = read.read_u16().await else {
+                    return;
+                };
                 let mut data = vec![0u8; usize::from(len)];
                 if read.read_exact(&mut data).await.is_err() {
                     return;
@@ -355,10 +359,10 @@ impl RtcClient {
                 }
             }
             Event::KeyframeRequest(r) => {
-                if let Some(rid) = r.rid {
-                    if !self.want_key.contains(&rid) {
-                        self.want_key.push(rid);
-                    }
+                if let Some(rid) = r.rid
+                    && !self.want_key.contains(&rid)
+                {
+                    self.want_key.push(rid);
                 }
                 self.keyframe_requests.push(r.rid);
             }
@@ -374,7 +378,17 @@ impl RtcClient {
             .pt()
     }
 
-    fn write(&mut self, mid: Mid, rid: Option<Rid>, pt: Pt, clock: u32, payload: Vec<u8>, ext: ExtensionValues, marker: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        mid: Mid,
+        rid: Option<Rid>,
+        pt: Pt,
+        clock: u32,
+        payload: Vec<u8>,
+        ext: ExtensionValues,
+        marker: bool,
+    ) {
         let seq = self.seqs.entry((mid, rid)).or_insert(1000);
         *seq += 1;
         let n = *seq;
@@ -404,7 +418,15 @@ impl RtcClient {
             ..ExtensionValues::default()
         };
         let pt = self.pt(Codec::Opus);
-        self.write(mid, None, pt, 48_000, vec![0xfc, AUDIO, a, b, 7, 7, 7, 7], ext, false);
+        self.write(
+            mid,
+            None,
+            pt,
+            48_000,
+            vec![0xfc, AUDIO, a, b, 7, 7, 7, 7],
+            ext,
+            false,
+        );
     }
 
     /// Sends one frame (one packet) on each camera layer; a keyframe on `key` layers and on
@@ -419,9 +441,17 @@ impl RtcClient {
             self.counter = self.counter.wrapping_add(1);
             let [a, b] = self.counter.to_be_bytes();
             let layer = rid.as_bytes()[0];
-            let mut payload = vec![0x10, if keyframe { 0x00 } else { 0x01 }, b'V', layer, a, b];
+            let mut payload = vec![0x10, u8::from(!keyframe), b'V', layer, a, b];
             payload.resize(120, 0x55);
-            self.write(mid, Some(rid), pt, 90_000, payload, ExtensionValues::default(), true);
+            self.write(
+                mid,
+                Some(rid),
+                pt,
+                90_000,
+                payload,
+                ExtensionValues::default(),
+                true,
+            );
         }
     }
 
