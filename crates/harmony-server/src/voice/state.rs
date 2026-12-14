@@ -75,6 +75,7 @@ impl Conn {
         let s = &self.state;
         Enforcement {
             send_audio: !(s.self_mute || s.server_mute || s.suppress),
+            send_screen_audio: !(s.server_mute || s.suppress),
             receive_audio: !s.server_deaf,
             video: self.video,
         }

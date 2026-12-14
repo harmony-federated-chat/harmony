@@ -915,10 +915,10 @@ impl Engine {
             return;
         };
         let kind = source.kind;
-        let allowed = if kind.is_video() {
-            peer.enforcement.video
-        } else {
-            peer.enforcement.send_audio
+        let allowed = match kind {
+            TrackKind::Audio => peer.enforcement.send_audio,
+            TrackKind::ScreenAudio => peer.enforcement.send_screen_audio,
+            TrackKind::Camera | TrackKind::Screen => peer.enforcement.video,
         };
         if !allowed {
             return;

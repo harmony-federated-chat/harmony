@@ -87,6 +87,8 @@ pub struct RtcClient {
     pub keyframe_requests: Vec<Option<Rid>>,
     pub audio_mid: Option<Mid>,
     pub camera_mid: Option<Mid>,
+    /// The `screen_audio` track (with its `screen`), once `offer_screen` added them.
+    pub screen_audio_mid: Option<Mid>,
     camera_rids: Vec<Rid>,
     seqs: HashMap<(Mid, Option<Rid>), u64>,
     counter: u16,
@@ -140,6 +142,7 @@ impl RtcClient {
             received: Vec::new(),
             keyframe_requests: Vec::new(),
             audio_mid: None,
+            screen_audio_mid: None,
             camera_mid: None,
             camera_rids: Vec::new(),
             seqs: HashMap::new(),
@@ -181,6 +184,31 @@ impl RtcClient {
         if !api.has_changes() {
             api.ice_restart(true);
         }
+        let (offer, pending) = api.apply().expect("changes to offer");
+        self.pending = Some(pending);
+        self.seq += 1;
+        (offer.to_sdp_string(), self.seq)
+    }
+
+    /// An offer adding a `screen` (one layer) and its `screen_audio`. Returns the SDP and its
+    /// `seq`.
+    pub fn offer_screen(&mut self, connection_id: &str) -> (String, u64) {
+        let mut api = self.rtc.sdp_api();
+        api.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            Some(connection_id.to_owned()),
+            Some("screen".to_owned()),
+            None,
+        );
+        let mid = api.add_media(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            Some(connection_id.to_owned()),
+            Some("screen_audio".to_owned()),
+            None,
+        );
+        self.screen_audio_mid = Some(mid);
         let (offer, pending) = api.apply().expect("changes to offer");
         self.pending = Some(pending);
         self.seq += 1;
@@ -410,6 +438,16 @@ impl RtcClient {
     /// Sends one Opus packet with `level` (dBov).
     pub fn send_audio(&mut self, level: i8) {
         let mid = self.audio_mid.expect("an audio track");
+        self.send_opus(mid, level);
+    }
+
+    /// Sends one Opus packet on the `screen_audio` track.
+    pub fn send_screen_audio(&mut self) {
+        let mid = self.screen_audio_mid.expect("a screen_audio track");
+        self.send_opus(mid, -30);
+    }
+
+    fn send_opus(&mut self, mid: Mid, level: i8) {
         self.counter = self.counter.wrapping_add(1);
         let [a, b] = self.counter.to_be_bytes();
         let ext = ExtensionValues {

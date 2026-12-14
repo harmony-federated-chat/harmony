@@ -633,6 +633,78 @@ async fn s57_speaking_follows_the_audio_level() {
     assert_eq!(last["channel_id"], cid.as_str());
 }
 
+/// `b` sends its microphone and its screen's sound for 400 ms.
+async fn both_sounds(w: &World, a: &mut Peer, b: &mut Peer) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        b.c.send_audio(-30);
+        b.c.send_screen_audio();
+        step(w, &mut [&mut *a, &mut *b], 20).await;
+    }
+}
+
+/// §2.2: `self_mute` silences only the microphone, the shared screen's sound goes on;
+/// `server_mute` silences both.
+#[tokio::test]
+async fn self_mute_keeps_screen_audio_and_server_mute_cuts_it() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a, &mut b]).await;
+    let (sdp, seq) = b.c.offer_screen(&b.conn);
+    command(
+        &w,
+        &other,
+        "rtc.offer",
+        json!({ "connection_id": b.conn, "sdp": sdp, "seq": seq }),
+    )
+    .await
+    .expect("the screen is accepted");
+    let answer = answer_for(&w, &b, seq).expect("an rtc.answer");
+    b.c.accept_answer(&answer).await;
+    let source = b.conn.clone();
+    let mic = wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+    let screen = wait_track(&w, &mut [&mut a, &mut b], 0, &source, "screen_audio").await;
+    let heard = |a: &Peer, mid: &str| a.c.received_on(mid).len();
+    both_sounds(&w, &mut a, &mut b).await;
+    assert!(heard(&a, &mic) > 5 && heard(&a, &screen) > 5, "both flow");
+
+    let (status, body) = w
+        .voice_call(
+            &other,
+            "PATCH",
+            &format!("/channels/{cid}/voice/me"),
+            Some(json!({ "self_mute": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    both_sounds(&w, &mut a, &mut b).await;
+    let (mic_n, screen_n) = (heard(&a, &mic), heard(&a, &screen));
+    both_sounds(&w, &mut a, &mut b).await;
+    assert_eq!(heard(&a, &mic), mic_n, "self mute stops the microphone");
+    assert!(
+        heard(&a, &screen) > screen_n + 5,
+        "self mute keeps the screen sound"
+    );
+
+    let (status, body) = w
+        .voice_call(
+            &owner,
+            "PATCH",
+            &format!("/channels/{cid}/voice/{}", other.fid),
+            Some(json!({ "server_mute": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    both_sounds(&w, &mut a, &mut b).await;
+    let screen_n = heard(&a, &screen);
+    both_sounds(&w, &mut a, &mut b).await;
+    assert_eq!(heard(&a, &screen), screen_n, "server mute stops the screen sound");
+    assert_eq!(heard(&a, &mic), mic_n, "and the microphone");
+}
+
 #[tokio::test]
 async fn s58_forwarded_payloads_are_byte_identical() {
     let w = media_world!();

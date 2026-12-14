@@ -34,9 +34,12 @@ use crate::gateway::BoxFuture;
 /// What the SFU must enforce for one participant (§2.2, §2.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enforcement {
-    /// Forward this participant's `audio` and `screen_audio` to others. False while it has
+    /// Forward this participant's `audio` (the microphone) to others. False while it has
     /// `self_mute`, `server_mute` or `suppress` (no `SPEAK`).
     pub send_audio: bool,
+    /// Forward this participant's `screen_audio` to others. False while it has `server_mute`
+    /// or `suppress`; `self_mute` silences only the microphone.
+    pub send_screen_audio: bool,
     /// Forward others' audio to this participant. False while it has `server_deaf`.
     pub receive_audio: bool,
     /// The participant may send `camera` and `screen` (`VIDEO`, §2.5). Without it the SFU
