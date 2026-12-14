@@ -759,6 +759,14 @@ chat_methods! {
     "acceptInvite" fn accept_invite(code: String) -> "Promise<Record<string, unknown>>" =
         |c| json(&c.accept_invite(&code).await.map_err(chat_error)?);
 
+    /// What an invite of another server `domain` shows before joining.
+    "previewInviteOn" fn preview_invite_on(domain: String, code: String) -> "Promise<Record<string, unknown>>" =
+        |c| json(&c.preview_invite_on(&domain, &code).await.map_err(chat_error)?);
+
+    /// Joins a community of another server `domain` with an invite code.
+    "acceptInviteOn" fn accept_invite_on(domain: String, code: String) -> "Promise<Record<string, unknown>>" =
+        |c| json(&c.accept_invite_on(&domain, &code).await.map_err(chat_error)?);
+
     /// A page of the members of `community`, sorted by FID; `after` is the previous page's
     /// `next`.
     "listMembers" fn list_members(community: String, after: Option<String>) -> "Promise<Paged<Member>>" =
