@@ -116,7 +116,18 @@ Beyond §11.1, V1l added (see the V1l task): `voice_media.rs` `an_ice_restart_ke
 including the 41 clients); the desktop's `real::fedstack` voice phase (`scripts/desktop-fed-smoke.sh` in harmony-desktop): bob of
 server B in alice's voice channel on A, camera and screen both ways, and a DM call across the servers with ringing; the continuity
 rule (restricted profile ends voice) in `voice.rs` `entering_the_restricted_continuity_profile_ends_the_connection`.
-Not covered end to end: killing the gateway mid-call (resume and rejoin are unit tests in `harmony-client` `session_tests.rs` and the
-server-side S-18), PeerConnection reuse on move (client rejoins with the same media factory, `host.rs`; S-15 on the server), the
-screen-share limits of §10 (1080p, 60 fps, 6 Mbit/s are encoder settings of the clients, unit-tested there, not checked against
-a real capture), TURN-only through the stack (needs a coturn in the fed stack; `make test-turn` in harmony-desktop does it in process).
+Web, two servers (V1l part 2; harmony-web `scripts/e2e-fed.sh`, `e2e-fed/`, a fed stack of this repo's `scripts/fed.sh` plus
+`deploy/federation/coturn.yaml`; Chromium with fake devices): `voice.spec.ts` a user of b in a voice channel of a community
+hosted on a (SFrame audio both ways, camera, screen share, TURN credentials from a's coturn in the peer connection);
+`calls.spec.ts` a DM call across the servers (ring, decline, second call accepted, audio both ways); `voice.spec.ts` cutting
+every gateway socket of either side mid-call (the call keeps decrypting and the app resumes: the other side's mute shows
+again); TURN-only (`iceTransportPolicy: relay`, test-side init script) over UDP and over TCP (the TURN URLs filtered to
+`transport=tcp`), audio and camera through the coturn. Mixed web A + desktop B room: `e2e-fed/mixed.spec.ts` together with
+harmony-desktop `real::fedstack::bob_on_b_is_in_a_voice_channel_with_a_web_user_of_a` (`desktop-fed-smoke.sh`, FED_SMOKE_MIXED_WEB=1).
+Not covered end to end: the rejoin after a lost connection that outlasts the resume window (unit tests in `harmony-client`
+`session_tests.rs`, server-side S-18), PeerConnection reuse on move (client rejoins with the same media factory, `host.rs`;
+S-15 on the server; a browser pc is never reused, the engine makes a new one per join), the screen-share limits of §10
+(1080p, 60 fps, 6 Mbit/s are encoder settings of the clients, unit-tested there, not checked against a real capture; the
+browser's fake screen is a canvas), the `rtc.layers` hint, and the push for a cross-server DM call (`voice_calls.rs`
+`s37_` covers the call push on one server with a fake push service; across servers the subscription would have to be on
+the host of the DM, which the web client does not register: see the V1l task).
