@@ -128,6 +128,12 @@ Not covered end to end: the rejoin after a lost connection that outlasts the res
 `session_tests.rs`, server-side S-18), PeerConnection reuse on move (client rejoins with the same media factory, `host.rs`;
 S-15 on the server; a browser pc is never reused, the engine makes a new one per join), the screen-share limits of §10
 (1080p, 60 fps, 6 Mbit/s are encoder settings of the clients, unit-tested there, not checked against a real capture; the
-browser's fake screen is a canvas), the `rtc.layers` hint, and the push for a cross-server DM call (`voice_calls.rs`
-`s37_` covers the call push on one server with a fake push service; across servers the subscription would have to be on
-the host of the DM, which the web client does not register: see the V1l task).
+browser's fake screen is a canvas) and the `rtc.layers` hint.
+Cross-server call push (V1l part 3): `voice_calls.rs` `s37b_` (a foreign callee whose subscription is registered at the
+DM host gets the `call` push; the server needs nothing special), and harmony-client `chat_federation_e2e.rs`
+`a_push_subscription_anchored_on_a_dm_of_another_server_lands_at_that_server` (the web's per-host registration, anchored on
+the DM, lands at the DM host, not at the home server). The web's choice of hosts (`pushTargets` takes DM spaces) is
+unit-tested in harmony-web `push.spec.ts`; an actual push to a headless browser is not tested.
+Web invites across servers (V1l part 3): the invite link names the community's own server (`inviteLink`); "Join with an
+invite" takes a link of another server and previews and joins it there (`previewInviteOn`/`acceptInviteOn`); the federated
+web e2e (`voice.spec.ts`, `calls.spec.ts`) joins a community of a from b that way.

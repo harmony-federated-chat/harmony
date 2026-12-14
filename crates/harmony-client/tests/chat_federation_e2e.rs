@@ -258,6 +258,45 @@ async fn a_dm_across_servers_arrives_by_inbox_and_works() {
     bob_c.close();
 }
 
+/// Web push (spec §2.21.1, V1l part 3): Bob (b.test) in a DM that a.test hosts registers a push
+/// subscription anchored on that DM; it lands at a.test, not at his home server, so a.test can ring
+/// him for a call (`voice_calls.rs` `s37b_`).
+#[tokio::test]
+async fn a_push_subscription_anchored_on_a_dm_of_another_server_lands_at_that_server() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        nodes: (a, b),
+        ..
+    }) = pair_with(&[("HARMONY_CHAT_PUSH_ALLOW_LOCAL_ENDPOINTS", "true")]).await
+    else {
+        return;
+    };
+    let dm = alice_c.start_dm("bob@b.test").await.unwrap();
+    accept_request(&bob_c, &dm.id).await;
+    expect_dm(&bob_c, &dm.id).await;
+    let keys = harmony_e2ee::webpush::generate_subscription_keys(&mut rand::rngs::OsRng);
+    bob_c
+        .register_push_subscription_on(&dm.id, "http://127.0.0.1:9/push", &keys)
+        .await
+        .unwrap();
+    let count = |node: &Node| {
+        let pool = node.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM chat_push_subscriptions WHERE fid LIKE 'bob@%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(count(&a).await, 1, "at the DM host");
+    assert_eq!(count(&b).await, 0, "not at the home server");
+    alice_c.close();
+    bob_c.close();
+}
+
 /// Read receipts across servers (spec §2.10.1): Bob (b.test) reads in a DM and in a community
 /// hosted on a.test; Alice sees his positions, and Bob's opt-out is enforced by a.test.
 #[tokio::test(flavor = "multi_thread")]

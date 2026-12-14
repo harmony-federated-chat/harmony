@@ -433,6 +433,25 @@ async fn s37_a_push_rings_a_device_without_a_connection_and_ends_with_call_end()
 }
 
 #[tokio::test]
+async fn s37b_a_foreign_callee_with_a_subscription_at_the_dm_host_gets_the_call_push() {
+    let w = world!(local);
+    let push = Push::start().await;
+    let (alice, bob) = (w.user(), w.user_on("other.example"));
+    // The web client registers a push subscription at every host it uses, the DM host included.
+    let k = subscribe_push(&w, &bob, &push, "bob").await;
+    let cid = dm(&w, &alice, &bob).await;
+    let (s, b) = start(&w, &alice, &cid, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = b["call"]["id"].as_str().unwrap().to_owned();
+    push.wait(1).await;
+    let got = push.take_all().remove(0);
+    assert_eq!(
+        payload(&got, &k),
+        json!({ "v": 1, "kind": "call", "channel_id": cid, "call_id": id })
+    );
+}
+
+#[tokio::test]
 async fn s38_a_lone_participant_is_ended_after_the_timeout() {
     let w = World::voice_timed(timed()).await;
     let Some(w) = w else { return };
