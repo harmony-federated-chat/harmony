@@ -283,6 +283,37 @@ async fn unavailable_retries_after_the_host_offer_was_answered() {
     );
 }
 
+/// The trace of the V1m flake (fed smoke): offer 1 crossed the host's offer and was refused as
+/// `UNAVAILABLE`, but the refusal came after the host offer, the rollback and offer 2. The
+/// refusal names offer 1: offer 2 stays outstanding and its answer is taken.
+#[tokio::test]
+async fn a_late_refusal_of_a_rolled_back_offer_leaves_the_next_offer_alone() {
+    let (s, media, io) = session();
+    s.start().await;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 2, "offer 2 after the host's offer");
+    s.on_command_error(
+        "rtc.offer",
+        "UNAVAILABLE",
+        &json!({ "reason": "a host offer is outstanding", "seq": 1 }),
+    )
+    .await;
+    assert_eq!(
+        media.log().iter().filter(|l| *l == "rollback").count(),
+        1,
+        "offer 2 is not rolled back: {:?}",
+        media.log()
+    );
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "ans2", "seq": 2}),
+    )
+    .await;
+    assert_eq!(media.log().last().unwrap(), "accept_answer ans2");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 2, "no retry of a stale refusal");
+}
+
 #[tokio::test]
 async fn unavailable_without_a_host_offer_retries_after_a_pause() {
     let (s, _media, io) = session();

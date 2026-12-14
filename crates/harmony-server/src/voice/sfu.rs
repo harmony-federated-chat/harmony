@@ -187,6 +187,9 @@ pub enum SfuError {
     UnknownConnection,
     /// The SFU cannot serve the request now: Command Error `UNAVAILABLE`.
     Unavailable(String),
+    /// A client offer met the host's own outstanding offer, which the voice module has not
+    /// relayed yet (§4.2 rule 4): the offer is ignored like one that comes after the relay.
+    HostOfferOutstanding,
 }
 
 /// Where an [`Sfu`] sends its events. Cheap to clone; emitting after the voice module is gone

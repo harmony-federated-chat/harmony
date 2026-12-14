@@ -121,9 +121,14 @@ impl Negotiator {
         self.wait_for_host = false;
     }
 
-    /// The host refused our offer with Command Error `code`.
-    pub(crate) fn offer_refused(&mut self, code: &str) -> Refusal {
-        let Some((_, restart)) = self.outstanding.take() else {
+    /// The host refused our offer `seq` (`details.seq`; `None` from a host that does not name
+    /// it: the outstanding one) with Command Error `code`. A refusal of an offer rolled back
+    /// already is stale: it must not undo the offer made after it.
+    pub(crate) fn offer_refused(&mut self, code: &str, seq: Option<u64>) -> Refusal {
+        let Some((_, restart)) = self
+            .outstanding
+            .take_if(|(s, _)| seq.is_none_or(|seq| seq == *s))
+        else {
             return Refusal::Stale;
         };
         if code == "UNAVAILABLE" && self.unavailable_streak < UNAVAILABLE_LIMIT {
@@ -238,9 +243,9 @@ mod tests {
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("VALIDATION_FAILED"), Refusal::GiveUp);
+        assert_eq!(n.offer_refused("VALIDATION_FAILED", None), Refusal::GiveUp);
         assert_eq!(n.take_offer(), None, "the previous description stays");
-        assert_eq!(n.offer_refused("VALIDATION_FAILED"), Refusal::Stale);
+        assert_eq!(n.offer_refused("VALIDATION_FAILED", None), Refusal::Stale);
     }
 
     #[test]
@@ -249,7 +254,7 @@ mod tests {
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("UNAVAILABLE"), Refusal::RetryAfterHostOffer);
+        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::RetryAfterHostOffer);
         assert!(n.waiting_for_host());
         assert_eq!(n.take_offer(), None, "not before the host offer");
         assert!(!n.host_offer(), "nothing of ours is outstanding any more");
@@ -265,12 +270,12 @@ mod tests {
         for _ in 0..UNAVAILABLE_LIMIT {
             assert!(n.take_offer().is_some());
             n.offer_sent(false);
-            assert_eq!(n.offer_refused("UNAVAILABLE"), Refusal::RetryAfterHostOffer);
+            assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::RetryAfterHostOffer);
             n.retry_timeout();
         }
         assert!(n.take_offer().is_some());
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("UNAVAILABLE"), Refusal::GiveUp);
+        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::GiveUp);
     }
 
     #[test]

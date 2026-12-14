@@ -279,7 +279,7 @@ impl VoiceSession {
         }
         let refusal = {
             let _op = self.op.lock().await;
-            let refusal = self.neg().offer_refused(code);
+            let refusal = self.neg().offer_refused(code, details["seq"].as_u64());
             if refusal != Refusal::Stale
                 && let Err(err) = self.media.rollback().await
             {

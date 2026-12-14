@@ -406,6 +406,60 @@ fn offer(conn: &str, tracks: &[&str]) -> String {
     sdp
 }
 
+/// V1m (§4.2 rule 4): a client offer that crosses the host's offer before the voice module has
+/// relayed it is ignored, not refused: a refusal can reach the client after it rolled that offer
+/// back for the host's and made the next one, and then undo that one. Refusals of an offer
+/// name it (`details.seq`).
+#[tokio::test]
+async fn s10b_a_client_offer_crossing_a_host_offer_in_flight_is_ignored() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    set_everyone(&w, &owner, &room.id, VOICE_BITS & !perms::VIDEO).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    w.sfu.offer_in_flight(&conn);
+    let crossing = command(
+        &w,
+        &member,
+        "rtc.offer",
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 }),
+    )
+    .await;
+    assert_eq!(crossing, Ok(()));
+    assert!(events(&w, &member, "rtc.answer").is_empty());
+
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: conn.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    command(
+        &w,
+        &member,
+        "rtc.answer",
+        json!({ "connection_id": conn, "sdp": "v=0 answer", "seq": 1 }),
+    )
+    .await
+    .unwrap();
+    let refused = w
+        .voice
+        .as_ref()
+        .unwrap()
+        .command(
+            &member.fid,
+            &member.session,
+            "rtc.offer",
+            &json!({ "connection_id": conn, "sdp": offer(&conn, &["audio", "camera"]), "seq": 2 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code().as_str(), "VALIDATION_FAILED");
+    assert_eq!(refused.details().get("seq"), Some(&json!(2)));
+}
+
 #[tokio::test]
 async fn s10_a_camera_without_video_is_refused() {
     let w = world!();

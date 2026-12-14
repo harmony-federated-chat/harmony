@@ -51,6 +51,8 @@ pub struct FakeSfu {
     calls: Mutex<Vec<FakeCall>>,
     /// The receive-track maps `resync` reports, by receiving connection.
     maps: Mutex<BTreeMap<String, Vec<TrackMapping>>>,
+    /// Connections with a host offer the SFU made but has not emitted yet.
+    offering: Mutex<Vec<String>>,
     sink: OnceLock<SfuSink>,
 }
 
@@ -98,8 +100,17 @@ impl FakeSfu {
         lock(&self.maps).insert(connection_id.to_owned(), tracks);
     }
 
+    /// The SFU has made a host offer to `connection_id` whose event is still on its way to the
+    /// voice module: client offers meet it until [`FakeSfu::emit`] sends an offer.
+    pub fn offer_in_flight(&self, connection_id: &str) {
+        lock(&self.offering).push(connection_id.to_owned());
+    }
+
     /// Emits an event as a real SFU would, and waits until it was dispatched.
     pub async fn emit(&self, event: SfuEvent) {
+        if let SfuEvent::Offer { connection_id, .. } = &event {
+            lock(&self.offering).retain(|c| c != connection_id);
+        }
         if let Some(sink) = self.sink.get() {
             sink.emit(event).await;
         }
@@ -157,8 +168,10 @@ impl Sfu for FakeSfu {
             sdp.to_owned(),
             seq,
         ));
+        let in_flight = lock(&self.offering).iter().any(|c| c == connection_id);
         let result = match lock(&self.participants).get_mut(connection_id) {
             None => Err(SfuError::UnknownConnection),
+            Some(_) if in_flight => Err(SfuError::HostOfferOutstanding),
             Some(p) if !p.enforcement.video && tracks.iter().any(|t| t.is_video()) => Err(
                 SfuError::Invalid("video tracks need the VIDEO permission".to_owned()),
             ),

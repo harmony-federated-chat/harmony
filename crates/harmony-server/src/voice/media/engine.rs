@@ -475,8 +475,8 @@ impl Engine {
         let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
         if peer.offer.is_some() {
             // The voice module ignores client offers during a host offer (§4.2 rule 4); one
-            // that slips through before it saw the host offer is refused here.
-            return Err(SfuError::Unavailable("a host offer is outstanding".into()));
+            // that slips through before it saw the host offer is reported, and ignored there.
+            return Err(SfuError::HostOfferOutstanding);
         }
         let tracks =
             offer::send_tracks(sdp, id, peer.enforcement.video).map_err(SfuError::Invalid)?;

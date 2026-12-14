@@ -162,6 +162,9 @@ fn sfu_error(err: SfuError) -> ChatError {
         .with("reason", reason),
         SfuError::UnknownConnection => ChatError::not_found(),
         SfuError::Unavailable(message) => ChatError::new(ChatCode::Unavailable, message),
+        SfuError::HostOfferOutstanding => {
+            ChatError::new(ChatCode::Unavailable, "a host offer is outstanding")
+        }
     }
 }
 
@@ -1126,15 +1129,23 @@ impl Inner {
                 if host_offer.is_some() {
                     return Ok(());
                 }
-                let tracks = sdp::send_tracks(sdp, &id).map_err(invalid_offer)?;
+                // A refusal names the offer: the client may have rolled it back and made the
+                // next one by the time the refusal arrives (V1m).
+                let refused = |e: ChatError| e.with("seq", seq);
+                let tracks = sdp::send_tracks(sdp, &id)
+                    .map_err(invalid_offer)
+                    .map_err(refused)?;
                 if !video && tracks.iter().any(|t| t.is_video()) {
-                    return Err(invalid_offer("camera and screen need the VIDEO permission"));
+                    return Err(refused(invalid_offer(
+                        "camera and screen need the VIDEO permission",
+                    )));
                 }
-                let answer = self
-                    .sfu
-                    .offer(&id, sdp, seq, &tracks)
-                    .await
-                    .map_err(sfu_error)?;
+                let answer = match self.sfu.offer(&id, sdp, seq, &tracks).await {
+                    Ok(answer) => answer,
+                    // The SFU's own offer crossed this one and is on its way: ignored as above.
+                    Err(SfuError::HostOfferOutstanding) => return Ok(()),
+                    Err(e) => return Err(refused(sfu_error(e))),
+                };
                 self.send(
                     fid,
                     session,
