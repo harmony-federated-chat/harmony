@@ -865,7 +865,7 @@ impl Engine {
                     p.outs
                         .iter()
                         .find(|o| o.mid == request.mid && o.state == OutState::Live)
-                        .map(|o| (o.source.clone(), o.kind, o.current))
+                        .map(|o| (o.source.clone(), o.kind, o.current.or(o.target)))
                 });
                 if let Some((source, kind, Some(layer))) = found {
                     self.request_keyframe(&source, kind, layer, Instant::now());
@@ -1037,12 +1037,18 @@ impl Engine {
             if out.state != OutState::Live || !out.kind.is_video() {
                 continue;
             }
-            plans.push((i, out.source.clone(), out.kind, out.requested));
+            plans.push((i, out.source.clone(), out.kind, out.requested, out.current));
         }
         let mut requests = Vec::new();
-        for (i, source, kind, requested) in plans {
+        for (i, source, kind, requested, current) in plans {
             let sending = self.sending(&source, kind, now);
-            let target = layers::choose(requested, &sending, budget);
+            let target = if requested.is_some() && sending.is_empty() {
+                // The sender sends nothing just now (a screen that stands still sends no
+                // frames): keep the layer, or start with one it declared and ask for a keyframe.
+                current.or_else(|| layers::choose(requested, &self.declared(&source, kind), budget))
+            } else {
+                layers::choose(requested, &sending, budget)
+            };
             let Some(r) = self.peers.get_mut(id) else {
                 return;
             };
@@ -1074,6 +1080,22 @@ impl Engine {
             .collect()
     }
 
+    /// The layers `source` declared for its `kind` track (rate unknown: 0).
+    fn declared(&self, source: &str, kind: TrackKind) -> Vec<(Layer, u64)> {
+        let Some(track) = self
+            .peers
+            .get(source)
+            .and_then(|p| p.sends.iter().find(|s| s.kind == kind))
+        else {
+            return Vec::new();
+        };
+        if track.layers.is_empty() {
+            vec![(Layer::F, 0)]
+        } else {
+            track.layers.iter().map(|l| (*l, 0)).collect()
+        }
+    }
+
     /// Sends a PLI for `layer` of `source`'s `kind` track, at most one per layer per second.
     fn request_keyframe(&mut self, source: &str, kind: TrackKind, layer: Layer, now: Instant) {
         let Some(peer) = self.peers.get_mut(source) else {
@@ -1082,15 +1104,19 @@ impl Engine {
         let Some(track) = peer.sends.iter_mut().find(|s| s.kind == kind) else {
             return;
         };
+        let rid = (!track.layers.is_empty()).then(|| str0m::media::Rid::from(layer.rid()));
+        let mid = track.mid;
+        // No stream yet (the layer never sent a packet): nothing to ask, and the next request
+        // must not wait for the limit.
+        let mut api = peer.rtc.direct_api();
+        let Some(stream) = api.stream_rx_by_mid(mid, rid) else {
+            return;
+        };
         if !track.pli.allow(layer, now) {
             return;
         }
-        let rid = (!track.layers.is_empty()).then(|| str0m::media::Rid::from(layer.rid()));
-        let mid = track.mid;
-        if let Some(stream) = peer.rtc.direct_api().stream_rx_by_mid(mid, rid) {
-            stream.request_keyframe(KeyframeRequestKind::Pli);
-            self.dirty.insert(source.to_owned());
-        }
+        stream.request_keyframe(KeyframeRequestKind::Pli);
+        self.dirty.insert(source.to_owned());
     }
 
     // ---- negotiation ----

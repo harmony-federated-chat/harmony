@@ -527,6 +527,57 @@ async fn s56_switching_up_requests_a_keyframe_and_starts_with_one() {
     assert!(seqs.windows(2).all(|p| p[1] > p[0]), "{seqs:?}");
 }
 
+/// Sends audio only (a sender whose video stands still, like a screen share of an unchanging
+/// screen) for `ms` while running every client.
+async fn still(w: &World, peers: &mut [&mut Peer], sender: usize, ms: u64) {
+    stream(w, peers, sender, ms, false).await;
+}
+
+/// V1n: a video track that pauses (a still screen sends no frames) is still forwarded when it
+/// resumes: its next frame goes through as it is, without waiting for a keyframe.
+#[tokio::test]
+async fn a_video_that_pauses_is_forwarded_again_without_a_keyframe() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, true).await;
+    assert!(!b.c.received_on(&camera).is_empty(), "q flows");
+    still(&w, &mut [&mut a, &mut b], 0, 2000).await;
+    let seen = b.c.received_on(&camera).len();
+    let requests = a.c.keyframe_requests.len();
+    a.c.send_video(&[]);
+    step(&w, &mut [&mut a, &mut b], 200).await;
+    let after = b.c.received_on(&camera)[seen..].to_vec();
+    assert_eq!(after.len(), 1, "the frame after the pause is forwarded");
+    assert!(!after[0].keyframe(), "as the delta frame it is");
+    assert_eq!(
+        a.c.keyframe_requests.len(),
+        requests,
+        "no keyframe needed after a pause"
+    );
+}
+
+/// V1n: a receiver that missed the keyframe of a video that then stands still (a share of an
+/// unchanging screen) keeps asking the sender for one: the SFU does not give up on a track
+/// just because it sends nothing for a while.
+#[tokio::test]
+async fn keyframe_requests_go_on_while_the_video_stands_still() {
+    let w = media_world!();
+    let (mut a, mut b, camera) = camera_pair(&w).await;
+    // One delta frame (its keyframe was lost), then nothing.
+    a.c.send_video(&[]);
+    step(&w, &mut [&mut a, &mut b], 1300).await;
+    let requests = a.c.keyframe_requests.len();
+    still(&w, &mut [&mut a, &mut b], 0, 1500).await;
+    assert!(
+        a.c.keyframe_requests.len() > requests,
+        "the SFU stopped asking for a keyframe while the video stood still"
+    );
+    a.c.send_video(&["q"]);
+    step(&w, &mut [&mut a, &mut b], 200).await;
+    let got = b.c.received_on(&camera);
+    assert!(got.first().is_some_and(rtc_client::Received::keyframe), "{}", got.len());
+}
+
 #[tokio::test]
 async fn s57_speaking_follows_the_audio_level() {
     let w = media_world!();
