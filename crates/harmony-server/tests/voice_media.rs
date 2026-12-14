@@ -575,7 +575,11 @@ async fn keyframe_requests_go_on_while_the_video_stands_still() {
     a.c.send_video(&["q"]);
     step(&w, &mut [&mut a, &mut b], 200).await;
     let got = b.c.received_on(&camera);
-    assert!(got.first().is_some_and(rtc_client::Received::keyframe), "{}", got.len());
+    assert!(
+        got.first().is_some_and(rtc_client::Received::keyframe),
+        "{}",
+        got.len()
+    );
 }
 
 #[tokio::test]
