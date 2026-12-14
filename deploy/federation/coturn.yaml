@@ -20,6 +20,8 @@ services:
       - --min-port=${FED_TURN_MIN_PORT:-20100}
       - --max-port=${FED_TURN_MAX_PORT:-20140}
       - --fingerprint
+      - --log-file=stdout
       - --no-multicast-peers
       - --no-tls
+      - --allow-loopback-peers
       - --allowed-peer-ip=127.0.0.1

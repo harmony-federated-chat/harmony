@@ -164,6 +164,7 @@ services:
       - "${POCKET_ID_A_PORT:-1411}:1411"
     environment:
       APP_URL: http://localhost:${POCKET_ID_A_PORT:-1411}
+      DISABLE_RATE_LIMITING: ${FED_POCKET_NO_RATE_LIMIT:-false}
       ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY_A:?}
       STATIC_API_KEY: ${POCKET_ID_API_KEY_A:?}
       TRUST_PROXY: "false"
@@ -183,6 +184,7 @@ services:
       - "${POCKET_ID_B_PORT:-1412}:1411"
     environment:
       APP_URL: http://localhost:${POCKET_ID_B_PORT:-1412}
+      DISABLE_RATE_LIMITING: ${FED_POCKET_NO_RATE_LIMIT:-false}
       ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY_B:?}
       STATIC_API_KEY: ${POCKET_ID_API_KEY_B:?}
       TRUST_PROXY: "false"

@@ -109,7 +109,7 @@ Every case id of §11.1 and the test that covers it (filled in by V1l, 2026-12-1
 | C-4 | `crates/harmony-sframe/tests/conformance.rs`: `c4_` (two tests); end to end `crates/harmony-client/tests/chat_e2e.rs` `voice_media_keys_follow_the_scope_group_epochs` |
 | C-5, C-6 | `conformance.rs`: `c5_`, `c6_` |
 | C-7 | `crates/harmony-e2ee/tests/sim.rs`: `c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal` |
-| C-8 | engine side (no keys: nothing sent, nothing decrypted) in `c6_` and `conformance.rs`; the "connecting" state shown by the clients is not tested separately (web and desktop e2e only check "Voice connected") |
+| C-8 | engine side (no keys: nothing sent, nothing decrypted) in `c6_` and `conformance.rs`; the "connecting" state shown by the clients: desktop `voice.rs` `call_phase` test (transport up, no keys: `Connecting`), web `src/lib/state/voice.spec.ts` "stays on connecting while the transport is up but the epoch secret has not arrived (C-8)" |
 
 Beyond §11.1, V1l added (see the V1l task): `voice_media.rs` `an_ice_restart_keeps_the_media_flowing` and the on-demand
 `load_a_full_room_and_two_more_rooms_all_receive` (25 + 2x8 in three rooms: 41 participants connected in 1.4 s, whole run 2.4 s CPU
