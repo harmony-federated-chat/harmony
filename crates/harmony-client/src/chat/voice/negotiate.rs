@@ -254,7 +254,10 @@ mod tests {
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::RetryAfterHostOffer);
+        assert_eq!(
+            n.offer_refused("UNAVAILABLE", None),
+            Refusal::RetryAfterHostOffer
+        );
         assert!(n.waiting_for_host());
         assert_eq!(n.take_offer(), None, "not before the host offer");
         assert!(!n.host_offer(), "nothing of ours is outstanding any more");
@@ -270,7 +273,10 @@ mod tests {
         for _ in 0..UNAVAILABLE_LIMIT {
             assert!(n.take_offer().is_some());
             n.offer_sent(false);
-            assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::RetryAfterHostOffer);
+            assert_eq!(
+                n.offer_refused("UNAVAILABLE", None),
+                Refusal::RetryAfterHostOffer
+            );
             n.retry_timeout();
         }
         assert!(n.take_offer().is_some());

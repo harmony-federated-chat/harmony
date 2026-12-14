@@ -291,7 +291,11 @@ async fn a_late_refusal_of_a_rolled_back_offer_leaves_the_next_offer_alone() {
     let (s, media, io) = session();
     s.start().await;
     s.on_dispatch("rtc.offer", &host_offer(1)).await;
-    assert_eq!(io.sent("rtc.offer").len(), 2, "offer 2 after the host's offer");
+    assert_eq!(
+        io.sent("rtc.offer").len(),
+        2,
+        "offer 2 after the host's offer"
+    );
     s.on_command_error(
         "rtc.offer",
         "UNAVAILABLE",
