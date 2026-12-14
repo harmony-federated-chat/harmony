@@ -701,7 +701,11 @@ async fn self_mute_keeps_screen_audio_and_server_mute_cuts_it() {
     both_sounds(&w, &mut a, &mut b).await;
     let screen_n = heard(&a, &screen);
     both_sounds(&w, &mut a, &mut b).await;
-    assert_eq!(heard(&a, &screen), screen_n, "server mute stops the screen sound");
+    assert_eq!(
+        heard(&a, &screen),
+        screen_n,
+        "server mute stops the screen sound"
+    );
     assert_eq!(heard(&a, &mic), mic_n, "and the microphone");
 }
 
