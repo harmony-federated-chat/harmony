@@ -2031,11 +2031,8 @@ async fn a_community_listed_from_another_server_opens_there() {
     // A fresh start (a reload of the web app) knows nothing of where the community lives
     // until the list says so; opening it must then ask b.test, not the home server.
     let (fresh, _ev) = start("a.test", &alice, &urls, &directory).await;
-    // Something else (here an invite preview; in the app a DM there) connects b.test.
-    fresh
-        .preview_invite_on("b.test", &invite.code)
-        .await
-        .unwrap();
+    // Something else (in the app a DM there) connects b.test.
+    fresh.connect_host("b.test").await.unwrap();
     let listed = fresh.list_communities().await.unwrap();
     assert!(listed.iter().any(|c| c.id == view.community.id));
     let opened = fresh.get_community(&view.community.id).await.unwrap();
