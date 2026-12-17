@@ -512,6 +512,41 @@ async fn a_dm_race_converges_on_the_oldest_dm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn previewing_an_invite_of_another_server_opens_no_host() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Anonymous preview").await.unwrap();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    let preview = alice_c
+        .preview_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    assert_eq!(preview.host, "b.test");
+    // The preview was anonymous: no FSAT, no connection, no gateway to b.test.
+    assert!(
+        !alice_c.connected_hosts().contains(&"b.test".to_owned()),
+        "{:?}",
+        alice_c.connected_hosts()
+    );
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    assert!(alice_c.connected_hosts().contains(&"b.test".to_owned()));
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_actor_of_another_server_joins_and_chats() {
     let Some(Pair {
         alice: (alice_c, mut alice_ev),

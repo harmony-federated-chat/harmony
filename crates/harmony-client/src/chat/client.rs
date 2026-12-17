@@ -244,6 +244,13 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
+    /// The domains of the hosts this client has opened (the home server and every host it joined
+    /// or connected to). Previewing an invite does not open one.
+    #[must_use]
+    pub fn connected_hosts(&self) -> Vec<String> {
+        self.registry.all().iter().map(|h| h.host.clone()).collect()
+    }
+
     /// Tells the client where the server of `domain` is, for hosts that are not at
     /// `https://<domain>` (a port, or plain HTTP for local testing). Call it before the first
     /// use of that host, for example before [`ChatClient::accept_invite_on`].
@@ -1034,17 +1041,15 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(joined)
     }
 
-    /// What an invite of another host shows before joining.
+    /// What an invite of another host shows before joining. The host is not opened for it: the
+    /// preview is fetched without credentials.
     ///
     /// # Errors
     ///
     /// If the host cannot be reached, `INVITE_INVALID` or `NOT_FOUND`.
     pub async fn preview_invite_on(&self, domain: &str, code: &str) -> ChatResult<InvitePreview> {
         self.registry
-            .host(domain)
-            .await?
-            .api
-            .typed(Method::GET, &format!("/invites/{code}"), &[], None)
+            .anonymous_get(domain, &format!("/invites/{code}"))
             .await
     }
 

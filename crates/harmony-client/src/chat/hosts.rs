@@ -347,6 +347,38 @@ impl<S: ClientStorage> Registry<S> {
         Box::pin(self.open(domain))
     }
 
+    /// `GET <path>` on the chat extension of `domain` without any credentials: no FSAT, no
+    /// connection, no gateway, and a client that keeps no cookies. For the public routes only
+    /// (the invite preview, §5.7), so that looking at a link reveals nothing of this actor to
+    /// a host it has not chosen to join.
+    pub(crate) async fn anonymous_get<T: serde::de::DeserializeOwned>(
+        &self,
+        domain: &str,
+        path: &str,
+    ) -> ChatResult<T> {
+        let url = format!(
+            "{}{}{path}",
+            self.chat_url(domain).trim_end_matches('/'),
+            super::http::BASE_PATH
+        );
+        let response = self.http.get(url).send().await?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ChatError::from_response(
+                status.as_u16(),
+                retry_after,
+                &bytes,
+            ));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| ChatError::protocol(format!("{path}: {e}")))
+    }
+
     async fn open(self: &Arc<Self>, domain: &str) -> ChatResult<Arc<Inner<S>>> {
         if let Some(h) = self.connected(domain) {
             return Ok(h);
