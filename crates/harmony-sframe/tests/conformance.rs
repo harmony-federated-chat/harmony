@@ -252,21 +252,30 @@ fn c4_epoch_switch_keeps_past_epochs_10_s_and_at_most_3() {
     tx.set_keys(&update("g", 255, Some(0), ALICE_CONN));
     rx.set_keys(&update("g", 255, Some(1), BOB_CONN), 0);
     let old = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let old2 = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let old3 = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
     assert_eq!(tx.kid(), Some(kid(0, 255)));
 
     // Commit: the sender switches at once (the low byte wraps).
     tx.set_keys(&update("g", 256, Some(0), ALICE_CONN));
     assert_eq!(tx.kid(), Some(kid(0, 256)));
     let new = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let new2 = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let new3 = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
     rx.set_keys(&update("g", 256, Some(1), BOB_CONN), 1_000);
     // Both epochs decrypt for 10 s after the receiver moved on.
-    for now in [1_000, 6_000, 11_000] {
+    // A frame is accepted once, so each round has its own.
+    for (now, o, n) in [
+        (1_000, old.clone(), new.clone()),
+        (6_000, old2, new2),
+        (11_000, old3, new3),
+    ] {
         assert_eq!(
-            rx.decrypt_frame(Codec::Opus, &old, &alice_source(), now),
+            rx.decrypt_frame(Codec::Opus, &o, &alice_source(), now),
             Ok(opus())
         );
         assert_eq!(
-            rx.decrypt_frame(Codec::Opus, &new, &alice_source(), now),
+            rx.decrypt_frame(Codec::Opus, &n, &alice_source(), now),
             Ok(opus())
         );
     }
@@ -274,8 +283,9 @@ fn c4_epoch_switch_keeps_past_epochs_10_s_and_at_most_3() {
         rx.decrypt_frame(Codec::Opus, &old, &alice_source(), 11_001),
         Err(Error::UnknownEpoch)
     );
+    let fresh = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
     assert_eq!(
-        rx.decrypt_frame(Codec::Opus, &new, &alice_source(), 11_001),
+        rx.decrypt_frame(Codec::Opus, &fresh, &alice_source(), 11_001),
         Ok(opus())
     );
 
@@ -330,6 +340,138 @@ fn c4_scope_change_tries_the_new_group_first_and_the_old_one_10_s() {
         Err(Error::Auth)
     );
     assert_eq!(rx.epochs(10_101), [("new".to_owned(), 4)]);
+}
+
+#[test]
+fn c4_scope_change_with_differing_epochs_still_reports_a_future_epoch() {
+    let mut tx = Sender::new();
+    let mut rx = Receiver::new();
+    // The receiver was in the old group at epoch 6, and is now in the new group at epoch 5.
+    rx.set_keys(&update("old", 6, Some(1), BOB_CONN), 0);
+    rx.set_keys(&update("new", 5, Some(1), BOB_CONN), 100);
+    // A peer already is at epoch 6 of the new group: the low byte matches the retired old 6.
+    tx.set_keys(&update("new", 6, Some(0), ALICE_CONN));
+    let frame = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &frame, &alice_source(), 200),
+        Err(Error::FutureEpoch)
+    );
+    // After the catch-up it decrypts.
+    rx.set_keys(&update("new", 6, Some(1), BOB_CONN), 300);
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &frame, &alice_source(), 400),
+        Ok(opus())
+    );
+}
+
+fn replay_pair() -> (Sender, Receiver) {
+    let mut tx = Sender::new();
+    let mut rx = Receiver::new();
+    tx.set_keys(&update("g", 5, Some(0), ALICE_CONN));
+    rx.set_keys(&update("g", 5, Some(1), BOB_CONN), 0);
+    (tx, rx)
+}
+
+#[test]
+fn c4_replayed_frame_is_dropped_as_replay() {
+    let (mut tx, mut rx) = replay_pair();
+    let f = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &f, &alice_source(), 0),
+        Ok(opus())
+    );
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &f, &alice_source(), 1),
+        Err(Error::Replay)
+    );
+    assert_eq!(Error::Replay.code(), "replay");
+}
+
+#[test]
+fn c4_forged_frame_does_not_poison_the_replay_window() {
+    let (mut tx, mut rx) = replay_pair();
+    let f = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let mut forged = f.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &forged, &alice_source(), 0),
+        Err(Error::Auth)
+    );
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &f, &alice_source(), 1),
+        Ok(opus())
+    );
+}
+
+#[test]
+fn c4_counter_older_than_the_window_is_dropped() {
+    let (mut tx, mut rx) = replay_pair();
+    let frames: Vec<_> = (0..200)
+        .map(|_| tx.encrypt_frame(Codec::Opus, &opus()).unwrap())
+        .collect();
+    let dec =
+        |rx: &mut Receiver, i: usize| rx.decrypt_frame(Codec::Opus, &frames[i], &alice_source(), 0);
+    assert_eq!(dec(&mut rx, 199), Ok(opus()));
+    // The window is 128 counters: 199 and the 127 before it.
+    assert_eq!(dec(&mut rx, 71), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, 0), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, 72), Ok(opus()));
+    assert_eq!(dec(&mut rx, 72), Err(Error::Replay));
+}
+
+#[test]
+fn c4_reordered_frames_within_the_window_are_accepted_once() {
+    let (mut tx, mut rx) = replay_pair();
+    let frames: Vec<_> = (0..10)
+        .map(|_| tx.encrypt_frame(Codec::Opus, &opus()).unwrap())
+        .collect();
+    for i in [3, 1, 0, 9, 2, 8, 5, 4, 7, 6] {
+        assert_eq!(
+            rx.decrypt_frame(Codec::Opus, &frames[i], &alice_source(), 0),
+            Ok(opus()),
+            "frame {i}"
+        );
+    }
+    for f in &frames {
+        assert_eq!(
+            rx.decrypt_frame(Codec::Opus, f, &alice_source(), 0),
+            Err(Error::Replay)
+        );
+    }
+}
+
+#[test]
+fn c4_replay_window_is_per_sender_and_resets_with_the_epoch() {
+    let (mut tx, mut rx) = replay_pair();
+    let old = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &old, &alice_source(), 0),
+        Ok(opus())
+    );
+    // A second connection of Alice has its own counter (and key): CTR 0 again is fine.
+    let other_conn = "01JE7T0A0000000000000000EF";
+    let mut tx2 = Sender::new();
+    tx2.set_keys(&update("g", 5, Some(0), other_conn));
+    rx.set_keys(&update("g", 5, Some(1), BOB_CONN), 0);
+    let f2 = tx2.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    let src2 = TrackSource {
+        connection_id: other_conn.into(),
+        ..alice_source()
+    };
+    assert_eq!(rx.decrypt_frame(Codec::Opus, &f2, &src2, 0), Ok(opus()));
+    // New epoch: the counter starts over at 0 and is accepted.
+    tx.set_keys(&update("g", 6, Some(0), ALICE_CONN));
+    rx.set_keys(&update("g", 6, Some(1), BOB_CONN), 10);
+    let new0 = tx.encrypt_frame(Codec::Opus, &opus()).unwrap();
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &new0, &alice_source(), 20),
+        Ok(opus())
+    );
+    // The replay of the old epoch's frame is still caught while that epoch is held.
+    assert_eq!(
+        rx.decrypt_frame(Codec::Opus, &old, &alice_source(), 20),
+        Err(Error::Replay)
+    );
 }
 
 #[test]

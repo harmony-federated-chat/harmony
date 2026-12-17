@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::{
-    Codec, Error, FUTURE_BUFFER_MS, KeySalt, MAX_PAST_EPOCHS, PAST_EPOCH_MS, TAG_LEN, base_key,
-    clear_prefix_len, decode_header, decrypt, encrypt, kid, split_kid,
+    Codec, Error, FUTURE_BUFFER_MS, KeySalt, MAX_PAST_EPOCHS, PAST_EPOCH_MS, REPLAY_WINDOW,
+    TAG_LEN, base_key, clear_prefix_len, decode_header, decrypt, encrypt, kid, split_kid,
 };
 
 /// A device in the media group's ratchet tree at an epoch.
@@ -191,6 +191,48 @@ impl Sender {
     }
 }
 
+/// The CTR values received from one sender key: the highest, and a bitmap of the
+/// [`REPLAY_WINDOW`] values up to it (bit `i` = `highest - i`).
+#[derive(Default)]
+struct ReplayWindow {
+    highest: Option<u64>,
+    seen: u128,
+}
+
+impl ReplayWindow {
+    /// Whether `ctr` is new and not behind the window.
+    fn fresh(&self, ctr: u64) -> bool {
+        match self.highest {
+            None => true,
+            Some(h) if ctr > h => true,
+            Some(h) => {
+                let back = h - ctr;
+                back < REPLAY_WINDOW && self.seen & (1 << back) == 0
+            }
+        }
+    }
+
+    /// Records `ctr`, which [`Self::fresh`] accepted.
+    fn mark(&mut self, ctr: u64) {
+        match self.highest {
+            Some(h) if ctr <= h => self.seen |= 1 << (h - ctr),
+            Some(h) => {
+                let shift = ctr - h;
+                self.seen = if shift >= REPLAY_WINDOW {
+                    1
+                } else {
+                    (self.seen << shift) | 1
+                };
+                self.highest = Some(ctr);
+            }
+            None => {
+                self.seen = 1;
+                self.highest = Some(ctr);
+            }
+        }
+    }
+}
+
 /// One epoch of a group, as a receiver holds it.
 struct Held {
     group_id: String,
@@ -199,8 +241,9 @@ struct Held {
     members: Vec<MediaMember>,
     /// When the receiver moved past it; `None` for a group's current epoch.
     retired_at: Option<u64>,
-    /// Keys derived so far, by sender leaf and connection.
-    keys: HashMap<(u32, String), KeySalt>,
+    /// Keys derived so far, by sender leaf and connection, with the CTRs received under each
+    /// (so the window starts empty with every epoch).
+    keys: HashMap<(u32, String), (KeySalt, ReplayWindow)>,
 }
 
 impl Drop for Held {
@@ -305,9 +348,15 @@ impl Receiver {
         source: &TrackSource,
     ) -> Result<Vec<u8>, Error> {
         let (clear, sframe) = frame.split_at(prefix);
-        let (k, _, _) = decode_header(sframe)?;
+        let (k, ctr, _) = decode_header(sframe)?;
         let (leaf, low) = split_kid(k).ok_or(Error::Malformed)?;
         let mut err = None;
+        // Whether a held epoch of the current group has that low byte (else the frame may be
+        // from a newer epoch of it, whatever retired epochs of another group say).
+        let current_has = self
+            .held
+            .iter()
+            .any(|h| Some(&h.group_id) == self.current.as_ref() && h.epoch.to_be_bytes()[7] == low);
         // `held` is ordered: the current group first, newest epoch first.
         for h in self
             .held
@@ -322,14 +371,23 @@ impl Receiver {
                 continue;
             }
             let secret = &h.secret;
-            let ks = h
+            let (ks, window) = h
                 .keys
                 .entry((leaf, source.connection_id.clone()))
                 .or_insert_with(|| {
-                    KeySalt::derive(k, &base_key(secret, leaf, &source.connection_id))
+                    (
+                        KeySalt::derive(k, &base_key(secret, leaf, &source.connection_id)),
+                        ReplayWindow::default(),
+                    )
                 });
             match decrypt(ks, clear, sframe) {
                 Ok(plain) => {
+                    // Only an authenticated CTR is checked and recorded, so forged frames
+                    // cannot fill the window.
+                    if !window.fresh(ctr) {
+                        return Err(Error::Replay);
+                    }
+                    window.mark(ctr);
                     let mut out = Vec::with_capacity(clear.len() + plain.len());
                     out.extend_from_slice(clear);
                     out.extend(plain);
@@ -338,10 +396,10 @@ impl Receiver {
                 Err(e) => err = Some(e),
             }
         }
-        if let Some(e) = err {
+        if let (Some(e), true) = (err, current_has) {
             return Err(e);
         }
-        // No epoch with that low byte: ahead of the current one (by less than half the byte's
+        // No epoch of the current group with that low byte: ahead of the current one (by less than half the byte's
         // range) or long gone.
         let current = self
             .held
@@ -351,6 +409,8 @@ impl Receiver {
         let ahead = low.wrapping_sub(current.epoch.to_be_bytes()[7]);
         if (1..128).contains(&ahead) {
             Err(Error::FutureEpoch)
+        } else if let Some(e) = err {
+            Err(e)
         } else {
             Err(Error::UnknownEpoch)
         }

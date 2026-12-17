@@ -41,6 +41,9 @@ pub const TAG_LEN: usize = 16;
 pub const PAST_EPOCH_MS: u64 = 10_000;
 /// How many past epochs of a group a receiver keeps (chat §4.2.2 `max_past_epochs`).
 pub const MAX_PAST_EPOCHS: usize = 3;
+/// How many CTR values a receiver remembers per sender key (§6.6): a repeated CTR, or one this
+/// far behind the highest seen, is dropped.
+pub const REPLAY_WINDOW: u64 = 128;
 /// How long a receiver may hold frames of an epoch it does not have yet (§6.4).
 pub const FUTURE_BUFFER_MS: u64 = 500;
 
@@ -65,6 +68,10 @@ pub enum Error {
     /// The frame does not authenticate.
     #[error("frame does not authenticate")]
     Auth,
+    /// The frame authenticates but its CTR was received before, or is older than the replay
+    /// window (§6.6): drop it, not a verification failure.
+    #[error("replayed SFrame counter")]
+    Replay,
     /// The sender's counter is used up (never in practice; the next epoch resets it).
     #[error("SFrame counter exhausted")]
     CounterExhausted,
@@ -81,6 +88,7 @@ impl Error {
             Self::UnknownEpoch => "unknown_epoch",
             Self::SourceMismatch => "source_mismatch",
             Self::Auth => "auth_failed",
+            Self::Replay => "replay",
             Self::CounterExhausted => "counter_exhausted",
         }
     }

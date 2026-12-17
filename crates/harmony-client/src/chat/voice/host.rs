@@ -442,13 +442,17 @@ impl<S: ClientStorage> Inner<S> {
         let Some(gid) = self.media_group(&session.channel_id) else {
             return;
         };
-        let (secret, members) = {
-            let engine = self.engine.lock().await;
-            let Ok(secret) = engine.media_secret(&gid, &session.channel_id) else {
-                return;
-            };
-            (secret, engine.group_members(&gid).unwrap_or_default())
+        // The media group is checked again under the engine lock, and the keys are handed over
+        // before releasing it: a push of a group the channel no longer names (a scope change
+        // raced it) must not switch the media back, and pushes are serialised by the lock.
+        let engine = self.engine.lock().await;
+        if self.media_group(&session.channel_id).as_ref() != Some(&gid) {
+            return;
+        }
+        let Ok(secret) = engine.media_secret(&gid, &session.channel_id) else {
+            return;
         };
+        let members = engine.group_members(&gid).unwrap_or_default();
         session.set_media_keys(KeyUpdate {
             channel_id: session.channel_id.clone(),
             connection_id: session.connection_id.clone(),
