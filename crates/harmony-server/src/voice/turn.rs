@@ -66,7 +66,9 @@ impl TurnConfig {
     #[must_use]
     pub fn issue(&self, now_ms: i64) -> (Vec<Value>, i64) {
         let ttl_ms = i64::try_from(self.ttl.min(MAX_TTL).as_millis()).unwrap_or(i64::MAX);
-        let expires_ms = now_ms.saturating_add(ttl_ms);
+        // Whole seconds, rounded down: coturn takes the username's seconds as the expiry, so
+        // the client is never told a later time than coturn accepts.
+        let expires_ms = now_ms.saturating_add(ttl_ms) / 1000 * 1000;
         let id: [u8; 8] = rand::random();
         let id = id.iter().fold(String::new(), |mut acc, b| {
             let _ = write!(acc, "{b:02x}");
@@ -134,6 +136,16 @@ mod tests {
             ],
             "s3cret".into(),
         )
+    }
+
+    #[test]
+    fn the_username_never_expires_after_expires_at() {
+        let (servers, expires_at) = config().issue(1_000_000_123);
+        let username = servers[0]["username"].as_str().unwrap();
+        let secs: i64 = username.split_once(':').unwrap().0.parse().unwrap();
+        // coturn rejects from second `secs` on; the client is told no later than that.
+        assert!(expires_at <= secs * 1000, "{expires_at} vs {secs}");
+        assert_eq!(expires_at % 1000, 0);
     }
 
     #[test]

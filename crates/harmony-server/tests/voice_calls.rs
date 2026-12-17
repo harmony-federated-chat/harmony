@@ -550,3 +550,24 @@ async fn ready_lists_the_live_calls_of_the_devices_dms() {
     assert_eq!(calls[0]["ringing"], json!([bob.fid]));
     assert_eq!(ready(&carol)["calls"], json!([]), "strangers see nothing");
 }
+
+#[tokio::test]
+async fn an_availability_session_cannot_start_a_ringing_call() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    w.tokens.set_profile(
+        &alice.token,
+        Some(harmony_core::gateway::ContinuityProfile::Availability),
+    );
+    // The default is to ring: refused (voice §7, §9.2).
+    let (s, b) = start(&w, &alice, &cid, json!({})).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["code"], "CONTINUITY_RESTRICTED", "{b}");
+    assert_eq!(events(&w, &bob, "call.ring").len(), 0);
+    // Without ringing it is allowed.
+    let (s, b) = start(&w, &alice, &cid, json!({ "ring": false })).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["call"]["ringing"], json!([]));
+}

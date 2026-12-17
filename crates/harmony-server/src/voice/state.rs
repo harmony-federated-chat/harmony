@@ -10,7 +10,7 @@
 //! `await`, so the SFU may call back from inside any call.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, Instant},
 };
@@ -101,6 +101,8 @@ struct Rooms {
     subs: HashMap<Device, Sub>,
     /// Moves granted (§2.5): `(fid, channel)` may join without `CONNECT` until then.
     moves: HashMap<Device, Instant>,
+    /// Devices whose session is in the baseline profile: no voice gateway service (§9.2).
+    baseline: HashSet<Device>,
     /// The live DM calls, by channel (§3).
     calls: HashMap<String, calls::Call>,
 }
@@ -319,6 +321,12 @@ impl Inner {
     pub(crate) async fn subscribed(&self, fid: &str, session: &str) {
         {
             let mut rooms = self.rooms();
+            if rooms
+                .baseline
+                .contains(&(fid.to_owned(), session.to_owned()))
+            {
+                return;
+            }
             let sub = rooms
                 .subs
                 .entry((fid.to_owned(), session.to_owned()))
@@ -391,16 +399,41 @@ impl Inner {
         }
     }
 
-    /// The session entered the restricted continuity profile: it cannot be in a room
-    /// (§9.2). Other profiles change nothing here.
+    /// The session's continuity profile changed (§9.2). Restricted and baseline sessions
+    /// cannot be in a room (ended with `permission`); baseline gets no voice service. The
+    /// availability profile marks the connection `degradedContinuity`, normal rules
+    /// `currentVerified` again.
     pub(crate) async fn continuity_changed(
         &self,
         fid: &str,
         session: &str,
         profile: Option<ContinuityProfile>,
     ) {
-        if profile == Some(ContinuityProfile::Restricted) {
-            self.end_device(fid, session, "permission").await;
+        let device = (fid.to_owned(), session.to_owned());
+        {
+            let mut rooms = self.rooms();
+            if profile == Some(ContinuityProfile::Baseline) {
+                rooms.baseline.insert(device.clone());
+                rooms.subs.remove(&device);
+            } else {
+                rooms.baseline.remove(&device);
+            }
+        }
+        match profile {
+            Some(ContinuityProfile::Restricted | ContinuityProfile::Baseline) => {
+                self.end_device(fid, session, "permission").await;
+            }
+            other => {
+                let verification = if other.is_some() {
+                    "degradedContinuity"
+                } else {
+                    "currentVerified"
+                };
+                for id in self.device_conns(fid, session) {
+                    self.change(&id, true, |c| c.state.verification = verification)
+                        .await;
+                }
+            }
         }
     }
 
@@ -526,6 +559,13 @@ impl Inner {
         Ok(())
     }
 
+    fn has_move(&self, fid: &str, channel_id: &str) -> bool {
+        self.rooms()
+            .moves
+            .get(&(fid.to_owned(), channel_id.to_owned()))
+            .is_some_and(|until| *until > Instant::now())
+    }
+
     fn take_move(&self, fid: &str, channel_id: &str) -> bool {
         self.rooms()
             .moves
@@ -598,6 +638,12 @@ impl Inner {
 
     /// `GET /ice-servers`: rate limited per session.
     pub(crate) fn ice_servers_for(&self, caller: &Caller) -> Result<Value, ChatError> {
+        if caller.continuity == Some(ContinuityProfile::Restricted) {
+            return Err(ChatError::new(
+                ChatCode::ContinuityRestricted,
+                "a restricted session cannot join, so it gets no ICE servers",
+            ));
+        }
         if self.ice_limiter.allow(&caller.session, Instant::now()) {
             Ok(self.ice_servers())
         } else {
@@ -632,10 +678,22 @@ impl Inner {
             Some(community.community.id.clone())
         };
         if let Some(community_id) = &community_id {
-            if !self.take_move(&caller.fid, channel_id) {
+            if !self.has_move(&caller.fid, channel_id) {
                 access.require(perms::CONNECT)?;
             }
             moderation::check_not_timed_out(&self.chat, community_id, &caller.fid).await?;
+        }
+        let ring = body.ring.unwrap_or(true);
+        // A session without its home server may not start a call that rings (§9.2).
+        if is_dm
+            && caller.continuity.is_some()
+            && ring
+            && !self.rooms().calls.contains_key(channel_id)
+        {
+            return Err(ChatError::new(
+                ChatCode::ContinuityRestricted,
+                "the actor's home server cannot be reached: join without ringing",
+            ));
         }
         let device = (caller.fid.clone(), caller.session.clone());
         let live = self.rooms().subs.get(&device).is_some_and(|s| s.attached);
@@ -662,6 +720,10 @@ impl Inner {
             ));
         }
         self.check_room(channel_id, &caller.fid)?;
+        // The TURN credentials of the response count against the `/ice-servers` limit (§5.3).
+        let ice = self.ice_servers_for(caller)?;
+        // Every check passed: the move grant is spent now (§2.5).
+        self.take_move(&caller.fid, channel_id);
         let (server_mute, server_deaf) = match &community_id {
             Some(id) => stored(&self.chat, id, &caller.fid).await?,
             None => (false, false),
@@ -738,13 +800,11 @@ impl Inner {
         }
         self.watch_media(&connection_id, 0);
         let call = if is_dm {
-            let ring = body.ring.unwrap_or(true);
             self.call_joined(&caller.fid, channel_id, &access.recipients, ring)
                 .await
         } else {
             Value::Null
         };
-        let ice = self.ice_servers();
         Ok(json!({
             "state": state, "participants": self.states_in(channel_id),
             "ice_servers": ice["ice_servers"], "expires_at": ice["expires_at"], "call": call,
@@ -984,8 +1044,25 @@ impl Inner {
     ) -> Result<Value, ChatError> {
         let community = access::community_access(&self.chat, &caller.fid, community_id).await?;
         let pool = self.chat.pool();
-        // The permission must hold in some voice channel of the community.
-        let mut bits = community.base;
+        // A connected target is moderated in its current channel, like the channel route
+        // (§2.5); otherwise the permission must hold in some voice channel of the community.
+        let current: HashSet<String> = self
+            .rooms()
+            .conns
+            .values()
+            .filter(|c| c.state.fid == fid && c.state.community_id.as_deref() == Some(community_id))
+            .map(|c| c.state.channel_id.clone())
+            .collect();
+        for cid in &current {
+            let access = access::channel_access(&self.chat, &caller.fid, cid).await?;
+            if body.server_mute.is_some() {
+                access.require(perms::MUTE_MEMBERS)?;
+            }
+            if body.server_deaf.is_some() {
+                access.require(perms::DEAFEN_MEMBERS)?;
+            }
+        }
+        let mut bits = 0;
         for channel in access::channels(pool, community_id).await? {
             if channel.kind == "voice" {
                 let overwrites = access::effective_overwrites(pool, &channel).await?;
@@ -1001,7 +1078,7 @@ impl Inner {
             (body.server_mute.is_some(), perms::MUTE_MEMBERS),
             (body.server_deaf.is_some(), perms::DEAFEN_MEMBERS),
         ] {
-            if wanted && !perms::is_all(bits) && bits & bit == 0 {
+            if wanted && current.is_empty() && !perms::is_all(bits) && bits & bit == 0 {
                 return Err(ChatError::missing_permission(perms::name(bit)));
             }
         }

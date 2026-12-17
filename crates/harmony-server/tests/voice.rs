@@ -1244,3 +1244,149 @@ fn chrono_free_now_secs() -> i64 {
     )
     .unwrap()
 }
+
+#[tokio::test]
+async fn member_flags_need_the_permission_in_the_targets_current_channel() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let (moderator, role) = moderator(&w, &owner, &room, perms::MUTE_MEMBERS).await;
+    // In "staff" the moderator's role loses MUTE_MEMBERS.
+    let staff = voice_channel(
+        &w,
+        &owner,
+        &room.id,
+        json!([{ "type": "role", "id": role, "allow": "0", "deny": perms::MUTE_MEMBERS.to_string() }]),
+    )
+    .await;
+    let path = format!("/communities/{}/members/{}/voice", room.id, target.fid);
+    enter(&w, &target, &staff).await;
+    let (status, body) = w
+        .voice_call(
+            &moderator,
+            "PATCH",
+            &path,
+            Some(json!({ "server_mute": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(code(&body), "MISSING_PERMISSION");
+    // Not connected: some voice channel where it holds is enough.
+    w.voice
+        .as_ref()
+        .unwrap()
+        .unsubscribe(&target.fid, &target.session)
+        .await;
+    let (status, body) = w
+        .voice_call(
+            &moderator,
+            "PATCH",
+            &path,
+            Some(json!({ "server_mute": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_baseline_session_ends_with_permission_and_gets_no_voice_service() {
+    let w = world!();
+    let owner = w.user();
+    let (watcher, goes) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&watcher, &goes]).await;
+    enter(&w, &goes, &room.lounge).await;
+    subscribe(&w, &watcher).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(&goes.fid, &goes.session, Some(ContinuityProfile::Baseline))
+        .await;
+    let found = events(&w, &goes, "voice.disconnect");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["reason"], "permission");
+    assert!(participants(&w, &owner, &room.lounge).await.is_empty());
+    // The baseline session cannot (re)subscribe: no voice.ready, no join.
+    let before = events(&w, &goes, "voice.ready").len();
+    subscribe(&w, &goes).await;
+    assert_eq!(events(&w, &goes, "voice.ready").len(), before);
+    let (status, body) = join(&w, &goes, &room.lounge, json!({})).await;
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{status} {body}");
+}
+
+#[tokio::test]
+async fn the_availability_profile_updates_verification_of_a_live_connection() {
+    let w = world!();
+    let owner = w.user();
+    let (watcher, u) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&watcher, &u]).await;
+    enter(&w, &u, &room.lounge).await;
+    subscribe(&w, &watcher).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(&u.fid, &u.session, Some(ContinuityProfile::Availability))
+        .await;
+    let upd = events(&w, &watcher, "voice_state.update");
+    assert_eq!(upd.last().unwrap()["verification"], "degradedContinuity");
+    voice.continuity_changed(&u.fid, &u.session, None).await;
+    let upd = events(&w, &watcher, "voice_state.update");
+    assert_eq!(upd.last().unwrap()["verification"], "currentVerified");
+    assert_eq!(upd.len(), 2);
+}
+
+#[tokio::test]
+async fn a_move_grant_survives_a_join_that_fails_a_later_check() {
+    let w = world!();
+    let owner = w.user();
+    let target = w.user();
+    let room = setup(&w, &owner, &[&target]).await;
+    let other = voice_channel(&w, &owner, &room.id, json!([])).await;
+    let (moderator, _) = moderator(&w, &owner, &room, perms::MOVE_MEMBERS).await;
+    enter(&w, &target, &room.lounge).await;
+    let (status, body) = moderate(
+        &w,
+        &moderator,
+        &room.lounge,
+        &target,
+        json!({ "channel_id": other }),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    // Without CONNECT for everyone the target only gets in through the grant.
+    set_everyone(&w, &owner, &room.id, perms::DEFAULT_EVERYONE).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.unsubscribe(&target.fid, &target.session).await;
+    let (_, body) = join(&w, &target, &other, json!({})).await;
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{body}");
+    subscribe(&w, &target).await;
+    let (status, body) = join(&w, &target, &other, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_join_counts_against_the_ice_limit() {
+    let Some(w) = World::voice_timed(turn_world_settings(2)).await else {
+        return;
+    };
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    subscribe(&w, &owner).await;
+    let (status, _) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = join(&w, &owner, &room.lounge, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = join(&w, &owner, &room.lounge, json!({})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(code(&body), "RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn a_restricted_session_gets_no_ice_servers() {
+    let Some(w) = World::voice_timed(turn_world_settings(10)).await else {
+        return;
+    };
+    let owner = w.user();
+    w.tokens
+        .set_profile(&owner.token, Some(ContinuityProfile::Restricted));
+    let (status, body) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
+    assert_eq!(code(&body), "CONTINUITY_RESTRICTED", "{status} {body}");
+}

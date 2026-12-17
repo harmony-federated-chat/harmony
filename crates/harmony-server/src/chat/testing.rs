@@ -8,12 +8,17 @@ use std::{collections::HashMap, sync::Mutex};
 
 use harmony_core::{fid::Fid, session_id::SessionId};
 
-use crate::gateway::{AuthError, BoxFuture, SessionAuthenticator, SessionKey};
+use harmony_core::gateway::ContinuityProfile;
+
+use crate::gateway::{
+    AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey,
+};
 
 /// Maps bearer tokens to devices.
 #[derive(Debug, Default)]
 pub struct StaticTokens {
     tokens: Mutex<HashMap<String, SessionKey>>,
+    profiles: Mutex<HashMap<String, ContinuityProfile>>,
 }
 
 impl StaticTokens {
@@ -31,6 +36,18 @@ impl StaticTokens {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(token.to_owned(), key);
+    }
+
+    /// Puts the session of `token` under a continuity profile (`None`: normal rules).
+    pub fn set_profile(&self, token: &str, profile: Option<ContinuityProfile>) {
+        let mut profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match profile {
+            Some(p) => profiles.insert(token.to_owned(), p),
+            None => profiles.remove(token),
+        };
     }
 
     /// Forgets a token.
@@ -51,6 +68,25 @@ impl SessionAuthenticator for StaticTokens {
             .get(token)
             .cloned();
         Box::pin(async move { found.ok_or(AuthError::Invalid) })
+    }
+
+    fn authenticate_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedSession, AuthError>> {
+        let continuity = self
+            .profiles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(token)
+            .copied();
+        let found = self.authenticate(token);
+        Box::pin(async move {
+            Ok(AuthenticatedSession {
+                key: found.await?,
+                continuity,
+            })
+        })
     }
 }
 
