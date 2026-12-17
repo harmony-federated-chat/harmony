@@ -597,7 +597,11 @@ impl Engine {
         // have applied it, so a new one would not fit its m-lines (§4.2 rule 4).
         let answer = SdpAnswer::from_sdp_string(sdp)
             .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
-        let offered = peer.offer.as_ref().map(|o| mids(&o.sdp)).unwrap_or_default();
+        let offered = peer
+            .offer
+            .as_ref()
+            .map(|o| mids(&o.sdp))
+            .unwrap_or_default();
         if mids(sdp) != offered {
             return Err(SfuError::Invalid(
                 "the answer's m-lines do not match the offer".into(),
