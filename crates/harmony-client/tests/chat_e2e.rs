@@ -3122,10 +3122,17 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
     rx.set_keys(&kb, 0);
     let frame = vec![0xfc, 1, 2, 3, 4, 5];
     let old = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
+    let old_late = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
     assert_eq!(
         rx.receiver
             .decrypt_frame(Codec::Opus, &old, &alice_source, 0),
         Ok(frame.clone())
+    );
+    // The same frame again is a replay.
+    assert_eq!(
+        rx.receiver
+            .decrypt_frame(Codec::Opus, &old, &alice_source, 0),
+        Err(harmony_sframe::Error::Replay)
     );
 
     // Carol joins the community: a commit to the scope group, new keys for both.
@@ -3139,7 +3146,7 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
     tx.set_keys(&ka2, 1_000);
     rx.set_keys(&kb2, 1_000);
     let new = tx.sender.encrypt_frame(Codec::Opus, &frame).unwrap();
-    for f in [&old, &new] {
+    for f in [&old_late, &new] {
         assert_eq!(
             rx.receiver
                 .decrypt_frame(Codec::Opus, f, &alice_source, 2_000),
