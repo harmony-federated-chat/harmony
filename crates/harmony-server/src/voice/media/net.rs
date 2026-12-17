@@ -57,7 +57,7 @@ impl TcpSlots {
     fn acquire(&self, ip: IpAddr) -> Option<TcpSlot> {
         let ip = match ip {
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
-            v4 => v4,
+            v4 @ IpAddr::V4(_) => v4,
         };
         let mut map = self.map();
         if map.values().sum::<usize>() >= MAX_TCP
