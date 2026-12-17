@@ -18,6 +18,7 @@ use super::media::{LocalOffer, MediaState, PeerMedia, SessionIo};
 use super::model::{IceServer, LayerChoice, TrackInfo};
 use super::negotiate::{Negotiator, Refusal};
 use super::{VoiceEvent, sdp};
+use crate::gateway::transport::BoxFuture;
 
 /// How long to wait for the host's own offer after it refused ours as busy, before offering
 /// again anyway.
@@ -25,6 +26,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(2);
 /// How long a `disconnected` path may recover by itself before ICE is restarted (§4.7: the host
 /// waits 30 s, browsers often recover a brief loss on their own).
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
+/// An offer the host does not answer within this is given up and made again (V1r4).
+const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One voice connection's negotiation with the host's SFU.
 pub(crate) struct VoiceSession {
@@ -41,6 +44,7 @@ pub(crate) struct VoiceSession {
     keys: StdMutex<Option<(String, u64)>>,
     retry_after: Duration,
     disconnect_grace: Duration,
+    offer_timeout: Duration,
 }
 
 impl VoiceSession {
@@ -64,6 +68,7 @@ impl VoiceSession {
             keys: StdMutex::default(),
             retry_after: RETRY_AFTER,
             disconnect_grace: DISCONNECT_GRACE,
+            offer_timeout: OFFER_TIMEOUT,
         })
     }
 
@@ -91,6 +96,13 @@ impl VoiceSession {
         let mut this = Arc::try_unwrap(self).unwrap_or_else(|_| unreachable!());
         this.retry_after = d;
         this.disconnect_grace = d;
+        Arc::new(this)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_offer_timeout(self: Arc<Self>, d: Duration) -> Arc<Self> {
+        let mut this = Arc::try_unwrap(self).unwrap_or_else(|_| unreachable!());
+        this.offer_timeout = d;
         Arc::new(this)
     }
 
@@ -148,11 +160,44 @@ impl VoiceSession {
     /// The gateway resumed: `rtc.*` may have been dropped from the replay (§8.4), so restart ICE
     /// unless the media still flows.
     pub(crate) async fn resumed(self: &Arc<Self>) {
-        if !matches!(
+        // Our outstanding offer, or the answer to it, may have been dropped with the old
+        // gateway connection: give it up and offer again (V1r4).
+        self.give_up_outstanding(None).await;
+        if matches!(
             self.media.state(),
             MediaState::Connected | MediaState::New | MediaState::Connecting
         ) {
+            self.pump().await;
+        } else {
             self.restart_ice().await;
+        }
+    }
+
+    /// Gives up offer `seq` if the host has not answered it after the timeout. Boxed: `pump`
+    /// starts it and it calls `pump`.
+    fn expire_offer(self: Arc<Self>, seq: u64) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            crate::rt::sleep(self.offer_timeout).await;
+            if !self.closed() {
+                self.give_up_outstanding(Some(seq)).await;
+            }
+        })
+    }
+
+    /// Rolls back our outstanding offer (`seq`: only that one) so it is made again.
+    async fn give_up_outstanding(self: &Arc<Self>, seq: Option<u64>) {
+        {
+            let _op = self.op.lock().await;
+            let dropped = match seq {
+                Some(seq) => self.neg().offer_timed_out(seq),
+                None => self.neg().drop_outstanding(),
+            };
+            if dropped && let Err(err) = self.media.rollback().await {
+                self.media_error("rtc.offer", &err.to_string());
+            }
+        }
+        if seq.is_some() {
+            self.pump().await;
         }
     }
 
@@ -175,6 +220,8 @@ impl VoiceSession {
                     "rtc.offer",
                     json!({ "connection_id": self.connection_id, "sdp": sdp, "seq": seq }),
                 );
+                // Nothing stays outstanding forever: no answer in time, offer again.
+                crate::rt::spawn(Arc::clone(self).expire_offer(seq));
             }
             Err(err) => {
                 self.neg().offer_failed(restart);
@@ -274,7 +321,17 @@ impl VoiceSession {
         code: &str,
         details: &Value,
     ) {
-        if self.closed() || command != "rtc.offer" {
+        if self.closed() {
+            return;
+        }
+        if command != "rtc.offer" {
+            // A refused answer, candidate or layer choice: the app hears of it, like of any
+            // other voice error.
+            self.io.emit(VoiceEvent::SignalError {
+                command: command.to_owned(),
+                code: code.to_owned(),
+                reason: details["reason"].as_str().unwrap_or_default().to_owned(),
+            });
             return;
         }
         let refusal = {
@@ -297,9 +354,10 @@ impl VoiceSession {
             Refusal::RetryAfterHostOffer => {
                 // The host's offer normally follows at once; if it does not, offer anyway.
                 let this = Arc::clone(self);
+                let token = this.neg().wait_token();
                 crate::rt::spawn(async move {
                     crate::rt::sleep(this.retry_after).await;
-                    this.neg().retry_timeout();
+                    this.neg().retry_timeout(token);
                     this.pump().await;
                 });
             }

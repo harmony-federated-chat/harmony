@@ -40,6 +40,9 @@ pub(crate) struct Negotiator {
     /// The host refused our offer as busy: wait for its offer before offering again.
     wait_for_host: bool,
     unavailable_streak: u32,
+    /// Counts the waits for the host's offer, so the timer of an earlier one does not end a
+    /// later one.
+    wait_gen: u64,
 }
 
 impl Negotiator {
@@ -50,6 +53,7 @@ impl Negotiator {
             want: Want::Nothing,
             wait_for_host: false,
             unavailable_streak: 0,
+            wait_gen: 0,
         }
     }
 
@@ -135,16 +139,47 @@ impl Negotiator {
             self.unavailable_streak += 1;
             self.offer_failed(restart);
             self.wait_for_host = true;
+            self.wait_gen += 1;
             Refusal::RetryAfterHostOffer
         } else {
+            if code == "UNAVAILABLE" {
+                // Giving up must not lose the change: it is offered at the next chance.
+                self.offer_failed(restart);
+            }
             self.unavailable_streak = 0;
             Refusal::GiveUp
         }
     }
 
     /// The host's offer did not come after an `UNAVAILABLE`: offer again anyway.
-    pub(crate) fn retry_timeout(&mut self) {
-        self.wait_for_host = false;
+    pub(crate) fn retry_timeout(&mut self, token: u64) {
+        if token == self.wait_gen {
+            self.wait_for_host = false;
+        }
+    }
+
+    /// Identifies the current wait for the host's offer, for [`Negotiator::retry_timeout`].
+    pub(crate) const fn wait_token(&self) -> u64 {
+        self.wait_gen
+    }
+
+    /// Our outstanding offer is given up (gateway resume or reconnect: the offer or its answer
+    /// may have been lost): it is made again. `false` if none was outstanding.
+    pub(crate) fn drop_outstanding(&mut self) -> bool {
+        match self.outstanding.take() {
+            Some((_, restart)) => {
+                self.offer_failed(restart);
+                self.wait_for_host = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Our offer `seq` was not answered in time: like [`Negotiator::drop_outstanding`], but
+    /// only if `seq` is still the outstanding one.
+    pub(crate) fn offer_timed_out(&mut self, seq: u64) -> bool {
+        self.outstanding.is_some_and(|(s, _)| s == seq) && self.drop_outstanding()
     }
 
     #[cfg(test)]
@@ -277,7 +312,7 @@ mod tests {
                 n.offer_refused("UNAVAILABLE", None),
                 Refusal::RetryAfterHostOffer
             );
-            n.retry_timeout();
+            n.retry_timeout(n.wait_token());
         }
         assert!(n.take_offer().is_some());
         n.offer_sent(false);
@@ -292,5 +327,70 @@ mod tests {
         n.offer_sent(false);
         assert!(!n.host_answer(7));
         assert!(n.has_outstanding());
+    }
+
+    #[test]
+    fn a_dropped_outstanding_offer_is_due_again_as_what_it_was() {
+        let mut n = Negotiator::new();
+        n.want_restart();
+        n.take_offer();
+        n.offer_sent(true);
+        assert!(n.drop_outstanding());
+        assert!(!n.has_outstanding());
+        assert!(!n.host_answer(1), "its answer, if it still comes, is stale");
+        assert_eq!(n.take_offer(), Some(true));
+        assert!(!n.drop_outstanding(), "nothing outstanding");
+    }
+
+    #[test]
+    fn a_timeout_drops_only_the_offer_it_was_started_for() {
+        let mut n = Negotiator::new();
+        n.want_offer();
+        n.take_offer();
+        n.offer_sent(false);
+        assert!(n.host_answer(1));
+        n.want_offer();
+        n.take_offer();
+        n.offer_sent(false);
+        assert!(!n.offer_timed_out(1), "offer 1 was answered long ago");
+        assert!(n.has_outstanding());
+        assert!(n.offer_timed_out(2));
+        assert_eq!(n.take_offer(), Some(false));
+    }
+
+    #[test]
+    fn a_stale_retry_timer_does_not_end_a_later_wait() {
+        let mut n = Negotiator::new();
+        n.want_offer();
+        n.take_offer();
+        n.offer_sent(false);
+        n.offer_refused("UNAVAILABLE", None);
+        let first = n.wait_token();
+        // The host offer arrives and is answered, our offer is made and refused again.
+        n.host_offer_done();
+        n.take_offer();
+        n.offer_sent(false);
+        n.offer_refused("UNAVAILABLE", None);
+        assert!(n.waiting_for_host());
+        n.retry_timeout(first);
+        assert!(n.waiting_for_host(), "the first timer is stale");
+        n.retry_timeout(n.wait_token());
+        assert!(!n.waiting_for_host());
+    }
+
+    #[test]
+    fn giving_up_on_unavailable_keeps_the_pending_change() {
+        let mut n = Negotiator::new();
+        n.want_restart();
+        for _ in 0..UNAVAILABLE_LIMIT {
+            n.take_offer();
+            n.offer_sent(true);
+            n.offer_refused("UNAVAILABLE", None);
+            n.retry_timeout(n.wait_token());
+        }
+        n.take_offer();
+        n.offer_sent(true);
+        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::GiveUp);
+        assert_eq!(n.take_offer(), Some(true), "offered at the next chance");
     }
 }

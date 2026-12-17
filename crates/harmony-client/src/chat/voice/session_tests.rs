@@ -504,3 +504,106 @@ async fn a_disconnect_that_lasts_restarts_ice_after_the_grace() {
     assert_eq!(io.sent("rtc.offer").len(), 2);
     assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
 }
+
+/// V1r4 (v1e 1): an offer whose answer was lost with the gateway connection is made again
+/// after a resume, also when the media still flows.
+#[tokio::test]
+async fn a_resume_with_an_offer_outstanding_makes_it_again() {
+    let (s, media, io) = session();
+    s.start().await;
+    media.set_state(MediaState::Connected);
+    s.resumed().await;
+    assert_eq!(io.sent("rtc.offer").len(), 2, "offered again");
+    assert_eq!(media.log().iter().filter(|l| *l == "rollback").count(), 1);
+    // The answer of the lost offer, should it still arrive, is not applied.
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "old", "seq": 1}),
+    )
+    .await;
+    assert!(!media.log().iter().any(|l| l == "accept_answer old"));
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "new", "seq": 2}),
+    )
+    .await;
+    assert_eq!(media.log().last().unwrap(), "accept_answer new");
+}
+
+/// V1r4 (v1e 1): an offer nobody answers is given up after the timeout and made again.
+#[tokio::test]
+async fn an_unanswered_offer_is_made_again_after_the_timeout() {
+    let (s, media, io) = session();
+    let s = s.with_offer_timeout(Duration::from_millis(60));
+    s.start().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(io.sent("rtc.offer").len() >= 2, "{:?}", media.log());
+    assert!(media.log().iter().any(|l| l == "rollback"));
+}
+
+#[tokio::test]
+async fn an_answered_offer_is_not_made_again_by_its_timer() {
+    let (s, media, io) = session();
+    let s = s.with_offer_timeout(Duration::from_millis(60));
+    s.start().await;
+    s.on_dispatch(
+        "rtc.answer",
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 1);
+    assert!(!media.log().iter().any(|l| l == "rollback"));
+}
+
+/// V1r4 (v1e 2): the host's refusals of our answer, candidates and layer choices reach the app.
+#[tokio::test]
+async fn refusals_of_answers_candidates_and_subscriptions_are_reported() {
+    let (s, _media, io) = session();
+    for command in ["rtc.answer", "rtc.candidate", "rtc.subscribe"] {
+        s.on_command_error(command, "VALIDATION_FAILED", &json!({ "reason": "bad" }))
+            .await;
+    }
+    let errors: Vec<_> = io
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            VoiceEvent::SignalError {
+                command,
+                code,
+                reason,
+            } => Some((command, code, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        ["rtc.answer", "rtc.candidate", "rtc.subscribe"].map(|c| (
+            c.to_owned(),
+            "VALIDATION_FAILED".to_owned(),
+            "bad".to_owned()
+        ))
+    );
+}
+
+/// V1r4 (v1e 3): the timer of an earlier refusal does not end the wait after a later one.
+#[tokio::test]
+async fn the_timer_of_an_earlier_refusal_does_not_end_a_later_wait() {
+    let (s, _media, io) = session();
+    s.start().await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({}))
+        .await;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 2);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    s.on_command_error("rtc.offer", "UNAVAILABLE", &json!({ "seq": 2 }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        io.sent("rtc.offer").len(),
+        2,
+        "the first timer ended the second wait"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 3, "the second timer offers");
+}
