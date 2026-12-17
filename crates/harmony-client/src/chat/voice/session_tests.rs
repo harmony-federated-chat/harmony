@@ -505,40 +505,86 @@ async fn a_disconnect_that_lasts_restarts_ice_after_the_grace() {
     assert_eq!(media.log().last().unwrap(), "create_offer restart=true");
 }
 
-/// V1r4 (v1e 1): an offer whose answer was lost with the gateway connection is made again
-/// after a resume, also when the media still flows.
+/// V1r4 round 2 (v1e 1): an offer whose answer may have been lost with the gateway connection
+/// is sent again unchanged after a resume, not rolled back: the host may have applied it.
 #[tokio::test]
-async fn a_resume_with_an_offer_outstanding_makes_it_again() {
+async fn a_resume_sends_the_outstanding_offer_again_unchanged() {
     let (s, media, io) = session();
     s.start().await;
     media.set_state(MediaState::Connected);
     s.resumed().await;
-    assert_eq!(io.sent("rtc.offer").len(), 2, "offered again");
-    assert_eq!(media.log().iter().filter(|l| *l == "rollback").count(), 1);
-    // The answer of the lost offer, should it still arrive, is not applied.
+    let offers = io.sent("rtc.offer");
+    assert_eq!(offers.len(), 2, "sent again");
+    assert_eq!(offers[0], offers[1], "unchanged");
+    assert_eq!(media.log(), ["create_offer restart=false"], "no rollback");
     s.on_dispatch(
         "rtc.answer",
-        &json!({"connection_id": "conn1", "sdp": "old", "seq": 1}),
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
     )
     .await;
-    assert!(!media.log().iter().any(|l| l == "accept_answer old"));
+    // The answer to the copy, a duplicate, is ignored silently.
     s.on_dispatch(
         "rtc.answer",
-        &json!({"connection_id": "conn1", "sdp": "new", "seq": 2}),
+        &json!({"connection_id": "conn1", "sdp": "a", "seq": 1}),
     )
     .await;
-    assert_eq!(media.log().last().unwrap(), "accept_answer new");
+    assert_eq!(
+        media.log(),
+        ["create_offer restart=false", "accept_answer a"]
+    );
+    assert!(io.events().is_empty(), "{:?}", io.events());
 }
 
-/// V1r4 (v1e 1): an offer nobody answers is given up after the timeout and made again.
+/// V1r4 round 2 (v1e 1): an offer nobody answers is sent again unchanged after every timeout.
 #[tokio::test]
-async fn an_unanswered_offer_is_made_again_after_the_timeout() {
+async fn an_unanswered_offer_is_sent_again_unchanged_after_the_timeout() {
     let (s, media, io) = session();
     let s = s.with_offer_timeout(Duration::from_millis(60));
     s.start().await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(io.sent("rtc.offer").len() >= 2, "{:?}", media.log());
-    assert!(media.log().iter().any(|l| l == "rollback"));
+    let offers = io.sent("rtc.offer");
+    assert!(offers.len() >= 3, "{offers:?}");
+    assert!(offers.iter().all(|o| *o == offers[0]), "{offers:?}");
+    assert_eq!(media.log(), ["create_offer restart=false"]);
+}
+
+/// V1r4 round 2: a host offer answered already, sent again (our answer was lost), gets the
+/// same answer again; it is not applied twice.
+#[tokio::test]
+async fn a_host_offer_answered_already_gets_the_same_answer_again() {
+    let (s, media, io) = session();
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    let answers = io.sent("rtc.answer");
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("accept_offer"))
+            .count(),
+        1
+    );
+}
+
+/// V1r4 round 2: after the host refused our answer, its offer sent again is answered anew.
+#[tokio::test]
+async fn a_host_offer_whose_answer_was_refused_is_answered_anew() {
+    let (s, media, io) = session();
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    s.on_command_error("rtc.answer", "VALIDATION_FAILED", &json!({}))
+        .await;
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    assert_eq!(io.sent("rtc.answer").len(), 2);
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("accept_offer"))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

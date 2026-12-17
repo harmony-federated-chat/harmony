@@ -163,23 +163,9 @@ impl Negotiator {
         self.wait_gen
     }
 
-    /// Our outstanding offer is given up (gateway resume or reconnect: the offer or its answer
-    /// may have been lost): it is made again. `false` if none was outstanding.
-    pub(crate) fn drop_outstanding(&mut self) -> bool {
-        match self.outstanding.take() {
-            Some((_, restart)) => {
-                self.offer_failed(restart);
-                self.wait_for_host = false;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Our offer `seq` was not answered in time: like [`Negotiator::drop_outstanding`], but
-    /// only if `seq` is still the outstanding one.
-    pub(crate) fn offer_timed_out(&mut self, seq: u64) -> bool {
-        self.outstanding.is_some_and(|(s, _)| s == seq) && self.drop_outstanding()
+    /// The `seq` of our offer the host has not answered yet.
+    pub(crate) fn outstanding(&self) -> Option<u64> {
+        self.outstanding.map(|(seq, _)| seq)
     }
 
     #[cfg(test)]
@@ -327,35 +313,6 @@ mod tests {
         n.offer_sent(false);
         assert!(!n.host_answer(7));
         assert!(n.has_outstanding());
-    }
-
-    #[test]
-    fn a_dropped_outstanding_offer_is_due_again_as_what_it_was() {
-        let mut n = Negotiator::new();
-        n.want_restart();
-        n.take_offer();
-        n.offer_sent(true);
-        assert!(n.drop_outstanding());
-        assert!(!n.has_outstanding());
-        assert!(!n.host_answer(1), "its answer, if it still comes, is stale");
-        assert_eq!(n.take_offer(), Some(true));
-        assert!(!n.drop_outstanding(), "nothing outstanding");
-    }
-
-    #[test]
-    fn a_timeout_drops_only_the_offer_it_was_started_for() {
-        let mut n = Negotiator::new();
-        n.want_offer();
-        n.take_offer();
-        n.offer_sent(false);
-        assert!(n.host_answer(1));
-        n.want_offer();
-        n.take_offer();
-        n.offer_sent(false);
-        assert!(!n.offer_timed_out(1), "offer 1 was answered long ago");
-        assert!(n.has_outstanding());
-        assert!(n.offer_timed_out(2));
-        assert_eq!(n.take_offer(), Some(false));
     }
 
     #[test]

@@ -304,7 +304,7 @@ impl<S: ClientStorage> Inner<S> {
         let Some(a) = active.as_ref() else { return };
         if own.is_some_and(|o| o.connection_id == a.session.connection_id) {
             // Kept across a reconnect that could not resume: what was in flight on the old
-            // gateway connection is gone, so an outstanding offer is made again (V1r4).
+            // gateway connection is gone, so an outstanding offer is sent again (V1r4).
             let session = Arc::clone(&a.session);
             drop(active);
             crate::rt::spawn(async move { session.resumed().await });

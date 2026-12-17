@@ -18,7 +18,6 @@ use super::media::{LocalOffer, MediaState, PeerMedia, SessionIo};
 use super::model::{IceServer, LayerChoice, TrackInfo};
 use super::negotiate::{Negotiator, Refusal};
 use super::{VoiceEvent, sdp};
-use crate::gateway::transport::BoxFuture;
 
 /// How long to wait for the host's own offer after it refused ours as busy, before offering
 /// again anyway.
@@ -26,8 +25,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(2);
 /// How long a `disconnected` path may recover by itself before ICE is restarted (§4.7: the host
 /// waits 30 s, browsers often recover a brief loss on their own).
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
-/// An offer the host does not answer within this is given up and made again (V1r4).
+/// An offer the host does not answer within this is sent again, unchanged (§4.2 rule 4).
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// One voice connection's negotiation with the host's SFU.
 pub(crate) struct VoiceSession {
@@ -45,6 +48,12 @@ pub(crate) struct VoiceSession {
     retry_after: Duration,
     disconnect_grace: Duration,
     offer_timeout: Duration,
+    /// Our last offer sent, `seq` and the `rtc.offer` data: sent again unchanged while it is
+    /// outstanding (§4.2 rule 4).
+    sent_offer: StdMutex<Option<(u64, Value)>>,
+    /// The last host offer answered, `seq` and the `rtc.answer` data: a host that sends it again
+    /// (our answer was lost) gets the same answer again.
+    sent_answer: StdMutex<Option<(u64, Value)>>,
 }
 
 impl VoiceSession {
@@ -69,6 +78,8 @@ impl VoiceSession {
             retry_after: RETRY_AFTER,
             disconnect_grace: DISCONNECT_GRACE,
             offer_timeout: OFFER_TIMEOUT,
+            sent_offer: StdMutex::default(),
+            sent_answer: StdMutex::default(),
         })
     }
 
@@ -161,8 +172,8 @@ impl VoiceSession {
     /// unless the media still flows.
     pub(crate) async fn resumed(self: &Arc<Self>) {
         // Our outstanding offer, or the answer to it, may have been dropped with the old
-        // gateway connection: give it up and offer again (V1r4).
-        self.give_up_outstanding(None).await;
+        // gateway connection: it is sent again unchanged, since the host may have applied it.
+        self.resend_offer(None);
         if matches!(
             self.media.state(),
             MediaState::Connected | MediaState::New | MediaState::Connecting
@@ -173,31 +184,32 @@ impl VoiceSession {
         }
     }
 
-    /// Gives up offer `seq` if the host has not answered it after the timeout. Boxed: `pump`
-    /// starts it and it calls `pump`.
-    fn expire_offer(self: Arc<Self>, seq: u64) -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            crate::rt::sleep(self.offer_timeout).await;
-            if !self.closed() {
-                self.give_up_outstanding(Some(seq)).await;
+    /// Sends our outstanding offer again, unchanged (`seq`: only if that one is outstanding).
+    /// `false` if there is none.
+    fn resend_offer(&self, seq: Option<u64>) -> bool {
+        let Some(outstanding) = self.neg().outstanding() else {
+            return false;
+        };
+        if seq.is_some_and(|seq| seq != outstanding) {
+            return false;
+        }
+        let sent = lock(&self.sent_offer).clone();
+        match sent {
+            Some((s, data)) if s == outstanding => {
+                self.io.send("rtc.offer", data);
+                true
             }
-        })
+            _ => false,
+        }
     }
 
-    /// Rolls back our outstanding offer (`seq`: only that one) so it is made again.
-    async fn give_up_outstanding(self: &Arc<Self>, seq: Option<u64>) {
-        {
-            let _op = self.op.lock().await;
-            let dropped = match seq {
-                Some(seq) => self.neg().offer_timed_out(seq),
-                None => self.neg().drop_outstanding(),
-            };
-            if dropped && let Err(err) = self.media.rollback().await {
-                self.media_error("rtc.offer", &err.to_string());
+    /// Sends offer `seq` again after every timeout, until it is answered or refused.
+    async fn resend_unanswered(self: Arc<Self>, seq: u64) {
+        loop {
+            crate::rt::sleep(self.offer_timeout).await;
+            if self.closed() || !self.resend_offer(Some(seq)) {
+                return;
             }
-        }
-        if seq.is_some() {
-            self.pump().await;
         }
     }
 
@@ -216,12 +228,11 @@ impl VoiceSession {
             Ok(LocalOffer { sdp, tracks }) => {
                 let sdp = sdp::rewrite_msid(&sdp, &self.connection_id, &tracks);
                 let seq = self.neg().offer_sent(restart);
-                self.io.send(
-                    "rtc.offer",
-                    json!({ "connection_id": self.connection_id, "sdp": sdp, "seq": seq }),
-                );
-                // Nothing stays outstanding forever: no answer in time, offer again.
-                crate::rt::spawn(Arc::clone(self).expire_offer(seq));
+                let data = json!({ "connection_id": self.connection_id, "sdp": sdp, "seq": seq });
+                *lock(&self.sent_offer) = Some((seq, data.clone()));
+                self.io.send("rtc.offer", data);
+                // Nothing stays unanswered forever: no answer in time, send it again.
+                crate::rt::spawn(Arc::clone(self).resend_unanswered(seq));
             }
             Err(err) => {
                 self.neg().offer_failed(restart);
@@ -295,6 +306,17 @@ impl VoiceSession {
         let Some(seq) = seq else { return };
         {
             let _op = self.op.lock().await;
+            // Answered already: our answer was lost, the same one is sent again. An older
+            // offer is stale.
+            let answered = lock(&self.sent_answer).clone();
+            if let Some((s, data)) = answered
+                && seq <= s
+            {
+                if seq == s {
+                    self.io.send("rtc.answer", data);
+                }
+                return;
+            }
             // Perfect negotiation, client polite (§4.2 rule 4): our own offer, if outstanding,
             // yields and is made again after the answer.
             if self.neg().host_offer()
@@ -303,10 +325,12 @@ impl VoiceSession {
                 self.media_error("rtc.offer", &err.to_string());
             }
             match self.media.accept_offer(sdp.to_owned()).await {
-                Ok(answer) => self.io.send(
-                    "rtc.answer",
-                    json!({ "connection_id": self.connection_id, "sdp": answer, "seq": seq }),
-                ),
+                Ok(answer) => {
+                    let data =
+                        json!({ "connection_id": self.connection_id, "sdp": answer, "seq": seq });
+                    *lock(&self.sent_answer) = Some((seq, data.clone()));
+                    self.io.send("rtc.answer", data);
+                }
                 Err(err) => self.media_error("rtc.offer", &err.to_string()),
             }
             self.neg().host_offer_done();
@@ -323,6 +347,10 @@ impl VoiceSession {
     ) {
         if self.closed() {
             return;
+        }
+        if command == "rtc.answer" {
+            // The host keeps its offer and sends it again: it is answered anew then.
+            *lock(&self.sent_answer) = None;
         }
         if command != "rtc.offer" {
             // A refused answer, candidate or layer choice: the app hears of it, like of any
