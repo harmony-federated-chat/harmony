@@ -6,8 +6,8 @@
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use harmony_core::gateway::{
-    ChannelAction, ClientPayload, CloseCode, DecodeError, Envelope, Hello, IdentifyAck,
-    ServerPayload, ServiceChannel, ServiceChannelAck,
+    ChannelAction, ClientPayload, CloseCode, ContinuityProfile, DecodeError, Envelope, Hello,
+    IdentifyAck, ServerPayload, ServiceChannel, ServiceChannelAck,
 };
 use tokio::time::{Instant, sleep_until};
 
@@ -198,13 +198,14 @@ impl Connection {
                         "already authenticated",
                     ));
                 }
-                let key = match self.authenticate(&identify.token).await {
-                    Ok(key) => key,
+                let (key, continuity) = match self.authenticate(&identify.token).await {
+                    Ok(found) => found,
                     Err(close) => return Some(close),
                 };
                 tracing::debug!(fid = %key.fid, session = %key.session, "gateway identify");
                 let attached = hub.attach_fresh(&key).await;
                 self.attached = Some(attached);
+                self.announce_profile(&key, continuity).await;
                 let ack = ServerPayload::IdentifyAck(IdentifyAck {
                     token: identify.token,
                 })
@@ -219,8 +220,8 @@ impl Connection {
                         "already authenticated",
                     ));
                 }
-                let key = match self.authenticate(&resume.token).await {
-                    Ok(key) => key,
+                let (key, continuity) = match self.authenticate(&resume.token).await {
+                    Ok(found) => found,
                     Err(close) => return Some(close),
                 };
                 match hub.attach_resume(&key, resume.s).await {
@@ -228,6 +229,7 @@ impl Connection {
                         tracing::debug!(fid = %key.fid, session = %key.session, after = resume.s, "gateway resume");
                         self.attached = Some(attached);
                         self.heartbeat.beat(Instant::now());
+                        self.announce_profile(&key, continuity).await;
                         if let Some(hooks) = self.state.hooks() {
                             let services = hub.subscriptions_of(&key).await;
                             hooks.resumed(&key, &services).await;
@@ -297,9 +299,22 @@ impl Connection {
         }
     }
 
-    async fn authenticate(&self, token: &str) -> Result<SessionKey, Outcome> {
-        match self.state.authenticator().authenticate(token).await {
-            Ok(key) => Ok(key),
+    /// Tells the hooks the profile a session in continuity mode authenticated under, so that
+    /// extensions know it before the session subscribes (e.g. baseline: no voice service).
+    async fn announce_profile(&self, key: &SessionKey, continuity: Option<ContinuityProfile>) {
+        if continuity.is_some()
+            && let Some(hooks) = self.state.hooks()
+        {
+            hooks.continuity_changed(key, continuity).await;
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        token: &str,
+    ) -> Result<(SessionKey, Option<ContinuityProfile>), Outcome> {
+        match self.state.authenticator().authenticate_session(token).await {
+            Ok(found) => Ok((found.key, found.continuity)),
             Err(AuthError::Invalid) => Err(Outcome::Close(
                 CloseCode::InvalidAuthentication,
                 "invalid authentication",

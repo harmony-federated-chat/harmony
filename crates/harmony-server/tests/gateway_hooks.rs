@@ -74,6 +74,14 @@ impl ServiceHooks for Recorder {
         );
         Box::pin(async move { Handled::Yes(Some(reply)) })
     }
+    fn continuity_changed<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        profile: Option<harmony_core::gateway::ContinuityProfile>,
+    ) -> BoxFuture<'a, ()> {
+        self.push(format!("continuity {} {profile:?}", key.fid));
+        Box::pin(async {})
+    }
     fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         self.push(format!("disconnected {}", key.fid));
         Box::pin(async {})
@@ -247,4 +255,50 @@ async fn hooks_of_several_extensions_all_hear_the_session() {
     drop(raw);
     eventually(&first, "disconnected a@example.org").await;
     eventually(&second, "disconnected a@example.org").await;
+}
+
+/// Authenticates every token as a baseline session.
+struct BaselineTokens(SessionKey);
+
+impl SessionAuthenticator for BaselineTokens {
+    fn authenticate<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        let key = self.0.clone();
+        Box::pin(async move { Ok(key) })
+    }
+    fn authenticate_session<'a>(
+        &'a self,
+        _token: &'a str,
+    ) -> BoxFuture<'a, Result<harmony_server::gateway::AuthenticatedSession, AuthError>> {
+        let key = self.0.clone();
+        Box::pin(async move {
+            Ok(harmony_server::gateway::AuthenticatedSession {
+                key,
+                continuity: Some(harmony_core::gateway::ContinuityProfile::Baseline),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn hooks_learn_the_profile_a_session_starts_with_before_it_subscribes() {
+    let key = SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap());
+    let state = GatewayState::new(
+        GatewayConfig::default(),
+        Arc::new(BaselineTokens(key)),
+        Arc::new(StaticServices::new(["chat"])),
+    );
+    let rec = Arc::new(Recorder::default());
+    state.set_hooks(rec.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
+    let app = gateway_router::<()>(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut raw = Raw::open(&url).await;
+    raw.send(&ClientPayload::Identify(Identify { token: "t".into() }))
+        .await;
+    raw.recv().await.unwrap();
+    eventually(&rec, "continuity a@example.org Some(Baseline)").await;
 }
