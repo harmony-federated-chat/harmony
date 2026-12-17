@@ -47,8 +47,6 @@ use crate::voice::sfu::{
 /// says the `rtc.answer` was sent ([`Command::Answered`]), so the client has it first (§4.2
 /// rule 4). This is the longest it waits, should that message never come.
 const HOLD_AFTER_CLIENT_OFFER: Duration = Duration::from_secs(2);
-/// A host offer the client does not answer within this is given up and made again (V1r4).
-const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often speaking sets are checked.
 const TICK: Duration = Duration::from_millis(50);
 /// How often forwarded layers are re-chosen.
@@ -212,8 +210,9 @@ impl Out {
 struct Outstanding {
     seq: u64,
     pending: SdpPendingOffer,
-    /// The offer's SDP, to send it again after a gateway resume.
+    /// The offer's SDP: sent again, unchanged, until it is answered (§4.2 rule 4).
     sdp: String,
+    /// When it was last sent.
     at: Instant,
 }
 
@@ -243,15 +242,9 @@ struct Peer {
 }
 
 impl Peer {
-    /// Gives up the outstanding host offer as if it had never been made: what it added is not
-    /// there, what it stopped is stopped in the next one, which is made at once.
-    fn rollback_offer(&mut self) {
-        if self.offer.take().is_some() {
-            self.reset_offered();
-        }
-    }
-
-    /// The part of [`Peer::rollback_offer`] after the offer is gone.
+    /// The outstanding host offer is gone without an answer (str0m used it up on an answer it
+    /// refused): what it added is not there, what it stopped is stopped in the next one, which
+    /// is made at once.
     fn reset_offered(&mut self) {
         self.outs.retain(|o| o.state != OutState::Offered);
         for out in &mut self.outs {
@@ -283,6 +276,8 @@ struct Engine {
     /// The host candidates every PeerConnection offers.
     candidates: Vec<Candidate>,
     initial_bitrate: u64,
+    /// [`MediaConfig::offer_timeout`].
+    offer_timeout: Duration,
     peers: HashMap<String, Peer>,
     rooms: HashMap<String, (BTreeSet<String>, SpeakingRoom)>,
     /// Remote addresses already tied to a participant.
@@ -321,6 +316,7 @@ impl Engine {
             udp,
             candidates,
             initial_bitrate: config.initial_bitrate,
+            offer_timeout: config.offer_timeout,
             peers: HashMap::new(),
             rooms: HashMap::new(),
             routes: HashMap::new(),
@@ -517,13 +513,6 @@ impl Engine {
         if peer.dead {
             return Err(SfuError::UnknownConnection);
         }
-        if peer
-            .offer
-            .as_ref()
-            .is_some_and(|o| o.at.elapsed() >= OFFER_TIMEOUT)
-        {
-            peer.rollback_offer();
-        }
         if peer.offer.is_some() {
             // The voice module ignores client offers during a host offer (§4.2 rule 4); one
             // that slips through before it saw the host offer is reported, and ignored there.
@@ -594,24 +583,39 @@ impl Engine {
 
     fn client_answer(&mut self, id: &str, sdp: &str, seq: u64) -> Result<(), SfuError> {
         let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
-        let Some(outstanding) = peer.offer.take_if(|o| o.seq == seq) else {
+        if peer.offer.as_ref().is_none_or(|o| o.seq != seq) {
+            // A duplicate (the client answered a re-sent offer twice) of an offer settled
+            // already is ignored (§4.2 rule 4).
+            if seq <= peer.seq {
+                return Ok(());
+            }
             return Err(SfuError::Invalid(format!(
                 "seq {seq} is not the outstanding host offer"
             )));
+        }
+        // A refused answer keeps the offer, sent again after the timeout: the client may
+        // have applied it, so a new one would not fit its m-lines (§4.2 rule 4).
+        let answer = SdpAnswer::from_sdp_string(sdp)
+            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
+        let offered = peer.offer.as_ref().map(|o| mids(&o.sdp)).unwrap_or_default();
+        if mids(sdp) != offered {
+            return Err(SfuError::Invalid(
+                "the answer's m-lines do not match the offer".into(),
+            ));
+        }
+        let Some(outstanding) = peer.offer.take() else {
+            return Ok(());
         };
-        // A refused answer leaves the host's offer as if never answered: its tracks are
-        // offered again (V1r4).
-        let accepted = SdpAnswer::from_sdp_string(sdp)
-            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))
-            .and_then(|answer| {
-                peer.rtc
-                    .sdp_api()
-                    .accept_answer(outstanding.pending, answer)
-                    .map_err(|e| SfuError::Invalid(format!("the answer cannot be accepted: {e}")))
-            });
-        if let Err(e) = accepted {
+        if let Err(e) = peer
+            .rtc
+            .sdp_api()
+            .accept_answer(outstanding.pending, answer)
+        {
+            // str0m used the offer up: its tracks can only be offered anew.
             peer.reset_offered();
-            return Err(e);
+            return Err(SfuError::Invalid(format!(
+                "the answer cannot be accepted: {e}"
+            )));
         }
         peer.outs.retain(|o| o.state != OutState::Stopping);
         for out in &mut peer.outs {
@@ -675,12 +679,15 @@ impl Engine {
     }
 
     fn resync(&mut self, id: &str) {
-        let Some(peer) = self.peers.get(id) else {
+        let Some(peer) = self.peers.get_mut(id) else {
             return;
         };
         let tracks = Self::mapping(peer);
         let room = peer.room.clone();
-        let offer = peer.offer.as_ref().map(|o| (o.sdp.clone(), o.seq));
+        let offer = peer.offer.as_mut().map(|o| {
+            o.at = Instant::now();
+            (o.sdp.clone(), o.seq)
+        });
         self.send(SfuEvent::Tracks {
             connection_id: id.to_owned(),
             tracks,
@@ -801,15 +808,25 @@ impl Engine {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        // A host offer nobody answers is given up; `settle` makes it again (V1r4).
-        for peer in self.peers.values_mut() {
-            if peer
+        // A host offer nobody answers is sent again, unchanged, until it is answered (§4.2
+        // rule 4).
+        let mut resend = Vec::new();
+        for (id, peer) in &mut self.peers {
+            if let Some(o) = peer
                 .offer
-                .as_ref()
-                .is_some_and(|o| o.at.elapsed() >= OFFER_TIMEOUT)
+                .as_mut()
+                .filter(|o| now.duration_since(o.at) >= self.offer_timeout)
             {
-                peer.rollback_offer();
+                o.at = now;
+                resend.push(SfuEvent::Offer {
+                    connection_id: id.clone(),
+                    sdp: o.sdp.clone(),
+                    seq: o.seq,
+                });
             }
+        }
+        for event in resend {
+            self.send(event);
         }
         let changes: Vec<(String, Vec<String>, Option<String>)> = self
             .rooms
@@ -1331,4 +1348,11 @@ impl Engine {
             seq,
         });
     }
+}
+
+/// The `a=mid` of each m-line of an SDP, in order.
+fn mids(sdp: &str) -> Vec<&str> {
+    sdp.lines()
+        .filter_map(|l| l.trim_end().strip_prefix("a=mid:"))
+        .collect()
 }

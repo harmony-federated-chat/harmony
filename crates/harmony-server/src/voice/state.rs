@@ -64,9 +64,11 @@ struct Conn {
     connected: bool,
     /// Bumped on every connected/disconnected change, so a stale timer does nothing.
     media_epoch: u64,
-    /// The `seq` of the host's outstanding offer and when it was sent (glare, §4.2 rule 4).
-    /// Client offers are ignored while it is younger than `offer_timeout`.
-    host_offer: Option<(u64, Instant)>,
+    /// The `seq` of the host's outstanding offer (glare, §4.2 rule 4).
+    host_offer: Option<u64>,
+    /// The last client offer answered, `seq` and answer: a client that sends it again (its
+    /// answer was lost) gets the same answer again (§4.2 rule 4).
+    answered: Option<(u64, String)>,
     /// When the recent signalling commands came (§4.2 rule 7).
     signals: VecDeque<Instant>,
 }
@@ -769,6 +771,7 @@ impl Inner {
             connected: false,
             media_epoch: 0,
             host_offer: None,
+            answered: None,
             signals: VecDeque::new(),
         };
         let enforcement = conn.enforcement();
@@ -1264,20 +1267,25 @@ impl Inner {
                         Err(ChatError::rate_limited(window.as_secs()))
                     } else {
                         c.signals.push_back(now);
-                        Ok((c.video, c.host_offer))
+                        Ok((c.video, c.host_offer, c.answered.clone()))
                     }
                 }
                 _ => Err(ChatError::not_found()),
             }
         };
-        let (video, host_offer) = checked?;
+        let (video, host_offer, answered) = checked?;
         match name {
             "rtc.offer" => {
                 let sdp = text(data, "sdp")?;
                 let seq = seq(data)?;
+                // An offer answered already, sent again: the answer was lost (rule 4).
+                if let Some((_, answer)) = answered.filter(|(s, _)| *s == seq) {
+                    let data = json!({ "connection_id": id, "sdp": answer, "seq": seq });
+                    self.send(fid, session, "rtc.answer", &data).await;
+                    return Ok(());
+                }
                 // The host is impolite: a client offer during its own is ignored (rule 4).
-                // One nobody answered for `offer_timeout` is given up (V1r4).
-                if host_offer.is_some_and(|(_, at)| at.elapsed() < self.settings.offer_timeout) {
+                if host_offer.is_some() {
                     return Ok(());
                 }
                 // A refusal names the offer: the client may have rolled it back and made the
@@ -1297,6 +1305,7 @@ impl Inner {
                     Err(SfuError::HostOfferOutstanding) => return Ok(()),
                     Err(e) => return Err(refused(sfu_error(e))),
                 };
+                self.with_conn(&id, |c| c.answered = Some((seq, answer.clone())));
                 self.send(
                     fid,
                     session,
@@ -1335,7 +1344,7 @@ impl Inner {
                 }
                 let seq = seq(data)?;
                 self.with_conn(&id, |c| {
-                    if c.host_offer.is_some_and(|(s, _)| s == seq) {
+                    if c.host_offer == Some(seq) {
                         c.host_offer = None;
                     }
                 });
@@ -1381,7 +1390,7 @@ impl Inner {
                 seq,
             } => {
                 let device = self.with_conn(&connection_id, |c| {
-                    c.host_offer = Some((seq, Instant::now()));
+                    c.host_offer = Some(seq);
                     (c.state.fid.clone(), c.state.session_id.clone())
                 });
                 if let Some((fid, session)) = device {
@@ -1390,7 +1399,10 @@ impl Inner {
                 }
             }
             SfuEvent::Failed { connection_id } => {
-                self.end(&connection_id, "timeout", None, None).await;
+                // Not here: `end` waits for the SFU's event queue, which waits for this.
+                self.after(Duration::ZERO, move |me| async move {
+                    me.end(&connection_id, "timeout", None, None).await;
+                });
             }
             SfuEvent::Candidate {
                 connection_id,

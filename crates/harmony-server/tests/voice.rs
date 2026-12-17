@@ -1505,21 +1505,19 @@ async fn the_sfu_is_told_when_the_answer_was_sent() {
     assert_eq!(events(&w, &member, "rtc.answer").len(), 1);
 }
 
-/// V1r4 (v1a 1): a host offer the client does not answer in time no longer blocks the
-/// client's own offers.
+/// V1r4 round 2: a client offer sent again after it was answered (the answer was lost) gets
+/// the same answer again, without a second SFU offer; also while a host offer is outstanding.
 #[tokio::test]
-async fn a_host_offer_nobody_answers_stops_blocking_client_offers() {
-    let settings = VoiceSettings {
-        offer_timeout: Duration::from_millis(300),
-        ..World::voice_settings()
-    };
-    let Some(w) = World::voice_timed(settings).await else {
-        return;
-    };
+async fn a_client_offer_answered_already_gets_the_same_answer_again() {
+    let w = world!();
     let owner = w.user();
     let member = w.user();
     let room = setup(&w, &owner, &[&member]).await;
     let conn = enter(&w, &member, &room.lounge).await;
+    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
+    command(&w, &member, "rtc.offer", data.clone())
+        .await
+        .unwrap();
     w.sfu
         .emit(SfuEvent::Offer {
             connection_id: conn.clone(),
@@ -1527,14 +1525,21 @@ async fn a_host_offer_nobody_answers_stops_blocking_client_offers() {
             seq: 1,
         })
         .await;
-    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
-    command(&w, &member, "rtc.offer", data.clone())
-        .await
-        .unwrap();
-    assert!(events(&w, &member, "rtc.answer").is_empty(), "ignored");
-    tokio::time::sleep(Duration::from_millis(400)).await;
     command(&w, &member, "rtc.offer", data).await.unwrap();
-    assert_eq!(events(&w, &member, "rtc.answer").len(), 1, "answered");
+    let answers = events(&w, &member, "rtc.answer");
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+    let offers = w
+        .sfu
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Offer(..)))
+        .count();
+    assert_eq!(offers, 1);
+    // A new client offer during the host's is still ignored, however long it waits.
+    let next = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 2 });
+    command(&w, &member, "rtc.offer", next).await.unwrap();
+    assert_eq!(events(&w, &member, "rtc.answer").len(), 2, "ignored");
 }
 
 /// V1r4 (v1c 5): a peer that died ends the connection at once, so the client joins again.
@@ -1550,6 +1555,12 @@ async fn a_failed_media_connection_is_ended() {
             connection_id: conn.clone(),
         })
         .await;
+    // Ended off the SFU's event queue (`end` waits for that queue).
+    let start = std::time::Instant::now();
+    while events(&w, &member, "voice.disconnect").is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(2), "not ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let disconnect = events(&w, &member, "voice.disconnect");
     assert_eq!(disconnect.len(), 1, "{disconnect:?}");
     assert_eq!(disconnect[0]["reason"], "timeout");

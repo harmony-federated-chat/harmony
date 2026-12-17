@@ -308,6 +308,12 @@ impl RtcClient {
         self.tcp_in = Some(in_rx);
     }
 
+    /// Closes the connection (DTLS close_notify): the host's peer ends.
+    pub async fn close(&mut self) {
+        self.rtc.close().expect("the connection closes");
+        self.pump(Duration::from_millis(50)).await;
+    }
+
     /// Runs the client for `dur`: network in and out, timers, events.
     pub async fn pump(&mut self, dur: Duration) {
         let end = tokio::time::Instant::now() + dur;

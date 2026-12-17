@@ -27,11 +27,17 @@ async fn media_world() -> Option<World> {
 }
 
 async fn media_world_sfu() -> Option<(World, Arc<MediaSfu>)> {
+    media_world_timed(MediaConfig::default().offer_timeout).await
+}
+
+/// A world whose SFU sends an unanswered host offer again after `offer_timeout`.
+async fn media_world_timed(offer_timeout: Duration) -> Option<(World, Arc<MediaSfu>)> {
     let sfu = MediaSfu::start(MediaConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
         public_ips: Vec::new(),
         initial_bitrate: 10_000_000,
+        offer_timeout,
     })
     .await
     .expect("the SFU starts");
@@ -877,67 +883,144 @@ async fn unanswered_host_offer(w: &World) -> (Peer, Peer, u64) {
     (a, b, seq)
 }
 
-/// V1r4 (v1a 1): after a gateway resume the host sends its outstanding offer again.
+/// `a` applied the host's offer (b's audio), but its answer was lost: returns the offer's seq
+/// and SDP and the lost answer. `b` is connected.
+async fn applied_host_offer(w: &World) -> (Peer, Peer, u64, String, String) {
+    let (mut a, mut b, seq) = unanswered_host_offer(w).await;
+    let sdp = host_offers(w, &a)[0].1.clone();
+    let answer = a.c.accept_offer(&sdp).await;
+    connect(w, &mut [&mut b]).await;
+    (a, b, seq, sdp, answer)
+}
+
+/// `a`'s `rtc.answer` to the host offer `seq`.
+async fn send_answer(w: &World, a: &Peer, seq: u64, sdp: &str) -> Result<(), String> {
+    command(
+        w,
+        &a.u,
+        "rtc.answer",
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": seq }),
+    )
+    .await
+}
+
+/// Runs until the host has sent `n` offers to `a` not answered yet, and checks that they are
+/// all the same offer, `(seq, sdp)`.
+async fn wait_resent(w: &World, a: &mut Peer, b: &mut Peer, n: usize, offer: &(u64, String)) {
+    let start = Instant::now();
+    while host_offers(w, a).len() < n {
+        assert!(start.elapsed() < Duration::from_secs(5), "not sent again");
+        step(w, &mut [&mut *a, &mut *b], 100).await;
+    }
+    let offers = host_offers(w, a);
+    assert!(
+        offers.iter().all(|o| o == offer),
+        "sent again changed: {offers:?}"
+    );
+}
+
+/// `a` hears `b`: b's audio is negotiated on `a`, and its packets arrive.
+async fn hears(w: &World, a: &mut Peer, b: &mut Peer) {
+    a.auto_answer = true;
+    let source = b.conn.clone();
+    let mid = wait_track(w, &mut [&mut *a, &mut *b], 0, &source, "audio").await;
+    stream(w, &mut [&mut *a, &mut *b], 1, 600, false).await;
+    assert!(!a.c.received_on(&mid).is_empty(), "no audio on {mid}");
+}
+
+/// V1r4 (v1a 1): after a gateway resume the host sends its outstanding offer again, unchanged:
+/// a client that applied it answers it as it is.
 #[tokio::test]
-async fn a_resume_sends_the_outstanding_host_offer_again() {
+async fn a_resume_sends_the_outstanding_host_offer_again_unchanged() {
     let w = media_world!();
-    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
-    let before = host_offers(&w, &a).len();
+    let (mut a, mut b, seq, sdp, answer) = applied_host_offer(&w).await;
     let voice = w.voice.as_ref().unwrap();
     voice.gateway_closed(&a.u.fid, &a.u.session);
     voice.gateway_resumed(&a.u.fid, &a.u.session).await;
-    step(&w, &mut [&mut a, &mut b], 100).await;
-    let offers = host_offers(&w, &a);
-    assert_eq!(offers.len(), before + 1, "{offers:?}");
-    assert_eq!(offers.last().unwrap().0, seq);
-    // The re-sent offer is answered like the first.
-    assert!(answer_host(&w, &mut a).await);
+    wait_resent(&w, &mut a, &mut b, 2, &(seq, sdp)).await;
+    send_answer(&w, &a, seq, &answer).await.expect("accepted");
+    a.answered = seq;
+    hears(&w, &mut a, &mut b).await;
 }
 
-/// V1r4 (v1c 1): a refused `rtc.answer` leaves the offer as if never answered: the tracks are
-/// offered again, and that offer works.
+/// V1r4 round 2: a host offer the client applied but did not answer is sent again unchanged
+/// after the timeout, not rolled back (new mids in the old m-lines would break the client);
+/// client offers stay ignored meanwhile; a duplicate answer is ignored silently.
 #[tokio::test]
-async fn a_refused_answer_gets_the_tracks_offered_again() {
-    let w = media_world!();
-    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
-    let refused = command(
-        &w,
-        &a.u,
-        "rtc.answer",
-        json!({ "connection_id": a.conn, "sdp": "v=0\r\n", "seq": seq }),
+async fn an_unanswered_host_offer_is_sent_again_unchanged_after_the_timeout() {
+    let Some((w, sfu)) = media_world_timed(Duration::from_secs(1)).await else {
+        return;
+    };
+    let (mut a, mut b, seq, sdp, answer) = applied_host_offer(&w).await;
+    wait_resent(&w, &mut a, &mut b, 3, &(seq, sdp)).await;
+    let result = harmony_server::voice::Sfu::offer(
+        &*sfu,
+        &a.conn,
+        "v=0\r\n",
+        9,
+        &[harmony_server::voice::TrackKind::Audio],
     )
     .await;
-    assert_eq!(refused, Err("VALIDATION_FAILED".to_owned()));
-    let start = Instant::now();
-    while host_offers(&w, &a).iter().all(|(s, _)| *s <= seq) {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "not offered again"
-        );
-        step(&w, &mut [&mut a, &mut b], 20).await;
-    }
-    a.auto_answer = true;
-    let source = b.conn.clone();
-    wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+    assert_eq!(
+        result,
+        Err(harmony_server::voice::SfuError::HostOfferOutstanding)
+    );
+    send_answer(&w, &a, seq, &answer).await.expect("accepted");
+    send_answer(&w, &a, seq, &answer)
+        .await
+        .expect("a duplicate is ignored");
+    a.answered = seq;
+    hears(&w, &mut a, &mut b).await;
 }
 
-/// V1r4: a host offer nobody answers is given up after 10 s and made again.
+/// V1r4 round 2 (v1c 1): a refused `rtc.answer` (unreadable, or not matching the offer) keeps
+/// the host's offer: it is sent again unchanged, and the right answer to it works.
 #[tokio::test]
-async fn an_unanswered_host_offer_is_made_again_after_ten_seconds() {
+async fn a_refused_answer_keeps_the_host_offer_and_sends_it_again() {
+    let Some((w, _sfu)) = media_world_timed(Duration::from_secs(1)).await else {
+        return;
+    };
+    let (mut a, mut b, seq, sdp, answer) = applied_host_offer(&w).await;
+    let refused = send_answer(&w, &a, seq, "v=0\r\n").await;
+    assert_eq!(refused, Err("VALIDATION_FAILED".to_owned()));
+    // The answer without its last m-line (b's audio) does not match the offer.
+    let truncated = &answer[..answer.rfind("m=").unwrap()];
+    let refused = send_answer(&w, &a, seq, truncated).await;
+    assert_eq!(refused, Err("VALIDATION_FAILED".to_owned()));
+    wait_resent(&w, &mut a, &mut b, 2, &(seq, sdp)).await;
+    send_answer(&w, &a, seq, &answer).await.expect("accepted");
+    a.answered = seq;
+    hears(&w, &mut a, &mut b).await;
+}
+
+/// V1r4 round 2 (v1c 5): a peer that dies (the client closed DTLS) ends the connection with
+/// `timeout`. The SFU reports it from its event queue, which `end` waits on: no deadlock.
+#[tokio::test]
+async fn a_closed_peer_ends_the_connection() {
     let w = media_world!();
-    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a, &mut b]).await;
+    a.c.close().await;
     let start = Instant::now();
-    while host_offers(&w, &a).iter().all(|(s, _)| *s <= seq) {
+    while events(&w, &a.u, "voice.disconnect").is_empty() {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
-            "never made again"
+            start.elapsed() < Duration::from_secs(5),
+            "the connection was not ended"
         );
-        step(&w, &mut [&mut a, &mut b], 100).await;
+        step(&w, &mut [&mut b], 50).await;
     }
-    assert!(start.elapsed() >= Duration::from_secs(9));
-    a.auto_answer = true;
-    let source = b.conn.clone();
-    wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+    assert_eq!(events(&w, &a.u, "voice.disconnect")[0]["reason"], "timeout");
+    // The event queue still runs: b hears that a left.
+    while !events(&w, &b.u, "voice_state.remove")
+        .iter()
+        .any(|e| e["connection_id"] == a.conn.as_str())
+    {
+        assert!(start.elapsed() < Duration::from_secs(5), "b never heard");
+        step(&w, &mut [&mut b], 50).await;
+    }
 }
 
 /// V1m 2: the real engine reports a client offer that meets its own, and leaves its tracks.

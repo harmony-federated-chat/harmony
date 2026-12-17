@@ -24,6 +24,7 @@ mod speaking;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -47,6 +48,9 @@ pub struct MediaConfig {
     pub public_ips: Vec<IpAddr>,
     /// The bandwidth estimate a receiver starts with, in bit/s (TWCC raises or lowers it).
     pub initial_bitrate: u64,
+    /// A host offer the client has not answered within this is sent again, unchanged (§4.2
+    /// rule 4). Default 10 s.
+    pub offer_timeout: Duration,
 }
 
 impl Default for MediaConfig {
@@ -56,6 +60,7 @@ impl Default for MediaConfig {
             port: 7882,
             public_ips: Vec::new(),
             initial_bitrate: 1_000_000,
+            offer_timeout: Duration::from_secs(10),
         }
     }
 }
