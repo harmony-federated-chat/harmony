@@ -8,10 +8,7 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,9 +23,56 @@ use super::MediaConfig;
 
 /// At most this many ICE-TCP connections at once.
 const MAX_TCP: usize = 1024;
+/// At most this many from one source address, so one host cannot fill every slot.
+const MAX_TCP_PER_IP: usize = 16;
 /// A TCP connection that sends nothing for this long is closed. Media and ICE consent checks
 /// (every few seconds) keep live ones busy.
 const TCP_IDLE: Duration = Duration::from_secs(30);
+
+/// The open ICE-TCP connections: in total and per source address.
+#[derive(Clone, Default)]
+struct TcpSlots(Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>);
+
+/// A held slot; dropping it frees it.
+struct TcpSlot {
+    slots: TcpSlots,
+    ip: IpAddr,
+}
+
+impl TcpSlots {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<IpAddr, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A slot for `ip`, unless its share or the total is used up.
+    fn acquire(&self, ip: IpAddr) -> Option<TcpSlot> {
+        let mut map = self.map();
+        if map.values().sum::<usize>() >= MAX_TCP
+            || map.get(&ip).copied().unwrap_or(0) >= MAX_TCP_PER_IP
+        {
+            return None;
+        }
+        *map.entry(ip).or_default() += 1;
+        Some(TcpSlot {
+            slots: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for TcpSlot {
+    fn drop(&mut self) {
+        let mut map = self.slots.map();
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// The bound sockets and the addresses to advertise.
 pub(super) struct Sockets {
@@ -126,7 +170,7 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
             }
         }
     });
-    let open = Arc::new(AtomicUsize::new(0));
+    let slots = TcpSlots::default();
     tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = tcp.accept().await else {
@@ -136,22 +180,28 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
             if to_engine.is_closed() {
                 return;
             }
-            if open.load(Ordering::Relaxed) >= MAX_TCP {
+            let Some(slot) = slots.acquire(peer.ip()) else {
                 continue;
-            }
+            };
             let _ = stream.set_nodelay(true);
-            open.fetch_add(1, Ordering::Relaxed);
-            let (tx, open) = (to_engine.clone(), open.clone());
+            let tx = to_engine.clone();
             tokio::spawn(async move {
-                serve_tcp(stream, peer, tx).await;
-                open.fetch_sub(1, Ordering::Relaxed);
+                serve_tcp(stream, peer, tx, TCP_IDLE).await;
+                drop(slot);
             });
         }
     });
 }
 
 /// One ICE-TCP connection: RFC 4571 frames in both directions.
-async fn serve_tcp(stream: TcpStream, peer: SocketAddr, to_engine: mpsc::Sender<NetIn>) {
+///
+/// The idle timer restarts only on a frame with content, so empty frames cannot hold a slot.
+async fn serve_tcp(
+    stream: TcpStream,
+    peer: SocketAddr,
+    to_engine: mpsc::Sender<NetIn>,
+    idle: Duration,
+) {
     let (mut read, mut write) = stream.into_split();
     let (writer, mut frames) = mpsc::channel::<Vec<u8>>(256);
     if to_engine
@@ -174,8 +224,9 @@ async fn serve_tcp(stream: TcpStream, peer: SocketAddr, to_engine: mpsc::Sender<
             }
         }
     });
+    let mut deadline = tokio::time::Instant::now() + idle;
     loop {
-        let frame = tokio::time::timeout(TCP_IDLE, async {
+        let frame = tokio::time::timeout_at(deadline, async {
             let len = read.read_u16().await?;
             let mut data = vec![0u8; usize::from(len)];
             read.read_exact(&mut data).await?;
@@ -183,6 +234,10 @@ async fn serve_tcp(stream: TcpStream, peer: SocketAddr, to_engine: mpsc::Sender<
         })
         .await;
         let Ok(Ok(data)) = frame else { break };
+        if data.is_empty() {
+            continue;
+        }
+        deadline = tokio::time::Instant::now() + idle;
         let packet = NetIn::Packet {
             proto: Protocol::Tcp,
             source: peer,
@@ -194,4 +249,54 @@ async fn serve_tcp(stream: TcpStream, peer: SocketAddr, to_engine: mpsc::Sender<
     }
     sender.abort();
     let _ = to_engine.send(NetIn::TcpClosed { peer }).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_ip_holds_at_most_its_share_of_the_slots() {
+        let slots = TcpSlots::default();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let held: Vec<_> = (0..MAX_TCP_PER_IP)
+            .map(|_| slots.acquire(ip).expect("within the cap"))
+            .collect();
+        assert!(slots.acquire(ip).is_none());
+        // Another address is unaffected, and a released slot is free again.
+        assert!(slots.acquire("192.0.2.2".parse().unwrap()).is_some());
+        drop(held);
+        assert!(slots.acquire(ip).is_some());
+    }
+
+    #[tokio::test]
+    async fn empty_frames_do_not_keep_a_connection_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_tcp(stream, peer, tx, Duration::from_millis(150)).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let ping = tokio::spawn(async move {
+            for _ in 0..50 {
+                if client.write_all(&[0, 0]).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let closed = tokio::time::timeout(Duration::from_millis(800), async {
+            while let Some(m) = rx.recv().await {
+                if matches!(m, NetIn::TcpClosed { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        ping.abort();
+        assert_eq!(closed, Ok(true), "the connection must idle out");
+    }
 }
