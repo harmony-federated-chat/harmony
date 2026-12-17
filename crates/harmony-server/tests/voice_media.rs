@@ -23,6 +23,10 @@ use rtc_client::{RtcClient, Transport};
 use serde_json::{Value, json};
 
 async fn media_world() -> Option<World> {
+    media_world_sfu().await.map(|(w, _)| w)
+}
+
+async fn media_world_sfu() -> Option<(World, Arc<MediaSfu>)> {
     let sfu = MediaSfu::start(MediaConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
@@ -31,7 +35,7 @@ async fn media_world() -> Option<World> {
     })
     .await
     .expect("the SFU starts");
-    World::voice_media(sfu).await
+    World::voice_media(sfu.clone()).await.map(|w| (w, sfu))
 }
 
 macro_rules! media_world {
@@ -854,4 +858,110 @@ async fn load_a_full_room_and_two_more_rooms_all_receive() {
             assert!(heard > 0, "{} received no audio", p.conn);
         }
     }
+}
+
+/// A joined `a` whose first host offer (b's audio) is outstanding because it does not answer.
+async fn unanswered_host_offer(w: &World) -> (Peer, Peer, u64) {
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(w, &owner, &[&other]).await;
+    let mut a = join(w, &owner, &cid, Transport::Udp, &[]).await;
+    connect(w, &mut [&mut a]).await;
+    a.auto_answer = false;
+    let mut b = join(w, &other, &cid, Transport::Udp, &[]).await;
+    let start = Instant::now();
+    while host_offers(w, &a).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no host offer");
+        step(w, &mut [&mut a, &mut b], 20).await;
+    }
+    let seq = host_offers(w, &a)[0].0;
+    (a, b, seq)
+}
+
+/// V1r4 (v1a 1): after a gateway resume the host sends its outstanding offer again.
+#[tokio::test]
+async fn a_resume_sends_the_outstanding_host_offer_again() {
+    let w = media_world!();
+    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
+    let before = host_offers(&w, &a).len();
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&a.u.fid, &a.u.session);
+    voice.gateway_resumed(&a.u.fid, &a.u.session).await;
+    step(&w, &mut [&mut a, &mut b], 100).await;
+    let offers = host_offers(&w, &a);
+    assert_eq!(offers.len(), before + 1, "{offers:?}");
+    assert_eq!(offers.last().unwrap().0, seq);
+    // The re-sent offer is answered like the first.
+    assert!(answer_host(&w, &mut a).await);
+}
+
+/// V1r4 (v1c 1): a refused `rtc.answer` leaves the offer as if never answered: the tracks are
+/// offered again, and that offer works.
+#[tokio::test]
+async fn a_refused_answer_gets_the_tracks_offered_again() {
+    let w = media_world!();
+    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
+    let refused = command(
+        &w,
+        &a.u,
+        "rtc.answer",
+        json!({ "connection_id": a.conn, "sdp": "v=0\r\n", "seq": seq }),
+    )
+    .await;
+    assert_eq!(refused, Err("VALIDATION_FAILED".to_owned()));
+    let start = Instant::now();
+    while host_offers(&w, &a).iter().all(|(s, _)| *s <= seq) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "not offered again"
+        );
+        step(&w, &mut [&mut a, &mut b], 20).await;
+    }
+    a.auto_answer = true;
+    let source = b.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+}
+
+/// V1r4: a host offer nobody answers is given up after 10 s and made again.
+#[tokio::test]
+async fn an_unanswered_host_offer_is_made_again_after_ten_seconds() {
+    let w = media_world!();
+    let (mut a, mut b, seq) = unanswered_host_offer(&w).await;
+    let start = Instant::now();
+    while host_offers(&w, &a).iter().all(|(s, _)| *s <= seq) {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "never made again"
+        );
+        step(&w, &mut [&mut a, &mut b], 100).await;
+    }
+    assert!(start.elapsed() >= Duration::from_secs(9));
+    a.auto_answer = true;
+    let source = b.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+}
+
+/// V1m 2: the real engine reports a client offer that meets its own, and leaves its tracks.
+#[tokio::test]
+async fn the_engine_reports_a_client_offer_during_a_host_offer() {
+    let Some((w, sfu)) = media_world_sfu().await else {
+        return;
+    };
+    let (mut a, mut b, _) = unanswered_host_offer(&w).await;
+    let (sdp, seq) = a.c.offer(&a.conn.clone(), true, &["q", "h", "f"]);
+    let result = harmony_server::voice::Sfu::offer(
+        &*sfu,
+        &a.conn,
+        &sdp,
+        seq,
+        &[harmony_server::voice::TrackKind::Audio],
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(harmony_server::voice::SfuError::HostOfferOutstanding)
+    );
+    // Nothing of that offer was applied: the host offer is still answered and media goes on.
+    a.auto_answer = true;
+    let source = b.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
 }

@@ -207,6 +207,13 @@ impl Sfu for MediaSfu {
         })
     }
 
+    fn answered(&self, connection_id: &str, _seq: u64) -> BoxFuture<'_, ()> {
+        let id = connection_id.to_owned();
+        Box::pin(async move {
+            let _ = self.ask(|tx| engine::Command::Answered(id, tx)).await;
+        })
+    }
+
     fn candidate(
         &self,
         connection_id: &str,

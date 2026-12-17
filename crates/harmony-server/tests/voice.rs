@@ -1434,3 +1434,150 @@ async fn a_failed_join_does_not_use_an_ice_slot() {
     let (status, body) = join(&w, &owner, &room.lounge, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// Runs `rtc.offer` and returns the refusal.
+async fn offer_refusal(w: &World, u: &User, data: Value) -> harmony_server::chat::ChatError {
+    w.voice
+        .as_ref()
+        .unwrap()
+        .command(&u.fid, &u.session, "rtc.offer", &data)
+        .await
+        .unwrap_err()
+}
+
+/// V1r4 (v1m 1, §4.2 rule 5): every refusal of an `rtc.offer` names the offer, also the ones
+/// before the SDP is read (rate limit, unknown connection, a missing field).
+#[tokio::test]
+async fn every_rtc_offer_refusal_carries_the_seq() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let unknown = offer_refusal(
+        &w,
+        &member,
+        json!({ "connection_id": "nope", "sdp": offer("nope", &["audio"]), "seq": 4 }),
+    )
+    .await;
+    assert_eq!(unknown.code().as_str(), "NOT_FOUND");
+    assert_eq!(unknown.details().get("seq"), Some(&json!(4)));
+    let missing = offer_refusal(&w, &member, json!({ "connection_id": conn, "seq": 5 })).await;
+    assert_eq!(missing.code().as_str(), "VALIDATION_FAILED");
+    assert_eq!(missing.details().get("seq"), Some(&json!(5)), "{missing:?}");
+    for _ in 0..50 {
+        let _ = command(
+            &w,
+            &member,
+            "rtc.candidate",
+            json!({ "connection_id": conn, "candidate": null }),
+        )
+        .await;
+    }
+    let limited = offer_refusal(
+        &w,
+        &member,
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 6 }),
+    )
+    .await;
+    assert_eq!(limited.code().as_str(), "RATE_LIMITED");
+    assert_eq!(limited.details().get("seq"), Some(&json!(6)), "{limited:?}");
+}
+
+/// V1r4 (v1c 2): the SFU hears that the `rtc.answer` was sent, and only then may it make its
+/// own offer; an ignored client offer is not answered.
+#[tokio::test]
+async fn the_sfu_is_told_when_the_answer_was_sent() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    command(
+        &w,
+        &member,
+        "rtc.offer",
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 }),
+    )
+    .await
+    .unwrap();
+    assert!(w.sfu.calls().contains(&FakeCall::Answered(conn.clone(), 1)));
+    assert_eq!(events(&w, &member, "rtc.answer").len(), 1);
+}
+
+/// V1r4 (v1a 1): a host offer the client does not answer in time no longer blocks the
+/// client's own offers.
+#[tokio::test]
+async fn a_host_offer_nobody_answers_stops_blocking_client_offers() {
+    let settings = VoiceSettings {
+        offer_timeout: Duration::from_millis(300),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: conn.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
+    command(&w, &member, "rtc.offer", data.clone())
+        .await
+        .unwrap();
+    assert!(events(&w, &member, "rtc.answer").is_empty(), "ignored");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    command(&w, &member, "rtc.offer", data).await.unwrap();
+    assert_eq!(events(&w, &member, "rtc.answer").len(), 1, "answered");
+}
+
+/// V1r4 (v1c 5): a peer that died ends the connection at once, so the client joins again.
+#[tokio::test]
+async fn a_failed_media_connection_is_ended() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    w.sfu
+        .emit(SfuEvent::Failed {
+            connection_id: conn.clone(),
+        })
+        .await;
+    let disconnect = events(&w, &member, "voice.disconnect");
+    assert_eq!(disconnect.len(), 1, "{disconnect:?}");
+    assert_eq!(disconnect[0]["reason"], "timeout");
+    assert!(w.sfu.participant(&conn).is_none());
+}
+
+/// V1r4 (v1c 7): a join replaced while its `add` is still pending leaves no peer behind.
+#[tokio::test]
+async fn a_join_replaced_before_its_add_arrives_leaves_no_ghost_peer() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    subscribe(&w, &owner).await;
+    let gate = w.sfu.gate_add();
+    let body = json!({ "self_mute": false, "self_deaf": false });
+    let first = join(&w, &owner, &room.lounge, body.clone());
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let result = join(&w, &owner, &room.lounge, body.clone()).await;
+        gate.notify_one();
+        result
+    };
+    let (_first, (status, second)) = tokio::join!(first, second);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let kept = second["state"]["connection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(w.sfu.connections(), vec![kept]);
+}

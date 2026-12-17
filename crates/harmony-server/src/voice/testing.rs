@@ -38,6 +38,8 @@ pub enum FakeCall {
     Offer(String, String, u64),
     /// `answer(connection_id, sdp, seq)`.
     Answer(String, String, u64),
+    /// `answered(connection_id, seq)`: the `rtc.answer` was sent.
+    Answered(String, u64),
     /// `candidate(connection_id, candidate, sdp_mid)`.
     Candidate(String, Option<String>, Option<String>),
     /// `subscribe(connection_id, data)`.
@@ -53,6 +55,8 @@ pub struct FakeSfu {
     maps: Mutex<BTreeMap<String, Vec<TrackMapping>>>,
     /// Connections with a host offer the SFU made but has not emitted yet.
     offering: Mutex<Vec<String>>,
+    /// While set, `add` completes only when this is notified (the participant appears then).
+    add_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     sink: OnceLock<SfuSink>,
 }
 
@@ -106,6 +110,14 @@ impl FakeSfu {
         lock(&self.offering).push(connection_id.to_owned());
     }
 
+    /// Makes the next `add` wait until the returned handle is notified (`notify_one`), as when
+    /// the engine is busy: the participant is added only then.
+    pub fn gate_add(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        *lock(&self.add_gate) = Some(gate.clone());
+        gate
+    }
+
     /// Emits an event as a real SFU would, and waits until it was dispatched.
     pub async fn emit(&self, event: SfuEvent) {
         if let SfuEvent::Offer { connection_id, .. } = &event {
@@ -131,17 +143,23 @@ impl Sfu for FakeSfu {
     }
 
     fn add(&self, participant: SfuParticipant) -> BoxFuture<'_, Result<(), SfuError>> {
-        lock(&self.participants).insert(
-            participant.connection_id.clone(),
-            FakeParticipant {
-                room: participant.room,
-                fid: participant.fid,
-                session_id: participant.session_id,
-                enforcement: participant.enforcement,
-                tracks: Vec::new(),
-            },
-        );
-        Box::pin(async { Ok(()) })
+        let gate = lock(&self.add_gate).take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            lock(&self.participants).insert(
+                participant.connection_id.clone(),
+                FakeParticipant {
+                    room: participant.room,
+                    fid: participant.fid,
+                    session_id: participant.session_id,
+                    enforcement: participant.enforcement,
+                    tracks: Vec::new(),
+                },
+            );
+            Ok(())
+        })
     }
 
     fn enforce(&self, connection_id: &str, enforcement: Enforcement) -> BoxFuture<'_, ()> {
@@ -195,6 +213,11 @@ impl Sfu for FakeSfu {
             seq,
         ));
         Box::pin(async { Ok(()) })
+    }
+
+    fn answered(&self, connection_id: &str, seq: u64) -> BoxFuture<'_, ()> {
+        lock(&self.calls).push(FakeCall::Answered(connection_id.to_owned(), seq));
+        Box::pin(async {})
     }
 
     fn candidate(

@@ -43,9 +43,12 @@ use crate::voice::sfu::{
     Enforcement, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,
 };
 
-/// After a client offer, the host waits this long before its own offer to the same client, so
-/// the client has the `rtc.answer` first (§4.2 rule 4 needs no glare here).
-const HOLD_AFTER_CLIENT_OFFER: Duration = Duration::from_millis(100);
+/// After a client offer, the host holds its own offer to the same client until the voice module
+/// says the `rtc.answer` was sent ([`Command::Answered`]), so the client has it first (§4.2
+/// rule 4). This is the longest it waits, should that message never come.
+const HOLD_AFTER_CLIENT_OFFER: Duration = Duration::from_secs(2);
+/// A host offer the client does not answer within this is given up and made again (V1r4).
+const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often speaking sets are checked.
 const TICK: Duration = Duration::from_millis(50);
 /// How often forwarded layers are re-chosen.
@@ -76,6 +79,8 @@ pub(super) enum Command {
     ),
     Subscribe(String, Value, oneshot::Sender<Result<(), SfuError>>),
     Resync(String, oneshot::Sender<()>),
+    /// The `rtc.answer` to the client's offer was sent: the host's offer may follow.
+    Answered(String, oneshot::Sender<()>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -207,6 +212,9 @@ impl Out {
 struct Outstanding {
     seq: u64,
     pending: SdpPendingOffer,
+    /// The offer's SDP, to send it again after a gateway resume.
+    sdp: String,
+    at: Instant,
 }
 
 /// One participant: its PeerConnection and what flows through it.
@@ -230,6 +238,30 @@ struct Peer {
     /// The receiver's bandwidth estimate (TWCC), bit/s.
     bwe: Option<u64>,
     dead: bool,
+    /// [`SfuEvent::Failed`] was sent for this peer.
+    failed: bool,
+}
+
+impl Peer {
+    /// Gives up the outstanding host offer as if it had never been made: what it added is not
+    /// there, what it stopped is stopped in the next one, which is made at once.
+    fn rollback_offer(&mut self) {
+        if self.offer.take().is_some() {
+            self.reset_offered();
+        }
+    }
+
+    /// The part of [`Peer::rollback_offer`] after the offer is gone.
+    fn reset_offered(&mut self) {
+        self.outs.retain(|o| o.state != OutState::Offered);
+        for out in &mut self.outs {
+            if out.state == OutState::Stopping {
+                out.state = OutState::Gone;
+            }
+        }
+        self.needs_offer = true;
+        self.hold_until = None;
+    }
 }
 
 /// A media packet on its way to the receivers.
@@ -373,6 +405,12 @@ impl Engine {
                 self.resync(&id);
                 let _ = reply.send(());
             }
+            Command::Answered(id, reply) => {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.hold_until = None;
+                }
+                let _ = reply.send(());
+            }
             Command::Flush(reply) => {
                 let _ = self.emit.send(Emit::Flush(reply));
             }
@@ -418,6 +456,7 @@ impl Engine {
                 needs_offer: false,
                 bwe: None,
                 dead: false,
+                failed: false,
             },
         );
     }
@@ -473,6 +512,18 @@ impl Engine {
 
     fn client_offer(&mut self, id: &str, sdp: &str) -> Result<String, SfuError> {
         let peer = self.peers.get_mut(id).ok_or(SfuError::UnknownConnection)?;
+        // A dead peer never carries media again: the voice module ends the connection, so the
+        // client joins anew instead of getting answers for nothing.
+        if peer.dead {
+            return Err(SfuError::UnknownConnection);
+        }
+        if peer
+            .offer
+            .as_ref()
+            .is_some_and(|o| o.at.elapsed() >= OFFER_TIMEOUT)
+        {
+            peer.rollback_offer();
+        }
         if peer.offer.is_some() {
             // The voice module ignores client offers during a host offer (§4.2 rule 4); one
             // that slips through before it saw the host offer is reported, and ignored there.
@@ -548,12 +599,20 @@ impl Engine {
                 "seq {seq} is not the outstanding host offer"
             )));
         };
-        let answer = SdpAnswer::from_sdp_string(sdp)
-            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
-        peer.rtc
-            .sdp_api()
-            .accept_answer(outstanding.pending, answer)
-            .map_err(|e| SfuError::Invalid(format!("the answer cannot be accepted: {e}")))?;
+        // A refused answer leaves the host's offer as if never answered: its tracks are
+        // offered again (V1r4).
+        let accepted = SdpAnswer::from_sdp_string(sdp)
+            .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))
+            .and_then(|answer| {
+                peer.rtc
+                    .sdp_api()
+                    .accept_answer(outstanding.pending, answer)
+                    .map_err(|e| SfuError::Invalid(format!("the answer cannot be accepted: {e}")))
+            });
+        if let Err(e) = accepted {
+            peer.reset_offered();
+            return Err(e);
+        }
         peer.outs.retain(|o| o.state != OutState::Stopping);
         for out in &mut peer.outs {
             if out.state == OutState::Offered {
@@ -621,10 +680,19 @@ impl Engine {
         };
         let tracks = Self::mapping(peer);
         let room = peer.room.clone();
+        let offer = peer.offer.as_ref().map(|o| (o.sdp.clone(), o.seq));
         self.send(SfuEvent::Tracks {
             connection_id: id.to_owned(),
             tracks,
         });
+        // The outstanding host offer may have been dropped with the old gateway connection.
+        if let Some((sdp, seq)) = offer {
+            self.send(SfuEvent::Offer {
+                connection_id: id.to_owned(),
+                sdp,
+                seq,
+            });
+        }
         if let Some((_, speaking)) = self.rooms.get(&room) {
             let (speaking, active) = speaking.current();
             self.send(SfuEvent::Speaking {
@@ -733,6 +801,16 @@ impl Engine {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        // A host offer nobody answers is given up; `settle` makes it again (V1r4).
+        for peer in self.peers.values_mut() {
+            if peer
+                .offer
+                .as_ref()
+                .is_some_and(|o| o.at.elapsed() >= OFFER_TIMEOUT)
+            {
+                peer.rollback_offer();
+            }
+        }
         let changes: Vec<(String, Vec<String>, Option<String>)> = self
             .rooms
             .iter_mut()
@@ -800,6 +878,8 @@ impl Engine {
             return events;
         };
         if peer.dead {
+            // Set dead outside of `poll` (a timeout): reported here.
+            self.died(id);
             return events;
         }
         loop {
@@ -833,9 +913,16 @@ impl Engine {
             return;
         };
         peer.dead = true;
+        let failed = !std::mem::replace(&mut peer.failed, true);
         if peer.connected {
             peer.connected = false;
             self.send(SfuEvent::Disconnected {
+                connection_id: id.to_owned(),
+            });
+        }
+        // A dead peer never recovers: the connection ends, and the client joins again.
+        if failed {
+            self.send(SfuEvent::Failed {
                 connection_id: id.to_owned(),
             });
         }
@@ -1225,7 +1312,13 @@ impl Engine {
         peer.outs.extend(added);
         peer.seq += 1;
         let seq = peer.seq;
-        peer.offer = Some(Outstanding { seq, pending });
+        let sdp = offer.to_sdp_string();
+        peer.offer = Some(Outstanding {
+            seq,
+            pending,
+            sdp: sdp.clone(),
+            at: Instant::now(),
+        });
         let tracks = Self::mapping(peer);
         self.dirty.insert(id.to_owned());
         self.send(SfuEvent::Tracks {
@@ -1234,7 +1327,7 @@ impl Engine {
         });
         self.send(SfuEvent::Offer {
             connection_id: id.to_owned(),
-            sdp: offer.to_sdp_string(),
+            sdp,
             seq,
         });
     }

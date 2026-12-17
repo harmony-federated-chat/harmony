@@ -168,6 +168,13 @@ pub enum SfuEvent {
         /// The `data` of the dispatch, without `connection_id`.
         data: Value,
     },
+    /// The connection's media failed for good (its peer died, V1r4): the voice module ends it
+    /// with reason `timeout` at once, so the client joins again instead of waiting for the
+    /// setup or loss timer.
+    Failed {
+        /// The connection.
+        connection_id: String,
+    },
     /// The speaking set of a room changed (§2.6). The SFU limits these to 5 per second per
     /// room; the voice module sends `voice.speaking` to the room's participants only (VQ8).
     Speaking {
@@ -262,6 +269,13 @@ pub trait Sfu: Send + Sync + 'static {
         seq: u64,
     ) -> BoxFuture<'_, Result<(), SfuError>>;
 
+    /// The voice module sent the `rtc.answer` for the client offer `seq`. A host offer to the
+    /// same connection is held back until then, so the client has the answer first (§4.2 rule 4).
+    fn answered(&self, connection_id: &str, seq: u64) -> BoxFuture<'_, ()> {
+        let _ = (connection_id, seq);
+        Box::pin(async {})
+    }
+
     /// A client ICE candidate (`None`: end of candidates).
     fn candidate(
         &self,
@@ -276,8 +290,10 @@ pub trait Sfu: Send + Sync + 'static {
     /// The connection's device resumed its gateway session (§8.4): emit a fresh
     /// [`SfuEvent::Tracks`] with the connection's complete receive-track map and a
     /// [`SfuEvent::Speaking`] with its room's current speaking set, before returning. The voice
-    /// module sends `voice.speaking` to the whole room, as for any speaking change. Emit nothing
-    /// for an unknown connection.
+    /// module sends `voice.speaking` to the whole room, as for any speaking change. An
+    /// outstanding host offer is emitted again, with the same `seq` and SDP: the first may have
+    /// been dropped with the old gateway connection (V1r4). Emit nothing for an unknown
+    /// connection.
     fn resync(&self, connection_id: &str) -> BoxFuture<'_, ()>;
 }
 

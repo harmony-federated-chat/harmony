@@ -64,8 +64,9 @@ struct Conn {
     connected: bool,
     /// Bumped on every connected/disconnected change, so a stale timer does nothing.
     media_epoch: u64,
-    /// The `seq` of the host's outstanding offer (glare, §4.2 rule 4).
-    host_offer: Option<u64>,
+    /// The `seq` of the host's outstanding offer and when it was sent (glare, §4.2 rule 4).
+    /// Client offers are ignored while it is younger than `offer_timeout`.
+    host_offer: Option<(u64, Instant)>,
     /// When the recent signalling commands came (§4.2 rule 7).
     signals: VecDeque<Instant>,
 }
@@ -339,6 +340,12 @@ impl Inner {
         }
         let ready = self.ready(fid, session).await;
         self.send(fid, session, "voice.ready", &ready).await;
+        // A new gateway connection of the device within the grace keeps its connections: what
+        // was queued for the old one is gone, so the SFU resends the tracks and its
+        // outstanding offer like after a resume (V1r4).
+        for id in self.device_conns(fid, session) {
+            self.sfu.resync(&id).await;
+        }
     }
 
     pub(crate) async fn unsubscribed(&self, fid: &str, session: &str) {
@@ -808,6 +815,12 @@ impl Inner {
             self.end(&connection_id, "disconnected", None, None).await;
             return Err(sfu_error(err));
         }
+        // A second join of the actor may have replaced this connection while `add` was pending;
+        // its `remove` could have come first, so the peer is removed again (V1r4).
+        if self.with_conn(&connection_id, |_| ()).is_none() {
+            self.sfu.remove(&connection_id).await;
+            return Err(ChatError::not_found());
+        }
         self.watch_media(&connection_id, 0);
         let call = if is_dm {
             self.call_joined(
@@ -1212,6 +1225,21 @@ impl Inner {
         name: &str,
         data: &Value,
     ) -> Result<(), ChatError> {
+        let result = self.run_command(fid, session, name, data).await;
+        // Every refusal of an offer names it, whatever failed first (§4.2 rule 5, V1m).
+        match (result, data.get("seq").and_then(Value::as_u64)) {
+            (Err(e), Some(seq)) if name == "rtc.offer" => Err(e.with("seq", seq)),
+            (result, _) => result,
+        }
+    }
+
+    async fn run_command(
+        &self,
+        fid: &str,
+        session: &str,
+        name: &str,
+        data: &Value,
+    ) -> Result<(), ChatError> {
         if !matches!(
             name,
             "rtc.offer" | "rtc.answer" | "rtc.candidate" | "rtc.subscribe"
@@ -1248,7 +1276,8 @@ impl Inner {
                 let sdp = text(data, "sdp")?;
                 let seq = seq(data)?;
                 // The host is impolite: a client offer during its own is ignored (rule 4).
-                if host_offer.is_some() {
+                // One nobody answered for `offer_timeout` is given up (V1r4).
+                if host_offer.is_some_and(|(_, at)| at.elapsed() < self.settings.offer_timeout) {
                     return Ok(());
                 }
                 // A refusal names the offer: the client may have rolled it back and made the
@@ -1275,6 +1304,8 @@ impl Inner {
                     &json!({ "connection_id": id, "sdp": answer, "seq": seq }),
                 )
                 .await;
+                // Only now may the host make its own offer: the client has the answer first.
+                self.sfu.answered(&id, seq).await;
                 let has = |kind| tracks.contains(&kind);
                 let changed = self
                     .with_conn(&id, |c| {
@@ -1304,7 +1335,7 @@ impl Inner {
                 }
                 let seq = seq(data)?;
                 self.with_conn(&id, |c| {
-                    if c.host_offer == Some(seq) {
+                    if c.host_offer.is_some_and(|(s, _)| s == seq) {
                         c.host_offer = None;
                     }
                 });
@@ -1350,13 +1381,16 @@ impl Inner {
                 seq,
             } => {
                 let device = self.with_conn(&connection_id, |c| {
-                    c.host_offer = Some(seq);
+                    c.host_offer = Some((seq, Instant::now()));
                     (c.state.fid.clone(), c.state.session_id.clone())
                 });
                 if let Some((fid, session)) = device {
                     let data = json!({ "connection_id": connection_id, "sdp": sdp, "seq": seq });
                     self.send(&fid, &session, "rtc.offer", &data).await;
                 }
+            }
+            SfuEvent::Failed { connection_id } => {
+                self.end(&connection_id, "timeout", None, None).await;
             }
             SfuEvent::Candidate {
                 connection_id,

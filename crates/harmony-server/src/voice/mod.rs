@@ -89,6 +89,9 @@ pub struct VoiceSettings {
     /// A connection whose gateway connection closed and was not resumed within this ends with
     /// reason `timeout` (§4.7). Default 30 s.
     pub gateway_grace: Duration,
+    /// A host offer the client does not answer within this is given up, and a client offer is no
+    /// longer ignored for it (V1r4). Default 10 s.
+    pub offer_timeout: Duration,
     /// How often connections are checked against permissions and deleted channels. Loss of
     /// `VIEW_CHANNEL` or `CONNECT` must end a connection within 5 s (§2.1). Default 2 s.
     pub recheck_period: Duration,
@@ -116,6 +119,7 @@ impl Default for VoiceSettings {
             room_limit: 25,
             connect_timeout: Duration::from_secs(30),
             gateway_grace: Duration::from_secs(30),
+            offer_timeout: Duration::from_secs(10),
             recheck_period: Duration::from_secs(2),
             move_grace: Duration::from_secs(10),
             signal_limit: (50, Duration::from_secs(10)),
