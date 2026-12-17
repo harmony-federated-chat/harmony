@@ -515,7 +515,7 @@ impl harmony_server::gateway::ServiceHooks for RetiredLog {
 
 #[tokio::test]
 async fn a_local_revocation_retires_the_device_for_the_extensions() {
-    two!(a, b, mesh);
+    two!(a, _b, mesh);
     let alice = a.actor("alice").await;
     let log = Arc::new(RetiredLog::default());
     a.state.gateway.add_hooks(log.clone());
