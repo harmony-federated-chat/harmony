@@ -302,3 +302,44 @@ async fn hooks_learn_the_profile_a_session_starts_with_before_it_subscribes() {
     raw.recv().await.unwrap();
     eventually(&rec, "continuity a@example.org Some(Baseline)").await;
 }
+
+#[tokio::test]
+async fn a_resumed_baseline_session_is_announced_again() {
+    let key = SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap());
+    let state = GatewayState::new(
+        GatewayConfig::default(),
+        Arc::new(BaselineTokens(key)),
+        Arc::new(StaticServices::new(["chat"])),
+    );
+    let rec = Arc::new(Recorder::default());
+    state.set_hooks(rec.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
+    let app = gateway_router::<()>(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut raw = Raw::open(&url).await;
+    raw.send(&ClientPayload::Identify(Identify { token: "t".into() }))
+        .await;
+    raw.recv().await.unwrap();
+    eventually(&rec, "continuity a@example.org Some(Baseline)").await;
+    drop(raw);
+    eventually(&rec, "disconnected a@example.org").await;
+    let mut raw = Raw::open(&url).await;
+    raw.send(&ClientPayload::Resume(harmony_core::gateway::Resume {
+        token: "t".into(),
+        s: 0,
+    }))
+    .await;
+    // The profile comes before `resumed`, which voice must not turn into a subscription.
+    for _ in 0..100 {
+        let lines = rec.lines();
+        if lines.iter().filter(|l| l.starts_with("continuity")).count() == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no second continuity announcement: {:?}", rec.lines());
+}

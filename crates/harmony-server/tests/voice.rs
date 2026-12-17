@@ -1390,3 +1390,47 @@ async fn a_restricted_session_gets_no_ice_servers() {
     let (status, body) = w.voice_call(&owner, "GET", "/ice-servers", None).await;
     assert_eq!(code(&body), "CONTINUITY_RESTRICTED", "{status} {body}");
 }
+
+#[tokio::test]
+async fn a_resumed_baseline_session_gets_no_voice_service() {
+    let w = world!();
+    let owner = w.user();
+    let (watcher, b) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&watcher, &b]).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(&b.fid, &b.session, Some(ContinuityProfile::Baseline))
+        .await;
+    voice.gateway_resumed(&b.fid, &b.session).await;
+    let (_, body) = join(&w, &b, &room.lounge, json!({})).await;
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{body}");
+}
+
+#[tokio::test]
+async fn a_retired_device_is_no_longer_baseline() {
+    let w = world!();
+    let owner = w.user();
+    let b = w.user();
+    let room = setup(&w, &owner, &[&b]).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(&b.fid, &b.session, Some(ContinuityProfile::Baseline))
+        .await;
+    voice.device_retired(&b.fid, &b.session).await;
+    enter(&w, &b, &room.lounge).await;
+}
+
+#[tokio::test]
+async fn a_failed_join_does_not_use_an_ice_slot() {
+    let Some(w) = World::voice_timed(turn_world_settings(1)).await else {
+        return;
+    };
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    // No gateway subscription: the join fails before credentials are issued.
+    let (_, body) = join(&w, &owner, &room.lounge, json!({})).await;
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{body}");
+    subscribe(&w, &owner).await;
+    let (status, body) = join(&w, &owner, &room.lounge, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

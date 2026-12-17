@@ -204,6 +204,10 @@ pub async fn revoke_local_session(
         .revoke_by_session_id(&fid.to_string(), session.as_str())
         .await?;
     let key = SessionKey::new(fid.clone(), session.clone());
+    // Extensions drop what they hold for the device at once (voice ends with `permission`).
+    if let Some(hooks) = state.gateway.hooks() {
+        hooks.device_retired(&key).await;
+    }
     state
         .gateway
         .hub()

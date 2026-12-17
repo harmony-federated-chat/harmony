@@ -499,3 +499,35 @@ async fn the_home_server_tells_the_actors_other_sessions_of_an_invalidation() {
     assert_eq!(event.invalid_since, now);
     drop(b);
 }
+
+#[derive(Default)]
+struct RetiredLog(std::sync::Mutex<Vec<String>>);
+
+impl harmony_server::gateway::ServiceHooks for RetiredLog {
+    fn device_retired<'a>(
+        &'a self,
+        key: &'a harmony_server::gateway::SessionKey,
+    ) -> harmony_server::gateway::BoxFuture<'a, ()> {
+        self.0.lock().unwrap().push(key.session.to_string());
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn a_local_revocation_retires_the_device_for_the_extensions() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let log = Arc::new(RetiredLog::default());
+    a.state.gateway.add_hooks(log.clone());
+    let now = harmony_server::identity::now_secs();
+    let (status, body) = a
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(alice.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(*log.0.lock().unwrap(), vec![alice.session_id.to_string()]);
+}

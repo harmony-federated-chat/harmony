@@ -349,9 +349,12 @@ impl Inner {
     }
 
     pub(crate) async fn retired(&self, fid: &str, session: &str) {
-        self.rooms()
-            .subs
-            .remove(&(fid.to_owned(), session.to_owned()));
+        {
+            let mut rooms = self.rooms();
+            let device = (fid.to_owned(), session.to_owned());
+            rooms.subs.remove(&device);
+            rooms.baseline.remove(&device);
+        }
         self.end_device(fid, session, "permission").await;
     }
 
@@ -384,6 +387,13 @@ impl Inner {
     pub(crate) async fn resumed(&self, fid: &str, session: &str) {
         {
             let mut rooms = self.rooms();
+            // A baseline session has no voice service, also after a resume (§9.2).
+            if rooms
+                .baseline
+                .contains(&(fid.to_owned(), session.to_owned()))
+            {
+                return;
+            }
             let sub = rooms
                 .subs
                 .entry((fid.to_owned(), session.to_owned()))
@@ -720,10 +730,6 @@ impl Inner {
             ));
         }
         self.check_room(channel_id, &caller.fid)?;
-        // The TURN credentials of the response count against the `/ice-servers` limit (§5.3).
-        let ice = self.ice_servers_for(caller)?;
-        // Every check passed: the move grant is spent now (§2.5).
-        self.take_move(&caller.fid, channel_id);
         let (server_mute, server_deaf) = match &community_id {
             Some(id) => stored(&self.chat, id, &caller.fid).await?,
             None => (false, false),
@@ -759,6 +765,10 @@ impl Inner {
             signals: VecDeque::new(),
         };
         let enforcement = conn.enforcement();
+        // Every check passed: the move grant is spent (§2.5), and the TURN credentials of the
+        // response count against the `/ice-servers` limit (§5.3).
+        let ice = self.ice_servers_for(caller)?;
+        self.take_move(&caller.fid, channel_id);
         // The limit check and the insert share one critical section, so simultaneous joins
         // cannot exceed the limit. One room per actor per host (§2.3): the actor's other
         // connections are replaced.
@@ -800,8 +810,13 @@ impl Inner {
         }
         self.watch_media(&connection_id, 0);
         let call = if is_dm {
-            self.call_joined(&caller.fid, channel_id, &access.recipients, ring)
-                .await
+            self.call_joined(
+                &caller.fid,
+                channel_id,
+                &access.recipients,
+                ring && caller.continuity.is_none(),
+            )
+            .await
         } else {
             Value::Null
         };
@@ -1034,6 +1049,44 @@ impl Inner {
         }
     }
 
+    /// The permission must hold in each channel the member is connected to, as on the channel
+    /// route; channels already in `checked` are skipped, and the connections are re-read until
+    /// nothing new appears.
+    async fn check_connected(
+        &self,
+        caller: &Caller,
+        community_id: &str,
+        fid: &str,
+        body: &ModerateBody,
+        checked: &mut HashSet<String>,
+    ) -> Result<(), ChatError> {
+        loop {
+            let fresh: Vec<String> = self
+                .rooms()
+                .conns
+                .values()
+                .filter(|c| {
+                    c.state.fid == fid && c.state.community_id.as_deref() == Some(community_id)
+                })
+                .map(|c| c.state.channel_id.clone())
+                .filter(|cid| !checked.contains(cid))
+                .collect();
+            if fresh.is_empty() {
+                return Ok(());
+            }
+            for cid in fresh {
+                let access = access::channel_access(&self.chat, &caller.fid, &cid).await?;
+                if body.server_mute.is_some() {
+                    access.require(perms::MUTE_MEMBERS)?;
+                }
+                if body.server_deaf.is_some() {
+                    access.require(perms::DEAFEN_MEMBERS)?;
+                }
+                checked.insert(cid);
+            }
+        }
+    }
+
     /// `PATCH /communities/{id}/members/{fid}/voice` (§2.5): for a member who is not connected.
     pub(crate) async fn member_flags(
         &self,
@@ -1046,22 +1099,10 @@ impl Inner {
         let pool = self.chat.pool();
         // A connected target is moderated in its current channel, like the channel route
         // (§2.5); otherwise the permission must hold in some voice channel of the community.
-        let current: HashSet<String> = self
-            .rooms()
-            .conns
-            .values()
-            .filter(|c| c.state.fid == fid && c.state.community_id.as_deref() == Some(community_id))
-            .map(|c| c.state.channel_id.clone())
-            .collect();
-        for cid in &current {
-            let access = access::channel_access(&self.chat, &caller.fid, cid).await?;
-            if body.server_mute.is_some() {
-                access.require(perms::MUTE_MEMBERS)?;
-            }
-            if body.server_deaf.is_some() {
-                access.require(perms::DEAFEN_MEMBERS)?;
-            }
-        }
+        let mut checked = HashSet::new();
+        self.check_connected(caller, community_id, fid, &body, &mut checked)
+            .await?;
+        let current_empty = checked.is_empty();
         let mut bits = 0;
         for channel in access::channels(pool, community_id).await? {
             if channel.kind == "voice" {
@@ -1078,7 +1119,7 @@ impl Inner {
             (body.server_mute.is_some(), perms::MUTE_MEMBERS),
             (body.server_deaf.is_some(), perms::DEAFEN_MEMBERS),
         ] {
-            if wanted && current.is_empty() && !perms::is_all(bits) && bits & bit == 0 {
+            if wanted && current_empty && !perms::is_all(bits) && bits & bit == 0 {
                 return Err(ChatError::missing_permission(perms::name(bit)));
             }
         }
@@ -1086,6 +1127,9 @@ impl Inner {
             .await?
             .ok_or_else(ChatError::not_found)?;
         members::check_target(&community, &target)?;
+        // A join during the awaits above is checked too, right before the flags apply.
+        self.check_connected(caller, community_id, fid, &body, &mut checked)
+            .await?;
         let (mute, deaf) = self
             .set_server_flags(
                 caller,

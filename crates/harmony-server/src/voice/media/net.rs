@@ -8,7 +8,10 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,6 +31,9 @@ const MAX_TCP_PER_IP: usize = 16;
 /// A TCP connection that sends nothing for this long is closed. Media and ICE consent checks
 /// (every few seconds) keep live ones busy.
 const TCP_IDLE: Duration = Duration::from_secs(30);
+/// A TCP connection the engine has not answered by now (no valid STUN for a known ufrag) is
+/// closed, whatever it sends.
+const TCP_HANDSHAKE: Duration = Duration::from_secs(5);
 
 /// The open ICE-TCP connections: in total and per source address.
 #[derive(Clone, Default)]
@@ -46,8 +52,13 @@ impl TcpSlots {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A slot for `ip`, unless its share or the total is used up.
+    /// A slot for `ip`, unless its share or the total is used up. IPv6 sources share by /64
+    /// (one subscriber holds a whole /64), IPv4 by address.
     fn acquire(&self, ip: IpAddr) -> Option<TcpSlot> {
+        let ip = match ip {
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+            v4 => v4,
+        };
         let mut map = self.map();
         if map.values().sum::<usize>() >= MAX_TCP
             || map.get(&ip).copied().unwrap_or(0) >= MAX_TCP_PER_IP
@@ -186,7 +197,7 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
             let _ = stream.set_nodelay(true);
             let tx = to_engine.clone();
             tokio::spawn(async move {
-                serve_tcp(stream, peer, tx, TCP_IDLE).await;
+                serve_tcp(stream, peer, tx, TCP_IDLE, TCP_HANDSHAKE).await;
                 drop(slot);
             });
         }
@@ -201,6 +212,7 @@ async fn serve_tcp(
     peer: SocketAddr,
     to_engine: mpsc::Sender<NetIn>,
     idle: Duration,
+    handshake: Duration,
 ) {
     let (mut read, mut write) = stream.into_split();
     let (writer, mut frames) = mpsc::channel::<Vec<u8>>(256);
@@ -211,8 +223,12 @@ async fn serve_tcp(
     {
         return;
     }
+    // Set when the engine first writes to the connection: it matched the peer.
+    let routed = Arc::new(AtomicBool::new(false));
+    let marked = routed.clone();
     let sender = tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
+            marked.store(true, Ordering::Relaxed);
             let Ok(len) = u16::try_from(frame.len()) else {
                 continue;
             };
@@ -225,14 +241,23 @@ async fn serve_tcp(
         }
     });
     let mut deadline = tokio::time::Instant::now() + idle;
+    let unrouted = async {
+        tokio::time::sleep(handshake).await;
+        if routed.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(unrouted);
     loop {
-        let frame = tokio::time::timeout_at(deadline, async {
-            let len = read.read_u16().await?;
-            let mut data = vec![0u8; usize::from(len)];
-            read.read_exact(&mut data).await?;
-            Ok::<_, io::Error>(data)
-        })
-        .await;
+        let frame = tokio::select! {
+            frame = tokio::time::timeout_at(deadline, async {
+                let len = read.read_u16().await?;
+                let mut data = vec![0u8; usize::from(len)];
+                read.read_exact(&mut data).await?;
+                Ok::<_, io::Error>(data)
+            }) => frame,
+            () = &mut unrouted => break,
+        };
         let Ok(Ok(data)) = frame else { break };
         if data.is_empty() {
             continue;
@@ -276,7 +301,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            serve_tcp(stream, peer, tx, Duration::from_millis(150)).await;
+            serve_tcp(
+                stream,
+                peer,
+                tx,
+                Duration::from_millis(150),
+                Duration::from_secs(5),
+            )
+            .await;
         });
         let mut client = TcpStream::connect(addr).await.unwrap();
         let ping = tokio::spawn(async move {
@@ -298,5 +330,76 @@ mod tests {
         .await;
         ping.abort();
         assert_eq!(closed, Ok(true), "the connection must idle out");
+    }
+
+    #[test]
+    fn an_ipv6_slot_is_shared_by_the_whole_64() {
+        let slots = TcpSlots::default();
+        let held: Vec<_> = (0..MAX_TCP_PER_IP)
+            .map(|i| slots.acquire(format!("2001:db8:1:2::{i:x}").parse().unwrap()))
+            .collect();
+        assert!(held.iter().all(Option::is_some));
+        assert!(
+            slots
+                .acquire("2001:db8:1:2:ffff::1".parse().unwrap())
+                .is_none()
+        );
+        assert!(slots.acquire("2001:db8:1:3::1".parse().unwrap()).is_some());
+    }
+
+    async fn serve_pair(idle: Duration, handshake: Duration) -> (TcpStream, mpsc::Receiver<NetIn>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_tcp(stream, peer, tx, idle, handshake).await;
+        });
+        (TcpStream::connect(addr).await.unwrap(), rx)
+    }
+
+    /// Frames with content every 20 ms; true when the server closed within `within`.
+    async fn closes_despite_frames(
+        mut client: TcpStream,
+        mut rx: mpsc::Receiver<NetIn>,
+        answer: bool,
+        within: Duration,
+    ) -> bool {
+        let ping = tokio::spawn(async move {
+            for _ in 0..100 {
+                if client.write_all(&[0, 1, 7]).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let closed = tokio::time::timeout(within, async {
+            while let Some(m) = rx.recv().await {
+                match m {
+                    NetIn::TcpClosed { .. } => return true,
+                    NetIn::TcpOpen { writer, .. } if answer => {
+                        writer.send(vec![1]).await.unwrap();
+                        std::mem::forget(writer);
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
+        ping.abort();
+        closed == Ok(true)
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_engine_never_answers_is_closed_despite_frames() {
+        let (client, rx) = serve_pair(Duration::from_secs(5), Duration::from_millis(150)).await;
+        assert!(closes_despite_frames(client, rx, false, Duration::from_millis(800)).await);
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_engine_answered_stays_open() {
+        let (client, rx) = serve_pair(Duration::from_secs(5), Duration::from_millis(150)).await;
+        assert!(!closes_despite_frames(client, rx, true, Duration::from_millis(500)).await);
     }
 }
