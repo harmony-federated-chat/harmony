@@ -346,7 +346,7 @@ impl Inner {
         // was queued for the old one is gone, so the SFU resends the tracks and its
         // outstanding offer like after a resume (V1r4).
         for id in self.device_conns(fid, session) {
-            self.sfu.resync(&id).await;
+            self.resync(&id).await;
         }
     }
 
@@ -414,8 +414,25 @@ impl Inner {
             sub.epoch += 1;
         }
         for id in self.device_conns(fid, session) {
-            self.sfu.resync(&id).await;
+            self.resync(&id).await;
         }
+    }
+
+    /// After a resume or a new gateway connection of the device: the stored answer to its last
+    /// offer goes first, so a client whose answer was lost completes its offer instead of
+    /// rolling it back for the host's, which the SFU then sends again with the tracks (§8.4).
+    async fn resync(&self, id: &str) {
+        let answered = self
+            .with_conn(id, |c| {
+                let device = (c.state.fid.clone(), c.state.session_id.clone());
+                c.answered.clone().map(|a| (device, a))
+            })
+            .flatten();
+        if let Some(((fid, session), (seq, answer))) = answered {
+            let data = json!({ "connection_id": id, "sdp": answer, "seq": seq });
+            self.send(&fid, &session, "rtc.answer", &data).await;
+        }
+        self.sfu.resync(id).await;
     }
 
     /// The session's continuity profile changed (§9.2). Restricted and baseline sessions
@@ -1229,9 +1246,12 @@ impl Inner {
         data: &Value,
     ) -> Result<(), ChatError> {
         let result = self.run_command(fid, session, name, data).await;
-        // Every refusal of an offer names it, whatever failed first (§4.2 rule 5, V1m).
+        // Every refusal of an offer or answer names it, whatever failed first (§4.2 rules 4
+        // and 5, V1m).
         match (result, data.get("seq").and_then(Value::as_u64)) {
-            (Err(e), Some(seq)) if name == "rtc.offer" => Err(e.with("seq", seq)),
+            (Err(e), Some(seq)) if name == "rtc.offer" || name == "rtc.answer" => {
+                Err(e.with("seq", seq))
+            }
             (result, _) => result,
         }
     }
@@ -1338,17 +1358,30 @@ impl Inner {
                 Ok(())
             }
             "rtc.answer" => {
+                let seq = seq(data)?;
+                if let Some(error) = data.get("error") {
+                    // The client cannot apply our offer: negotiation cannot converge, so the
+                    // connection ends and the client joins anew (§4.2 rule 4). A refusal of
+                    // another offer is stale.
+                    if host_offer == Some(seq) {
+                        tracing::debug!(connection = %id, seq, %error, "host offer refused");
+                        self.end(&id, "media_failed", None, None).await;
+                    }
+                    return Ok(());
+                }
                 let sdp = text(data, "sdp")?;
                 if sdp.len() > sdp::MAX_SDP {
                     return Err(invalid_offer("the SDP is larger than 64 KiB"));
                 }
-                let seq = seq(data)?;
+                self.sfu.answer(&id, sdp, seq).await.map_err(sfu_error)?;
+                // Only an answer the SFU took settles the offer: a refused one leaves it
+                // outstanding, and client offers ignored (rule 4).
                 self.with_conn(&id, |c| {
                     if c.host_offer == Some(seq) {
                         c.host_offer = None;
                     }
                 });
-                self.sfu.answer(&id, sdp, seq).await.map_err(sfu_error)
+                Ok(())
             }
             "rtc.candidate" => {
                 let candidate = data.get("candidate").and_then(Value::as_str);
@@ -1401,7 +1434,7 @@ impl Inner {
             SfuEvent::Failed { connection_id } => {
                 // Not here: `end` waits for the SFU's event queue, which waits for this.
                 self.after(Duration::ZERO, move |me| async move {
-                    me.end(&connection_id, "timeout", None, None).await;
+                    me.end(&connection_id, "media_failed", None, None).await;
                 });
             }
             SfuEvent::Candidate {

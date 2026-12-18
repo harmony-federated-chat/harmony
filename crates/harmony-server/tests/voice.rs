@@ -1563,8 +1563,93 @@ async fn a_failed_media_connection_is_ended() {
     }
     let disconnect = events(&w, &member, "voice.disconnect");
     assert_eq!(disconnect.len(), 1, "{disconnect:?}");
-    assert_eq!(disconnect[0]["reason"], "timeout");
+    assert_eq!(disconnect[0]["reason"], "media_failed");
     assert!(w.sfu.participant(&conn).is_none());
+}
+
+/// V1r4 round 3: a client that cannot apply the host's offer says so (`rtc.answer` with
+/// `error` and the offer's `seq`); the host ends the connection with `media_failed`, so the
+/// client joins again with a fresh peer. A refusal of another offer is ignored.
+#[tokio::test]
+async fn a_client_that_cannot_apply_the_host_offer_is_ended_with_media_failed() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
+    command(&w, &member, "rtc.offer", data).await.unwrap();
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: conn.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    let stale = json!({ "connection_id": conn, "seq": 2, "error": "cannot apply" });
+    command(&w, &member, "rtc.answer", stale).await.unwrap();
+    assert!(events(&w, &member, "voice.disconnect").is_empty());
+    assert!(w.sfu.participant(&conn).is_some());
+    let refusal = json!({ "connection_id": conn, "seq": 1, "error": "cannot apply" });
+    command(&w, &member, "rtc.answer", refusal).await.unwrap();
+    let disconnect = wait_for(&w, &member, "voice.disconnect", Duration::from_secs(2), |e| {
+        e["connection_id"] == conn.as_str()
+    })
+    .await
+    .expect("the connection is ended");
+    assert_eq!(disconnect["reason"], "media_failed");
+    assert!(w.sfu.participant(&conn).is_none());
+    assert!(
+        !w.sfu
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Answer(..))),
+        "a refusal is not an answer for the SFU"
+    );
+}
+
+/// V1r4 round 3: an answer the SFU refuses leaves the host offer outstanding in the voice
+/// module (client offers stay ignored), and the refusal names the offer (`details.seq`).
+#[tokio::test]
+async fn a_refused_answer_keeps_the_host_offer_and_names_its_seq() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
+    command(&w, &member, "rtc.offer", data).await.unwrap();
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: conn.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    w.sfu.refuse_answers();
+    let refused = w
+        .voice
+        .as_ref()
+        .unwrap()
+        .command(
+            &member.fid,
+            &member.session,
+            "rtc.answer",
+            &json!({ "connection_id": conn, "sdp": "v=0 answer", "seq": 1 }),
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.details().get("seq"), Some(&json!(1)), "{refused:?}");
+    let next = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 2 });
+    command(&w, &member, "rtc.offer", next).await.unwrap();
+    assert_eq!(events(&w, &member, "rtc.answer").len(), 1, "ignored");
+    let offers = w
+        .sfu
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Offer(..)))
+        .count();
+    assert_eq!(offers, 1);
 }
 
 /// V1r4 (v1c 7): a join replaced while its `add` is still pending leaves no peer behind.

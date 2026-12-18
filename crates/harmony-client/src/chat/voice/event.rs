@@ -44,8 +44,9 @@ pub enum VoiceEvent {
         by: Option<String>,
     },
     /// This device's connection was lost without the host saying so (the gateway reconnected
-    /// without resuming and `voice.ready` no longer has it). The client joins again by itself;
-    /// [`VoiceEvent::Joined`] follows.
+    /// without resuming and `voice.ready` no longer has it), or the host ended it because its
+    /// media could not go on (`voice.disconnect` reason `media_failed`, §4.7). The client joins
+    /// again by itself; [`VoiceEvent::Joined`] follows.
     Lost {
         /// The room.
         channel_id: String,

@@ -2485,6 +2485,8 @@ async fn notification_settings_sync_across_devices() {
 struct ScriptedMedia {
     log: std::sync::Mutex<Vec<String>>,
     camera: std::sync::atomic::AtomicBool,
+    /// While set, host offers cannot be applied.
+    refuse_offers: std::sync::atomic::AtomicBool,
     keys: std::sync::Mutex<Vec<KeyUpdate>>,
 }
 
@@ -2493,6 +2495,7 @@ impl ScriptedMedia {
         Arc::new(Self {
             log: std::sync::Mutex::default(),
             camera: std::sync::atomic::AtomicBool::new(false),
+            refuse_offers: std::sync::atomic::AtomicBool::new(false),
             keys: std::sync::Mutex::default(),
         })
     }
@@ -2548,7 +2551,18 @@ impl PeerMedia for Media {
     ) -> harmony_client::gateway::transport::BoxFuture<'_, harmony_client::chat::ChatResult<String>>
     {
         self.0.note(format!("accept_offer {sdp}"));
-        Box::pin(async { Ok("v=0\r\ns=client-answer\r\n".to_owned()) })
+        let refuse = self
+            .0
+            .refuse_offers
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if refuse {
+                return Err(harmony_client::chat::ChatError::Protocol(
+                    "the offer cannot be applied".into(),
+                ));
+            }
+            Ok("v=0\r\ns=client-answer\r\n".to_owned())
+        })
     }
 
     fn accept_answer(
@@ -3044,6 +3058,70 @@ async fn moderators_mute_move_and_disconnect_and_a_moved_client_joins_again() {
         .await;
     assert_eq!(reason, "disconnected");
     assert!(bob.c().voice_own().is_none());
+}
+
+/// V1r4 round 3: a host offer the media cannot apply is refused to the host, which ends the
+/// connection with `media_failed`; the client joins again by itself, with a new connection and
+/// a new media engine from the same factory, and the app hears `Lost` and `Joined`, not
+/// `Disconnected`.
+#[tokio::test]
+async fn a_client_that_cannot_apply_a_host_offer_joins_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let first_conn = bob.c().voice_own().unwrap().connection_id;
+    media_log_has(&media, "accept_answer v=0").await;
+    media
+        .refuse_offers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.sfu
+        .emit(harmony_server::voice::SfuEvent::Offer {
+            connection_id: first_conn.clone(),
+            sdp: "v=0\r\ns=host-offer\r\n".into(),
+            seq: 1,
+        })
+        .await;
+    let conn = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event: VoiceEvent::Disconnected { reason, .. },
+                ..
+            } => panic!("disconnected ({reason}) instead of joining again"),
+            Event::Voice {
+                event:
+                    VoiceEvent::Joined {
+                        channel_id,
+                        connection_id,
+                    },
+                ..
+            } if *channel_id == room && *connection_id != first_conn => {
+                Some(connection_id.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(!w.sfu.connections().contains(&first_conn));
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("made for"))
+            .count(),
+        2
+    );
+    assert!(media.log().iter().any(|l| l == "close"));
+    assert_eq!(bob.c().voice_own().unwrap().connection_id, conn);
 }
 
 // ---- media encryption (V1f) ---------------------------------------------------------------

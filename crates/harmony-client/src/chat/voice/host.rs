@@ -331,6 +331,20 @@ impl<S: ClientStorage> Inner<S> {
             .is_some_and(|s| s.connection_id == connection_id);
         let to = data["to_channel_id"].as_str().map(str::to_owned);
         let reason = data["reason"].as_str().unwrap_or_default().to_owned();
+        if ours && reason == "media_failed" {
+            // The media could not go on (§4.7): join the same room anew with a fresh peer, like
+            // after a lost connection.
+            let channel_id = channel_id.to_owned();
+            let this = Arc::clone(self);
+            crate::rt::spawn(async move {
+                this.voice_end(&channel_id);
+                this.voice_emit(VoiceEvent::Lost {
+                    channel_id: channel_id.clone(),
+                });
+                this.voice_rejoin(&channel_id).await;
+            });
+            return;
+        }
         let rejoin = if ours {
             // The moved device joins the new room with the same media factory (§2.5).
             self.voice_end(channel_id);

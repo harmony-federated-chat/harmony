@@ -57,6 +57,8 @@ pub struct FakeSfu {
     offering: Mutex<Vec<String>>,
     /// While set, `add` completes only when this is notified (the participant appears then).
     add_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// While set, `answer` refuses every answer.
+    refuse_answers: Mutex<bool>,
     sink: OnceLock<SfuSink>,
 }
 
@@ -108,6 +110,11 @@ impl FakeSfu {
     /// voice module: client offers meet it until [`FakeSfu::emit`] sends an offer.
     pub fn offer_in_flight(&self, connection_id: &str) {
         lock(&self.offering).push(connection_id.to_owned());
+    }
+
+    /// From now on `answer` refuses every answer (`SfuError::Invalid`).
+    pub fn refuse_answers(&self) {
+        *lock(&self.refuse_answers) = true;
     }
 
     /// Makes the next `add` wait until the returned handle is notified (`notify_one`), as when
@@ -212,7 +219,12 @@ impl Sfu for FakeSfu {
             sdp.to_owned(),
             seq,
         ));
-        Box::pin(async { Ok(()) })
+        let result = if *lock(&self.refuse_answers) {
+            Err(SfuError::Invalid("refused".to_owned()))
+        } else {
+            Ok(())
+        };
+        Box::pin(async move { result })
     }
 
     fn answered(&self, connection_id: &str, seq: u64) -> BoxFuture<'_, ()> {

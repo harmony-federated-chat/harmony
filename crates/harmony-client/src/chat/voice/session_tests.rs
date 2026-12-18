@@ -213,16 +213,36 @@ async fn glare_rolls_the_own_offer_back_answers_and_offers_again() {
     assert!(!media.log().iter().any(|l| l == "accept_answer x"));
 }
 
+/// V1r4 round 3: a host offer the media cannot apply is answered with a refusal naming its
+/// `seq` (the host ends the connection, and the client joins again); the same offer sent again
+/// gets the same refusal, without a second try.
 #[tokio::test]
-async fn a_failing_accept_reports_and_does_not_answer() {
+async fn a_host_offer_the_media_cannot_apply_is_refused_to_the_host() {
     let (s, media, io) = session();
     *media.fail_answer.lock().unwrap() = true;
     s.on_dispatch("rtc.offer", &host_offer(1)).await;
-    assert!(io.sent("rtc.answer").is_empty());
+    let refusals = io.sent("rtc.answer");
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0]["connection_id"], "conn1");
+    assert_eq!(refusals[0]["seq"], 1);
+    assert!(refusals[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(refusals[0].get("sdp").is_none());
     assert!(matches!(
         io.events().last(),
         Some(VoiceEvent::SignalError { command, code, .. }) if command == "rtc.offer" && code == "MEDIA"
     ));
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    let again = io.sent("rtc.answer");
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[0], again[1]);
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("accept_offer"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -573,10 +593,35 @@ async fn a_host_offer_answered_already_gets_the_same_answer_again() {
 async fn a_host_offer_whose_answer_was_refused_is_answered_anew() {
     let (s, media, io) = session();
     s.on_dispatch("rtc.offer", &host_offer(1)).await;
-    s.on_command_error("rtc.answer", "VALIDATION_FAILED", &json!({}))
+    s.on_command_error("rtc.answer", "VALIDATION_FAILED", &json!({ "seq": 1 }))
         .await;
     s.on_dispatch("rtc.offer", &host_offer(1)).await;
     assert_eq!(io.sent("rtc.answer").len(), 2);
+    assert_eq!(
+        media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("accept_offer"))
+            .count(),
+        2
+    );
+}
+
+/// V1r4 round 3: a late refusal of an older answer (or one that names no offer) leaves the
+/// stored answer to the newer offer alone: that offer sent again gets it, not a second try.
+#[tokio::test]
+async fn a_refusal_of_an_older_answer_keeps_the_stored_answer() {
+    let (s, media, io) = session();
+    s.on_dispatch("rtc.offer", &host_offer(1)).await;
+    s.on_dispatch("rtc.offer", &host_offer(2)).await;
+    s.on_command_error("rtc.answer", "VALIDATION_FAILED", &json!({ "seq": 1 }))
+        .await;
+    s.on_command_error("rtc.answer", "VALIDATION_FAILED", &json!({}))
+        .await;
+    s.on_dispatch("rtc.offer", &host_offer(2)).await;
+    let answers = io.sent("rtc.answer");
+    assert_eq!(answers.len(), 3);
+    assert_eq!(answers[1], answers[2]);
     assert_eq!(
         media
             .log()

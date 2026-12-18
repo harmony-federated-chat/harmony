@@ -994,7 +994,7 @@ async fn a_refused_answer_keeps_the_host_offer_and_sends_it_again() {
 }
 
 /// V1r4 round 2 (v1c 5): a peer that dies (the client closed DTLS) ends the connection with
-/// `timeout`. The SFU reports it from its event queue, which `end` waits on: no deadlock.
+/// `media_failed` (round 3: the client joins again). The SFU reports it from its event queue, which `end` waits on: no deadlock.
 #[tokio::test]
 async fn a_closed_peer_ends_the_connection() {
     let w = media_world!();
@@ -1012,7 +1012,10 @@ async fn a_closed_peer_ends_the_connection() {
         );
         step(&w, &mut [&mut b], 50).await;
     }
-    assert_eq!(events(&w, &a.u, "voice.disconnect")[0]["reason"], "timeout");
+    assert_eq!(
+        events(&w, &a.u, "voice.disconnect")[0]["reason"],
+        "media_failed"
+    );
     // The event queue still runs: b hears that a left.
     while !events(&w, &b.u, "voice_state.remove")
         .iter()
@@ -1021,6 +1024,112 @@ async fn a_closed_peer_ends_the_connection() {
         assert!(start.elapsed() < Duration::from_secs(5), "b never heard");
         step(&w, &mut [&mut b], 50).await;
     }
+}
+
+/// Runs `a` and `b` until the host ended `a`'s connection; returns the reason.
+async fn wait_ended(w: &World, a: &mut Peer, b: &mut Peer) -> Value {
+    let start = Instant::now();
+    loop {
+        if let Some(e) = events(w, &a.u, "voice.disconnect").pop() {
+            return e["reason"].clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "not ended");
+        step(w, &mut [&mut *a, &mut *b], 50).await;
+    }
+}
+
+/// V1r4 round 3: a host offer still unanswered a timeout after its third resend ends the
+/// connection with `media_failed` (the client joins again); it was never changed.
+#[tokio::test]
+async fn a_host_offer_unanswered_after_three_resends_ends_the_connection() {
+    let Some((w, _sfu)) = media_world_timed(Duration::from_millis(400)).await else {
+        return;
+    };
+    let (mut a, mut b, seq, sdp, _answer) = applied_host_offer(&w).await;
+    assert_eq!(wait_ended(&w, &mut a, &mut b).await, "media_failed");
+    let offers = host_offers(&w, &a);
+    assert_eq!(offers.len(), 4, "the offer and 3 resends: {offers:?}");
+    assert!(offers.iter().all(|o| *o == (seq, sdp.clone())));
+}
+
+/// V1r4 round 3: an answer whose m-lines match the offer but that str0m refuses (here: the
+/// answer claims ICE lite like the host) ends the connection instead of a new offer with new
+/// mids in the old m-lines.
+#[tokio::test]
+async fn an_answer_the_media_stack_refuses_ends_the_connection() {
+    let w = media_world!();
+    let (mut a, mut b, seq, _sdp, answer) = applied_host_offer(&w).await;
+    let lite = answer.replacen("t=0 0\r\n", "t=0 0\r\na=ice-lite\r\n", 1);
+    assert_ne!(lite, answer, "no t= line in {answer}");
+    let refused = send_answer(&w, &a, seq, &lite).await;
+    assert_eq!(refused, Err("VALIDATION_FAILED".to_owned()));
+    assert_eq!(wait_ended(&w, &mut a, &mut b).await, "media_failed");
+    assert!(
+        host_offers(&w, &a).iter().all(|(s, _)| *s == seq),
+        "no new offer"
+    );
+}
+
+/// V1r4 round 3 (resume glare): the host answered the client's offer N, then offered M, and
+/// both were lost with the gateway connection. After the resume the host sends its answer to N
+/// before M, so the client completes N instead of rolling it back for M.
+#[tokio::test]
+async fn a_resume_sends_the_answer_to_the_client_offer_before_the_host_offer() {
+    let w = media_world!();
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other]).await;
+    let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
+    connect(&w, &mut [&mut a]).await;
+    a.auto_answer = false;
+    let (sdp, n) = a.c.renegotiate();
+    command(
+        &w,
+        &a.u,
+        "rtc.offer",
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": n }),
+    )
+    .await
+    .expect("the offer is accepted");
+    let lost = answer_for(&w, &a, n).expect("answered");
+    let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
+    let start = Instant::now();
+    while host_offers(&w, &a).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no host offer");
+        step(&w, &mut [&mut a, &mut b], 20).await;
+    }
+    let m = host_offers(&w, &a)[0].0;
+    let mark = w.voice_events.of_session(&a.u.fid, &a.u.session).len();
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&a.u.fid, &a.u.session);
+    voice.gateway_resumed(&a.u.fid, &a.u.session).await;
+    let signals = |w: &World| -> Vec<(String, u64)> {
+        w.voice_events.of_session(&a.u.fid, &a.u.session)[mark..]
+            .iter()
+            .filter(|(name, d)| {
+                (name == "rtc.answer" || name == "rtc.offer") && d["connection_id"] == a.conn.as_str()
+            })
+            .map(|(name, d)| (name.clone(), d["seq"].as_u64().unwrap()))
+            .collect()
+    };
+    let start = Instant::now();
+    while !signals(&w).contains(&("rtc.offer".to_owned(), m)) {
+        assert!(start.elapsed() < Duration::from_secs(5), "M not sent again");
+        step(&w, &mut [&mut b], 20).await;
+    }
+    let after = signals(&w);
+    let answer_at = after
+        .iter()
+        .position(|s| *s == ("rtc.answer".to_owned(), n))
+        .unwrap_or_else(|| panic!("no answer to N again: {after:?}"));
+    let offer_at = after
+        .iter()
+        .position(|s| *s == ("rtc.offer".to_owned(), m))
+        .unwrap();
+    assert!(answer_at < offer_at, "{after:?}");
+    // The client completes N with the answer sent again, then answers M.
+    assert_eq!(answer_for(&w, &a, n).as_deref(), Some(lost.as_str()));
+    a.c.accept_answer(&lost).await;
+    hears(&w, &mut a, &mut b).await;
 }
 
 /// V1m 2: the real engine reports a client offer that meets its own, and leaves its tracks.

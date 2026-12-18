@@ -47,6 +47,8 @@ use crate::voice::sfu::{
 /// says the `rtc.answer` was sent ([`Command::Answered`]), so the client has it first (§4.2
 /// rule 4). This is the longest it waits, should that message never come.
 const HOLD_AFTER_CLIENT_OFFER: Duration = Duration::from_secs(2);
+/// Resends of one unanswered host offer before the connection is given up (§4.2 rule 4).
+const OFFER_RESENDS: u32 = 3;
 /// How often speaking sets are checked.
 const TICK: Duration = Duration::from_millis(50);
 /// How often forwarded layers are re-chosen.
@@ -214,6 +216,8 @@ struct Outstanding {
     sdp: String,
     /// When it was last sent.
     at: Instant,
+    /// Times it was sent again because it went unanswered.
+    resent: u32,
 }
 
 /// One participant: its PeerConnection and what flows through it.
@@ -239,22 +243,6 @@ struct Peer {
     dead: bool,
     /// [`SfuEvent::Failed`] was sent for this peer.
     failed: bool,
-}
-
-impl Peer {
-    /// The outstanding host offer is gone without an answer (str0m used it up on an answer it
-    /// refused): what it added is not there, what it stopped is stopped in the next one, which
-    /// is made at once.
-    fn reset_offered(&mut self) {
-        self.outs.retain(|o| o.state != OutState::Offered);
-        for out in &mut self.outs {
-            if out.state == OutState::Stopping {
-                out.state = OutState::Gone;
-            }
-        }
-        self.needs_offer = true;
-        self.hold_until = None;
-    }
 }
 
 /// A media packet on its way to the receivers.
@@ -611,8 +599,9 @@ impl Engine {
             .sdp_api()
             .accept_answer(outstanding.pending, answer)
         {
-            // str0m used the offer up: its tracks can only be offered anew.
-            peer.reset_offered();
+            // str0m used the offer up, and a new one would put new mids in m-lines the client
+            // may have applied: the connection ends, and the client joins anew (§4.2 rule 4).
+            self.died(id);
             return Err(SfuError::Invalid(format!(
                 "the answer cannot be accepted: {e}"
             )));
@@ -808,16 +797,23 @@ impl Engine {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        // A host offer nobody answers is sent again, unchanged, until it is answered (§4.2
-        // rule 4).
+        // A host offer nobody answers is sent again, unchanged, until it is answered; still
+        // unanswered after its last resend, the connection is given up and the client joins
+        // anew (§4.2 rule 4).
         let mut resend = Vec::new();
-        for (id, peer) in &mut self.peers {
+        let mut give_up = Vec::new();
+        for (id, peer) in self.peers.iter_mut().filter(|(_, p)| !p.dead) {
             if let Some(o) = peer
                 .offer
                 .as_mut()
                 .filter(|o| now.duration_since(o.at) >= self.offer_timeout)
             {
+                if o.resent >= OFFER_RESENDS {
+                    give_up.push(id.clone());
+                    continue;
+                }
                 o.at = now;
+                o.resent += 1;
                 resend.push(SfuEvent::Offer {
                     connection_id: id.clone(),
                     sdp: o.sdp.clone(),
@@ -827,6 +823,9 @@ impl Engine {
         }
         for event in resend {
             self.send(event);
+        }
+        for id in give_up {
+            self.died(&id);
         }
         let changes: Vec<(String, Vec<String>, Option<String>)> = self
             .rooms
@@ -1335,6 +1334,7 @@ impl Engine {
             pending,
             sdp: sdp.clone(),
             at: Instant::now(),
+            resent: 0,
         });
         let tracks = Self::mapping(peer);
         self.dirty.insert(id.to_owned());

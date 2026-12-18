@@ -168,9 +168,10 @@ pub enum SfuEvent {
         /// The `data` of the dispatch, without `connection_id`.
         data: Value,
     },
-    /// The connection's media failed for good (its peer died, V1r4): the voice module ends it
-    /// with reason `timeout` at once, so the client joins again instead of waiting for the
-    /// setup or loss timer.
+    /// The connection's media failed for good (its peer died, V1r4), or its negotiation cannot
+    /// converge (an offer unanswered after its last resend, an answer the media stack refused;
+    /// §4.2 rule 4): the voice module ends it with reason `media_failed` at once, so the client
+    /// joins again instead of waiting for the setup or loss timer.
     Failed {
         /// The connection.
         connection_id: String,

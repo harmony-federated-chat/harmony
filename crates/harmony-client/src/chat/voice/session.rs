@@ -331,7 +331,18 @@ impl VoiceSession {
                     *lock(&self.sent_answer) = Some((seq, data.clone()));
                     self.io.send("rtc.answer", data);
                 }
-                Err(err) => self.media_error("rtc.offer", &err.to_string()),
+                Err(err) => {
+                    // We cannot apply it: the host ends the connection and we join anew
+                    // (§4.2 rule 4). The same offer sent again gets the same refusal.
+                    let data = json!({
+                        "connection_id": self.connection_id,
+                        "seq": seq,
+                        "error": err.to_string(),
+                    });
+                    *lock(&self.sent_answer) = Some((seq, data.clone()));
+                    self.io.send("rtc.answer", data);
+                    self.media_error("rtc.offer", &err.to_string());
+                }
             }
             self.neg().host_offer_done();
         }
@@ -349,8 +360,15 @@ impl VoiceSession {
             return;
         }
         if command == "rtc.answer" {
-            // The host keeps its offer and sends it again: it is answered anew then.
-            *lock(&self.sent_answer) = None;
+            // The host keeps its offer and sends it again: it is answered anew then. A late
+            // refusal of an older answer leaves the newer one alone.
+            let mut sent = lock(&self.sent_answer);
+            if sent
+                .as_ref()
+                .is_some_and(|(s, _)| details["seq"].as_u64() == Some(*s))
+            {
+                *sent = None;
+            }
         }
         if command != "rtc.offer" {
             // A refused answer, candidate or layer choice: the app hears of it, like of any
