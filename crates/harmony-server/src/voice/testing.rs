@@ -57,6 +57,9 @@ pub struct FakeSfu {
     offering: Mutex<Vec<String>>,
     /// While set, `add` completes only when this is notified (the participant appears then).
     add_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// While set, `remove` drops the participant at once but completes only when this is
+    /// notified.
+    remove_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// While set, `answer` refuses every answer.
     refuse_answers: Mutex<bool>,
     sink: OnceLock<SfuSink>,
@@ -125,6 +128,15 @@ impl FakeSfu {
         gate
     }
 
+    /// Makes the next `remove` drop the participant at once but return only when the returned
+    /// handle is notified (`notify_one`): the voice module's `end` waits there, after the
+    /// connection is gone from the room and before the device hears `voice.disconnect`.
+    pub fn gate_remove(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        *lock(&self.remove_gate) = Some(gate.clone());
+        gate
+    }
+
     /// Emits an event as a real SFU would, and waits until it was dispatched.
     pub async fn emit(&self, event: SfuEvent) {
         if let SfuEvent::Offer { connection_id, .. } = &event {
@@ -178,7 +190,12 @@ impl Sfu for FakeSfu {
 
     fn remove(&self, connection_id: &str) -> BoxFuture<'_, ()> {
         lock(&self.participants).remove(connection_id);
-        Box::pin(async {})
+        let gate = lock(&self.remove_gate).take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+        })
     }
 
     fn offer(

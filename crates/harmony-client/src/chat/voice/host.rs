@@ -88,9 +88,12 @@ pub(crate) struct VoiceHost {
     pub(crate) rejoin: StdMutex<Option<(JoinOptions, MediaFactory)>>,
     /// When each room's recent `media_failed` rejoins started (ms), for the cap (§4.7).
     media_rejoins: StdMutex<HashMap<String, Vec<u64>>>,
-    /// Counts the app's leaves (bumped under the `active` lock): a rejoin started before a
-    /// leave must not bring the device back.
-    leaves: AtomicU64,
+    /// Counts the app's joins and leaves (bumped under the `active` lock): a rejoin started
+    /// before one must not bring the device back to the old room.
+    intents: AtomicU64,
+    /// The connection of a join the host took but that is not installed yet, and a
+    /// `voice.disconnect` for it that came meanwhile (handled once it is installed).
+    pending: StdMutex<Option<(String, Option<Value>)>>,
     ready: Notify,
     subscribed: AtomicBool,
 }
@@ -323,14 +326,14 @@ impl<S: ClientStorage> Inner<S> {
         let channel_id = a.session.channel_id.clone();
         let connection_id = a.session.connection_id.clone();
         drop(active);
-        let leaves = self.voice.leaves.load(Ordering::SeqCst);
+        let intents = self.voice.intents.load(Ordering::SeqCst);
         self.voice_end_conn(&connection_id);
         self.voice_emit(VoiceEvent::Lost {
             channel_id: channel_id.clone(),
         });
         let this = Arc::clone(self);
         crate::rt::spawn(async move {
-            this.voice_rejoin(&channel_id, &connection_id, "timeout", leaves)
+            this.voice_rejoin(&channel_id, &connection_id, "timeout", intents)
                 .await;
         });
     }
@@ -339,9 +342,21 @@ impl<S: ClientStorage> Inner<S> {
     fn on_voice_disconnect(self: &Arc<Self>, data: &Value) {
         let connection_id = data["connection_id"].as_str().unwrap_or_default();
         let channel_id = data["channel_id"].as_str().unwrap_or_default();
-        let ours = self
-            .voice_session()
-            .is_some_and(|s| s.connection_id == connection_id);
+        let ours = {
+            let active = lock(&self.voice.active);
+            let ours = active
+                .as_ref()
+                .is_some_and(|a| a.session.connection_id == connection_id);
+            if !ours
+                && let Some((id, ended)) = lock(&self.voice.pending).as_mut()
+                && id == connection_id
+            {
+                // A join in flight: handled once it is installed.
+                *ended = Some(data.clone());
+                return;
+            }
+            ours
+        };
         let to = data["to_channel_id"].as_str().map(str::to_owned);
         let reason = data["reason"].as_str().unwrap_or_default().to_owned();
         if reason == "media_failed" {
@@ -382,7 +397,7 @@ impl<S: ClientStorage> Inner<S> {
     /// The host ended our connection because its media could not go on (§4.7): join the same
     /// room anew with a fresh peer, after 1, 2, 4 s; a fourth time within a minute, give up.
     fn on_media_failed(self: &Arc<Self>, channel_id: &str, connection_id: &str) {
-        let leaves = self.voice.leaves.load(Ordering::SeqCst);
+        let intents = self.voice.intents.load(Ordering::SeqCst);
         self.voice_end_conn(connection_id);
         let attempt = {
             let now = crate::chat::now_ms();
@@ -412,22 +427,22 @@ impl<S: ClientStorage> Inner<S> {
         let this = Arc::clone(self);
         crate::rt::spawn(async move {
             crate::rt::sleep(Duration::from_secs(1 << attempt)).await;
-            this.voice_rejoin(&channel_id, &connection_id, "media_failed", leaves)
+            this.voice_rejoin(&channel_id, &connection_id, "media_failed", intents)
                 .await;
         });
     }
 
     /// Joins `channel_id` again with the options and media factory of the lost connection
-    /// `connection_id`, unless the app left since `leaves` was read. A join that fails ends the
+    /// `connection_id`, unless the app joined or left since `intents` was read. A join that fails ends the
     /// call: `Disconnected` with `reason`.
     async fn voice_rejoin(
         self: &Arc<Self>,
         channel_id: &str,
         connection_id: &str,
         reason: &str,
-        leaves: u64,
+        intents: u64,
     ) {
-        if self.voice.leaves.load(Ordering::SeqCst) != leaves {
+        if self.voice.intents.load(Ordering::SeqCst) != intents {
             return;
         }
         let Some((mut options, factory)) = lock(&self.voice.rejoin).take() else {
@@ -436,7 +451,7 @@ impl<S: ClientStorage> Inner<S> {
         // Joining again after a lost connection must not ring everyone a second time.
         options.ring = false;
         if let Err(err) = self
-            .voice_join_unless_left(channel_id, options, factory, Some(leaves))
+            .voice_join_unless_superseded(channel_id, options, factory, Some(intents))
             .await
         {
             tracing::warn!(%err, "joining again failed");
@@ -473,6 +488,16 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Ends the pending state of the join of `connection_id`; the `voice.disconnect` for it that
+    /// came meanwhile, if any.
+    fn take_pending(&self, connection_id: &str) -> Option<Value> {
+        let mut pending = lock(&self.voice.pending);
+        if pending.as_ref().is_some_and(|(id, _)| id == connection_id) {
+            return pending.take().and_then(|(_, ended)| ended);
+        }
+        None
+    }
+
     // ---- calls from the application -----------------------------------------------
 
     /// Joins the voice channel (or DM call) `channel_id`: `POST .../voice`, then the media
@@ -483,19 +508,26 @@ impl<S: ClientStorage> Inner<S> {
         options: JoinOptions,
         factory: MediaFactory,
     ) -> ChatResult<JoinInfo> {
-        self.voice_join_unless_left(channel_id, options, factory, None)
+        // A join supersedes a pending rejoin.
+        {
+            let _active = lock(&self.voice.active);
+            self.voice.intents.fetch_add(1, Ordering::SeqCst);
+        }
+        *lock(&self.voice.rejoin) = None;
+        self.voice_join_unless_superseded(channel_id, options, factory, None)
             .await?
             .ok_or_else(|| ChatError::protocol("left while joining"))
     }
 
-    /// [`Self::voice_join`]; with `leaves`, a join the app left meanwhile (the leave count is no
-    /// longer `leaves`) gives the host's connection back and installs nothing (`None`).
-    async fn voice_join_unless_left(
+    /// [`Self::voice_join`]; with `intents`, a join the app superseded meanwhile (joined or left:
+    /// the count is no longer `intents`) gives the host's connection back and installs nothing
+    /// (`None`).
+    async fn voice_join_unless_superseded(
         self: &Arc<Self>,
         channel_id: &str,
         options: JoinOptions,
         factory: MediaFactory,
-        leaves: Option<u64>,
+        intents: Option<u64>,
     ) -> ChatResult<Option<JoinInfo>> {
         self.voice_ready().await?;
         let body = json!({
@@ -505,9 +537,12 @@ impl<S: ClientStorage> Inner<S> {
         let path = format!("/channels/{channel_id}/voice");
         let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
         lock(&self.voice.cache).joined(&info.state, &info.participants);
+        let conn = info.state.connection_id.clone();
+        *lock(&self.voice.pending) = Some((conn.clone(), None));
         let media = match factory.make(info.clone()).await {
             Ok(media) => media,
             Err(err) => {
+                self.take_pending(&conn);
                 // The host holds a connection now: give it back.
                 let _ = api.call(Method::DELETE, &path, &[], None).await;
                 return Err(err);
@@ -520,17 +555,20 @@ impl<S: ClientStorage> Inner<S> {
             self.voice_io(),
         );
         // Checked and installed under one lock, which a leave takes to count itself.
-        let installed = {
+        let (installed, ended) = {
             let mut active = lock(&self.voice.active);
-            if leaves.is_some_and(|l| l != self.voice.leaves.load(Ordering::SeqCst)) {
-                None
-            } else {
-                Some(active.replace(Active {
-                    session: Arc::clone(&session),
-                    options,
-                    factory,
-                }))
-            }
+            let ended = self.take_pending(&conn);
+            let installed =
+                if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
+                    None
+                } else {
+                    Some(active.replace(Active {
+                        session: Arc::clone(&session),
+                        options,
+                        factory,
+                    }))
+                };
+            (installed, ended)
         };
         let Some(old) = installed else {
             session.close();
@@ -547,6 +585,10 @@ impl<S: ClientStorage> Inner<S> {
         self.spawn_ice_refresh(&session, info.expires_at);
         self.voice_push_keys().await;
         session.start().await;
+        if let Some(data) = ended {
+            // The host ended the connection before it was installed (e.g. a move).
+            self.on_voice_disconnect(&data);
+        }
         Ok(Some(info))
     }
 
@@ -605,7 +647,7 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn voice_leave(&self, channel_id: &str) -> ChatResult<()> {
         {
             let _active = lock(&self.voice.active);
-            self.voice.leaves.fetch_add(1, Ordering::SeqCst);
+            self.voice.intents.fetch_add(1, Ordering::SeqCst);
         }
         let ours = self
             .voice_session()
@@ -613,8 +655,9 @@ impl<S: ClientStorage> Inner<S> {
             .map(|s| s.connection_id.clone());
         if ours.is_some() {
             self.voice_end(channel_id);
-            *lock(&self.voice.rejoin) = None;
         }
+        // Also during a rejoin's backoff: nothing to join again after a leave.
+        *lock(&self.voice.rejoin) = None;
         self.voice_api()
             .call(
                 Method::DELETE,

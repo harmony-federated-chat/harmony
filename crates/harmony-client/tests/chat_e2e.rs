@@ -3340,7 +3340,8 @@ async fn leaving_during_a_rejoin_stays_out() {
 }
 
 /// V1r4 round 4: a `media_failed` for a connection that is no longer this device's (it left
-/// while the host ended it) is ignored: no `Disconnected`, no rejoin.
+/// while the host ended it) is ignored: no `Disconnected`, no rejoin. The host's `end` is held
+/// after the connection left the room and before `voice.disconnect`; the leave comes then.
 #[tokio::test]
 async fn a_stale_media_failed_is_ignored() {
     let Some(mut w) = World::new().await else {
@@ -3360,15 +3361,147 @@ async fn a_stale_media_failed_is_ignored() {
     let conn = bob.c().voice_own().unwrap().connection_id;
     assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
     media_log_has(&media, "accept_answer v=0").await;
+    let gate = w.sfu.gate_remove();
     w.sfu
         .emit(harmony_server::voice::SfuEvent::Failed {
             connection_id: conn.clone(),
         })
         .await;
+    eventually("the host is ending the connection", || {
+        let gone = !w.sfu.connections().contains(&conn);
+        async move { gone }
+    })
+    .await;
     let _ = bob.c().voice_leave(&room).await;
-    let after = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
-    assert!(after.is_err(), "after the leave: {after:?}");
+    gate.notify_one();
+    // `voice.disconnect` comes before `voice_state.remove` on bob's gateway connection.
+    let reason = bob
+        .expect(|e| match e {
+            Event::Voice {
+                event:
+                    VoiceEvent::Lost { .. }
+                    | VoiceEvent::Joined { .. }
+                    | VoiceEvent::Disconnected { .. },
+                ..
+            } => panic!("after the leave: {e:?}"),
+            Event::Voice {
+                event:
+                    VoiceEvent::StateRemoved {
+                        connection_id,
+                        reason,
+                        ..
+                    },
+                ..
+            } if *connection_id == conn => Some(reason.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(reason, "media_failed", "the stale path was not exercised");
     assert!(bob.c().voice_own().is_none());
+}
+
+/// V1r5: an app join of another room during a rejoin's backoff supersedes the rejoin: the
+/// device stays in the room the app joined, and the old room is not joined again.
+#[tokio::test]
+async fn an_app_join_during_the_rejoin_backoff_supersedes_the_rejoin() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&one, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    media_log_has(&media, "accept_answer v=0").await;
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    media
+        .refuse_offers
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let in_two = bob
+        .c()
+        .voice_join(&two, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap()
+        .state
+        .connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(in_two.clone()));
+    let after = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
+    assert!(after.is_err(), "after the app's join: {after:?}");
+    let own = bob.c().voice_own().unwrap();
+    assert_eq!((own.channel_id, own.connection_id), (two, in_two));
+}
+
+/// V1r5: a moderator move of a rejoin's new connection that arrives before the rejoin
+/// installed it is handled as a move of this device's connection: the app hears `Joined`,
+/// then `Disconnected { moved }`, and the device joins the room it was moved to.
+#[tokio::test]
+async fn a_move_during_a_rejoin_is_followed() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    bob.c()
+        .voice_join(
+            &one,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate.clone(), fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    media_log_has(&media, "accept_answer v=0").await;
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    media
+        .refuse_offers
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("the rejoin makes its media", || {
+        let n = media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("made for"))
+            .count();
+        async move { n == 2 }
+    })
+    .await;
+    let pending = media
+        .log()
+        .iter()
+        .filter_map(|l| l.strip_prefix("made for ").map(str::to_owned))
+        .last()
+        .unwrap();
+    alice.c().voice_move(&one, &b, &two).await.unwrap();
+    gate.add_permits(2);
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(pending));
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("moved".into())
+    );
+    let Rejoin::Joined(moved) = next_rejoin(&mut bob).await else {
+        panic!("no join of the room moved to");
+    };
+    let own = bob.c().voice_own().unwrap();
+    assert_eq!((own.channel_id, own.connection_id), (two, moved));
 }
 
 // ---- media encryption (V1f) ---------------------------------------------------------------
