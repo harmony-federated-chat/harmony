@@ -1052,6 +1052,34 @@ async fn a_host_offer_unanswered_after_three_resends_ends_the_connection() {
     assert!(offers.iter().all(|o| *o == (seq, sdp.clone())));
 }
 
+/// V1r4 round 4: resends while the device had no gateway connection do not count toward the
+/// give-up: a resume starts the count anew, so the client gets the full three resends after it.
+#[tokio::test]
+async fn a_resume_starts_the_resend_count_anew() {
+    let timeout = Duration::from_millis(400);
+    let Some((w, _sfu)) = media_world_timed(timeout).await else {
+        return;
+    };
+    let (mut a, mut b, seq, sdp, _answer) = applied_host_offer(&w).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&a.u.fid, &a.u.session);
+    // Two resends go to nobody.
+    wait_resent(&w, &mut a, &mut b, 3, &(seq, sdp.clone())).await;
+    voice.gateway_resumed(&a.u.fid, &a.u.session).await;
+    let resumed = Instant::now();
+    // Three more timeouts and resends after the resume before the host gives up.
+    while resumed.elapsed() < timeout * 3 + timeout / 2 {
+        assert!(
+            events(&w, &a.u, "voice.disconnect").is_empty(),
+            "ended {:?} after the resume",
+            resumed.elapsed()
+        );
+        step(&w, &mut [&mut a, &mut b], 50).await;
+    }
+    assert_eq!(wait_ended(&w, &mut a, &mut b).await, "media_failed");
+    assert!(host_offers(&w, &a).iter().all(|o| *o == (seq, sdp.clone())));
+}
+
 /// V1r4 round 3: an answer whose m-lines match the offer but that str0m refuses (here: the
 /// answer claims ICE lite like the host) ends the connection instead of a new offer with new
 /// mids in the old m-lines.

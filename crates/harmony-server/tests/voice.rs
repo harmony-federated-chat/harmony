@@ -1612,6 +1612,34 @@ async fn a_client_that_cannot_apply_the_host_offer_is_ended_with_media_failed() 
     );
 }
 
+/// V1r4 round 4: only a string `error` is a refusal; `"error": null` or a non-string is
+/// refused by validation and leaves the connection and the host offer as they are.
+#[tokio::test]
+async fn an_answer_error_that_is_not_a_string_is_refused_by_validation() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let data = json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 });
+    command(&w, &member, "rtc.offer", data).await.unwrap();
+    w.sfu
+        .emit(SfuEvent::Offer {
+            connection_id: conn.clone(),
+            sdp: "v=0 host".into(),
+            seq: 1,
+        })
+        .await;
+    for error in [Value::Null, json!(7), json!({ "why": "x" })] {
+        let data = json!({ "connection_id": conn, "seq": 1, "error": error });
+        let refused = command(&w, &member, "rtc.answer", data).await;
+        assert!(refused.is_err(), "{error} was taken: {refused:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(events(&w, &member, "voice.disconnect").is_empty());
+    assert!(w.sfu.participant(&conn).is_some());
+}
+
 /// V1r4 round 3: an answer the SFU refuses leaves the host offer outstanding in the voice
 /// module (client offers stay ignored), and the refusal names the offer (`details.seq`).
 #[tokio::test]

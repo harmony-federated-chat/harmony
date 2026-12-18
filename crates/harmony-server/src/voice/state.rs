@@ -1360,6 +1360,10 @@ impl Inner {
             "rtc.answer" => {
                 let seq = seq(data)?;
                 if let Some(error) = data.get("error") {
+                    // Only a string `error` is a refusal; anything else is not readable.
+                    let error = error
+                        .as_str()
+                        .ok_or_else(|| ChatError::validation("error", "string"))?;
                     // The client cannot apply our offer: negotiation cannot converge, so the
                     // connection ends and the client joins anew (§4.2 rule 4). A refusal of
                     // another offer is stale.

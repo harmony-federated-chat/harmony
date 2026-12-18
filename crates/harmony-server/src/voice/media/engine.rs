@@ -675,6 +675,9 @@ impl Engine {
         let room = peer.room.clone();
         let offer = peer.offer.as_mut().map(|o| {
             o.at = Instant::now();
+            // Resends while the device had no gateway connection reached nobody: the count
+            // starts anew, so the §4.7 keep is not cut short (§4.2 rule 4).
+            o.resent = 0;
             (o.sdp.clone(), o.seq)
         });
         self.send(SfuEvent::Tracks {
