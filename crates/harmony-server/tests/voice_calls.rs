@@ -510,6 +510,7 @@ async fn ringing_again_is_limited_and_rings_only_those_not_connected() {
 async fn ringing_again_after_the_interval_rings_a_decliner() {
     let settings = VoiceSettings {
         ring_interval: Duration::from_millis(100),
+        decline_ring_interval: Duration::from_millis(100),
         ..World::voice_settings()
     };
     let Some(w) = World::voice_timed(settings).await else {
@@ -570,4 +571,163 @@ async fn an_availability_session_cannot_start_a_ringing_call() {
     let (s, b) = start(&w, &alice, &cid, json!({ "ring": false })).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["call"]["ringing"], json!([]));
+}
+
+// ---- V1r5 ----
+
+async fn leave(w: &World, u: &User, cid: &str) {
+    let (s, b) = call(w, u, "DELETE", cid, "/voice", None).await;
+    assert!(s.is_success(), "{b}");
+}
+
+/// v1h 6: a ring restored by `voice.ready` keeps its muted flag.
+#[tokio::test]
+async fn ready_carries_the_muted_flag_of_each_call() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    start(&w, &alice, &cid, json!({})).await;
+    voice_sub(&w, &bob).await;
+    assert_eq!(events(&w, &bob, "voice.ready")[0]["calls"][0]["muted"], false);
+    let (s, b) = w
+        .put(
+            &bob,
+            &format!("/channels/{cid}/notification-settings"),
+            json!({ "level": "none" }),
+        )
+        .await;
+    assert!(s.is_success(), "{b}");
+    voice_sub(&w, &bob).await;
+    assert_eq!(events(&w, &bob, "voice.ready")[1]["calls"][0]["muted"], true);
+}
+
+/// v1h 4: the ring timer of an earlier call in the same DM does not cut a later ring short.
+#[tokio::test]
+async fn a_stale_ring_timer_does_not_time_out_a_later_call() {
+    let settings = VoiceSettings {
+        ring_timeout: Duration::from_millis(800),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    start(&w, &alice, &cid, json!({})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    leave(&w, &alice, &cid).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    start(&w, &alice, &cid, json!({})).await;
+    // The first call's timer fires at 800 ms; the second ring runs until about 1000 ms.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let timeouts = |w: &World| {
+        events(w, &bob, "call.ring_stop")
+            .iter()
+            .filter(|e| e["reason"] == "timeout")
+            .count()
+    };
+    assert_eq!(timeouts(&w), 0, "the later ring is still running");
+    assert_eq!(live(&w, &alice, &cid).await["ringing"], json!([bob.fid]));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(timeouts(&w), 1, "it times out on its own");
+}
+
+/// v1h 5: a call that ends while its ring is being sent leaves no ring behind.
+#[tokio::test]
+async fn a_ring_in_flight_when_the_call_is_cancelled_is_stopped_after_it() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    let gate = w.voice_events.gate_next("call.ring");
+    let starting = start(&w, &alice, &cid, json!({}));
+    let cancelling = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        leave(&w, &alice, &cid).await;
+        gate.notify_one();
+    };
+    let ((s, b), ()) = tokio::join!(starting, cancelling);
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let last = w
+        .voice_events
+        .of_session(&bob.fid, &bob.session)
+        .into_iter()
+        .map(|(t, _)| t)
+        .rfind(|t| t == "call.ring" || t == "call.ring_stop");
+    assert_eq!(last.as_deref(), Some("call.ring_stop"));
+}
+
+/// v1h 2: a connection that ended during its join starts no call.
+#[tokio::test]
+async fn a_join_ended_before_its_call_starts_leaves_no_call() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    voice_sub(&w, &alice).await;
+    let gate = w.sfu.gate_add();
+    let joining = call(&w, &alice, "POST", &cid, "/voice", Some(json!({})));
+    let ending = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        leave(&w, &alice, &cid).await;
+        gate.notify_one();
+    };
+    let ((s, b), ()) = tokio::join!(joining, ending);
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let (s, _) = call(&w, &alice, "GET", &cid, "/call", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(events(&w, &bob, "call.ring").is_empty());
+}
+
+/// v1a 9: ringing a decliner or a missed actor again clears them from declined/missed, and a
+/// decliner is rung again only once per decline interval.
+#[tokio::test]
+async fn re_ringing_clears_declined_and_missed_and_limits_decliners() {
+    let settings = VoiceSettings {
+        ring_interval: Duration::from_millis(100),
+        decline_ring_interval: Duration::from_millis(1500),
+        ring_timeout: Duration::from_millis(300),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    start(&w, &alice, &cid, json!({})).await;
+    call(&w, &bob, "POST", &cid, "/call/decline", None).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ring = || call(&w, &alice, "POST", &cid, "/call/ring", Some(json!({})));
+    let (s, b) = ring().await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "a decliner waits longer: {b}");
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let (s, b) = ring().await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["ringing"], json!([bob.fid]));
+    assert_eq!(b["declined"], json!([]));
+    // Missed, then rung again.
+    wait_for(&w, &bob, "call.missed", Duration::from_secs(2))
+        .await
+        .expect("missed");
+    let (s, b) = ring().await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["missed"], json!([]));
+    assert_eq!(b["ringing"], json!([bob.fid]));
+}
+
+/// v1a 9: an actor who blocked the caller is not rung.
+#[tokio::test]
+async fn a_blocked_caller_does_not_ring_the_blocker() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    voice_sub(&w, &bob).await;
+    let (s, b) = w.put(&bob, &format!("/me/blocks/{}", alice.fid), json!({})).await;
+    assert!(s.is_success(), "{b}");
+    let (s, b) = start(&w, &alice, &cid, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["call"]["ringing"], json!([]));
+    assert!(events(&w, &bob, "call.ring").is_empty());
 }

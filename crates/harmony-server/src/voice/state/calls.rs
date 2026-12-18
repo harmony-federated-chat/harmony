@@ -31,7 +31,8 @@ pub(super) struct Call {
     rung: HashMap<String, (Instant, u64)>,
     /// The sessions that got a `call` push, per actor: they get the matching `call_end`.
     pushed: HashMap<String, Vec<String>>,
-    /// The epoch of the running lone-participant timer, if one runs.
+    /// The epoch of the running lone-participant timer, if one runs. Timers also carry the
+    /// call's id: a stale one of an earlier call in the same DM does nothing.
     lone: Option<u64>,
     counter: u64,
 }
@@ -50,6 +51,10 @@ fn remove(list: &mut Vec<String>, fid: &str) -> bool {
 
 impl Call {
     fn ring(&mut self, fid: &str) -> u64 {
+        // Rung again, the actor is no longer declined or missed (it could otherwise end up
+        // `declined` and `joined`).
+        remove(&mut self.declined, fid);
+        remove(&mut self.missed, fid);
         add(&mut self.ringing, fid);
         self.counter += 1;
         self.rung
@@ -157,9 +162,22 @@ impl Inner {
         channel_id: &str,
         recipients: &[String],
         ring: bool,
-    ) -> Value {
+    ) -> Option<Value> {
+        // An actor who blocked the starter is not rung, in a DM or a group DM (§3.2).
+        let others: Vec<String> = if ring {
+            let others: Vec<String> = recipients.iter().filter(|r| *r != fid).cloned().collect();
+            let blockers = self.blockers(fid, &others).await;
+            others.into_iter().filter(|r| !blockers.contains(r)).collect()
+        } else {
+            Vec::new()
+        };
         let (created, call, answered) = {
             let mut rooms = self.rooms();
+            // A call is never created empty: the joiner's connection may have ended since the
+            // join checked it (`call_left` found no call then).
+            if !connected(&rooms, channel_id).contains(fid) {
+                return None;
+            }
             let mut answered = None;
             let created = !rooms.calls.contains_key(channel_id);
             if created {
@@ -177,10 +195,8 @@ impl Inner {
                     lone: None,
                     counter: 0,
                 };
-                if ring {
-                    for other in recipients.iter().filter(|r| *r != fid) {
-                        call.ring(other);
-                    }
+                for other in &others {
+                    call.ring(other);
                 }
                 rooms.calls.insert(channel_id.to_owned(), call);
             } else if let Some(call) = rooms.calls.get_mut(channel_id) {
@@ -218,7 +234,32 @@ impl Inner {
                 .await;
         }
         self.lone_check(channel_id);
-        call
+        Some(call)
+    }
+
+    /// The members of `fids` who have blocked `by` (§3.2).
+    async fn blockers(&self, by: &str, fids: &[String]) -> HashSet<String> {
+        if fids.is_empty() {
+            return HashSet::new();
+        }
+        sqlx::query_scalar::<_, String>(
+            "SELECT fid FROM chat_blocks WHERE blocked = $1 AND fid = ANY($2)",
+        )
+        .bind(by)
+        .bind(fids)
+        .fetch_all(self.chat.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    }
+
+    /// Whether `fid` is still being rung for the call `call_id`.
+    fn is_ringing(&self, channel_id: &str, call_id: &str, fid: &str) -> bool {
+        self.rooms()
+            .calls
+            .get(channel_id)
+            .is_some_and(|c| c.id == call_id && c.ringing.iter().any(|f| f == fid))
     }
 
     /// Sends `call.ring` to the devices of `fid`, a push to those without a connection (unless
@@ -229,6 +270,11 @@ impl Inner {
             return;
         };
         let muted = self.chat.call_muted(fid, channel_id).await;
+        // The ring may have been answered, declined or cancelled while the DB was asked: no
+        // ring then, and no push that nothing would end (§3.3).
+        if !self.is_ringing(channel_id, call_id, fid) {
+            return;
+        }
         self.send_to_actor(fid, "call.ring", &json!({ "call": call, "muted": muted }))
             .await;
         if !muted {
@@ -236,16 +282,40 @@ impl Inner {
                 .chat
                 .push_call(fid, "call", channel_id, call_id, None)
                 .await;
-            if let Some(live) = self.rooms().calls.get_mut(channel_id)
-                && live.id == call_id
+            let mut late = Vec::new();
             {
-                let pushed = live.pushed.entry(fid.to_owned()).or_default();
-                for s in sessions {
-                    if !pushed.contains(&s) {
-                        pushed.push(s);
+                let mut rooms = self.rooms();
+                let live = rooms
+                    .calls
+                    .get_mut(channel_id)
+                    .filter(|c| c.id == call_id && c.ringing.iter().any(|f| f == fid));
+                if let Some(live) = live {
+                    let pushed = live.pushed.entry(fid.to_owned()).or_default();
+                    for s in sessions {
+                        if !pushed.contains(&s) {
+                            pushed.push(s);
+                        }
                     }
+                } else {
+                    late = sessions;
                 }
             }
+            // The ring stopped meanwhile: those devices get their `call_end` now.
+            if !late.is_empty() {
+                self.chat
+                    .push_call(fid, "call_end", channel_id, call_id, Some(&late))
+                    .await;
+            }
+        }
+        if !self.is_ringing(channel_id, call_id, fid) {
+            // The ring stopped while `call.ring` was on its way: it must not outlive its stop.
+            self.send_to_actor(
+                fid,
+                "call.ring_stop",
+                &json!({ "channel_id": channel_id, "call_id": call_id, "reason": "cancelled" }),
+            )
+            .await;
+            return;
         }
         let epoch = self
             .rooms()
@@ -253,9 +323,9 @@ impl Inner {
             .get(channel_id)
             .and_then(|c| c.rung.get(fid))
             .map_or(0, |r| r.1);
-        let (channel_id, fid) = (channel_id.to_owned(), fid.to_owned());
+        let (channel_id, call_id, fid) = (channel_id.to_owned(), call_id.to_owned(), fid.to_owned());
         self.after(self.settings.ring_timeout, move |me| async move {
-            me.ring_timed_out(&channel_id, &fid, epoch).await;
+            me.ring_timed_out(&channel_id, &call_id, &fid, epoch).await;
         });
     }
 
@@ -282,13 +352,16 @@ impl Inner {
     }
 
     /// The ring of `fid` ran out (§3.3).
-    async fn ring_timed_out(&self, channel_id: &str, fid: &str, epoch: u64) {
+    async fn ring_timed_out(&self, channel_id: &str, call_id: &str, fid: &str, epoch: u64) {
         let (pushed, call_id, started_by) = {
             let mut rooms = self.rooms();
             let Some(call) = rooms.calls.get_mut(channel_id) else {
                 return;
             };
-            if call.rung.get(fid).is_none_or(|r| r.1 != epoch) || !remove(&mut call.ringing, fid) {
+            if call.id != call_id
+                || call.rung.get(fid).is_none_or(|r| r.1 != epoch)
+                || !remove(&mut call.ringing, fid)
+            {
                 return;
             }
             add(&mut call.missed, fid);
@@ -313,7 +386,7 @@ impl Inner {
     /// Starts or stops the timer that ends a call with one participant and nobody ringing
     /// (§3.4).
     fn lone_check(&self, channel_id: &str) {
-        let epoch = {
+        let (epoch, call_id) = {
             let mut rooms = self.rooms();
             let count = connected(&rooms, channel_id).len();
             let Some(call) = rooms.calls.get_mut(channel_id) else {
@@ -325,7 +398,7 @@ impl Inner {
                 }
                 call.counter += 1;
                 call.lone = Some(call.counter);
-                call.counter
+                (call.counter, call.id.clone())
             } else {
                 call.lone = None;
                 return;
@@ -338,7 +411,7 @@ impl Inner {
                 let lone = rooms
                     .calls
                     .get(&channel_id)
-                    .is_some_and(|c| c.lone == Some(epoch));
+                    .is_some_and(|c| c.id == call_id && c.lone == Some(epoch));
                 rooms
                     .conns
                     .iter()
@@ -441,6 +514,9 @@ impl Inner {
                 .await
                 .unwrap_or_default();
             if recipients.iter().any(|r| r == fid) {
+                // `muted` as `call.ring` carries it, for a ring restored after a reconnect.
+                let mut call = call;
+                call["muted"] = json!(self.chat.call_muted(fid, &channel_id).await);
                 out.push(call);
             }
         }
@@ -520,7 +596,11 @@ impl Inner {
             }
             None => recipients.clone(),
         };
+        // An actor who blocked the caller is not rung, in a DM or a group DM (§3.2).
+        let blockers = self.blockers(&caller.fid, &wanted).await;
+        let wanted: Vec<String> = wanted.into_iter().filter(|f| !blockers.contains(f)).collect();
         let interval = self.settings.ring_interval;
+        let decline_interval = self.settings.decline_ring_interval;
         let (call, rung, limited) = {
             let mut rooms = self.rooms();
             let here = connected(&rooms, channel_id);
@@ -538,10 +618,16 @@ impl Inner {
                 .iter()
                 .filter(|f| !here.contains(*f) && seen.insert((*f).clone()))
             {
+                // A decliner is rung again less often than the others (§3.2).
+                let every = if call.declined.contains(fid) {
+                    decline_interval
+                } else {
+                    interval
+                };
                 let wait = call
                     .rung
                     .get(fid)
-                    .and_then(|(at, _)| interval.checked_sub(at.elapsed()));
+                    .and_then(|(at, _)| every.checked_sub(at.elapsed()));
                 match wait {
                     Some(wait) => limited = Some(limited.unwrap_or(wait).min(wait)),
                     None => {

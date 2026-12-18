@@ -82,13 +82,28 @@ pub struct VoiceEventRecord {
 
 /// Records every dispatch, for tests.
 #[derive(Debug, Default)]
-pub struct RecordingVoiceEvents(Mutex<Vec<VoiceEventRecord>>);
+pub struct RecordingVoiceEvents {
+    records: Mutex<Vec<VoiceEventRecord>>,
+    gate: Mutex<Option<(String, std::sync::Arc<tokio::sync::Notify>)>>,
+}
 
 impl RecordingVoiceEvents {
+    /// Makes the next dispatch named `name` wait (before it is recorded) until the returned
+    /// handle is notified (`notify_one`).
+    #[must_use]
+    pub fn gate_next(&self, name: &str) -> std::sync::Arc<tokio::sync::Notify> {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        *self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((name.to_owned(), gate.clone()));
+        gate
+    }
+
     /// Everything recorded, oldest first.
     #[must_use]
     pub fn all(&self) -> Vec<VoiceEventRecord> {
-        self.0
+        self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -116,7 +131,7 @@ impl RecordingVoiceEvents {
 
     /// Forgets everything recorded so far.
     pub fn clear(&self) {
-        self.0
+        self.records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -131,15 +146,31 @@ impl VoiceEvents for RecordingVoiceEvents {
         name: &'a str,
         data: &'a Value,
     ) -> BoxFuture<'a, ()> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(VoiceEventRecord {
-                fid: fid.to_owned(),
-                session: session.to_owned(),
-                name: name.to_owned(),
-                data: data.clone(),
-            });
-        Box::pin(async {})
+        let gate = {
+            let mut gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.as_ref().is_some_and(|(n, _)| n == name) {
+                gate.take().map(|(_, g)| g)
+            } else {
+                None
+            }
+        };
+        let record = VoiceEventRecord {
+            fid: fid.to_owned(),
+            session: session.to_owned(),
+            name: name.to_owned(),
+            data: data.clone(),
+        };
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record);
+        })
     }
 }

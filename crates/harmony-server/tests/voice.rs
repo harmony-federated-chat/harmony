@@ -1709,3 +1709,93 @@ async fn a_join_replaced_before_its_add_arrives_leaves_no_ghost_peer() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(w.sfu.connections(), vec![kept]);
 }
+
+/// V1r5 (v1b 3): `voice.ready` is the first voice event a subscription sees, and what happens
+/// while it is being built still reaches the device afterwards.
+#[tokio::test]
+async fn voice_ready_is_the_first_event_of_a_subscription() {
+    let w = world!();
+    let (owner, bob) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&bob]).await;
+    let gate = w.voice_events.gate_next("voice.ready");
+    let subscribing = subscribe(&w, &bob);
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let id = enter(&w, &owner, &room.lounge).await;
+        gate.notify_one();
+        id
+    };
+    let ((), id) = tokio::join!(subscribing, meanwhile);
+    let _ = ();
+    let names: Vec<String> = w
+        .voice_events
+        .of_session(&bob.fid, &bob.session)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(
+        names.first().map(String::as_str),
+        Some("voice.ready"),
+        "{names:?}"
+    );
+    let updates = events(&w, &bob, "voice_state.update");
+    assert!(
+        updates.iter().any(|u| u["connection_id"] == id),
+        "the join is delivered after ready"
+    );
+}
+
+/// V1r5 (v1b 6): a join whose device unsubscribes before the connection is inserted leaves no
+/// connection behind.
+#[tokio::test]
+async fn a_join_racing_an_unsubscribe_leaves_no_orphan_connection() {
+    let w = world!();
+    let owner = w.user();
+    let room = setup(&w, &owner, &[]).await;
+    subscribe(&w, &owner).await;
+    // Holds the join at its read of the stored server mute.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE voice_member_states IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let body = json!({ "self_mute": false, "self_deaf": false });
+    let joining = join(&w, &owner, &room.lounge, body);
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.voice.as_ref().unwrap().unsubscribe(&owner.fid, &owner.session).await;
+        tx.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(joining, meanwhile);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "GATEWAY_REQUIRED", "{body}");
+    assert!(w.sfu.connections().is_empty());
+    let (_, list) = w
+        .voice_call(&owner, "GET", &format!("/channels/{}/voice", room.lounge), None)
+        .await;
+    assert_eq!(list.as_array().map(Vec::len).or(Some(0)), Some(0), "{list}");
+}
+
+/// V1r5 (v1b 7): concurrent server mute and deafen of one member both stick.
+#[tokio::test]
+async fn concurrent_server_mute_and_deafen_do_not_lose_an_update() {
+    let w = world!();
+    let owner = w.user();
+    let targets: Vec<User> = (0..8).map(|_| w.user()).collect();
+    let room = setup(&w, &owner, &targets.iter().collect::<Vec<_>>()).await;
+    let patch = |t: &User, body: Value| {
+        let path = format!("/communities/{}/members/{}/voice", room.id, t.fid);
+        let (w, owner) = (&w, &owner);
+        async move { w.voice_call(owner, "PATCH", &path, Some(body)).await }
+    };
+    for t in &targets {
+        let (mute, deaf) = tokio::join!(
+            patch(t, json!({ "server_mute": true })),
+            patch(t, json!({ "server_deaf": true }))
+        );
+        assert_eq!(mute.0, StatusCode::OK, "{}", mute.1);
+        assert_eq!(deaf.0, StatusCode::OK, "{}", deaf.1);
+        let (_, body) = patch(t, json!({})).await;
+        assert_eq!(body, json!({ "server_mute": true, "server_deaf": true }), "{}", t.fid);
+    }
+}

@@ -91,6 +91,21 @@ struct Sub {
     attached: bool,
     /// Bumped on every attach and detach, so a stale timer does nothing.
     epoch: u64,
+    /// `voice.ready` was sent: until then every other event waits in `pending`, so ready is
+    /// the first voice event of the subscription (§8.1).
+    ready: bool,
+    pending: Vec<(String, Value)>,
+}
+
+impl Sub {
+    const fn new(ready: bool) -> Self {
+        Self {
+            attached: true,
+            epoch: 0,
+            ready,
+            pending: Vec::new(),
+        }
+    }
 }
 
 type Device = (String, String);
@@ -277,6 +292,17 @@ impl Inner {
     // ---- delivery ----
 
     async fn send(&self, fid: &str, session: &str, name: &str, data: &Value) {
+        {
+            let mut rooms = self.rooms();
+            if let Some(sub) = rooms
+                .subs
+                .get_mut(&(fid.to_owned(), session.to_owned()))
+                .filter(|s| !s.ready)
+            {
+                sub.pending.push((name.to_owned(), data.clone()));
+                return;
+            }
+        }
         self.events.to_session(fid, session, name, data).await;
     }
 
@@ -333,15 +359,33 @@ impl Inner {
             let sub = rooms
                 .subs
                 .entry((fid.to_owned(), session.to_owned()))
-                .or_insert(Sub {
-                    attached: true,
-                    epoch: 0,
-                });
+                .or_insert_with(|| Sub::new(false));
             sub.attached = true;
+            sub.ready = false;
             sub.epoch += 1;
         }
         let ready = self.ready(fid, session).await;
-        self.send(fid, session, "voice.ready", &ready).await;
+        self.events
+            .to_session(fid, session, "voice.ready", &ready)
+            .await;
+        // What happened while ready was built follows it, in order. The snapshot may be older
+        // than some of it; the events bring the client to the same state.
+        loop {
+            let batch = {
+                let mut rooms = self.rooms();
+                let Some(sub) = rooms.subs.get_mut(&(fid.to_owned(), session.to_owned())) else {
+                    break;
+                };
+                if sub.pending.is_empty() {
+                    sub.ready = true;
+                    break;
+                }
+                std::mem::take(&mut sub.pending)
+            };
+            for (name, data) in batch {
+                self.events.to_session(fid, session, &name, &data).await;
+            }
+        }
         // A new gateway connection of the device within the grace keeps its connections: what
         // was queued for the old one is gone, so the SFU resends the tracks and its
         // outstanding offer like after a resume (V1r4).
@@ -410,10 +454,7 @@ impl Inner {
             let sub = rooms
                 .subs
                 .entry((fid.to_owned(), session.to_owned()))
-                .or_insert(Sub {
-                    attached: true,
-                    epoch: 0,
-                });
+                .or_insert_with(|| Sub::new(true));
             sub.attached = true;
             sub.epoch += 1;
         }
@@ -806,6 +847,14 @@ impl Inner {
         let old: Vec<String> = {
             let mut rooms = self.rooms();
             self.room_full(&rooms, channel_id, &caller.fid)?;
+            // The device may have unsubscribed or been retired since the check above: a
+            // connection bound to no subscription would linger until its media watch ends it.
+            if !rooms.subs.get(&device).is_some_and(|s| s.attached) {
+                return Err(ChatError::new(
+                    ChatCode::GatewayRequired,
+                    "subscribe to the harmony-voice gateway service channel first",
+                ));
+            }
             let old = rooms
                 .conns
                 .iter()
@@ -854,6 +903,7 @@ impl Inner {
                 ring && caller.continuity.is_none(),
             )
             .await
+            .ok_or_else(ChatError::not_found)?
         } else {
             Value::Null
         };
@@ -908,7 +958,21 @@ impl Inner {
         deaf: Option<bool>,
         channel_id: Option<&str>,
     ) -> Result<(bool, bool), ChatError> {
-        let (old_mute, old_deaf) = stored(&self.chat, community_id, fid).await?;
+        // Read and write in one transaction under a lock per member, so concurrent moderators
+        // neither lose an update nor record `old` values that do not chain.
+        let mut tx = self.chat.pool().begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!("voice-flags/{community_id}/{fid}"))
+            .execute(&mut *tx)
+            .await?;
+        let (old_mute, old_deaf) = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT server_mute, server_deaf FROM voice_member_states WHERE community_id = $1 AND fid = $2",
+        )
+        .bind(community_id)
+        .bind(fid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or((false, false));
         let (new_mute, new_deaf) = (mute.unwrap_or(old_mute), deaf.unwrap_or(old_deaf));
         sqlx::query(
             "INSERT INTO voice_member_states (community_id, fid, server_mute, server_deaf) VALUES ($1, $2, $3, $4) \
@@ -918,8 +982,9 @@ impl Inner {
         .bind(fid)
         .bind(new_mute)
         .bind(new_deaf)
-        .execute(self.chat.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         let live: Vec<String> = self
             .rooms()
             .conns

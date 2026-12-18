@@ -104,6 +104,9 @@ pub struct VoiceSettings {
     pub ring_timeout: Duration,
     /// A participant is rung at most once per this interval per call (§3.2). Default 10 s.
     pub ring_interval: Duration,
+    /// A participant who declined is rung again at most once per this interval (§3.2).
+    /// Default 60 s.
+    pub decline_ring_interval: Duration,
     /// A call with one participant and nobody ringing ends after this (§3.4). Default 5 min.
     pub lone_timeout: Duration,
     /// How long ended calls are kept as records (§3.4). Default 90 days.
@@ -123,6 +126,7 @@ impl Default for VoiceSettings {
             turn: None,
             ring_timeout: Duration::from_secs(60),
             ring_interval: Duration::from_secs(10),
+            decline_ring_interval: Duration::from_secs(60),
             lone_timeout: Duration::from_secs(300),
             call_retention: Duration::from_hours(90 * 24),
         }
