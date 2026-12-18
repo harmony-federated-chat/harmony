@@ -89,7 +89,13 @@ impl TurnConfig {
 pub(crate) struct IceLimiter {
     limit: usize,
     window: Duration,
-    seen: Mutex<HashMap<String, VecDeque<Instant>>>,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    queues: HashMap<String, VecDeque<Instant>>,
+    last_sweep: Option<Instant>,
 }
 
 impl IceLimiter {
@@ -101,19 +107,20 @@ impl IceLimiter {
         }
     }
 
-    /// Records a request of `session`; false when it is over the limit.
+    /// Records a request of `session`; false when it is over the limit. Prunes only the caller's
+    /// queue; sessions that went quiet are swept out at most every two windows, so the map does
+    /// not grow without bound and a request costs O(its own queue).
     pub(crate) fn allow(&self, session: &str, now: Instant) -> bool {
         let mut seen = self.seen.lock().expect("limiter lock");
-        // Sessions that went quiet are forgotten, so the map does not grow without bound.
-        seen.retain(|_, q| {
-            q.back()
-                .is_some_and(|t| now.duration_since(*t) < self.window)
-        });
-        let q = seen.entry(session.to_owned()).or_default();
-        while q
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= self.window)
-        {
+        let window = self.window;
+        let last = *seen.last_sweep.get_or_insert(now);
+        if now.duration_since(last) >= window * 2 {
+            seen.queues
+                .retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
+            seen.last_sweep = Some(now);
+        }
+        let q = seen.queues.entry(session.to_owned()).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
             q.pop_front();
         }
         if q.len() >= self.limit {
@@ -121,6 +128,11 @@ impl IceLimiter {
         }
         q.push_back(now);
         true
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.seen.lock().expect("limiter lock").queues.len()
     }
 }
 
@@ -213,5 +225,21 @@ mod tests {
             l.allow("a", t0 + Duration::from_secs(61)),
             "the window slides"
         );
+    }
+
+    #[test]
+    fn limiter_touches_only_the_callers_queue_and_sweeps_rarely() {
+        let l = IceLimiter::new(10, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(l.allow("quiet", t0));
+        assert!(l.allow("a", t0 + Duration::from_secs(61)));
+        assert_eq!(l.tracked(), 2, "a request of `a` does not prune `quiet`");
+        assert!(l.allow("a", t0 + Duration::from_secs(125)));
+        assert_eq!(l.tracked(), 1, "the periodic sweep forgets quiet sessions");
+        // The quiet session's old entry never counts against it.
+        for _ in 0..10 {
+            assert!(l.allow("quiet", t0 + Duration::from_secs(130)));
+        }
+        assert!(!l.allow("quiet", t0 + Duration::from_secs(131)));
     }
 }
