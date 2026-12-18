@@ -114,8 +114,8 @@ services:
       HARMONY_VOICE_MEDIA_PORT: ${FED_SFU_B_PORT:-7883}
       HARMONY_VOICE_PUBLIC_IPS: ${FED_VOICE_PUBLIC_IPS:-127.0.0.1}
       # Optional TURN server (§5.3); both empty: no TURN, clients use direct UDP and TCP.
-      HARMONY_VOICE_TURN_URLS: ${FED_TURN_URLS:-}
-      HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET:-}
+      HARMONY_VOICE_TURN_URLS: ${FED_TURN_URLS_B:-}
+      HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET_B:-}
       # Who from the other server may create communities here (nobody, allowlist, everyone); empty: nobody.
       HARMONY_COMMUNITY_CREATION_FOREIGN: ${FED_CREATION_FOREIGN:-}
     ports:

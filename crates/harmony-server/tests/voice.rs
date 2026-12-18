@@ -670,6 +670,38 @@ async fn s16_losing_view_channel_disconnects_within_5_seconds() {
     assert!(w.sfu.participant(&conn).is_none(), "the SFU dropped it");
 }
 
+/// C-7: a member removed from the community during a call loses their voice connection.
+#[tokio::test]
+async fn c7_kicking_a_member_during_a_call_ends_their_voice_connection() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    assert!(
+        w.sfu.participant(&conn).is_some(),
+        "in the call before the kick"
+    );
+    let (status, body) = w
+        .delete(
+            &owner,
+            &format!("/communities/{}/members/{}", room.id, member.fid),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let found = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(5),
+        |e| e["connection_id"] == conn,
+    )
+    .await
+    .expect("voice.disconnect within 5 s of the kick");
+    assert_eq!(found["reason"], "permission");
+    assert!(w.sfu.participant(&conn).is_none(), "the SFU dropped it");
+}
+
 #[tokio::test]
 async fn s17_deleting_a_voice_channel_disconnects_everyone() {
     let w = world!();
