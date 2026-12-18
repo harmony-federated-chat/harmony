@@ -1080,6 +1080,33 @@ async fn a_resume_starts_the_resend_count_anew() {
     assert!(host_offers(&w, &a).iter().all(|o| *o == (seq, sdp.clone())));
 }
 
+/// V1r4 round 5: resends while the device has no gateway connection are not counted (§4.2
+/// rule 4): a device gone after one counted resend is not given up for its offer while away;
+/// once back, it gets three more resends.
+#[tokio::test]
+async fn resends_while_the_device_is_away_are_not_counted() {
+    let timeout = Duration::from_millis(400);
+    let Some((w, _sfu)) = media_world_timed(timeout).await else {
+        return;
+    };
+    let (mut a, mut b, seq, sdp, _answer) = applied_host_offer(&w).await;
+    wait_resent(&w, &mut a, &mut b, 2, &(seq, sdp.clone())).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&a.u.fid, &a.u.session);
+    let away = Instant::now();
+    while away.elapsed() < timeout * 5 {
+        assert!(
+            events(&w, &a.u, "voice.disconnect").is_empty(),
+            "ended {:?} into the gap",
+            away.elapsed()
+        );
+        step(&w, &mut [&mut a, &mut b], 50).await;
+    }
+    voice.gateway_resumed(&a.u.fid, &a.u.session).await;
+    assert_eq!(wait_ended(&w, &mut a, &mut b).await, "media_failed");
+    assert!(host_offers(&w, &a).iter().all(|o| *o == (seq, sdp.clone())));
+}
+
 /// V1r4 round 3: an answer whose m-lines match the offer but that str0m refuses (here: the
 /// answer claims ICE lite like the host) ends the connection instead of a new offer with new
 /// mids in the old m-lines.

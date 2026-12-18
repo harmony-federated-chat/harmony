@@ -296,6 +296,13 @@ pub trait Sfu: Send + Sync + 'static {
     /// been dropped with the old gateway connection (V1r4). Emit nothing for an unknown
     /// connection.
     fn resync(&self, connection_id: &str) -> BoxFuture<'_, ()>;
+
+    /// The connection's device lost its gateway connection (§4.7): until [`Sfu::resync`],
+    /// resends of an outstanding host offer reach nobody and do not count toward giving it up
+    /// (§4.2 rule 4). Synchronous, so it is ordered before the `resync` of a later resume.
+    fn detached(&self, connection_id: &str) {
+        let _ = connection_id;
+    }
 }
 
 /// The SFU of a server without media support yet: rooms and voice state work, signalling is

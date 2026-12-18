@@ -240,6 +240,12 @@ impl Sfu for MediaSfu {
         })
     }
 
+    fn detached(&self, connection_id: &str) {
+        let _ = self
+            .commands
+            .send(engine::Command::Detached(connection_id.to_owned()));
+    }
+
     fn resync(&self, connection_id: &str) -> BoxFuture<'_, ()> {
         let id = connection_id.to_owned();
         Box::pin(async move {

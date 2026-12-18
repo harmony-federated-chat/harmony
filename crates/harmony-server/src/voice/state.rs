@@ -379,6 +379,10 @@ impl Inner {
             sub.epoch += 1;
             sub.epoch
         };
+        // Resends of a host offer while the device is away do not count (§4.2 rule 4).
+        for id in self.device_conns(&key.0, &key.1) {
+            self.sfu.detached(&id);
+        }
         self.after(self.settings.gateway_grace, move |me| async move {
             let lost = me
                 .rooms()

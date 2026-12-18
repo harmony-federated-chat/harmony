@@ -79,6 +79,8 @@ pub(super) enum Command {
     ),
     Subscribe(String, Value, oneshot::Sender<Result<(), SfuError>>),
     Resync(String, oneshot::Sender<()>),
+    /// The device lost its gateway connection: resends are not counted until `Resync`.
+    Detached(String),
     /// The `rtc.answer` to the client's offer was sent: the host's offer may follow.
     Answered(String, oneshot::Sender<()>),
     Flush(oneshot::Sender<()>),
@@ -241,6 +243,8 @@ struct Peer {
     /// The receiver's bandwidth estimate (TWCC), bit/s.
     bwe: Option<u64>,
     dead: bool,
+    /// The device has no gateway connection: offer resends are not counted (§4.2 rule 4).
+    away: bool,
     /// [`SfuEvent::Failed`] was sent for this peer.
     failed: bool,
 }
@@ -389,6 +393,11 @@ impl Engine {
                 self.resync(&id);
                 let _ = reply.send(());
             }
+            Command::Detached(id) => {
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.away = true;
+                }
+            }
             Command::Answered(id, reply) => {
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.hold_until = None;
@@ -440,6 +449,7 @@ impl Engine {
                 needs_offer: false,
                 bwe: None,
                 dead: false,
+                away: false,
                 failed: false,
             },
         );
@@ -673,6 +683,7 @@ impl Engine {
         };
         let tracks = Self::mapping(peer);
         let room = peer.room.clone();
+        peer.away = false;
         let offer = peer.offer.as_mut().map(|o| {
             o.at = Instant::now();
             // Resends while the device had no gateway connection reached nobody: the count
@@ -811,12 +822,15 @@ impl Engine {
                 .as_mut()
                 .filter(|o| now.duration_since(o.at) >= self.offer_timeout)
             {
-                if o.resent >= OFFER_RESENDS {
+                // Resends to a device without gateway connection reach nobody: not counted.
+                if o.resent >= OFFER_RESENDS && !peer.away {
                     give_up.push(id.clone());
                     continue;
                 }
                 o.at = now;
-                o.resent += 1;
+                if !peer.away {
+                    o.resent += 1;
+                }
                 resend.push(SfuEvent::Offer {
                     connection_id: id.clone(),
                     sdp: o.sdp.clone(),
