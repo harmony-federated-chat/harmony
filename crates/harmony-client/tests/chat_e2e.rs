@@ -3319,7 +3319,11 @@ async fn leaving_during_a_rejoin_stays_out() {
     host_offer_refused(&w, &media, &conn).await;
     assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
     eventually("the rejoin makes its media", || {
-        let n = media.log().iter().filter(|l| l.starts_with("made for")).count();
+        let n = media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("made for"))
+            .count();
         async move { n == 2 }
     })
     .await;
