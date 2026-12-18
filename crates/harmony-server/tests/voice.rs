@@ -1592,9 +1592,13 @@ async fn a_client_that_cannot_apply_the_host_offer_is_ended_with_media_failed() 
     assert!(w.sfu.participant(&conn).is_some());
     let refusal = json!({ "connection_id": conn, "seq": 1, "error": "cannot apply" });
     command(&w, &member, "rtc.answer", refusal).await.unwrap();
-    let disconnect = wait_for(&w, &member, "voice.disconnect", Duration::from_secs(2), |e| {
-        e["connection_id"] == conn.as_str()
-    })
+    let disconnect = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(2),
+        |e| e["connection_id"] == conn.as_str(),
+    )
     .await
     .expect("the connection is ended");
     assert_eq!(disconnect["reason"], "media_failed");

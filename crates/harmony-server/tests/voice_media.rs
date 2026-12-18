@@ -1081,23 +1081,23 @@ async fn a_resume_sends_the_answer_to_the_client_offer_before_the_host_offer() {
     let mut a = join(&w, &owner, &cid, Transport::Udp, &[]).await;
     connect(&w, &mut [&mut a]).await;
     a.auto_answer = false;
-    let (sdp, n) = a.c.renegotiate();
+    let (sdp, ours) = a.c.renegotiate();
     command(
         &w,
         &a.u,
         "rtc.offer",
-        json!({ "connection_id": a.conn, "sdp": sdp, "seq": n }),
+        json!({ "connection_id": a.conn, "sdp": sdp, "seq": ours }),
     )
     .await
     .expect("the offer is accepted");
-    let lost = answer_for(&w, &a, n).expect("answered");
+    let lost = answer_for(&w, &a, ours).expect("answered");
     let mut b = join(&w, &other, &cid, Transport::Udp, &[]).await;
     let start = Instant::now();
     while host_offers(&w, &a).is_empty() {
         assert!(start.elapsed() < Duration::from_secs(10), "no host offer");
         step(&w, &mut [&mut a, &mut b], 20).await;
     }
-    let m = host_offers(&w, &a)[0].0;
+    let theirs = host_offers(&w, &a)[0].0;
     let mark = w.voice_events.of_session(&a.u.fid, &a.u.session).len();
     let voice = w.voice.as_ref().unwrap();
     voice.gateway_closed(&a.u.fid, &a.u.session);
@@ -1106,28 +1106,29 @@ async fn a_resume_sends_the_answer_to_the_client_offer_before_the_host_offer() {
         w.voice_events.of_session(&a.u.fid, &a.u.session)[mark..]
             .iter()
             .filter(|(name, d)| {
-                (name == "rtc.answer" || name == "rtc.offer") && d["connection_id"] == a.conn.as_str()
+                (name == "rtc.answer" || name == "rtc.offer")
+                    && d["connection_id"] == a.conn.as_str()
             })
             .map(|(name, d)| (name.clone(), d["seq"].as_u64().unwrap()))
             .collect()
     };
     let start = Instant::now();
-    while !signals(&w).contains(&("rtc.offer".to_owned(), m)) {
+    while !signals(&w).contains(&("rtc.offer".to_owned(), theirs)) {
         assert!(start.elapsed() < Duration::from_secs(5), "M not sent again");
         step(&w, &mut [&mut b], 20).await;
     }
     let after = signals(&w);
     let answer_at = after
         .iter()
-        .position(|s| *s == ("rtc.answer".to_owned(), n))
+        .position(|s| *s == ("rtc.answer".to_owned(), ours))
         .unwrap_or_else(|| panic!("no answer to N again: {after:?}"));
     let offer_at = after
         .iter()
-        .position(|s| *s == ("rtc.offer".to_owned(), m))
+        .position(|s| *s == ("rtc.offer".to_owned(), theirs))
         .unwrap();
     assert!(answer_at < offer_at, "{after:?}");
     // The client completes N with the answer sent again, then answers M.
-    assert_eq!(answer_for(&w, &a, n).as_deref(), Some(lost.as_str()));
+    assert_eq!(answer_for(&w, &a, ours).as_deref(), Some(lost.as_str()));
     a.c.accept_answer(&lost).await;
     hears(&w, &mut a, &mut b).await;
 }

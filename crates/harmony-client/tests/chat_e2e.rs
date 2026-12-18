@@ -3105,9 +3105,7 @@ async fn a_client_that_cannot_apply_a_host_offer_joins_again() {
                         connection_id,
                     },
                 ..
-            } if *channel_id == room && *connection_id != first_conn => {
-                Some(connection_id.clone())
-            }
+            } if *channel_id == room && *connection_id != first_conn => Some(connection_id.clone()),
             _ => None,
         })
         .await;
