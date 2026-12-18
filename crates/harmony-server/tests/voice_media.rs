@@ -107,6 +107,18 @@ fn answer_for(w: &World, p: &Peer, seq: u64) -> Option<String> {
         .map(|e| e["sdp"].as_str().unwrap().to_owned())
 }
 
+/// The `a=ice-ufrag` and `a=ice-pwd` of the first media section of an SDP.
+fn ice_credentials(sdp: &str) -> (String, String) {
+    let line = |key: &str| {
+        sdp.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_else(|| panic!("no {key} in the SDP"))
+            .trim()
+            .to_owned()
+    };
+    (line("a=ice-ufrag:"), line("a=ice-pwd:"))
+}
+
 /// Subscribes, joins `cid` and sends the first offer; returns the participant and the result
 /// of the offer command.
 async fn try_join(
@@ -770,7 +782,20 @@ async fn an_ice_restart_keeps_the_media_flowing() {
     let before = b.c.received_on(&audio).len();
     assert!(before > 5, "audio before the restart");
 
+    // The server's ICE credentials before the restart: in every SDP it sent for this connection.
+    let sent_before: Vec<(String, String)> = ["rtc.answer", "rtc.offer"]
+        .iter()
+        .flat_map(|name| events(&w, &a.u, name))
+        .filter(|e| e["connection_id"] == a.conn.as_str())
+        .map(|e| ice_credentials(e["sdp"].as_str().unwrap()))
+        .collect();
+    assert!(!sent_before.is_empty(), "the server's earlier SDPs");
+
     let (sdp, seq) = a.c.renegotiate();
+    assert!(
+        sdp.contains("a=ice-ufrag:"),
+        "the client offer carries ICE credentials"
+    );
     command(
         &w,
         &owner,
@@ -780,6 +805,14 @@ async fn an_ice_restart_keeps_the_media_flowing() {
     .await
     .expect("the restart offer is accepted");
     let answer = answer_for(&w, &a, seq).expect("the restart is answered");
+    let (ufrag, pwd) = ice_credentials(&answer);
+    for (old_ufrag, old_pwd) in &sent_before {
+        assert_ne!(
+            &ufrag, old_ufrag,
+            "the answer has new ICE credentials (ufrag)"
+        );
+        assert_ne!(&pwd, old_pwd, "the answer has new ICE credentials (pwd)");
+    }
     a.c.accept_answer(&answer).await;
     stream(&w, &mut [&mut a, &mut b], 0, 1500, false).await;
     assert!(
@@ -857,11 +890,24 @@ async fn load_a_full_room_and_two_more_rooms_all_receive() {
     eprintln!(
         "load: {total} participants, wall {wall:.1} s, process CPU {cpu:.1} s (includes the {total} clients)"
     );
-    // Every participant receives audio of every other participant of the room.
+    // Every participant receives audio of every other participant of the room, source by source.
     for (_, peers) in &rooms {
         for p in peers {
-            let heard = p.c.received.iter().filter(|r| r.is_audio()).count();
-            assert!(heard > 0, "{} received no audio", p.conn);
+            let mapped = tracks(&w, p);
+            for q in peers.iter().filter(|q| q.conn != p.conn) {
+                let (mid, _, _) = mapped
+                    .iter()
+                    .find(|(_, source, track)| *source == q.conn && track == "audio")
+                    .unwrap_or_else(|| panic!("{} has no audio track of {}", p.conn, q.conn));
+                assert!(
+                    p.c.received_on(mid)
+                        .iter()
+                        .any(rtc_client::Received::is_audio),
+                    "{} received no audio of {}",
+                    p.conn,
+                    q.conn
+                );
+            }
         }
     }
 }
