@@ -1726,7 +1726,6 @@ async fn voice_ready_is_the_first_event_of_a_subscription() {
         id
     };
     let ((), id) = tokio::join!(subscribing, meanwhile);
-    let _ = ();
     let names: Vec<String> = w
         .voice_events
         .of_session(&bob.fid, &bob.session)
@@ -1763,7 +1762,11 @@ async fn a_join_racing_an_unsubscribe_leaves_no_orphan_connection() {
     let joining = join(&w, &owner, &room.lounge, body);
     let meanwhile = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        w.voice.as_ref().unwrap().unsubscribe(&owner.fid, &owner.session).await;
+        w.voice
+            .as_ref()
+            .unwrap()
+            .unsubscribe(&owner.fid, &owner.session)
+            .await;
         tx.commit().await.unwrap();
     };
     let ((status, body), ()) = tokio::join!(joining, meanwhile);
@@ -1771,7 +1774,12 @@ async fn a_join_racing_an_unsubscribe_leaves_no_orphan_connection() {
     assert_eq!(code(&body), "GATEWAY_REQUIRED", "{body}");
     assert!(w.sfu.connections().is_empty());
     let (_, list) = w
-        .voice_call(&owner, "GET", &format!("/channels/{}/voice", room.lounge), None)
+        .voice_call(
+            &owner,
+            "GET",
+            &format!("/channels/{}/voice", room.lounge),
+            None,
+        )
         .await;
     assert_eq!(list.as_array().map(Vec::len).or(Some(0)), Some(0), "{list}");
 }
@@ -1796,6 +1804,11 @@ async fn concurrent_server_mute_and_deafen_do_not_lose_an_update() {
         assert_eq!(mute.0, StatusCode::OK, "{}", mute.1);
         assert_eq!(deaf.0, StatusCode::OK, "{}", deaf.1);
         let (_, body) = patch(t, json!({})).await;
-        assert_eq!(body, json!({ "server_mute": true, "server_deaf": true }), "{}", t.fid);
+        assert_eq!(
+            body,
+            json!({ "server_mute": true, "server_deaf": true }),
+            "{}",
+            t.fid
+        );
     }
 }

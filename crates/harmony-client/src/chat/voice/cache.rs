@@ -231,6 +231,13 @@ mod tests {
     }
 
     #[test]
+    fn ready_calls_keep_their_muted_flag() {
+        let mut c = VoiceCache::default();
+        c.ready(&json!({ "voice_states": [], "calls": [{ "id": "k1", "muted": true }] }));
+        assert_eq!(c.calls(), [json!({ "id": "k1", "muted": true })]);
+    }
+
+    #[test]
     fn calls_are_upserted_and_ended_ones_leave() {
         let mut c = VoiceCache::default();
         c.call_event("call.create", &json!({ "id": "k1", "ringing": ["a"] }));

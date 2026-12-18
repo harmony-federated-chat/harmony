@@ -167,7 +167,10 @@ impl Inner {
         let others: Vec<String> = if ring {
             let others: Vec<String> = recipients.iter().filter(|r| *r != fid).cloned().collect();
             let blockers = self.blockers(fid, &others).await;
-            others.into_iter().filter(|r| !blockers.contains(r)).collect()
+            others
+                .into_iter()
+                .filter(|r| !blockers.contains(r))
+                .collect()
         } else {
             Vec::new()
         };
@@ -323,7 +326,8 @@ impl Inner {
             .get(channel_id)
             .and_then(|c| c.rung.get(fid))
             .map_or(0, |r| r.1);
-        let (channel_id, call_id, fid) = (channel_id.to_owned(), call_id.to_owned(), fid.to_owned());
+        let (channel_id, call_id, fid) =
+            (channel_id.to_owned(), call_id.to_owned(), fid.to_owned());
         self.after(self.settings.ring_timeout, move |me| async move {
             me.ring_timed_out(&channel_id, &call_id, &fid, epoch).await;
         });
@@ -598,7 +602,10 @@ impl Inner {
         };
         // An actor who blocked the caller is not rung, in a DM or a group DM (§3.2).
         let blockers = self.blockers(&caller.fid, &wanted).await;
-        let wanted: Vec<String> = wanted.into_iter().filter(|f| !blockers.contains(f)).collect();
+        let wanted: Vec<String> = wanted
+            .into_iter()
+            .filter(|f| !blockers.contains(f))
+            .collect();
         let interval = self.settings.ring_interval;
         let decline_interval = self.settings.decline_ring_interval;
         let (call, rung, limited) = {

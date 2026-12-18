@@ -96,7 +96,8 @@ impl RecordingVoiceEvents {
         *self
             .gate
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((name.to_owned(), gate.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((name.to_owned(), gate.clone()));
         gate
     }
 

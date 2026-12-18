@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A call of a DM (§3.1). Kept as the host sent it until DM calls get their own API (V1h).
+/// A call from `voice.ready` also has `muted`: whether its ring is silent for this actor (§8.2).
 pub type Call = Value;
 
 /// One participant's stay in a room (§2.2).

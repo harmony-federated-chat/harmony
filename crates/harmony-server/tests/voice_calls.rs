@@ -588,7 +588,10 @@ async fn ready_carries_the_muted_flag_of_each_call() {
     let cid = dm(&w, &alice, &bob).await;
     start(&w, &alice, &cid, json!({})).await;
     voice_sub(&w, &bob).await;
-    assert_eq!(events(&w, &bob, "voice.ready")[0]["calls"][0]["muted"], false);
+    assert_eq!(
+        events(&w, &bob, "voice.ready")[0]["calls"][0]["muted"],
+        false
+    );
     let (s, b) = w
         .put(
             &bob,
@@ -598,7 +601,10 @@ async fn ready_carries_the_muted_flag_of_each_call() {
         .await;
     assert!(s.is_success(), "{b}");
     voice_sub(&w, &bob).await;
-    assert_eq!(events(&w, &bob, "voice.ready")[1]["calls"][0]["muted"], true);
+    assert_eq!(
+        events(&w, &bob, "voice.ready")[1]["calls"][0]["muted"],
+        true
+    );
 }
 
 /// v1h 4: the ring timer of an earlier call in the same DM does not cut a later ring short.
@@ -701,7 +707,11 @@ async fn re_ringing_clears_declined_and_missed_and_limits_decliners() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let ring = || call(&w, &alice, "POST", &cid, "/call/ring", Some(json!({})));
     let (s, b) = ring().await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "a decliner waits longer: {b}");
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a decliner waits longer: {b}"
+    );
     tokio::time::sleep(Duration::from_millis(1400)).await;
     let (s, b) = ring().await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -724,7 +734,9 @@ async fn a_blocked_caller_does_not_ring_the_blocker() {
     let (alice, bob) = (w.user(), w.user());
     let cid = dm(&w, &alice, &bob).await;
     voice_sub(&w, &bob).await;
-    let (s, b) = w.put(&bob, &format!("/me/blocks/{}", alice.fid), json!({})).await;
+    let (s, b) = w
+        .put(&bob, &format!("/me/blocks/{}", alice.fid), json!({}))
+        .await;
     assert!(s.is_success(), "{b}");
     let (s, b) = start(&w, &alice, &cid, json!({})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
