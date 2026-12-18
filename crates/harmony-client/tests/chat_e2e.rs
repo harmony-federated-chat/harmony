@@ -3487,8 +3487,8 @@ async fn a_move_during_a_rejoin_is_followed() {
     let pending = media
         .log()
         .iter()
-        .filter_map(|l| l.strip_prefix("made for ").map(str::to_owned))
-        .last()
+        .rev()
+        .find_map(|l| l.strip_prefix("made for ").map(str::to_owned))
         .unwrap();
     alice.c().voice_move(&one, &b, &two).await.unwrap();
     gate.add_permits(2);
