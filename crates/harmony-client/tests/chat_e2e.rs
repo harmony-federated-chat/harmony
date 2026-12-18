@@ -3122,6 +3122,251 @@ async fn a_client_that_cannot_apply_a_host_offer_joins_again() {
     assert_eq!(bob.c().voice_own().unwrap().connection_id, conn);
 }
 
+/// A factory like [`factory_of`] whose makes after the first wait for `gate` (one permit
+/// each) and fail while `fail` is set.
+fn gated_factory_of(
+    media: Arc<ScriptedMedia>,
+    gate: Arc<tokio::sync::Semaphore>,
+    fail: Arc<std::sync::atomic::AtomicBool>,
+) -> MediaFactory {
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Arc::new(move |join: harmony_client::chat::JoinInfo| {
+        media.note(format!("made for {}", join.state.connection_id));
+        let first = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        let (media, gate, fail) = (media.clone(), gate.clone(), fail.clone());
+        Box::pin(async move {
+            if !first {
+                gate.acquire().await.unwrap().forget();
+            }
+            if !first && fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(harmony_client::chat::ChatError::Protocol(
+                    "no media engine".into(),
+                ));
+            }
+            let engine: Arc<dyn PeerMedia> = Arc::new(Media(media));
+            Ok(engine)
+        }) as harmony_client::gateway::transport::BoxFuture<'static, _>
+    })
+}
+
+/// Makes the host end `conn` with `media_failed`: a host offer the media refuses.
+async fn host_offer_refused(w: &World, media: &Arc<ScriptedMedia>, conn: &str) {
+    media
+        .refuse_offers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.sfu
+        .emit(harmony_server::voice::SfuEvent::Offer {
+            connection_id: conn.to_owned(),
+            sdp: "v=0\r\ns=host-offer\r\n".into(),
+            seq: 1,
+        })
+        .await;
+}
+
+/// The next `Lost`, `Joined` (returns its connection) or `Disconnected` (returns its reason)
+/// event of bob's voice.
+#[derive(Debug, PartialEq)]
+enum Rejoin {
+    Lost,
+    Joined(String),
+    Disconnected(String),
+}
+
+async fn next_rejoin(dev: &mut Dev) -> Rejoin {
+    dev.expect(|e| match e {
+        Event::Voice {
+            event: VoiceEvent::Lost { .. },
+            ..
+        } => Some(Rejoin::Lost),
+        Event::Voice {
+            event: VoiceEvent::Joined { connection_id, .. },
+            ..
+        } => Some(Rejoin::Joined(connection_id.clone())),
+        Event::Voice {
+            event: VoiceEvent::Disconnected { reason, .. },
+            ..
+        } => Some(Rejoin::Disconnected(reason.clone())),
+        _ => None,
+    })
+    .await
+}
+
+/// V1r4 round 4: `media_failed` rejoins of one room are capped: three within 60 s, after 1, 2
+/// and 4 s; the fourth `media_failed` ends the call with `Disconnected { reason: media_failed }`
+/// and no new join.
+#[tokio::test]
+async fn media_failed_rejoins_back_off_and_give_up_after_three() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let mut conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    for (made_before, backoff) in [1, 2, 4].into_iter().enumerate() {
+        // Each engine's first offer is answered before the host offers.
+        eventually("the host answered the media", || {
+            let n = media
+                .log()
+                .iter()
+                .filter(|l| l.starts_with("accept_answer"))
+                .count();
+            async move { n > made_before }
+        })
+        .await;
+        host_offer_refused(&w, &media, &conn).await;
+        assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+        let lost = std::time::Instant::now();
+        media
+            .refuse_offers
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let Rejoin::Joined(next) = next_rejoin(&mut bob).await else {
+            panic!("no rejoin after backoff {backoff}");
+        };
+        assert!(
+            lost.elapsed() >= Duration::from_millis(backoff * 1000 - 100),
+            "joined again after {:?}, not after {backoff} s",
+            lost.elapsed()
+        );
+        assert_ne!(next, conn);
+        conn = next;
+    }
+    let made = |m: &ScriptedMedia| m.log().iter().filter(|l| l.starts_with("made for")).count();
+    assert_eq!(made(&media), 4);
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("media_failed".into())
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(bob.c().voice_own().is_none());
+    assert_eq!(made(&media), 4, "no fifth join");
+}
+
+/// V1r4 round 4: a rejoin after `media_failed` whose join fails ends the call with
+/// `Disconnected`, instead of leaving the app on `Lost`.
+#[tokio::test]
+async fn a_failed_rejoin_is_reported_as_disconnected() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    bob.c()
+        .voice_join(
+            &room,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate, fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    media_log_has(&media, "accept_answer v=0").await;
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("media_failed".into())
+    );
+    assert!(bob.c().voice_own().is_none());
+}
+
+/// V1r4 round 4: leaving while a rejoin is in flight (here: its media is being made, after the
+/// host already took the join) keeps the device out: the rejoin gives its connection back and
+/// installs nothing.
+#[tokio::test]
+async fn leaving_during_a_rejoin_stays_out() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    bob.c()
+        .voice_join(
+            &room,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate.clone(), fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    media_log_has(&media, "accept_answer v=0").await;
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    eventually("the rejoin makes its media", || {
+        let n = media.log().iter().filter(|l| l.starts_with("made for")).count();
+        async move { n == 2 }
+    })
+    .await;
+    let _ = bob.c().voice_leave(&room).await;
+    gate.add_permits(1);
+    let joined = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
+    assert!(joined.is_err(), "after the leave: {joined:?}");
+    assert!(bob.c().voice_own().is_none());
+    eventually("the rejoin gave its connection back", || {
+        let n = w.sfu.connections().len();
+        async move { n == 0 }
+    })
+    .await;
+}
+
+/// V1r4 round 4: a `media_failed` for a connection that is no longer this device's (it left
+/// while the host ended it) is ignored: no `Disconnected`, no rejoin.
+#[tokio::test]
+async fn a_stale_media_failed_is_ignored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    bob.c()
+        .voice_join(&room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn.clone()));
+    media_log_has(&media, "accept_answer v=0").await;
+    w.sfu
+        .emit(harmony_server::voice::SfuEvent::Failed {
+            connection_id: conn.clone(),
+        })
+        .await;
+    let _ = bob.c().voice_leave(&room).await;
+    let after = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
+    assert!(after.is_err(), "after the leave: {after:?}");
+    assert!(bob.c().voice_own().is_none());
+}
+
 // ---- media encryption (V1f) ---------------------------------------------------------------
 
 /// The newest key update `media` got, once it is at least at `epoch`.

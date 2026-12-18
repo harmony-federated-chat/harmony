@@ -30,7 +30,9 @@ pub enum VoiceEvent {
     /// The speaking set or active speaker of a room changed.
     Speaking(Speaking),
     /// The host ended this device's connection (`voice.disconnect`). The media is closed. For a
-    /// move, `to_channel_id` names the room to join again.
+    /// move, `to_channel_id` names the room to join again. Also when the client gives up joining
+    /// again after [`VoiceEvent::Lost`]: a fourth `media_failed` of the room within a minute, or
+    /// a join again that failed (reason `media_failed`, or `timeout` after a lost connection).
     Disconnected {
         /// The room.
         channel_id: String,
@@ -46,7 +48,8 @@ pub enum VoiceEvent {
     /// This device's connection was lost without the host saying so (the gateway reconnected
     /// without resuming and `voice.ready` no longer has it), or the host ended it because its
     /// media could not go on (`voice.disconnect` reason `media_failed`, §4.7). The client joins
-    /// again by itself; [`VoiceEvent::Joined`] follows.
+    /// again by itself (after `media_failed`, after 1, 2 and 4 s); [`VoiceEvent::Joined`]
+    /// follows, or [`VoiceEvent::Disconnected`] when it gives up.
     Lost {
         /// The room.
         channel_id: String,
