@@ -727,19 +727,51 @@ async fn re_ringing_clears_declined_and_missed_and_limits_decliners() {
     assert_eq!(b["ringing"], json!([bob.fid]));
 }
 
-/// v1a 9: an actor who blocked the caller is not rung.
+/// v1a 9: in a group DM, an actor who blocked the caller is not rung; the others are.
 #[tokio::test]
-async fn a_blocked_caller_does_not_ring_the_blocker() {
+async fn a_blocked_caller_does_not_ring_the_blocker_in_a_group_dm() {
     let w = world!();
-    let (alice, bob) = (w.user(), w.user());
-    let cid = dm(&w, &alice, &bob).await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await;
+    w.get(&carol, "/mls/welcomes").await;
+    let (s, g) = w
+        .post(
+            &alice,
+            "/dms",
+            json!({ "recipients": [bob.fid, carol.fid] }),
+        )
+        .await;
+    assert!(s.is_success(), "{g}");
+    let cid = g["id"].as_str().unwrap().to_owned();
+    for u in [&bob, &carol] {
+        let (s, b) = w.post(u, &format!("/dms/{cid}/accept"), json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let group = w.make_group(&alice).await;
+    w.join_roster(&group, &alice, 0).await;
     voice_sub(&w, &bob).await;
+    voice_sub(&w, &carol).await;
     let (s, b) = w
         .put(&bob, &format!("/me/blocks/{}", alice.fid), json!({}))
         .await;
     assert!(s.is_success(), "{b}");
     let (s, b) = start(&w, &alice, &cid, json!({})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["call"]["ringing"], json!([]));
+    assert_eq!(b["call"]["ringing"], json!([carol.fid]));
+    assert!(events(&w, &bob, "call.ring").is_empty());
+}
+
+/// voice §2.3 step 2: a `dm` participant blocked by the other cannot join its call.
+#[tokio::test]
+async fn a_blocked_actor_cannot_join_the_dm_call() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let cid = dm(&w, &alice, &bob).await;
+    let (s, b) = w
+        .put(&bob, &format!("/me/blocks/{}", alice.fid), json!({}))
+        .await;
+    assert!(s.is_success(), "{b}");
+    let (s, b) = start(&w, &alice, &cid, json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert!(events(&w, &bob, "call.ring").is_empty());
 }

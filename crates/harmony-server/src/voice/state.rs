@@ -764,6 +764,19 @@ impl Inner {
             }
             moderation::check_not_timed_out(&self.chat, community_id, &caller.fid).await?;
         }
+        // A `dm` participant blocked by the other one cannot join its calls (§2.3).
+        if access.channel.kind == "dm" {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM chat_blocks WHERE blocked = $1 AND fid = ANY($2))",
+            )
+            .bind(&caller.fid)
+            .bind(&access.recipients)
+            .fetch_one(self.chat.pool())
+            .await?;
+            if blocked {
+                return Err(ChatError::not_found());
+            }
+        }
         let ring = body.ring.unwrap_or(true);
         // A session without its home server may not start a call that rings (§9.2).
         if is_dm
