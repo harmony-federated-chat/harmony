@@ -53,6 +53,12 @@ impl VoiceCache {
         Readied { own }
     }
 
+    /// A fresh gateway session opened (not a resume): readiness belonged to the old one, so a
+    /// join waits for the new `voice.ready`. The cached rooms stay until it replaces them.
+    pub(crate) const fn new_gateway_session(&mut self) {
+        self.ready = false;
+    }
+
     pub(crate) const fn is_ready(&self) -> bool {
         self.ready
     }
@@ -183,6 +189,18 @@ mod tests {
         assert_eq!(c.busy_rooms(), ["c1", "c2"]);
         assert_eq!(c.calls().len(), 1);
         assert_eq!(c.own().unwrap().fid, "me@a");
+    }
+
+    #[test]
+    fn a_new_gateway_session_makes_the_cache_wait_for_its_ready() {
+        let mut c = VoiceCache::default();
+        c.ready(&json!({ "voice_states": [state("c1", "x2", "bob@a", 9)], "calls": [] }));
+        assert!(c.is_ready());
+        c.new_gateway_session();
+        assert!(!c.is_ready(), "a join waits for the new voice.ready");
+        assert_eq!(c.room("c1").len(), 1, "the rooms stay on screen until it comes");
+        c.ready(&json!({ "voice_states": [], "calls": [] }));
+        assert!(c.is_ready());
     }
 
     #[test]

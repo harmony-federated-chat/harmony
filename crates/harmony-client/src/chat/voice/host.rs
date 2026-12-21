@@ -195,6 +195,12 @@ impl<S: ClientStorage> Inner<S> {
     /// A connection to the host opened: on a fresh session, subscribe the voice service
     /// channel when the host has voice (§8.1); after a resume, tell the session.
     pub(crate) fn voice_connected(self: &Arc<Self>, resumed: bool) {
+        if !resumed {
+            // Before anything can join: the server marks the new session's subscription
+            // attached before it builds `voice.ready`, so a join that took the old `ready`
+            // would meet a snapshot without the device's own connection and be torn down.
+            lock(&self.voice.cache).new_gateway_session();
+        }
         let this = Arc::clone(self);
         crate::rt::spawn(async move {
             if resumed {
