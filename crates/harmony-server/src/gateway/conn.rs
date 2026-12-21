@@ -16,6 +16,9 @@ use super::auth::{AuthError, Handled, SessionKey};
 use super::hub::{Attached, Command};
 use super::timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
 
+/// How long the close frame of a connection ending may take to send.
+const CLOSE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How a connection ended.
 enum Outcome {
     /// The peer went away or the socket failed.
@@ -59,6 +62,17 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
         state,
     };
     let outcome = conn.drive(&mut socket).await;
+    // The end of the connection is settled before the close frame, whose send can hang on a
+    // dead socket; the session lock is never held across a socket operation.
+    if let Some(attached) = conn.attached.take() {
+        let hub = conn.state.hub();
+        let _order = hub.session_lock(&attached.key).await;
+        if hub.detach(&attached.key, attached.attachment).await
+            && let Some(hooks) = conn.state.hooks()
+        {
+            hooks.disconnected(&attached.key).await;
+        }
+    }
     if let Outcome::Close(code, reason) = outcome {
         tracing::debug!(
             code = u16::from(code),
@@ -69,16 +83,8 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
             code: code.into(),
             reason: reason.into(),
         };
-        let _ = socket.send(Message::Close(Some(frame))).await;
-    }
-    if let Some(attached) = conn.attached {
-        conn.state
-            .hub()
-            .detach(&attached.key, attached.attachment)
+        let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, socket.send(Message::Close(Some(frame))))
             .await;
-        if let Some(hooks) = conn.state.hooks() {
-            hooks.disconnected(&attached.key).await;
-        }
     }
 }
 
@@ -203,7 +209,16 @@ impl Connection {
                     Err(close) => return Some(close),
                 };
                 tracing::debug!(fid = %key.fid, session = %key.session, "gateway identify");
+                let order = hub.session_lock(&key).await;
                 let attached = hub.attach_fresh(&key).await;
+                if attached.replaced_live
+                    && let Some(hooks) = self.state.hooks()
+                {
+                    // The replaced session's extensions hear it ended before this one can
+                    // subscribe; its own connection's end is then no disconnect.
+                    hooks.disconnected(&key).await;
+                }
+                drop(order);
                 self.attached = Some(attached);
                 self.announce_profile(&key, continuity).await;
                 let ack = ServerPayload::IdentifyAck(IdentifyAck {
@@ -224,6 +239,7 @@ impl Connection {
                     Ok(found) => found,
                     Err(close) => return Some(close),
                 };
+                let order = hub.session_lock(&key).await;
                 match hub.attach_resume(&key, resume.s).await {
                     Ok(attached) => {
                         tracing::debug!(fid = %key.fid, session = %key.session, after = resume.s, "gateway resume");
@@ -234,6 +250,7 @@ impl Connection {
                             let services = hub.subscriptions_of(&key).await;
                             hooks.resumed(&key, &services).await;
                         }
+                        drop(order);
                         // A session in continuity mode is told so again (core §11.3).
                         for event in self.state.greeter().resumed(&key).await {
                             hub.publish_to_session(&key, event).await;

@@ -34,6 +34,9 @@ impl SessionAuthenticator for Tokens {
 #[derive(Default)]
 struct Recorder {
     log: Mutex<Vec<String>>,
+    /// When set, `disconnected` waits for `release` before it returns.
+    hold_disconnect: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -83,7 +86,16 @@ impl ServiceHooks for Recorder {
         Box::pin(async {})
     }
     fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
-        self.push(format!("disconnected {}", key.fid));
+        Box::pin(async move {
+            self.push(format!("disconnecting {}", key.fid));
+            if self.hold_disconnect.load(std::sync::atomic::Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.push(format!("disconnected {}", key.fid));
+        })
+    }
+    fn resumed<'a>(&'a self, key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
+        self.push(format!("resumed {}", key.fid));
         Box::pin(async {})
     }
 }
@@ -342,4 +354,107 @@ async fn a_resumed_baseline_session_is_announced_again() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no second continuity announcement: {:?}", rec.lines());
+}
+
+async fn serve_one_session() -> (Arc<Recorder>, String) {
+    let key = SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap());
+    let state = GatewayState::new(
+        GatewayConfig::default(),
+        Arc::new(Tokens(HashMap::from([("t".to_owned(), key)]))),
+        Arc::new(StaticServices::new(["chat"])),
+    );
+    let rec = Arc::new(Recorder::default());
+    state.set_hooks(rec.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap()
+    );
+    let app = gateway_router::<()>(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (rec, url)
+}
+
+async fn identify(url: &str) -> Raw {
+    let mut raw = Raw::open(url).await;
+    raw.send(&ClientPayload::Identify(Identify { token: "t".into() }))
+        .await;
+    raw.recv().await.unwrap();
+    raw
+}
+
+async fn resume(url: &str, s: u64) -> Raw {
+    let mut raw = Raw::open(url).await;
+    raw.send(&ClientPayload::Resume(harmony_core::gateway::Resume {
+        token: "t".into(),
+        s,
+    }))
+    .await;
+    raw
+}
+
+fn count(rec: &Recorder, line: &str) -> usize {
+    rec.lines().iter().filter(|l| *l == line).count()
+}
+
+#[tokio::test]
+async fn a_resume_over_a_live_connection_is_not_a_disconnect() {
+    let (rec, url) = serve_one_session().await;
+    let old = identify(&url).await;
+    let mut new = resume(&url, 1).await;
+    new.recv().await.unwrap(); // Resumed
+    eventually(&rec, "resumed a@example.org").await;
+    // The superseded connection ends (its socket closes), and the grace passes.
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(count(&rec, "disconnected a@example.org"), 0, "{:?}", rec.lines());
+    // The live connection ending is a disconnect, once.
+    drop(new);
+    eventually(&rec, "disconnected a@example.org").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(&rec, "disconnected a@example.org"), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_identify_over_a_live_connection_disconnects_the_old_one_once_first() {
+    let (rec, url) = serve_one_session().await;
+    let old = identify(&url).await;
+    let mut new = identify(&url).await;
+    new.send(&ClientPayload::ServiceChannel(ServiceChannel {
+        action: ChannelAction::Subscribe,
+        service: "chat".into(),
+    }))
+    .await;
+    new.recv().await.unwrap();
+    eventually(&rec, "subscribed a@example.org chat").await;
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let lines = rec.lines();
+    assert_eq!(count(&rec, "disconnected a@example.org"), 1, "{lines:?}");
+    let pos = |l: &str| lines.iter().position(|x| x == l).unwrap();
+    assert!(
+        pos("disconnected a@example.org") < pos("subscribed a@example.org chat"),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_hooks_of_one_session_run_in_order() {
+    let (rec, url) = serve_one_session().await;
+    let old = identify(&url).await;
+    rec.hold_disconnect
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The old connection dies: its `disconnected` starts and blocks.
+    drop(old);
+    eventually(&rec, "disconnecting a@example.org").await;
+    // A resume now must wait for it, so `resumed` cannot land before `disconnected` ended.
+    let mut new = resume(&url, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count(&rec, "resumed a@example.org"), 0, "{:?}", rec.lines());
+    rec.release.notify_one();
+    new.recv().await.unwrap(); // Resumed
+    eventually(&rec, "resumed a@example.org").await;
+    let lines = rec.lines();
+    let pos = |l: &str| lines.iter().position(|x| x == l).unwrap();
+    assert!(pos("disconnected a@example.org") < pos("resumed a@example.org"));
 }

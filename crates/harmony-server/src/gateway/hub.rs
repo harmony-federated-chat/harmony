@@ -57,6 +57,10 @@ struct Core {
     /// Highest sequence number the client acknowledged.
     acked: u64,
     attached: Option<Attachment>,
+    /// The id of the latest attachment, also after the connection was dropped (a slow client).
+    last_attachment: u64,
+    /// The extensions have not yet been told `disconnected` about the latest attachment.
+    hooks_pending: bool,
     detached_since: Option<Instant>,
     subscriptions: HashSet<String>,
     /// The session was removed from the hub.
@@ -74,6 +78,32 @@ struct Inner {
     sessions: RwLock<HashMap<SessionKey, Arc<Entry>>>,
     services: RwLock<HashMap<String, HashSet<SessionKey>>>,
     next_attachment: AtomicU64,
+    /// The per-session locks of [`GatewayHub::session_lock`]; an entry exists only while
+    /// somebody holds or waits for the lock.
+    session_locks: std::sync::Mutex<HashMap<SessionKey, Arc<Mutex<()>>>>,
+}
+
+/// The ordering lock of one session's lifecycle hooks (see [`GatewayHub::session_lock`]).
+pub(crate) struct SessionGuard {
+    inner: Arc<Inner>,
+    key: SessionKey,
+    lock: Arc<Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let mut locks = self
+            .inner
+            .session_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Ours and the map's: nobody else waits (waiters clone under the map's lock).
+        if Arc::strong_count(&self.lock) == 2 {
+            locks.remove(&self.key);
+        }
+    }
 }
 
 /// A live connection of a session, as seen by the connection task.
@@ -81,6 +111,9 @@ pub(crate) struct Attached {
     pub(crate) key: SessionKey,
     pub(crate) attachment: u64,
     pub(crate) rx: mpsc::Receiver<Command>,
+    /// A fresh session replaced one whose extensions were never told it disconnected: the
+    /// caller owes them `disconnected` for it.
+    pub(crate) replaced_live: bool,
 }
 
 /// The registry of gateway sessions. Cheap to clone.
@@ -121,7 +154,31 @@ impl GatewayHub {
                 sessions: RwLock::default(),
                 services: RwLock::default(),
                 next_attachment: AtomicU64::new(1),
+                session_locks: std::sync::Mutex::default(),
             }),
+        }
+    }
+
+    /// The lock under which the connection tasks of one session run their lifecycle hooks:
+    /// attach with `resumed` or the replaced session's `disconnected`, and detach with
+    /// `disconnected`. It is a separate lock from the entries' `core`, which hooks take when
+    /// they publish through the hub, and no hook takes this one, so holding it across a hook
+    /// cannot deadlock. It is never held across a socket operation.
+    pub(crate) async fn session_lock(&self, key: &SessionKey) -> SessionGuard {
+        let lock = Arc::clone(
+            self.inner
+                .session_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let guard = Arc::clone(&lock).lock_owned().await;
+        SessionGuard {
+            inner: Arc::clone(&self.inner),
+            key: key.clone(),
+            lock,
+            guard: Some(guard),
         }
     }
 
@@ -307,17 +364,24 @@ impl GatewayHub {
                 next_seq: 1,
                 acked: 0,
                 attached: Some(Attachment { id: attachment, tx }),
+                last_attachment: attachment,
+                hooks_pending: true,
                 detached_since: None,
                 subscriptions: HashSet::new(),
                 dead: false,
             }),
         });
         let old = write(&self.inner.sessions).insert(key.clone(), Arc::clone(&entry));
+        let mut replaced_live = false;
         if let Some(old) = old {
-            if let Some(attachment) = &old.core.lock().await.attached {
-                let _ = attachment
-                    .tx
-                    .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
+            {
+                let mut core = old.core.lock().await;
+                if let Some(attachment) = &core.attached {
+                    let _ = attachment
+                        .tx
+                        .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
+                }
+                replaced_live = std::mem::take(&mut core.hooks_pending);
             }
             self.retire(&old).await;
         }
@@ -325,6 +389,7 @@ impl GatewayHub {
             key: key.clone(),
             attachment,
             rx,
+            replaced_live,
         }
     }
 
@@ -366,23 +431,30 @@ impl GatewayHub {
             .map_err(|_| NotResumable)?;
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
         core.attached = Some(Attachment { id: attachment, tx });
+        core.last_attachment = attachment;
         core.detached_since = None;
         Ok(Attached {
             key: key.clone(),
             attachment,
             rx,
+            replaced_live: false,
         })
     }
 
-    /// The connection ended. The session stays resumable for the resume window.
-    pub(crate) async fn detach(&self, key: &SessionKey, attachment: u64) {
-        if let Some(entry) = self.entry(key) {
-            let mut core = entry.core.lock().await;
-            if core.attached.as_ref().is_some_and(|a| a.id == attachment) {
-                core.attached = None;
-                core.detached_since = Some(Instant::now());
-            }
+    /// The connection ended. The session stays resumable for the resume window. Returns
+    /// whether the connection was still the session's latest one, so the extensions are owed
+    /// `disconnected` (once); a connection that a resume or a fresh identify superseded is no
+    /// disconnect.
+    pub(crate) async fn detach(&self, key: &SessionKey, attachment: u64) -> bool {
+        let Some(entry) = self.entry(key) else {
+            return true;
+        };
+        let mut core = entry.core.lock().await;
+        if core.attached.as_ref().is_some_and(|a| a.id == attachment) {
+            core.attached = None;
+            core.detached_since = Some(Instant::now());
         }
+        core.last_attachment == attachment && std::mem::take(&mut core.hooks_pending)
     }
 
     /// Records that the client received everything up to `seq` (heartbeat).
@@ -729,5 +801,19 @@ mod tests {
         // The buffer holds the last 16; the client had seen none.
         assert!(hub.attach_resume(&key("s1"), 0).await.is_err());
         assert!(hub.attach_resume(&key("s1"), 24).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_locks_do_not_pile_up_and_detach_says_if_current() {
+        let hub = GatewayHub::new(GatewayConfig::default());
+        for n in 0..20 {
+            let _g = hub.session_lock(&key(&format!("s{n}"))).await;
+        }
+        assert!(hub.inner.session_locks.lock().unwrap().is_empty());
+        let a = hub.attach_fresh(&key("s1")).await;
+        let b = hub.attach_resume(&key("s1"), 0).await.unwrap();
+        assert!(!hub.detach(&a.key, a.attachment).await, "superseded");
+        assert!(hub.detach(&b.key, b.attachment).await, "the current one");
+        assert!(!hub.detach(&b.key, b.attachment).await, "only once");
     }
 }
