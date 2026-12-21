@@ -519,8 +519,8 @@ impl<S: ClientStorage> Inner<S> {
         if let Some(c) = lock(&self.voice.call).as_mut() {
             c.state.reconnecting = true;
             if let Some(channel) = channel {
-                c.state.channel_id = channel.to_owned();
-                c.last.channel_id = channel.to_owned();
+                channel.clone_into(&mut c.state.channel_id);
+                channel.clone_into(&mut c.last.channel_id);
             }
         }
     }
