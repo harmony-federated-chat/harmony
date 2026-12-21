@@ -3805,12 +3805,15 @@ async fn call_state_leaving_during_a_first_join_stays_out() {
         })
     };
     let client = bob.c().clone();
-    let r = room.clone();
-    let joining =
-        tokio::spawn(async move { client.voice_join(&r, JoinOptions::default(), factory).await });
+    let target = room.clone();
+    let joining = tokio::spawn(async move {
+        client
+            .voice_join(&target, JoinOptions::default(), factory)
+            .await
+    });
     eventually("the join makes its media", || {
-        let n = media.log().len();
-        async move { n == 1 }
+        let made = media.log().len();
+        async move { made == 1 }
     })
     .await;
     let _ = bob.c().voice_leave(&room).await;
@@ -3818,8 +3821,8 @@ async fn call_state_leaving_during_a_first_join_stays_out() {
     assert!(joining.await.unwrap().is_err(), "the join was cancelled");
     assert_eq!(call_of(&bob), None);
     eventually("the join gave its connection back", || {
-        let n = w.sfu.connections().len();
-        async move { n == 0 }
+        let open = w.sfu.connections().len();
+        async move { open == 0 }
     })
     .await;
     assert!(bob.c().voice_own().is_none());
