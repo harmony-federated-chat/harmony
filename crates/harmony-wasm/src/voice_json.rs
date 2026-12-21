@@ -282,6 +282,7 @@ mod tests {
             "voiceTracks",
             "voiceCalls",
             "voiceNegotiationNeeded",
+            "voiceCall",
             "voiceMediaState",
             "voiceRestartIce",
             "voiceMediaCatchUp",
