@@ -339,6 +339,31 @@ async fn a_late_refusal_of_a_rolled_back_offer_leaves_the_next_offer_alone() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_offer_is_sent_again_after_the_delay_more_than_once() {
+    let (s, _media, io) = session();
+    s.start().await;
+    assert_eq!(io.sent("rtc.offer").len(), 1);
+    for round in 0..3 {
+        s.on_command_error("rtc.offer", "RATE_LIMITED", &json!({ "retry_after": 0.3 }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(io.sent("rtc.offer").len(), 1 + round, "not before the delay");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            io.sent("rtc.offer").len(),
+            2 + round,
+            "offered again, round {round}"
+        );
+    }
+    assert!(
+        !io.events()
+            .iter()
+            .any(|e| matches!(e, VoiceEvent::SignalError { .. })),
+        "a delay is not an error"
+    );
+}
+
+#[tokio::test]
 async fn unavailable_without_a_host_offer_retries_after_a_pause() {
     let (s, _media, io) = session();
     s.start().await;

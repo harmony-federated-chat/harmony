@@ -382,7 +382,13 @@ impl VoiceSession {
         }
         let refusal = {
             let _op = self.op.lock().await;
-            let refusal = self.neg().offer_refused(code, details["seq"].as_u64());
+            let retry_after = details["retry_after"]
+                .as_f64()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(Duration::from_secs_f64);
+            let refusal = self
+                .neg()
+                .offer_refused(code, details["seq"].as_u64(), retry_after);
             if refusal != Refusal::Stale
                 && let Err(err) = self.media.rollback().await
             {
@@ -397,6 +403,17 @@ impl VoiceSession {
                 code: code.to_owned(),
                 reason: details["reason"].as_str().unwrap_or_default().to_owned(),
             }),
+            Refusal::RetryAfter(delay) => {
+                // The host limited our signalling: the change is offered again after the
+                // delay, however often it limits.
+                let this = Arc::clone(self);
+                let token = this.neg().wait_token();
+                crate::rt::spawn(async move {
+                    crate::rt::sleep(delay).await;
+                    this.neg().retry_timeout(token);
+                    this.pump().await;
+                });
+            }
             Refusal::RetryAfterHostOffer => {
                 // The host's offer normally follows at once; if it does not, offer anyway.
                 let this = Arc::clone(self);

@@ -5,6 +5,8 @@
 //! negotiation with the client polite and the host impolite. It holds no I/O: the
 //! [`super::VoiceSession`] asks it what to do and does it.
 
+use std::time::Duration;
+
 /// What the next offer must be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Want {
@@ -17,6 +19,8 @@ enum Want {
 /// How many times in a row the host may refuse our offer as `UNAVAILABLE` before the client
 /// gives up and reports it.
 const UNAVAILABLE_LIMIT: u32 = 5;
+/// How long a `RATE_LIMITED` refusal without a `details.retry_after` holds the next offer.
+const RATE_LIMITED_RETRY: Duration = Duration::from_secs(10);
 
 /// What to do after the host refused our offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +30,9 @@ pub(crate) enum Refusal {
     /// Roll back; the host was busy offering: offer again after its offer was answered, or
     /// when `retry_timeout` is called if it never comes.
     RetryAfterHostOffer,
+    /// Roll back; offer again once this long has passed (`retry_timeout`): the host limited
+    /// our signalling (`RATE_LIMITED`).
+    RetryAfter(Duration),
     /// Roll back and report; the previous local description stays (`VALIDATION_FAILED`, ...).
     GiveUp,
 }
@@ -128,13 +135,28 @@ impl Negotiator {
     /// The host refused our offer `seq` (`details.seq`; `None` from a host that does not name
     /// it: the outstanding one) with Command Error `code`. A refusal of an offer rolled back
     /// already is stale: it must not undo the offer made after it.
-    pub(crate) fn offer_refused(&mut self, code: &str, seq: Option<u64>) -> Refusal {
+    ///
+    /// `RATE_LIMITED` is a delay, not a refusal: the change is offered again after
+    /// `retry_after` (10 s when the host names none), as often as the host keeps limiting, and
+    /// it does not count towards the `UNAVAILABLE` limit.
+    pub(crate) fn offer_refused(
+        &mut self,
+        code: &str,
+        seq: Option<u64>,
+        retry_after: Option<Duration>,
+    ) -> Refusal {
         let Some((_, restart)) = self
             .outstanding
             .take_if(|(s, _)| seq.is_none_or(|seq| seq == *s))
         else {
             return Refusal::Stale;
         };
+        if code == "RATE_LIMITED" {
+            self.offer_failed(restart);
+            self.wait_for_host = true;
+            self.wait_gen += 1;
+            return Refusal::RetryAfter(retry_after.unwrap_or(RATE_LIMITED_RETRY));
+        }
         if code == "UNAVAILABLE" && self.unavailable_streak < UNAVAILABLE_LIMIT {
             self.unavailable_streak += 1;
             self.offer_failed(restart);
@@ -259,14 +281,48 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_is_a_delay_offered_again_after_it_and_never_counts() {
+        let mut n = Negotiator::new();
+        n.want_offer();
+        n.take_offer();
+        n.offer_sent(false);
+        let named = Some(Duration::from_secs(3));
+        for round in 0..(UNAVAILABLE_LIMIT + 5) {
+            assert_eq!(
+                n.offer_refused("RATE_LIMITED", None, named),
+                Refusal::RetryAfter(Duration::from_secs(3)),
+                "round {round}"
+            );
+            assert!(n.waiting_for_host());
+            assert_eq!(n.take_offer(), None, "not before the delay");
+            n.retry_timeout(n.wait_token());
+            assert_eq!(n.take_offer(), Some(false), "the change was put back");
+            n.offer_sent(false);
+        }
+        assert_eq!(
+            n.offer_refused("RATE_LIMITED", None, None),
+            Refusal::RetryAfter(Duration::from_secs(10)),
+            "10 s without a retry_after"
+        );
+        // The UNAVAILABLE limit is untouched by all of that.
+        n.retry_timeout(n.wait_token());
+        n.take_offer();
+        n.offer_sent(false);
+        assert_eq!(
+            n.offer_refused("UNAVAILABLE", None, None),
+            Refusal::RetryAfterHostOffer
+        );
+    }
+
+    #[test]
     fn a_validation_error_gives_up_and_wants_nothing_more() {
         let mut n = Negotiator::new();
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("VALIDATION_FAILED", None), Refusal::GiveUp);
+        assert_eq!(n.offer_refused("VALIDATION_FAILED", None, None), Refusal::GiveUp);
         assert_eq!(n.take_offer(), None, "the previous description stays");
-        assert_eq!(n.offer_refused("VALIDATION_FAILED", None), Refusal::Stale);
+        assert_eq!(n.offer_refused("VALIDATION_FAILED", None, None), Refusal::Stale);
     }
 
     #[test]
@@ -276,7 +332,7 @@ mod tests {
         n.take_offer();
         n.offer_sent(false);
         assert_eq!(
-            n.offer_refused("UNAVAILABLE", None),
+            n.offer_refused("UNAVAILABLE", None, None),
             Refusal::RetryAfterHostOffer
         );
         assert!(n.waiting_for_host());
@@ -295,14 +351,14 @@ mod tests {
             assert!(n.take_offer().is_some());
             n.offer_sent(false);
             assert_eq!(
-                n.offer_refused("UNAVAILABLE", None),
+                n.offer_refused("UNAVAILABLE", None, None),
                 Refusal::RetryAfterHostOffer
             );
             n.retry_timeout(n.wait_token());
         }
         assert!(n.take_offer().is_some());
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::GiveUp);
+        assert_eq!(n.offer_refused("UNAVAILABLE", None, None), Refusal::GiveUp);
     }
 
     #[test]
@@ -321,13 +377,13 @@ mod tests {
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        n.offer_refused("UNAVAILABLE", None);
+        n.offer_refused("UNAVAILABLE", None, None);
         let first = n.wait_token();
         // The host offer arrives and is answered, our offer is made and refused again.
         n.host_offer_done();
         n.take_offer();
         n.offer_sent(false);
-        n.offer_refused("UNAVAILABLE", None);
+        n.offer_refused("UNAVAILABLE", None, None);
         assert!(n.waiting_for_host());
         n.retry_timeout(first);
         assert!(n.waiting_for_host(), "the first timer is stale");
@@ -342,12 +398,12 @@ mod tests {
         for _ in 0..UNAVAILABLE_LIMIT {
             n.take_offer();
             n.offer_sent(true);
-            n.offer_refused("UNAVAILABLE", None);
+            n.offer_refused("UNAVAILABLE", None, None);
             n.retry_timeout(n.wait_token());
         }
         n.take_offer();
         n.offer_sent(true);
-        assert_eq!(n.offer_refused("UNAVAILABLE", None), Refusal::GiveUp);
+        assert_eq!(n.offer_refused("UNAVAILABLE", None, None), Refusal::GiveUp);
         assert_eq!(n.take_offer(), Some(true), "offered at the next chance");
     }
 }
