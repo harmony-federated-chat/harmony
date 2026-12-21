@@ -660,6 +660,8 @@ impl<S: ClientStorage> Inner<S> {
         intents: Option<u64>,
     ) -> ChatResult<Option<JoinInfo>> {
         self.voice_ready().await?;
+        // Read before the check below: a newer join that comes after it is then always seen.
+        let joins = self.voice.joins.load(Ordering::SeqCst);
         if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
             return Ok(None);
         }
@@ -668,7 +670,6 @@ impl<S: ClientStorage> Inner<S> {
         });
         let api = self.voice_api();
         let path = format!("/channels/{channel_id}/voice");
-        let joins = self.voice.joins.load(Ordering::SeqCst);
         let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
         lock(&self.voice.cache).joined(&info.state, &info.participants);
         let conn = info.state.connection_id.clone();
