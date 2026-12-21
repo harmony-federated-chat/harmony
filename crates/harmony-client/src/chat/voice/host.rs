@@ -884,7 +884,10 @@ impl<S: ClientStorage> Inner<S> {
         if let Some(state) = self.voice_set_self_stored(channel_id, self_mute, self_deaf) {
             return Ok(state);
         }
-        match self.voice_patch_self(channel_id, self_mute, self_deaf).await {
+        match self
+            .voice_patch_self(channel_id, self_mute, self_deaf)
+            .await
+        {
             Ok(state) => {
                 if let Some(c) = lock(&self.voice.call)
                     .as_mut()

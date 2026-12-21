@@ -3652,7 +3652,10 @@ async fn call_state_a_muted_client_is_moved_and_joins_the_new_room_muted() {
         panic!("no join of the room moved to");
     };
     let own = bob.c().voice_own().unwrap();
-    assert_eq!((own.channel_id.as_str(), own.connection_id), (two.as_str(), moved));
+    assert_eq!(
+        (own.channel_id.as_str(), own.connection_id),
+        (two.as_str(), moved)
+    );
     assert!(own.self_mute);
     assert_eq!(call_of(&bob), Some((two, false, true, false)));
 }
@@ -3846,10 +3849,14 @@ async fn call_state_the_media_is_closed_without_the_session_lock() {
         let _ = handle.block_on(client.voice_leave(&room));
         let _ = tx.send(());
     });
-    let done = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).is_ok())
-        .await
-        .unwrap();
-    assert!(done, "voice_leave hangs: the media is closed under the lock");
+    let done =
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).is_ok())
+            .await
+            .unwrap();
+    assert!(
+        done,
+        "voice_leave hangs: the media is closed under the lock"
+    );
 }
 
 // ---- media encryption (V1f) ---------------------------------------------------------------
