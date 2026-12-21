@@ -191,12 +191,23 @@ impl Sender {
     }
 }
 
+/// Words of the replay bitmap.
+const WINDOW_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
+
 /// The CTR values received from one sender key: the highest, and a bitmap of the
-/// [`REPLAY_WINDOW`] values up to it (bit `i` = `highest - i`).
-#[derive(Default)]
+/// [`REPLAY_WINDOW`] values up to it (bit `i` = `highest - i`, word `i / 64`, bit `i % 64`).
 struct ReplayWindow {
     highest: Option<u64>,
-    seen: u128,
+    seen: [u64; WINDOW_WORDS],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest: None,
+            seen: [0; WINDOW_WORDS],
+        }
+    }
 }
 
 impl ReplayWindow {
@@ -207,7 +218,7 @@ impl ReplayWindow {
             Some(h) if ctr > h => true,
             Some(h) => {
                 let back = h - ctr;
-                back < REPLAY_WINDOW && self.seen & (1 << back) == 0
+                back < REPLAY_WINDOW && self.seen[(back / 64) as usize] & (1 << (back % 64)) == 0
             }
         }
     }
@@ -215,18 +226,32 @@ impl ReplayWindow {
     /// Records `ctr`, which [`Self::fresh`] accepted.
     fn mark(&mut self, ctr: u64) {
         match self.highest {
-            Some(h) if ctr <= h => self.seen |= 1 << (h - ctr),
+            Some(h) if ctr <= h => {
+                let back = h - ctr;
+                self.seen[(back / 64) as usize] |= 1 << (back % 64);
+            }
             Some(h) => {
                 let shift = ctr - h;
-                self.seen = if shift >= REPLAY_WINDOW {
-                    1
+                if shift >= REPLAY_WINDOW {
+                    self.seen = [0; WINDOW_WORDS];
                 } else {
-                    (self.seen << shift) | 1
-                };
+                    // Shift the whole bitmap towards higher bits by `shift` (< the window), a
+                    // word at a time, so no shift is ever 64 or more.
+                    let words = (shift / 64) as usize;
+                    let bits = shift % 64;
+                    for i in (0..WINDOW_WORDS).rev() {
+                        let mut v = if i >= words { self.seen[i - words] << bits } else { 0 };
+                        if bits > 0 && i > words {
+                            v |= self.seen[i - words - 1] >> (64 - bits);
+                        }
+                        self.seen[i] = v;
+                    }
+                }
+                self.seen[0] |= 1;
                 self.highest = Some(ctr);
             }
             None => {
-                self.seen = 1;
+                self.seen[0] = 1;
                 self.highest = Some(ctr);
             }
         }

@@ -403,20 +403,70 @@ fn c4_forged_frame_does_not_poison_the_replay_window() {
     );
 }
 
+fn many_frames(tx: &mut Sender, n: usize) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|_| tx.encrypt_frame(Codec::Opus, &opus()).unwrap())
+        .collect()
+}
+
+fn dec(rx: &mut Receiver, f: &[u8]) -> Result<Vec<u8>, Error> {
+    rx.decrypt_frame(Codec::Opus, f, &alice_source(), 0)
+}
+
 #[test]
 fn c4_counter_older_than_the_window_is_dropped() {
     let (mut tx, mut rx) = replay_pair();
-    let frames: Vec<_> = (0..200)
-        .map(|_| tx.encrypt_frame(Codec::Opus, &opus()).unwrap())
-        .collect();
-    let dec =
-        |rx: &mut Receiver, i: usize| rx.decrypt_frame(Codec::Opus, &frames[i], &alice_source(), 0);
-    assert_eq!(dec(&mut rx, 199), Ok(opus()));
-    // The window is 128 counters: 199 and the 127 before it.
-    assert_eq!(dec(&mut rx, 71), Err(Error::Replay));
-    assert_eq!(dec(&mut rx, 0), Err(Error::Replay));
-    assert_eq!(dec(&mut rx, 72), Ok(opus()));
-    assert_eq!(dec(&mut rx, 72), Err(Error::Replay));
+    let frames = many_frames(&mut tx, 2300);
+    assert_eq!(dec(&mut rx, &frames[2299]), Ok(opus()));
+    // The window is 2048 counters: 2299 and the 2047 before it (252..=2299).
+    assert_eq!(dec(&mut rx, &frames[251]), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, &frames[0]), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, &frames[252]), Ok(opus()));
+    assert_eq!(dec(&mut rx, &frames[252]), Err(Error::Replay));
+}
+
+#[test]
+fn c4_a_frame_1000_counters_late_decrypts_once() {
+    let (mut tx, mut rx) = replay_pair();
+    let frames = many_frames(&mut tx, 1100);
+    assert_eq!(dec(&mut rx, &frames[1050]), Ok(opus()));
+    assert_eq!(dec(&mut rx, &frames[50]), Ok(opus()));
+    assert_eq!(dec(&mut rx, &frames[50]), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, &frames[1050]), Err(Error::Replay));
+}
+
+#[test]
+fn c4_edges_at_word_boundaries() {
+    // Highest 2999; the window is 952..=2999. Check each side of the 64-bit word edges.
+    let (mut tx, mut rx) = replay_pair();
+    let frames = many_frames(&mut tx, 3000);
+    assert_eq!(dec(&mut rx, &frames[2999]), Ok(opus()));
+    for back in [0u64, 1, 62, 63, 64, 65, 127, 128, 129, 1023, 1024, 1984, 2046, 2047] {
+        let i = (2999 - back) as usize;
+        let want = if back == 0 { Err(Error::Replay) } else { Ok(opus()) };
+        assert_eq!(dec(&mut rx, &frames[i]), want, "back {back}");
+        assert_eq!(dec(&mut rx, &frames[i]), Err(Error::Replay), "again {back}");
+    }
+    assert_eq!(dec(&mut rx, &frames[2999 - 2048]), Err(Error::Replay));
+    assert_eq!(dec(&mut rx, &frames[2999 - 2049]), Err(Error::Replay));
+}
+
+#[test]
+fn c4_shifts_by_word_sizes_keep_the_marks() {
+    for jump in [1usize, 63, 64, 65, 127, 128, 2047, 2048, 2049, 5000] {
+        let (mut tx, mut rx) = replay_pair();
+        let frames = many_frames(&mut tx, 2 + jump);
+        assert_eq!(dec(&mut rx, &frames[0]), Ok(opus()));
+        assert_eq!(dec(&mut rx, &frames[jump]), Ok(opus()), "jump {jump}");
+        // The first frame is a replay, in the window or behind it.
+        assert_eq!(dec(&mut rx, &frames[0]), Err(Error::Replay), "jump {jump}");
+        assert_eq!(dec(&mut rx, &frames[jump]), Err(Error::Replay), "jump {jump}");
+        // A frame in between: new inside the window, dropped behind it.
+        if jump >= 2 {
+            let mid = jump - 1;
+            assert_eq!(dec(&mut rx, &frames[mid]), Ok(opus()), "mid {jump}");
+        }
+    }
 }
 
 #[test]

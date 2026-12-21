@@ -41,9 +41,9 @@ pub const TAG_LEN: usize = 16;
 pub const PAST_EPOCH_MS: u64 = 10_000;
 /// How many past epochs of a group a receiver keeps (chat §4.2.2 `max_past_epochs`).
 pub const MAX_PAST_EPOCHS: usize = 3;
-/// How many CTR values a receiver remembers per sender key (§6.6): a repeated CTR, or one this
+/// How many CTR values a receiver remembers per sender key (§6.5): a repeated CTR, or one this
 /// far behind the highest seen, is dropped.
-pub const REPLAY_WINDOW: u64 = 128;
+pub const REPLAY_WINDOW: u64 = 2048;
 /// How long a receiver may hold frames of an epoch it does not have yet (§6.4).
 pub const FUTURE_BUFFER_MS: u64 = 500;
 
