@@ -3588,7 +3588,7 @@ async fn call_state_a_mute_during_the_wait_and_during_the_join_request_counts() 
         .await
         .unwrap();
     assert!(state.self_deaf);
-    assert_eq!(call_of(&bob), Some((room.clone(), true, false, true)));
+    assert_eq!(call_of(&bob), Some((room.clone(), true, true, true)));
     // The join request is under way (held by the host) when the user mutes too.
     tokio::time::sleep(Duration::from_millis(1600)).await;
     bob.c()
@@ -3826,6 +3826,98 @@ async fn call_state_leaving_during_a_first_join_stays_out() {
     })
     .await;
     assert!(bob.c().voice_own().is_none());
+}
+
+/// A join the app superseded by a newer join of the same room must not end the newer one: the
+/// host ends a connection by room and device, so its late give-back would hit the new one.
+#[tokio::test]
+async fn call_state_a_late_give_back_does_not_end_the_newer_join() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    // The first make waits; later ones do not.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory: MediaFactory = {
+        let (media, gate, made) = (media.clone(), gate.clone(), made.clone());
+        Arc::new(move |join: harmony_client::chat::JoinInfo| {
+            media.note(format!("made for {}", join.state.connection_id));
+            let first = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let (media, gate) = (media.clone(), gate.clone());
+            Box::pin(async move {
+                if first {
+                    gate.acquire().await.unwrap().forget();
+                }
+                let engine: Arc<dyn PeerMedia> = Arc::new(Media(media));
+                Ok(engine)
+            }) as harmony_client::gateway::transport::BoxFuture<'static, _>
+        })
+    };
+    let client = bob.c().clone();
+    let (target, f) = (room.clone(), factory.clone());
+    let first =
+        tokio::spawn(async move { client.voice_join(&target, JoinOptions::default(), f).await });
+    eventually("the first join makes its media", || {
+        let made = media.log().len();
+        async move { made == 1 }
+    })
+    .await;
+    let _ = bob.c().voice_leave(&room).await;
+    let second = bob
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory)
+        .await
+        .unwrap()
+        .state
+        .connection_id;
+    gate.add_permits(1);
+    assert!(
+        first.await.unwrap().is_err(),
+        "the first join was superseded"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(bob.c().voice_own().unwrap().connection_id, second);
+    assert_eq!(w.sfu.connections(), vec![second]);
+}
+
+/// The host sets `self_mute` whenever `self_deaf` is set; the call's choice follows, also after
+/// the deafening is undone, so a join again matches what the host showed.
+#[tokio::test]
+async fn call_state_a_deafen_without_a_mute_rejoins_muted() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let conn = joined_in(&mut bob, &room, &media).await;
+    bob.c()
+        .voice_set_self(&room, None, Some(true))
+        .await
+        .unwrap();
+    assert_eq!(call_of(&bob), Some((room.clone(), false, true, true)));
+    bob.c()
+        .voice_set_self(&room, None, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(call_of(&bob), Some((room.clone(), false, true, false)));
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    let Rejoin::Joined(_) = next_rejoin(&mut bob).await else {
+        panic!("no rejoin");
+    };
+    assert!(bob.c().voice_own().unwrap().self_mute);
 }
 
 /// Closing the media does not happen under a lock the engine's callbacks may need.
