@@ -320,9 +320,15 @@ mod tests {
         n.want_offer();
         n.take_offer();
         n.offer_sent(false);
-        assert_eq!(n.offer_refused("VALIDATION_FAILED", None, None), Refusal::GiveUp);
+        assert_eq!(
+            n.offer_refused("VALIDATION_FAILED", None, None),
+            Refusal::GiveUp
+        );
         assert_eq!(n.take_offer(), None, "the previous description stays");
-        assert_eq!(n.offer_refused("VALIDATION_FAILED", None, None), Refusal::Stale);
+        assert_eq!(
+            n.offer_refused("VALIDATION_FAILED", None, None),
+            Refusal::Stale
+        );
     }
 
     #[test]

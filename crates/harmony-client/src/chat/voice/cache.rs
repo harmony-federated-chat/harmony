@@ -198,7 +198,11 @@ mod tests {
         assert!(c.is_ready());
         c.new_gateway_session();
         assert!(!c.is_ready(), "a join waits for the new voice.ready");
-        assert_eq!(c.room("c1").len(), 1, "the rooms stay on screen until it comes");
+        assert_eq!(
+            c.room("c1").len(),
+            1,
+            "the rooms stay on screen until it comes"
+        );
         c.ready(&json!({ "voice_states": [], "calls": [] }));
         assert!(c.is_ready());
     }

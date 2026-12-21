@@ -1367,9 +1367,10 @@ impl Inner {
                     }
                     if c.signals.len() >= limit {
                         // The next slot frees when the oldest signal leaves the window.
-                        let wait = c.signals.front().map_or(window, |t| {
-                            window.saturating_sub(now.duration_since(*t))
-                        });
+                        let wait = c
+                            .signals
+                            .front()
+                            .map_or(window, |t| window.saturating_sub(now.duration_since(*t)));
                         Err(ChatError::rate_limited(wait.as_secs().max(1))
                             .with("retry_after", wait.as_secs_f64().max(0.1)))
                     } else {

@@ -441,9 +441,15 @@ fn c4_edges_at_word_boundaries() {
     let (mut tx, mut rx) = replay_pair();
     let frames = many_frames(&mut tx, 3000);
     assert_eq!(dec(&mut rx, &frames[2999]), Ok(opus()));
-    for back in [0u64, 1, 62, 63, 64, 65, 127, 128, 129, 1023, 1024, 1984, 2046, 2047] {
+    for back in [
+        0u64, 1, 62, 63, 64, 65, 127, 128, 129, 1023, 1024, 1984, 2046, 2047,
+    ] {
         let i = (2999 - back) as usize;
-        let want = if back == 0 { Err(Error::Replay) } else { Ok(opus()) };
+        let want = if back == 0 {
+            Err(Error::Replay)
+        } else {
+            Ok(opus())
+        };
         assert_eq!(dec(&mut rx, &frames[i]), want, "back {back}");
         assert_eq!(dec(&mut rx, &frames[i]), Err(Error::Replay), "again {back}");
     }
@@ -460,7 +466,11 @@ fn c4_shifts_by_word_sizes_keep_the_marks() {
         assert_eq!(dec(&mut rx, &frames[jump]), Ok(opus()), "jump {jump}");
         // The first frame is a replay, in the window or behind it.
         assert_eq!(dec(&mut rx, &frames[0]), Err(Error::Replay), "jump {jump}");
-        assert_eq!(dec(&mut rx, &frames[jump]), Err(Error::Replay), "jump {jump}");
+        assert_eq!(
+            dec(&mut rx, &frames[jump]),
+            Err(Error::Replay),
+            "jump {jump}"
+        );
         // A frame in between: new inside the window, dropped behind it.
         if jump >= 2 {
             let mid = jump - 1;

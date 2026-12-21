@@ -240,7 +240,11 @@ impl ReplayWindow {
                     let words = (shift / 64) as usize;
                     let bits = shift % 64;
                     for i in (0..WINDOW_WORDS).rev() {
-                        let mut v = if i >= words { self.seen[i - words] << bits } else { 0 };
+                        let mut v = if i >= words {
+                            self.seen[i - words] << bits
+                        } else {
+                            0
+                        };
                         if bits > 0 && i > words {
                             v |= self.seen[i - words - 1] >> (64 - bits);
                         }

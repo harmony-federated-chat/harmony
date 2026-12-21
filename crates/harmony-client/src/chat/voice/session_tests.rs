@@ -347,7 +347,11 @@ async fn a_rate_limited_offer_is_sent_again_after_the_delay_more_than_once() {
         s.on_command_error("rtc.offer", "RATE_LIMITED", &json!({ "retry_after": 0.3 }))
             .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(io.sent("rtc.offer").len(), 1 + round, "not before the delay");
+        assert_eq!(
+            io.sent("rtc.offer").len(),
+            1 + round,
+            "not before the delay"
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             io.sent("rtc.offer").len(),

@@ -88,7 +88,10 @@ impl ServiceHooks for Recorder {
     fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.push(format!("disconnecting {}", key.fid));
-            if self.hold_disconnect.load(std::sync::atomic::Ordering::SeqCst) {
+            if self
+                .hold_disconnect
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 self.release.notified().await;
             }
             self.push(format!("disconnected {}", key.fid));
@@ -407,7 +410,12 @@ async fn a_resume_over_a_live_connection_is_not_a_disconnect() {
     // The superseded connection ends (its socket closes), and the grace passes.
     drop(old);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(count(&rec, "disconnected a@example.org"), 0, "{:?}", rec.lines());
+    assert_eq!(
+        count(&rec, "disconnected a@example.org"),
+        0,
+        "{:?}",
+        rec.lines()
+    );
     // The live connection ending is a disconnect, once.
     drop(new);
     eventually(&rec, "disconnected a@example.org").await;
