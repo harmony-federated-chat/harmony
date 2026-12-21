@@ -138,6 +138,20 @@ impl Default for JoinOptions {
     }
 }
 
+/// The call this device is in, from a successful join until it leaves or the client gives up
+/// (also while it joins again after a lost connection, a failed media or a move).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VoiceCallState {
+    /// The room: after a move, the room moved to.
+    pub channel_id: String,
+    /// There is no connection right now; the client joins again by itself.
+    pub reconnecting: bool,
+    /// The user's own mute, which every join of this call uses.
+    pub self_mute: bool,
+    /// The user's own deafen, which every join of this call uses.
+    pub self_deaf: bool,
+}
+
 /// A moderator's change to someone's voice state, or a move (§2.5).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]

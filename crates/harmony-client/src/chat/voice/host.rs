@@ -19,7 +19,8 @@ use harmony_sframe::{KeyUpdate, MediaMember};
 use super::cache::VoiceCache;
 use super::media::{PeerMedia, SessionIo};
 use super::model::{
-    Call, CallPage, IceServers, JoinInfo, JoinOptions, ModerationPatch, Speaking, VoiceState,
+    Call, CallPage, IceServers, JoinInfo, JoinOptions, ModerationPatch, Speaking, VoiceCallState,
+    VoiceState,
 };
 use super::session::VoiceSession;
 use super::{BASE_PATH, VoiceEvent, voice_namespace};
@@ -68,6 +69,14 @@ struct Active {
     factory: MediaFactory,
 }
 
+/// The call of this device, from a successful join until it leaves or the client gives up. Its
+/// mute and deafen are the user's own choice and what every join of the call sends.
+struct OwnCall {
+    state: VoiceCallState,
+    /// The own state as last known, to answer a change made while there is no connection.
+    last: VoiceState,
+}
+
 /// Where a moderator sends a participant (§2.5).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target<'a> {
@@ -91,6 +100,8 @@ pub(crate) struct VoiceHost {
     /// Counts the app's joins and leaves (bumped under the `active` lock): a rejoin started
     /// before one must not bring the device back to the old room.
     intents: AtomicU64,
+    /// The call, also while the client joins again (locked after `active`, never before it).
+    call: StdMutex<Option<OwnCall>>,
     /// The connection of a join the host took but that is not installed yet, and a
     /// `voice.disconnect` for it that came meanwhile (handled once it is installed).
     pending: StdMutex<Option<(String, Option<Value>)>>,
@@ -327,6 +338,7 @@ impl<S: ClientStorage> Inner<S> {
         let connection_id = a.session.connection_id.clone();
         drop(active);
         let intents = self.voice.intents.load(Ordering::SeqCst);
+        self.voice_set_reconnecting(None);
         self.voice_end_conn(&connection_id);
         self.voice_emit(VoiceEvent::Lost {
             channel_id: channel_id.clone(),
@@ -366,12 +378,19 @@ impl<S: ClientStorage> Inner<S> {
             // Otherwise stale: a connection this device no longer has (it left, or joined anew).
             return;
         }
+        let intents = self.voice.intents.load(Ordering::SeqCst);
         let rejoin = if ours {
             // The moved device joins the new room with the same media factory (§2.5).
             self.voice_end(channel_id);
-            lock(&self.voice.rejoin)
+            let rejoin = lock(&self.voice.rejoin)
                 .take()
-                .filter(|_| reason == "moved" && to.is_some())
+                .filter(|_| reason == "moved" && to.is_some());
+            match (&rejoin, &to) {
+                (Some(_), Some(to)) => self.voice_set_reconnecting(Some(to)),
+                // The call is over.
+                _ => *lock(&self.voice.call) = None,
+            }
+            rejoin
         } else {
             None
         };
@@ -385,10 +404,26 @@ impl<S: ClientStorage> Inner<S> {
         if let (Some((mut options, factory)), Some(to)) = (rejoin, to) {
             // Moving into a DM never starts a ring of its own.
             options.ring = false;
+            self.voice_chosen(&mut options);
+            let connection_id = connection_id.to_owned();
             let this = Arc::clone(self);
             crate::rt::spawn(async move {
-                if let Err(err) = this.voice_join(&to, options, factory).await {
+                // A leave or a join of the app meanwhile (`intents`) cancels it.
+                if let Err(err) = this
+                    .voice_join_unless_superseded(&to, options, factory, Some(intents))
+                    .await
+                {
                     tracing::warn!(%err, "joining the room moved to failed");
+                    this.voice_gave_up(
+                        intents,
+                        VoiceEvent::Disconnected {
+                            channel_id: to,
+                            connection_id,
+                            reason: "moved".to_owned(),
+                            to_channel_id: None,
+                            by: None,
+                        },
+                    );
                 }
             });
         }
@@ -411,6 +446,7 @@ impl<S: ClientStorage> Inner<S> {
         };
         let Some(attempt) = attempt else {
             *lock(&self.voice.rejoin) = None;
+            *lock(&self.voice.call) = None;
             self.voice_emit(VoiceEvent::Disconnected {
                 channel_id: channel_id.to_owned(),
                 connection_id: connection_id.to_owned(),
@@ -420,6 +456,7 @@ impl<S: ClientStorage> Inner<S> {
             });
             return;
         };
+        self.voice_set_reconnecting(None);
         self.voice_emit(VoiceEvent::Lost {
             channel_id: channel_id.to_owned(),
         });
@@ -450,19 +487,50 @@ impl<S: ClientStorage> Inner<S> {
         };
         // Joining again after a lost connection must not ring everyone a second time.
         options.ring = false;
+        self.voice_chosen(&mut options);
         if let Err(err) = self
             .voice_join_unless_superseded(channel_id, options, factory, Some(intents))
             .await
         {
             tracing::warn!(%err, "joining again failed");
-            self.voice_emit(VoiceEvent::Disconnected {
-                channel_id: channel_id.to_owned(),
-                connection_id: connection_id.to_owned(),
-                reason: reason.to_owned(),
-                to_channel_id: None,
-                by: None,
-            });
+            self.voice_gave_up(
+                intents,
+                VoiceEvent::Disconnected {
+                    channel_id: channel_id.to_owned(),
+                    connection_id: connection_id.to_owned(),
+                    reason: reason.to_owned(),
+                    to_channel_id: None,
+                    by: None,
+                },
+            );
         }
+    }
+
+    /// The user's own mute and deafen of the call: what every join of it sends.
+    fn voice_chosen(&self, options: &mut JoinOptions) {
+        if let Some(c) = lock(&self.voice.call).as_ref() {
+            options.self_mute = c.state.self_mute;
+            options.self_deaf = c.state.self_deaf;
+        }
+    }
+
+    /// There is no connection right now: the call stays, in `channel` after a move.
+    fn voice_set_reconnecting(&self, channel: Option<&str>) {
+        if let Some(c) = lock(&self.voice.call).as_mut() {
+            c.state.reconnecting = true;
+            if let Some(channel) = channel {
+                c.state.channel_id = channel.to_owned();
+                c.last.channel_id = channel.to_owned();
+            }
+        }
+    }
+
+    /// A join again failed: the call is over unless the app joined or left since `intents`.
+    fn voice_gave_up(&self, intents: u64, event: VoiceEvent) {
+        if self.voice.intents.load(Ordering::SeqCst) == intents {
+            *lock(&self.voice.call) = None;
+        }
+        self.voice_emit(event);
     }
 
     /// Drops the session of `channel_id` and closes its media. The factory stays for a rejoin.
@@ -477,13 +545,19 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     fn voice_end_if(&self, matches: impl FnOnce(&Active) -> bool) {
-        let mut active = lock(&self.voice.active);
-        if active.as_ref().is_some_and(matches)
-            && let Some(a) = active.take()
-        {
+        let ended = {
+            let mut active = lock(&self.voice.active);
+            if active.as_ref().is_some_and(matches) {
+                active.take()
+            } else {
+                None
+            }
+        };
+        if let Some(a) = ended {
+            // Closing the media joins its threads, which may call back into the client (it
+            // looks up tracks under `active`): not under the lock.
             a.session.close();
             // Keep what a rejoin needs without a live session.
-            drop(active);
             *lock(&self.voice.rejoin) = Some((a.options, a.factory));
         }
     }
@@ -508,20 +582,28 @@ impl<S: ClientStorage> Inner<S> {
         options: JoinOptions,
         factory: MediaFactory,
     ) -> ChatResult<JoinInfo> {
-        // A join supersedes a pending rejoin.
-        {
+        // A join supersedes a pending rejoin, and a leave cancels this join.
+        let intents = {
             let _active = lock(&self.voice.active);
-            self.voice.intents.fetch_add(1, Ordering::SeqCst);
-        }
+            self.voice.intents.fetch_add(1, Ordering::SeqCst) + 1
+        };
         *lock(&self.voice.rejoin) = None;
-        self.voice_join_unless_superseded(channel_id, options, factory, None)
+        {
+            // The call that was joining again is gone with the rejoin.
+            let mut call = lock(&self.voice.call);
+            if call.as_ref().is_some_and(|c| c.state.reconnecting) {
+                *call = None;
+            }
+        }
+        self.voice_join_unless_superseded(channel_id, options, factory, Some(intents))
             .await?
             .ok_or_else(|| ChatError::protocol("left while joining"))
     }
 
     /// [`Self::voice_join`]; with `intents`, a join the app superseded meanwhile (joined or left:
     /// the count is no longer `intents`) gives the host's connection back and installs nothing
-    /// (`None`).
+    /// (`None`). `options` carry the mute and deafen to join with; a change of the user's during
+    /// the request is sent once the join is installed.
     async fn voice_join_unless_superseded(
         self: &Arc<Self>,
         channel_id: &str,
@@ -530,6 +612,9 @@ impl<S: ClientStorage> Inner<S> {
         intents: Option<u64>,
     ) -> ChatResult<Option<JoinInfo>> {
         self.voice_ready().await?;
+        if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
+            return Ok(None);
+        }
         let body = json!({
             "self_mute": options.self_mute, "self_deaf": options.self_deaf, "ring": options.ring,
         });
@@ -555,23 +640,30 @@ impl<S: ClientStorage> Inner<S> {
             self.voice_io(),
         );
         // Checked and installed under one lock, which a leave takes to count itself.
-        let (installed, ended) = {
+        let sent = (options.self_mute, options.self_deaf);
+        let (installed, ended, resend) = {
             let mut active = lock(&self.voice.active);
             let ended = self.take_pending(&conn);
-            let installed =
+            let (installed, resend) =
                 if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
-                    None
+                    (None, None)
                 } else {
-                    Some(active.replace(Active {
+                    let resend = self.voice_install_call(channel_id, &info.state, sent);
+                    let old = active.replace(Active {
                         session: Arc::clone(&session),
                         options,
                         factory,
-                    }))
+                    });
+                    (Some(old), resend)
                 };
-            (installed, ended)
+            (installed, ended, resend)
         };
         let Some(old) = installed else {
             session.close();
+            // The host's `voice_state.remove` follows; the cache must not show us in the room
+            // in the meantime.
+            lock(&self.voice.cache)
+                .remove(&json!({ "channel_id": channel_id, "connection_id": conn }));
             let _ = api.call(Method::DELETE, &path, &[], None).await;
             return Ok(None);
         };
@@ -583,6 +675,19 @@ impl<S: ClientStorage> Inner<S> {
             connection_id: info.state.connection_id.clone(),
         });
         self.spawn_ice_refresh(&session, info.expires_at);
+        if let Some((mute, deaf)) = resend {
+            // The user changed mute or deafen while the join request was under way.
+            let this = Arc::clone(self);
+            let channel_id = channel_id.to_owned();
+            crate::rt::spawn(async move {
+                if let Err(err) = this
+                    .voice_patch_self(&channel_id, Some(mute), Some(deaf))
+                    .await
+                {
+                    tracing::warn!(%err, "sending the mute chosen during the join failed");
+                }
+            });
+        }
         self.voice_push_keys().await;
         session.start().await;
         if let Some(data) = ended {
@@ -590,6 +695,37 @@ impl<S: ClientStorage> Inner<S> {
             self.on_voice_disconnect(&data);
         }
         Ok(Some(info))
+    }
+
+    /// The join of `channel_id` is installed: the call is there, not reconnecting, with the
+    /// user's mute and deafen. Returns those, when they differ from `sent` (what the join's
+    /// request carried).
+    fn voice_install_call(
+        &self,
+        channel_id: &str,
+        state: &VoiceState,
+        sent: (bool, bool),
+    ) -> Option<(bool, bool)> {
+        let mut call = lock(&self.voice.call);
+        if let Some(c) = call
+            .as_mut()
+            .filter(|c| c.state.reconnecting && c.state.channel_id == channel_id)
+        {
+            c.state.reconnecting = false;
+            c.last = state.clone();
+            let now = (c.state.self_mute, c.state.self_deaf);
+            return (now != sent).then_some(now);
+        }
+        *call = Some(OwnCall {
+            state: VoiceCallState {
+                channel_id: channel_id.to_owned(),
+                reconnecting: false,
+                self_mute: sent.0,
+                self_deaf: sent.1,
+            },
+            last: state.clone(),
+        });
+        None
     }
 
     /// Hands the media of this host's voice session the room's keys of its media group's
@@ -646,8 +782,16 @@ impl<S: ClientStorage> Inner<S> {
     /// Leaves the room: `DELETE .../voice`, and closes the media.
     pub(crate) async fn voice_leave(&self, channel_id: &str) -> ChatResult<()> {
         {
+            // Cancels every join, rejoin and move join under way, and ends the call.
             let _active = lock(&self.voice.active);
             self.voice.intents.fetch_add(1, Ordering::SeqCst);
+            let mut call = lock(&self.voice.call);
+            if call
+                .as_ref()
+                .is_some_and(|c| c.state.channel_id == channel_id || c.state.reconnecting)
+            {
+                *call = None;
+            }
         }
         let ours = self
             .voice_session()
@@ -658,14 +802,20 @@ impl<S: ClientStorage> Inner<S> {
         }
         // Also during a rejoin's backoff: nothing to join again after a leave.
         *lock(&self.voice.rejoin) = None;
-        self.voice_api()
+        let left = self
+            .voice_api()
             .call(
                 Method::DELETE,
                 &format!("/channels/{channel_id}/voice"),
                 &[],
                 None,
             )
-            .await?;
+            .await;
+        // Without a connection (a rejoin's wait) the host has nothing to end; a join that
+        // is under way gives its connection back itself.
+        if ours.is_some() {
+            left?;
+        }
         if let Some(connection_id) = ours {
             // The host's `voice_state.remove` follows; the cache must not show us in the room
             // in the meantime.
@@ -724,6 +874,55 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     pub(crate) async fn voice_set_self(
+        &self,
+        channel_id: &str,
+        self_mute: Option<bool>,
+        self_deaf: Option<bool>,
+    ) -> ChatResult<VoiceState> {
+        // Without a connection (between lost or moved and joined) the change is kept for the
+        // join, which sends it if its request was already under way.
+        if let Some(state) = self.voice_set_self_stored(channel_id, self_mute, self_deaf) {
+            return Ok(state);
+        }
+        match self.voice_patch_self(channel_id, self_mute, self_deaf).await {
+            Ok(state) => {
+                if let Some(c) = lock(&self.voice.call)
+                    .as_mut()
+                    .filter(|c| c.state.channel_id == channel_id && !c.state.reconnecting)
+                {
+                    c.state.self_mute = self_mute.unwrap_or(c.state.self_mute);
+                    c.state.self_deaf = self_deaf.unwrap_or(c.state.self_deaf);
+                }
+                Ok(state)
+            }
+            // The connection was lost while the request was under way.
+            Err(err) => self
+                .voice_set_self_stored(channel_id, self_mute, self_deaf)
+                .ok_or(err),
+        }
+    }
+
+    /// Keeps a change of the user's mute or deafen of the call in `channel_id` while it has no
+    /// connection; `None` when it has one (or there is no such call).
+    fn voice_set_self_stored(
+        &self,
+        channel_id: &str,
+        self_mute: Option<bool>,
+        self_deaf: Option<bool>,
+    ) -> Option<VoiceState> {
+        let mut call = lock(&self.voice.call);
+        let c = call
+            .as_mut()
+            .filter(|c| c.state.channel_id == channel_id && c.state.reconnecting)?;
+        c.state.self_mute = self_mute.unwrap_or(c.state.self_mute);
+        c.state.self_deaf = self_deaf.unwrap_or(c.state.self_deaf);
+        c.last.self_mute = c.state.self_mute;
+        c.last.self_deaf = c.state.self_deaf;
+        Some(c.last.clone())
+    }
+
+    /// `PATCH .../voice/me`: the request of [`Self::voice_set_self`].
+    async fn voice_patch_self(
         &self,
         channel_id: &str,
         self_mute: Option<bool>,
@@ -902,5 +1101,23 @@ impl<S: ClientStorage> Inner<S> {
 
     pub(crate) fn voice_own(&self) -> Option<VoiceState> {
         lock(&self.voice.cache).own()
+    }
+
+    pub(crate) fn voice_call(&self) -> Option<VoiceCallState> {
+        lock(&self.voice.call).as_ref().map(|c| c.state.clone())
+    }
+
+    /// The client closes: the session ends locally and nothing is joined again.
+    pub(crate) fn voice_shutdown(&self) {
+        let ended = {
+            let mut active = lock(&self.voice.active);
+            self.voice.intents.fetch_add(1, Ordering::SeqCst);
+            *lock(&self.voice.call) = None;
+            active.take()
+        };
+        *lock(&self.voice.rejoin) = None;
+        if let Some(a) = ended {
+            a.session.close();
+        }
     }
 }

@@ -21,7 +21,7 @@ pub use host::{MediaFactory, MediaMaker};
 pub use media::{LocalOffer, LocalTrack, MediaState, PeerMedia};
 pub use model::{
     Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, LayerChoice, ModerationPatch,
-    Speaking, TrackInfo, VoiceState,
+    Speaking, TrackInfo, VoiceCallState, VoiceState,
 };
 pub use sdp::rewrite_msid;
 

@@ -2488,6 +2488,8 @@ struct ScriptedMedia {
     /// While set, host offers cannot be applied.
     refuse_offers: std::sync::atomic::AtomicBool,
     keys: std::sync::Mutex<Vec<KeyUpdate>>,
+    /// Called when the engine is closed (a media engine may call back into the client).
+    on_close: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScriptedMedia {
@@ -2497,6 +2499,7 @@ impl ScriptedMedia {
             camera: std::sync::atomic::AtomicBool::new(false),
             refuse_offers: std::sync::atomic::AtomicBool::new(false),
             keys: std::sync::Mutex::default(),
+            on_close: std::sync::Mutex::default(),
         })
     }
 
@@ -2603,6 +2606,10 @@ impl PeerMedia for Media {
 
     fn close(&self) {
         self.0.note("close");
+        let hook = self.0.on_close.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -3502,6 +3509,347 @@ async fn a_move_during_a_rejoin_is_followed() {
     };
     let own = bob.c().voice_own().unwrap();
     assert_eq!((own.channel_id, own.connection_id), (two, moved));
+}
+
+// ---- the call state survives a rejoin or a move (V1t1a) -------------------------------------
+
+/// The call state of `dev`: (room, reconnecting, mute, deaf).
+fn call_of(dev: &Dev) -> Option<(String, bool, bool, bool)> {
+    dev.c()
+        .voice_call()
+        .map(|c| (c.channel_id, c.reconnecting, c.self_mute, c.self_deaf))
+}
+
+/// Joins `room` with `media`, waits until the media answered, and returns the connection.
+async fn joined_in(dev: &mut Dev, room: &str, media: &Arc<ScriptedMedia>) -> String {
+    dev.c()
+        .voice_join(room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    let conn = dev.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(dev).await, Rejoin::Joined(conn.clone()));
+    media_log_has(media, "accept_answer v=0").await;
+    conn
+}
+
+/// A mute is kept by a rejoin after `media_failed`, and the call is on show meanwhile.
+#[tokio::test]
+async fn call_state_a_muted_client_joins_again_muted_after_media_failed() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let conn = joined_in(&mut bob, &room, &media).await;
+    assert_eq!(call_of(&bob), Some((room.clone(), false, false, false)));
+    bob.c()
+        .voice_set_self(&room, Some(true), None)
+        .await
+        .unwrap();
+    assert_eq!(call_of(&bob), Some((room.clone(), false, true, false)));
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    assert_eq!(call_of(&bob), Some((room.clone(), true, true, false)));
+    let Rejoin::Joined(again) = next_rejoin(&mut bob).await else {
+        panic!("no rejoin");
+    };
+    let own = bob.c().voice_own().unwrap();
+    assert_eq!(own.connection_id, again);
+    assert!(own.self_mute, "the host has the user muted");
+    assert_eq!(call_of(&bob), Some((room, false, true, false)));
+}
+
+/// A mute during the rejoin's wait and one during its join request both count.
+#[tokio::test]
+async fn call_state_a_mute_during_the_wait_and_during_the_join_request_counts() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let conn = joined_in(&mut bob, &room, &media).await;
+    let gate = w.sfu.gate_add();
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    // In the wait: stored, no request (the host has no connection of ours).
+    let state = bob
+        .c()
+        .voice_set_self(&room, None, Some(true))
+        .await
+        .unwrap();
+    assert!(state.self_deaf);
+    assert_eq!(call_of(&bob), Some((room.clone(), true, false, true)));
+    // The join request is under way (held by the host) when the user mutes too.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    bob.c()
+        .voice_set_self(&room, Some(true), None)
+        .await
+        .unwrap();
+    gate.notify_one();
+    let Rejoin::Joined(_) = next_rejoin(&mut bob).await else {
+        panic!("no rejoin");
+    };
+    eventually("the host has both flags", || {
+        let ok = bob
+            .c()
+            .voice_own()
+            .is_some_and(|s| s.self_mute && s.self_deaf);
+        async move { ok }
+    })
+    .await;
+    assert_eq!(call_of(&bob), Some((room, false, true, true)));
+}
+
+/// A moderator's move joins the new room muted, and the call names that room at once.
+#[tokio::test]
+async fn call_state_a_muted_client_is_moved_and_joins_the_new_room_muted() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    bob.c()
+        .voice_join(
+            &one,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate.clone(), fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn));
+    bob.c()
+        .voice_set_self(&one, Some(true), None)
+        .await
+        .unwrap();
+    alice.c().voice_move(&one, &b, &two).await.unwrap();
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("moved".into())
+    );
+    // The new room's media is not made yet: the call is there, in the new room.
+    assert_eq!(call_of(&bob), Some((two.clone(), true, true, false)));
+    gate.add_permits(1);
+    let Rejoin::Joined(moved) = next_rejoin(&mut bob).await else {
+        panic!("no join of the room moved to");
+    };
+    let own = bob.c().voice_own().unwrap();
+    assert_eq!((own.channel_id.as_str(), own.connection_id), (two.as_str(), moved));
+    assert!(own.self_mute);
+    assert_eq!(call_of(&bob), Some((two, false, true, false)));
+}
+
+/// A join after a move that fails ends the call: `Disconnected`, and no call state.
+#[tokio::test]
+async fn call_state_a_failed_join_after_a_move_is_reported_as_disconnected() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    bob.c()
+        .voice_join(
+            &one,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate, fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn));
+    alice.c().voice_move(&one, &b, &two).await.unwrap();
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("moved".into())
+    );
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("moved".into())
+    );
+    assert_eq!(call_of(&bob), None);
+    assert!(bob.c().voice_own().is_none());
+}
+
+/// A leave during the rejoin's wait leaves no session and no call.
+#[tokio::test]
+async fn call_state_leaving_during_the_wait_stays_out() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    let conn = joined_in(&mut bob, &room, &media).await;
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    assert_eq!(call_of(&bob), Some((room.clone(), true, false, false)));
+    let _ = bob.c().voice_leave(&room).await;
+    assert_eq!(call_of(&bob), None);
+    let after = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
+    assert!(after.is_err(), "after the leave: {after:?}");
+    assert!(bob.c().voice_own().is_none());
+    assert!(w.sfu.connections().is_empty());
+}
+
+/// A leave while the move's join is under way gives the connection back and installs nothing.
+#[tokio::test]
+async fn call_state_leaving_during_a_move_join_stays_out() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let one = voice_channel(&alice, &community, "one").await;
+    let two = voice_channel(&alice, &community, "two").await;
+    let media = ScriptedMedia::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    bob.c()
+        .voice_join(
+            &one,
+            JoinOptions::default(),
+            gated_factory_of(media.clone(), gate.clone(), fail),
+        )
+        .await
+        .unwrap();
+    let conn = bob.c().voice_own().unwrap().connection_id;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Joined(conn));
+    alice.c().voice_move(&one, &b, &two).await.unwrap();
+    assert_eq!(
+        next_rejoin(&mut bob).await,
+        Rejoin::Disconnected("moved".into())
+    );
+    eventually("the move join makes its media", || {
+        let n = media
+            .log()
+            .iter()
+            .filter(|l| l.starts_with("made for"))
+            .count();
+        async move { n == 2 }
+    })
+    .await;
+    let _ = bob.c().voice_leave(&two).await;
+    gate.add_permits(1);
+    let after = tokio::time::timeout(Duration::from_secs(2), next_rejoin(&mut bob)).await;
+    assert!(after.is_err(), "after the leave: {after:?}");
+    assert_eq!(call_of(&bob), None);
+    assert!(bob.c().voice_own().is_none());
+    eventually("the join gave its connection back", || {
+        let n = w.sfu.connections().len();
+        async move { n == 0 }
+    })
+    .await;
+}
+
+/// A leave while the first join is under way ends it and installs nothing.
+#[tokio::test]
+async fn call_state_leaving_during_a_first_join_stays_out() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    // The host took the join; its media is being made.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let factory: MediaFactory = {
+        let (media, gate) = (media.clone(), gate.clone());
+        Arc::new(move |join: harmony_client::chat::JoinInfo| {
+            media.note(format!("made for {}", join.state.connection_id));
+            let (media, gate) = (media.clone(), gate.clone());
+            Box::pin(async move {
+                gate.acquire().await.unwrap().forget();
+                let engine: Arc<dyn PeerMedia> = Arc::new(Media(media));
+                Ok(engine)
+            }) as harmony_client::gateway::transport::BoxFuture<'static, _>
+        })
+    };
+    let client = bob.c().clone();
+    let r = room.clone();
+    let joining =
+        tokio::spawn(async move { client.voice_join(&r, JoinOptions::default(), factory).await });
+    eventually("the join makes its media", || {
+        let n = media.log().len();
+        async move { n == 1 }
+    })
+    .await;
+    let _ = bob.c().voice_leave(&room).await;
+    gate.add_permits(1);
+    assert!(joining.await.unwrap().is_err(), "the join was cancelled");
+    assert_eq!(call_of(&bob), None);
+    eventually("the join gave its connection back", || {
+        let n = w.sfu.connections().len();
+        async move { n == 0 }
+    })
+    .await;
+    assert!(bob.c().voice_own().is_none());
+}
+
+/// Closing the media does not happen under a lock the engine's callbacks may need.
+#[tokio::test]
+async fn call_state_the_media_is_closed_without_the_session_lock() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "one").await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut bob, &room, &media).await;
+    let (client, r) = (bob.c().clone(), room.clone());
+    *media.on_close.lock().unwrap() = Some(Arc::new(move || {
+        let _ = client.voice_tracks(&r);
+    }));
+    let (client, handle) = (bob.c().clone(), tokio::runtime::Handle::current());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = handle.block_on(client.voice_leave(&room));
+        let _ = tx.send(());
+    });
+    let done = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)).is_ok())
+        .await
+        .unwrap();
+    assert!(done, "voice_leave hangs: the media is closed under the lock");
 }
 
 // ---- media encryption (V1f) ---------------------------------------------------------------

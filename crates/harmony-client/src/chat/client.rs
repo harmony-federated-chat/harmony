@@ -298,9 +298,11 @@ impl<S: ClientStorage> ChatClient<S> {
         inner.api.upgrade_availability(host).await
     }
 
-    /// Disconnects and stops the client; the event stream ends.
+    /// Disconnects and stops the client; the event stream ends. A voice session ends locally
+    /// (its media is closed) and nothing is joined again.
     pub fn close(&self) {
         for host in self.registry.all() {
+            host.voice_shutdown();
             host.gateway.close();
         }
     }

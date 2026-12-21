@@ -55,6 +55,15 @@ export interface VoiceState {
   joined_at: number;
   verification: string;
 }
+/** The call of this device (`voiceCall`): from a join until it leaves or core gives up, also
+ * while it joins again (`reconnecting`) after a loss, a failed media or a move. `self_mute` and
+ * `self_deaf` are the user's own choice, which every join of the call uses. */
+export interface VoiceCall {
+  channel_id: string;
+  reconnecting: boolean;
+  self_mute: boolean;
+  self_deaf: boolean;
+}
 export interface VoiceIceServer { urls: string[]; username?: string; credential?: string }
 /** The host's answer to `joinVoice`; `ice_servers` are for the new RTCPeerConnection. */
 export interface VoiceJoin {
@@ -480,6 +489,13 @@ impl ChatClient {
     #[wasm_bindgen(js_name = "voiceOwn", unchecked_return_type = "VoiceState | null")]
     pub fn voice_own(&self) -> Result<JsValue, JsValue> {
         json(&self.client.voice_own())
+    }
+
+    /// The call of this device, also while it joins again after a loss, a failed media or a
+    /// move; `null` once it left or core gave up (a `voiceDisconnected` event).
+    #[wasm_bindgen(js_name = "voiceCall", unchecked_return_type = "VoiceCall | null")]
+    pub fn voice_call(&self) -> Result<JsValue, JsValue> {
+        json(&self.client.voice_call())
     }
 
     /// The receive tracks of this device's connection in `channel` (`rtc.tracks`).

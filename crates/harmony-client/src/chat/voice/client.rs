@@ -20,7 +20,7 @@ use super::host::{MediaFactory, Target};
 use super::media::MediaState;
 use super::model::{
     Call, CallPage, IceServers, JoinInfo, JoinOptions, LayerChoice, ModerationPatch, Speaking,
-    TrackInfo, VoiceState,
+    TrackInfo, VoiceCallState, VoiceState,
 };
 use crate::chat::client::ChatClient;
 use crate::chat::error::{ChatError, ChatResult};
@@ -220,6 +220,14 @@ impl<S: ClientStorage> ChatClient<S> {
     #[must_use]
     pub fn voice_own(&self) -> Option<VoiceState> {
         self.registry.all().iter().find_map(|h| h.voice_own())
+    }
+
+    /// The call this device is in, also while it joins again after a lost connection, a failed
+    /// media or a move (`reconnecting`). It exists from a successful join until the user leaves
+    /// or the client gives up ([`VoiceEvent::Disconnected`]). `voice_own` is `None` meanwhile.
+    #[must_use]
+    pub fn voice_call(&self) -> Option<VoiceCallState> {
+        self.registry.all().iter().find_map(|h| h.voice_call())
     }
 
     /// The receive tracks of this device's connection in `channel_id` (`rtc.tracks`).
