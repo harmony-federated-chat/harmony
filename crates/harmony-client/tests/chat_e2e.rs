@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -5422,6 +5423,77 @@ impl harmony_client::chat::Persist for LateStore {
     }
 }
 
+/// A store whose writes work, fail or never finish, as `mode` says. The state itself stays in
+/// memory, and `inner` can be handed to a second client (a restart that found it written).
+struct FlakyStore {
+    inner: Arc<harmony_e2ee::MemoryStore>,
+    mode: Arc<AtomicU8>,
+}
+
+const WRITES: u8 = 0;
+const FAILS: u8 = 1;
+const HANGS: u8 = 2;
+
+impl harmony_e2ee::Storage for FlakyStore {
+    type Mls = <harmony_e2ee::MemoryStore as harmony_e2ee::Storage>::Mls;
+
+    fn mls(&self) -> &Self::Mls {
+        self.inner.mls()
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, harmony_e2ee::StorageError> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), harmony_e2ee::StorageError> {
+        self.inner.put(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), harmony_e2ee::StorageError> {
+        self.inner.delete(key)
+    }
+    fn scan(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, harmony_e2ee::StorageError> {
+        self.inner.scan(prefix)
+    }
+}
+
+impl harmony_client::chat::Persist for FlakyStore {
+    fn persist(&self) -> Result<(), harmony_e2ee::StorageError> {
+        Ok(())
+    }
+    fn saved(&self) -> harmony_client::chat::Saved {
+        match self.mode.load(Ordering::SeqCst) {
+            WRITES => Box::pin(std::future::ready(Ok(()))),
+            FAILS => Box::pin(std::future::ready(Err(harmony_e2ee::StorageError(
+                "the disk is full".into(),
+            )))),
+            _ => Box::pin(std::future::pending()),
+        }
+    }
+}
+
+/// Starts `dev` on a [`FlakyStore`] over `inner`.
+async fn start_flaky(
+    w: &World,
+    dev: &Dev,
+    inner: &Arc<harmony_e2ee::MemoryStore>,
+) -> (ChatClient<FlakyStore>, ChatEvents, Arc<AtomicU8>) {
+    let mode = Arc::new(AtomicU8::new(WRITES));
+    let store = FlakyStore {
+        inner: Arc::clone(inner),
+        mode: Arc::clone(&mode),
+    };
+    let mut config = ChatClientConfig::new(&w.url).unwrap();
+    config.host = DOMAIN.to_owned();
+    let (client, mut events) = ChatClient::start(
+        config,
+        dev.source.clone(),
+        store,
+        Arc::new(w.directory.clone()),
+    )
+    .await
+    .unwrap();
+    wait_event(&mut events, |e| matches!(e, Event::Ready(_)).then_some(())).await;
+    (client, events, mode)
+}
+
 /// A page that is reloaded right after the first sign-in must not leave public keys behind whose
 /// private part was never written: requests sealed to such a key can never be read.
 #[tokio::test(flavor = "multi_thread")]
@@ -5836,4 +5908,157 @@ async fn a_new_group_with_an_unknown_answer(timeout: bool) {
     assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
     alice.stop();
     bob.stop();
+}
+
+// ---- a store that fails or never answers ---------------------------------------------
+
+/// Alice, on a store that can be made to fail, with a community and its group, and Bob not in
+/// it yet. Then her writes go wrong as `mode` says while Bob accepts the invite.
+async fn commit_with_a_bad_store(mode: u8) {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let dev = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    let mut bob = w.device(&bob_fid).await;
+    let inner = Arc::new(harmony_e2ee::MemoryStore::new());
+    let (alice, _events, writes) = start_flaky(&w, &dev, &inner).await;
+    let view = alice.create_community("Bad disk").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    alice.send_text(&general, "first").await.unwrap();
+    let gid = group_of(&w, &view.community.id).await;
+    let invite = alice
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    writes.store(mode, Ordering::SeqCst);
+    bob.c().accept_invite(&invite.code).await.unwrap();
+    // Longer than the time limit of a write.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(
+        commit_kinds(&w, &gid).await.is_empty(),
+        "posted although it was not stored"
+    );
+    writes.store(WRITES, Ordering::SeqCst);
+    tokio::time::timeout(SOON, alice.send_text(&general, "still works"))
+        .await
+        .expect("the engine is still held")
+        .unwrap();
+    // The lease comes again with a new connection (and the state, written after all).
+    alice.close();
+    let (alice, _events, _writes) = start_flaky(&w, &dev, &inner).await;
+    eventually("a commit for the next lease", || async {
+        !commit_kinds(&w, &gid).await.is_empty()
+    })
+    .await;
+    alice.send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.close();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_is_not_posted_after_a_failed_write() {
+    commit_with_a_bad_store(FAILS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_never_finishes_does_not_hold_the_engine_for_good() {
+    commit_with_a_bad_store(HANGS).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_is_not_posted_without_a_stored_state() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let dev = w.unbooted_device_as(&bob_fid, format!("s{}", hex(6)));
+    let inner = Arc::new(harmony_e2ee::MemoryStore::new());
+    let (bob, mut events, writes) = start_flaky(&w, &dev, &inner).await;
+    let (community_id, general) = community(&alice).await;
+    let invite = alice
+        .c()
+        .create_invite(&community_id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob.accept_invite(&invite.code).await.unwrap();
+    alice.c().send_text(&general, "hello").await.unwrap();
+    wait_event(&mut events, |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("hello") => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let gid = group_of(&w, &community_id).await;
+    let before = commit_kinds(&w, &gid).await;
+    for mode in [FAILS, HANGS] {
+        writes.store(mode, Ordering::SeqCst);
+        let joined =
+            tokio::time::timeout(Duration::from_secs(20), bob.rejoin_group_for_tests(&gid))
+                .await
+                .expect("the write was waited for without a limit");
+        assert!(joined.is_err());
+        assert_eq!(commit_kinds(&w, &gid).await, before, "posted");
+    }
+    writes.store(WRITES, Ordering::SeqCst);
+    bob.rejoin_group_for_tests(&gid).await.unwrap();
+    assert!(commit_kinds(&w, &gid).await.len() > before.len());
+    bob.close();
+    alice.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_that_cannot_be_stored_is_read_and_stays_at_the_host() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let dev = w.unbooted_device_as(&bob_fid, format!("s{}", hex(6)));
+    let inner = Arc::new(harmony_e2ee::MemoryStore::new());
+    let (bob, mut events, writes) = start_flaky(&w, &dev, &inner).await;
+    let (community_id, general) = community(&alice).await;
+    let invite = alice
+        .c()
+        .create_invite(&community_id, &NewInvite::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while tokio::time::timeout(Duration::from_millis(100), events.next_event())
+        .await
+        .is_ok_and(|e| e.is_some())
+    {}
+    writes.store(FAILS, Ordering::SeqCst);
+    bob.accept_invite(&invite.code).await.unwrap();
+    wait_event(&mut events, |e| {
+        matches!(e, Event::KeysUpdated).then_some(())
+    })
+    .await;
+    let gid = group_of(&w, &community_id).await;
+    let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_welcomes WHERE group_id = $1")
+        .bind(&gid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(waiting, 1, "given back although the group was not stored");
+    alice.c().send_text(&general, "hello").await.unwrap();
+    wait_event(&mut events, |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some("hello") => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    bob.close();
+    alice.stop();
 }

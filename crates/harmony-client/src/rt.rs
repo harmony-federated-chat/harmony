@@ -74,6 +74,24 @@ pub(crate) async fn timeout<F: Future>(
     }
 }
 
+/// [`sleep`] as a future that may be sent to another thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn sleep_send(duration: Duration) {
+    sleep(duration).await;
+}
+
+/// [`sleep`] as a future that may be sent to another thread: the timer itself stays on the
+/// event loop.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn sleep_send(duration: Duration) {
+    let (done, waited) = tokio::sync::oneshot::channel();
+    wasm_bindgen_futures::spawn_local(async move {
+        sleep(duration).await;
+        let _ = done.send(());
+    });
+    let _ = waited.await;
+}
+
 /// The current time in milliseconds since the Unix epoch.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn unix_ms() -> u64 {

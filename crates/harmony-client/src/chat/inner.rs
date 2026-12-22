@@ -133,6 +133,9 @@ pub(crate) struct Inner<S: ClientStorage> {
     pending_retry: std::sync::atomic::AtomicBool,
 }
 
+/// How long a write of the key storage may take.
+const STORE_LIMIT: Duration = Duration::from_secs(10);
+
 /// The edits kept for later, and the tries each gets.
 const MAX_QUEUED_EDITS: usize = 500;
 const MAX_EDIT_ATTEMPTS: u32 = 8;
@@ -346,7 +349,8 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Like [`Self::save`], and returns a wait for the write: a private key must be stored
-    /// before its public key is published. The wait does not need the engine's lock.
+    /// before its public key is published. The wait does not need the engine's lock. A write
+    /// that does not finish within [`STORE_LIMIT`] counts as failed.
     pub(crate) fn save_for_good(
         engine: &E2eeEngine<S>,
     ) -> impl Future<Output = ChatResult<()>> + Send + use<S> {
@@ -355,10 +359,21 @@ impl<S: ClientStorage> Inner<S> {
             .persist()
             .map(|()| engine.storage().saved());
         async move {
-            saved
-                .map_err(ChatError::crypto)?
-                .await
-                .map_err(ChatError::crypto)
+            let written = async {
+                let saved = saved.map_err(ChatError::crypto)?;
+                tokio::select! {
+                    biased;
+                    written = saved => written.map_err(ChatError::crypto),
+                    () = crate::rt::sleep_send(STORE_LIMIT) => Err(ChatError::crypto(
+                        "the key storage did not finish writing in time",
+                    )),
+                }
+            }
+            .await;
+            if let Err(err) = &written {
+                tracing::error!(%err, "cannot store the keys of this device");
+            }
+            written
         }
     }
 
@@ -1151,7 +1166,13 @@ impl<S: ClientStorage> Inner<S> {
             let req = engine.create_group(&self.host, &lease)?;
             (req, Self::save_for_good(&engine))
         };
-        saved.await?;
+        if let Err(err) = saved.await {
+            // Never posted: nobody else knows of it.
+            let mut engine = self.engine.lock().await;
+            let _ = engine.forget_group(&req.group_id);
+            Self::save(&engine);
+            return Err(err);
+        }
         if let Err(err) = self.post_create_group(&req).await {
             if !is_refusal(&err) {
                 // The host may have made the group: this device is its only member then.
@@ -1333,6 +1354,7 @@ impl<S: ClientStorage> Inner<S> {
         // again. The lock is kept so that no other commit comes in between.
         if let Err(err) = Self::save_for_good(&engine).await {
             engine.commit_rejected(&gid)?;
+            Self::save(&engine);
             return Err(err);
         }
         let added: Vec<&DeviceRef> = add.iter().filter(|d| !out.skipped.contains(d)).collect();
@@ -1661,6 +1683,7 @@ impl<S: ClientStorage> Inner<S> {
         let req = engine.external_join(&self.host, &group, &info, kind, &*self.resolver)?;
         if let Err(err) = Self::save_for_good(&engine).await {
             engine.external_join_rejected(gid, &req.commit)?;
+            Self::save(&engine);
             return Err(err);
         }
         match self.post_commit(&req, &[&self.me], &[]).await {
@@ -1816,17 +1839,19 @@ impl<S: ClientStorage> Inner<S> {
         if matches!(joined, Err(E2eeError::CertPending)) {
             return Err(E2eeError::CertPending.into());
         }
-        // The host keeps the welcome until the group is stored.
-        saved.await?;
-        let _ = self
-            .api
-            .call(
-                Method::DELETE,
-                &api_path!("/mls/welcomes/{}", item.id),
-                &[],
-                None,
-            )
-            .await;
+        // The host keeps the welcome until the group is stored. A failed write costs only that:
+        // the group is in memory, so the application is told and reads what waits.
+        if saved.await.is_ok() {
+            let _ = self
+                .api
+                .call(
+                    Method::DELETE,
+                    &api_path!("/mls/welcomes/{}", item.id),
+                    &[],
+                    None,
+                )
+                .await;
+        }
         let joined = match joined {
             Ok(joined) => joined,
             Err(err) => {
