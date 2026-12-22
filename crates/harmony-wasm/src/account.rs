@@ -14,7 +14,7 @@ use std::rc::Rc;
 use harmony_client::chat::{Activity, CustomStatus, StatusUpdate};
 use harmony_client::login::{
     AccountClient, DeviceApprover, DeviceLogin, DevicePoll, Hsat, LoginError, SessionsClient,
-    StepUpPrompt, idp_origin, link_to_open, parse_one_time,
+    StepUpPrompt, idp_origin, link_to_open, parse_one_time, passkeys_page,
 };
 use harmony_client::migration::{MigrationClient, new_export_name};
 use serde::Deserialize;
@@ -344,6 +344,20 @@ pub fn one_time_link(
             .map_err(|_| js_error("Cannot reach that server."))?;
         let link = link_to_open(&input, &origin).map_err(js_error)?;
         Ok(JsValue::from_str(&link))
+    })
+}
+
+/// The identity provider's page where the user adds and renames passkeys; the provider is found
+/// out from the home server `serverUrl`.
+#[wasm_bindgen(js_name = passkeysPage, unchecked_return_type = "Promise<string>")]
+pub fn passkeys_page_of(
+    #[wasm_bindgen(js_name = serverUrl)] server_url: String,
+) -> js_sys::Promise {
+    future_to_promise(async move {
+        let origin = idp_origin(&reqwest::Client::new(), &server_url)
+            .await
+            .map_err(|_| js_error("Cannot reach that server."))?;
+        Ok(JsValue::from_str(&passkeys_page(&origin)))
     })
 }
 

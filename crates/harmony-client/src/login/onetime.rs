@@ -85,6 +85,14 @@ pub fn link_to_open(input: &OneTimeInput, idp_origin: &str) -> Result<String, On
     }
 }
 
+/// The page of the identity provider where the user adds and renames passkeys. It is opened
+/// without a login link: making one asks for a passkey, which a user without any cannot give,
+/// and after a sign-in the browser is usually still signed in there.
+#[must_use]
+pub fn passkeys_page(idp_origin: &str) -> String {
+    format!("{}/settings/account", idp_origin.trim_end_matches('/'))
+}
+
 /// The origin of the identity provider that `server_url` sends logins to: asks the authorize
 /// endpoint and looks at where the redirects end.
 ///
@@ -107,6 +115,14 @@ pub async fn idp_origin(http: &reqwest::Client, server_url: &str) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_passkeys_page_is_on_the_identity_provider() {
+        assert_eq!(
+            passkeys_page("https://id.example.org/"),
+            "https://id.example.org/settings/account"
+        );
+    }
 
     #[test]
     fn a_bare_code_is_taken_as_it_is() {

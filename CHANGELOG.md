@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- Client library: `login::passkeys_page` (wasm `passkeysPage`) gives the identity provider's page for adding passkeys. The apps open it instead of a login link, which now asks for a passkey.
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
