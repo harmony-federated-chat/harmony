@@ -47,7 +47,7 @@ web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent", "CloseEven
 
 [dev-dependencies]
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }
-harmony-server = { path = "../harmony-server" }
+harmony-server = { path = "../harmony-server", features = ["test-hooks"] }
 axum = "0.8"
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

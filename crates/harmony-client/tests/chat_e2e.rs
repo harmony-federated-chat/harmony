@@ -184,6 +184,8 @@ struct World {
     _attachments: tempfile::TempDir,
     /// The voice media server of the world, to script the host's side of the signalling.
     sfu: Arc<harmony_server::voice::testing::FakeSfu>,
+    /// The voice extension, to hold requests at its test gates.
+    voice: harmony_server::voice::VoiceHandle,
 }
 
 fn hex(n: usize) -> String {
@@ -260,6 +262,7 @@ impl World {
             data: tempfile::tempdir().unwrap(),
             _attachments: attachments,
             sfu,
+            voice: voice_handle,
         })
     }
 
@@ -4067,4 +4070,78 @@ async fn voice_media_keys_follow_the_scope_group_epochs() {
 
     alice.c().voice_leave(&room).await.unwrap();
     bob.c().voice_leave(&room).await.unwrap();
+}
+
+/// V1t4a 3 (CC3): a join the app superseded while its POST was under way gives its connection
+/// back right after the answer: no media is made for it, and the newer join's media stays.
+#[tokio::test]
+async fn call_state_a_superseded_join_makes_no_media() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let (one, two) = (
+        voice_channel(&alice, &community, "one").await,
+        voice_channel(&alice, &community, "two").await,
+    );
+    let media = ScriptedMedia::new();
+    let gate = w.voice.gate("join_flags_read");
+    let client = bob.c().clone();
+    let (target, f) = (one.clone(), factory_of(media.clone()));
+    let first =
+        tokio::spawn(async move { client.voice_join(&target, JoinOptions::default(), f).await });
+    gate.reached().await;
+    // The user leaves and chooses another room while the first POST is still at the host.
+    let _ = bob.c().voice_leave(&one).await;
+    bob.c()
+        .voice_join(&two, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    gate.release();
+    let _ = first.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let made: Vec<String> = media
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("made for"))
+        .collect();
+    assert_eq!(made.len(), 1, "media only for the newer join: {made:?}");
+}
+
+/// V1t4a 4 (CC4): an app join that installs ends a rejoin of the lost call that was waiting: the
+/// device stays in the new room.
+#[tokio::test]
+async fn call_state_an_installed_app_join_ends_a_pending_rejoin() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let mut bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let (one, two) = (
+        voice_channel(&alice, &community, "one").await,
+        voice_channel(&alice, &community, "two").await,
+    );
+    let media = ScriptedMedia::new();
+    let conn = joined_in(&mut bob, &one, &media).await;
+    let gate = w.voice.gate("join_flags_read");
+    let client = bob.c().clone();
+    let (target, f) = (two.clone(), factory_of(media.clone()));
+    let second =
+        tokio::spawn(async move { client.voice_join(&target, JoinOptions::default(), f).await });
+    gate.reached().await;
+    // The first call is lost while the join of the second room is under way.
+    host_offer_refused(&w, &media, &conn).await;
+    assert_eq!(next_rejoin(&mut bob).await, Rejoin::Lost);
+    gate.release();
+    second.await.unwrap().unwrap();
+    // The rejoin waits 1 s: it must find the app's join newer and leave the device alone.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(bob.c().voice_own().unwrap().channel_id, two);
 }

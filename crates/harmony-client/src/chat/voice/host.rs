@@ -514,7 +514,7 @@ impl<S: ClientStorage> Inner<S> {
             crate::rt::spawn(async move {
                 // A leave or a join of the app meanwhile (`intents`) cancels it.
                 if let Err(err) = this
-                    .voice_join_unless_superseded(&to, options, factory, Some(intents))
+                    .voice_join_unless_superseded(&to, options, factory, Some(intents), false)
                     .await
                 {
                     tracing::warn!(%err, "joining the room moved to failed");
@@ -600,7 +600,7 @@ impl<S: ClientStorage> Inner<S> {
         options.ring = false;
         self.voice_chosen(&mut options);
         if let Err(err) = self
-            .voice_join_unless_superseded(channel_id, options, factory, Some(intents))
+            .voice_join_unless_superseded(channel_id, options, factory, Some(intents), false)
             .await
         {
             tracing::warn!(%err, "joining again failed");
@@ -719,7 +719,7 @@ impl<S: ClientStorage> Inner<S> {
                 *call = None;
             }
         }
-        self.voice_join_unless_superseded(channel_id, options, factory, Some(intents))
+        self.voice_join_unless_superseded(channel_id, options, factory, Some(intents), true)
             .await?
             .ok_or_else(|| ChatError::protocol("left while joining"))
     }
@@ -727,13 +727,15 @@ impl<S: ClientStorage> Inner<S> {
     /// [`Self::voice_join`]; with `intents`, a join the app superseded meanwhile (joined or left:
     /// the count is no longer `intents`) gives the host's connection back and installs nothing
     /// (`None`). `options` carry the mute and deafen to join with; a change of the user's during
-    /// the request is sent once the join is installed.
+    /// the request is sent once the join is installed. `app` is a join of the app, which, once
+    /// installed, ends any rejoin under way.
     async fn voice_join_unless_superseded(
         self: &Arc<Self>,
         channel_id: &str,
         options: JoinOptions,
         factory: MediaFactory,
         intents: Option<u64>,
+        app: bool,
     ) -> ChatResult<Option<JoinInfo>> {
         self.voice_ready().await?;
         // Read before the check below: a newer join that comes after it is then always seen.
@@ -747,6 +749,12 @@ impl<S: ClientStorage> Inner<S> {
         let api = self.voice_api();
         let path = format!("/channels/{channel_id}/voice");
         let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
+        // Superseded during the request: nothing is made or cached for it, only the host's
+        // connection is given back.
+        if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
+            self.voice_give_back(&api, &path, joins).await;
+            return Ok(None);
+        }
         lock(&self.voice.cache).joined(&info.state, &info.participants);
         let conn = info.state.connection_id.clone();
         *lock(&self.voice.pending) = Some((conn.clone(), None));
@@ -778,6 +786,12 @@ impl<S: ClientStorage> Inner<S> {
                     (None, None)
                 } else {
                     let resend = self.voice_install_call(channel_id, &info.state, sent);
+                    if app {
+                        // The app's join is the newest: a rejoin of a lost call that still waits
+                        // finds the count changed and leaves the device alone.
+                        *lock(&self.voice.rejoin) = None;
+                        self.voice.intents.fetch_add(1, Ordering::SeqCst);
+                    }
                     let old = active.replace(Active {
                         session: Arc::clone(&session),
                         gateway_session: self.voice.gateway_sessions.load(Ordering::SeqCst),
