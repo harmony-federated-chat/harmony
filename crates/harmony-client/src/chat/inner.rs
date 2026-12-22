@@ -146,12 +146,14 @@ struct QueuedEdit {
 }
 
 /// The host answered and said no (an error code with a 4xx status). Anything else (the
-/// network, a timeout, a 5xx) leaves open whether it took the request.
+/// network, a timeout, a 5xx) leaves open whether it took the request. So does 408: the host
+/// answers it when its own time limit runs out, and the work goes on.
 fn is_refusal(err: &ChatError) -> bool {
     matches!(
         err,
-        ChatError::Api { status: 400..=499, code, .. }
-            if !matches!(code, ChatErrorCode::Other(c) if c.starts_with("HTTP_"))
+        ChatError::Api { status: status @ 400..=499, code, .. }
+            if *status != 408
+                && !matches!(code, ChatErrorCode::Other(c) if c.starts_with("HTTP_"))
     )
 }
 

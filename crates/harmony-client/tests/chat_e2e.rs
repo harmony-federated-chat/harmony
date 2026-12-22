@@ -4282,6 +4282,8 @@ struct Fault {
     after: bool,
     /// Instead of failing, the request is only held back this long.
     delay: Option<Duration>,
+    /// The status and code of the failed answer (else a bare 502, as from a proxy).
+    answer: Option<(u16, &'static str)>,
 }
 
 #[derive(Clone, Default)]
@@ -4295,6 +4297,7 @@ impl Faults {
             left: n,
             after,
             delay: None,
+            answer: None,
         });
     }
 
@@ -4305,6 +4308,7 @@ impl Faults {
             left: n,
             after: false,
             delay: Some(delay),
+            answer: None,
         });
     }
 
@@ -4316,6 +4320,20 @@ impl Faults {
             left: 1,
             after: true,
             delay: Some(delay),
+            answer: None,
+        });
+    }
+
+    /// The next request reaches the server, but is answered as the server's own time limit
+    /// answers it: 408 with a problem body.
+    fn time_out_next(&self, method: &str, contains: &str) {
+        self.0.lock().unwrap().push(Fault {
+            method: method.to_owned(),
+            contains: contains.to_owned(),
+            left: 1,
+            after: true,
+            delay: None,
+            answer: Some((408, "request_timeout")),
         });
     }
 
@@ -4333,14 +4351,19 @@ impl Faults {
         self.0.lock().unwrap().clear();
     }
 
-    /// The fault that applies to this request, if any (`Some((after, delay))`).
-    fn take(&self, method: &str, uri: &str) -> Option<(bool, Option<Duration>)> {
+    /// The fault that applies to this request, if any (`Some((after, delay, answer))`).
+    #[allow(clippy::type_complexity)]
+    fn take(
+        &self,
+        method: &str,
+        uri: &str,
+    ) -> Option<(bool, Option<Duration>, Option<(u16, &'static str)>)> {
         let mut faults = self.0.lock().unwrap();
         let f = faults
             .iter_mut()
             .find(|f| f.left > 0 && f.method == method && uri.contains(&f.contains))?;
         f.left -= 1;
-        Some((f.after, f.delay))
+        Some((f.after, f.delay, f.answer))
     }
 }
 
@@ -4375,16 +4398,20 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
                     .map_or_else(String::new, |p| p.as_str().to_owned());
                 let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 let mut hold = None;
+                let mut answer = None;
                 let fault = match faults.take(parts.method.as_str(), &uri) {
-                    Some((true, delay @ Some(_))) => {
+                    Some((true, delay @ Some(_), _)) => {
                         hold = delay;
                         None
                     }
-                    Some((false, Some(delay))) => {
+                    Some((false, Some(delay), _)) => {
                         tokio::time::sleep(delay).await;
                         None
                     }
-                    other => other.map(|(after, _)| after),
+                    other => other.map(|(after, _, a)| {
+                        answer = a;
+                        after
+                    }),
                 };
                 if fault == Some(false) {
                     return bad();
@@ -4414,7 +4441,14 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
                     tokio::time::sleep(delay).await;
                 }
                 if fault == Some(true) {
-                    return bad();
+                    let Some((status, code)) = answer else {
+                        return bad();
+                    };
+                    return Response::builder()
+                        .status(status)
+                        .header("content-type", "application/problem+json")
+                        .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                        .unwrap();
                 }
                 out.body(Body::from(body)).unwrap()
             },
@@ -5744,4 +5778,62 @@ async fn a_member_let_back_in_reads_without_connecting_again() {
     alice.stop();
     bob.stop();
     carol.stop();
+}
+
+// ---- answers that leave open whether the host took the request ----------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_timeout_after_a_commit_keeps_the_commit() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    let gid = group_of(&w, &community_id).await;
+    faults.time_out_next("POST", "/commits");
+    join(&alice, &community_id, &bob).await;
+    eventually("the host took the commit", || async {
+        commit_kinds(&w, &gid).await.len() == 1
+    })
+    .await;
+    read_soon(&alice, &mut bob, &general, "to bob").await;
+    read_soon(&bob, &mut alice, &general, "to alice").await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.stop();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_timeout_after_a_new_group_keeps_the_group() {
+    a_new_group_with_an_unknown_answer(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_a_new_group_keeps_the_group() {
+    a_new_group_with_an_unknown_answer(false).await;
+}
+
+async fn a_new_group_with_an_unknown_answer(timeout: bool) {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut alice = w.device(&alice_fid).await;
+    w.via = None;
+    let mut bob = w.device(&bob_fid).await;
+    if timeout {
+        faults.time_out_next("POST", "/mls/groups");
+    } else {
+        faults.fail_next("POST", "/mls/groups", 1, true);
+    }
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "first").await.unwrap();
+    join(&alice, &community_id, &bob).await;
+    read_soon(&alice, &mut bob, &general, "to bob").await;
+    read_soon(&bob, &mut alice, &general, "to alice").await;
+    let gid = group_of(&w, &community_id).await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.stop();
+    bob.stop();
 }
