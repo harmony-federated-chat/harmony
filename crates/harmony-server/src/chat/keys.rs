@@ -184,7 +184,7 @@ async fn check_key_packages(
 }
 
 /// Whether the caller's device may receive key material (approved, or approval not enforced).
-async fn device_approved(state: &ChatState, caller: &Caller) -> ChatResult<bool> {
+pub(super) async fn device_approved(state: &ChatState, caller: &Caller) -> ChatResult<bool> {
     if !state.approvals_enforced() {
         return Ok(true);
     }

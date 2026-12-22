@@ -123,11 +123,14 @@ async fn archive_unused(state: &ChatState, community_id: &str) -> ChatResult<()>
 }
 
 /// Candidates for a lease: devices with the preferred one first, then the most recently seen.
+/// Those in `let_expire` (they had a lease for this and did nothing with it) come last, the
+/// latest of them at the end, so that a device that never commits holds nothing up for good.
 async fn candidates(
     state: &ChatState,
     fids: &[String],
     preferred: Option<&Caller>,
     roster_of: Option<&str>,
+    let_expire: &[Device],
 ) -> ChatResult<Vec<Device>> {
     let rows: Vec<(String, String)> = if let Some(group) = roster_of {
         sqlx::query_as(
@@ -159,7 +162,103 @@ async fn candidates(
         let d = out.remove(pos);
         out.insert(0, d);
     }
+    // Stable, and `None` (never let one expire) sorts first.
+    out.sort_by_key(|d| let_expire.iter().position(|e| e == d));
     Ok(out)
+}
+
+/// The payload of `mls.reconcile`.
+fn reconcile_event(
+    id: &str,
+    group_id: &str,
+    epoch: i64,
+    expires_at: i64,
+    add: &[Value],
+    remove: &[Value],
+    rotate: bool,
+) -> Value {
+    json!({
+        "lease_id": id, "group_id": group_id, "epoch": epoch, "expires_at": expires_at,
+        "add": add, "remove": remove, "rotate": rotate,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct LiveLease {
+    id: String,
+    kind: String,
+    group_kind: Option<String>,
+    community_id: Option<String>,
+    scope_id: Option<String>,
+    channel_id: Option<String>,
+    group_id: Option<String>,
+    epoch: Option<i64>,
+    adds: sqlx::types::Json<Vec<Value>>,
+    removes: sqlx::types::Json<Vec<Value>>,
+    rotate: bool,
+    expires_at: i64,
+}
+
+/// Sends a device that connects the leases it still holds (spec §4.4.2): it may have lost them
+/// with the connection or the page they came on. They keep their id and their time, so a device
+/// that got one twice can still only use it once, and the commit or group is checked when it
+/// arrives, as always. The lease of a personal group is sent again by
+/// [`super::keys::personal_group_on_connect`].
+pub(crate) async fn resend_leases(state: &ChatState, caller: &Caller) -> ChatResult<()> {
+    let leases: Vec<LiveLease> = sqlx::query_as(
+        "SELECT id, kind, group_kind, community_id, scope_id, channel_id, group_id, epoch, adds, \
+         removes, rotate, expires_at FROM chat_leases l \
+         WHERE device_fid = $1 AND device_session = $2 AND NOT used AND expires_at > $3 \
+         AND group_kind IS DISTINCT FROM 'personal' \
+         AND NOT EXISTS (SELECT 1 FROM chat_groups g WHERE l.kind = 'group_needed' \
+           AND NOT g.archived AND g.kind = l.group_kind AND (g.channel_id = l.channel_id \
+             OR (g.community_id = l.community_id AND g.scope_id = l.scope_id))) \
+         ORDER BY expires_at, id",
+    )
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .bind(now_ms())
+    .fetch_all(state.pool())
+    .await?;
+    for l in leases {
+        let (name, data) = if l.kind == "reconcile" {
+            let Some(group) = group(state, l.group_id.as_deref().unwrap_or_default()).await? else {
+                continue;
+            };
+            if group.archived
+                || l.epoch != Some(group.epoch)
+                || !access::admission(state, group.community_id.as_deref()).await?(&caller.fid)
+                || !serves_actor(state, &group, &caller.fid).await?
+            {
+                continue;
+            }
+            let data = reconcile_event(
+                &l.id,
+                &group.group_id,
+                group.epoch,
+                l.expires_at,
+                &l.adds.0,
+                &l.removes.0,
+                l.rotate,
+            );
+            ("mls.reconcile", data)
+        } else {
+            if !super::keys::device_approved(state, caller).await? {
+                continue;
+            }
+            let dm = l.group_kind.as_deref() == Some("dm");
+            let data = json!({
+                "lease_id": l.id, "kind": l.group_kind, "community_id": l.community_id,
+                "scope_id": l.scope_id, "channel_id": l.channel_id.filter(|_| dm),
+                "expires_at": l.expires_at,
+            });
+            ("mls.group_needed", data)
+        };
+        state
+            .publish_session(&caller.fid, &caller.session, name, data)
+            .await;
+    }
+    Ok(())
 }
 
 /// Sends `mls.group_needed` to one device of the future group, unless a lease is pending.
@@ -191,7 +290,25 @@ async fn request_group(
         return Ok(());
     };
     let fids = access::channel_viewers(state, &channel).await?;
-    for (fid, session) in candidates(state, &fids, preferred, None).await? {
+    sqlx::query(
+        "UPDATE chat_leases SET used = true, expired = true WHERE kind = 'group_needed' \
+         AND community_id = $1 AND scope_id = $2 AND NOT used AND expires_at <= $3",
+    )
+    .bind(community_id)
+    .bind(scope)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    let let_expire: Vec<Device> = sqlx::query_as(
+        "SELECT device_fid, device_session FROM chat_leases WHERE kind = 'group_needed' \
+         AND community_id = $1 AND scope_id = $2 AND expired \
+         GROUP BY device_fid, device_session ORDER BY max(id)",
+    )
+    .bind(community_id)
+    .bind(scope)
+    .fetch_all(pool)
+    .await?;
+    for (fid, session) in candidates(state, &fids, preferred, None, &let_expire).await? {
         let id = lease_id();
         let expires_at = now + LEASE_MS;
         sqlx::query(
@@ -458,7 +575,22 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         .take(MAX_REMOVES)
         .map(|(f, s)| json!({ "fid": f, "session_id": s }))
         .collect();
-    for (fid, session) in candidates(state, &[], None, Some(group_id)).await? {
+    sqlx::query(
+        "UPDATE chat_leases SET used = true, expired = true WHERE kind = 'reconcile' \
+         AND group_id = $1 AND NOT used AND expires_at <= $2",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    let let_expire: Vec<Device> = sqlx::query_as(
+        "SELECT device_fid, device_session FROM chat_leases WHERE group_id = $1 AND expired \
+         GROUP BY device_fid, device_session ORDER BY max(id)",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+    for (fid, session) in candidates(state, &[], None, Some(group_id), &let_expire).await? {
         // A device cannot commit its own removal; the lease would be wasted until it expires.
         if !admitted(&fid) || removes.iter().any(|d| d.0 == fid && d.1 == session) {
             continue;
@@ -480,10 +612,15 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         .bind(expires_at)
         .execute(pool)
         .await?;
-        let data = json!({
-            "lease_id": id, "group_id": group_id, "epoch": group.epoch, "expires_at": expires_at,
-            "add": add_json, "remove": remove_json, "rotate": rotate,
-        });
+        let data = reconcile_event(
+            &id,
+            group_id,
+            group.epoch,
+            expires_at,
+            &add_json,
+            &remove_json,
+            rotate,
+        );
         if state
             .publish_session(&fid, &session, "mls.reconcile", data)
             .await

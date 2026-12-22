@@ -150,6 +150,9 @@ pub struct RecordingEvents {
     log: Mutex<Vec<(Target, ChatEvent)>>,
     /// Devices whose gateway connection is "down": events to them are not recorded.
     unreachable: Mutex<Vec<(String, String)>>,
+    /// Events of this name to a session wait until it is cleared.
+    held: Mutex<Option<String>>,
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingEvents {
@@ -187,6 +190,21 @@ impl RecordingEvents {
         if down {
             list.push((fid.to_owned(), session.to_owned()));
         }
+    }
+
+    /// Holds back the events named `name` to sessions, with whoever sends them, until called
+    /// with `None`.
+    pub fn hold(&self, name: Option<&str>) {
+        *self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name.map(str::to_owned);
+    }
+
+    /// How many events have been held back so far.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Forgets everything recorded.
@@ -228,7 +246,23 @@ impl ChatEvents for RecordingEvents {
         if !down {
             self.push(Target::Session(fid.to_owned(), session.to_owned()), event);
         }
-        Box::pin(async move { !down })
+        Box::pin(async move {
+            let held = || {
+                self.held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_deref()
+                    == Some(event.name.as_str())
+            };
+            if held() {
+                self.waiting
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while held() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            !down
+        })
     }
 }
 

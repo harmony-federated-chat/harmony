@@ -15,12 +15,15 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
+    middleware::Next,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 
 use super::{
     access,
@@ -68,6 +71,19 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/mls/messages/{id}", delete(ack_message))
         .route("/history/requests", post(history_request))
         .route("/history/requests/{id}", get(history_status))
+        .layer(axum::middleware::from_fn(detached))
+}
+
+/// Runs a request that changes something in its own task and waits for it: a client that goes
+/// away (axum drops the handler's future) does not leave the change half done, for example a
+/// commit that is stored but that nobody, the added devices above all, is told about.
+async fn detached(req: Request, next: Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    tokio::spawn(next.run(req).in_current_span())
+        .await
+        .unwrap_or_else(|_| ChatError::new(ChatCode::Internal, "internal error").into_response())
 }
 
 fn group_json(g: &GroupRow) -> Value {
@@ -800,6 +816,16 @@ async fn post_commit(
     .bind(&gid)
     .execute(&mut *tx)
     .await?;
+    // A device that commits is asked in its usual place again.
+    sqlx::query(
+        "UPDATE chat_leases SET expired = false WHERE group_id = $1 AND expired \
+         AND device_fid = $2 AND device_session = $3",
+    )
+    .bind(&gid)
+    .bind(&caller.fid)
+    .bind(&caller.session)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     let after = scope::roster(&state, &gid).await?;
     let event = json!({
@@ -1440,7 +1466,7 @@ async fn history_status(
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
     let now = now_ms();
     let expired: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "UPDATE chat_leases SET used = true WHERE NOT used AND expires_at <= $1 \
+        "UPDATE chat_leases SET used = true, expired = true WHERE NOT used AND expires_at <= $1 \
          RETURNING community_id, channel_id",
     )
     .bind(now)

@@ -854,3 +854,232 @@ async fn a_personal_group_lost_because_the_device_was_offline_is_asked_for_when_
         .unwrap();
     assert!(w.group_lease(&alice).is_none(), "{lease} was used");
 }
+
+/// How many events named `name` this device got.
+fn count_to(w: &World, u: &User, name: &str) -> usize {
+    w.events
+        .all()
+        .iter()
+        .filter(|(t, e)| {
+            matches!(t, Target::Session(f, s) if *f == u.fid && *s == u.session) && e.name == name
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_device_that_reconnects_gets_its_live_leases_again() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let asked = w.group_lease(&alice).expect("asked for the group");
+    // The page is reloaded before it made the group: the same lease comes again.
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    assert_eq!(w.group_lease(&alice), Some(asked.clone()));
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    let lease = reconcile_lease(&w, &alice).expect("a lease that adds bob");
+    // And reloaded again, twice, before it committed.
+    for _ in 0..2 {
+        w.events.clear();
+        w.handle
+            .subscribe(&alice.fid, &alice.session)
+            .await
+            .unwrap();
+        assert_eq!(count_to(&w, &alice, "mls.reconcile"), 1, "once a connect");
+        // (That of her personal group is still open.)
+        assert_ne!(w.group_lease(&alice).as_ref(), Some(&asked), "that is done");
+        assert_eq!(
+            reconcile_lease(&w, &alice).as_ref(),
+            Some(&lease),
+            "the same lease, not a longer one"
+        );
+    }
+    // Nobody else gets it.
+    w.events.clear();
+    w.handle.subscribe(&bob.fid, &bob.session).await.unwrap();
+    assert!(reconcile_lease(&w, &bob).is_none());
+    // Used twice, it adds bob once: the epoch decides.
+    let body = json!({ "epoch": 0, "kind": "reconcile", "lease_id": lease["lease_id"],
+        "commit": blob("c1"), "group_info": blob("gi1"), "welcome": blob("w1"),
+        "added": lease["add"] });
+    let (status, resp) = commit(&w, &alice, &gid, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, resp) = commit(&w, &alice, &gid, body).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "COMMIT_CONFLICT")
+    );
+    // A used lease does not come again.
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    assert!(reconcile_lease(&w, &alice).is_none());
+}
+
+#[tokio::test]
+async fn the_lease_of_a_dm_group_comes_again_too() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.post(&alice, "/dms", json!({ "recipients": [bob.fid] }))
+        .await;
+    let asked = w.group_lease(&alice).expect("asked for the group");
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    assert_eq!(w.group_lease(&alice), Some(asked));
+}
+
+/// A lease that lists a device which may not be added any more comes again, but does not let it
+/// in; and a holder who may not commit any more gets none.
+#[tokio::test]
+async fn a_lease_that_comes_again_gives_no_more_than_the_host_allows_now() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    let lease = reconcile_lease(&w, &alice).expect("a lease that adds bob");
+    sqlx::query("DELETE FROM chat_members WHERE community_id = $1 AND fid = $2")
+        .bind(id)
+        .bind(&bob.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    let (status, resp) = commit(
+        &w,
+        &alice,
+        &gid,
+        json!({ "epoch": 0, "kind": "reconcile", "lease_id": lease["lease_id"],
+            "commit": blob("c1"), "group_info": blob("gi1"), "welcome": blob("w1"),
+            "added": lease["add"] }),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::BAD_REQUEST, "INVALID_COMMIT")
+    );
+    // A live lease of a device whose actor is not in the community.
+    sqlx::query(
+        "INSERT INTO chat_leases (id, kind, group_id, device_fid, device_session, epoch, expires_at) \
+         VALUES ($1, 'reconcile', $2, $3, $4, 0, 9999999999999)",
+    )
+    .bind(format!("l-{}", carol.session))
+    .bind(&gid)
+    .bind(&carol.fid)
+    .bind(&carol.session)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.handle
+        .subscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    assert!(reconcile_lease(&w, &carol).is_none());
+}
+
+#[tokio::test]
+async fn after_an_expired_lease_another_device_is_asked_first() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let phone = w.device_of(&alice);
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    // A lone device that let its lease expire is asked again: there is nobody else.
+    w.join(&alice, id, &bob).await;
+    let expire = async || {
+        sqlx::query("UPDATE chat_leases SET expires_at = 1 WHERE group_id = $1 AND NOT used")
+            .bind(&gid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w.events.clear();
+        w.handle.reconcile_actor(&bob.fid).await.unwrap();
+    };
+    expire().await;
+    assert!(reconcile_lease(&w, &alice).is_some());
+    // The phone is in the group as well. Alice's first device is the one seen last.
+    in_roster(&w, &gid, &phone).await;
+    w.get(&phone, "/mls/welcomes").await;
+    sqlx::query("UPDATE chat_devices SET last_seen = 9999999999999 WHERE session_id = $1")
+        .bind(&alice.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    for asked in [&phone, &alice, &phone] {
+        expire().await;
+        for u in [&phone, &alice] {
+            assert_eq!(
+                reconcile_lease(&w, u).is_some(),
+                u.session == asked.session,
+                "they take turns"
+            );
+        }
+    }
+    // A device that committed is as good as any again.
+    expire().await;
+    let lease = reconcile_lease(&w, &alice).expect("alice's turn");
+    w.join(&alice, id, &carol).await;
+    let (status, resp) = commit(
+        &w,
+        &alice,
+        &gid,
+        json!({ "epoch": 0, "kind": "reconcile", "lease_id": lease["lease_id"],
+            "commit": blob("c1"), "group_info": blob("gi1"), "welcome": blob("w1"),
+            "added": lease["add"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(
+        reconcile_lease(&w, &alice).is_some_and(|l| l["add"][0]["fid"] == carol.fid),
+        "alice's device was seen last and is asked before the phone"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_is_delivered_also_when_its_sender_is_gone() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    let lease = reconcile_lease(&w, &alice).expect("a lease that adds bob");
+    w.events.hold(Some("mls.commit"));
+    let body = json!({ "epoch": 0, "kind": "reconcile", "lease_id": lease["lease_id"],
+        "commit": blob("c1"), "group_info": blob("gi1"), "welcome": blob("w1"),
+        "added": lease["add"] });
+    // The page is reloaded while the host tells the others: the server drops the request.
+    let stored = async {
+        while w.events.waiting() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        r = commit(&w, &alice, &gid, body) => panic!("answered: {r:?}"),
+        () = stored => {}
+    }
+    w.events.hold(None);
+    for _ in 0..200 {
+        if count_to(&w, &bob, "mls.welcome") > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_to(&w, &bob, "mls.commit"), 1);
+    assert_eq!(count_to(&w, &bob, "mls.welcome"), 1, "bob can read");
+}
