@@ -1103,6 +1103,33 @@ async fn staff(w: &World) -> (User, String, String, String) {
 
 const PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// A channel that inherits from a category that is not there is not public.
+#[tokio::test]
+async fn a_channel_with_a_missing_category_is_hidden() {
+    let w = world!();
+    let (alice, id, cat, child) = staff(&w).await;
+    let bob = w.user();
+    w.join(&alice, &id, &bob).await;
+    let path = format!("/channels/{child}/messages");
+    assert_eq!(w.get(&bob, &path).await.0, StatusCode::OK);
+    sqlx::query("DELETE FROM chat_channels WHERE id = $1")
+        .bind(&cat)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(w.get(&bob, &path).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.get(&alice, &path).await.0, StatusCode::OK, "the owner");
+    let (_, view) = w.get(&bob, &format!("/communities/{id}")).await;
+    assert!(
+        view["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != child.as_str()),
+        "{view}"
+    );
+}
+
 /// R10: a reordering writes only what it names, so a move made meanwhile stands.
 #[tokio::test]
 async fn reordering_channels_does_not_undo_a_move() {

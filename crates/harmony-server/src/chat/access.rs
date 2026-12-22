@@ -159,15 +159,25 @@ pub(crate) async fn dm_is_request(pool: &PgPool, channel_id: &str) -> ChatResult
 }
 
 /// What the effective overwrite list of `channel` is (spec §2.5.3): the category's if inherited.
+/// A channel that inherits from a category that is not there is hidden from everyone but the
+/// owner and administrators: its own list says nothing about who may see it.
 pub(crate) async fn effective_overwrites(
     pool: &PgPool,
     channel: &ChannelRow,
 ) -> ChatResult<Vec<Overwrite>> {
     if channel.inherit_overwrites
         && let Some(parent) = &channel.parent_id
-        && let Some(parent) = self::channel(pool, parent).await?
     {
-        return Ok(parent.overwrites.0);
+        if let Some(parent) = self::channel(pool, parent).await? {
+            return Ok(parent.overwrites.0);
+        }
+        return Ok(vec![Overwrite {
+            kind: "role".to_owned(),
+            // @everyone has the community's ID.
+            id: channel.community_id.clone().unwrap_or_default(),
+            allow: "0".to_owned(),
+            deny: perms::VIEW_CHANNEL.to_string(),
+        }]);
     }
     Ok(channel.overwrites.0.clone())
 }

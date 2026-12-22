@@ -297,7 +297,7 @@ async fn delete(
     let mut changed = BTreeSet::new();
     let mut tx = state.pool().begin().await?;
     for channel in sqlx::query_as::<_, ChannelRow>(&format!(
-        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 FOR UPDATE"
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE"
     ))
     .bind(&community_id)
     .fetch_all(&mut *tx)

@@ -332,10 +332,17 @@ async fn delete(
     .bind(&id)
     .execute(state.pool())
     .await?;
+    // The channels go with it: locked first, in the order of their IDs.
+    let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT id FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM chat_communities WHERE id = $1")
         .bind(&id)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     state
         .publish(
             &members,

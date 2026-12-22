@@ -321,6 +321,15 @@ async fn create_group(
     let mut channels: Vec<String> = Vec::new();
     match kind.as_str() {
         "scope" => {
+            // Several rows: locked in the order of their IDs, like everywhere else.
+            sqlx::query(
+                "SELECT id FROM chat_channels WHERE community_id = $1 AND scope_id = $2 \
+                 ORDER BY id FOR NO KEY UPDATE",
+            )
+            .bind(&lease.community_id)
+            .bind(&lease.scope_id)
+            .execute(&mut *tx)
+            .await?;
             channels = sqlx::query_scalar(
                 "UPDATE chat_channels SET group_id = $3 WHERE community_id = $1 AND scope_id = $2 RETURNING id",
             )
