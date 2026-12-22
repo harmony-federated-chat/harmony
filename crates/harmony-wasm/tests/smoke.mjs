@@ -12,7 +12,7 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -123,10 +123,17 @@ const linkResponse = await fetch(`${server}/.p2/harmony-admin/v0/me/login-link`,
   headers: { authorization: `Bearer ${alice.hsat}`, "content-type": "application/json" },
   body: "{}",
 });
-assert.equal(linkResponse.status, 200, await linkResponse.clone().text());
-const link = await linkResponse.json();
+assert.equal(linkResponse.status, 401, "a login link needs the passkey confirmation");
+// The script around this test makes one instead.
+writeFileSync(`${process.env.LINK_DIR}/link.wanted`, "");
+const link = new URL(
+  await until("the new-device link", () => {
+    const file = `${process.env.LINK_DIR}/link`;
+    return existsSync(file) && readFileSync(file, "utf8").trim();
+  }),
+);
 const secret = a1.chat.newDeviceLinkSecret();
-const redeemed = await fetch(`${new URL(link.url).origin}/api/one-time-access-token/${link.token}`, {
+const redeemed = await fetch(`${link.origin}/api/one-time-access-token/${link.pathname.split("/").pop()}`, {
   method: "POST",
 });
 assert.ok(redeemed.ok, `redeeming the link: ${redeemed.status}`);
@@ -267,7 +274,9 @@ assert.deepEqual(
   (await a1.chat.vaultWrappers()).map((w) => [w.id, w.kind, w.rp_id]),
   [[prfWrapper.id, "prf", "localhost"]],
 );
-assert.ok((await a1.chat.backUpKeys()) >= 1);
+// Adding the passkey starts the upload by itself; after this call nothing is left to upload.
+await a1.chat.backUpKeys();
+assert.equal(await a1.chat.backUpKeys(), 0);
 step("the first device backs its keys up behind a passkey (PRF wrapper)");
 
 // A fresh browser device of Alice signs in. No other device approves it; it sees the backup,
@@ -298,7 +307,8 @@ step("a fresh device unlocks the backup with the passkey and reads a message old
 // An approved device without the vault key restores it with the passkey too.
 assert.equal((await a2.chat.vaultStatus()).this_device_holds_key, false);
 await rejects(a2.chat.restoreWithPasskey(wrongPasskey), "VaultKeyWrong");
-assert.ok((await a2.chat.restoreWithPasskey(passkey)) >= 1);
+const restored = await a2.chat.restoreWithPasskey(passkey);
+assert.ok(restored.keys >= 1 && restored.skipped === 0, JSON.stringify(restored));
 assert.equal((await a2.chat.vaultStatus()).this_device_holds_key, true);
 step("an approved device restores the backup with the passkey");
 

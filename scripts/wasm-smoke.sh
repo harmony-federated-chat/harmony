@@ -46,6 +46,7 @@ compose() { $COMPOSE -p "$PROJECT" -f compose.yaml -f "$work/override.yaml" --en
 
 cleanup() {
     status=$?
+    [ -z "${link_maker:-}" ] || kill "$link_maker" 2>/dev/null || true
     [ "$status" -ne 0 ] && { echo "wasm smoke failed; logs follow" >&2; compose logs --tail 40 >&2 || true; }
     if [ -z "${SMOKE_KEEP:-}" ]; then
         compose down -v --remove-orphans >/dev/null 2>&1 || true
@@ -105,12 +106,31 @@ user() { # name, cookie jar
     done
     otp=$(pid_post POST "users/$id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
     curl -fsS --max-time 10 -c "$2" -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$otp" >/dev/null
+    echo "$id" > "$2.id"
 }
 user wasm "$work/idp.cookies"
 user bob "$work/bob.cookies"
 echo "ok: the users have identity provider sessions"
 
-in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e BOB_COOKIE_JAR=/work/bob.cookies \
+# Making a new-device link in Harmony needs the passkey confirmation, which a script cannot give.
+# When the test asks for one, the code comes from Pocket ID, and the link is recorded as the
+# server would for the user's newest session.
+new_device_link() {
+    local id otp
+    until [ -e "$work/link.wanted" ]; do sleep 0.2; done
+    id=$(cat "$work/idp.cookies.id")
+    compose exec -T postgres psql -v ON_ERROR_STOP=1 -qU harmony -d harmony -c "INSERT INTO login_links
+        (id, oidc_sub, kind, created_by, created_by_session, expires_at)
+        SELECT gen_random_uuid(), oidc_sub, 'own', actor_fid, id, now() + interval '5 minutes'
+        FROM sessions WHERE oidc_sub = '$id' ORDER BY issued_at DESC LIMIT 1" >&2
+    otp=$(pid_post POST "users/$id/one-time-access-token" '{"ttl":"5m"}' | json "d['token']")
+    echo "http://localhost:$POCKET_ID_PORT/lc/$otp" > "$work/link.tmp"
+    mv "$work/link.tmp" "$work/link"
+}
+new_device_link &
+link_maker=$!
+
+in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e BOB_COOKIE_JAR=/work/bob.cookies -e LINK_DIR=/work \
     -e WASM_PKG=$pkg -e SMOKE_LOG="${SMOKE_LOG:-warn}" "$IMAGE" sh -ec "cd crates/harmony-wasm/tests && npm ci --no-audit --no-fund --silent
     node idb.mjs
     node smoke.mjs"
