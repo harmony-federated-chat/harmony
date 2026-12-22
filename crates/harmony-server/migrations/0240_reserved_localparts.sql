@@ -27,13 +27,27 @@ SELECT DISTINCT split_part(fid, '@', 1) FROM id_certs
 ON CONFLICT DO NOTHING;
 
 -- Sessions of somebody who was renamed before this, under a name that another account holds
--- now, would sign in as that account.
-UPDATE sessions s SET revoked_at = now()
-FROM actors holder, actors own
-WHERE s.revoked_at IS NULL
-    AND holder.localpart = split_part(s.actor_fid, '@', 1)
-    AND own.external_id = s.oidc_sub
-    AND own.id <> holder.id;
+-- now, would sign in as that account. Their ID-Certs are what other servers judge by, so they
+-- are invalidated with them, and the chat devices are retired: once the sessions are revoked
+-- nothing finds them again. Only where the identity provider's subject is the external ID (the
+-- bundled Pocket ID); with another provider the two cannot be told apart, and the sessions stay.
+WITH stale AS (
+    UPDATE sessions s SET revoked_at = now()
+    FROM actors holder, actors own
+    WHERE s.revoked_at IS NULL
+        AND holder.localpart = split_part(s.actor_fid, '@', 1)
+        AND own.external_id = s.oidc_sub
+        AND own.id <> holder.id
+    RETURNING s.actor_fid, s.session_id
+), certs AS (
+    UPDATE id_certs c SET invalidated_at = extract(epoch FROM now())::bigint
+    FROM stale
+    WHERE c.fid = stale.actor_fid AND c.session_id = stale.session_id
+        AND c.invalidated_at IS NULL
+)
+UPDATE chat_devices d SET retired = true
+FROM stale
+WHERE d.fid = stale.actor_fid AND d.session_id = stale.session_id;
 
 -- Every path that names an actor (SCIM, bots) goes through here.
 CREATE FUNCTION reserve_localpart() RETURNS trigger LANGUAGE plpgsql AS $$

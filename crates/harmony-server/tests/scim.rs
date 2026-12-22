@@ -871,6 +871,32 @@ async fn upgrading_reserves_every_name_that_was_in_use_before() {
     let stale = session_of(&pool, "alice@example.org", "sub-a").await;
     let own = session_of(&pool, "alice@example.org", "sub-m").await;
     session_of(&pool, "ally@example.org", "sub-a").await;
+    // Both have a device with a certificate.
+    for (serial, session, device) in [(2_i64, stale, "stale"), (3, own, "own")] {
+        sqlx::query("UPDATE sessions SET session_id = $2 WHERE id = $1")
+            .bind(session)
+            .bind(device)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO id_certs (serial, fid, session_id, cert_der, not_before, not_after, \
+             initial, issued_at) VALUES ($1, 'alice@example.org', $2, '\\x00', 0, 4000000000, true, 0)",
+        )
+        .bind(serial)
+        .bind(device)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
+             VALUES ('alice@example.org', $1, 0, 0)",
+        )
+        .bind(device)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     sqlx::query(
         "INSERT INTO id_certs (serial, fid, session_id, cert_der, not_before, not_after, initial, \
          issued_at) VALUES (1, 'gone@example.org', 's', '\\x00', 0, 0, true, 0)",
@@ -883,6 +909,23 @@ async fn upgrading_reserves_every_name_that_was_in_use_before() {
     // Alice's leftover session would sign in as mallory.
     assert!(revoked(&pool, stale).await);
     assert!(!revoked(&pool, own).await);
+    // Other servers judge by the certificate: it goes too, and so does the chat device.
+    for (device, gone) in [("stale", true), ("own", false)] {
+        let invalidated: bool = sqlx::query_scalar(
+            "SELECT invalidated_at IS NOT NULL FROM id_certs WHERE session_id = $1",
+        )
+        .bind(device)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let retired: bool =
+            sqlx::query_scalar("SELECT retired FROM chat_devices WHERE session_id = $1")
+                .bind(device)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((invalidated, retired), (gone, gone), "{device}");
+    }
     let repo = harmony_server::repo::ActorRepo::new(pool.clone());
     let data = |localpart: &str| harmony_server::repo::ActorData {
         external_id: unique("x"),
