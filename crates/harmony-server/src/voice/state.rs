@@ -390,7 +390,9 @@ impl Inner {
                 .await
                 .unwrap_or_default(),
             _ => match community_id {
-                Some(id) => access::member_fids(pool, id).await.unwrap_or_default(),
+                Some(id) => access::member_fids(&self.chat, id)
+                    .await
+                    .unwrap_or_default(),
                 None => Vec::new(),
             },
         };

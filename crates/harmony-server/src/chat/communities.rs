@@ -3,6 +3,8 @@
 
 //! Communities (spec §5.3).
 
+use std::collections::BTreeSet;
+
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -195,6 +197,29 @@ struct UpdateBody {
     federation_policy: Option<FederationPolicy>,
 }
 
+/// After a change of the federation policy: the devices of the members it shuts out leave the
+/// groups (new keys), those it lets back in are added again, and everyone's lists follow.
+async fn apply_policy(
+    state: &ChatState,
+    id: &str,
+    visibility: &util::Visibility,
+    before: &[String],
+    after: &[String],
+) -> ChatResult<()> {
+    // A pending lease may name, or be held by, a device that is no longer admitted.
+    sqlx::query(
+        "UPDATE chat_leases SET used = true WHERE NOT used AND (community_id = $1 \
+         OR group_id IN (SELECT group_id FROM chat_groups WHERE community_id = $1))",
+    )
+    .bind(id)
+    .execute(state.pool())
+    .await?;
+    scope::refresh_community(state, id).await?;
+    scope::reconcile_community(state, id).await?;
+    util::emit_visibility_diff(state, id, visibility, &BTreeSet::new()).await?;
+    state.presence_after_policy(id, before, after).await
+}
+
 /// Spec §10.1: which servers' actors may join. Stored and returned; enforced with federation.
 #[derive(Deserialize, serde::Serialize)]
 struct FederationPolicy {
@@ -244,6 +269,15 @@ async fn update(
         community.federation_policy =
             sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
     }
+    let policy_changed = community.federation_policy.0 != old.federation_policy.0;
+    let before = if policy_changed {
+        Some((
+            util::visibility(&state, &id).await?,
+            access::member_fids(&state, &id).await?,
+        ))
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5, banner = $6 WHERE id = $1",
     )
@@ -257,10 +291,13 @@ async fn update(
         .await?;
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     state
         .publish(&members, "community.update", json.clone())
         .await;
+    if let Some((visibility, admitted)) = before {
+        apply_policy(&state, &id, &visibility, &admitted, &members).await?;
+    }
     let mut diff = audit::Diff::default();
     diff.field("name", old.name, community.name.clone());
     diff.field(
@@ -305,7 +342,7 @@ async fn delete(
         )
         .with("permission", "OWNER"));
     }
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     super::attachments::remove_files_where(
         &state,
         "channel_id IN (SELECT id FROM chat_channels WHERE community_id = $1)",
@@ -387,7 +424,7 @@ async fn transfer(
     let old_owner = std::mem::replace(&mut community.owner, new_owner.clone());
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     state
         .publish(&members, "community.update", json.clone())
         .await;

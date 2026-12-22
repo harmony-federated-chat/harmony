@@ -125,7 +125,9 @@ Who may take part is decided in two layers, and a block always wins:
 2. The community's own `federation_policy` (`open`, `blocklist` or
    `allowlist` of domains, set with `PATCH /communities/{id}`), checked when an
    actor of another server previews or accepts an invite, joins or acts in the
-   community. Actors of this server are never limited by either layer.
+   community. Actors of this server are never limited by either layer. A member the policy shuts
+   out stays a member but is served nothing of the community (no events, notifications or voice,
+   and its devices leave the encryption groups) until the block is lifted.
 
 The lists take effect at the next start.
 

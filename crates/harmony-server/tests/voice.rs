@@ -670,6 +670,35 @@ async fn s16_losing_view_channel_disconnects_within_5_seconds() {
     assert!(w.sfu.participant(&conn).is_none(), "the SFU dropped it");
 }
 
+/// A server the community blocks during a call loses its members' voice connections.
+#[tokio::test]
+async fn blocking_a_server_during_a_call_ends_its_members_voice_connections() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user_on("evil.test");
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let (status, body) = w
+        .patch(
+            &owner,
+            &format!("/communities/{}", room.id),
+            json!({ "federation_policy": { "mode": "blocklist", "domains": ["evil.test"] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(5),
+        |e| e["connection_id"] == conn,
+    )
+    .await
+    .expect("voice.disconnect within 5 s of the block");
+    assert_eq!(found["reason"], "permission");
+    assert!(w.sfu.participant(&conn).is_none(), "the SFU dropped it");
+}
+
 /// C-7: a member removed from the community during a call loses their voice connection.
 #[tokio::test]
 async fn c7_kicking_a_member_during_a_call_ends_their_voice_connection() {

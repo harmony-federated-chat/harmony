@@ -350,9 +350,10 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     .collect();
     let fids: Vec<String> = current.iter().map(|d| d.0.clone()).collect();
     let legacy = legacy_devices(state, &fids).await?;
+    let admitted = access::admission(state, group.community_id.as_deref()).await?;
     let mut removes: Vec<&Device> = current
         .difference(&desired)
-        .filter(|d| !legacy.contains(*d))
+        .filter(|d| !legacy.contains(*d) || !admitted(&d.0))
         .collect();
     let extra: Vec<&Device> = reported.iter().filter(|d| !removes.contains(d)).collect();
     removes.extend(extra);
@@ -386,7 +387,7 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         .collect();
     for (fid, session) in candidates(state, &[], None, Some(group_id)).await? {
         // A device cannot commit its own removal; the lease would be wasted until it expires.
-        if removes.iter().any(|d| d.0 == fid && d.1 == session) {
+        if !admitted(&fid) || removes.iter().any(|d| d.0 == fid && d.1 == session) {
             continue;
         }
         let id = lease_id();

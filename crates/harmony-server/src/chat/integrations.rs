@@ -536,7 +536,7 @@ async fn put_commands(
     .bind(now_ms())
     .execute(state.pool())
     .await?;
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     state
         .publish(
             &members,

@@ -295,7 +295,7 @@ async fn moderators(state: &ChatState, community_id: &str) -> ChatResult<Vec<Str
         return Ok(Vec::new());
     };
     let roles = access::roles(state.pool(), community_id).await?;
-    Ok(access::members(state.pool(), community_id)
+    Ok(access::admitted_members(state, &community)
         .await?
         .iter()
         .filter(|m| {

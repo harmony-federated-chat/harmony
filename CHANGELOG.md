@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: blocking a server in a community now stops its members who are already in: they get no more events or notifications, are not shown as present, leave voice rooms, and their devices are removed from the encryption groups. They stay members, so lifting the block brings them back. `ready` and `GET /me/read-states` leave such a community out instead of failing.
 - Server: a key trial with an old certificate no longer gets a baseline token that replaces the device's session made with a newer one (after a key rotation). A certificate the actor's own signed notice invalidated gets no baseline token either, unless the notice moved a session in continuity mode to the baseline profile.
 - Server: starting a sign-in (`GET /auth/authorize`) or a key trial (`GET /session/auth`) is limited to 60 per client address in 5 minutes (`429`). Once a minute the server deletes expired login attempts (with the identity provider's code verifier), key-trial challenges, unused sensitive-action challenges, authorization codes (used ones after a day) and dead sessions (never collected, or revoked or expired for 30 days with a later one of the same account).
 - Server: an answer from another server is read only up to 1 MiB, also without a `Content-Length`; before, one could stream without limit. At most 4 fetches run at once to one server and 64 in total, waiting up to 10 seconds for a place.

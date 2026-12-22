@@ -110,7 +110,7 @@ async fn apply_timeout(
                 .await?;
         }
     }
-    let members = access::member_fids(state.pool(), community_id).await?;
+    let members = access::member_fids(state, community_id).await?;
     state
         .publish(
             &members,

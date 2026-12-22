@@ -260,7 +260,7 @@ async fn announce(
     event: Value,
     changes: Value,
 ) -> ChatResult<()> {
-    let members = access::member_fids(state.pool(), community_id).await?;
+    let members = access::member_fids(state, community_id).await?;
     state
         .publish(&members, &format!("{}.{verb}", kind.noun()), event)
         .await;

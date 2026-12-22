@@ -456,6 +456,25 @@ async fn a_mention_pushes_a_content_free_encrypted_signed_message() {
 }
 
 #[tokio::test]
+async fn a_blocked_member_is_not_woken() {
+    let w = world!(local);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user_on("evil.test"));
+    let (id, general, group) = club(&w, &alice, &bob, &carol).await;
+    subscribe(&w, &carol, &push, "carol").await;
+    let (s, b) = w
+        .patch(
+            &alice,
+            &format!("/communities/{id}"),
+            json!({ "federation_policy": { "mode": "blocklist", "domains": ["evil.test"] } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    say(&w, &bob, &general, &group, Some(&carol)).await;
+    push.wait(0).await;
+}
+
+#[tokio::test]
 async fn settings_decide_who_is_woken() {
     let w = world!(|c| {
         local(c);

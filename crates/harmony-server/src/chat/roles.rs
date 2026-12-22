@@ -131,7 +131,7 @@ async fn create(
         .find(|r| r.id == role_id)
         .cloned()
         .ok_or_else(ChatError::not_found)?;
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     state.publish(&members, "role.create", role.json()).await;
     audit::record(
         &state,
@@ -248,7 +248,7 @@ async fn update(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let members = access::member_fids(state.pool(), &role.community_id).await?;
+    let members = access::member_fids(&state, &role.community_id).await?;
     state.publish(&members, "role.update", role.json()).await;
     util::emit_visibility_diff(&state, &role.community_id, &before, &BTreeSet::new()).await?;
     scope::reconcile_community(&state, &role.community_id).await?;
@@ -324,7 +324,7 @@ async fn delete(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let members = access::member_fids(state.pool(), &community_id).await?;
+    let members = access::member_fids(&state, &community_id).await?;
     state
         .publish(
             &members,
@@ -411,7 +411,7 @@ async fn reposition(
     }
     tx.commit().await?;
     let roles = access::roles(state.pool(), &id).await?;
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     for role in roles.iter().filter(|r| seen.contains(&r.id)) {
         state.publish(&members, "role.update", role.json()).await;
     }

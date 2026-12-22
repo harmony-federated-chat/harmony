@@ -89,6 +89,10 @@ async fn standing(
     group: &GroupRow,
 ) -> ChatResult<(bool, bool)> {
     let me: Device = (caller.fid.clone(), caller.session.clone());
+    // A leaf that a block has not removed yet is served nothing.
+    if !access::admission(state, group.community_id.as_deref()).await?(&caller.fid) {
+        return Ok((false, false));
+    }
     if scope::roster(state, &group.group_id).await?.contains(&me) {
         return Ok((true, true));
     }
@@ -527,6 +531,10 @@ async fn post_commit(
     ChatJson(body): ChatJson<CommitBody>,
 ) -> ChatResult<Json<Value>> {
     let group = load_group(&state, &gid).await?;
+    let admitted = access::admission(&state, group.community_id.as_deref()).await?;
+    if !admitted(&caller.fid) {
+        return Err(ChatError::not_found());
+    }
     let (entitled, member) = standing(&state, &caller, &group).await?;
     if !entitled || group.archived {
         return Err(ChatError::new(
@@ -775,7 +783,7 @@ async fn post_commit(
         "group_id": gid, "epoch": new_epoch, "commit": body.commit,
         "sender": { "fid": caller.fid, "session_id": caller.session }, "kind": body.kind,
     });
-    for (fid, session) in before.union(&after) {
+    for (fid, session) in before.union(&after).filter(|d| admitted(&d.0)) {
         state
             .publish_session(fid, session, "mls.commit", event.clone())
             .await;
@@ -999,7 +1007,9 @@ async fn post_app_message(
                 .with("current_epoch", group.epoch),
         );
     }
-    let roster = scope::roster(&state, &gid).await?;
+    let mut roster = scope::roster(&state, &gid).await?;
+    let admitted = access::admission(&state, group.community_id.as_deref()).await?;
+    roster.retain(|d| admitted(&d.0));
     if body
         .recipients
         .iter()
@@ -1217,6 +1227,13 @@ pub(crate) async fn dispatch_history(
         })
         .collect();
     candidates.sort();
+    let channel = access::channel(state.pool(), channel_id).await?;
+    let community = channel.and_then(|c| c.community_id);
+    let admitted = access::admission(state, community.as_deref()).await?;
+    if !admitted(&requester.0) {
+        return Ok(0);
+    }
+    candidates.retain(|c| admitted(&c.2.0));
     let data = json!({
         "request_id": request_id, "requester": device_json(requester), "channel_id": channel_id,
         "group_id": group_id, "entries": entries,
@@ -1342,6 +1359,12 @@ pub(crate) async fn forward_waiting(state: &ChatState, fid: &str, session: &str)
             .iter()
             .map(|(g, e)| json!({ "group_id": g, "epoch": e }))
             .collect();
+        let channel = access::channel(state.pool(), &channel_id).await?;
+        let community = channel.and_then(|c| c.community_id);
+        let admitted = access::admission(state, community.as_deref()).await?;
+        if !admitted(fid) || !admitted(&rfid) {
+            continue;
+        }
         let data = json!({
             "request_id": id, "requester": { "fid": rfid, "session_id": rsession },
             "channel_id": channel_id, "group_id": group, "entries": entries,

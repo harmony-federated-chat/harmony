@@ -189,10 +189,12 @@ impl ChatHandle {
             presences.push(json!({ "fid": caller.fid, "status": own }));
         }
         for id in ids {
-            let access = access::community_access(state, &caller.fid, &id).await?;
+            let Some(access) = access::community_if_served(state, &caller.fid, &id).await? else {
+                continue;
+            };
             communities.push(full_view(state, &access).await?);
             if access::member_count(state.pool(), &id).await? <= 1000 {
-                for fid in access::member_fids(state.pool(), &id)
+                for fid in access::member_fids(state, &id)
                     .await?
                     .into_iter()
                     .filter(|f| *f != caller.fid)

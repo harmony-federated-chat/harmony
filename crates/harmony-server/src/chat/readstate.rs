@@ -70,7 +70,9 @@ pub(crate) async fn all_read_states(state: &ChatState, fid: &str) -> ChatResult<
     .fetch_all(state.pool())
     .await?;
     for id in communities {
-        let access = access::community_access(state, fid, &id).await?;
+        let Some(access) = access::community_if_served(state, fid, &id).await? else {
+            continue;
+        };
         for channel in util::visible_channels(state, &access).await? {
             if channel.is_text() {
                 out.push(read_state(state, &channel.id, fid).await?);

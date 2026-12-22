@@ -209,7 +209,7 @@ async fn update(
     let member = access::member(state.pool(), &id, &fid)
         .await?
         .ok_or_else(ChatError::not_found)?;
-    let members = access::member_fids(state.pool(), &id).await?;
+    let members = access::member_fids(&state, &id).await?;
     state
         .publish(&members, "member.update", member.json(&id))
         .await;
@@ -238,7 +238,7 @@ pub(crate) async fn remove_member(
     .bind(fid)
     .execute(state.pool())
     .await?;
-    let remaining = access::member_fids(state.pool(), community_id).await?;
+    let remaining = access::member_fids(state, community_id).await?;
     state
         .publish(
             &remaining,
@@ -558,7 +558,7 @@ async fn store_persona(
     let member = access::member(state.pool(), id, fid)
         .await?
         .ok_or_else(ChatError::not_found)?;
-    let members = access::member_fids(state.pool(), id).await?;
+    let members = access::member_fids(state, id).await?;
     state
         .publish(&members, "member.update", member.json(id))
         .await;

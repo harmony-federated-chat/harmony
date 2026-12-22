@@ -492,7 +492,7 @@ async fn accept(
     state
         .publish(std::slice::from_ref(&caller.fid), "community.create", view)
         .await;
-    let others: Vec<String> = access::member_fids(pool, &community_id)
+    let others: Vec<String> = access::member_fids(&state, &community_id)
         .await?
         .into_iter()
         .filter(|f| f != &caller.fid)

@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use crate::federation::CommunityPolicy;
 
 use super::{
-    error::{ChatError, ChatResult},
+    error::{ChatCode, ChatError, ChatResult},
     model::{
         CHANNEL_COLS, ChannelRow, CommunityRow, MEMBER_GROUP, MEMBER_SELECT, MemberRow, RoleRow,
     },
@@ -301,6 +301,38 @@ pub(crate) fn federation_allows(
     }
 }
 
+/// [`federation_allows`] for many actors of the community of a group or channel. Without a
+/// community everybody is admitted.
+///
+/// # Errors
+///
+/// The database error.
+pub(crate) async fn admission<'a>(
+    state: &'a ChatState,
+    community_id: Option<&str>,
+) -> ChatResult<impl Fn(&str) -> bool + 'a> {
+    let community = match community_id {
+        Some(id) => community(state.pool(), id).await?,
+        None => None,
+    };
+    Ok(move |fid: &str| {
+        community
+            .as_ref()
+            .is_none_or(|c| federation_allows(state, c, fid).is_ok())
+    })
+}
+
+/// The members of a community whom the federation policies admit: blocked members keep their
+/// membership (lifting the block brings them back) but are served nothing (spec §10.1).
+pub(crate) async fn admitted_members(
+    state: &ChatState,
+    community: &CommunityRow,
+) -> ChatResult<Vec<MemberRow>> {
+    let mut members = members(state.pool(), &community.id).await?;
+    members.retain(|m| federation_allows(state, community, &m.fid).is_ok());
+    Ok(members)
+}
+
 /// Loads a community the caller belongs to.
 ///
 /// # Errors
@@ -327,6 +359,22 @@ pub async fn community_access(
         member,
         base,
     })
+}
+
+/// [`community_access`] for the lists of everything an actor has (`ready`, read states): a
+/// community that refuses, or that the actor just left, is left out instead of failing them.
+pub(crate) async fn community_if_served(
+    state: &ChatState,
+    fid: &str,
+    community_id: &str,
+) -> ChatResult<Option<CommunityAccess>> {
+    match community_access(state, fid, community_id).await {
+        Ok(access) => Ok(Some(access)),
+        Err(err) if matches!(err.code(), ChatCode::NotFound | ChatCode::MissingPermission) => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// A caller looking at one channel.
@@ -418,7 +466,7 @@ pub async fn channel_access(
     }
 }
 
-/// The FIDs that can view `channel` (members with `VIEW_CHANNEL`, or DM participants).
+/// The FIDs that can view `channel` (admitted members with `VIEW_CHANNEL`, or DM participants).
 pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatResult<Vec<String>> {
     let pool = state.pool();
     let Some(community_id) = &channel.community_id else {
@@ -429,7 +477,7 @@ pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatRes
     };
     let roles = roles(pool, community_id).await?;
     let overwrites = effective_overwrites(pool, channel).await?;
-    Ok(members(pool, community_id)
+    Ok(admitted_members(state, &community)
         .await?
         .iter()
         .filter(|m| {
@@ -441,12 +489,14 @@ pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatRes
         .collect())
 }
 
-/// All member FIDs of a community.
-pub async fn member_fids(pool: &PgPool, community_id: &str) -> ChatResult<Vec<String>> {
-    Ok(
+/// The FIDs of the members of a community whom the federation policies admit.
+pub async fn member_fids(state: &ChatState, community_id: &str) -> ChatResult<Vec<String>> {
+    let mut fids: Vec<String> =
         sqlx::query_scalar("SELECT fid FROM chat_members WHERE community_id = $1 ORDER BY fid")
             .bind(community_id)
-            .fetch_all(pool)
-            .await?,
-    )
+            .fetch_all(state.pool())
+            .await?;
+    let admitted = admission(state, Some(community_id)).await?;
+    fids.retain(|f| admitted(f));
+    Ok(fids)
 }

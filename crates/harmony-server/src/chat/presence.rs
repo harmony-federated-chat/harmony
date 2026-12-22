@@ -133,7 +133,9 @@ impl ChatState {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::String(id)) => {
                         // Only members can focus a community.
-                        if access::member(self.pool(), id, fid).await?.is_none() {
+                        if access::member(self.pool(), id, fid).await?.is_none()
+                            || !access::admission(self, Some(id)).await?(fid)
+                        {
                             return Err(super::error::ChatError::not_found());
                         }
                         Some(id.clone())
@@ -191,7 +193,7 @@ impl ChatState {
             return Ok(());
         }
         let mut entries = Vec::new();
-        for member in access::member_fids(self.pool(), community_id).await? {
+        for member in access::member_fids(self, community_id).await? {
             let status = self.presence().effective(&member);
             if member != fid && status != "offline" {
                 entries.push(json!({ "fid": member, "status": status }));
@@ -223,6 +225,39 @@ impl ChatState {
         Ok(())
     }
 
+    /// Shows the members a changed federation policy shut out as gone, and those it lets back
+    /// in as they are, to the devices focusing the community. A DM partner keeps seeing them.
+    pub(crate) async fn presence_after_policy(
+        &self,
+        community_id: &str,
+        before: &[String],
+        after: &[String],
+    ) -> ChatResult<()> {
+        let focused = self.presence().focused_on(community_id);
+        for (list, other, gone) in [(before, after, true), (after, before, false)] {
+            for fid in list.iter().filter(|f| !other.contains(f)) {
+                let status = self.presence().effective(fid);
+                if status == "offline" {
+                    continue;
+                }
+                let status = if gone { "offline" } else { status };
+                let mut entry = [json!({ "fid": fid, "status": status })];
+                if !gone {
+                    self.decorate_presences(&mut entry).await?;
+                }
+                let [data] = entry;
+                let partners = self.dm_partners(fid).await?;
+                for (f, s) in &focused {
+                    if after.contains(f) && !(gone && partners.contains(f)) {
+                        self.publish_session(f, s, "presence.update", data.clone())
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The actors that share a DM with `fid`.
     async fn dm_partners(&self, fid: &str) -> ChatResult<Vec<String>> {
         Ok(sqlx::query_scalar(
@@ -246,8 +281,16 @@ impl ChatState {
                 .fetch_all(self.pool())
                 .await?;
         for community in communities {
-            for (f, s) in self.presence().focused_on(&community) {
-                if f != fid {
+            let focused = self.presence().focused_on(&community);
+            if focused.is_empty() {
+                continue;
+            }
+            let admitted = access::admission(self, Some(&community)).await?;
+            if !admitted(fid) {
+                continue;
+            }
+            for (f, s) in focused {
+                if f != fid && admitted(&f) {
                     self.publish_session(&f, &s, "presence.update", data.clone())
                         .await;
                 }
