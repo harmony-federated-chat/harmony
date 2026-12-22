@@ -303,6 +303,11 @@ async fn check_trial(
 /// The key trial of a baseline session (§11.2.1): the foreign server must already know the
 /// certificate (a session before, or content signed with it), and the actor proves it holds the
 /// key. `None` if the certificate is unknown here: unknown ID-Certs get no baseline session.
+///
+/// A token for this session ID replaces the one before, so `None` also where the old key must
+/// not do that: the device has a session with a newer certificate, or the actor's own signed
+/// notice said the certificate is invalid (unless that notice downgraded a session in
+/// continuity mode, §11.2.2).
 async fn baseline(
     state: &AppState,
     challenge: &ChallengeString,
@@ -321,6 +326,25 @@ async fn baseline(
             ChallengeError::Key(_) => trial_failed("the signature does not verify"),
             other => trial_failed(&other.to_string()),
         })?;
+    let sessions = &state.federation.sessions;
+    let serial = trial.cert_serial.to_decimal();
+    if let Some(session_id) = cert.session_id()
+        && sessions
+            .has_session_of_another_cert(&trial.federation_id, session_id.as_str(), &serial, now)
+            .await?
+    {
+        return Ok(None);
+    }
+    if state
+        .federation
+        .resolver
+        .is_marked_invalidated(&trial.federation_id, &trial.cert_serial)
+        && !sessions
+            .was_downgraded(&trial.federation_id, &serial)
+            .await?
+    {
+        return Ok(None);
+    }
     Ok(Some(Accepted::Baseline(cert)))
 }
 

@@ -182,6 +182,49 @@ impl FsatRepo {
             == 1)
     }
 
+    /// Whether the device has a full session in use that was made with another certificate than
+    /// `cert_serial` (after a key rotation, which keeps the session ID).
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn has_session_of_another_cert(
+        &self,
+        fid: &Fid,
+        session_id: &str,
+        cert_serial: &str,
+        now: u64,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM foreign_sessions WHERE fid = $1 AND session_id = $2 \
+             AND cert_serial <> $3 AND token_kind = 'fsat' AND revoked_at IS NULL \
+             AND expires_at > $4)",
+        )
+        .bind(fid.to_string())
+        .bind(session_id)
+        .bind(cert_serial)
+        .bind(secs(now))
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Whether a session of the certificate was moved to the baseline profile (§11.2.2), which
+    /// leaves the actor able to get a BSAT for it.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn was_downgraded(&self, fid: &Fid, cert_serial: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM foreign_sessions WHERE fid = $1 AND cert_serial = $2 \
+             AND token_kind = 'fsat' AND continuity = 'baseline')",
+        )
+        .bind(fid.to_string())
+        .bind(cert_serial)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Stores a session, ending the device's previous one: a session has one
     /// active access token (core §6.4).
     ///

@@ -896,6 +896,9 @@ harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing 
   (`federation::continuity::sweep`) and probes at least every `HARMONY_CONTINUITY_PROBE_SECS`
   (300). The spec's TODO (a server could just claim a home server is down) is not solved;
   it only reads what this server itself observed.
+- **Limits on starting.** `GET /auth/authorize` and `GET /session/auth` store a row for anyone, so
+  each takes 60 starts per client address in 5 minutes (the address as for the device flow:
+  `X-Forwarded-For` from a proxy on a private address). Expired rows are swept every minute.
 - **State machine.** `ContinuityState::next` is the table of §11.2.2/§11.2.3: normal to restricted
   when the cache information ran out and the home server is unreachable; restricted and
   availability back to normal when cache information is valid; to baseline when the certificate
@@ -908,6 +911,12 @@ harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing 
   the replayed set" is read as "delivered with them". The optional `reason: "recovered"` of
   `left` (§11.2.1 names it, §10.7.10 has no such member) is sent only when a baseline
   session ends, which also closes its connection with 4003.
+- **When there is no BSAT.** §11.2.1 gives one for any certificate this server knows and the home
+  server cannot vouch for. Harmony refuses it (401) where it would let an old key act against the
+  actor: the device has a full session made with a newer certificate of the same session ID (a BSAT
+  would replace it), or the actor's own signed notice (§9.2) invalidated the certificate. A notice
+  that downgraded a session in continuity mode (§11.2.2) is the exception, so that the actor can
+  still migrate its content.
 - **BSAT.** `fbsat_` and 32 random bytes (`bsat_` is taken by bot keys). It is issued by
   `POST /session/auth` instead of an FSAT when the home server cannot vouch for the certificate
   (unreachable, revoked or expired) and this server holds a copy of it from an earlier key trial
