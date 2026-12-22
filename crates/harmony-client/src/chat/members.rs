@@ -390,6 +390,15 @@ impl<S: ClientStorage> Inner<S> {
         Ok(members.into_values().collect())
     }
 
+    /// Who has a device in the group the channel names, if that group is the channel's and this
+    /// device is in it.
+    pub(crate) async fn channel_readers(&self, channel_id: &str) -> Option<Vec<String>> {
+        let gid = super::scope::group_of(&self.cached(channel_id)?)?;
+        let expected = self.expected_group(channel_id)?;
+        let readers = self.engine.lock().await.readers(&gid, &expected)?;
+        Some(readers.into_iter().collect())
+    }
+
     /// After a commit: tells the application who left the community, now that they are out of its
     /// groups too, and who came without a word from the host. The host is asked about the
     /// latter, also if it named them long ago.

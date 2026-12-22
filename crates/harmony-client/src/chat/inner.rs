@@ -746,7 +746,7 @@ impl<S: ClientStorage> Inner<S> {
             .remove(channel_id);
     }
 
-    fn cached(&self, channel_id: &str) -> Option<Channel> {
+    pub(super) fn cached(&self, channel_id: &str) -> Option<Channel> {
         self.channels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

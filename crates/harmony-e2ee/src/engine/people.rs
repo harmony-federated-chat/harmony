@@ -23,7 +23,7 @@ use openmls::prelude::MlsGroup;
 use super::trust::{Held, HoldReason};
 use super::{E2eeEngine, GroupRecord, device_ref};
 use crate::credential::HarmonyCredential;
-use crate::group_ext::GroupExt;
+use crate::group_ext::{ChannelGroup, GroupExt};
 use crate::storage::Storage;
 use crate::wire::GroupKind;
 use crate::{B64, E2eeError};
@@ -193,6 +193,20 @@ impl<S: Storage> E2eeEngine<S> {
             Ok(group) => self.people_of(&group),
             Err(_) => BTreeSet::new(),
         }
+    }
+
+    /// Everybody with a leaf in the group, this actor included, if the group is the one
+    /// `expected` describes. `None` if this device cannot tell: it is not in the group, or the
+    /// group is another one.
+    #[must_use]
+    pub fn readers(&self, gid: &B64, expected: &ChannelGroup) -> Option<BTreeSet<String>> {
+        let group = self.active_group(gid).ok()?;
+        if !expected.fits(&self.record(gid).ok()?.ext) {
+            return None;
+        }
+        let mut people = self.people_of(&group);
+        people.insert(self.device.fid.clone());
+        Some(people)
     }
 
     /// Everybody else who can read something in the community, as far as this device can tell:

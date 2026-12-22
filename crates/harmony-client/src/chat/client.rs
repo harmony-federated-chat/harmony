@@ -799,6 +799,15 @@ impl<S: ClientStorage> ChatClient<S> {
         self.on(community_id).all_members(community_id).await
     }
 
+    /// Who can read the channel: the people with a device in the encryption group it names now,
+    /// this account included, sorted, whatever the host's permissions say. `None` if that is
+    /// not known: this device is not in the group, or the group is not the channel's. It may
+    /// have changed after [`Event::KeysUpdated`], [`Event::GroupLeft`] and
+    /// [`Event::ChannelUpdated`].
+    pub async fn channel_readers(&self, channel_id: &str) -> Option<Vec<String>> {
+        self.on(channel_id).channel_readers(channel_id).await
+    }
+
     /// One member.
     ///
     /// # Errors

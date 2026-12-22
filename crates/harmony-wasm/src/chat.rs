@@ -825,6 +825,15 @@ chat_methods! {
     "allMembers" fn all_members(community: String) -> "Promise<Member[]>" =
         |c| json(&c.all_members(&community).await.map_err(chat_error)?);
 
+    /// Who can read the channel: the people with a device in its encryption group now, this
+    /// account included, sorted. `undefined` if that is not known. It may have changed after a
+    /// keysUpdated, groupLeft or channelUpdated event.
+    "channelReaders" fn channel_readers(channel: String) -> "Promise<string[] | undefined>" =
+        |c| match c.channel_readers(&channel).await {
+            Some(readers) => json(&readers),
+            None => Ok(JsValue::UNDEFINED),
+        };
+
     /// The account's DMs: those on the home server and those hosted on other servers (like the
     /// desktop, via `all_dms`), one per pair of actors, without requests.
     "listDms" fn list_dms() -> "Promise<Channel[]>" =

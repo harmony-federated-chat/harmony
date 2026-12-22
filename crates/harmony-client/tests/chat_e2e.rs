@@ -7041,6 +7041,88 @@ async fn a_call_goes_on_when_a_certificate_arrives() {
     .await;
 }
 
+/// G3: who can read a private channel is taken from its group, so that a device the host lets
+/// in against its own permissions is shown, until it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_readers_of_a_private_channel_are_those_in_its_group() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, mallory_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mallory = w.device(&mallory_fid).await;
+    let (community_id, _) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &mallory).await;
+    let board = NewChannel {
+        kind: "text".into(),
+        name: "board".into(),
+        topic: None,
+        parent_id: None,
+    };
+    let board = alice.c().create_channel(&community_id, &board).await;
+    let board = board.unwrap().id;
+    let named = for_all_but(&community_id, &bob_fid);
+    let private = serde_json::json!({ "inherit_overwrites": false, "overwrites": named });
+    alice.c().update_channel(&board, &private).await.unwrap();
+    has_group(&w, &board).await;
+    alice.c().send_text(&board, "hello").await.unwrap();
+    bob.expect_text(&board, "hello").await;
+    let mut both = [alice_fid.clone(), bob_fid.clone()];
+    both.sort();
+    for dev in [&alice, &bob] {
+        assert_eq!(dev.c().channel_readers(&board).await.unwrap(), both);
+    }
+    // Not in the group: not known, which is not the same as nobody.
+    assert_eq!(mallory.c().channel_readers(&board).await, None);
+    assert_eq!(alice.c().channel_readers("nothing").await, None);
+
+    // The host lets mallory in and tells nobody.
+    let group = channel_group_of(&w, &board).await;
+    let set = "UPDATE chat_channels SET overwrites = $1 WHERE id = $2";
+    let row: (serde_json::Value,) =
+        sqlx::query_as("SELECT overwrites FROM chat_channels WHERE id = $1")
+            .bind(&board)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    let mut lied = row.0.clone();
+    let allowed = serde_json::json!(
+        { "type": "member", "id": mallory_fid, "allow": "1", "deny": "0" }
+    );
+    lied.as_array_mut().unwrap().push(allowed);
+    sqlx::query(set)
+        .bind(&lied)
+        .bind(&board)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    refusals(&mut alice).await;
+    mallory.c().rejoin_group_for_tests(&group).await.unwrap();
+    alice
+        .expect(|e| matches!(e, Event::KeysUpdated).then_some(()))
+        .await;
+    let mut all = [alice_fid.clone(), bob_fid.clone(), mallory_fid.clone()];
+    all.sort();
+    eventually("alice sees mallory", || async {
+        alice.c().channel_readers(&board).await.as_deref() == Some(&all[..])
+    })
+    .await;
+
+    sqlx::query(set)
+        .bind(&row.0)
+        .bind(&board)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    mallory.c().leave_community(&community_id).await.unwrap();
+    eventually("mallory is gone", || async {
+        alice.c().channel_readers(&board).await.as_deref() == Some(&both[..])
+    })
+    .await;
+}
+
 /// J3: the host opens a private channel in its data and says nothing. What is being written
 /// fails once, the application hears that the channel is open, and can then write knowingly.
 #[tokio::test(flavor = "multi_thread")]

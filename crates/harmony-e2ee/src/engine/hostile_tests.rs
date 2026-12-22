@@ -441,6 +441,22 @@ fn nothing_is_encrypted_for_a_channel_in_a_group_that_is_not_its() {
     say(&mut w, &a, &community).unwrap();
 }
 
+/// G3: who can read a channel is said for its own group only, this actor included.
+#[test]
+fn the_readers_of_a_channel_come_from_its_own_group_only() {
+    let mut w = World::new();
+    let (a, _, dm, community) = dm_and_community(&mut w);
+    let general = w.expected(GENERAL, &community);
+    let readers = w.engine(&a).readers(&community, &general).unwrap();
+    assert_eq!(
+        readers.into_iter().collect::<Vec<_>>(),
+        [ALICE, BOB, MALLORY]
+    );
+    // The host names a group of something else for the channel, or one this device is not in.
+    assert_eq!(w.engine(&a).readers(&dm, &general), None);
+    assert_eq!(w.engine(&a).readers(&B64(vec![9; 16]), &general), None);
+}
+
 /// E3: the host shows the DM as a channel of the community, now or after a restart.
 #[test]
 fn a_dm_does_not_become_a_channel() {
