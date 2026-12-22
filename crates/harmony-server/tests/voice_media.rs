@@ -1336,6 +1336,25 @@ async fn a_client_that_knows_only_the_second_of_two_local_addresses_connects() {
     }
 }
 
+/// V1t4a 7 (CC11): a bind to one IPv6 address cannot serve an IPv4 public address either.
+#[tokio::test]
+async fn an_ipv4_address_with_a_specific_ipv6_bind_is_not_advertised() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        return;
+    }
+    let Some((_w, sfu)) = media_world_with(MediaConfig {
+        bind: "::1".parse().unwrap(),
+        port: 0,
+        public_ips: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+        ..MediaConfig::default()
+    })
+    .await
+    else {
+        return;
+    };
+    assert_eq!(sfu.public_ips(), ["::1".parse::<IpAddr>().unwrap()]);
+}
+
 /// V1t3a 4: an address the bind cannot serve is not advertised.
 #[tokio::test]
 async fn an_ipv6_address_with_an_ipv4_bind_is_not_advertised() {

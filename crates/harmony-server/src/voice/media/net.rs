@@ -140,7 +140,9 @@ pub(super) async fn bind(config: &MediaConfig) -> io::Result<Sockets> {
     };
     // An address of a family the bind cannot serve would be a candidate nobody can reach.
     let before = public.len();
-    public.retain(|ip| config.bind.is_ipv6() || ip.is_ipv4());
+    // An IPv4 address needs an IPv4 bind or the dual-stack `[::]`, not a specific IPv6 address.
+    let v4_ok = config.bind.is_ipv4() || config.bind.is_unspecified();
+    public.retain(|ip| ip.is_ipv6() == config.bind.is_ipv6() || (ip.is_ipv4() && v4_ok));
     if public.len() != before {
         tracing::warn!(
             bind = %config.bind,
