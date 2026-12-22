@@ -300,6 +300,10 @@ struct GroupRecord {
     pending_own_adds: Vec<DeviceRef>,
     targeted_epoch: u64,
     targeted_count: u32,
+    /// An external join was made but the host has not said yes yet: the epoch secret is
+    /// not stored (§4.4.5, §4.6.1).
+    #[serde(default)]
+    unconfirmed_join: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -309,7 +313,24 @@ struct StoredKey {
     confirmed: bool,
     in_vault: bool,
     from: Option<DeviceRef>,
+    /// Derived from the own live group (a Welcome, an accepted commit or an accepted external
+    /// join). Other keys may be wrong and are checked when a message fails to open.
+    #[serde(default)]
+    own_live: bool,
+    /// A message did not open with this key; it counts as missing until repaired.
+    #[serde(default)]
+    suspect: bool,
+    /// A key received while this one is suspect; it replaces it when a message verifies.
+    #[serde(default)]
+    candidate: Option<HistoryKeyEntry>,
+    /// How often a failed message asked for the key again, up to [`MAX_KEY_REPAIRS`].
+    #[serde(default)]
+    repairs: u8,
 }
+
+/// After this many failures without a candidate that works, a message is rejected instead of
+/// asking again.
+const MAX_KEY_REPAIRS: u8 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct StoredRequestKey {
@@ -883,7 +904,7 @@ impl<S: Storage> E2eeEngine<S> {
         let info = group
             .export_group_info(&self.crypto, &signer, true)
             .map_err(E2eeError::mls)?;
-        self.after_join(&group, ext)?;
+        self.after_join(&group, ext, true)?;
         Ok(CreateGroupRequest {
             group_id: gid,
             lease_id: lease.lease_id.clone(),
@@ -892,7 +913,12 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Bookkeeping after this device enters a group at some epoch.
-    fn after_join(&mut self, group: &MlsGroup, ext: GroupExt) -> Result<(), E2eeError> {
+    fn after_join(
+        &mut self,
+        group: &MlsGroup,
+        ext: GroupExt,
+        secret: bool,
+    ) -> Result<(), E2eeError> {
         let gid = B64(group.group_id().as_slice().to_vec());
         let mls_key = group.own_leaf_node().map_or_else(
             || self.device.mls_key.clone(),
@@ -910,8 +936,12 @@ impl<S: Storage> E2eeEngine<S> {
             pending_own_adds: Vec::new(),
             targeted_epoch: group.epoch().as_u64(),
             targeted_count: 0,
+            unconfirmed_join: !secret,
         })?;
-        self.store_epoch_secret(group)
+        if secret {
+            self.store_epoch_secret(group)?;
+        }
+        Ok(())
     }
 
     /// Derives and stores `SK(g, e)` for the group's current epoch (§4.6.1).
@@ -931,6 +961,7 @@ impl<S: Storage> E2eeEngine<S> {
             },
             true,
             None,
+            true,
         )
     }
 
@@ -1201,7 +1232,7 @@ impl<S: Storage> E2eeEngine<S> {
             .group_info()
             .cloned()
             .ok_or_else(|| E2eeError::mls("no group info"))?;
-        self.after_join(&joined, ext)?;
+        self.after_join(&joined, ext, false)?;
         Ok(CommitRequest {
             group_id: group.group_id.clone(),
             epoch: info.epoch,
@@ -1230,6 +1261,40 @@ impl<S: Storage> E2eeEngine<S> {
             self.validate_member(&m.credential, &m.signature_key, resolver)?;
         }
         Ok(ext)
+    }
+
+    /// The host accepted the external join of [`Self::external_join`]: the epoch secret of the
+    /// joined epoch is stored now, not before, so a rejected join leaves no key behind.
+    ///
+    /// # Errors
+    ///
+    /// If the group is unknown or storage fails.
+    pub fn external_join_accepted(&mut self, gid: &B64) -> Result<(), E2eeError> {
+        let mut record = self.record(gid)?;
+        let group = self.active_group(gid)?;
+        self.store_epoch_secret(&group)?;
+        record.unconfirmed_join = false;
+        self.save_record(&record)
+    }
+
+    /// Groups with an external join the host has not answered, for example after a crash
+    /// between posting and storing. The answer is unknown: call
+    /// [`Self::external_join_rejected`] and rejoin with [`CommitKind::Resync`], which also
+    /// replaces the leaf of a join that was accepted after all.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn unconfirmed_external_joins(&self) -> Result<Vec<B64>, E2eeError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.storage.scan("group/")? {
+            if let Ok(r) = serde_json::from_slice::<GroupRecord>(&raw)
+                && r.unconfirmed_join
+            {
+                out.push(r.group_id);
+            }
+        }
+        Ok(out)
     }
 
     /// The host rejected an external join: drop the group state.
@@ -1333,7 +1398,7 @@ impl<S: Storage> E2eeEngine<S> {
             )?;
         }
         let joined = staged.into_group(&provider).map_err(E2eeError::mls)?;
-        self.after_join(&joined, ext)?;
+        self.after_join(&joined, ext, true)?;
         Ok(Joined {
             group_id: item.group_id.clone(),
             epoch: joined.epoch().as_u64(),
@@ -1606,6 +1671,7 @@ impl<S: Storage> E2eeEngine<S> {
                         },
                         false,
                         Some(sender.clone()),
+                        false,
                     )?;
                     stored += 1;
                 }
@@ -1646,6 +1712,7 @@ impl<S: Storage> E2eeEngine<S> {
                         },
                         true,
                         Some(sender.clone()),
+                        false,
                     )?;
                     stored += 1;
                 }
@@ -1892,16 +1959,29 @@ impl<S: Storage> E2eeEngine<S> {
         entry: HistoryKeyEntry,
         confirmed: bool,
         from: Option<DeviceRef>,
+        own_live: bool,
     ) -> Result<(), E2eeError> {
         let k = hk_key(&entry.group_id, entry.epoch, entry.channel_id.as_deref());
+        let mut in_vault = entry.source == KeySource::Vault;
         if let Some(raw) = self.storage.get(&k)? {
-            let old: StoredKey = serde_json::from_slice(&raw)?;
-            // Never replace a confirmed key with an unconfirmed one.
-            if old.confirmed || !confirmed {
+            let mut old: StoredKey = serde_json::from_slice(&raw)?;
+            if own_live {
+                // A key derived from the own live group replaces any other one.
+                if old.own_live {
+                    return Ok(());
+                }
+                in_vault = old.in_vault && old.entry.key == entry.key;
+            } else if old.suspect && old.entry.key != entry.key {
+                // The stored key failed a message: keep the new one aside until a message
+                // verifies with it (a hostile message must not make a good key go away).
+                old.candidate = Some(entry);
+                self.storage.put(&k, &serde_json::to_vec(&old)?)?;
+                return Ok(());
+            } else if old.confirmed || !confirmed {
+                // Never replace a confirmed key with an unconfirmed one.
                 return Ok(());
             }
         }
-        let in_vault = entry.source == KeySource::Vault;
         self.storage.put(
             &k,
             &serde_json::to_vec(&StoredKey {
@@ -1909,6 +1989,10 @@ impl<S: Storage> E2eeEngine<S> {
                 confirmed,
                 in_vault,
                 from,
+                own_live,
+                suspect: false,
+                candidate: None,
+                repairs: 0,
             })?,
         )?;
         Ok(())
@@ -1934,6 +2018,98 @@ impl<S: Storage> E2eeEngine<S> {
             .collect()
     }
 
+    /// The record `CK(channel, g, e)` comes from, and whether it is the scope key `SK`.
+    fn key_record(
+        &self,
+        channel: &str,
+        gid: &B64,
+        epoch: u64,
+    ) -> Result<Option<(StoredKey, bool)>, E2eeError> {
+        let own = self.stored(gid, epoch, Some(channel))?.filter(|s| s.entry.key32().is_some());
+        if let Some(sk) = self.stored(gid, epoch, None)?
+            && sk.entry.key32().is_some()
+        {
+            // A shared channel key beside a suspect scope key is the repair in progress.
+            return Ok(Some(match own {
+                Some(c) if sk.suspect => (c, false),
+                _ => (sk, true),
+            }));
+        }
+        Ok(own.map(|s| (s, false)))
+    }
+
+    /// A message did not open with a confirmed key that is not provably derived from the own
+    /// live group: the key may be wrong (an old store). Try a key received meanwhile; it
+    /// replaces the old one only because a message verified with it. Otherwise the key is
+    /// marked suspect (so it is asked for again) but kept: a hostile message must not make a
+    /// good key go away. `Ok(None)` means: ask again.
+    fn repair_key(
+        &self,
+        env: &Envelope,
+        err: E2eeError,
+    ) -> Result<Option<(Vec<u8>, SignedContent)>, E2eeError> {
+        let Some((mut rec, is_sk)) = self.key_record(&env.channel_id, &env.group_id, env.epoch)?
+        else {
+            return Err(err);
+        };
+        if rec.own_live {
+            return Err(err);
+        }
+        let k = hk_key(
+            &env.group_id,
+            env.epoch,
+            (!is_sk).then_some(env.channel_id.as_str()),
+        );
+        if let Some(cand) = rec.candidate.take()
+            && let Some(key) = cand.key32()
+        {
+            let ck = if is_sk {
+                channel_key(&key, &env.channel_id)
+            } else {
+                key
+            };
+            if let Ok(opened) = open_content(env, &ck) {
+                self.storage.put(
+                    &k,
+                    &serde_json::to_vec(&StoredKey {
+                        entry: cand,
+                        confirmed: true,
+                        in_vault: false,
+                        from: rec.from,
+                        own_live: false,
+                        suspect: false,
+                        candidate: None,
+                        repairs: 0,
+                    })?,
+                )?;
+                return Ok(Some(opened));
+            }
+        }
+        rec.suspect = true;
+        rec.repairs = rec.repairs.saturating_add(1);
+        let exhausted = rec.repairs > MAX_KEY_REPAIRS;
+        self.storage.put(&k, &serde_json::to_vec(&rec)?)?;
+        if exhausted { Err(err) } else { Ok(None) }
+    }
+
+    /// The stored key opened a message: forget doubts about it and a candidate for it.
+    fn key_verified(&self, env: &Envelope) -> Result<(), E2eeError> {
+        if let Some((mut rec, is_sk)) = self.key_record(&env.channel_id, &env.group_id, env.epoch)?
+            && (rec.suspect || rec.repairs > 0 || rec.candidate.is_some())
+        {
+            rec.suspect = false;
+            rec.repairs = 0;
+            rec.candidate = None;
+            let k = hk_key(
+                &env.group_id,
+                env.epoch,
+                (!is_sk).then_some(env.channel_id.as_str()),
+            );
+            self.storage.put(&k, &serde_json::to_vec(&rec)?)?;
+        }
+        Ok(())
+    }
+
     /// `CK(channel, g, e)`, from a stored channel key or derived from a
     /// stored `SK` (§4.6.2). The flag says whether it is confirmed.
     fn channel_key_for(
@@ -1942,19 +2118,25 @@ impl<S: Storage> E2eeEngine<S> {
         gid: &B64,
         epoch: u64,
     ) -> Result<Option<(Key32, bool)>, E2eeError> {
-        if let Some(sk) = self.stored(gid, epoch, None)?
-            && let Some(k) = sk.entry.key32()
-        {
-            return Ok(Some((channel_key(&k, channel), true)));
-        }
-        Ok(self
-            .stored(gid, epoch, Some(channel))?
-            .and_then(|s| s.entry.key32().map(|k| (k, s.confirmed))))
+        Ok(match self.key_record(channel, gid, epoch)? {
+            Some((rec, true)) => rec
+                .entry
+                .key32()
+                .map(|k| (channel_key(&k, channel), true)),
+            Some((rec, false)) => rec.entry.key32().map(|k| (k, rec.confirmed)),
+            None => None,
+        })
     }
 
     /// The channel key of `(channel, group, epoch)`, if this device has it.
     #[must_use]
     pub fn history_key(&self, channel: &str, gid: &B64, epoch: u64) -> Option<[u8; 32]> {
+        // A key that failed a message counts as missing, so it is asked for again.
+        if let Ok(Some((rec, _))) = self.key_record(channel, gid, epoch)
+            && rec.suspect
+        {
+            return None;
+        }
         self.channel_key_for(channel, gid, epoch)
             .ok()
             .flatten()
@@ -2159,7 +2341,12 @@ impl<S: Storage> E2eeEngine<S> {
             });
         };
         let (plaintext, content) = match open_content(env, &ck) {
-            Ok(x) => x,
+            Ok(x) => {
+                if confirmed {
+                    self.key_verified(env)?;
+                }
+                x
+            }
             Err(e) if !confirmed => {
                 // A shared key that does not work: discard it and ask again
                 // (§4.6.4 step 6).
@@ -2168,7 +2355,10 @@ impl<S: Storage> E2eeEngine<S> {
                     .delete(&hk_key(&env.group_id, env.epoch, Some(&env.channel_id)))?;
                 return Ok(Decrypted::PendingKey);
             }
-            Err(e) => return Err(e),
+            Err(e) => match self.repair_key(env, e)? {
+                Some(x) => x,
+                None => return Ok(Decrypted::PendingKey),
+            },
         };
         content.payload.check_matches(env)?;
         let fid = env
@@ -2482,7 +2672,7 @@ impl<S: Storage> E2eeEngine<S> {
                     continue;
                 }
                 e.source = KeySource::Vault;
-                self.store_key(e, true, None)?;
+                self.store_key(e, true, None, false)?;
                 n += 1;
             }
         }

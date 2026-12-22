@@ -570,6 +570,28 @@ impl<S: ClientStorage> Inner<S> {
             .filter(|g| g["member"].as_bool() == Some(true))
             .filter_map(|g| b64_of(&g["group"]["group_id"]).ok())
             .collect();
+        // A join that was posted but never answered (a crash, a lost answer) has no key and
+        // an unknown fate: drop it and rejoin, which also replaces a leaf that was accepted.
+        let unanswered = self
+            .engine
+            .lock()
+            .await
+            .unconfirmed_external_joins()
+            .unwrap_or_default();
+        for gid in unanswered {
+            tracing::warn!(group = %gid, "an external join was never answered; rejoining");
+            let dropped = {
+                let mut engine = self.engine.lock().await;
+                let r = engine.external_join_rejected(&gid);
+                Self::save(&engine);
+                r
+            };
+            if let Err(err) = dropped {
+                tracing::warn!(%err, "dropping the unanswered join failed");
+            } else if let Err(err) = self.external_join(&gid, CommitKind::Resync).await {
+                tracing::warn!(%err, "rejoining failed");
+            }
+        }
         if let Err(err) = self.sync_mls(&groups).await {
             tracing::warn!(%err, "resynchronising the encryption state failed");
         }
@@ -981,6 +1003,9 @@ impl<S: ClientStorage> Inner<S> {
         Self::save(&engine);
         match self.post_commit(&req, &[&self.me], &[]).await {
             Ok(()) => {
+                // Only now is the epoch secret stored: a rejected join leaves no key behind.
+                engine.external_join_accepted(gid)?;
+                Self::save(&engine);
                 drop(engine);
                 self.keys_updated().await;
                 Ok(())

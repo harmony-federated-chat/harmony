@@ -14,7 +14,7 @@ use harmony_e2ee::content::{Emoji, EnvelopeKind, verify_evidence};
 use harmony_e2ee::wire::{CommitKind, GroupKind};
 use harmony_e2ee::{
     AppMessageOutcome, B64, CommitOutcome, Decrypted, E2eeEngine, EnvelopeDraft, MemoryStore,
-    Verification,
+    Storage, Verification,
 };
 
 const COMMUNITY: &str = "01JE7R2V000000000000000000";
@@ -859,4 +859,124 @@ fn c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal() {
     assert_eq!(after.epoch, 3);
     assert_ne!(after.secret, ma.secret);
     assert!(w.engine(&c1).media_secret(&gid, VOICE).is_err());
+}
+
+/// E5: an external join that the host does not accept must leave no key behind.
+#[test]
+fn a_lost_external_join_leaves_no_wrong_key() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let b = w.add_device("bob@b.example", "b1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+    w.pump();
+    // The new device builds its external join, but a reconcile adds it by Welcome first.
+    let a3 = w.add_device("alice@a.example", "a3");
+    let hg = w.host.group(&gid);
+    let info = harmony_e2ee::wire::GroupInfoResponse {
+        epoch: hg.group.epoch,
+        group_info: hg.group_info.clone(),
+    };
+    let group = hg.group.clone();
+    let resolver = w.resolver.clone();
+    w.engine(&a3)
+        .external_join(HOST, &group, &info, CommitKind::ExternalJoin, &resolver)
+        .unwrap();
+    w.reconcile(&gid, &a, std::slice::from_ref(&a3), &[], false);
+    w.engine(&a3).external_join_rejected(&gid).unwrap();
+    w.pump();
+    w.send(&b, GENERAL, "to alice");
+    w.send(&a3, GENERAL, "from a3");
+    assert_eq!(
+        ready_texts(&w.texts(&a3, GENERAL)),
+        ["to alice", "from a3"]
+    );
+    assert_eq!(
+        ready_texts(&w.texts(&b, GENERAL)),
+        ["to alice", "from a3"]
+    );
+}
+
+/// E5: a join whose answer never came (a crash) is found again and redone.
+#[test]
+fn an_unanswered_external_join_stores_no_key_and_is_listed() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    let a3 = w.add_device("alice@a.example", "a3");
+    let hg = w.host.group(&gid);
+    let info = harmony_e2ee::wire::GroupInfoResponse {
+        epoch: hg.group.epoch,
+        group_info: hg.group_info.clone(),
+    };
+    let group = hg.group.clone();
+    let resolver = w.resolver.clone();
+    let req = w
+        .engine(&a3)
+        .external_join(HOST, &group, &info, CommitKind::ExternalJoin, &resolver)
+        .unwrap();
+    let epoch = req.epoch + 1;
+    assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_none());
+    assert_eq!(w.engine(&a3).unconfirmed_external_joins().unwrap(), [gid.clone()]);
+    w.engine(&a3).external_join_accepted(&gid).unwrap();
+    assert!(w.engine(&a3).unconfirmed_external_joins().unwrap().is_empty());
+    w.bind_channel(GENERAL, &gid);
+    assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_some());
+}
+
+/// E5 repair: an old store with a wrong confirmed key asks again and replaces it only when a
+/// message verifies with the new key; a hostile message does not throw a good key away.
+#[test]
+fn a_wrong_stored_key_is_repaired_and_a_good_one_survives() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let b = w.add_device("bob@b.example", "b1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+    w.pump();
+    let epoch = w.host.group(&gid).group.epoch;
+    let sent = w.send(&a, GENERAL, "hello");
+    let path = format!("hk/{gid}/{epoch:020}/~");
+    let raw = w.engine(&b).storage().get(&path).unwrap().unwrap();
+    // A record as an old version wrote it: no fields of the new versions.
+    let mut rec: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    for f in ["own_live", "suspect", "candidate", "repairs"] {
+        rec.as_object_mut().unwrap().remove(f);
+    }
+    let good = rec.clone();
+    let put = |w: &mut World, v: &serde_json::Value| {
+        w.engine(&b)
+            .storage()
+            .put(&path, &serde_json::to_vec(v).unwrap())
+            .unwrap();
+    };
+    // A hostile message with a good old key: nothing is lost.
+    put(&mut w, &good);
+    let mut hostile = sent.clone();
+    let mut bytes = hostile.ciphertext.as_slice().to_vec();
+    bytes[0] ^= 1;
+    hostile.ciphertext = B64(bytes);
+    let resolver = w.resolver.clone();
+    assert!(matches!(
+        w.engine(&b).decrypt(&hostile, &resolver),
+        Decrypted::PendingKey
+    ));
+    assert!(matches!(
+        w.engine(&b).decrypt(&sent, &resolver),
+        Decrypted::Ready(_)
+    ));
+    // A wrong key: PendingKey, treated as missing, and a history share repairs it.
+    let mut wrong = good.clone();
+    wrong["entry"]["key"] = serde_json::to_value(B64(vec![7u8; 32])).unwrap();
+    put(&mut w, &wrong);
+    assert!(matches!(
+        w.engine(&b).decrypt(&sent, &resolver),
+        Decrypted::PendingKey
+    ));
+    assert!(w.engine(&b).history_key(GENERAL, &gid, epoch).is_none());
+    w.request_history(&b, GENERAL);
+    assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["hello"]);
 }
