@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: a kicked, banned or departed member whose device is still in an encryption group can no longer commit to it or send application messages (which kept the removal and the new keys from ever happening), and is served nothing of the group apart from the commit that removes it.
 - Server: a kick or ban voids the pending reconcile leases of the community's groups, so the MLS removal is leased at once instead of after the old lease runs out.
 - Server: two last administrators deleting their accounts (or dropping the role) at the same moment can no longer both pass the check and leave the server without one.
 - Server: a removed member's unapproved device from before device approval no longer keeps its place in the encryption groups; it did, while approval was enforced, until the device was retired.

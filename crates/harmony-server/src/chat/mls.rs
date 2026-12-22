@@ -89,14 +89,17 @@ async fn standing(
     group: &GroupRow,
 ) -> ChatResult<(bool, bool)> {
     let me: Device = (caller.fid.clone(), caller.session.clone());
-    // A leaf that a block has not removed yet is served nothing.
-    if !access::admission(state, group.community_id.as_deref()).await?(&caller.fid) {
+    // A leaf that a kick or a block has not removed yet is served nothing.
+    if !scope::served_actors(state, group).await?.contains(&caller.fid) {
         return Ok((false, false));
     }
     if scope::roster(state, &group.group_id).await?.contains(&me) {
         return Ok((true, true));
     }
-    let entitled = scope::desired_devices(state, group).await?.contains(&me);
+    let entitled = !group.archived
+        && scope::devices_of(state, std::slice::from_ref(&caller.fid))
+            .await?
+            .contains(&me);
     Ok((entitled, false))
 }
 
@@ -783,7 +786,12 @@ async fn post_commit(
         "group_id": gid, "epoch": new_epoch, "commit": body.commit,
         "sender": { "fid": caller.fid, "session_id": caller.session }, "kind": body.kind,
     });
-    for (fid, session) in before.union(&after).filter(|d| admitted(&d.0)) {
+    // A removed leaf that is not served any more still learns of the commit that removes it.
+    let served = scope::served_actors(&state, &group).await?;
+    for (fid, session) in before
+        .union(&after)
+        .filter(|d| admitted(&d.0) && (served.contains(&d.0) || !after.contains(*d)))
+    {
         state
             .publish_session(fid, session, "mls.commit", event.clone())
             .await;
@@ -1008,8 +1016,8 @@ async fn post_app_message(
         );
     }
     let mut roster = scope::roster(&state, &gid).await?;
-    let admitted = access::admission(&state, group.community_id.as_deref()).await?;
-    roster.retain(|d| admitted(&d.0));
+    let served = scope::served_actors(&state, &group).await?;
+    roster.retain(|d| served.contains(&d.0));
     if body
         .recipients
         .iter()
@@ -1227,13 +1235,14 @@ pub(crate) async fn dispatch_history(
         })
         .collect();
     candidates.sort();
-    let channel = access::channel(state.pool(), channel_id).await?;
-    let community = channel.and_then(|c| c.community_id);
-    let admitted = access::admission(state, community.as_deref()).await?;
-    if !admitted(&requester.0) {
+    let Some(group) = scope::group(state, group_id).await? else {
+        return Ok(0);
+    };
+    let served = scope::served_actors(state, &group).await?;
+    if !served.contains(&requester.0) {
         return Ok(0);
     }
-    candidates.retain(|c| admitted(&c.2.0));
+    candidates.retain(|c| served.contains(&c.2.0));
     let data = json!({
         "request_id": request_id, "requester": device_json(requester), "channel_id": channel_id,
         "group_id": group_id, "entries": entries,
@@ -1359,10 +1368,11 @@ pub(crate) async fn forward_waiting(state: &ChatState, fid: &str, session: &str)
             .iter()
             .map(|(g, e)| json!({ "group_id": g, "epoch": e }))
             .collect();
-        let channel = access::channel(state.pool(), &channel_id).await?;
-        let community = channel.and_then(|c| c.community_id);
-        let admitted = access::admission(state, community.as_deref()).await?;
-        if !admitted(fid) || !admitted(&rfid) {
+        let Some(row) = scope::group(state, &group).await? else {
+            continue;
+        };
+        let served = scope::served_actors(state, &row).await?;
+        if !served.contains(fid) || !served.contains(&rfid) {
             continue;
         }
         let data = json!({

@@ -88,6 +88,95 @@ async fn a_kicked_members_device_from_before_approvals_leaves_the_groups() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
+async fn a_removed_members_device_can_neither_commit_nor_send() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    for u in [&bob, &carol] {
+        w.join(&alice, id, u).await;
+        w.join_roster(&gid, u, 0).await;
+    }
+    for u in [&alice, &carol] {
+        w.handle.subscribe(&u.fid, &u.session).await.unwrap();
+    }
+    w.events.clear();
+    w.delete(&alice, &format!("/communities/{id}/members/{}", bob.fid))
+        .await;
+    let lease = reconcile_lease(&w, &alice).expect("a removal lease");
+
+    let commits = format!("/mls/groups/{gid}/commits");
+    let update = |epoch: i64| {
+        json!({ "epoch": epoch, "kind": "update",
+            "commit": b64u(b"c"), "group_info": b64u(b"gi") })
+    };
+    let (status, body) = w.post(&bob, &commits, update(0)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "NOT_ENTITLED");
+    let (epoch, used): (i64, bool) = sqlx::query_as(
+        "SELECT g.epoch, l.used FROM chat_groups g JOIN chat_leases l ON l.group_id = g.group_id \
+         WHERE l.id = $1",
+    )
+    .bind(lease["lease_id"].as_str())
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!((epoch, used), (0, false));
+
+    let app = |to: &User| {
+        json!({ "epoch": 0, "message": b64u(b"m"),
+            "recipients": [{ "fid": to.fid, "session_id": to.session }] })
+    };
+    let messages = format!("/mls/groups/{gid}/messages");
+    let (status, body) = w.post(&bob, &messages, app(&alice)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // Nothing is sent to it either.
+    let (status, body) = w.post(&alice, &messages, app(&bob)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // It is served no group data, with an answer a client does not repeat.
+    for path in ["", "/group-info", "/commits"] {
+        let (status, body) = w.get(&bob, &format!("/mls/groups/{gid}{path}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path} {body}");
+    }
+    let (_, listed) = w.get(&bob, "/mls/groups").await;
+    assert_eq!(listed["items"], json!([]), "{listed}");
+    w.events.clear();
+    let (status, body) = w.post(&carol, &commits, update(0)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.events.for_actor(&bob.fid, "mls.commit").len(), 0);
+    assert_eq!(w.events.for_actor(&alice.fid, "mls.commit").len(), 1);
+
+    // The commit that removes it is sent to it: that is how its device learns of it.
+    let (holder, lease) = [&alice, &carol]
+        .into_iter()
+        .find_map(|u| reconcile_lease(&w, u).map(|l| (u, l)))
+        .expect("another removal lease");
+    w.events.clear();
+    let (status, body) = w
+        .post(
+            holder,
+            &commits,
+            json!({ "epoch": 1, "kind": "reconcile", "lease_id": lease["lease_id"],
+                "commit": b64u(b"c2"), "group_info": b64u(b"gi2"),
+                "removed": [{ "fid": bob.fid, "session_id": bob.session }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.events.for_actor(&bob.fid, "mls.commit").len(), 1);
+
+    // Somebody who leaves gets the same clean answers.
+    w.delete(&carol, &format!("/communities/{id}/members/@me"))
+        .await;
+    let (status, body) = w.get(&carol, &format!("/mls/groups/{gid}/commits")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = w.post(&carol, &commits, update(2)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn blocked_members_get_no_more_events_and_leave_the_groups() {
     let w = world!();
     let (alice, bob, mallory) = (w.user(), w.user(), w.user_on("evil.test"));

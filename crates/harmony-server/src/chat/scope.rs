@@ -289,6 +289,20 @@ async fn entitled_actors(state: &ChatState, group: &GroupRow) -> ChatResult<Vec<
     })
 }
 
+/// The actors whose devices the host still serves for a group. A removed one keeps its leaf until
+/// somebody commits the removal, but gets nothing and may change nothing until then. An archived
+/// group has no entitled actors, so there it is whoever is still in the community.
+pub(crate) async fn served_actors(
+    state: &ChatState,
+    group: &GroupRow,
+) -> ChatResult<BTreeSet<String>> {
+    let fids = match &group.community_id {
+        Some(community) if group.archived => access::member_fids(state, community).await?,
+        _ => entitled_actors(state, group).await?,
+    };
+    Ok(fids.into_iter().collect())
+}
+
 /// The active devices of some actors that may receive key material: approved ones (spec
 /// §4.2.7), or all when approval is not enforced.
 pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
