@@ -295,15 +295,11 @@ api "$admin_hsat" PATCH "/admin/users/$created_id" '{"display_name":"Admin Smoke
 [ "$(pid_api "users/$created_id" | json "d['displayName']")" = "Admin Smoke 2" ]
 echo "ok: the administrator edited the user at Pocket ID"
 
-link=$(api "$admin_hsat" POST "/admin/users/$created_id/login-link" '{"minutes":5}')
-case "$(echo "$link" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/lc/"*) ;; *) echo "odd login link: $link" >&2; exit 1 ;; esac
-link_token=$(echo "$link" | json "d['token']")
-[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$link_token")" = 200 ]
-[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$POCKET_ID_PORT/api/one-time-access-token/$link_token")" != 200 ]
-echo "ok: the one-time login link of a user works once"
-own=$(api "$user_hsat" POST /me/login-link '{}')
-case "$(echo "$own" | json "d['url']")" in "http://localhost:$POCKET_ID_PORT/lc/"*) ;; *) echo "odd own link: $own" >&2; exit 1 ;; esac
-echo "ok: a user makes a one-time link for a new device"
+# A login link lets whoever holds it sign in, so making one is sensitive too (tests/admin.rs
+# covers the confirmed path, which a script cannot take).
+[ "$(api_code "$admin_hsat" POST "/admin/users/$created_id/login-link" '{"minutes":5}')" = 401 ]
+[ "$(api_code "$user_hsat" POST /me/login-link '{}')" = 401 ]
+echo "ok: making a login link asks for the step-up confirmation first"
 
 signup=$(api "$admin_hsat" POST /admin/signup-links '{"hours":1,"uses":1}')
 signup_id=$(echo "$signup" | json "d['id']")
