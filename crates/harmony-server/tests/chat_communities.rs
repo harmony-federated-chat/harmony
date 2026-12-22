@@ -11,7 +11,7 @@
 mod chat_support;
 
 use axum::http::StatusCode;
-use chat_support::{World, code};
+use chat_support::{User, World, code};
 use harmony_server::chat::perms;
 use serde_json::json;
 
@@ -1073,4 +1073,129 @@ async fn everyone_may_create_communities_by_default() {
     let ready = &w.events.for_actor(&alice.fid, "ready")[0].data;
     assert_eq!(ready["server"]["community_creation"]["foreign"], "nobody");
     assert_eq!(ready["server"]["can_create_community"], true);
+}
+
+/// A community with a category and one channel in it.
+async fn staff(w: &World) -> (User, String, String, String) {
+    let alice = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/communities/{id}/channels");
+    let (_, cat) = w
+        .post(
+            &alice,
+            &path,
+            json!({ "type": "category", "name": "Staff" }),
+        )
+        .await;
+    let cat = cat["id"].as_str().unwrap().to_owned();
+    let (status, child) = w
+        .post(
+            &alice,
+            &path,
+            json!({ "type": "text", "name": "plans", "parent_id": cat }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let child = child["id"].as_str().unwrap().to_owned();
+    (alice, id, cat, child)
+}
+
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// R10: a reordering writes only what it names, so a move made meanwhile stands.
+#[tokio::test]
+async fn reordering_channels_does_not_undo_a_move() {
+    let w = world!();
+    let (alice, id, cat, child) = staff(&w).await;
+    // A move out of the category that is not committed yet.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE chat_channels SET parent_id = NULL WHERE id = $1")
+        .bind(&child)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("/communities/{id}/channels/positions");
+    let (res, ()) = tokio::join!(
+        w.put(&alice, &path, json!([{ "id": child, "position": 7 }])),
+        async {
+            tokio::time::sleep(PAUSE).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(res.0, StatusCode::OK, "{}", res.1);
+    let parent: Option<String> =
+        sqlx::query_scalar("SELECT parent_id FROM chat_channels WHERE id = $1")
+            .bind(&child)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(parent, None, "moved out of {cat}, and it stays out");
+}
+
+/// R11: deleting a category that is being made private keeps its channels private.
+#[tokio::test]
+async fn deleting_a_category_waits_for_its_new_overwrites() {
+    let w = world!();
+    let (alice, id, cat, child) = staff(&w).await;
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE chat_channels SET overwrites = $2::jsonb WHERE id = $1")
+        .bind(&cat)
+        .bind(json!([{ "type": "role", "id": id, "allow": "0", "deny": "1" }]).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("/channels/{cat}");
+    let (res, ()) = tokio::join!(w.delete(&alice, &path), async {
+        tokio::time::sleep(PAUSE).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(res.0, StatusCode::NO_CONTENT, "{}", res.1);
+    let own: String =
+        sqlx::query_scalar("SELECT overwrites::text FROM chat_channels WHERE id = $1")
+            .bind(&child)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(own.contains("deny"), "{own}");
+}
+
+/// R11: a channel cannot slip into a category while it is deleted.
+#[tokio::test]
+async fn no_channel_is_left_in_a_deleted_category() {
+    let w = world!();
+    let (alice, id, cat, child) = staff(&w).await;
+    // Holds the deletion up after it began.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_channels WHERE id = $1 FOR UPDATE")
+        .bind(&child)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let cat_path = format!("/channels/{cat}");
+    let path = format!("/communities/{id}/channels");
+    let (deleted, created, ()) = tokio::join!(
+        w.delete(&alice, &cat_path),
+        async {
+            tokio::time::sleep(PAUSE).await;
+            let body = json!({ "type": "text", "name": "late", "parent_id": cat });
+            w.post(&alice, &path, body).await
+        },
+        async {
+            tokio::time::sleep(PAUSE * 3).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(deleted.0, StatusCode::NO_CONTENT, "{}", deleted.1);
+    assert_eq!(
+        (created.0, code(&created.1)),
+        (StatusCode::BAD_REQUEST, "VALIDATION_FAILED")
+    );
+    let orphans: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_channels WHERE parent_id = $1")
+            .bind(&cat)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(orphans, 0);
 }

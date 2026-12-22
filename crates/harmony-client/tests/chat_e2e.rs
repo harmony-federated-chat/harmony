@@ -4851,10 +4851,7 @@ async fn a_failing_edit_holds_up_no_other_message() {
     let update = |e: &Event| match e {
         Event::MessageUpdated {
             message_id, edit, ..
-        } => Some((
-            message_id.clone(),
-            edit.as_ref().map(|b| b.text.clone()),
-        )),
+        } => Some((message_id.clone(), edit.as_ref().map(|b| b.text.clone()))),
         _ => None,
     };
     let first = bob.expect(update).await;
@@ -4926,7 +4923,10 @@ async fn a_deleted_message_that_waited_does_not_come_back() {
         }
     }
     assert!(decrypted.contains(&kept.id), "{decrypted:?}");
-    assert!(!decrypted.contains(&gone.id), "the deleted message came back");
+    assert!(
+        !decrypted.contains(&gone.id),
+        "the deleted message came back"
+    );
     alice.c().close();
     carol.c().close();
     bob.stop();

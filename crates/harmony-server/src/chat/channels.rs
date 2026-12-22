@@ -53,22 +53,26 @@ struct CreateBody {
     slowmode_seconds: Option<i64>,
 }
 
+/// Checks that `parent` is a category of the community, and locks it until the transaction
+/// ends, so that it cannot be deleted while a channel is put into it.
 async fn check_parent(
-    state: &ChatState,
+    tx: &mut sqlx::PgConnection,
     community_id: &str,
-    parent: Option<&str>,
+    parent: &str,
 ) -> ChatResult<()> {
-    if let Some(parent) = parent {
-        let channel = access::channel(state.pool(), parent).await?;
-        let ok = channel.is_some_and(|c| {
-            c.kind == "category" && c.community_id.as_deref() == Some(community_id)
-        });
-        if !ok {
-            return Err(ChatError::validation(
-                "parent_id",
-                "must be a category of this community",
-            ));
-        }
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM chat_channels \
+         WHERE id = $1 AND community_id = $2 AND type = 'category' FOR SHARE",
+    )
+    .bind(parent)
+    .bind(community_id)
+    .fetch_optional(tx)
+    .await?;
+    if found.is_none() {
+        return Err(ChatError::validation(
+            "parent_id",
+            "must be a category of this community",
+        ));
     }
     Ok(())
 }
@@ -109,7 +113,6 @@ async fn create(
             "categories cannot be nested",
         ));
     }
-    check_parent(&state, &id, body.parent_id.as_deref()).await?;
     let overwrites = match &body.overwrites {
         Some(raw) if !raw.is_empty() => {
             access.require(perms::MANAGE_ROLES)?;
@@ -140,6 +143,10 @@ async fn create(
     };
     let before = util::visibility(&state, &id).await?;
     let cid = ulid();
+    let mut tx = state.pool().begin().await?;
+    if let Some(parent) = &body.parent_id {
+        check_parent(&mut tx, &id, parent).await?;
+    }
     sqlx::query(
         "INSERT INTO chat_channels (id, community_id, type, name, topic, parent_id, position, overwrites, \
          inherit_overwrites, created_at, slowmode_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -155,8 +162,9 @@ async fn create(
     .bind(body.inherit_overwrites.unwrap_or(true))
     .bind(now_ms())
     .bind(slowmode)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let channel = access::channel(state.pool(), &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
@@ -221,14 +229,11 @@ async fn update(
         Some(topic) => Some(util::optional_text("topic", topic.as_deref(), 1024)?),
         None => None,
     };
-    if let Some(parent) = &body.parent_id {
-        if is_category && parent.is_some() {
-            return Err(ChatError::validation(
-                "parent_id",
-                "categories cannot be nested",
-            ));
-        }
-        check_parent(&state, &community_id, parent.as_deref()).await?;
+    if is_category && matches!(body.parent_id, Some(Some(_))) {
+        return Err(ChatError::validation(
+            "parent_id",
+            "categories cannot be nested",
+        ));
     }
     let overwrites = match &body.overwrites {
         Some(raw) => {
@@ -248,9 +253,17 @@ async fn update(
     // The row is read again under a lock and only the fields of the body change, so two edits
     // of different fields both hold, and the permission check sees the current row.
     let mut tx = state.pool().begin().await?;
+    // Rows are locked in the order of their IDs (as in `delete` and `reposition`).
+    let parent = body.parent_id.as_ref().and_then(Option::as_deref);
+    if let Some(parent) = parent.filter(|p| *p < cid.as_str()) {
+        check_parent(&mut tx, &community_id, parent).await?;
+    }
     let old = access::channel_for_update(&mut tx, &cid)
         .await?
         .ok_or_else(ChatError::not_found)?;
+    if let Some(parent) = parent.filter(|p| *p >= cid.as_str()) {
+        check_parent(&mut tx, &community_id, parent).await?;
+    }
     let mut channel = old.clone();
     if let Some(name) = name {
         channel.name = Some(name);
@@ -368,14 +381,22 @@ async fn delete(
     let before = util::visibility(&state, &community_id).await?;
     let (kind, name) = (access.channel.kind.clone(), access.channel.name.clone());
     super::attachments::remove_files_where(&state, "channel_id = $1", &cid).await?;
-    let children: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM chat_channels WHERE parent_id = $1")
-            .bind(&cid)
-            .fetch_all(state.pool())
-            .await?;
     // One transaction: children that inherit take the category's overwrites with them, so
     // a private category does not make its channels public (spec §5.5).
     let mut tx = state.pool().begin().await?;
+    // The category first (or with) its channels, in the order of their IDs: what changes it
+    // or puts a channel into it waits, and what was on its way is seen below.
+    sqlx::query(
+        "SELECT id FROM chat_channels WHERE id = $1 OR parent_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(&cid)
+    .execute(&mut *tx)
+    .await?;
+    let children: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM chat_channels WHERE parent_id = $1")
+            .bind(&cid)
+            .fetch_all(&mut *tx)
+            .await?;
     sqlx::query(
         "UPDATE chat_channels c SET overwrites = p.overwrites, inherit_overwrites = false \
          FROM chat_channels p WHERE c.parent_id = $1 AND p.id = $1 AND c.inherit_overwrites",
@@ -428,10 +449,21 @@ async fn reposition(
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_CHANNELS)?;
-    let channels = access::channels(state.pool(), &id).await?;
     let before = util::visibility(&state, &id).await?;
     let mut touched = BTreeSet::new();
     let mut tx = state.pool().begin().await?;
+    // The channels and the new categories are locked in the order of their IDs.
+    let mut ids: BTreeSet<&str> = body.iter().map(|p| p.id.as_str()).collect();
+    ids.extend(body.iter().filter_map(|p| p.parent_id.as_ref()?.as_deref()));
+    let mut channels: Vec<ChannelRow> = Vec::new();
+    for cid in ids {
+        let row = if body.iter().any(|p| p.id == cid) {
+            access::channel_for_update(&mut tx, cid).await?
+        } else {
+            access::channel_for_share(&mut tx, cid).await?
+        };
+        channels.extend(row.filter(|c| c.community_id.as_deref() == Some(id.as_str())));
+    }
     for p in &body {
         let channel: &ChannelRow = channels
             .iter()
@@ -440,7 +472,6 @@ async fn reposition(
         if p.position < 0 {
             return Err(ChatError::validation("position", "must not be negative"));
         }
-        let mut parent = channel.parent_id.clone();
         if let Some(new_parent) = &p.parent_id {
             if channel.kind == "category" && new_parent.is_some() {
                 return Err(ChatError::validation(
@@ -456,14 +487,18 @@ async fn reposition(
                     "must be a category of this community",
                 ));
             }
-            parent.clone_from(new_parent);
         }
-        sqlx::query("UPDATE chat_channels SET position = $2, parent_id = $3 WHERE id = $1")
-            .bind(&p.id)
-            .bind(p.position)
-            .bind(&parent)
-            .execute(&mut *tx)
-            .await?;
+        // Only what the item names is written: a move made meanwhile stands.
+        sqlx::query(
+            "UPDATE chat_channels SET position = $2, \
+             parent_id = CASE WHEN $3 THEN $4 ELSE parent_id END WHERE id = $1",
+        )
+        .bind(&p.id)
+        .bind(p.position)
+        .bind(p.parent_id.is_some())
+        .bind(p.parent_id.as_ref().and_then(Option::as_deref))
+        .execute(&mut *tx)
+        .await?;
         touched.insert(p.id.clone());
     }
     tx.commit().await?;

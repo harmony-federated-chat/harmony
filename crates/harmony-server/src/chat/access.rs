@@ -93,6 +93,20 @@ pub(crate) async fn channel_for_update(
     .await?)
 }
 
+/// Loads the channel row and keeps it from being changed or deleted until the transaction
+/// ends.
+pub(crate) async fn channel_for_share(
+    tx: &mut sqlx::PgConnection,
+    id: &str,
+) -> ChatResult<Option<ChannelRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1 FOR SHARE"
+    ))
+    .bind(id)
+    .fetch_optional(tx)
+    .await?)
+}
+
 pub(crate) async fn channels(pool: &PgPool, community_id: &str) -> ChatResult<Vec<ChannelRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY position, id"
