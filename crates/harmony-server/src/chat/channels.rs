@@ -55,6 +55,46 @@ struct CreateBody {
 
 /// Checks that `parent` is a category of the community, and locks it until the transaction
 /// ends, so that it cannot be deleted while a channel is put into it.
+/// Whether two overwrite lists let the same people do the same things.
+fn same_overwrites(a: &[Overwrite], b: &[Overwrite]) -> bool {
+    let set = |list: &[Overwrite]| {
+        list.iter()
+            .map(|o| (o.kind.clone(), o.id.clone(), o.allow_bits(), o.deny_bits()))
+            .filter(|(_, _, allow, deny)| allow | deny != 0)
+            .collect::<BTreeSet<_>>()
+    };
+    set(a) == set(b)
+}
+
+/// [`access::effective_overwrites`] on the connection that holds the locks.
+async fn effective_in(
+    tx: &mut sqlx::PgConnection,
+    channel: &ChannelRow,
+) -> ChatResult<Vec<Overwrite>> {
+    let parent = match &channel.parent_id {
+        Some(parent) if channel.inherit_overwrites => access::channel(&mut *tx, parent).await?,
+        _ => None,
+    };
+    Ok(access::inherited_overwrites(channel, parent.as_ref()))
+}
+
+/// The channels and categories the caller is shown: what moving things is limited to.
+async fn visible_ids(
+    state: &ChatState,
+    access: &access::CommunityAccess,
+) -> ChatResult<BTreeSet<String>> {
+    Ok(util::visible_channels(state, access)
+        .await?
+        .into_iter()
+        .map(|c| c.id)
+        .collect())
+}
+
+/// Answered for a category that does not exist and for one the caller cannot see alike.
+fn not_a_category() -> ChatError {
+    ChatError::validation("parent_id", "must be a category of this community")
+}
+
 async fn check_parent(
     tx: &mut sqlx::PgConnection,
     community_id: &str,
@@ -69,10 +109,7 @@ async fn check_parent(
     .fetch_optional(tx)
     .await?;
     if found.is_none() {
-        return Err(ChatError::validation(
-            "parent_id",
-            "must be a category of this community",
-        ));
+        return Err(not_a_category());
     }
     Ok(())
 }
@@ -249,6 +286,7 @@ async fn update(
         Some(seconds) => Some(moderation::check_slowmode(&access.channel.kind, seconds)?),
         None => None,
     };
+    let visible = visible_ids(&state, community).await?;
     let before = util::visibility(&state, &community_id).await?;
     // The row is read again under a lock and only the fields of the body change, so two edits
     // of different fields both hold, and the permission check sees the current row.
@@ -272,6 +310,9 @@ async fn update(
         channel.topic = topic;
     }
     if let Some(parent) = &body.parent_id {
+        if *parent != old.parent_id && parent.as_ref().is_some_and(|p| !visible.contains(p)) {
+            return Err(not_a_category());
+        }
         channel.parent_id.clone_from(parent);
     }
     if let Some(overwrites) = overwrites {
@@ -285,6 +326,15 @@ async fn update(
     }
     if let Some(seconds) = slowmode {
         channel.slowmode_seconds = seconds;
+    }
+    // A move can change who sees an inheriting channel as much as its overwrites can.
+    if channel.parent_id != old.parent_id
+        && !same_overwrites(
+            &effective_in(&mut tx, &old).await?,
+            &effective_in(&mut tx, &channel).await?,
+        )
+    {
+        access.require(perms::MANAGE_ROLES)?;
     }
     sqlx::query(
         "UPDATE chat_channels SET name = $2, topic = $3, parent_id = $4, overwrites = $5, \
@@ -441,6 +491,44 @@ struct PositionBody {
     parent_id: Option<Option<String>>,
 }
 
+/// What an item of a reorder needs in the channel itself: `MANAGE_CHANNELS` if it changes the
+/// place, and `MANAGE_ROLES` if the move changes who can see it.
+async fn check_move(
+    tx: &mut sqlx::PgConnection,
+    access: &access::CommunityAccess,
+    channel: &ChannelRow,
+    item: &PositionBody,
+) -> ChatResult<()> {
+    let parent = item.parent_id.as_ref().filter(|p| **p != channel.parent_id);
+    if item.position == channel.position && parent.is_none() {
+        return Ok(());
+    }
+    let old = effective_in(tx, channel).await?;
+    let perms = access::channel_permissions(&access.community, access.base, &access.member, &old);
+    // Only a category shown for the channels in it lacks `VIEW_CHANNEL` here; its place
+    // says nothing about who sees what.
+    if perms & perms::VIEW_CHANNEL == 0 {
+        return Ok(());
+    }
+    if perms & perms::MANAGE_CHANNELS == 0 {
+        return Err(ChatError::missing_permission(perms::name(
+            perms::MANAGE_CHANNELS,
+        )));
+    }
+    if let Some(parent) = parent {
+        let mut moved = channel.clone();
+        moved.parent_id.clone_from(parent);
+        if perms & perms::MANAGE_ROLES == 0
+            && !same_overwrites(&old, &effective_in(tx, &moved).await?)
+        {
+            return Err(ChatError::missing_permission(perms::name(
+                perms::MANAGE_ROLES,
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn reposition(
     State(state): State<ChatState>,
     caller: Caller,
@@ -449,6 +537,7 @@ async fn reposition(
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_CHANNELS)?;
+    let visible = visible_ids(&state, &access).await?;
     let before = util::visibility(&state, &id).await?;
     let mut touched = BTreeSet::new();
     let mut tx = state.pool().begin().await?;
@@ -467,7 +556,7 @@ async fn reposition(
     for p in &body {
         let channel: &ChannelRow = channels
             .iter()
-            .find(|c| c.id == p.id)
+            .find(|c| c.id == p.id && visible.contains(&c.id))
             .ok_or_else(|| ChatError::validation("id", "unknown channel"))?;
         if p.position < 0 {
             return Err(ChatError::validation("position", "must not be negative"));
@@ -482,12 +571,16 @@ async fn reposition(
             if let Some(np) = new_parent
                 && !channels.iter().any(|c| &c.id == np && c.kind == "category")
             {
-                return Err(ChatError::validation(
-                    "parent_id",
-                    "must be a category of this community",
-                ));
+                return Err(not_a_category());
+            }
+            if new_parent
+                .as_ref()
+                .is_some_and(|np| channel.parent_id.as_ref() != Some(np) && !visible.contains(np))
+            {
+                return Err(not_a_category());
             }
         }
+        check_move(&mut tx, &access, channel, p).await?;
         // Only what the item names is written: a move made meanwhile stands.
         sqlx::query(
             "UPDATE chat_channels SET position = $2, \

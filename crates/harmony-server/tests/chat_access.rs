@@ -10,8 +10,8 @@
 mod chat_support;
 
 use axum::http::StatusCode;
-use chat_support::{User, World};
-use harmony_server::chat::{Target, b64u};
+use chat_support::{User, World, code};
+use harmony_server::chat::{Target, b64u, perms};
 use serde_json::{Value, json};
 
 /// The newest `mls.reconcile` lease this device got.
@@ -244,5 +244,240 @@ async fn blocked_members_get_no_more_events_and_leave_the_groups() {
             .iter()
             .any(|d| d["fid"] == mallory.fid.as_str()),
         "{lease}"
+    );
+}
+
+/// A community with a helper who has only `MANAGE_CHANNELS`, a category the helper cannot see
+/// (`Board`, with `board-chat`), one it can see but not everyone (`Mods`, with `mod-chat`), and
+/// the public `general`.
+struct Office {
+    w: World,
+    owner: User,
+    helper: User,
+    helpers: String,
+    id: String,
+    general: String,
+    board: String,
+    board_chat: String,
+    mods: String,
+    mod_chat: String,
+}
+
+async fn office() -> Option<Office> {
+    let w = World::new().await?;
+    let (owner, helper) = (w.user(), w.user());
+    let view = w.community(&owner, "Office").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let general = World::general(&view);
+    w.join(&owner, &id, &helper).await;
+    // Out of the default category, so that its own overwrites apply.
+    let (status, body) = w
+        .patch(
+            &owner,
+            &format!("/channels/{general}"),
+            json!({ "parent_id": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let helpers = w.role(&owner, &id, "Helpers", perms::MANAGE_CHANNELS).await;
+    w.give_role(&owner, &id, &helper, &[&helpers]).await;
+    let hide =
+        json!({ "type": "role", "id": id, "allow": "0", "deny": perms::VIEW_CHANNEL.to_string() });
+    let show = json!({ "type": "role", "id": helpers, "allow": perms::VIEW_CHANNEL.to_string(), "deny": "0" });
+    let path = format!("/communities/{id}/channels");
+    let make = async |body: Value| {
+        let (status, channel) = w.post(&owner, &path, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{channel}");
+        channel["id"].as_str().unwrap().to_owned()
+    };
+    let board = make(json!({ "type": "category", "name": "Board", "overwrites": [hide] })).await;
+    let board_chat =
+        make(json!({ "type": "text", "name": "board-chat", "parent_id": board })).await;
+    let mods =
+        make(json!({ "type": "category", "name": "Mods", "overwrites": [hide, show] })).await;
+    let mod_chat = make(json!({ "type": "text", "name": "mod-chat", "parent_id": mods })).await;
+    Some(Office {
+        w,
+        owner,
+        helper,
+        helpers,
+        id,
+        general,
+        board,
+        board_chat,
+        mods,
+        mod_chat,
+    })
+}
+
+impl Office {
+    async fn positions(&self, u: &User, body: Value) -> (StatusCode, Value) {
+        self.w
+            .put(
+                u,
+                &format!("/communities/{}/channels/positions", self.id),
+                body,
+            )
+            .await
+    }
+
+    async fn patch(&self, channel: &str, body: Value) -> (StatusCode, Value) {
+        self.w
+            .patch(&self.helper, &format!("/channels/{channel}"), body)
+            .await
+    }
+
+    async fn parent(&self, channel: &str) -> Value {
+        let (_, view) = self
+            .w
+            .get(&self.owner, &format!("/communities/{}", self.id))
+            .await;
+        view["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == channel)
+            .unwrap()["parent_id"]
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_channel_is_unknown_to_a_reorder() {
+    let Some(o) = office().await else { return };
+    let unknown = o
+        .positions(
+            &o.helper,
+            json!([{ "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "position": 1, "parent_id": null }]),
+        )
+        .await;
+    assert_eq!(unknown.0, StatusCode::BAD_REQUEST, "{}", unknown.1);
+    for item in [
+        json!({ "id": o.board_chat, "position": 1, "parent_id": null }),
+        json!({ "id": o.board_chat, "position": 1 }),
+        json!({ "id": o.board, "position": 5 }),
+    ] {
+        let got = o.positions(&o.helper, json!([item])).await;
+        assert_eq!((got.0, code(&got.1)), (unknown.0, code(&unknown.1)));
+        assert_eq!(got.1["message"], unknown.1["message"]);
+        assert_eq!(got.1["details"], unknown.1["details"]);
+    }
+    assert_eq!(o.parent(&o.board_chat).await, o.board.as_str());
+}
+
+#[tokio::test]
+async fn a_hidden_category_is_no_target() {
+    let Some(o) = office().await else { return };
+    let nowhere = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for parent in [o.board.as_str(), nowhere] {
+        let patched = o.patch(&o.general, json!({ "parent_id": parent })).await;
+        let moved = o
+            .positions(
+                &o.helper,
+                json!([{ "id": o.general, "position": 1, "parent_id": parent }]),
+            )
+            .await;
+        for (status, body) in [patched, moved] {
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::BAD_REQUEST, "VALIDATION_FAILED"),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(o.parent(&o.general).await, Value::Null);
+}
+
+#[tokio::test]
+async fn moving_a_channel_to_other_viewers_needs_manage_roles() {
+    let Some(o) = office().await else { return };
+    // Out of a private category, and into one.
+    for (channel, parent) in [(&o.mod_chat, Value::Null), (&o.general, json!(o.mods))] {
+        let patched = o.patch(channel, json!({ "parent_id": parent })).await;
+        let moved = o
+            .positions(
+                &o.helper,
+                json!([{ "id": channel, "position": 1, "parent_id": parent }]),
+            )
+            .await;
+        for (status, body) in [patched, moved] {
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::FORBIDDEN, "MISSING_PERMISSION"),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(o.parent(&o.mod_chat).await, o.mods.as_str());
+    assert_eq!(o.parent(&o.general).await, Value::Null);
+    // With `MANAGE_ROLES` the move is allowed.
+    let (status, body) =
+        o.w.patch(
+            &o.owner,
+            &format!("/roles/{}", o.helpers),
+            json!({ "permissions": (perms::MANAGE_CHANNELS | perms::MANAGE_ROLES).to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = o.patch(&o.mod_chat, json!({ "parent_id": null })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_reorder_of_what_is_visible_needs_only_manage_channels() {
+    let Some(o) = office().await else { return };
+    // The whole visible list, as the clients send it; `Board` lies in between.
+    let (status, body) = o
+        .positions(
+            &o.helper,
+            json!([
+                { "id": o.mods, "position": 0, "parent_id": null },
+                { "id": o.mod_chat, "position": 1, "parent_id": o.mods },
+                { "id": o.general, "position": 2, "parent_id": null },
+            ]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A move that leaves the viewers as they are.
+    let (status, open) =
+        o.w.post(
+            &o.owner,
+            &format!("/communities/{}/channels", o.id),
+            json!({ "type": "category", "name": "Open" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{open}");
+    let (status, body) = o
+        .patch(&o.general, json!({ "parent_id": open["id"] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = o
+        .positions(
+            &o.helper,
+            json!([{ "id": o.general, "position": 3, "parent_id": null }]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_channel_that_denies_managing_is_not_reordered() {
+    let Some(o) = office().await else { return };
+    let (status, body) =
+        o.w.patch(
+            &o.owner,
+            &format!("/channels/{}", o.general),
+            json!({ "overwrites": [{ "type": "role", "id": o.helpers, "allow": "0",
+                "deny": perms::MANAGE_CHANNELS.to_string() }] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = o
+        .positions(&o.helper, json!([{ "id": o.general, "position": 7 }]))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "MISSING_PERMISSION"),
+        "{body}"
     );
 }

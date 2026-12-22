@@ -70,12 +70,15 @@ pub(crate) async fn member_count(pool: &PgPool, community_id: &str) -> ChatResul
     )
 }
 
-pub(crate) async fn channel(pool: &PgPool, id: &str) -> ChatResult<Option<ChannelRow>> {
+pub(crate) async fn channel<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: &str,
+) -> ChatResult<Option<ChannelRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1"
     ))
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?)
 }
 
@@ -165,21 +168,31 @@ pub(crate) async fn effective_overwrites(
     pool: &PgPool,
     channel: &ChannelRow,
 ) -> ChatResult<Vec<Overwrite>> {
-    if channel.inherit_overwrites
-        && let Some(parent) = &channel.parent_id
-    {
-        if let Some(parent) = self::channel(pool, parent).await? {
-            return Ok(parent.overwrites.0);
-        }
-        return Ok(vec![Overwrite {
+    let parent = match &channel.parent_id {
+        Some(parent) if channel.inherit_overwrites => self::channel(pool, parent).await?,
+        _ => None,
+    };
+    Ok(inherited_overwrites(channel, parent.as_ref()))
+}
+
+/// [`effective_overwrites`] with the row of the channel's category (`None`: it is not there).
+pub(crate) fn inherited_overwrites(
+    channel: &ChannelRow,
+    parent: Option<&ChannelRow>,
+) -> Vec<Overwrite> {
+    if !channel.inherit_overwrites || channel.parent_id.is_none() {
+        return channel.overwrites.0.clone();
+    }
+    match parent {
+        Some(parent) => parent.overwrites.0.clone(),
+        None => vec![Overwrite {
             kind: "role".to_owned(),
             // @everyone has the community's ID.
             id: channel.community_id.clone().unwrap_or_default(),
             allow: "0".to_owned(),
             deny: perms::VIEW_CHANNEL.to_string(),
-        }]);
+        }],
     }
-    Ok(channel.overwrites.0.clone())
 }
 
 /// A caller inside a community.
