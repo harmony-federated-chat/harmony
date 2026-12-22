@@ -139,7 +139,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<HashMap<String, String>>,
-    connecting: Mutex<()>,
+    /// One lock per domain: a server that hangs while being connected holds up no other.
+    connecting: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) inbox_lock: Mutex<()>,
     /// Requests already announced with [`Event::DmRequest`] (spec §3.3.1).
     pub(crate) requests_seen: StdMutex<std::collections::HashSet<String>>,
@@ -186,7 +187,7 @@ impl<S: ClientStorage> Registry<S> {
             space: super::spaces::SpaceState::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),
-            connecting: Mutex::new(()),
+            connecting: StdMutex::default(),
             inbox_lock: Mutex::new(()),
             requests_seen: StdMutex::default(),
             life: Arc::default(),
@@ -444,7 +445,14 @@ impl<S: ClientStorage> Registry<S> {
         if let Some(h) = self.connected(domain) {
             return Ok(h);
         }
-        let _one_at_a_time = self.connecting.lock().await;
+        let connecting = Arc::clone(
+            self.connecting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(domain.to_owned())
+                .or_default(),
+        );
+        let _one_at_a_time = connecting.lock().await;
         if let Some(h) = self.connected(domain) {
             return Ok(h);
         }

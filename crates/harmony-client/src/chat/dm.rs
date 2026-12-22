@@ -456,23 +456,24 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// If the home server's list cannot be read.
+    /// If the home server's list, or the account's space list, cannot be read.
     pub async fn list_dms(&self, with: Option<&str>) -> ChatResult<Vec<Channel>> {
         let mut all = self.registry.dms_on(&self.inner, with).await?;
-        let spaces = self.list_spaces().await.unwrap_or_default();
-        for space in spaces
+        let spaces = self.list_spaces().await?;
+        let other_hosts: std::collections::BTreeSet<&str> = spaces
             .iter()
             .filter(|s| s.kind == "dm" && s.host != self.registry.home_domain)
-        {
-            let opened = crate::rt::timeout(
-                std::time::Duration::from_secs(10),
-                self.registry.host(&space.host),
-            )
-            .await;
+            .map(|s| s.host.as_str())
+            .collect();
+        futures_util::future::join_all(other_hosts.into_iter().map(async |host| {
+            let opened =
+                crate::rt::timeout(std::time::Duration::from_secs(10), self.registry.host(host))
+                    .await;
             if !matches!(opened, Ok(Ok(_))) {
-                self.registry.host_silent(&space.host, &spaces);
+                self.registry.host_silent(host, &spaces);
             }
-        }
+        }))
+        .await;
         for host in self.registry.all().into_iter().filter(|h| !h.home) {
             if let Ok(dms) = self.registry.dms_on(&host, with).await {
                 all.extend(dms);

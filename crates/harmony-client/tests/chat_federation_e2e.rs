@@ -23,7 +23,7 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    MessageContent, NewInvite, StaticTokenSource, StatusUpdate, WebhookPost, post_webhook,
+    MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate, WebhookPost, post_webhook,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -1435,6 +1435,10 @@ async fn joining_and_starting_a_dm_as_a_persona_shows_no_root_profile_first() {
         .accept_invite_as(Some("a.test"), &invite.code, Some(&sign))
         .await
         .unwrap();
+    assert!(
+        space_keys(&bob_c).await.contains(&format!("a.test/{id}")),
+        "a community joined with a persona is found again after a restart"
+    );
     // The first time the owner sees Bob, he is the persona.
     let member = alice_c.get_member(&id, &bob_fid).await.unwrap();
     let shown = member.persona.expect("joined with the persona");
@@ -2306,6 +2310,227 @@ async fn a_space_that_could_not_be_written_is_written_later() {
     })
     .await
     .expect("the space is written");
+    let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// The events of `client` that arrive within `time`.
+async fn events_for(events: &mut ChatEvents, time: Duration) -> Vec<Event> {
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(time, async {
+        while let Some(event) = events.next_event().await {
+            seen.push(event);
+        }
+    })
+    .await;
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_the_space_list_does_not_name_fails_without_a_word() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_first, _first_ev),
+        directory,
+        urls,
+        nodes,
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    bob_first.close();
+    let way = Way::to(&urls["a.test"]).await;
+    let mut through = urls.clone();
+    through.insert("a.test".to_owned(), way.url.clone());
+    let (bob_c, mut bob_ev) = start("b.test", &bob, &through, &directory).await;
+    // Connected, but nothing of it is in the space list.
+    bob_c.get_profile(&alice_c.device().fid).await.unwrap();
+    way.set(false);
+    assert!(bob_c.list_communities().await.unwrap().is_empty());
+    let seen = events_for(&mut bob_ev, Duration::from_secs(4)).await;
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::HostUnavailable { .. } | Event::HostAvailable { .. }
+        )),
+        "{seen:?}"
+    );
+    assert!(bob_c.unavailable_hosts().is_empty());
+    let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_the_server_refuses_does_not_block_the_others() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        nodes,
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let join = async |name: &str| {
+        let view = alice_c.create_community(name).await.unwrap();
+        let invite = alice_c
+            .create_invite(&view.community.id, &NewInvite::default())
+            .await
+            .unwrap();
+        bob_c
+            .accept_invite_on("a.test", &invite.code)
+            .await
+            .unwrap();
+        format!("a.test/{}", view.community.id)
+    };
+    // The list is full (the server takes 1000).
+    let fillers: Vec<String> = (0..1000).map(|i| format!("01J{i:023}")).collect();
+    for (position, id) in (0..).zip(&fillers) {
+        bob_c
+            .put_space(&Space {
+                key: format!("b.test/{id}"),
+                host: "b.test".to_owned(),
+                kind: "community".to_owned(),
+                id: id.clone(),
+                position,
+                ..Space::default()
+            })
+            .await
+            .unwrap();
+    }
+    let refused = join("Refused").await;
+    for id in &fillers[..2] {
+        bob_c.delete_space(&format!("b.test/{id}")).await.unwrap();
+    }
+    let later = join("Later").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let keys = space_keys(&bob_c).await;
+    assert!(keys.contains(&later), "the later join is listed");
+    assert!(!keys.contains(&refused), "the refused entry was dropped");
+    let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_list_that_cannot_be_read_is_an_error_not_an_empty_list() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_first, _first_ev),
+        directory,
+        urls,
+        nodes,
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = alice_c.create_community("Theirs").await.unwrap();
+    let invite = alice_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob_first
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    bob_first.close();
+
+    // Bob's server, failing the space list while `broken`.
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let state = Arc::clone(&broken);
+    let app = nodes.1.router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let fail = state.load(std::sync::atomic::Ordering::SeqCst)
+                && request.uri().path().ends_with("/me/spaces");
+            async move {
+                if fail {
+                    axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    )
+                } else {
+                    next.run(request).await
+                }
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut through = urls.clone();
+    through.insert(
+        "b.test".to_owned(),
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (bob_c, _bob_ev) = start("b.test", &bob, &through, &directory).await;
+    assert!(bob_c.list_communities().await.is_err());
+    assert!(bob_c.list_dms(None).await.is_err());
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        bob_c.list_communities().await.unwrap()[0].id,
+        view.community.id
+    );
+    alice_c.close();
+    bob_c.close();
+}
+
+/// Takes connections and never answers.
+async fn silent_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await.unwrap());
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_that_hang_are_asked_at_the_same_time() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_first, _first_ev),
+        directory,
+        urls,
+        nodes,
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let mut through = urls.clone();
+    for (position, domain) in (0..).zip(["c.test", "d.test", "e.test"]) {
+        through.insert(domain.to_owned(), silent_server().await);
+        let id = format!("01J{position:023}");
+        bob_first
+            .put_space(&Space {
+                key: format!("{domain}/{id}"),
+                host: domain.to_owned(),
+                kind: "community".to_owned(),
+                id,
+                position,
+                ..Space::default()
+            })
+            .await
+            .unwrap();
+    }
+    bob_first.close();
+    let (bob_c, _bob_ev) = start("b.test", &bob, &through, &directory).await;
+    let asked = std::time::Instant::now();
+    bob_c.list_communities().await.unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(17),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(bob_c.unavailable_hosts().len(), 3);
     let _ = nodes;
     alice_c.close();
     bob_c.close();

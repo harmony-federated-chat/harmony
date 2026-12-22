@@ -110,6 +110,11 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember_view(&view);
+        if !host.home {
+            self.registry
+                .list_community(&host.host, &joined.community.id, true)
+                .await;
+        }
         Ok(joined)
     }
 

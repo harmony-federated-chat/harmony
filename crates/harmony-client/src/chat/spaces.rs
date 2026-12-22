@@ -50,6 +50,23 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether the server refused a request in a way that asking again does not change.
+fn refused_for_good(err: &ChatError) -> bool {
+    matches!(
+        err,
+        ChatError::Api {
+            status: 400..=499,
+            ..
+        }
+    ) && !matches!(
+        err,
+        ChatError::Api {
+            status: 401 | 408 | 409 | 429,
+            ..
+        }
+    )
+}
+
 /// The community IDs the space list names on `host`.
 fn named_on<'a>(spaces: &'a [Space], host: &'a str) -> impl Iterator<Item = &'a str> {
     spaces
@@ -85,22 +102,34 @@ impl<S: ClientStorage> Registry<S> {
         }
     }
 
-    /// Writes what is still to be written.
+    /// Writes what is still to be written, removals first (they make room). What the home
+    /// server refuses for good is dropped; anything else stays and does not hold up the rest,
+    /// unless the server does not answer at all.
     pub(crate) async fn write_spaces(self: &Arc<Self>) -> ChatResult<()> {
         let _one = self.space.writing.lock().await;
-        loop {
-            let next = lock(&self.space.unwritten)
-                .iter()
-                .next()
-                .map(|(k, v)| (k.clone(), v.clone()));
-            let Some((key, change)) = next else {
-                return Ok(());
-            };
+        let mut changes: Vec<(String, (String, String, bool))> = lock(&self.space.unwritten)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        changes.sort_by_key(|(_, (_, _, add))| *add);
+        let mut failed = None;
+        for (key, change) in changes {
             let (host, id, add) = &change;
-            if *add {
-                self.add_space(host, id).await?;
+            let written = if *add {
+                self.add_space(host, id).await
             } else {
-                self.remove_space(&key).await?;
+                self.remove_space(&key).await
+            };
+            match written {
+                Ok(()) => {}
+                Err(err) if refused_for_good(&err) => {
+                    tracing::warn!(%key, %err, "the space list does not take this change");
+                }
+                Err(err @ ChatError::Transport(_)) => return Err(err),
+                Err(err) => {
+                    failed = Some(err);
+                    continue;
+                }
             }
             let mut unwritten = lock(&self.space.unwritten);
             // Unless it was changed meanwhile.
@@ -108,6 +137,7 @@ impl<S: ClientStorage> Registry<S> {
                 unwritten.remove(&key);
             }
         }
+        failed.map_or(Ok(()), Err)
     }
 
     fn retry_spaces_later(self: &Arc<Self>) {
@@ -127,7 +157,8 @@ impl<S: ClientStorage> Registry<S> {
                 if matches!(
                     crate::rt::timeout(ANSWER, registry.write_spaces()).await,
                     Ok(Ok(()))
-                ) {
+                ) && lock(&registry.space.unwritten).is_empty()
+                {
                     registry.space.retrying.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -164,6 +195,15 @@ impl<S: ClientStorage> Registry<S> {
     /// Adds an entry at the end of the list. One that is there stays as it is, with its folder,
     /// place and pins; each entry is written by itself, so another device's are not lost.
     async fn add_space(self: &Arc<Self>, host: &str, id: &str) -> ChatResult<()> {
+        // The clients show what is not listed after what is. So the home server's communities
+        // that were never arranged are listed first, or the new one would move before them.
+        // Asked before the list is read, so that little time lies between reading and writing
+        // it, in which another device may arrange one of them.
+        let home: Paged<Community> = self
+            .home_inner()?
+            .api
+            .typed(Method::GET, "/communities", &[], None)
+            .await?;
         let spaces = self.spaces().await?;
         let key = format!("{host}/{id}");
         if spaces.iter().any(|s| s.key == key) {
@@ -183,17 +223,12 @@ impl<S: ClientStorage> Registry<S> {
             .map(|s| s.position + 1)
             .max()
             .unwrap_or(0);
-        // The clients show what is not listed after what is. So the home server's communities
-        // that were never arranged are listed first, or the new one would move before them.
-        let home: Paged<Community> = self
-            .home_inner()?
-            .api
-            .typed(Method::GET, "/communities", &[], None)
-            .await?;
         for c in home.items {
             if c.id != id && named_on(&spaces, &self.home_domain).all(|s| s != c.id) {
-                self.put(&entry(&self.home_domain, &c.id, position)).await?;
-                position += 1;
+                match self.put(&entry(&self.home_domain, &c.id, position)).await {
+                    Err(err) if !refused_for_good(&err) => return Err(err),
+                    _ => position += 1,
+                }
             }
         }
         self.put(&entry(host, id, position)).await
@@ -278,8 +313,13 @@ impl<S: ClientStorage> Registry<S> {
         }
     }
 
-    /// Notes that `domain` does not answer, says so, and starts trying it again.
+    /// Notes that `domain` does not answer, says so, and starts trying it again. A server the
+    /// space list does not name is left alone: the account expects nothing of it, and nothing
+    /// is said about it. One that was reported before stays reported until it answers.
     pub(crate) fn host_silent(self: &Arc<Self>, domain: &str, spaces: &[Space]) {
+        if spaces.iter().all(|s| s.host != domain) && !lock(&self.space.down).contains_key(domain) {
+            return;
+        }
         let ids: Vec<String> = named_on(spaces, domain).map(str::to_owned).collect();
         let before = lock(&self.space.down).insert(domain.to_owned(), ids.clone());
         if before.as_ref() != Some(&ids) {
@@ -301,13 +341,6 @@ impl<S: ClientStorage> Registry<S> {
                     return;
                 };
                 if !lock(&registry.space.down).contains_key(&domain) {
-                    return;
-                }
-                // Nothing of it is listed any more (left on another device): stop.
-                if let Ok(spaces) = registry.spaces().await
-                    && spaces.iter().all(|s| s.host != domain)
-                {
-                    registry.host_answers(&domain);
                     return;
                 }
                 if registry.communities_of(&domain).await.is_ok() {

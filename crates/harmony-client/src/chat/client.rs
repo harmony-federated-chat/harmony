@@ -597,7 +597,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// If the home server's list cannot be read.
+    /// If the home server's list, or the account's space list, cannot be read: without the
+    /// latter it is not known which servers to ask.
     pub async fn list_communities(&self) -> ChatResult<Vec<Community>> {
         let page: Paged<Community> = self
             .inner
@@ -609,7 +610,7 @@ impl<S: ClientStorage> ChatClient<S> {
         for c in &all {
             self.inner.route(&c.id);
         }
-        let spaces = self.list_spaces().await.unwrap_or_default();
+        let spaces = self.list_spaces().await?;
         let mut domains: std::collections::BTreeSet<String> = spaces
             .iter()
             .filter(|s| s.kind == "community" && s.host != self.registry.home_domain)
@@ -622,8 +623,14 @@ impl<S: ClientStorage> ChatClient<S> {
                 .filter(|h| !h.home)
                 .map(|h| h.host.clone()),
         );
-        for domain in domains {
-            let found = self.registry.listed_communities(&domain, &spaces).await;
+        // All at once: each server that hangs would add to the wait of the next.
+        let answers = futures_util::future::join_all(
+            domains
+                .iter()
+                .map(|domain| self.registry.listed_communities(domain, &spaces)),
+        )
+        .await;
+        for found in answers {
             for c in found.into_iter().flatten() {
                 if !all.iter().any(|known| known.id == c.id) {
                     all.push(c);
