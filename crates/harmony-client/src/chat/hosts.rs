@@ -18,7 +18,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatResult};
-use super::events::HostEvent;
+use super::events::ToApp;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner};
 use crate::federation::FederationClient;
@@ -266,7 +266,7 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
     pub(crate) me: DeviceRef,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
-    pub(super) events: mpsc::UnboundedSender<HostEvent>,
+    pub(super) events: mpsc::UnboundedSender<ToApp>,
     http: reqwest::Client,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
@@ -306,7 +306,7 @@ impl<S: ClientStorage> Registry<S> {
         engine: Arc<Mutex<E2eeEngine<S>>>,
         me: DeviceRef,
         resolver: Arc<dyn CertResolver + Send + Sync>,
-        events: mpsc::UnboundedSender<HostEvent>,
+        events: mpsc::UnboundedSender<ToApp>,
         http: reqwest::Client,
     ) -> Arc<Self> {
         Arc::new(Self {

@@ -46,6 +46,10 @@ pub(crate) struct VoiceSession {
     /// The media group and epoch of the keys the media has last been given.
     /// What the media got last; without an own leaf while the call is held.
     keys: StdMutex<Option<KeyUpdate>>,
+    /// The channel was private by what the application heard last.
+    private: AtomicBool,
+    /// The application is being told that it no longer is.
+    telling: AtomicBool,
     /// The call sends nothing until the media gets keys again.
     held: AtomicBool,
     /// The application knows why the call is held.
@@ -82,6 +86,8 @@ impl VoiceSession {
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
             keys: StdMutex::default(),
+            private: AtomicBool::new(false),
+            telling: AtomicBool::new(false),
             held: AtomicBool::new(false),
             told_held: AtomicBool::new(false),
             retry_after: RETRY_AFTER,
@@ -139,6 +145,27 @@ impl VoiceSession {
             self.media.set_media_keys(update);
         }
         tell && !self.told_held.swap(true, Ordering::SeqCst)
+    }
+
+    /// Takes over whether the channel is private. `true`: it was, and the application has not
+    /// heard yet that it is open to more people now ([`Self::app_knows`]).
+    pub(crate) fn opened(&self, private: bool) -> bool {
+        if private {
+            self.private.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.private.load(Ordering::SeqCst)
+    }
+
+    /// Whether the caller is to tell the application: nobody else is at it.
+    pub(crate) fn start_telling(&self) -> bool {
+        !self.telling.swap(true, Ordering::SeqCst)
+    }
+
+    /// The application heard that the channel is open.
+    pub(crate) fn app_knows(&self) {
+        self.private.store(false, Ordering::SeqCst);
+        self.telling.store(false, Ordering::SeqCst);
     }
 
     /// Whether the call waits for [`Self::set_media_keys`] since [`Self::hold_media`].

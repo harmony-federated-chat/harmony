@@ -7044,6 +7044,70 @@ async fn a_call_goes_on_when_a_certificate_arrives() {
     .await;
 }
 
+/// J3: the host opens a private channel in its data and says nothing. What is being written
+/// fails once, the application hears that the channel is open, and can then write knowingly.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_into_a_channel_that_was_opened_silently() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    let board = NewChannel {
+        kind: "text".into(),
+        name: "board".into(),
+        topic: None,
+        parent_id: None,
+    };
+    let board = alice.c().create_channel(&community_id, &board).await;
+    let board = board.unwrap().id;
+    let hidden = serde_json::json!([
+        { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
+    ]);
+    let private = serde_json::json!({ "inherit_overwrites": false, "overwrites": hidden });
+    let mut first = None;
+    for what in ["message", "edit", "reaction"] {
+        let closed = alice.c().update_channel(&board, &private).await.unwrap();
+        assert!(closed.private);
+        has_group(&w, &board).await;
+        if first.is_none() {
+            first = Some(alice.c().send_text(&board, "for us").await.unwrap().id);
+        }
+        let message = first.clone().unwrap();
+        // What came until now is read.
+        refusals(&mut alice).await;
+        sqlx::query("UPDATE chat_channels SET overwrites = '[]', group_id = $2 WHERE id = $1")
+            .bind(&board)
+            .bind(channel_group_of(&w, &general).await)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        let before = messages_in(&w, &board).await;
+        let act = || async {
+            match what {
+                "message" => alice.c().send_text(&board, "secret").await.map(|_| ()),
+                "edit" => alice.c().edit_message(&board, &message, "secret").await,
+                _ => alice.c().add_reaction(&board, &message, "x").await,
+            }
+        };
+        let failed = act().await;
+        assert!(
+            matches!(failed, Err(ChatError::ChannelOpened)),
+            "{what}: {failed:?}"
+        );
+        assert_eq!(messages_in(&w, &board).await, before);
+        act().await.unwrap();
+        alice
+            .expect(|e| {
+                matches!(e, Event::ChannelUpdated(c) if c.id == board && !c.private).then_some(())
+            })
+            .await;
+    }
+}
+
 async fn has_group(w: &World, channel: &str) {
     eventually("the channel has a group", || async {
         sqlx::query_scalar::<_, Option<String>>("SELECT group_id FROM chat_channels WHERE id = $1")
@@ -7052,6 +7116,55 @@ async fn has_group(w: &World, channel: &str) {
             .await
             .unwrap()
             .is_some()
+    })
+    .await;
+}
+
+/// J3: the channel of a call is opened. The call is silent until the application has heard of
+/// it, and goes on then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_in_a_channel_that_opens_waits_until_the_app_knows() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, _) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    let set = |overwrites: serde_json::Value| {
+        serde_json::json!({ "inherit_overwrites": false, "overwrites": overwrites })
+    };
+    let hidden = serde_json::json!([
+        { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
+    ]);
+    alice.c().update_channel(&room, &set(hidden)).await.unwrap();
+    has_group(&w, &room).await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut alice, &room, &media).await;
+    let private = keys_at(&media, 0).await;
+    refusals(&mut alice).await;
+
+    let open = set(serde_json::json!([]));
+    alice.c().update_channel(&room, &open).await.unwrap();
+    eventually("the call stops", || {
+        let silent = media.keys().last().is_some_and(|k| k.own_leaf.is_none());
+        async move { silent }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let last = media.keys().last().unwrap().clone();
+    assert_eq!((last.own_leaf, last.group_id), (None, private.group_id));
+    alice
+        .expect(|e| {
+            matches!(e, Event::ChannelUpdated(c) if c.id == room && !c.private).then_some(())
+        })
+        .await;
+    refusals(&mut alice).await;
+    eventually("the call goes on", || {
+        let sends = media.keys().last().is_some_and(|k| k.own_leaf.is_some());
+        async move { sends }
     })
     .await;
 }

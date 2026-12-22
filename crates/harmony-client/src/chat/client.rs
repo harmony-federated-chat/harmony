@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
-use super::events::{Event, HostEvent};
+use super::events::{Event, HostEvent, ToApp};
 use super::hosts::Registry;
 use super::http::Api;
 use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
@@ -85,7 +85,7 @@ pub(crate) use crate::gateway::gateway_url;
 /// The stream of [`Event`]s of a [`ChatClient`].
 #[derive(Debug)]
 pub struct ChatEvents {
-    rx: mpsc::UnboundedReceiver<HostEvent>,
+    rx: mpsc::UnboundedReceiver<ToApp>,
 }
 
 impl ChatEvents {
@@ -96,7 +96,19 @@ impl ChatEvents {
 
     /// The next event with the server it came from, or `None` after the client ended.
     pub async fn next_from_host(&mut self) -> Option<HostEvent> {
-        self.rx.recv().await
+        std::future::poll_fn(|cx| self.poll_from_host(cx)).await
+    }
+
+    fn poll_from_host(&mut self, cx: &mut Context<'_>) -> Poll<Option<HostEvent>> {
+        loop {
+            match std::task::ready!(self.rx.poll_recv(cx)) {
+                Some(ToApp::Event(event)) => return Poll::Ready(Some(*event)),
+                Some(ToApp::Told(told)) => {
+                    let _ = told.send(());
+                }
+                None => return Poll::Ready(None),
+            }
+        }
     }
 }
 
@@ -104,7 +116,7 @@ impl Stream for ChatEvents {
     type Item = Event;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
-        self.rx.poll_recv(cx).map(|e| e.map(|e| e.event))
+        self.poll_from_host(cx).map(|e| e.map(|e| e.event))
     }
 }
 
@@ -1617,6 +1629,8 @@ impl<S: ClientStorage> ChatClient<S> {
         ) -> Result<Envelope, E2eeError>,
     ) -> ChatResult<Value> {
         let host = self.on(channel_id);
+        // What the user saw when they wrote this.
+        let was_private = host.is_private(channel_id);
         let mut client_ref: Option<B64> = None;
         let mut held = 0;
         let mut misfits = 0;
@@ -1624,9 +1638,10 @@ impl<S: ClientStorage> ChatClient<S> {
         while tries < 12 {
             tries += 1;
             let gid = host.channel_group(channel_id).await?;
-            let expected = host.expected_group(channel_id);
-            let built = match expected {
-                Some(expected) => {
+            let built = match host.expected_group_and_lock(channel_id) {
+                // Not for more people than it was written for. Whoever sends again knows.
+                Some((_, false)) if was_private => return Err(ChatError::ChannelOpened),
+                Some((expected, _)) => {
                     let mut engine = host.engine.lock().await;
                     let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
                     let _ = engine.storage().persist();
@@ -1722,7 +1737,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// On API or encryption errors.
+    /// On API or encryption errors. [`ChatError::ChannelOpened`] if the channel was private and
+    /// turned public meanwhile: nothing was sent.
     pub async fn send_message(
         &self,
         channel_id: &str,

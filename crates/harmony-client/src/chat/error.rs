@@ -132,6 +132,10 @@ pub enum ChatError {
     /// missing, in an incompatible version, or only yanked.
     #[error("the server cannot be used for chat: {0}")]
     Extension(#[from] harmony_core::extension::ExtensionError),
+    /// The channel was private when the send began and is open to more people now. Nothing was
+    /// sent: whoever wrote it may not want everybody to read it. Sending again works.
+    #[error("the channel is no longer private; nothing was sent")]
+    ChannelOpened,
     /// The client was closed.
     #[error("the client is closed")]
     Closed,

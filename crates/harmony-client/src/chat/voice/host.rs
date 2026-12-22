@@ -26,7 +26,7 @@ use super::model::{
 use super::session::VoiceSession;
 use super::{BASE_PATH, VoiceEvent, voice_namespace};
 use crate::chat::error::{ChatError, ChatResult};
-use crate::chat::events::{Event, HostEvent};
+use crate::chat::events::{Event, HostEvent, ToApp};
 use crate::chat::http::Api;
 use crate::chat::inner::{ClientStorage, Inner};
 use crate::gateway::GatewayClient;
@@ -175,7 +175,7 @@ pub(crate) struct VoiceHost {
 /// The gateway side of a session.
 struct HostIo {
     gateway: GatewayClient,
-    events: mpsc::UnboundedSender<HostEvent>,
+    events: mpsc::UnboundedSender<ToApp>,
     host: String,
 }
 
@@ -189,13 +189,13 @@ impl SessionIo for HostIo {
     }
 
     fn emit(&self, event: VoiceEvent) {
-        let _ = self.events.send(HostEvent {
+        let _ = self.events.send(ToApp::from(HostEvent {
             host: self.host.clone(),
             event: Event::Voice {
                 host: self.host.clone(),
                 event,
             },
-        });
+        }));
     }
 }
 
@@ -747,6 +747,8 @@ impl<S: ClientStorage> Inner<S> {
         intents: Option<u64>,
         app: bool,
     ) -> ChatResult<Option<JoinInfo>> {
+        // What the user saw when they joined.
+        let was_private = self.is_private(channel_id);
         self.voice_ready().await?;
         // Read before the check below: a newer join that comes after it is then always seen.
         let joins = self.voice.joins.load(Ordering::SeqCst);
@@ -786,6 +788,7 @@ impl<S: ClientStorage> Inner<S> {
             media,
             self.voice_io(),
         );
+        session.opened(was_private);
         // Checked and installed under one lock, which a leave takes to count itself.
         let sent = (options.self_mute, options.self_deaf);
         let (installed, ended, resend) = {
@@ -905,9 +908,16 @@ impl<S: ClientStorage> Inner<S> {
         if self.media_group(&session.channel_id).as_ref() != Some(&gid) {
             return;
         }
-        let Some(expected) = self.expected_group(&session.channel_id) else {
+        let Some((expected, private)) = self.expected_group_and_lock(&session.channel_id) else {
             return;
         };
+        if session.opened(private) {
+            // More people could listen than the application shows: it hears of it first.
+            session.hold_media(false);
+            drop(engine);
+            self.go_on_once_told(session);
+            return;
+        }
         let secret = match engine.media_secret(&gid, &expected) {
             Ok(secret) => secret,
             Err(E2eeError::GroupMismatch) => {
@@ -954,6 +964,30 @@ impl<S: ClientStorage> Inner<S> {
                 })
                 .collect(),
         });
+    }
+
+    /// The call goes on once the application has taken the news that the channel is no longer
+    /// private ([`Event::ChannelUpdated`], which is on its way to it already).
+    fn go_on_once_told(&self, session: Arc<VoiceSession>) {
+        let Some(this) = self
+            .registry
+            .upgrade()
+            .and_then(|r| r.connected(&self.host))
+        else {
+            return;
+        };
+        if !session.start_telling() {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.events.send(ToApp::Told(tx));
+        let again: BoxFuture<'static, ()> = Box::pin(async move {
+            if rx.await.is_ok() {
+                session.app_knows();
+                this.voice_push_keys().await;
+            }
+        });
+        super::super::life::spawn(&self.life, again);
     }
 
     /// Whether this host's call sends nothing because its group is held.

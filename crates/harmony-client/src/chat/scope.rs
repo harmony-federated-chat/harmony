@@ -64,6 +64,17 @@ pub(super) fn expected_group(
     Some(ChannelGroup::scope(host, id, community, scope))
 }
 
+/// Who can see the channel: whether it is private, and the scope of its group. A change of it is
+/// news for the application.
+pub(super) fn view_of(
+    channels: &HashMap<String, Channel>,
+    channel: &Channel,
+) -> (bool, Option<B64>) {
+    let community = channel.community_id.as_deref();
+    let scope = community.and_then(|c| Some(scope_id(c, in_force(channels, channel, c)?)));
+    (is_private(channels, channel), scope)
+}
+
 /// The group the host names for the channel.
 pub(super) fn group_of(channel: &Channel) -> Option<B64> {
     channel.group_id.as_deref().and_then(B64::decode).map(B64)

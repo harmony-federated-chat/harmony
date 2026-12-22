@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
 
 use super::error::{ChatError, ChatErrorCode, ChatResult};
-use super::events::{Event, HostEvent, translate_plain};
+use super::events::{Event, HostEvent, ToApp, translate_plain};
 use super::http::Api;
 use super::members::is_members_unknown;
 use super::message::{Message, MessageContent, Pending, Reaction, body_from, content_from};
@@ -114,7 +114,7 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) life: Arc<super::life::Life>,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     pub(crate) me: DeviceRef,
-    pub(crate) events: mpsc::UnboundedSender<HostEvent>,
+    pub(crate) events: mpsc::UnboundedSender<ToApp>,
     pub(crate) gateway: GatewayClient,
     channels: StdMutex<HashMap<String, Channel>>,
     group_changed: Notify,
@@ -260,7 +260,7 @@ impl<S: ClientStorage> Inner<S> {
         engine: Arc<Mutex<E2eeEngine<S>>>,
         me: DeviceRef,
         resolver: Arc<dyn CertResolver + Send + Sync>,
-        events: mpsc::UnboundedSender<HostEvent>,
+        events: mpsc::UnboundedSender<ToApp>,
         gateway: GatewayClient,
         registry: std::sync::Weak<super::hosts::Registry<S>>,
         life: Arc<super::life::Life>,
@@ -301,10 +301,10 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     pub(crate) fn emit(&self, event: Event) {
-        let _ = self.events.send(HostEvent {
+        let _ = self.events.send(ToApp::from(HostEvent {
             host: self.host.clone(),
             event,
-        });
+        }));
     }
 
     /// New keys arrived: tell the application and retry the messages announced as pending.
@@ -465,6 +465,16 @@ impl<S: ClientStorage> Inner<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let used = super::scope::groups_in_use(&channels);
+        // A category's permissions are those of the channels in it, so all of them are compared.
+        let touched: HashSet<String> = new.iter().filter_map(|c| c.community_id.clone()).collect();
+        let look = |channels: &HashMap<String, Channel>| -> HashMap<String, _> {
+            channels
+                .iter()
+                .filter(|(_, c)| c.community_id.as_ref().is_some_and(|c| touched.contains(c)))
+                .map(|(id, c)| (id.clone(), super::scope::view_of(channels, c)))
+                .collect()
+        };
+        let before = look(&channels);
         let known: HashSet<String> = channels
             .values()
             .filter_map(|c| c.community_id.clone())
@@ -492,6 +502,17 @@ impl<S: ClientStorage> Inner<S> {
             .filter_map(|c| super::scope::group_of(channels.get(&c.id)?))
             .filter(|gid| !used.contains(gid))
             .collect();
+        // The application hears of it whatever this was read for, and before anybody else can
+        // see it: nothing is sent to more people while a lock is shown.
+        for (id, now) in look(&channels) {
+            if before.get(&id).is_some_and(|was| *was != now)
+                && let Some(c) = channels.get(&id)
+            {
+                let mut c = c.clone();
+                c.private = now.0;
+                self.emit(Event::ChannelUpdated(c));
+            }
+        }
         drop(channels);
         self.group_changed.notify_waiters();
         self.look_at_used(now_used);
@@ -708,6 +729,23 @@ impl<S: ClientStorage> Inner<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         super::scope::expected_group(&channels, &self.host, channel_id)
+    }
+
+    /// [`Self::expected_group`], and whether the channel is private by the same permissions.
+    pub(crate) fn expected_group_and_lock(&self, channel_id: &str) -> Option<(ChannelGroup, bool)> {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected = super::scope::expected_group(&channels, &self.host, channel_id)?;
+        let private = super::scope::is_private(&channels, channels.get(channel_id)?);
+        Some((expected, private))
+    }
+
+    /// Whether the channel is known to be private.
+    pub(crate) fn is_private(&self, channel_id: &str) -> bool {
+        self.expected_group_and_lock(channel_id)
+            .is_some_and(|(_, private)| private)
     }
 
     /// Reads a channel and what applies to it again: the overwrites or the group known here may
@@ -1037,8 +1075,6 @@ impl<S: ClientStorage> Inner<S> {
                     "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
                         if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
                             self.remember(&c)?;
-                            // A voice channel's scope may have changed (harmony-voice §6.4).
-                            self.voice_push_keys().await;
                         }
                     }
                     "channel.delete" => {
@@ -1058,6 +1094,14 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 if !self.on_member(name, data).await {
                     self.tell(name, data).await;
+                }
+                if matches!(
+                    name,
+                    "channel.create" | "channel.update" | "dm.create" | "dm.update"
+                ) {
+                    // A voice channel's scope may have changed (harmony-voice §6.4), or who is
+                    // in a DM. The application has been told.
+                    self.voice_push_keys().await;
                 }
                 if name == "device.remove"
                     && self.home

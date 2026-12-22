@@ -438,6 +438,21 @@ pub struct HostEvent {
     pub event: Event,
 }
 
+/// What goes to the application's event stream.
+#[derive(Debug)]
+pub(crate) enum ToApp {
+    /// Boxed: events are large.
+    Event(Box<HostEvent>),
+    /// Answered once the application has taken all events before it and asks for the next.
+    Told(tokio::sync::oneshot::Sender<()>),
+}
+
+impl From<HostEvent> for ToApp {
+    fn from(event: HostEvent) -> Self {
+        Self::Event(Box::new(event))
+    }
+}
+
 fn de<T: serde::de::DeserializeOwned>(data: &Value) -> Option<T> {
     serde_json::from_value(data.clone()).ok()
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::{ChatError, ChatResult};
-use super::events::{Event, HostEvent};
+use super::events::{Event, HostEvent, ToApp};
 use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner};
 use super::model::{Community, CommunityView, Paged, Space};
@@ -305,12 +305,12 @@ impl<S: ClientStorage> Registry<S> {
 
     fn host_answers(&self, domain: &str) {
         if lock(&self.space.down).remove(domain).is_some() {
-            let _ = self.events.send(HostEvent {
+            let _ = self.events.send(ToApp::from(HostEvent {
                 host: domain.to_owned(),
                 event: Event::HostAvailable {
                     host: domain.to_owned(),
                 },
-            });
+            }));
         }
     }
 
@@ -324,13 +324,13 @@ impl<S: ClientStorage> Registry<S> {
         let ids: Vec<String> = named_on(spaces, domain).map(str::to_owned).collect();
         let before = lock(&self.space.down).insert(domain.to_owned(), ids.clone());
         if before.as_ref() != Some(&ids) {
-            let _ = self.events.send(HostEvent {
+            let _ = self.events.send(ToApp::from(HostEvent {
                 host: domain.to_owned(),
                 event: Event::HostUnavailable {
                     host: domain.to_owned(),
                     community_ids: ids,
                 },
-            });
+            }));
         }
         if before.is_some() {
             return;
