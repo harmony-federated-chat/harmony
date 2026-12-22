@@ -91,9 +91,9 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // And the host no longer gives it an FSAT: the cert is known there and invalid, so the
-    // session is a baseline one (core §11.2.1), which the client can tell.
-    let session = client
+    // And the host no longer gives it anything: the actor itself said the cert is invalid, so
+    // there is no baseline session either (there was none in continuity mode to downgrade).
+    let refused = client
         .acquire_fsat(
             &url,
             "b.test",
@@ -102,7 +102,6 @@ async fn the_client_acquires_an_fsat_and_the_host_accepts_it() {
             &alice.key,
             now_secs(),
         )
-        .await
-        .unwrap();
-    assert!(session.baseline);
+        .await;
+    assert!(refused.is_err());
 }
