@@ -672,6 +672,7 @@ impl Inner {
     ) -> Option<VoiceState> {
         let conn = self.rooms().conns.remove(id)?;
         self.sfu.remove(id).await;
+        self.gate("end_removed").await;
         let s = conn.state;
         if reason != "left" {
             let mut data = json!({ "channel_id": s.channel_id, "connection_id": s.connection_id, "reason": reason });
@@ -971,6 +972,8 @@ impl Inner {
             rooms.conns.insert(connection_id.clone(), conn);
             old
         };
+        // The media watch starts with the connection, whatever happens to the rest of the join.
+        self.watch_media(&connection_id, 0);
         for id in old {
             self.end(&id, "replaced", None, None).await;
         }
@@ -1005,6 +1008,7 @@ impl Inner {
         // (and one applied before `add` reached the SFU did not reach it): read them again,
         // now that the connection exists, and apply the difference.
         if let Some(id) = &community_id {
+            self.gate("join_flags_reread").await;
             let _flags = self.flag_lock(id, &caller.fid).await;
             let (mute, deaf) = match stored(&self.chat, id, &caller.fid).await {
                 Ok(flags) => flags,
@@ -1018,17 +1022,15 @@ impl Inner {
                     c.state.server_mute != mute || c.state.server_deaf != deaf
                 })
                 .unwrap_or(false);
-            if let Some(now) = self
+            // Replaced while the flags were re-read: the connection is gone, and so is the join.
+            state = self
                 .change(&connection_id, differs, |c| {
                     c.state.server_mute = mute;
                     c.state.server_deaf = deaf;
                 })
                 .await
-            {
-                state = now;
-            }
+                .ok_or_else(ChatError::not_found)?;
         }
-        self.watch_media(&connection_id, 0);
         let call = if is_dm {
             self.call_joined(
                 &caller.fid,

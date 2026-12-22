@@ -15,9 +15,20 @@ use serde_json::Value;
 
 use super::state::{CallsQuery, JoinBody, ModerateBody, RingBody, SelfBody, Voice};
 use crate::chat::{
-    Caller, ChatError,
+    Caller, ChatCode, ChatError,
     auth::{ChatJson, authenticate},
 };
+
+/// Runs the work of a request that changes something in its own task and waits for it: a client
+/// that goes away (axum drops the handler's future) does not leave the change half done. A panic
+/// of the work is an error answer.
+async fn detached<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ChatError>> + Send + 'static,
+) -> Result<T, ChatError> {
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|_| Err(ChatError::new(ChatCode::Internal, "internal error")))
+}
 
 pub(crate) fn routes() -> Router<Voice> {
     Router::new()
@@ -80,7 +91,9 @@ async fn join(
     Path(cid): Path<String>,
     ChatJson(body): ChatJson<JoinBody>,
 ) -> Result<Json<Value>, ChatError> {
-    voice.join(&caller, &cid, body).await.map(Json)
+    detached(async move { voice.join(&caller, &cid, body).await })
+        .await
+        .map(Json)
 }
 
 async fn leave(
@@ -88,7 +101,7 @@ async fn leave(
     VoiceCaller(caller): VoiceCaller,
     Path(cid): Path<String>,
 ) -> Result<StatusCode, ChatError> {
-    voice.leave(&caller, &cid).await?;
+    detached(async move { voice.leave(&caller, &cid).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -107,7 +120,8 @@ async fn moderate(
     Path((cid, fid)): Path<(String, String)>,
     ChatJson(body): ChatJson<ModerateBody>,
 ) -> Result<Response, ChatError> {
-    Ok(match voice.moderate(&caller, &cid, &fid, body).await? {
+    let moderated = detached(async move { voice.moderate(&caller, &cid, &fid, body).await }).await?;
+    Ok(match moderated {
         Some(state) => Json(state).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     })
@@ -119,7 +133,9 @@ async fn member_flags(
     Path((id, fid)): Path<(String, String)>,
     ChatJson(body): ChatJson<ModerateBody>,
 ) -> Result<Json<Value>, ChatError> {
-    voice.member_flags(&caller, &id, &fid, body).await.map(Json)
+    detached(async move { voice.member_flags(&caller, &id, &fid, body).await })
+        .await
+        .map(Json)
 }
 
 async fn call(

@@ -2084,3 +2084,122 @@ async fn a_resume_while_ready_is_built_still_gets_voice_ready() {
     tokio::join!(subscribing, resuming);
     assert_eq!(events(&w, &bob, "voice.ready").len(), 1);
 }
+
+/// V1t4a 5 (CC5): a join whose client goes away still runs to its end: the connection gets its
+/// media watch and ends by the timeout.
+#[tokio::test]
+async fn a_join_whose_client_goes_away_still_gets_its_media_watch() {
+    let settings = VoiceSettings {
+        connect_timeout: Duration::from_millis(600),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let (owner, member) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&member]).await;
+    subscribe(&w, &member).await;
+    let gate = w.voice.as_ref().unwrap().gate("join_flags_reread");
+    let joining = join(
+        &w,
+        &member,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    );
+    tokio::select! {
+        _ = joining => panic!("the join must wait at the gate"),
+        () = gate.reached() => {}
+    }
+    // The client is gone: the request future is dropped here.
+    gate.release();
+    let found = wait_for(
+        &w,
+        &member,
+        "voice.disconnect",
+        Duration::from_secs(3),
+        |e| e["reason"] == "timeout",
+    )
+    .await
+    .expect("the connection ends by the media timeout");
+    assert_eq!(found["reason"], "timeout");
+    assert!(participants(&w, &owner, &room.lounge).await.is_empty());
+}
+
+/// V1t4a 5 (CC5): a leave whose client goes away still tells the room.
+#[tokio::test]
+async fn a_leave_whose_client_goes_away_still_tells_the_room() {
+    let w = world!();
+    let (owner, member) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&member]).await;
+    enter(&w, &owner, &room.lounge).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let gate = w.voice.as_ref().unwrap().gate("end_removed");
+    let path = format!("/channels/{}/voice", room.lounge);
+    let leaving = w.voice_call(&member, "DELETE", &path, None);
+    tokio::select! {
+        _ = leaving => panic!("the leave must wait at the gate"),
+        () = gate.reached() => {}
+    }
+    gate.release();
+    let removed = wait_for(
+        &w,
+        &owner,
+        "voice_state.remove",
+        Duration::from_secs(3),
+        |e| e["connection_id"] == conn,
+    )
+    .await;
+    assert!(removed.is_some(), "the room is told although the client left");
+}
+
+/// V1t4a 5 (CC5): a server mute whose client goes away is live, not only stored.
+#[tokio::test]
+async fn a_server_mute_whose_client_goes_away_is_live() {
+    let w = world!();
+    let (owner, target) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&target]).await;
+    enter(&w, &owner, &room.lounge).await;
+    let conn = enter(&w, &target, &room.lounge).await;
+    let gate = w.voice.as_ref().unwrap().gate("flags_committed");
+    let path = member_voice_path(&room, &target);
+    let muting = w.voice_call(&owner, "PATCH", &path, Some(json!({ "server_mute": true })));
+    tokio::select! {
+        _ = muting => panic!("the mute must wait at the gate"),
+        () = gate.reached() => {}
+    }
+    gate.release();
+    let start = Instant::now();
+    loop {
+        let live = participants(&w, &owner, &room.lounge).await;
+        if live.iter().any(|p| p["connection_id"] == conn && p["server_mute"] == true) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "stored but never live");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// V1t4a 8 (CC12): a join whose connection was replaced while it re-read the flags is answered
+/// `NOT_FOUND`, not as a success.
+#[tokio::test]
+async fn a_join_replaced_while_it_rereads_the_flags_is_not_found() {
+    let w = world!();
+    let (owner, alice) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&alice]).await;
+    subscribe(&w, &alice).await;
+    let laptop = w.device_of(&alice);
+    let gate = w.voice.as_ref().unwrap().gate("join_flags_reread");
+    let joining = join(
+        &w,
+        &alice,
+        &room.lounge,
+        json!({ "self_mute": false, "self_deaf": false }),
+    );
+    let replacing = async {
+        gate.reached().await;
+        enter(&w, &laptop, &room.lounge).await;
+        gate.release();
+    };
+    let ((status, body), ()) = tokio::join!(joining, replacing);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
