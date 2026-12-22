@@ -154,9 +154,9 @@ mod tests {
                 let value_in_path = literal.match_indices('{').any(|(i, _)| {
                     let before = &literal[..i];
                     let name = literal[i + 1..].split('}').next().unwrap_or("");
-                    (before.ends_with('/') || before.ends_with('='))
-                        && !(!name.is_empty()
-                            && name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+                    let constant = !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_uppercase() || c == '_');
+                    (before.ends_with('/') || before.ends_with('=')) && !constant
                 });
                 // A value behind a base URL goes through `seg` as an argument.
                 let encoded = literal.starts_with('{') && rest[literal.len()..].contains("seg(");

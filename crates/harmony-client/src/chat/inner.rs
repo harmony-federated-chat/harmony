@@ -604,14 +604,19 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Whether an event of another server than the home server is about what is not its own.
+    fn names_anothers_object(&self, name: &str, data: &Value) -> bool {
+        !self.home
+            && self.registry.upgrade().is_some_and(|registry| {
+                !super::hosts::foreign_event_allowed(name, data, &self.host, |id| {
+                    registry.host_of(id)
+                })
+            })
+    }
+
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
-        if !self.home
-            && let Some(registry) = self.registry.upgrade()
-            && !super::hosts::foreign_event_allowed(name, data, &self.host, |id| {
-                registry.host_of(id)
-            })
-        {
+        if self.names_anothers_object(name, data) {
             tracing::warn!(event = %name, host = %self.host, "ignoring an event about another server's object");
             return Ok(());
         }
@@ -922,6 +927,8 @@ impl<S: ClientStorage> Inner<S> {
         for gid in self.groups_to_settle(members).await {
             self.settle_soon(gid, Some(first_tries.clone()));
         }
+        // A group that waits out a pause after failures tries again now.
+        self.cert_arrived.notify_waiters();
         drop(first_tries);
         let _ = crate::rt::timeout(FIRST_TRY_WAIT, tried.recv()).await;
         self.read_app_messages().await
