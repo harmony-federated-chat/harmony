@@ -180,6 +180,8 @@ await b.chat.acceptInvite(invite.code);
 assert.ok((await b.chat.listCommunities()).some((c) => c.id === view.community.id));
 const members = await a1.chat.listMembers(view.community.id);
 assert.deepEqual(members.items.map((m) => m.fid).sort(), [alice.fid, bob.fid].sort());
+const everybody = await a1.chat.allMembers(view.community.id);
+assert.deepEqual(everybody.map((m) => m.fid).sort(), [alice.fid, bob.fid].sort());
 const sent = await a1.chat.sendText(channel.id, "hello channel");
 // The sender's own copy is readable at once, or once the device's certificates are fetched
 // (`pending: "verify"`: the browser's resolver fetches in the background).

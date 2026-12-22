@@ -410,7 +410,7 @@ export type ChatEvent =
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
   /** A device its user did not approve is in an encrypted group: nothing is sent there. */
-  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm"; call: string | null }
+  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member"; call: string | null }
   | { type: "participantsChanged"; channel_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
@@ -817,6 +817,12 @@ chat_methods! {
     /// `next`.
     "listMembers" fn list_members(community: String, after: Option<String>) -> "Promise<Paged<Member>>" =
         |c| json(&c.list_members(&community, after.as_deref(), None).await.map_err(chat_error)?);
+
+    /// The members of `community` to show: the server's list, and everybody else who can read its
+    /// encrypted chats, whether the server names them or not. A member event comes when that
+    /// changes.
+    "allMembers" fn all_members(community: String) -> "Promise<Member[]>" =
+        |c| json(&c.all_members(&community).await.map_err(chat_error)?);
 
     /// The account's DMs: those on the home server and those hosted on other servers (like the
     /// desktop, via `all_dms`), one per pair of actors, without requests.
