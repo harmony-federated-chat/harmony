@@ -350,6 +350,16 @@ async fn blocked_members_get_no_more_events_and_leave_the_groups() {
     block(&w, &alice, id, &[]).await;
     let gained = w.events.for_actor(&mallory.fid, "channel.create");
     assert!(gained.iter().any(|e| e.data["id"] == general.as_str()));
+    // A client learns of the community only from `community.create` or `ready`.
+    let names = heard(&w, &mallory);
+    let at = |name: &str| names.iter().position(|n| n == name);
+    assert!(
+        at("community.create").is_some_and(|c| Some(c) < at("channel.create")),
+        "{names:?}"
+    );
+    let back = w.events.for_actor(&mallory.fid, "community.create");
+    assert_eq!(back[0].data["community"]["id"], id);
+    assert_eq!(w.events.for_actor(&bob.fid, "community.create").len(), 0);
     let lease = reconcile_lease(&w, &alice)
         .or_else(|| reconcile_lease(&w, &bob))
         .expect("an add lease");

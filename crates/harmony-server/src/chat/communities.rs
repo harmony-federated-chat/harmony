@@ -216,6 +216,15 @@ async fn apply_policy(
     .await?;
     scope::refresh_community(state, id).await?;
     scope::reconcile_community(state, id).await?;
+    // Those let back in first get the community: their clients may have dropped it.
+    for fid in after.iter().filter(|f| !before.contains(f)) {
+        if let Some(access) = access::community_if_served(state, fid, id).await? {
+            let view = full_view(state, &access).await?;
+            state
+                .publish(std::slice::from_ref(fid), "community.create", view)
+                .await;
+        }
+    }
     util::emit_visibility_diff(state, id, visibility, &BTreeSet::new()).await?;
     state.presence_after_policy(id, before, after).await
 }
