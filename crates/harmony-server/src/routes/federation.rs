@@ -26,6 +26,7 @@ use harmony_core::{
     challenge::{ChallengeError, ChallengeString, KeyTrialRequest},
     fid::Fid,
     gateway::ActorCertificateInvalidation,
+    session_id::SessionId,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -35,7 +36,7 @@ use crate::{
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     federation::{
-        CertStatus, Resolved, continuity,
+        CertStatus, Federation, Resolved, continuity,
         fsat::{
             BSAT_MAX_LIFETIME_SECS, FSAT_MAX_LIFETIME_SECS, NewForeignSession, TokenKind, new_bsat,
             new_fsat,
@@ -81,7 +82,12 @@ fn no_store(mut response: Response) -> Response {
 /// `GET /session/auth`: a fresh challenge string, as its canonical JSON. The
 /// bytes of the body are exactly what the actor signs.
 async fn challenge(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
-    limit_starts(&state, "key trials", request.headers(), request.extensions())?;
+    limit_starts(
+        &state,
+        "key trials",
+        request.headers(),
+        request.extensions(),
+    )?;
     let expires = now_secs() + CHALLENGE_TTL_SECS;
     let challenge =
         ChallengeString::generate(&mut rand::rngs::OsRng, &state.config.domain, expires).map_err(
@@ -115,6 +121,28 @@ struct TrialBody {
 
 fn trial_failed(why: &str) -> ApiError {
     ApiError::new(ErrorCode::Unauthorized).detail(format!("authentication failed: {why}"))
+}
+
+/// Keeps what a full key trial showed: the certificate, for baseline sessions and for resolving
+/// degraded messages later (§11.2.1, §11.4), and that its server is one to keep fetch places for.
+async fn keep_cert(
+    federation: &Federation,
+    fid: &Fid,
+    resolved: &Resolved,
+    session_id: &SessionId,
+    now: u64,
+) -> Result<(), ApiError> {
+    continuity::save_cert(
+        federation.sessions.pool(),
+        fid,
+        &resolved.cert,
+        &resolved.home,
+        session_id.as_str(),
+        now,
+    )
+    .await?;
+    federation.resolver.keep_places_for(&fid.host());
+    Ok(())
 }
 
 /// `POST /session/auth`: checks the key trial against the actor's home server
@@ -171,17 +199,7 @@ async fn key_trial(
         .cloned()
         .ok_or_else(|| trial_failed("the ID-Cert has no session ID"))?;
     if let Accepted::Full(resolved) = &accepted {
-        // Kept for baseline sessions and for resolving degraded messages later (§11.2.1, §11.4).
-        continuity::save_cert(
-            federation.sessions.pool(),
-            &fid,
-            &resolved.cert,
-            &resolved.home,
-            session_id.as_str(),
-            now,
-        )
-        .await?;
-        federation.resolver.keep_places_for(&fid.host());
+        keep_cert(federation, &fid, resolved, &session_id, now).await?;
     }
     let (token, hash) = match kind {
         TokenKind::Fsat => new_fsat(),

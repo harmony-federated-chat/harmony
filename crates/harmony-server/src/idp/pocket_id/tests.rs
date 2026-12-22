@@ -544,7 +544,7 @@ async fn an_address_nobody_had_at_the_upgrade_never_appoints() {
     let store = set_up(&url, None).await;
     state.lock().unwrap().users.clear();
     let report = bootstrap(&config(&url), &store).await.unwrap();
-    assert!(!report.warnings.is_empty());
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
     assert_eq!(state.lock().unwrap().users.len(), 0);
     // Somebody signs up with it.
     state.lock().unwrap().users = vec![json!({"id": "late", "email": "admin@example.org"})];
@@ -563,7 +563,10 @@ async fn a_stored_administrator_who_is_gone_is_warned_about_and_not_replaced() {
     state.lock().unwrap().users = vec![json!({"id": "late", "email": "admin@example.org"})];
     let report = bootstrap(&config(&url), &store).await.unwrap();
     assert!(
-        report.warnings.iter().any(|w| w.contains("no longer exists")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("no longer exists")),
         "{:?}",
         report.warnings
     );

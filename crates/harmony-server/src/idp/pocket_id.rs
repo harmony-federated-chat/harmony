@@ -27,8 +27,8 @@ use std::{
 use rand::{Rng, distributions::Alphanumeric};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use unicode_normalization::UnicodeNormalization;
 use sqlx::PgPool;
+use unicode_normalization::UnicodeNormalization;
 
 use super::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, SCIM_BASE_PATH};
 

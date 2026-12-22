@@ -286,8 +286,7 @@ async fn check_email_change(
     if user.email.is_some_and(|have| same_email(&have, email)) {
         return Ok(());
     }
-    if is_admin_email(state, email) && appointed_admin(&state.pool).await?.as_deref() != Some(id)
-    {
+    if is_admin_email(state, email) && appointed_admin(&state.pool).await?.as_deref() != Some(id) {
         return Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"));
     }
     step_up(state, headers).await

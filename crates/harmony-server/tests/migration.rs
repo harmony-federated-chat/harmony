@@ -1342,9 +1342,7 @@ async fn fake_pocket(
     use axum::{Json, Router, extract::Path, extract::State, routing::get};
     type Log = Arc<std::sync::Mutex<Vec<String>>>;
     let log: Log = Arc::default();
-    let user = move |id: &str| {
-        json!({ "id": id, "username": id, "isAdmin": admins.contains(&id), "disabled": false })
-    };
+    let user = move |id: &str| json!({ "id": id, "username": id, "isAdmin": admins.contains(&id), "disabled": false });
     let app = Router::new()
         .route(
             "/api/users",
