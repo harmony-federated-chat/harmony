@@ -1453,8 +1453,9 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         let mut items = Vec::new();
+        let mut tried = Vec::new();
         for raw in page["items"].as_array().into_iter().flatten() {
-            items.push(host.readable_message(raw).await?);
+            items.push(host.readable_in_page(raw, &mut tried).await?);
         }
         Ok(MessagePage {
             items,

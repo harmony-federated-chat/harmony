@@ -4819,3 +4819,157 @@ async fn a_closed_client_stops_renewing() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after);
 }
+
+/// R8: an edit that cannot be applied does not hold up the edits of other messages, and ends as
+/// an update without an edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_edit_holds_up_no_other_message() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    harmony_client::chat::set_retry_pause(Duration::from_millis(100));
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut bob = w.device(&bob_fid).await;
+    w.via = None;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let one = alice.c().send_text(&general, "one").await.unwrap();
+    bob.expect_text(&general, "one").await;
+    let two = alice.c().send_text(&general, "two").await.unwrap();
+    bob.expect_text(&general, "two").await;
+    faults.fail_next("GET", &format!("/messages/{}", one.id), usize::MAX, false);
+    for (message, text) in [(&one, "one, edited"), (&two, "two, edited")] {
+        alice
+            .c()
+            .edit_message(&general, &message.id, text)
+            .await
+            .unwrap();
+    }
+    let update = |e: &Event| match e {
+        Event::MessageUpdated {
+            message_id, edit, ..
+        } => Some((
+            message_id.clone(),
+            edit.as_ref().map(|b| b.text.clone()),
+        )),
+        _ => None,
+    };
+    let first = bob.expect(update).await;
+    assert_eq!(first, (two.id.clone(), Some("two, edited".to_owned())));
+    // It gives up in the end.
+    let second = bob.expect(update).await;
+    assert_eq!(second, (one.id.clone(), None));
+    harmony_client::chat::set_retry_pause(Duration::from_secs(1));
+    alice.c().close();
+    bob.stop();
+}
+
+/// Bob comes back with a state from before an epoch, with the commit requests failing: what is
+/// sent now waits for him.
+async fn bob_behind(w: &mut World) -> (Dev, Dev, Dev, String, Faults) {
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol
+        .c()
+        .send_text(&general, "carol is here")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "carol is here").await;
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(w).await;
+    (alice, bob, carol, general, faults)
+}
+
+/// R8: a deleted message that waited to be read does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_message_that_waited_does_not_come_back() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, carol, general, faults) = bob_behind(&mut w).await;
+    let gone = alice.c().send_text(&general, "gone").await.unwrap();
+    let kept = alice.c().send_text(&general, "kept").await.unwrap();
+    bob.expect(|e| match e {
+        Event::MessageCreated(m) if m.id == kept.id => Some(()),
+        _ => None,
+    })
+    .await;
+    alice.c().delete_message(&general, &gone.id).await.unwrap();
+    bob.expect(|e| match e {
+        Event::MessageDeleted { id, .. } if *id == gone.id => Some(()),
+        _ => None,
+    })
+    .await;
+    faults.clear();
+    let mut decrypted = Vec::new();
+    let events = bob.events.as_mut().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Ok(Some(e)) = tokio::time::timeout_at(until, events.next_event()).await {
+        if let Event::MessageDecrypted(m) = e {
+            decrypted.push(m.id);
+        }
+    }
+    assert!(decrypted.contains(&kept.id), "{decrypted:?}");
+    assert!(!decrypted.contains(&gone.id), "the deleted message came back");
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
+/// R14: a page tries to catch up once for a group, not once for every message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_tries_to_catch_up_once() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, bob, carol, general, faults) = bob_behind(&mut w).await;
+    for n in 0..8 {
+        alice
+            .c()
+            .send_text(&general, &format!("late {n}"))
+            .await
+            .unwrap();
+        // Within the server's rate limit.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    let used = || {
+        usize::MAX
+            - faults
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.left)
+                .sum::<usize>()
+    };
+    // Past the retries in the background that the live messages started.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = used();
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().filter(|m| m.text().is_none()).count() >= 8);
+    let asked = used() - before;
+    assert!(asked <= 4, "{asked} requests for one page");
+    alice.c().close();
+    carol.c().close();
+    drop(bob);
+}
