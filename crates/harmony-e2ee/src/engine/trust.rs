@@ -11,6 +11,9 @@
 //!   personal group with the old devices).
 //! - A personal group is only ever the own one, on the own home server.
 //! - A DM's group holds only devices of the DM's participants ([`super::channel`]).
+//! - Nothing is sent in a community's group while somebody is in it who is not a member of the
+//!   community ([`super::people`]). The commit that adds them is taken all the same: it may come
+//!   before the news that they joined, and whoever left has to be removed in the group.
 //!
 //! A device without approval is accepted in a tree only as long as no root of its actor was
 //! ever seen. The first root ends that, also for the groups joined before ([`E2eeEngine::recheck`]).
@@ -69,6 +72,8 @@ pub enum HoldReason {
     Unapproved,
     /// Its user is not in the DM.
     NotInDm,
+    /// The host says that its user is not a member of the community.
+    NotMember,
 }
 
 /// What the messages made last for the personal group carry: it is owed until they are sent.
@@ -164,7 +169,7 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Fails if nothing may be sent in the group: it is held, somebody is in it who is not in
-    /// the DM, or a member is still to be looked at again.
+    /// the DM or the community, or a member is still to be looked at again.
     pub(super) fn check_not_held(
         &self,
         record: &GroupRecord,
@@ -306,7 +311,8 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// [`E2eeError::NotApproved`] while the group is held, [`E2eeError::CertPending`] while
-    /// approvals are being fetched.
+    /// approvals are being fetched, [`E2eeError::MembersUnknown`] while the host is to be asked
+    /// about somebody.
     pub fn settle_group(
         &mut self,
         gid: &B64,
@@ -429,6 +435,7 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(match ext.kind {
             GroupKind::Personal => Some(HoldReason::Unapproved),
             GroupKind::Dm if !self.may_be_in(ext, fid)? => Some(HoldReason::NotInDm),
+            // Of a community that is only asked at a use of the group ([`Self::stranger`]).
             GroupKind::Dm | GroupKind::Scope => None,
         })
     }
@@ -450,8 +457,11 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// A member that does not belong into the group. Looked up at every use and not noted, as
-    /// who belongs into it may change without a commit.
+    /// who belongs into it may change without a commit. Fails if that cannot be told yet.
     fn stranger(&self, ext: &GroupExt, group: &MlsGroup) -> Result<Option<Held>, E2eeError> {
+        if ext.kind == GroupKind::Scope {
+            return self.outsider(ext, group);
+        }
         for m in group.members() {
             let device = HarmonyCredential::from_mls(&m.credential)?.device()?;
             if let Some(reason) = self.misplaced(ext, &device.fid.to_string())? {

@@ -57,6 +57,7 @@ mod channel;
 #[cfg(test)]
 mod hostile_tests;
 mod keys;
+mod people;
 mod trust;
 pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
@@ -484,6 +485,8 @@ pub struct E2eeEngine<S: Storage> {
     refused_leaf: Option<Held>,
     /// Groups that a later look at their members found to be held.
     newly_held: Vec<B64>,
+    /// Who has a leaf in a community's group and is no member.
+    outsiders: people::Outsiders,
     /// The messages for the personal group that wait for [`Self::owed_sent`].
     offered: Option<trust::Offered>,
     /// The engine of an attacker, which skips its own checks of who is in a group.
@@ -556,6 +559,7 @@ impl<S: Storage> E2eeEngine<S> {
             key_newly_proven: false,
             refused_leaf: None,
             newly_held: Vec::new(),
+            outsiders: people::Outsiders::new(),
             offered: None,
             #[cfg(test)]
             lax: false,
@@ -592,6 +596,7 @@ impl<S: Storage> E2eeEngine<S> {
             key_newly_proven: false,
             refused_leaf: None,
             newly_held: Vec::new(),
+            outsiders: people::Outsiders::new(),
             offered: None,
             #[cfg(test)]
             lax: false,
@@ -1268,7 +1273,9 @@ impl<S: Storage> E2eeEngine<S> {
         resolver: &dyn CertResolver,
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
         match self.settle_group(gid, resolver) {
-            Err(E2eeError::CertPending | E2eeError::NotApproved(_)) => Ok(Vec::new()),
+            Err(
+                E2eeError::CertPending | E2eeError::MembersUnknown | E2eeError::NotApproved(_),
+            ) => Ok(Vec::new()),
             other => other,
         }
     }

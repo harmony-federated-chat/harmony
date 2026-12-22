@@ -1080,3 +1080,147 @@ fn take_id(w: &mut World, d: &DeviceRef, gid: &B64) {
         e.storage.put(&key, &raw).unwrap();
     }
 }
+
+fn is_unknown<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
+    matches!(r, Err(E2eeError::MembersUnknown))
+}
+
+/// Nothing goes out in the community's group: no message, no call key, no history answer.
+fn nothing_goes_out(
+    w: &mut World,
+    d: &DeviceRef,
+    gid: &B64,
+    m: &DeviceRef,
+    why: impl Fn(&E2eeError) -> bool,
+) {
+    let expected = w.expected(GENERAL, gid);
+    let r = say(w, d, gid);
+    assert!(r.as_ref().is_err_and(&why), "{r:?}");
+    let r = w.engine(d).media_secret(gid, &expected);
+    assert!(r.as_ref().is_err_and(&why), "{r:?}");
+    let ev = wants(w, gid, GENERAL, gid, m);
+    let r = w.engine(d).answer_history_request(&ev, &expected);
+    assert!(r.as_ref().is_err_and(&why), "{r:?}");
+}
+
+/// Somebody the host does not name as a member is in a community's group, by a commit and by a
+/// tree. Before the host was asked and after it said no, nothing goes out; the removal is taken
+/// and made in the group as it is.
+#[test]
+fn nothing_is_sent_with_somebody_who_is_no_member() {
+    for by_tree in [false, true] {
+        let mut w = World::new();
+        w.hidden.insert(MALLORY.into());
+        let (a, b, gid) = community(&mut w);
+        say(&mut w, &a, &gid).unwrap();
+        let m = w.add_device(MALLORY, "m1");
+        w.external_join(&m, &gid, CommitKind::ExternalJoin);
+        w.pump();
+        let d = if by_tree {
+            let a2 = w.add_device(ALICE, "a2");
+            w.external_join(&a2, &gid, CommitKind::ExternalJoin);
+            w.pump();
+            a2
+        } else {
+            a.clone()
+        };
+        // The commit is taken: whoever joined may be a member the news of which is on its way.
+        let epoch = w.host.group(&gid).group.epoch;
+        assert_eq!(w.engine(&d).group_epoch(&gid), Some(epoch));
+        nothing_goes_out(&mut w, &d, &gid, &m, |e| matches!(e, E2eeError::MembersUnknown));
+        assert_eq!(w.engine(&d).held_by(&gid), None);
+        let ask = w.engine(&d).members_to_ask(&gid, false).unwrap();
+        assert_eq!(ask, [MALLORY.to_owned()].into());
+
+        let e = w.engine(&d);
+        assert!(e.note_no_member(common::HOST, COMMUNITY, MALLORY).unwrap());
+        assert_eq!(e.members_to_ask(&gid, false).unwrap(), [].into());
+        let why = e.held_by(&gid).unwrap();
+        assert_eq!((why.device, why.reason), (m.clone(), HoldReason::NotMember));
+        // Shown all the same.
+        let people = e.people_in_groups(common::HOST, COMMUNITY).unwrap();
+        assert!(people.contains(MALLORY), "{people:?}");
+        nothing_goes_out(&mut w, &d, &gid, &m, |e| matches!(e, E2eeError::NotApproved(_)));
+
+        // Removed by this device or by another one.
+        let by = if by_tree { &b } else { &d };
+        w.reconcile(&gid, by, &[], std::slice::from_ref(&m), false)
+            .unwrap();
+        w.pump();
+        let e = w.engine(&d);
+        assert_eq!(e.held_by(&gid), None);
+        assert_eq!(e.take_gone(common::HOST, COMMUNITY).unwrap(), [MALLORY]);
+        assert_eq!(e.take_gone(common::HOST, COMMUNITY).unwrap(), [""; 0]);
+        say(&mut w, &d, &gid).unwrap();
+    }
+}
+
+/// A member whose commit came before the news, one who left and is still in the group, and what
+/// is known after a restart.
+#[test]
+fn members_come_and_go_in_any_order() {
+    let mut w = World::new();
+    w.hidden.insert(BOB.into());
+    let (a, b, gid) = community(&mut w);
+    let r = say(&mut w, &a, &gid);
+    assert!(is_unknown(&r), "{r:?}");
+    let resolver = w.resolver.clone();
+    let r = w.engine(&a).settle_group(&gid, &resolver);
+    assert!(is_unknown(&r), "{r:?}");
+    w.hidden.clear();
+    say(&mut w, &a, &gid).unwrap();
+
+    // Asked before he left, answered after.
+    w.hidden.insert(BOB.into());
+    let clock = w.clock.clone();
+    let asked = clock.ms();
+    clock.advance(10);
+    let e = w.engine(&a);
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    e.note_members(common::HOST, COMMUNITY, [BOB.to_owned()], Some(asked))
+        .unwrap();
+    assert_eq!(e.held_by(&gid).unwrap().reason, HoldReason::NotMember);
+    // Not worth a word for ten seconds, and asked about again after five.
+    assert!(e.quiet_for(&gid).is_some());
+    assert_eq!(e.members_to_ask(&gid, true).unwrap(), [].into());
+    clock.advance(5_000);
+    assert_eq!(e.members_to_ask(&gid, true).unwrap(), [BOB.to_owned()].into());
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    clock.advance(5_000);
+    assert_eq!(e.quiet_for(&gid), None);
+    let r = say(&mut w, &a, &gid);
+    assert!(is_refused(&r), "{r:?}");
+    // He joins again.
+    w.hidden.clear();
+    say(&mut w, &a, &gid).unwrap();
+
+    // The confirmed are stored, somebody who is no member is asked about again.
+    w.hidden.insert(BOB.into());
+    let reload = |w: &mut World| {
+        let store = crate::MemoryStore::import(&w.engine(&a).storage().export().unwrap()).unwrap();
+        let clock = w.clock.clone();
+        w.dev(&a).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
+    };
+    reload(&mut w);
+    say(&mut w, &a, &gid).unwrap();
+    let e = w.engine(&a);
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    reload(&mut w);
+    let r = say(&mut w, &a, &gid);
+    assert!(is_unknown(&r), "{r:?}");
+    // Another host's word does not count, nor one about another community.
+    for (host, community) in [("evil.example", COMMUNITY), (common::HOST, "other")] {
+        let e = w.engine(&a);
+        e.note_members(host, community, [BOB.to_owned()], None)
+            .unwrap();
+        assert!(!e.note_no_member(host, community, BOB).unwrap());
+        let r = say(&mut w, &a, &gid);
+        assert!(is_unknown(&r), "{r:?}");
+    }
+    // Without a leaf nobody is an outsider.
+    w.reconcile(&gid, &a, &[], &[b], false).unwrap();
+    w.pump();
+    let e = w.engine(&a);
+    assert!(!e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    say(&mut w, &a, &gid).unwrap();
+}

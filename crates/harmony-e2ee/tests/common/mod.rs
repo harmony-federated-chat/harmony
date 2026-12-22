@@ -6,7 +6,7 @@
 
 #![allow(dead_code, clippy::missing_panics_doc)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -328,6 +328,8 @@ pub struct World {
     /// Who the host says is in a DM, and whether that is a one-to-one DM. Without an entry:
     /// whoever is in its group.
     pub participants: HashMap<String, (Vec<String>, bool)>,
+    /// People the host does not name as members of its communities. Everybody else is one.
+    pub hidden: BTreeSet<String>,
 }
 
 pub fn dref(fid: &str, session: &str) -> DeviceRef {
@@ -346,6 +348,7 @@ impl World {
             identities: HashMap::new(),
             approved_devices: Vec::new(),
             participants: HashMap::new(),
+            hidden: BTreeSet::new(),
         }
     }
 
@@ -466,8 +469,21 @@ impl World {
         self.devs.get_mut(d).unwrap()
     }
 
+    /// The device's engine, which knows who the host says is in its communities.
     pub fn engine(&mut self, d: &DeviceRef) -> &mut E2eeEngine<MemoryStore> {
-        &mut self.devs.get_mut(d).unwrap().engine
+        let people = self.devs.keys().map(|d| d.fid.clone());
+        let people: BTreeSet<_> = people.filter(|f| !self.hidden.contains(f)).collect();
+        let engine = &mut self.devs.get_mut(d).unwrap().engine;
+        let groups = self.host.groups.values();
+        let communities: BTreeSet<_> = groups
+            .filter_map(|g| g.group.community_id.as_ref())
+            .collect();
+        for community in communities {
+            engine
+                .note_members(HOST, community, people.clone(), None)
+                .unwrap();
+        }
+        engine
     }
 
     /// `mls.group_needed` to `creator`, then `POST /mls/groups`.

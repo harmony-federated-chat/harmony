@@ -19,6 +19,10 @@ pub enum E2eeError {
     /// A certificate needed for a check is not available yet; retry later.
     #[error("certificate not available yet")]
     CertPending,
+    /// The host was not asked yet whether everybody in a community's group is a member
+    /// ([`crate::E2eeEngine::members_to_ask`]).
+    #[error("the community's members are not known yet")]
+    MembersUnknown,
     /// The `harmony_group` extension does not match what the host announced (§4.2.3).
     #[error("group extension mismatch")]
     GroupMismatch,
