@@ -4,10 +4,10 @@
 //! Account-level calls of the chat client: the key backup (vault, spec §4.9), abuse reports
 //! (§5.9.7) and public images for avatars and community icons (§7).
 
-use harmony_e2ee::E2eeError;
 use harmony_e2ee::content::Evidence;
 use harmony_e2ee::vault::{Record, Wrapper};
 use harmony_e2ee::wire::VaultInfo;
+use harmony_e2ee::{E2eeError, VaultImport};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -391,9 +391,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// If this device has no vault key or the records do not open.
-    pub async fn vault_download(&self) -> ChatResult<usize> {
-        let mut restored = 0;
+    /// If this device has no vault key. Records that do not open are only counted.
+    pub async fn vault_download(&self) -> ChatResult<VaultImport> {
+        let mut restored = VaultImport::default();
         let mut after: Option<String> = None;
         loop {
             let mut query = vec![("limit", "100".to_owned())];
@@ -406,7 +406,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 .await?;
             {
                 let mut engine = self.engine().lock().await;
-                restored += engine.vault_import_records(&page.items).map_err(e2ee)?;
+                let done = engine.vault_import_records(&page.items).map_err(e2ee)?;
+                restored.keys += done.keys;
+                restored.skipped += done.skipped;
                 super::inner::Inner::save(&engine);
             }
             match page.next.as_ref().and_then(Value::as_str) {
@@ -425,7 +427,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if the code does
     /// not open it (nothing is kept then).
-    pub async fn vault_restore_with_recovery_code(&self, code: &str) -> ChatResult<usize> {
+    pub async fn vault_restore_with_recovery_code(&self, code: &str) -> ChatResult<VaultImport> {
         self.vault_unlock(VaultSecret::Recovery(code)).await?;
         self.vault_download().await
     }
@@ -443,7 +445,7 @@ impl<S: ClientStorage> ChatClient<S> {
         &self,
         credential_id: &[u8],
         prf_output: &[u8; 32],
-    ) -> ChatResult<usize> {
+    ) -> ChatResult<VaultImport> {
         self.vault_unlock(VaultSecret::Passkey {
             credential_id,
             prf_output,

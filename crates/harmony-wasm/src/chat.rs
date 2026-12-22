@@ -1235,16 +1235,20 @@ chat_methods! {
         Ok(JsValue::UNDEFINED)
     };
     /// On an approved device without the backup's key: opens the backup with a passkey of
-    /// `provider` and restores its keys; returns how many.
+    /// `provider` and restores its keys; returns how many keys, and how many records of the
+    /// backup did not open (sealed by a device for an earlier backup) and were left out.
     "restoreWithPasskey" fn restore_with_passkey(
         #[wasm_bindgen(unchecked_param_type = "PrfProvider")] provider: JsValue
-    ) -> "Promise<number>" = |c| {
+    ) -> "Promise<{ keys: number; skipped: number }>" = |c| {
         let (id, output) = passkey_output(&c, &provider).await?;
-        Ok(JsValue::from(c.vault_restore_with_passkey(&id, &output).await.map_err(chat_error)?))
+        let done = c.vault_restore_with_passkey(&id, &output).await.map_err(chat_error)?;
+        Ok(to_js(&serde_json::json!({ "keys": done.keys, "skipped": done.skipped })))
     };
     /// On an approved device: the same with a recovery code.
-    "restoreWithRecoveryCode" fn restore_with_recovery_code(code: String) -> "Promise<number>" =
-        |c| Ok(JsValue::from(c.vault_restore_with_recovery_code(&code).await.map_err(chat_error)?));
+    "restoreWithRecoveryCode" fn restore_with_recovery_code(code: String) -> "Promise<{ keys: number; skipped: number }>" = |c| {
+        let done = c.vault_restore_with_recovery_code(&code).await.map_err(chat_error)?;
+        Ok(to_js(&serde_json::json!({ "keys": done.keys, "skipped": done.skipped })))
+    };
 }
 
 /// A report as JSON, with `evidence_view` (the message the evidence shows).

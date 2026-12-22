@@ -252,7 +252,7 @@ fn new_device_recovers_history_from_vault_with_prf() {
     w.engine(&a3)
         .vault_unlock_prf(&info, b"passkey-1", &prf)
         .unwrap();
-    assert!(w.engine(&a3).vault_import_records(&records).unwrap() > 0);
+    assert!(w.engine(&a3).vault_import_records(&records).unwrap().keys > 0);
     assert_eq!(ready_texts(&w.texts(&a3, GENERAL)), ["old message"]);
     // Everyone sees the new device's messages.
     w.send(&a3, GENERAL, "from a3");
@@ -354,6 +354,11 @@ fn out_of_order_and_duplicate_delivery() {
             epoch: 4,
         }],
     };
+    let epochs = w.host.key_epochs(GENERAL);
+    assert!(
+        w.engine(&c).missing_history(GENERAL, &epochs).is_some(),
+        "only keys that were asked for are taken"
+    );
     let m = w.engine(&b).answer_history_request(&ev).unwrap().remove(0);
     w.route_app(&b, &m);
     w.route_app(&b, &m);
@@ -951,66 +956,36 @@ fn an_unanswered_external_join_stores_no_key_and_is_listed() {
     let epoch = req.epoch + 1;
     assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_none());
     assert_eq!(
-        w.engine(&a3).unconfirmed_external_joins().unwrap(),
+        w.engine(&a3).unconfirmed_external_joins(HOST).unwrap(),
         std::slice::from_ref(&gid)
     );
+    // R4: only the host of the group hears of it, and the need to join lasts until it worked.
+    let other = "other.example";
+    assert_eq!(
+        w.engine(&a3)
+            .unconfirmed_external_joins(other)
+            .unwrap()
+            .len(),
+        0
+    );
+    w.engine(&a3).external_join_rejected(&gid).unwrap();
+    assert_eq!(
+        w.engine(&a3).rejoins(HOST).unwrap(),
+        std::slice::from_ref(&gid)
+    );
+    assert_eq!(w.engine(&a3).rejoins(other).unwrap().len(), 0);
+    w.engine(&a3)
+        .external_join(HOST, &group, &info, CommitKind::ExternalJoin, &resolver)
+        .unwrap();
     w.engine(&a3).external_join_accepted(&gid).unwrap();
-    assert_eq!(w.engine(&a3).unconfirmed_external_joins().unwrap().len(), 0);
+    assert_eq!(w.engine(&a3).rejoins(HOST).unwrap().len(), 0);
+    assert_eq!(
+        w.engine(&a3)
+            .unconfirmed_external_joins(HOST)
+            .unwrap()
+            .len(),
+        0
+    );
     w.bind_channel(GENERAL, &gid);
     assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_some());
-}
-
-/// E5 repair: an old store with a wrong confirmed key asks again and replaces it only when a
-/// message verifies with the new key; a hostile message does not throw a good key away.
-#[test]
-fn a_wrong_stored_key_is_repaired_and_a_good_one_survives() {
-    let mut w = World::new();
-    let a = w.add_device("alice@a.example", "a1");
-    let b = w.add_device("bob@b.example", "b1");
-    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
-    w.bind_channel(GENERAL, &gid);
-    w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
-    w.pump();
-    let epoch = w.host.group(&gid).group.epoch;
-    let sent = w.send(&a, GENERAL, "hello");
-    let path = format!("hk/{gid}/{epoch:020}/~");
-    let raw = w.engine(&b).storage().get(&path).unwrap().unwrap();
-    // A record as an old version wrote it: no fields of the new versions.
-    let mut rec: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    for f in ["own_live", "suspect", "candidate", "repairs"] {
-        rec.as_object_mut().unwrap().remove(f);
-    }
-    let good = rec.clone();
-    let put = |w: &mut World, v: &serde_json::Value| {
-        w.engine(&b)
-            .storage()
-            .put(&path, &serde_json::to_vec(v).unwrap())
-            .unwrap();
-    };
-    // A hostile message with a good old key: nothing is lost.
-    put(&mut w, &good);
-    let mut hostile = sent.clone();
-    let mut bytes = hostile.ciphertext.as_slice().to_vec();
-    bytes[0] ^= 1;
-    hostile.ciphertext = B64(bytes);
-    let resolver = w.resolver.clone();
-    assert!(matches!(
-        w.engine(&b).decrypt(&hostile, &resolver),
-        Decrypted::PendingKey
-    ));
-    assert!(matches!(
-        w.engine(&b).decrypt(&sent, &resolver),
-        Decrypted::Ready(_)
-    ));
-    // A wrong key: PendingKey, treated as missing, and a history share repairs it.
-    let mut wrong = good.clone();
-    wrong["entry"]["key"] = serde_json::to_value(B64(vec![7u8; 32])).unwrap();
-    put(&mut w, &wrong);
-    assert!(matches!(
-        w.engine(&b).decrypt(&sent, &resolver),
-        Decrypted::PendingKey
-    ));
-    assert!(w.engine(&b).history_key(GENERAL, &gid, epoch).is_none());
-    w.request_history(&b, GENERAL);
-    assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["hello"]);
 }

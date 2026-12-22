@@ -378,6 +378,22 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
+    /// Drops the encryption state of a group, as a crash in the middle of a join did; for tests.
+    ///
+    /// # Errors
+    ///
+    /// If the id is malformed or storage fails.
+    #[doc(hidden)]
+    pub async fn forget_group_for_tests(&self, group_id: &str) -> ChatResult<()> {
+        let gid = harmony_e2ee::B64::decode(group_id)
+            .map(harmony_e2ee::B64)
+            .ok_or_else(|| ChatError::protocol("group id"))?;
+        let mut engine = self.inner.engine.lock().await;
+        engine.forget_group(&gid)?;
+        Inner::save(&engine);
+        Ok(())
+    }
+
     /// Replaces the session's ID-Cert after renewal (core §9.1).
     ///
     /// # Errors

@@ -109,6 +109,18 @@ fn is_refusal(err: &ChatError) -> bool {
     )
 }
 
+/// The host says that there is no such thing for this device.
+fn is_shut_out(err: &ChatError) -> bool {
+    is_refusal(err)
+        && matches!(
+            err,
+            ChatError::Api {
+                status: 403 | 404,
+                ..
+            }
+        )
+}
+
 fn b64_of(value: &Value) -> ChatResult<B64> {
     value
         .as_str()
@@ -194,12 +206,6 @@ impl<S: ClientStorage> Inner<S> {
     /// New keys arrived: tell the application and retry the messages announced as pending.
     pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
-        // The vault belongs to the home server; the engine and its keys are shared by all hosts.
-        if let Some(registry) = self.registry.upgrade()
-            && let Some(home) = registry.all().into_iter().find(|h| h.home)
-        {
-            home.vault_upload_soon().await;
-        }
         self.voice_push_keys().await;
         let resets = self.engine.lock().await.take_approval_resets();
         for fid in resets.unwrap_or_default() {
@@ -211,18 +217,17 @@ impl<S: ClientStorage> Inner<S> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        let mut without_key: Vec<String> = Vec::new();
         for raw in waiting {
             match self.message_from(&raw).await {
                 Ok(m) if matches!(m.content, MessageContent::Ready(_)) => {
                     self.emit(Event::MessageDecrypted(m));
                 }
                 Ok(m) if matches!(m.content, MessageContent::Pending(_)) => {
-                    if m.content == MessageContent::Pending(Pending::Key) {
-                        // The keys were not there when the request was made, or only some
-                        // arrived: ask again for what is still missing.
-                        if let Err(err) = self.ensure_history(&m.channel_id, true).await {
-                            tracing::debug!(%err, "history request failed");
-                        }
+                    if m.content == MessageContent::Pending(Pending::Key)
+                        && !without_key.contains(&m.channel_id)
+                    {
+                        without_key.push(m.channel_id);
                     }
                     let mut pending = self
                         .pending
@@ -232,6 +237,20 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 _ => {}
             }
+        }
+        // The keys were not there when the request was made, or only some arrived: ask again
+        // for what is still missing.
+        for channel in without_key {
+            if let Err(err) = self.ensure_history(&channel, true).await {
+                tracing::debug!(%err, "history request failed");
+            }
+        }
+        // Last, because reading the waiting messages is what proves a shared key. The vault
+        // belongs to the home server; the engine and its keys are shared by all hosts.
+        if let Some(registry) = self.registry.upgrade()
+            && let Some(home) = registry.all().into_iter().find(|h| h.home)
+        {
+            home.vault_upload_soon().await;
         }
     }
 
@@ -705,7 +724,7 @@ impl<S: ClientStorage> Inner<S> {
             .engine
             .lock()
             .await
-            .unconfirmed_external_joins()
+            .unconfirmed_external_joins(&self.host)
             .unwrap_or_default();
         for gid in unanswered {
             tracing::warn!(group = %gid, "an external join was never answered; asking the host");
@@ -714,6 +733,7 @@ impl<S: ClientStorage> Inner<S> {
         if let Err(err) = self.sync_mls(&groups).await {
             tracing::warn!(%err, "resynchronising the encryption state failed");
         }
+        self.rejoin_lost_groups(&groups).await;
         // Publish the DM request key before saying ready: a request sent right after `Ready`
         // must find a key, or it arrives without its sealed first message (spec §4.3.8).
         if let Err(err) = self.ensure_request_key().await {
@@ -730,6 +750,47 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
+    /// Joins again the groups of this host that a join was begun for and never made, and those
+    /// the host counts this device in (`members`) while the engine has no state for them. What
+    /// fails is tried again at the next `ready`.
+    async fn rejoin_lost_groups(self: &Arc<Self>, members: &[B64]) {
+        let lost: Vec<B64> = {
+            let mut engine = self.engine.lock().await;
+            let unanswered = engine
+                .unconfirmed_external_joins(&self.host)
+                .unwrap_or_default();
+            // A Welcome that waits for a certificate brings the group later.
+            let welcomed: Vec<Value> = self
+                .welcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|w| w["group_id"].clone())
+                .collect();
+            for gid in members {
+                if engine.group_epoch(gid).is_none()
+                    && !welcomed.iter().any(|w| w.as_str() == Some(&gid.to_b64u()))
+                    && let Err(err) = engine.set_rejoin(&self.host, gid)
+                {
+                    tracing::warn!(%err, "cannot note that a group has to be joined again");
+                }
+            }
+            Self::save(&engine);
+            engine
+                .rejoins(&self.host)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|g| !unanswered.contains(g))
+                .collect()
+        };
+        for gid in lost {
+            tracing::warn!(group = %gid, "this device lacks a group it belongs to; joining again");
+            if let Err(err) = self.external_join(&gid, CommitKind::Resync).await {
+                tracing::warn!(%err, "rejoining failed");
+            }
+        }
+    }
+
     async fn sync_mls(&self, groups: &[B64]) -> ChatResult<()> {
         if self.home {
             self.ensure_key_packages().await?;
@@ -741,7 +802,10 @@ impl<S: ClientStorage> Inner<S> {
             }
         }
         for gid in groups {
-            self.catch_up(gid).await?;
+            // One group that cannot catch up must not hold up the others.
+            if let Err(err) = self.catch_up(gid).await {
+                tracing::warn!(%err, group = %gid, "catching up failed");
+            }
         }
         let mut after = String::new();
         loop {
@@ -1114,8 +1178,19 @@ impl<S: ClientStorage> Inner<S> {
         kind: CommitKind,
     ) -> ChatResult<()> {
         for _ in 0..3 {
-            if self.external_join_once(gid, kind).await? {
-                return Ok(());
+            match self.external_join_once(gid, kind).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(err) => {
+                    // The host does not want this device in the group (any more); if that
+                    // changes, it says so with `mls.join_needed` or `ready`.
+                    if is_shut_out(&err) {
+                        let mut engine = self.engine.lock().await;
+                        engine.clear_rejoin(gid)?;
+                        Self::save(&engine);
+                    }
+                    return Err(err);
+                }
             }
         }
         Err(ChatError::protocol(
@@ -1183,12 +1258,18 @@ impl<S: ClientStorage> Inner<S> {
         else {
             return Ok(true);
         };
-        let page = self
+        let page = match self
             .api
             .get(&format!(
                 "/mls/groups/{gid}/commits?after_epoch={base}&limit=1"
             ))
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            // A host that shows this device nothing of the group did not take the join.
+            Err(err) if is_shut_out(&err) => Value::Null,
+            Err(err) => return Err(err),
+        };
         let won = page["items"]
             .as_array()
             .and_then(|i| i.first())
@@ -1412,18 +1493,25 @@ impl<S: ClientStorage> Inner<S> {
                 _ => break,
             }
         }
-        let body = self
-            .engine
-            .lock()
-            .await
-            .missing_history(channel_id, &epochs);
-        if let Some(body) = body {
-            self.api
+        let body = {
+            let mut engine = self.engine.lock().await;
+            let body = engine.missing_history(channel_id, &epochs);
+            if body.is_some() {
+                Self::save(&engine);
+            }
+            body
+        };
+        if let Some(body) = body
+            && let Err(err) = self
+                .api
                 .post(
                     "/history/requests",
                     &serde_json::to_value(&body).map_err(ChatError::crypto)?,
                 )
-                .await?;
+                .await
+        {
+            self.engine.lock().await.history_request_failed(&body);
+            return Err(err);
         }
         Ok(())
     }

@@ -1041,7 +1041,7 @@ async fn a_recovery_code_restores_the_key_backup_on_a_new_device() {
         .vault_restore_with_recovery_code(&code)
         .await
         .unwrap();
-    assert!(restored >= 1, "{restored} keys restored");
+    assert!(restored.keys >= 1, "{restored:?}");
     one.stop();
     two.stop();
 }
@@ -4493,6 +4493,38 @@ async fn a_renewed_certificate_is_applied_to_the_client() {
     alice.c().send_text(&general, "new cert").await.unwrap();
     let new = bob.expect_text(&general, "new cert").await;
     assert_ne!(old.envelope.cert_serial, new.envelope.cert_serial);
+    alice.stop();
+    bob.stop();
+}
+
+/// R4: a device that lost a group the host counts it in joins again when it connects, also when
+/// the first attempt fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_group_is_joined_again_until_it_works() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    let gid = sent.envelope.group_id.to_b64u();
+    bob.c().forget_group_for_tests(&gid).await.unwrap();
+    bob.stop();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/group-info", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    bob.stop();
+    faults.clear();
+    bob.boot(&w).await;
+    bob.c().send_text(&general, "back").await.unwrap();
+    alice.expect_text(&general, "back").await;
+    alice.c().send_text(&general, "welcome back").await.unwrap();
+    bob.expect_text(&general, "welcome back").await;
     alice.stop();
     bob.stop();
 }
