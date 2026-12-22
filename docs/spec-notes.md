@@ -689,6 +689,20 @@ reasoning.
   certificate must be removed.
 
 
+## harmony-chat §4.4 Leases and stored state around a restart
+
+- **Leases come again.** `ready` is followed by the live leases of the device, unchanged
+  (`scope::resend_leases`). Their time is not extended, so a device that reconnects again and
+  again cannot keep one. A new lease instead would void a commit that is on its way.
+- **Turns.** `chat_leases.expired` marks leases that ran out. Their devices are asked last, the
+  latest at the end, until they commit to the group.
+- **After a restart** a pending commit is looked up in the host's log. If it is not there and a
+  lease comes, a new commit is made with new key packages; the old one is not posted again. Should
+  it still arrive first, the new one is refused and the group is joined again by resync.
+- **Requests that change MLS state** run in a task of their own (`mls::detached`), as those of
+  harmony-voice do: axum drops a handler when its client goes away, and the Welcome of a stored
+  commit was then not sent until the added device reconnected.
+
 ## §7 Services and §9.8 Private key backups
 
 The pinned spec fixes none of the route shapes; it points to the API documentation. Harmony's

@@ -208,6 +208,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.
 
 ### Fixed
+- Messages stayed unreadable for 40 s, or were not sent at all, when the device that adds a new member restarted (a page reload) right after somebody joined. Server: a device that connects gets the leases it still holds again; a commit, a new group and MLS messages are delivered also when the sender's connection is gone by then. Client library: a commit, join, group or MLS message is stored before it is posted, and a Welcome before it is deleted at the server; a commit whose answer was lost is merged from the server's log instead of joining the group again; a message sent with a state older than the device's last commit goes out after the group was joined again, where `send_message` failed with `OwnCommitMismatch`.
+- Server: after a lease ran out, the devices that let one expire are asked last (migration 0243), so one that never commits no longer holds up every change of a group.
+- Client library: a kicked member who is let in again can read without reconnecting. The Welcome replaces the old group once it passed every check; one that fails changes nothing.
 - Client library and wasm: a private key is stored before its public part is published. A web page reloaded right after the first sign-in could lose the DM request key, so message requests showed no text.
 - Server: the lease to reconcile a group is no longer given to a device the group is to lose, which left a removed member in it until the lease ran out.
 
