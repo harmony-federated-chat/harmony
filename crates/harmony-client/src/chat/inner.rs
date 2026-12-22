@@ -1439,8 +1439,6 @@ impl<S: ClientStorage> Inner<S> {
             let mut pause = SETTLE_PAUSE;
             let mut failures: u32 = 0;
             let mut late = false;
-            // Something kept a call from sending since the last success.
-            let mut silent = false;
             let mut refusals: u32 = 0;
             let mut asked_again: u32 = 0;
             let mut told = false;
@@ -1453,8 +1451,8 @@ impl<S: ClientStorage> Inner<S> {
                 late |= asked;
                 match result {
                     Ok(()) => {
-                        if refusals > 0 || asked || silent {
-                            // A call that was silent goes on.
+                        if this.call_is_held() {
+                            // A call that was silent goes on, whoever brought the news.
                             this.voice_push_keys().await;
                         }
                         this.look_again_later(&gid);
@@ -1471,14 +1469,12 @@ impl<S: ClientStorage> Inner<S> {
                             settling.insert(key.clone(), false);
                         }
                         late = true;
-                        silent = false;
                         told = false;
                         refusals = 0;
                         pause = SETTLE_PAUSE;
                     }
                     Err(err) => {
                         late = true;
-                        silent |= asked;
                         tracing::warn!(%err, group = %gid, "the group is not up to date yet");
                         if is_not_approved(&err)
                             && refusals >= 3

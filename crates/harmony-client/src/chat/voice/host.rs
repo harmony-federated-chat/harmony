@@ -924,13 +924,9 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 return;
             }
-            // A member is still to be looked at again.
-            Err(E2eeError::CertPending) => {
-                session.hold_media(false);
-                return;
-            }
-            // The host is asked about somebody in it; then the call goes on.
-            Err(E2eeError::MembersUnknown) => {
+            // A member is still to be looked at again, or the host is asked about somebody in
+            // it; then the call goes on.
+            Err(E2eeError::CertPending | E2eeError::MembersUnknown) => {
                 session.hold_media(false);
                 drop(engine);
                 self.look_at_held(vec![gid]);
@@ -958,6 +954,28 @@ impl<S: ClientStorage> Inner<S> {
                 })
                 .collect(),
         });
+    }
+
+    /// Whether this host's call sends nothing because its group is held.
+    pub(crate) fn call_is_held(&self) -> bool {
+        self.voice_session().is_some_and(|s| s.is_held())
+    }
+
+    /// Something was heard that the held call may have waited for: it tries again.
+    pub(crate) fn resume_call_soon(&self) {
+        if !self.call_is_held() {
+            return;
+        }
+        let Some(this) = self
+            .registry
+            .upgrade()
+            .and_then(|r| r.connected(&self.host))
+        else {
+            return;
+        };
+        let again: BoxFuture<'static, ()> =
+            Box::pin(async move { this.voice_push_keys().await });
+        super::super::life::spawn(&self.life, again);
     }
 
     /// The group named for the room does not fit it (§4.3.9): no keys come from it. What is

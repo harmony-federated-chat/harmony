@@ -46,6 +46,8 @@ pub(crate) struct VoiceSession {
     /// The media group and epoch of the keys the media has last been given.
     /// What the media got last; without an own leaf while the call is held.
     keys: StdMutex<Option<KeyUpdate>>,
+    /// The call sends nothing until the media gets keys again.
+    held: AtomicBool,
     /// The application knows why the call is held.
     told_held: AtomicBool,
     retry_after: Duration,
@@ -80,6 +82,7 @@ impl VoiceSession {
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
             keys: StdMutex::default(),
+            held: AtomicBool::new(false),
             told_held: AtomicBool::new(false),
             retry_after: RETRY_AFTER,
             rate_limit_floor: Duration::from_secs(1),
@@ -95,6 +98,7 @@ impl VoiceSession {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
+        self.held.store(false, Ordering::SeqCst);
         self.told_held.store(false, Ordering::SeqCst);
         {
             let mut last = self
@@ -119,6 +123,7 @@ impl VoiceSession {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
+        self.held.store(true, Ordering::SeqCst);
         let stop = {
             let mut last = self
                 .keys
@@ -134,6 +139,11 @@ impl VoiceSession {
             self.media.set_media_keys(update);
         }
         tell && !self.told_held.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether the call waits for [`Self::set_media_keys`] since [`Self::hold_media`].
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]

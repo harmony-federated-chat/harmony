@@ -115,8 +115,9 @@ impl<S: ClientStorage> Inner<S> {
         let result = match name {
             "member.add" | "member.update" => {
                 let r = engine.note_members(&self.host, community, [fid.to_owned()], None);
-                // A group may be waiting for just that.
+                // A group or a call may be waiting for just that.
                 self.wake_groups();
+                self.resume_call_soon();
                 if let Some(shown) = lock(&self.lists.shown).get_mut(community) {
                     shown.insert(fid.to_owned());
                 }
@@ -275,6 +276,7 @@ impl<S: ClientStorage> Inner<S> {
         Self::save(&engine);
         drop(engine);
         self.wake_groups();
+        self.resume_call_soon();
         Ok(())
     }
 

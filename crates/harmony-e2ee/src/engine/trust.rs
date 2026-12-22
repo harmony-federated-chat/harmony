@@ -226,6 +226,16 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(())
     }
 
+    /// [`Self::first_root_seen`]; for tests of other crates.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    #[doc(hidden)]
+    pub fn look_again_for_tests(&self, fid: &str) -> Result<(), E2eeError> {
+        self.first_root_seen(fid)
+    }
+
     /// Looks again at members that were accepted earlier: in all groups those of an actor whose
     /// first root was seen, and in `gid` all of them after an older version used the group.
     /// Those without an approval hold the group from now on. What cannot be told yet stays due.

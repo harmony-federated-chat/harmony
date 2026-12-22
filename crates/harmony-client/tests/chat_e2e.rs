@@ -6948,3 +6948,110 @@ async fn whoever_leaves_is_gone_although_an_old_group_has_them() {
         alice.boot(&w).await;
     }
 }
+
+/// J2: bob is in a call when carol's commit comes, and the news that she is a member while his
+/// client still reads the group's commits. The call goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_goes_on_when_the_news_about_a_member_comes_by_itself() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    has_group(&w, &room).await;
+    bob.stop();
+    let (url, faults) = fault_proxy(&w.url).await;
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut bob, &room, &media).await;
+    let before = keys_at(&media, 0).await;
+    // He knows her device from elsewhere, so that her commit is taken at once.
+    let (other, chat) = community(&carol).await;
+    join(&carol, &other, &bob).await;
+    carol.c().send_text(&chat, "hi").await.unwrap();
+    bob.expect_text(&chat, "hi").await;
+    // Everything else that would bring the call new keys is over.
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    refusals(&mut bob).await;
+    faults.delay_next("GET", "/commits", usize::MAX, Duration::from_secs(2));
+    sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, $3)")
+        .bind(&community_id)
+        .bind(&carol_fid)
+        .bind(now_ms())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let group = channel_group_of(&w, &room).await;
+    let joining = {
+        let (carol, group) = (carol.c().clone(), group.clone());
+        tokio::spawn(async move { carol.rejoin_group_for_tests(&group).await })
+    };
+    eventually("the call stops", || {
+        let silent = media.keys().last().is_some_and(|k| k.own_leaf.is_none());
+        async move { silent }
+    })
+    .await;
+    // The application opens her profile.
+    bob.c()
+        .get_member(&community_id, &carol_fid)
+        .await
+        .unwrap();
+    joining.await.unwrap().unwrap();
+    eventually("the call goes on", || {
+        let last = media.keys().last().cloned();
+        let on = last.is_some_and(|k| k.own_leaf.is_some() && k.epoch > before.epoch);
+        async move { on }
+    })
+    .await;
+    assert_eq!(refusals(&mut bob).await, [""; 0]);
+}
+
+/// J2: alice is to be looked at again and her certificates are on their way: the call is silent
+/// until they are there, and no longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_goes_on_when_a_certificate_arrives() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    has_group(&w, &room).await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut bob, &room, &media).await;
+    assert!(keys_at(&media, 0).await.own_leaf.is_some());
+    w.directory.hold(&alice_fid);
+    bob.c().look_again_for_tests(&alice_fid).await.unwrap();
+    assert_eq!(media.keys().last().unwrap().own_leaf, None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(media.keys().last().unwrap().own_leaf, None);
+    w.directory.release(&alice_fid);
+    eventually("the call goes on", || {
+        let sends = media.keys().last().is_some_and(|k| k.own_leaf.is_some());
+        async move { sends }
+    })
+    .await;
+}
+
+async fn has_group(w: &World, channel: &str) {
+    eventually("the channel has a group", || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT group_id FROM chat_channels WHERE id = $1")
+            .bind(channel)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+}

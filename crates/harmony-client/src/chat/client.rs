@@ -422,6 +422,18 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
+    /// Has an actor's devices looked at once more, as when their first root is seen; for tests.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    #[doc(hidden)]
+    pub async fn look_again_for_tests(&self, fid: &str) -> ChatResult<()> {
+        self.inner.engine.lock().await.look_again_for_tests(fid)?;
+        self.inner.voice_push_keys().await;
+        Ok(())
+    }
+
     /// Notes that a group has to be joined again, as a commit that did not fit does; for tests.
     ///
     /// # Errors
