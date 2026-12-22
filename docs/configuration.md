@@ -42,7 +42,7 @@ password are never printed.
 | `HARMONY_MIGRATION_RESIGN_WINDOW_SECS` | `migration_resign_window_secs` | `604800` | How long a re-signing permission lasts after the old actor's key trials passed (core §12.3 `expires`). |
 | `HARMONY_MIGRATION_RESIGN_INTERVAL_SECS` | `migration_resign_interval_secs` | `0` | Seconds a client must wait between re-signed batches (`Retry-After`, core §12.4.2.2). `0` means none; at most `65535`. |
 | `HARMONY_MIGRATION_RESIGN_BODY_LIMIT` | `migration_resign_body_limit` | `4194304` | The largest HTTP body of re-signed messages in bytes, announced in `X-P2-Return-Body-Size-Limit` (core §12.4.2.1). `0` means none. |
-| `HARMONY_MIGRATION_IMPORT_MAX_BYTES` | `migration_import_max_bytes` | `268435456` | The largest data import archive, compressed and unpacked (core §12.5). |
+| `HARMONY_MIGRATION_IMPORT_MAX_BYTES` | `migration_import_max_bytes` | `268435456` | The largest data import archive, compressed and unpacked (core §12.5). The archive is held in memory while it is imported; send it without `Content-Encoding`, one import per actor at a time. |
 | `HARMONY_RAWR_ENABLED` | `rawr_enabled` | `true` | Whether the server stores resources addressed with relative roots (core §12.6). With `false`, `/.p2/core/resource` answers 404. |
 | `HARMONY_RAWR_MAX_BYTES` | `rawr_max_bytes` | `16777216` | The largest RawR resource. |
 | `HARMONY_COMMUNITY_CREATION_LOCAL` | `community_creation_local` | `everyone` | Who of this server's own people may create communities here: `everyone`, or `admins` (only server administrators, as the identity provider says). |

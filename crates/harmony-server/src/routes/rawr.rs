@@ -14,8 +14,8 @@
 
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    body::Body,
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -30,6 +30,7 @@ use crate::{
     capabilities::{Capabilities, Endpoint},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     gateway::SessionAuthenticator,
+    http::{BodyError, read_body},
     repo::{RawrRepo, Resource},
 };
 
@@ -52,7 +53,6 @@ pub fn routes() -> Router<AppState> {
         .route("/", post(upload))
         .route("/{id}", get(download).delete(remove))
         .route("/{id}/access", put(set_access))
-        .layer(DefaultBodyLimit::disable())
 }
 
 /// Media types and the file extensions the export uses for them (§12.7: "file extensions are
@@ -111,14 +111,20 @@ fn served_type(stored: &str) -> &str {
 async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response, ApiError> {
     enabled(&state)?;
     let (fid, _) = caller(&state, &headers).await?;
     let max = state.config.migration.rawr_max_bytes;
-    if body.is_empty() || body.len() > max {
-        return Err(ApiError::new(ErrorCode::PayloadTooLarge)
-            .detail(format!("a resource is 1 to {max} bytes")));
+    let size_error = || {
+        ApiError::new(ErrorCode::PayloadTooLarge).detail(format!("a resource is 1 to {max} bytes"))
+    };
+    let body = read_body(body, max).await.map_err(|e| match e {
+        BodyError::TooLarge => size_error(),
+        broken @ BodyError::Broken => broken.into(),
+    })?;
+    if body.is_empty() {
+        return Err(size_error());
     }
     let content_type = headers
         .get(header::CONTENT_TYPE)

@@ -4,8 +4,11 @@
 //! HTTP conventions (§5.4-5.6): request context, error normalisation,
 //! zstd compression, body limit and timeout.
 
+use std::pin::Pin;
+
 use axum::{
     Router,
+    body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -19,9 +22,84 @@ use tower_http::{
 
 use crate::{
     Config,
+    capabilities::CORE_BASE_PATH,
     error::{ApiError, ErrorCode},
     telemetry,
 };
+
+/// Why the body of an upload could not be read.
+pub(crate) enum BodyError {
+    /// It is longer than the route's limit.
+    TooLarge,
+    /// It broke off or does not decompress.
+    Broken,
+}
+
+impl From<BodyError> for ApiError {
+    fn from(err: BodyError) -> Self {
+        match err {
+            BodyError::TooLarge => Self::new(ErrorCode::PayloadTooLarge),
+            BodyError::Broken => {
+                Self::new(ErrorCode::BadRequest).detail("the body could not be read")
+            }
+        }
+    }
+}
+
+/// The next piece of an upload, or `None` at its end. `read` counts the bytes so far; more than
+/// `limit` of them (after decompression) is an error.
+///
+/// The upload routes take [`Body`] and read it with this or [`read_body`] only after they have
+/// checked the caller, so that nobody else can make the server hold a large body.
+pub(crate) async fn next_chunk(
+    body: &mut Body,
+    read: &mut u64,
+    limit: u64,
+) -> Result<Option<Bytes>, BodyError> {
+    loop {
+        let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+        else {
+            return Ok(None);
+        };
+        // Anything but data (trailers) is skipped.
+        if let Ok(data) = frame.map_err(|_| BodyError::Broken)?.into_data() {
+            *read = read.saturating_add(data.len() as u64);
+            if *read > limit {
+                return Err(BodyError::TooLarge);
+            }
+            return Ok(Some(data));
+        }
+    }
+}
+
+/// The whole body, of at most `limit` bytes. See [`next_chunk`].
+pub(crate) async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, BodyError> {
+    let limit = limit as u64;
+    // A declared length over the limit needs no reading.
+    if body.size_hint().lower() > limit {
+        return Err(BodyError::TooLarge);
+    }
+    let (mut all, mut read) = (Vec::new(), 0);
+    while let Some(chunk) = next_chunk(&mut body, &mut read, limit).await? {
+        all.extend_from_slice(&chunk);
+    }
+    Ok(all.into())
+}
+
+/// An export archive is gzip already, and a second layer of compression would only serve to make
+/// a small request large. Runs before the decompression, which removes the header.
+async fn plain_import(request: Request, next: Next) -> Response {
+    let encoded = request
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| v != HeaderValue::from_static("identity"));
+    if encoded && request.uri().path().strip_prefix(CORE_BASE_PATH) == Some("/import") {
+        return ApiError::new(ErrorCode::UnsupportedMediaType)
+            .detail("send the archive without Content-Encoding")
+            .into_response();
+    }
+    next.run(request).await
+}
 
 /// Wraps the router in the shared HTTP layers. From outside to inside:
 /// request ID and logging, response compression (zstd is offered, plain
@@ -30,9 +108,8 @@ use crate::{
 /// it counts decompressed bytes.
 pub fn apply(router: Router, config: &Config) -> Router {
     // The extractor-level limit is the configured one; the hard limit below is larger so that
-    // routes that opt out with `DefaultBodyLimit::disable()` (encrypted attachment uploads, up to
-    // the configured attachment size) and MLS commits (hybrid ML-KEM trees are large) can take bigger
-    // bodies.
+    // the upload routes, which read the body themselves up to their own limit (see `next_chunk`),
+    // and MLS commits (hybrid ML-KEM trees are large) can take bigger bodies.
     let hard_limit = config
         .max_body_bytes
         .max(
@@ -54,6 +131,7 @@ pub fn apply(router: Router, config: &Config) -> Router {
                     StatusCode::REQUEST_TIMEOUT,
                     config.request_timeout,
                 ))
+                .layer(middleware::from_fn(plain_import))
                 .layer(RequestDecompressionLayer::new())
                 .layer(RequestBodyLimitLayer::new(hard_limit)),
         )

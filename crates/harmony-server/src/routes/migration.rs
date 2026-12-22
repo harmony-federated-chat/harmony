@@ -13,12 +13,15 @@
 //! Migrating is not a sensitive action (§12.1); exporting and deleting an account are (they take
 //! data out, or end the account), and so is nothing else here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    body::Body,
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -46,6 +49,7 @@ use crate::{
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     federation::CertStatus,
     gateway::{AuthError, SessionKey},
+    http::{BodyError, read_body},
     identity::now_secs,
     idp::pocket_admin::{AdminError, PocketAdmin},
     migration::{ResignedMessage, StoredMessage},
@@ -91,15 +95,37 @@ pub fn routes() -> Router<AppState> {
         .route("/redirect/{fid}", get(redirect_status))
         .route("/resign/grants", post(grant_request).put(grant_complete))
         .route("/resign/grants/{new}", delete(grant_abort))
-        .route(
-            "/resign/{old}",
-            get(resign_fetch)
-                .post(resign_commit)
-                .layer(DefaultBodyLimit::disable()),
-        )
+        .route("/resign/{old}", get(resign_fetch).post(resign_commit))
         .route("/export", post(export))
-        .route("/import", post(import).layer(DefaultBodyLimit::disable()))
+        .route("/import", post(import))
         .route("/account", delete(delete_account))
+        .layer(Extension(Arc::new(Imports::default())))
+}
+
+/// The actors with an import running: one at a time each, as an archive is held in memory.
+#[derive(Default)]
+struct Imports(Mutex<HashSet<String>>);
+
+impl Imports {
+    fn start(self: &Arc<Self>, fid: String) -> Result<Importing, ApiError> {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !running.insert(fid.clone()) {
+            return Err(
+                ApiError::new(ErrorCode::RateLimited).detail("an import is already running")
+            );
+        }
+        Ok(Importing(self.clone(), fid))
+    }
+}
+
+/// A running import; dropping it (also when the client goes away) frees the actor's place.
+struct Importing(Arc<Imports>, String);
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        let mut running = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        running.remove(&self.1);
+    }
 }
 
 fn invalid(field: &str, why: impl std::fmt::Display) -> ApiError {
@@ -794,22 +820,28 @@ async fn resign_commit(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(old): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response, ApiError> {
     let new = any_actor(&state, &headers).await?.fid;
     let old = parse_fid("old", &old)?;
     let config = &state.config.migration;
-    if config.resign_body_limit > 0 && body.len() > config.resign_body_limit {
-        return Ok(with_limit_header(
-            ApiError::new(ErrorCode::PayloadTooLarge)
-                .detail(format!(
-                    "at most {} bytes per request",
-                    config.resign_body_limit
-                ))
-                .into_response(),
-            config.resign_body_limit,
-        ));
-    }
+    // 0 means no limit of its own; the server's hard limit still holds.
+    let limit = match config.resign_body_limit {
+        0 => usize::MAX,
+        limit => limit,
+    };
+    let body = match read_body(body, limit).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => {
+            return Ok(with_limit_header(
+                ApiError::new(ErrorCode::PayloadTooLarge)
+                    .detail(format!("at most {limit} bytes per request"))
+                    .into_response(),
+                config.resign_body_limit,
+            ));
+        }
+        Err(broken) => return Err(broken.into()),
+    };
     let grant = active_grant(&state, &old, &new).await?;
     let now = now_secs();
     let interval = u64::from(config.resign_interval_secs);
@@ -944,14 +976,14 @@ async fn export(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
 /// before it stores anything.
 async fn import(
     State(state): State<AppState>,
+    Extension(imports): Extension<Arc<Imports>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Json<Value>, ApiError> {
     let (fid, _) = caller(&state, &headers).await?;
     let config = &state.config.migration;
-    if body.len() > config.import_max_bytes {
-        return Err(ApiError::new(ErrorCode::PayloadTooLarge));
-    }
+    let _importing = imports.start(fid.to_string())?;
+    let body = read_body(body, config.import_max_bytes).await?;
     let archive =
         ExportArchive::from_tar_gz(&body, config.import_max_bytes).map_err(|e| match e {
             harmony_core::migration::ArchiveError::TooLarge => {

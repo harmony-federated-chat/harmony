@@ -7,6 +7,7 @@
 #![allow(clippy::too_many_lines)]
 
 mod fed_support;
+mod open_request;
 
 use std::sync::Arc;
 
@@ -1480,4 +1481,93 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(*log.lock().unwrap(), vec!["bob-id".to_owned()]);
+}
+
+/// The head of an authenticated upload.
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn large_uploads_are_refused_before_the_body_is_read() {
+    let Some((a, _)) = pair(&[]).await else {
+        return;
+    };
+    for path in [
+        format!("{BASE}/import"),
+        format!("{BASE}/resign/someone@b.test"),
+        "/.p2/core/resource".to_owned(),
+    ] {
+        let mut request = open_request::open(&a.router, "POST", &path, &[]).await;
+        assert_eq!(request.status().await, 401, "{path}");
+    }
+    let alice = a.actor("alice").await;
+    let auth = bearer(&alice.hsat);
+    let mut request = open_request::open(
+        &a.router,
+        "POST",
+        &format!("{BASE}/import"),
+        &[("authorization", &auth), ("content-encoding", "zstd")],
+    )
+    .await;
+    assert_eq!(request.status().await, 415, "an archive is compressed already");
+}
+
+#[tokio::test]
+async fn each_upload_route_stops_at_its_own_limit() {
+    let Some((a, _)) = pair(&[
+        ("HARMONY_RAWR_MAX_BYTES", "1000"),
+        ("HARMONY_MIGRATION_IMPORT_MAX_BYTES", "3000"),
+        ("HARMONY_MIGRATION_RESIGN_BODY_LIMIT", "2000"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let auth = bearer(&alice.hsat);
+    for (path, limit) in [
+        ("/.p2/core/resource".to_owned(), 1000),
+        (format!("{BASE}/import"), 3000),
+        (format!("{BASE}/resign/someone@b.test"), 2000),
+    ] {
+        let mut request =
+            open_request::open(&a.router, "POST", &path, &[("authorization", &auth)]).await;
+        request.chunk(&vec![0; limit + 1]).await;
+        assert_eq!(request.status().await, 413, "{path}");
+    }
+    // The limit counts what a compressed body unpacks to.
+    let small = zstd::encode_all(&vec![0u8; 100_000][..], 3).unwrap();
+    let mut request = open_request::open(
+        &a.router,
+        "POST",
+        "/.p2/core/resource",
+        &[("authorization", &auth), ("content-encoding", "zstd")],
+    )
+    .await;
+    request.chunk(&small).await;
+    assert_eq!(request.status().await, 413);
+}
+
+#[tokio::test]
+async fn an_actor_runs_one_import_at_a_time() {
+    let Some((a, _)) = pair(&[]).await else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let auth = bearer(&alice.hsat);
+    let path = format!("{BASE}/import");
+    let headers = [("authorization", auth.as_str())];
+    let mut first = open_request::open(&a.router, "POST", &path, &headers).await;
+    first.chunk(&[0; 10]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut second = open_request::open(&a.router, "POST", &path, &headers).await;
+    assert_eq!(second.status().await, 429);
+    // A dropped upload frees the place.
+    drop(first);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut third = open_request::open(&a.router, "POST", &path, &headers).await;
+    third.chunk(&[0; 10]).await;
+    third.chunk(&[]).await;
+    assert_eq!(third.status().await, 422, "not an archive, but it was read");
 }
