@@ -1144,13 +1144,17 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn on_group_needed(&self, data: &Value) -> ChatResult<()> {
         let lease: GroupNeeded = parse(data, "mls.group_needed")?;
-        let req = {
+        let (req, saved) = {
             let mut engine = self.engine.lock().await;
             let req = engine.create_group(&self.host, &lease)?;
-            Self::save(&engine);
-            req
+            (req, Self::save_for_good(&engine))
         };
+        saved.await?;
         if let Err(err) = self.post_create_group(&req).await {
+            if !is_refusal(&err) {
+                // The host may have made the group: this device is its only member then.
+                return Err(err);
+            }
             let mut engine = self.engine.lock().await;
             let _ = engine.forget_group(&req.group_id);
             Self::save(&engine);
@@ -1261,7 +1265,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Commits what a lease asks for (§4.4.3).
-    async fn on_reconcile(&self, data: &Value) -> ChatResult<()> {
+    async fn on_reconcile(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let gid = b64_of(&data["group_id"])?;
         let epoch = data["epoch"]
             .as_u64()
@@ -1269,6 +1273,11 @@ impl<S: ClientStorage> Inner<S> {
         let lease_id = data["lease_id"].as_str().unwrap_or_default().to_owned();
         let expires_at = data["expires_at"].as_u64().unwrap_or(0);
         if expires_at < super::now_ms() {
+            return Ok(());
+        }
+        // A lease sent again after a reconnect may be done already.
+        let have = self.engine.lock().await.group_epoch(&gid);
+        if have.is_some_and(|have| have > epoch) {
             return Ok(());
         }
         let add = Self::devices(&data["add"]);
@@ -1280,7 +1289,8 @@ impl<S: ClientStorage> Inner<S> {
         let key_packages = self.claim(&add).await?;
 
         let mut engine = self.engine.lock().await;
-        if engine.group_epoch(&gid) != Some(epoch) {
+        // A commit from before whose answer never came (a restart) may have been taken.
+        if engine.group_epoch(&gid) != Some(epoch) || engine.has_pending_commit(&gid) {
             drop(engine);
             self.catch_up(&gid).await?;
             engine = self.engine.lock().await;
@@ -1316,6 +1326,13 @@ impl<S: ClientStorage> Inner<S> {
             Self::save(&engine);
             return Ok(());
         };
+        // Stored before it is posted: if the app stops in between or before the answer, the
+        // commit is merged from the host's log. Without it the group would have to be joined
+        // again. The lock is kept so that no other commit comes in between.
+        if let Err(err) = Self::save_for_good(&engine).await {
+            engine.commit_rejected(&gid)?;
+            return Err(err);
+        }
         let added: Vec<&DeviceRef> = add.iter().filter(|d| !out.skipped.contains(d)).collect();
         let posted = self
             .post_commit(&req, &added, &remove.iter().collect::<Vec<_>>())
@@ -1328,16 +1345,21 @@ impl<S: ClientStorage> Inner<S> {
                 self.after_commit(&gid, outcome).await;
                 Ok(())
             }
-            Err(err) => {
+            // Another commit won, or this one did in an earlier request: the host's log tells.
+            Err(err) if matches!(err.code(), Some(ChatErrorCode::CommitConflict)) => {
+                drop(engine);
+                self.catch_up(&gid).await
+            }
+            Err(err) if is_refusal(&err) => {
                 engine.commit_rejected(&gid)?;
                 Self::save(&engine);
+                Err(err)
+            }
+            Err(err) => {
                 drop(engine);
-                if matches!(err.code(), Some(ChatErrorCode::CommitConflict)) {
-                    self.catch_up(&gid).await?;
-                    Ok(())
-                } else {
-                    Err(err)
-                }
+                tracing::warn!(%err, "the answer to a commit is unknown; asking the host");
+                self.settle_soon(gid, None);
+                Ok(())
             }
         }
     }
@@ -1359,7 +1381,12 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
+    /// Sends an application message. The state after it is stored first: the key and nonce it
+    /// was encrypted with must not come again after a restart. Not to be called with the
+    /// engine locked.
     pub(crate) async fn post_app(&self, m: &AppMessageRequest) -> ChatResult<()> {
+        let saved = Self::save_for_good(&*self.engine.lock().await);
+        saved.await?;
         self.api
             .post(
                 &api_path!("/mls/groups/{}/messages", m.group_id),
@@ -1454,9 +1481,11 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Fetches commits the device missed (§4.4.1), waiting a while for certificates that are on
-    /// their way (a resolver that fetches over the network answers "pending" first).
-    pub(crate) async fn catch_up(&self, gid: &B64) -> ChatResult<()> {
+    /// their way (a resolver that fetches over the network answers "pending" first). A group
+    /// whose state turns out to be lost is joined again.
+    pub(crate) async fn catch_up(self: &Arc<Self>, gid: &B64) -> ChatResult<()> {
         let mut attempt = 0;
+        let mut rejoined = 0;
         loop {
             let result = {
                 let _one = self.group_guard(gid).await;
@@ -1467,9 +1496,32 @@ impl<S: ClientStorage> Inner<S> {
                     attempt += 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
                 }
+                // The state is lost (§4.4.7). The task at work on the group may have joined it
+                // again by now.
+                Err(ChatError::Crypto(err)) if rejoined < 3 => {
+                    rejoined += 1;
+                    let _one = self.group_guard(gid).await;
+                    if !self.has_to_rejoin(gid).await {
+                        continue;
+                    }
+                    tracing::warn!(%err, group = %gid, "the group's state is lost; joining again");
+                    match self.join_group(gid, CommitKind::Resync).await {
+                        Err(err) if is_cert_pending(&err) => {
+                            // Goes on in the background.
+                            self.settle_soon(gid.clone(), None);
+                            return Ok(());
+                        }
+                        other => other?,
+                    }
+                }
                 other => return other,
             }
         }
+    }
+
+    async fn has_to_rejoin(&self, gid: &B64) -> bool {
+        let engine = self.engine.lock().await;
+        engine.rejoins(&self.host).is_ok_and(|l| l.contains(gid))
     }
 
     /// [`Self::catch_up`] for the handling of events, which waits for no certificate and for no
@@ -1605,7 +1657,10 @@ impl<S: ClientStorage> Inner<S> {
             .await?;
         let mut engine = self.engine.lock().await;
         let req = engine.external_join(&self.host, &group, &info, kind, &*self.resolver)?;
-        Self::save(&engine);
+        if let Err(err) = Self::save_for_good(&engine).await {
+            engine.external_join_rejected(gid, &req.commit)?;
+            return Err(err);
+        }
         match self.post_commit(&req, &[&self.me], &[]).await {
             Ok(()) => {
                 // Only now is the epoch secret stored: a rejected join leaves no key behind.
@@ -1747,17 +1802,20 @@ impl<S: ClientStorage> Inner<S> {
             )
             .await?;
         let _one = self.group_guard(&item.group_id).await;
-        let joined = {
+        let (joined, saved) = {
             let mut engine = self.engine.lock().await;
             let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
-            Self::save(&engine);
-            r
+            (r, Self::save_for_good(&engine))
         };
         // The key package is kept while a certificate is on its way, so the welcome can wait.
         if !matches!(joined, Err(E2eeError::CertPending)) {
             self.welcomes().retain(|w| w["id"] != data["id"]);
         }
-        let joined = joined?;
+        if matches!(joined, Err(E2eeError::CertPending)) {
+            return Err(E2eeError::CertPending.into());
+        }
+        // The host keeps the welcome until the group is stored.
+        saved.await?;
         let _ = self
             .api
             .call(
@@ -1767,6 +1825,24 @@ impl<S: ClientStorage> Inner<S> {
                 None,
             )
             .await;
+        let joined = match joined {
+            Ok(joined) => joined,
+            Err(err) => {
+                // A welcome that is no good. If the host's commits do not lead on from the
+                // group this device has, it joins by itself.
+                let _ = self.catch_up_pass(&item.group_id).await;
+                if self
+                    .engine
+                    .lock()
+                    .await
+                    .group_epoch(&item.group_id)
+                    .is_none_or(|have| have < item.epoch)
+                {
+                    self.join_soon(item.group_id.clone()).await?;
+                }
+                return Err(err.into());
+            }
+        };
         if !joined.already_member {
             if let Err(err) = self.catch_up_pass(&item.group_id).await {
                 tracing::debug!(%err, "catching up after a welcome failed");

@@ -98,7 +98,7 @@ impl<S: ClientStorage> Inner<S> {
     /// drops keys of its own that lost to it; the device that made it shares it here. With none,
     /// this device makes one: the first device to publish wins, and only the winner shares its
     /// key. Devices still waiting for approval publish nothing.
-    pub(crate) async fn ensure_request_key(&self) -> ChatResult<()> {
+    pub(crate) async fn ensure_request_key(self: &Arc<Self>) -> ChatResult<()> {
         if !self.home || self.is_waiting() {
             return Ok(());
         }
@@ -149,7 +149,7 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Sends the current DM request key to the actor's other devices in the personal group,
     /// catching up with the group when a commit (such as the removal of a device) moved it on.
-    async fn share_request_key(&self) -> ChatResult<()> {
+    async fn share_request_key(self: &Arc<Self>) -> ChatResult<()> {
         for _ in 0..CERT_TRIES {
             let messages = {
                 let mut engine = self.engine.lock().await;

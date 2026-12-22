@@ -919,7 +919,7 @@ impl<S: ClientStorage> Inner<S> {
         });
     }
 
-    pub(crate) async fn voice_media_catch_up(&self, channel_id: &str) -> ChatResult<()> {
+    pub(crate) async fn voice_media_catch_up(self: &Arc<Self>, channel_id: &str) -> ChatResult<()> {
         if let Some(gid) = self.media_group(channel_id) {
             self.catch_up(&gid).await?;
         }

@@ -4308,6 +4308,17 @@ impl Faults {
         });
     }
 
+    /// The next request reaches the server, but its answer does not arrive for `delay`.
+    fn hold_next_answer(&self, method: &str, contains: &str, delay: Duration) {
+        self.0.lock().unwrap().push(Fault {
+            method: method.to_owned(),
+            contains: contains.to_owned(),
+            left: 1,
+            after: true,
+            delay: Some(delay),
+        });
+    }
+
     /// How often a fault has applied, out of the `usize::MAX` times each was added with.
     fn used(&self) -> usize {
         self.0
@@ -4363,8 +4374,13 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
                     .path_and_query()
                     .map_or_else(String::new, |p| p.as_str().to_owned());
                 let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let mut hold = None;
                 let fault = match faults.take(parts.method.as_str(), &uri) {
-                    Some((_, Some(delay))) => {
+                    Some((true, delay @ Some(_))) => {
+                        hold = delay;
+                        None
+                    }
+                    Some((false, Some(delay))) => {
                         tokio::time::sleep(delay).await;
                         None
                     }
@@ -4394,6 +4410,9 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
                     }
                 }
                 let body = resp.bytes().await.unwrap_or_default();
+                if let Some(delay) = hold {
+                    tokio::time::sleep(delay).await;
+                }
                 if fault == Some(true) {
                     return bad();
                 }
@@ -5417,4 +5436,312 @@ async fn public_keys_are_published_only_once_their_private_part_is_stored() {
     writes.add_permits(10);
     appears("chat_request_keys").await;
     client.close();
+}
+
+// ---- a restart at each step of adding a member ---------------------------------------
+
+/// How long a message sent around a restart may take to be read. A lost lease alone took 30 to
+/// 40 s.
+const SOON: Duration = Duration::from_secs(12);
+
+async fn group_of(w: &World, community: &str) -> String {
+    sqlx::query_scalar("SELECT group_id FROM chat_groups WHERE community_id = $1 AND NOT archived")
+        .bind(community)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// The kinds of the group's commits, in order.
+async fn commit_kinds(w: &World, gid: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT kind FROM chat_commits WHERE group_id = $1 ORDER BY epoch")
+        .bind(gid)
+        .fetch_all(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// `from` sends, `to` reads it soon.
+async fn read_soon(from: &Dev, to: &mut Dev, channel: &str, text: &str) {
+    let done = tokio::time::timeout(SOON, async {
+        from.c()
+            .send_text(channel, text)
+            .await
+            .unwrap_or_else(|e| panic!("\"{text}\" could not be sent: {e}"));
+        to.expect_text(channel, text).await;
+    })
+    .await;
+    assert!(done.is_ok(), "\"{text}\" was not read soon");
+}
+
+/// Alice behind a fault proxy with a community, whose group is made, and Bob, not in it yet.
+async fn inviter(w: &mut World) -> (Dev, Dev, Faults, String, String) {
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let alice = w.device(&alice_fid).await;
+    w.via = None;
+    let bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "first").await.unwrap();
+    (alice, bob, faults, community_id, general)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_commit_reaches_the_host_adds_the_member_soon() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    // The key packages are claimed, the commit is on its way when the app stops.
+    faults.delay_next("POST", "/commits", 1, Duration::from_secs(600));
+    join(&alice, &community_id, &bob).await;
+    eventually("the commit is posted", || async {
+        faults.0.lock().unwrap()[0].left == 0
+    })
+    .await;
+    alice.stop();
+    alice.boot(&w).await;
+    read_soon(&alice, &mut bob, &general, "after the restart").await;
+    read_soon(&bob, &mut alice, &general, "and back").await;
+    let gid = group_of(&w, &community_id).await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.stop();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_answer_to_a_commit_keeps_the_commit() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    let gid = group_of(&w, &community_id).await;
+    faults.hold_next_answer("POST", "/commits", Duration::from_secs(600));
+    join(&alice, &community_id, &bob).await;
+    eventually("the host took the commit", || async {
+        commit_kinds(&w, &gid).await.len() == 1
+    })
+    .await;
+    alice.stop();
+    alice.boot(&w).await;
+    read_soon(&alice, &mut bob, &general, "after the restart").await;
+    read_soon(&bob, &mut alice, &general, "and back").await;
+    assert_eq!(
+        commit_kinds(&w, &gid).await,
+        ["reconcile"],
+        "the stored commit is merged; the group is not joined again"
+    );
+    alice.stop();
+    bob.stop();
+}
+
+/// The answer to a commit is lost while the app goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_a_commit_keeps_the_commit() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    let gid = group_of(&w, &community_id).await;
+    faults.fail_next("POST", "/commits", 1, true);
+    join(&alice, &community_id, &bob).await;
+    eventually("the host took the commit", || async {
+        commit_kinds(&w, &gid).await.len() == 1
+    })
+    .await;
+    read_soon(&alice, &mut bob, &general, "to bob").await;
+    read_soon(&bob, &mut alice, &general, "to alice").await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.stop();
+    bob.stop();
+}
+
+/// A device whose stored state is older than its last commit (a browser that did not get to
+/// write it) sends a message at once: it joins the group again and the message goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_with_state_older_than_the_last_commit_goes_out() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, _, community_id, general) = inviter(&mut w).await;
+    let gid = group_of(&w, &community_id).await;
+    let file = FileStore::path_for(&alice.dir, &alice.fid, &alice.session);
+    let old = std::fs::read(&file).unwrap();
+    join(&alice, &community_id, &bob).await;
+    eventually("bob is added", || async {
+        commit_kinds(&w, &gid).await.len() == 1
+    })
+    .await;
+    read_soon(&alice, &mut bob, &general, "before").await;
+    alice.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&file, old).unwrap();
+    alice.boot(&w).await;
+    read_soon(&alice, &mut bob, &general, "after the restart").await;
+    read_soon(&bob, &mut alice, &general, "and back").await;
+    alice.stop();
+    bob.stop();
+}
+
+/// Starts `dev` on a store that is written late; `writes` has all permits until they are taken.
+async fn start_late(
+    w: &World,
+    dev: &Dev,
+) -> (
+    ChatClient<LateStore>,
+    ChatEvents,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let writes = Arc::new(tokio::sync::Semaphore::new(10_000));
+    let store = LateStore {
+        inner: harmony_e2ee::MemoryStore::new(),
+        writes: Arc::clone(&writes),
+    };
+    let mut config = ChatClientConfig::new(&w.url).unwrap();
+    config.host = DOMAIN.to_owned();
+    let (client, mut events) = ChatClient::start(
+        config,
+        dev.source.clone(),
+        store,
+        Arc::new(w.directory.clone()),
+    )
+    .await
+    .unwrap();
+    wait_event(&mut events, |e| matches!(e, Event::Ready(_)).then_some(())).await;
+    (client, events, writes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_is_posted_only_once_it_is_stored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let dev = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    let mut bob = w.device(&bob_fid).await;
+    let (alice, _events, writes) = start_late(&w, &dev).await;
+    let view = alice.create_community("Late").await.unwrap();
+    let general = view.channels[0].id.clone();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .map_or(general, |c| c.id.clone());
+    alice.send_text(&general, "first").await.unwrap();
+    let gid = group_of(&w, &view.community.id).await;
+    let invite = alice
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    let taken = writes.acquire_many(9_000).await.unwrap();
+    writes.forget_permits(usize::MAX);
+    bob.c().accept_invite(&invite.code).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        commit_kinds(&w, &gid).await.is_empty(),
+        "posted before it was stored"
+    );
+    drop(taken);
+    alice.send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.close();
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_is_given_back_only_once_the_group_is_stored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let dev = w.unbooted_device_as(&bob_fid, format!("s{}", hex(6)));
+    let (bob, _events, writes) = start_late(&w, &dev).await;
+    let (community_id, _) = community(&alice).await;
+    let invite = alice
+        .c()
+        .create_invite(&community_id, &NewInvite::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let taken = writes.acquire_many(9_000).await.unwrap();
+    writes.forget_permits(usize::MAX);
+    bob.accept_invite(&invite.code).await.unwrap();
+    let gid = group_of(&w, &community_id).await;
+    let waiting = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM chat_welcomes WHERE group_id = $1")
+            .bind(&gid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    eventually("a welcome", || async { waiting().await == 1 }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(waiting().await, 1, "given back before the group was stored");
+    drop(taken);
+    eventually("given back", || async { waiting().await == 0 }).await;
+    bob.close();
+    alice.stop();
+}
+
+/// X6: a kicked member who is invited back reads without connecting again, and still reads what
+/// it could read before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_let_back_in_reads_without_connecting_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    let carol_fid = w.actor();
+    let mut carol = w.device(&carol_fid).await;
+    let gid = group_of(&w, &community_id).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &carol).await;
+    read_soon(&alice, &mut bob, &general, "before the kick").await;
+    read_soon(&alice, &mut carol, &general, "to carol").await;
+    let bob_fid = bob.fid.clone();
+    let in_roster = async || -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_group_members WHERE group_id = $1 AND fid = $2)",
+        )
+        .bind(&gid)
+        .bind(&bob_fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    };
+    for gap in [false, true] {
+        if gap {
+            // A commit between the kick and the removal is not sent to the kicked one.
+            sqlx::query("UPDATE chat_devices SET keeper = (fid = $1) WHERE fid = ANY($2)")
+                .bind(&alice.fid)
+                .bind(vec![alice.fid.clone(), carol.fid.clone()])
+                .execute(&w.pool)
+                .await
+                .unwrap();
+            faults.delay_next("POST", "/commits", 1, Duration::from_secs(3));
+        }
+        alice
+            .c()
+            .kick_member(&community_id, &bob.fid)
+            .await
+            .unwrap();
+        if gap {
+            carol.c().rejoin_group_for_tests(&gid).await.unwrap();
+        }
+        eventually("bob is removed", || async { !in_roster().await }).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        join(&alice, &community_id, &bob).await;
+        eventually("bob is added", in_roster).await;
+        let text = format!("back, gap {gap}");
+        read_soon(&alice, &mut bob, &general, &text).await;
+        read_soon(&bob, &mut alice, &general, &format!("answer {gap}")).await;
+    }
+    let texts = bob.texts(&general).await;
+    assert!(texts.contains(&"before the kick".to_owned()), "{texts:?}");
+    alice.stop();
+    bob.stop();
+    carol.stop();
 }
