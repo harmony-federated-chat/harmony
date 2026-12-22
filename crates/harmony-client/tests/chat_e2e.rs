@@ -6696,6 +6696,8 @@ async fn nothing_is_written_with_a_hidden_member() {
         ),
         "{err:?}"
     );
+    // J9: it says about whom.
+    assert!(err.to_string().contains(&bob_fid), "{err}");
     assert_eq!(refusals(&mut dave).await, [""; 0]);
 
     w.lies.write().unwrap().denied.insert(bob_fid.clone());

@@ -43,10 +43,13 @@ const SHOWN_LOOKUPS: usize = 20;
 #[derive(Default)]
 pub(crate) struct Lists {
     /// Held by whoever asks the host; when it last did not answer.
-    asking: std::sync::Mutex<BTreeMap<String, Arc<Mutex<Option<Instant>>>>>,
+    asking: std::sync::Mutex<BTreeMap<String, Arc<Mutex<Option<Failed>>>>>,
     /// Who was in the list the application got last.
     shown: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
+
+/// When the host did not answer, and what came instead.
+type Failed = (Instant, String);
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -61,6 +64,38 @@ fn only_named(community: &str, fid: &str) -> Member {
         roles: Vec::new(),
         joined_at: 0,
         persona: None,
+    }
+}
+
+/// The error with the name of the person the host was asked about: else nobody could tell why
+/// nothing can be written.
+fn about(fid: &str, err: ChatError) -> ChatError {
+    let named = |what: String| {
+        let what = if what.is_empty() {
+            "no answer".to_owned()
+        } else {
+            what
+        };
+        format!("asking the server whether {fid} is a member: {what}")
+    };
+    match err {
+        ChatError::Api {
+            status,
+            code,
+            message,
+            details,
+            retry_after,
+        } => ChatError::Api {
+            status,
+            code,
+            message: named(message),
+            details,
+            retry_after,
+        },
+        ChatError::Transport(m) => ChatError::Transport(named(m)),
+        ChatError::Protocol(m) => ChatError::Protocol(named(m)),
+        ChatError::Timeout(m) => ChatError::Timeout(named(m)),
+        other => other,
     }
 }
 
@@ -157,14 +192,16 @@ impl<S: ClientStorage> Inner<S> {
         };
         let turn = Arc::clone(lock(&self.lists.asking).entry(community).or_default());
         let mut failed = turn.lock().await;
-        if failed.is_some_and(|at| at.elapsed() < came.elapsed()) {
-            return Err(no_answer());
+        if let Some((at, why)) = &*failed
+            && at.elapsed() < came.elapsed()
+        {
+            return Err(ChatError::Timeout(why.clone()));
         }
         let Some((community, people)) = to_ask().await? else {
             return Ok(());
         };
         let result = self.ask_about(&community, people).await;
-        *failed = result.is_err().then(Instant::now);
+        *failed = result.as_ref().err().map(|e| (Instant::now(), e.to_string()));
         result
     }
 
@@ -281,7 +318,7 @@ impl<S: ClientStorage> Inner<S> {
                 self.settle_outsiders(community).await;
                 None
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(about(fid, err)),
         };
         let shown = member.clone();
         self.tell_new(
