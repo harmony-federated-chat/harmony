@@ -392,8 +392,8 @@ signature in hex), flattened into the same object:
   Harmony treats `active: false` as a deactivation (the account stays, may not
   sign in) and `DELETE` as a tombstone: the actor disappears from SCIM, but its
   localpart and `externalId` stay reserved, so a later user cannot take over an
-  FID that other servers may still know. The cost: re-creating a deleted user name
-  gives `409 uniqueness`.
+  FID that other servers may still know. The same holds for a name left by a rename
+  (below). The cost: re-creating a deleted user name gives `409 uniqueness`.
 - **`externalId` format.** §6.2.1 recommends `percent-encoded iss | percent-encoded sub`.
   Pocket ID sends the plain user ID (the `sub`) and cannot be configured otherwise,
   so Harmony stores `externalId` verbatim and the login flow must derive the same
@@ -401,9 +401,19 @@ signature in hex), flattened into the same object:
 - **`externalId` is required** on User creation (§6.5: it MUST be set); RFC 7643 makes it optional.
 - **`userName` and `@`.** `userName` must be a bare localpart, so a value with `@` is
   rejected, although Pocket ID may allow such user names.
-- **Name changes** (the §6.5 TODO): a `userName` change applies to the localpart
-  immediately and unconditionally, unless the persisted override is set (§6.3.1).
-  No migration is started yet.
+- **Name changes** (the §6.5 TODO): the localpart follows `userName` only until the
+  first ID-Cert is issued (and not at all with the persisted override, §6.3.1). From
+  then on the FID is fixed: a rename at the identity provider only changes the
+  `userName` Harmony reports back over SCIM, so that the provider sees its write as
+  done. No localpart migration is started yet.
+- **Names are never reused.** A localpart that ever belonged to an actor (also one
+  left by a rename before the first ID-Cert, or by a deleted account or bot) is
+  never given to another actor: SCIM create, PUT, PATCH, bot creation and the admin
+  API answer `409`. The table `reserved_localparts` holds them. A rename before the
+  first ID-Cert ends the sessions of the old FID. Harmony sets Pocket ID's
+  `allowOwnAccountEdit` to `false`. A name chosen at Pocket ID's own sign-up page is
+  only checked when SCIM delivers it: such a user gets no Harmony account, and the
+  log says why.
 
 - **Pocket ID disable propagation.** Pocket ID (v2) sends a disabled user as `active: false`
   through an ordinary SCIM update; it neither deletes nor skips the user. It decides

@@ -44,6 +44,7 @@ impl Fake {
         let config = [
             ("appName", "Pocket ID"),
             ("allowUserSignups", "disabled"),
+            ("allowOwnAccountEdit", "true"),
             ("emailOneTimeAccessAsUnauthenticatedEnabled", "false"),
             ("emailLoginNotificationMode", "disabled"),
         ];
@@ -224,6 +225,8 @@ async fn first_run_creates_everything() {
         "http://harmony:8080/.p2/core/v1/auth/oidc/backchannel-logout"
     );
     assert_eq!(fake.config["allowUserSignups"], "withToken");
+    // Users cannot change their own username or e-mail at the identity provider.
+    assert_eq!(fake.config["allowOwnAccountEdit"], "false");
     assert_eq!(
         fake.config["emailOneTimeAccessAsUnauthenticatedEnabled"],
         "true"
@@ -399,6 +402,8 @@ async fn drifted_client_and_scim_are_updated() {
         "http://harmony:8080/.p2/core/v1/scim/v2"
     );
     assert_eq!(fake.config["allowUserSignups"], "withToken");
+    // Users cannot change their own username or e-mail at the identity provider.
+    assert_eq!(fake.config["allowOwnAccountEdit"], "false");
     assert_eq!(fake.count("POST /api/oidc/clients"), 0);
     assert_eq!(fake.count("POST /api/scim/service-provider"), 0);
     assert_eq!(fake.secrets.len(), 1);

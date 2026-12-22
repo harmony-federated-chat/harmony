@@ -36,7 +36,10 @@ use super::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, SCIM_BASE_PATH};
 pub const CLIENT_ID: &str = "harmony";
 
 /// Settings the bootstrap enforces. Pocket ID stores all of them as strings.
-const DESIRED_SETTINGS: [(&str, &str); 3] = [
+const DESIRED_SETTINGS: [(&str, &str); 4] = [
+    // Users may not rename themselves or change their address there; Harmony's own
+    // `PATCH /me` goes through the admin API.
+    ("allowOwnAccountEdit", "false"),
     // Sign up only with an invite link created by an administrator.
     ("allowUserSignups", "withToken"),
     // "Email me a login code" for users who lost their passkey. Pocket ID only

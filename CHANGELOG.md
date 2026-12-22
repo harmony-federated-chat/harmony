@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Server: a renamed user's old name can no longer be taken by somebody else. A federation ID is fixed from the first ID-Cert on (a later rename at the identity provider only changes the SCIM `userName`), and no localpart that ever belonged to an account is given to another (`409`). Deleting an account deletes only that account's Pocket ID user. Pocket ID's "users may edit their own account" is turned off. On upgrade, names found in old sessions and certificates are reserved, and leftover sessions under a name another account holds are revoked.
+
 ### Added
 - Client library and wasm: joining or creating a community on another server writes it into the account's space list (and leaving takes it out), retried until it works. A server that does not answer is reported with its communities (`hostUnavailable`, `hostAvailable`, `unavailable_hosts`) and tried again. `connected`, `disconnected` and `ready` name their server.
 - Server: TURN credentials for voice (V1d, harmony-voice §5.3): `GET /ice-servers` (10 per minute per session) and the join response carry a TURN REST credential (`username` `<expiry>:<random id>`, `credential` base64 HMAC-SHA1 with the shared secret, 1 hour by default, at most 24) when `HARMONY_VOICE_TURN_URLS` and `HARMONY_VOICE_TURN_SECRET` are set (`HARMONY_VOICE_TURN_TTL_SECS`); the list is empty otherwise. `scripts/turn-smoke.sh` checks a coturn configured as the spec asks (S-60, S-61). The federation dev stack publishes each server's media port (7882, 7883) and can take a TURN server (`FED_TURN_URLS`, `FED_TURN_SECRET`).

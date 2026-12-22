@@ -650,6 +650,39 @@ async fn users_are_listed_searched_and_show_their_last_sign_in() {
 }
 
 #[tokio::test]
+async fn a_name_that_was_ever_in_use_cannot_be_given_to_a_new_user() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let name = format!("old{}", env.tag);
+    let repo = harmony_server::repo::ActorRepo::new(env.pool.clone());
+    let actor = repo
+        .create(&harmony_server::repo::ActorData {
+            external_id: Uuid::new_v4().to_string(),
+            user_name: name.clone(),
+            localpart: name.clone(),
+            display_name: None,
+            given_name: None,
+            family_name: None,
+            emails: Vec::new(),
+            active: true,
+        })
+        .await
+        .unwrap();
+    repo.delete(actor.id).await.unwrap();
+    let (status, body) = env
+        .call(
+            "POST",
+            "/admin/users",
+            Some(&boss),
+            None,
+            Some(json!({ "username": name, "email": "n@example.org", "display_name": "N" })),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(env.pocket.lock().unwrap().users.len(), 4);
+}
+
+#[tokio::test]
 async fn a_user_is_created_edited_and_a_sync_is_requested() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;

@@ -675,3 +675,232 @@ async fn scim_endpoints_are_listed_as_capabilities() {
             .any(|e| e["method"] == "POST" && e["path"] == "/.p2/core/v1/scim/v2/Users")
     );
 }
+
+/// A pending session of `fid`, signed in as the identity provider's subject `sub`.
+async fn session_of(pool: &sqlx::PgPool, fid: &str, sub: &str) -> uuid::Uuid {
+    harmony_server::repo::sessions::SessionRepo::new(pool.clone())
+        .create_pending_session(
+            &harmony_server::repo::sessions::NewSession {
+                actor_fid: fid,
+                iss: "https://idp.test",
+                sub,
+                sid: None,
+                scopes: "",
+                client_hint: None,
+            },
+            &harmony_server::repo::sessions::NewCode {
+                code_hash: uuid::Uuid::new_v4().as_bytes(),
+                redirect_uri: "http://127.0.0.1/cb",
+                code_challenge: "x",
+                ttl_secs: 60,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+async fn revoked(pool: &sqlx::PgPool, session: uuid::Uuid) -> bool {
+    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM sessions WHERE id = $1")
+        .bind(session)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn localpart_of(pool: &sqlx::PgPool, user: &Value) -> String {
+    harmony_server::repo::ActorRepo::new(pool.clone())
+        .find_by_id(user["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .localpart
+}
+
+fn taken(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["scimType"], "uniqueness");
+}
+
+#[tokio::test]
+async fn a_certified_localpart_is_fixed_and_the_new_user_name_is_reported_back() {
+    let Some(h) = harness().await else { return };
+    let (old, new, ext) = (unique("alice"), unique("alicia"), unique("ext-"));
+    let user = h.create_user(&old, &ext).await;
+    let path = format!("/Users/{}", user["id"].as_str().unwrap());
+    let repo = harmony_server::repo::ActorRepo::new(h.pool.clone());
+    repo.mark_active(user["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap();
+    let session = session_of(&h.pool, &format!("{old}@example.org"), &ext).await;
+
+    let (status, updated) = h
+        .call(Method::PUT, &path, Some(user_body(&new, &ext)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["userName"], new.as_str());
+    assert_eq!(localpart_of(&h.pool, &user).await, old);
+    assert!(!revoked(&h.pool, session).await, "the FID did not change");
+
+    let (_, got) = h.call(Method::GET, &path, None).await;
+    assert_eq!(got["userName"], new.as_str());
+    let (_, found) = h
+        .call(
+            Method::GET,
+            &format!("/Users?filter=userName%20eq%20%22{new}%22"),
+            None,
+        )
+        .await;
+    assert_eq!(found["totalResults"], 1, "{found}");
+    assert_eq!(found["Resources"][0]["id"], user["id"]);
+
+    // Nobody else gets the old name; a PATCH of the same user still works.
+    let (status, body) = h
+        .call(Method::POST, "/Users", Some(user_body(&old, &unique("ext-"))))
+        .await;
+    taken(status, &body);
+    let (status, body) = h
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"schemas": [PATCH], "Operations": [
+                {"op": "replace", "path": "displayName", "value": "Still me"}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_name_somebody_ever_had_is_never_given_to_another() {
+    let Some(h) = harness().await else { return };
+    let (first, second, ext) = (unique("carol"), unique("carola"), unique("ext-"));
+    let user = h.create_user(&first, &ext).await;
+    let path = format!("/Users/{}", user["id"].as_str().unwrap());
+    let session = session_of(&h.pool, &format!("{first}@example.org"), &ext).await;
+    // Before the first certificate the localpart follows, and the old sessions end.
+    let (status, body) = h
+        .call(Method::PUT, &path, Some(user_body(&second, &ext)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(localpart_of(&h.pool, &user).await, second);
+    assert!(revoked(&h.pool, session).await);
+
+    let other_ext = unique("ext-");
+    let (status, body) = h
+        .call(Method::POST, "/Users", Some(user_body(&first, &other_ext)))
+        .await;
+    taken(status, &body);
+    let other = h.create_user(&unique("mallory"), &other_ext).await;
+    let other_path = format!("/Users/{}", other["id"].as_str().unwrap());
+    let (status, body) = h
+        .call(
+            Method::PUT,
+            &other_path,
+            Some(user_body(&first, &other_ext)),
+        )
+        .await;
+    taken(status, &body);
+    // A certified actor's rename to such a name is refused too, although it would not move.
+    harmony_server::repo::ActorRepo::new(h.pool.clone())
+        .mark_active(other["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap();
+    let (status, body) = h
+        .call(
+            Method::PUT,
+            &other_path,
+            Some(user_body(&first, &other_ext)),
+        )
+        .await;
+    taken(status, &body);
+    // Its own old name is its own.
+    let (status, body) = h
+        .call(Method::PUT, &path, Some(user_body(&first, &ext)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(localpart_of(&h.pool, &user).await, first);
+}
+
+#[tokio::test]
+async fn upgrading_reserves_every_name_that_was_in_use_before() {
+    let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
+        eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let name = unique("upgrade_");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let pool = sqlx::PgPool::connect_with(options.database(&name))
+        .await
+        .unwrap();
+    let mut before = sqlx::migrate!("./migrations");
+    before.migrations = before
+        .iter()
+        .filter(|m| m.version < 240)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    before.run(&pool).await.unwrap();
+
+    // alice was renamed to alicia, then mallory took "alice". bob was deleted, "gone" was only
+    // ever in a certificate.
+    for (localpart, ext, deleted) in [
+        ("alicia", "sub-a", false),
+        ("alice", "sub-m", false),
+        ("bob", "sub-b", true),
+    ] {
+        sqlx::query(
+            "INSERT INTO actors (id, external_id, user_name, localpart, deleted_at) \
+             VALUES ($1, $2, $3, $3, CASE WHEN $4 THEN now() END)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(ext)
+        .bind(localpart)
+        .bind(deleted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let stale = session_of(&pool, "alice@example.org", "sub-a").await;
+    let own = session_of(&pool, "alice@example.org", "sub-m").await;
+    session_of(&pool, "ally@example.org", "sub-a").await;
+    sqlx::query(
+        "INSERT INTO id_certs (serial, fid, session_id, cert_der, not_before, not_after, initial, \
+         issued_at) VALUES (1, 'gone@example.org', 's', '\\x00', 0, 0, true, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    harmony_server::db::migrate(&pool).await.unwrap();
+
+    // Alice's leftover session would sign in as mallory.
+    assert!(revoked(&pool, stale).await);
+    assert!(!revoked(&pool, own).await);
+    let repo = harmony_server::repo::ActorRepo::new(pool.clone());
+    let data = |localpart: &str| harmony_server::repo::ActorData {
+        external_id: unique("x"),
+        user_name: localpart.to_owned(),
+        localpart: localpart.to_owned(),
+        display_name: None,
+        given_name: None,
+        family_name: None,
+        emails: Vec::new(),
+        active: true,
+    };
+    for reserved in ["bob", "ally", "gone"] {
+        assert!(repo.create(&data(reserved)).await.is_err(), "{reserved}");
+    }
+    // "ally" was alice(a)'s own name, so she may have it back.
+    let alicia = repo.find_by_external_id("sub-a").await.unwrap().unwrap();
+    let mut back = data("ally");
+    back.external_id = "sub-a".into();
+    repo.replace(alicia.id, &back).await.unwrap().unwrap();
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

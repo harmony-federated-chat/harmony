@@ -10,6 +10,9 @@
 //!   `harmony-core`); a clash is `409 uniqueness`.
 //! - `active: false` deactivates an account. `DELETE` tombstones it, so its
 //!   FID and `externalId` are never reused. See `docs/spec-notes.md`.
+//! - The localpart is fixed from the first ID-Cert on: a later rename only changes the
+//!   `userName` this server reports back. A localpart that ever belonged to an actor is never
+//!   given to another one.
 //! - `ETag`s and `If-Match` follow `meta.version`.
 
 pub mod error;
@@ -209,6 +212,23 @@ fn write_error(err: sqlx::Error) -> ScimError {
     }
 }
 
+/// [`write_error`] for a user, saying in the log why the identity provider was refused.
+fn user_write_error(err: sqlx::Error, user_name: &str) -> ScimError {
+    if matches!(
+        unique_violation(&err),
+        Some("actors_localpart_key" | "actors_user_name_key")
+    ) {
+        warn_taken(user_name);
+    }
+    write_error(err)
+}
+
+fn warn_taken(user_name: &str) {
+    tracing::warn!(
+        "SCIM: refused userName {user_name:?}: it belongs or belonged to another account"
+    );
+}
+
 struct Page {
     filter: Option<Filter>,
     start: i64,
@@ -343,7 +363,11 @@ async fn create_user(State(state): State<AppState>, body: Bytes) -> Result<Respo
         return Ok(ignored_user(&state, StatusCode::CREATED, &body));
     }
     let data = resources::user_from_json(&body, &state.config.domain)?;
-    let actor = state.actors().create(&data).await.map_err(write_error)?;
+    let actor = state
+        .actors()
+        .create(&data)
+        .await
+        .map_err(|err| user_write_error(err, &data.user_name))?;
     let base = base_url(&state);
     let json = resources::user_to_json(&actor, &base);
     let location = format!("{base}/Users/{}", actor.id);
@@ -426,14 +450,23 @@ async fn save_user(
         .await?
         .ok_or_else(|| ScimError::not_found("user"))?;
     check_if_match(headers, current.version)?;
+    // A new name must be free even when the localpart stays (after the first ID-Cert).
+    if !data.user_name.eq_ignore_ascii_case(&current.user_name)
+        && data.localpart != current.localpart
+        && repo.localpart_is_reserved(&data.localpart, Some(id)).await?
+    {
+        warn_taken(&data.user_name);
+        return Err(ScimError::uniqueness("userName is already in use"));
+    }
     // HOOK(localpart-migration): a localpart change should start the
     // localpart-only migration of core section 12.
     let actor = repo
         .replace(id, data)
         .await
-        .map_err(write_error)?
+        .map_err(|err| user_write_error(err, &data.user_name))?
         .ok_or_else(|| ScimError::not_found("user"))?;
-    if current.active && !actor.active {
+    // The old FID is nobody's now.
+    if actor.localpart != current.localpart || (current.active && !actor.active) {
         end_sessions(state, &current.localpart).await;
     }
     Ok(respond(

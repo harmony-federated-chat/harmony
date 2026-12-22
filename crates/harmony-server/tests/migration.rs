@@ -1368,12 +1368,14 @@ async fn deleting_an_account_deletes_the_pocket_id_user_too() {
         return;
     };
     let old = a.actor("alice").await;
+    scim_row(&a, "alice").await;
     harmony_server::repo::sessions::SessionRepo::new(a.pool.clone())
         .create_pending_session(
             &harmony_server::repo::sessions::NewSession {
                 actor_fid: &old.fid.to_string(),
-                iss: "https://other-idp.test",
-                sub: "someone-else",
+                // Somebody who held this name before: their Pocket ID user is not ours.
+                iss: "https://idp.test",
+                sub: "previous-holder",
                 sid: None,
                 scopes: "",
                 client_hint: None,
@@ -1397,9 +1399,22 @@ async fn deleting_an_account_deletes_the_pocket_id_user_too() {
         )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    // The test session's subject is the localpart; a subject of another identity provider is
-    // not a Pocket ID user and is left alone.
-    assert_eq!(*log.lock().unwrap(), vec!["alice".to_owned()]);
+    // Only the account's own external ID: the subject of an old session under this name may
+    // be somebody else's.
+    assert_eq!(*log.lock().unwrap(), vec!["alice-id".to_owned()]);
+}
+
+/// The SCIM account of `localpart`, whose Pocket ID user ID is `<localpart>-id`.
+async fn scim_row(host: &Node, localpart: &str) {
+    sqlx::query(
+        "INSERT INTO actors (id, external_id, user_name, localpart) VALUES ($1, $2, $3, $3)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(format!("{localpart}-id"))
+    .bind(localpart)
+    .execute(&host.pool)
+    .await
+    .unwrap();
 }
 
 async fn delete_account(host: &Node, actor: &Actor) -> StatusCode {
@@ -1427,6 +1442,7 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
         return;
     };
     let old = a.actor("alice").await;
+    scim_row(&a, "alice").await;
     seed(&a, &old, &["stay"]).await;
     assert_eq!(
         delete_account(&a, &old).await,
@@ -1452,6 +1468,7 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
         return;
     };
     let gone = c.actor("bob").await;
+    scim_row(&c, "bob").await;
     let (s, ..) = c
         .raw(
             "DELETE",
@@ -1462,5 +1479,5 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
         )
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
-    assert_eq!(*log.lock().unwrap(), vec!["bob".to_owned()]);
+    assert_eq!(*log.lock().unwrap(), vec!["bob-id".to_owned()]);
 }

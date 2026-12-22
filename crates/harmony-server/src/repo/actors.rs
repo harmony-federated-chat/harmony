@@ -283,8 +283,30 @@ impl ActorRepo {
         Ok(row.into())
     }
 
-    /// Replaces the SCIM-writable attributes. The localpart follows `userName`
-    /// unless the actor has a persisted manual override (core 6.3.1). Returns
+    /// Whether `localpart` belongs or ever belonged to an actor other than `except`, so that
+    /// nobody else may have it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn localpart_is_reserved(
+        &self,
+        localpart: &str,
+        except: Option<Uuid>,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM reserved_localparts \
+             WHERE localpart = $1 AND actor_id IS DISTINCT FROM $2)",
+        )
+        .bind(localpart.to_ascii_lowercase())
+        .bind(except)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Replaces the SCIM-writable attributes. The localpart follows `userName` until the
+    /// first ID-Cert was issued, unless the actor has a persisted manual override (core
+    /// 6.3.1). `userName` is always stored as sent. Returns
     /// `None` if the actor does not exist or was deleted.
     ///
     /// # Errors
@@ -293,7 +315,9 @@ impl ActorRepo {
     pub async fn replace(&self, id: Uuid, data: &ActorData) -> Result<Option<Actor>, sqlx::Error> {
         let sql = format!(
             "UPDATE actors SET external_id = $2, user_name = $3, \
-             localpart = CASE WHEN localpart_persist THEN localpart ELSE $4 END, \
+             localpart = CASE WHEN localpart_persist OR status = 'active' OR EXISTS ( \
+             SELECT 1 FROM id_certs c WHERE split_part(c.fid, '@', 1) = actors.localpart) \
+             THEN localpart ELSE $4 END, \
              display_name = $5, given_name = $6, family_name = $7, email = $8, emails = $9, \
              active = $10, version = version + 1, updated_at = now() \
              WHERE id = $1 AND deleted_at IS NULL RETURNING {}",

@@ -1003,33 +1003,22 @@ async fn import(
 }
 
 /// Deletes the Pocket ID user behind `fid` through the admin API, if Pocket ID is configured. The
-/// user is the account row's external ID and the subjects of the actor's sessions issued by Pocket ID. A user Pocket ID does not know is fine.
+/// user is the account row's external ID, never the subject of an old session under this name,
+/// which may be somebody else's. A user Pocket ID does not know is fine.
 async fn delete_pocket_user(state: &AppState, fid: &Fid) -> Result<(), ApiError> {
     let Some(config) = state.config.pocket_id.as_ref() else {
         return Ok(());
     };
-    // Only subjects of Pocket ID itself (its issuer is its public URL): another identity
-    // provider's subject must never be taken for a Pocket ID user.
-    let mut subjects: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT oidc_sub FROM sessions WHERE actor_fid = $1 AND rtrim(oidc_iss, '/') = $2",
-    )
-    .bind(fid.to_string())
-    .bind(config.public_url.trim_end_matches('/'))
-    .fetch_all(&state.pool)
-    .await?;
-    if let Some(actor) = state.actors().find_by_localpart(fid.local_name()).await?
-        && !subjects.contains(&actor.external_id)
+    let Some(actor) = state.actors().find_by_localpart(fid.local_name()).await? else {
+        return Ok(());
+    };
+    match PocketAdmin::new(config)
+        .delete_user(&actor.external_id)
+        .await
     {
-        subjects.push(actor.external_id);
+        Ok(()) | Err(AdminError::NotFound) => Ok(()),
+        Err(err) => Err(err.into()),
     }
-    let pocket = PocketAdmin::new(config);
-    for sub in subjects {
-        match pocket.delete_user(&sub).await {
-            Ok(()) | Err(AdminError::NotFound) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
 }
 
 /// `DELETE /account`: deletes the actor's account on this server (§12.5 step 5). A sensitive

@@ -305,9 +305,16 @@ async fn end_sessions_of(state: &AppState, iss: &str, sub: &str) {
             return;
         }
     };
+    let actors = crate::repo::ActorRepo::new(state.pool.clone());
     for fid in fids {
-        if let Ok(fid) = fid.parse::<Fid>() {
-            end_actor_sessions(state, &fid).await;
+        let Ok(fid) = fid.parse::<Fid>() else {
+            continue;
+        };
+        // An old name of this person may be somebody else's account by now.
+        match actors.find_by_localpart(fid.local_name()).await {
+            Ok(Some(actor)) if actor.external_id != sub => {}
+            Ok(_) => end_actor_sessions(state, &fid).await,
+            Err(err) => tracing::error!(error = %err, "could not end the sessions of {fid}"),
         }
     }
 }
@@ -574,6 +581,14 @@ async fn create_user(
     check_username(&body.username)?;
     check_email(&body.email)?;
     check_name("display_name", &body.display_name)?;
+    // The identity provider would take the name, and Harmony would then refuse the account.
+    if state
+        .actors()
+        .localpart_is_reserved(&body.username, None)
+        .await?
+    {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("that username is already in use"));
+    }
     let user = pocket
         .create_user(&UserFields {
             username: Some(body.username),
