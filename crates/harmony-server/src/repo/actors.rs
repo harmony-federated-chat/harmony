@@ -304,6 +304,49 @@ impl ActorRepo {
         .await
     }
 
+    /// Which of the identity provider's users, as (`externalId`, user name), have no account
+    /// here and cannot get one, because the name belongs or belonged to another. Returns their
+    /// `externalId`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn blocked_by_reserved_name(
+        &self,
+        users: &[(&str, &str)],
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let (ids, names): (Vec<&str>, Vec<String>) = users
+            .iter()
+            .map(|(id, name)| (*id, name.to_ascii_lowercase()))
+            .unzip();
+        sqlx::query_scalar(
+            "SELECT u.id FROM unnest($1::text[], $2::text[]) AS u(id, name) \
+             WHERE NOT EXISTS (SELECT 1 FROM actors a WHERE a.external_id = u.id) \
+             AND EXISTS (SELECT 1 FROM reserved_localparts r WHERE r.localpart = u.name)",
+        )
+        .bind(ids)
+        .bind(names)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Whether the actor's name can no longer change: it has, or had, an ID-Cert, or the
+    /// localpart is persisted (see [`ActorRepo::replace`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn localpart_is_frozen(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM actors WHERE id = $1 AND (localpart_persist \
+             OR status = 'active' OR EXISTS (SELECT 1 FROM id_certs c \
+             WHERE split_part(c.fid, '@', 1) = actors.localpart)))",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Replaces the SCIM-writable attributes. The localpart follows `userName` until the
     /// first ID-Cert was issued, unless the actor has a persisted manual override (core
     /// 6.3.1). `userName` is always stored as sent. Returns

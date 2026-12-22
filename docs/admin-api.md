@@ -66,10 +66,10 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 
 | Route | Meaning |
 |---|---|
-| `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, admin_by_config, disabled, last_seen_at` (from Harmony's sessions). |
+| `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, admin_by_config, disabled, last_seen_at` (from Harmony's sessions), and `problem: "username_reserved"` when the user has no Harmony account and cannot get one because the name is or was another's. |
 | `POST /admin/users` | `{ username, email, display_name, is_admin? }` creates the user. 201 with the user. Step-up when `is_admin` is true. |
 | `GET /admin/users/{id}` | `{ user, passkeys, sessions }` (the Harmony sessions, as in core §6.7 records). |
-| `PATCH /admin/users/{id}` | `{ display_name?, email? }` Step-up when `email` is a new address. |
+| `PATCH /admin/users/{id}` | `{ username?, display_name?, email? }` Step-up when `email` is a new address or `username` a new name. A new `username` follows the rules for a new user (409 `conflict` if it is or was in use) and is possible only while the user has no ID-Cert (409 afterwards). |
 | `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/enable` | Enables it again. |

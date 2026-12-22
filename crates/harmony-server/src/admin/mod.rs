@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use self::{
     dto::{
-        AdminBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList,
+        AdminBody, AdminProfileBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList,
         ProfileBody, RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto,
         SignupLinkList, UserDetailDto, UserDto, UserListDto,
     },
@@ -274,22 +274,21 @@ pub(crate) async fn keep_an_admin(state: &AppState, id: &str) -> Result<(), ApiE
 /// administrator, because a later start would take the address as theirs.
 async fn check_email_change(
     state: &AppState,
-    headers: &HeaderMap,
     pocket: &PocketAdmin,
     id: &str,
     email: Option<&str>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let Some(email) = email else {
-        return Ok(());
+        return Ok(false);
     };
     let user = pocket.user(id).await?;
     if user.email.is_some_and(|have| same_email(&have, email)) {
-        return Ok(());
+        return Ok(false);
     }
     if is_admin_email(state, email) && appointed_admin(&state.pool).await?.as_deref() != Some(id) {
         return Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"));
     }
-    step_up(state, headers).await
+    Ok(true)
 }
 
 /// Tells chat which local actors are server administrators: the actor's identity provider
@@ -444,7 +443,49 @@ async fn user_dto(state: &AppState, iss: &str, user: &PocketUser) -> Result<User
         .last_seen_by_sub(iss, std::slice::from_ref(&user.id))
         .await?;
     let appointed = appointed_admin(&state.pool).await?;
-    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)).with_config(appointed.as_deref()))
+    let mut dto =
+        UserDto::new(user, seen.first().map(|(_, at)| *at)).with_config(appointed.as_deref());
+    let blocked = blocked(state, std::slice::from_ref(user)).await?;
+    dto.problem = blocked.contains(&user.id).then_some(RESERVED_NAME);
+    Ok(dto)
+}
+
+/// The `problem` of a user whose name Harmony never gives out again.
+const RESERVED_NAME: &str = "username_reserved";
+
+/// Which of `users` cannot get an account because of their name.
+async fn blocked(state: &AppState, users: &[PocketUser]) -> Result<Vec<String>, ApiError> {
+    let names: Vec<(&str, &str)> = users
+        .iter()
+        .map(|u| (u.id.as_str(), u.username.as_str()))
+        .collect();
+    Ok(state.actors().blocked_by_reserved_name(&names).await?)
+}
+
+/// A new username for the user `id`: only before their first ID-Cert, under the rules for a
+/// new user, and after the step-up.
+async fn check_rename(
+    state: &AppState,
+    pocket: &PocketAdmin,
+    id: &str,
+    username: &str,
+) -> Result<bool, ApiError> {
+    if pocket.user(id).await?.username == username {
+        return Ok(false);
+    }
+    check_username(username)?;
+    let actors = state.actors();
+    let actor = actors.find_by_external_id(id).await?.map(|a| a.id);
+    if let Some(actor) = actor
+        && actors.localpart_is_frozen(actor).await?
+    {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("the username is fixed once the user has a certificate"));
+    }
+    if actors.localpart_is_reserved(username, actor).await? {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("that username is already in use"));
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------- own account
@@ -471,14 +512,9 @@ async fn update_me(
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = pocket(&state)?;
     let fields = body.into_fields()?;
-    check_email_change(
-        &state,
-        &headers,
-        &pocket,
-        &session.oidc_sub,
-        fields.email.as_deref(),
-    )
-    .await?;
+    if check_email_change(&state, &pocket, &session.oidc_sub, fields.email.as_deref()).await? {
+        step_up(&state, &headers).await?;
+    }
     let user = pocket.update_user(&session.oidc_sub, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(UserDto::new(&user, None)))
@@ -638,12 +674,15 @@ async fn list_users(
         .last_seen_by_sub(&session.oidc_iss, &subs)
         .await?;
     let appointed = appointed_admin(&state.pool).await?;
+    let blocked = blocked(&state, &page.users).await?;
     let users = page
         .users
         .iter()
         .map(|u| {
-            UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at))
-                .with_config(appointed.as_deref())
+            let mut dto = UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at))
+                .with_config(appointed.as_deref());
+            dto.problem = blocked.contains(&u.id).then_some(RESERVED_NAME);
+            dto
         })
         .collect();
     Ok(Json(UserListDto {
@@ -716,11 +755,30 @@ async fn update_user(
     headers: HeaderMap,
     AuthSession(session): AuthSession,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<ProfileBody>,
+    ApiJson(body): ApiJson<AdminProfileBody>,
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
-    let fields = body.into_fields()?;
-    check_email_change(&state, &headers, &pocket, &id, fields.email.as_deref()).await?;
+    let profile = ProfileBody {
+        display_name: body.display_name,
+        email: body.email,
+    };
+    // A rename alone gives neither.
+    let mut fields = match body.username {
+        Some(_) if profile.display_name.is_none() && profile.email.is_none() => {
+            UserFields::default()
+        }
+        _ => profile.into_fields()?,
+    };
+    let mut sensitive =
+        check_email_change(&state, &pocket, &id, fields.email.as_deref()).await?;
+    if let Some(username) = body.username {
+        sensitive |= check_rename(&state, &pocket, &id, &username).await?;
+        fields.username = Some(username);
+    }
+    // One proof is used once, whatever it is asked for.
+    if sensitive {
+        step_up(&state, &headers).await?;
+    }
     let user = pocket.update_user(&id, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))

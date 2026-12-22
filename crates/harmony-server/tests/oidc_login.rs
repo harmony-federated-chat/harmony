@@ -139,6 +139,13 @@ async fn start_idp() -> Idp {
         .route("/authorize", get(idp_authorize))
         .route("/token", post(idp_token))
         .route("/jwks", get(|| async { Json(keys::jwks(&["key-a"])) }))
+        // The part of the bundled Pocket ID's API the server asks about a new user.
+        .route(
+            "/api/users/{id}",
+            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                Json(json!({ "id": id, "username": id }))
+            }),
+        )
         .with_state(idp.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     idp
@@ -192,6 +199,11 @@ async fn sensitive_handler(SensitiveAction(session): SensitiveAction) -> Json<Va
 }
 
 async fn env() -> Option<Env> {
+    env_with(false).await
+}
+
+/// `bundled`: the identity provider is the bundled Pocket ID.
+async fn env_with(bundled: bool) -> Option<Env> {
     let Ok(db) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
         eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
         return None;
@@ -204,6 +216,10 @@ async fn env() -> Option<Env> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let config = Config::from_sources(None, |name| match name {
+        "HARMONY_POCKET_ID_URL" | "HARMONY_POCKET_ID_PUBLIC_URL" if bundled => {
+            Some(idp.base.clone())
+        }
+        "HARMONY_POCKET_ID_API_KEY" if bundled => Some("key".into()),
         "HARMONY_DATABASE_URL" => Some(db.clone()),
         "HARMONY_DOMAIN" => Some("example.org".into()),
         "HARMONY_PUBLIC_URL" => Some(url.clone()),
@@ -400,6 +416,59 @@ async fn an_identity_without_an_actor_is_denied() {
         "{err:?}"
     );
     env.set_user("alice");
+}
+
+#[tokio::test]
+async fn a_sign_up_with_a_reserved_name_is_told_why_it_cannot_sign_in() {
+    let Some(env) = env_with(true).await else {
+        return;
+    };
+    // Somebody had the name; the fake Pocket ID calls every user by their ID.
+    let name = format!("taken{}", uuid::Uuid::new_v4().simple());
+    let repo = harmony_server::repo::ActorRepo::new(env.pool.clone());
+    let actor = repo
+        .create(&harmony_server::repo::ActorData {
+            external_id: uuid::Uuid::new_v4().to_string(),
+            user_name: name.clone(),
+            localpart: name.clone(),
+            display_name: None,
+            given_name: None,
+            family_name: None,
+            emails: Vec::new(),
+            active: true,
+        })
+        .await
+        .unwrap();
+    repo.delete(actor.id).await.unwrap();
+    env.set_user(&name);
+    let url = format!(
+        "{}/.p2/core/v1/auth/authorize?response_type=code&state=xyz\
+         &redirect_uri=http://127.0.0.1:59999/callback&code_challenge={}\
+         &code_challenge_method=S256",
+        env.url,
+        pkce::challenge_s256(&pkce::verifier_from_random(&[7; 32]))
+    );
+    harmony_server::tls::install_crypto_provider();
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut location = no_follow.get(&url).send().await.unwrap();
+    for _ in 0..2 {
+        let next = location.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        location = no_follow.get(&next).send().await.unwrap();
+    }
+    let back = url::Url::parse(location.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = back.query_pairs().into_owned().collect();
+    assert_eq!(q["error"], "access_denied");
+    assert!(
+        q.get("error_description")
+            .is_some_and(|why| why.contains("username") && why.contains("administrator")),
+        "{back}"
+    );
 }
 
 /// Starts a login by hand and returns the HS code and the client's secrets.

@@ -30,7 +30,7 @@ use crate::{
     },
     capabilities::{CORE_BASE_PATH, Capabilities, Endpoint},
     error::{ApiError, ErrorCode, FieldError},
-    idp::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH},
+    idp::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, pocket_admin::PocketAdmin},
     repo::sessions::{CodeOutcome, LoginAttempt, NewCode, NewSession, SessionRepo},
     routes::invite_page::limit_starts,
 };
@@ -293,6 +293,26 @@ struct CallbackParams {
     error: Option<String>,
 }
 
+/// What the client is told when the account cannot exist because of its name.
+const NAME_TAKEN: &str = "this username is not available on this server; ask an administrator \
+                          to change it";
+
+/// Whether the bundled Pocket ID's user `sub` got no account because Harmony never gives their
+/// name to a second one. `false` when that cannot be told.
+async fn has_reserved_name(state: &AppState, sub: &str) -> bool {
+    let Some(config) = &state.config.pocket_id else {
+        return false;
+    };
+    let Ok(user) = PocketAdmin::new(config).user(sub).await else {
+        return false;
+    };
+    state
+        .actors()
+        .blocked_by_reserved_name(&[(sub, &user.username)])
+        .await
+        .is_ok_and(|blocked| !blocked.is_empty())
+}
+
 /// Step 2: the `IdP` sends the browser back. The server, not the client,
 /// exchanges the code (core §6.1), maps the identity to an actor, commits a
 /// pending session record and hands the client its own authorization code.
@@ -369,6 +389,11 @@ async fn callback(
     }
     let Some(fid) = found else {
         tracing::info!("login of an identity without an actor");
+        if bundled && has_reserved_name(&state, sub).await {
+            let mut pairs = vec![("error", "access_denied"), ("error_description", NAME_TAKEN)];
+            pairs.extend(client_state.map(|s| ("state", s)));
+            return Ok(to_client(&attempt.redirect_uri, &pairs));
+        }
         return Ok(deny("access_denied"));
     };
 

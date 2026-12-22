@@ -27,6 +27,9 @@ pub struct UserDto {
     pub disabled: bool,
     /// The last time one of their sessions was used (UNIX seconds), if any.
     pub last_seen_at: Option<u64>,
+    /// Why the user cannot sign in to Harmony: `username_reserved`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<&'static str>,
 }
 
 impl UserDto {
@@ -42,6 +45,7 @@ impl UserDto {
             admin_by_config: false,
             disabled: user.disabled,
             last_seen_at,
+            problem: None,
         }
     }
 
@@ -189,6 +193,15 @@ pub struct NewUserBody {
 #[derive(Deserialize)]
 pub struct AdminBody {
     pub admin: bool,
+}
+
+/// What an administrator may change about a user: the profile, and the username as long as
+/// the user has no ID-Cert.
+#[derive(Deserialize)]
+pub struct AdminProfileBody {
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
 }
 
 /// What a user (or an administrator) may change about a profile. The username stays fixed.

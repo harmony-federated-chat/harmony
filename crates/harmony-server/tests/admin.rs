@@ -763,6 +763,74 @@ async fn a_name_that_was_ever_in_use_cannot_be_given_to_a_new_user() {
 }
 
 #[tokio::test]
+async fn a_user_with_a_reserved_name_is_shown_and_can_be_renamed_by_an_administrator() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let repo = harmony_server::repo::ActorRepo::new(env.pool.clone());
+    let data = |external: &str, name: &str| harmony_server::repo::ActorData {
+        external_id: external.to_owned(),
+        user_name: name.to_owned(),
+        localpart: name.to_owned(),
+        display_name: None,
+        given_name: None,
+        family_name: None,
+        emails: Vec::new(),
+        active: true,
+    };
+    // Somebody had the name once; a new person picked it at Pocket ID's sign-up page.
+    let (gone, new) = (format!("gone{}", env.tag), format!("new{}", env.tag));
+    let actor = repo
+        .create(&data(&Uuid::new_v4().to_string(), &gone))
+        .await
+        .unwrap();
+    repo.delete(actor.id).await.unwrap();
+    let id = format!("nb{}", env.tag);
+    env.pocket
+        .lock()
+        .unwrap()
+        .users
+        .push(user(&id, &gone, "nb@example.org", false));
+    let path = format!("/admin/users/{id}");
+    let (_, detail) = env.get(&path, &boss).await;
+    assert_eq!(detail["user"]["problem"], "username_reserved", "{detail}");
+    let (_, list) = env.get("/admin/users?limit=100", &boss).await;
+    let listed = list["users"].as_array().unwrap();
+    let problem = |id: &str| {
+        listed
+            .iter()
+            .find(|u| u["id"] == id)
+            .map(|u| u["problem"].clone())
+    };
+    assert_eq!(problem(&id), Some(json!("username_reserved")), "{list}");
+    assert_eq!(problem("alice"), Some(Value::Null), "{list}");
+
+    // Not to another name that is taken or not a name, and not without the step-up.
+    let other = format!("other{}", env.tag);
+    repo.create(&data(&Uuid::new_v4().to_string(), &other))
+        .await
+        .unwrap();
+    for (name, expected) in [(other.as_str(), 409), ("bad name", 422)] {
+        let body = Some(json!({ "username": name }));
+        let (status, answer) = env.approved("PATCH", &path, &boss, "boss", body).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    let body = Some(json!({ "username": new }));
+    let (status, renamed) = env
+        .sensitive("PATCH", &path, &boss, "boss", body.clone())
+        .await;
+    assert_eq!(status, 200, "{renamed}");
+    assert_eq!(renamed["username"], new.as_str());
+    assert_eq!(renamed["problem"], Value::Null, "{renamed}");
+
+    // Once the user has a certificate the name stays.
+    let actor = repo.create(&data(&id, &new)).await.unwrap();
+    repo.mark_active(actor.id).await.unwrap();
+    let body = Some(json!({ "username": format!("later{}", env.tag) }));
+    let (status, answer) = env.approved("PATCH", &path, &boss, "boss", body).await;
+    assert_eq!(status, 409, "{answer}");
+}
+
+#[tokio::test]
 async fn a_user_is_created_edited_and_a_sync_is_requested() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: a user who signed up at the identity provider with a name Harmony never gives out again is no longer stuck: the sign-in error (`error_description`) and the user list (`problem: "username_reserved"`) say why, and an administrator can change the username (`PATCH /admin/users/{id}`, step-up) of any user without an ID-Cert.
 - Server: when a SCIM change is refused because of its new name (`409`), its other attributes are stored all the same, so a user disabled at the identity provider is still deactivated here.
 - Server: the address limits take a `HARMONY_TRUSTED_PROXY_HOPS` setting (default 1) for chains of proxies, or 0 to ignore `X-Forwarded-For`; a private address, which may stand for all users, may start 1200 sign-ins or key trials in 5 minutes instead of 60, with one warning in the log. IPv6 clients count by their /64. At most 10,000 sign-ins and 10,000 key trials are open on the server, the oldest making room, and each rate limiter holds at most 50,000 keys.
 - Server: blocking a server in a community now stops its members who are already in: they get no more events or notifications, are not shown as present, leave voice rooms, and their devices are removed from the encryption groups. They stay members, so lifting the block brings them back. `ready` and `GET /me/read-states` leave such a community out instead of failing.

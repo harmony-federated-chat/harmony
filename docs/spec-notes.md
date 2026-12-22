@@ -413,8 +413,10 @@ signature in hex), flattened into the same object:
   old name, so that a deactivation in the same request arrives. The table `reserved_localparts` holds them. A rename before the
   first ID-Cert ends the sessions of the old FID. Harmony sets Pocket ID's
   `allowOwnAccountEdit` to `false`. A name chosen at Pocket ID's own sign-up page is
-  only checked when SCIM delivers it: such a user gets no Harmony account, and the
-  log says why.
+  only checked when SCIM delivers it: such a user gets no Harmony account. The
+  sign-in then answers `access_denied` with an `error_description` saying why, the
+  admin API marks the user `problem: "username_reserved"`, and an administrator can
+  rename them (`PATCH /admin/users/{id}`) while they have no ID-Cert.
 
 - **Pocket ID disable propagation.** Pocket ID (v2) sends a disabled user as `active: false`
   through an ordinary SCIM update; it neither deletes nor skips the user. It decides
