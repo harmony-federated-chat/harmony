@@ -1346,8 +1346,15 @@ async fn fake_pocket(
     let app = Router::new()
         .route(
             "/api/users",
-            get(move || async move {
-                Json(json!({ "data": admins.iter().map(|id| user(id)).collect::<Vec<_>>() }))
+            // Deleted users are gone from the list; it answers slowly, so that two requests
+            // that look at it at once both see the same.
+            get(move |State(log): State<Log>| async move {
+                let left: Vec<_> = {
+                    let gone = log.lock().unwrap();
+                    admins.iter().filter(|id| !gone.iter().any(|g| g == *id)).map(|id| user(id)).collect()
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                Json(json!({ "data": left }))
             }),
         )
         .route(
@@ -1364,6 +1371,29 @@ async fn fake_pocket(
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, log)
+}
+
+#[tokio::test]
+async fn two_last_administrators_cannot_delete_their_accounts_at_the_same_moment() {
+    let (url, log) = fake_pocket(204, &["carol-id", "dave-id"]).await;
+    let Some((a, _b)) = pair(&[
+        ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
+        ("HARMONY_POCKET_ID_API_KEY", "key"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let carol = a.actor("carol").await;
+    let dave = a.actor("dave").await;
+    scim_row(&a, "carol").await;
+    scim_row(&a, "dave").await;
+    let (one, two) = tokio::join!(delete_account(&a, &carol), delete_account(&a, &dave));
+    let mut statuses = [one, two];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

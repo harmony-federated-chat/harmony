@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: two last administrators deleting their accounts (or dropping the role) at the same moment can no longer both pass the check and leave the server without one.
 - Server: a removed member's unapproved device from before device approval no longer keeps its place in the encryption groups; it did, while approval was enforced, until the device was retired.
 - Server: an old certificate can no longer replace a device's baseline token made with a newer one either; only sessions with a newer certificate hold an older one back.
 - Server: a user who signed up at the identity provider with a name Harmony never gives out again is no longer stuck: the sign-in error (`error_description`) and the user list (`problem: "username_reserved"`) say why, and an administrator can change the username (`PATCH /admin/users/{id}`, step-up) of any user without an ID-Cert.

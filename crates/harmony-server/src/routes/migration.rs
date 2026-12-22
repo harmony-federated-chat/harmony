@@ -1044,6 +1044,7 @@ async fn delete_pocket_user(state: &AppState, fid: &Fid) -> Result<(), ApiError>
     let Some(actor) = state.actors().find_by_localpart(fid.local_name()).await? else {
         return Ok(());
     };
+    let _one_at_a_time = state.admin_removal.lock().await;
     crate::admin::keep_an_admin(state, &actor.external_id).await?;
     match PocketAdmin::new(config)
         .delete_user(&actor.external_id)

@@ -838,6 +838,8 @@ async fn set_user_admin(
     ApiJson(body): ApiJson<AdminBody>,
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
+    // Against an administrator deleting their account at the same moment.
+    let _one_at_a_time = state.admin_removal.lock().await;
     let target = pocket.user(&id).await?;
     if body.admin && !target.is_admin {
         step_up(&state, &headers).await?;
