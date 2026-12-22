@@ -280,3 +280,31 @@ async fn an_actor_of_a_ported_server_is_fetched_from_that_port() {
     };
     assert_eq!(certs.certs[0].serial(), cert.serial());
 }
+
+/// Q1: a server that never answers costs a caller that waits a moment once, not ten seconds
+/// for every question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_server_does_not_hold_up_a_blocking_resolver() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server("silent.example", &url)
+        .blocking();
+    let began = std::time::Instant::now();
+    for n in 0..5 {
+        let fid = "bob@silent.example".parse().unwrap();
+        let session = format!("s{n}").parse().unwrap();
+        assert!(matches!(
+            resolver.session_certs(&fid, &session),
+            Lookup::Pending
+        ));
+    }
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(5), "waited {took:?}");
+}

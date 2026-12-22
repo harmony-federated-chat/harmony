@@ -37,6 +37,11 @@ const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How far back the point-in-time query looks, so the server does not call it "in the future".
 const SKEW_SECS: u64 = 5;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How many sessions' certificates are fetched at a time.
+const FETCHES_AT_ONCE: usize = 32;
+/// The longest a blocking lookup waits; the fetch goes on after it.
+#[cfg(not(target_arch = "wasm32"))]
+const BLOCKING_WAIT: Duration = Duration::from_secs(2);
 /// Approval statements that do not name the session asked about are fetched again after this,
 /// so that a device approved a moment ago is seen.
 const APPROVALS_FRESH: Duration = Duration::from_secs(2);
@@ -64,6 +69,10 @@ struct State {
     /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
     approvals: HashMap<String, (Vec<ApprovalStatement>, Instant)>,
     approvals_inflight: HashSet<String>,
+    /// Domains that did not answer a blocking lookup in time, with when: nothing waits for
+    /// them for a while.
+    #[cfg(not(target_arch = "wasm32"))]
+    slow: HashMap<String, Instant>,
 }
 
 struct Shared {
@@ -72,6 +81,7 @@ struct Shared {
     servers: Mutex<HashMap<String, String>>,
     state: Mutex<State>,
     updated: Arc<Notify>,
+    fetches: tokio::sync::Semaphore,
 }
 
 /// Resolves certificates over HTTP. Cheap to clone.
@@ -111,6 +121,7 @@ impl HttpCertResolver {
         Self {
             shared: Arc::new(Shared {
                 http,
+                fetches: tokio::sync::Semaphore::new(FETCHES_AT_ONCE),
                 servers: Mutex::new(HashMap::new()),
                 state: Mutex::new(State::default()),
                 updated: Arc::new(Notify::new()),
@@ -172,6 +183,7 @@ impl HttpCertResolver {
 
 /// Fetches one session's certificates and files the answer.
 async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
+    let _permit = shared.fetches.acquire().await;
     let result = fetch(&shared, &fid, &session).await;
     let key = (fid.to_string(), session.to_string());
     let entry = match result {
@@ -263,6 +275,34 @@ impl HttpCertResolver {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpCertResolver {
+    /// Runs a fetch and waits for it, but not for long and not at all for a domain that just
+    /// kept a caller waiting: the callers hold the lock of the key storage.
+    fn wait_for(&self, fid: &Fid, task: impl Future<Output = ()> + Send + 'static) {
+        let fid = fid.to_string();
+        let domain = fid.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
+        let fetch = self.runtime.spawn(task);
+        if lock(&self.shared.state)
+            .slow
+            .get(&domain)
+            .is_some_and(|since| since.elapsed() < TIMEOUT)
+        {
+            return;
+        }
+        let answered = tokio::task::block_in_place(|| {
+            self.runtime
+                .block_on(async { tokio::time::timeout(BLOCKING_WAIT, fetch).await.is_ok() })
+        });
+        let mut state = lock(&self.shared.state);
+        if answered {
+            state.slow.remove(&domain);
+        } else {
+            state.slow.insert(domain, Instant::now());
+        }
+    }
+}
+
 impl CertResolver for HttpCertResolver {
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
         let (key, session) = (fid.to_string(), session_id.to_string());
@@ -276,7 +316,7 @@ impl CertResolver for HttpCertResolver {
             let task = resolve_approvals(Arc::clone(&self.shared), fid.clone());
             #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
-                tokio::task::block_in_place(|| self.runtime.block_on(task));
+                self.wait_for(fid, task);
                 return lock(&self.shared.state)
                     .approvals
                     .get(&key)
@@ -302,7 +342,7 @@ impl CertResolver for HttpCertResolver {
             let task = resolve(Arc::clone(&self.shared), fid.clone(), session_id.clone());
             #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
-                tokio::task::block_in_place(|| self.runtime.block_on(task));
+                self.wait_for(fid, task);
                 return self.cached(&key).unwrap_or(Lookup::Pending);
             }
             self.spawn(task);
