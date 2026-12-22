@@ -1940,3 +1940,150 @@ async fn announcing_normal_rules_to_a_verified_connection_sends_no_update() {
     voice.continuity_changed(&u.fid, &u.session, None).await;
     assert_eq!(events(&w, &watcher, "voice_state.update").len(), before);
 }
+
+fn member_voice_path(room: &Room, target: &User) -> String {
+    format!("/communities/{}/members/{}/voice", room.id, target.fid)
+}
+
+/// V1t3a 2: the live state follows the stored one when two moderators act at once.
+#[tokio::test]
+async fn two_moderators_changes_at_once_leave_live_equal_to_stored() {
+    let w = world!();
+    let (owner, target) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&target]).await;
+    let (second, _) = moderator(&w, &owner, &room, perms::MUTE_MEMBERS).await;
+    enter(&w, &target, &room.lounge).await;
+    let gate = w.voice.as_ref().unwrap().gate("flags_committed");
+    let path = member_voice_path(&room, &target);
+    // The first change stores `mute` and is held before it reaches the live connection; the
+    // second one runs meanwhile.
+    let first = w.voice_call(&owner, "PATCH", &path, Some(json!({ "server_mute": true })));
+    let second_change = async {
+        gate.reached().await;
+        let call = w.voice_call(
+            &second,
+            "PATCH",
+            &path,
+            Some(json!({ "server_mute": false })),
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gate.release();
+        };
+        tokio::join!(call, release).0
+    };
+    let ((s1, b1), (s2, b2)) = tokio::join!(first, second_change);
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{b1} {b2}");
+    // The second change was stored last: that is what is live.
+    assert_eq!(b2["server_mute"], false);
+    let live = participants(&w, &owner, &room.lounge).await;
+    let live = live
+        .iter()
+        .find(|p| p["fid"] == target.fid.to_string())
+        .unwrap();
+    assert_eq!(live["server_mute"], false, "the later change wins: {live}");
+}
+
+/// V1t3a 2: a server mute stored between a join's read of the flags and its insert applies.
+#[tokio::test]
+async fn a_server_mute_stored_while_a_join_is_between_reading_and_inserting_is_applied() {
+    let w = world!();
+    let (owner, target) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&target]).await;
+    let owner_conn = enter(&w, &owner, &room.lounge).await;
+    subscribe(&w, &target).await;
+    let gate = w.voice.as_ref().unwrap().gate("join_flags_read");
+    let joining = join(&w, &target, &room.lounge, json!({}));
+    let muting = async {
+        gate.reached().await;
+        let (status, body) = w
+            .voice_call(
+                &owner,
+                "PATCH",
+                &member_voice_path(&room, &target),
+                Some(json!({ "server_mute": true })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        gate.release();
+    };
+    let ((status, body), ()) = tokio::join!(joining, muting);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["server_mute"], true, "{body}");
+    let conn = body["state"]["connection_id"].as_str().unwrap();
+    assert!(!w.sfu.forwards_audio(conn, &owner_conn));
+    let live = participants(&w, &owner, &room.lounge).await;
+    let live = live.iter().find(|p| p["connection_id"] == conn).unwrap();
+    assert_eq!(live["server_mute"], true);
+}
+
+/// V1t3a 3: of two overlapping subscriptions of one device only the newest sends
+/// `voice.ready`; what was held meanwhile follows it, and nobody stays a ghost.
+#[tokio::test]
+async fn overlapping_subscriptions_send_one_ready_and_hold_events_until_it() {
+    let w = world!();
+    let (owner, bob, other) = (w.user(), w.user(), w.user());
+    let room = setup(&w, &owner, &[&bob, &other]).await;
+    let leaving = enter(&w, &other, &room.lounge).await;
+    let voice = w.voice.as_ref().unwrap();
+    // The first run builds a snapshot with `other` in it and is held there.
+    let gate = voice.gate("ready_built");
+    let first = subscribe(&w, &bob);
+    let second = async {
+        gate.reached().await;
+        let (status, _) = w
+            .voice_call(
+                &other,
+                "DELETE",
+                &format!("/channels/{}/voice", room.lounge),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        subscribe(&w, &bob).await;
+        gate.release();
+        // The held first run ends without sending anything; give it the time to try.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    tokio::join!(first, second);
+    let log = w.voice_events.of_session(&bob.fid, &bob.session);
+    let names: Vec<&str> = log.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "voice.ready").count(),
+        1,
+        "{names:?}"
+    );
+    let ready = &log.iter().find(|(n, _)| n == "voice.ready").unwrap().1;
+    assert!(
+        !ready["voice_states"].to_string().contains(&leaving),
+        "ghost in {ready}"
+    );
+    let ready_at = names.iter().position(|n| *n == "voice.ready").unwrap();
+    let removed_at = names
+        .iter()
+        .position(|n| *n == "voice_state.remove")
+        .unwrap();
+    assert!(ready_at < removed_at, "{names:?}");
+    // The flag is set: a later event goes out at once.
+    let before = events(&w, &bob, "voice_state.update").len();
+    enter(&w, &owner, &room.lounge).await;
+    assert!(events(&w, &bob, "voice_state.update").len() > before);
+}
+
+/// V1t3a 3: a resume while `voice.ready` is being built does not cost the device its ready.
+#[tokio::test]
+async fn a_resume_while_ready_is_built_still_gets_voice_ready() {
+    let w = world!();
+    let (owner, bob) = (w.user(), w.user());
+    setup(&w, &owner, &[&bob]).await;
+    let voice = w.voice.as_ref().unwrap();
+    let gate = voice.gate("ready_built");
+    let subscribing = subscribe(&w, &bob);
+    let resuming = async {
+        gate.reached().await;
+        voice.gateway_resumed(&bob.fid, &bob.session).await;
+        gate.release();
+    };
+    tokio::join!(subscribing, resuming);
+    assert_eq!(events(&w, &bob, "voice.ready").len(), 1);
+}

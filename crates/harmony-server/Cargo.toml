@@ -45,7 +45,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The voice SFU (harmony-voice §4): sans-IO WebRTC, DTLS and SRTP with aws-lc-rs like rustls.
 str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 
+[features]
+# Gates in the voice state that tests hold code at; on for the crate's own tests.
+test-hooks = []
+
 [dev-dependencies]
+harmony-server = { path = ".", features = ["test-hooks"] }
 harmony-core = { path = "../harmony-core", features = ["test-utils"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 harmony-client = { path = "../harmony-client" }

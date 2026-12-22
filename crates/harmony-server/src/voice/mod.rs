@@ -28,6 +28,8 @@
 )]
 
 mod events;
+#[cfg(feature = "test-hooks")]
+pub mod gates;
 mod handle;
 pub mod media;
 mod routes;

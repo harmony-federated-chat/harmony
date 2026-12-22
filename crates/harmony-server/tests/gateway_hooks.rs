@@ -498,8 +498,14 @@ async fn a_session_under_normal_rules_is_announced_as_such_on_identify_and_resum
     for _ in 0..100 {
         if count(&rec, "continuity a@example.org None") == 2 {
             let lines = rec.lines();
-            let last_resumed = lines.iter().rposition(|l| l.starts_with("resumed")).unwrap();
-            let last_profile = lines.iter().rposition(|l| l.starts_with("continuity")).unwrap();
+            let last_resumed = lines
+                .iter()
+                .rposition(|l| l.starts_with("resumed"))
+                .unwrap();
+            let last_profile = lines
+                .iter()
+                .rposition(|l| l.starts_with("continuity"))
+                .unwrap();
             assert!(last_profile < last_resumed, "{lines:?}");
             return;
         }

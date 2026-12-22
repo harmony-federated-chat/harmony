@@ -1424,6 +1424,7 @@ dependencies = [
  "harmony-client",
  "harmony-core",
  "harmony-e2ee",
+ "harmony-server",
  "hmac 0.12.1",
  "image",
  "jsonwebtoken",

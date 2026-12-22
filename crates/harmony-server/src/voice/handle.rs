@@ -38,6 +38,14 @@ impl VoiceHandle {
         Self { voice }
     }
 
+    /// Arms a gate at the named point of the voice state: code reaching it waits until the
+    /// returned gate is released. Points: `join_flags_read`, `flags_committed`,
+    /// `ready_built`.
+    #[cfg(feature = "test-hooks")]
+    pub fn gate(&self, point: &'static str) -> std::sync::Arc<super::gates::Gate> {
+        self.voice.gates.arm(point)
+    }
+
     /// Wires the extension into the gateway, beside the chat extension's hooks.
     pub fn install(&self, gateway: &GatewayState) {
         gateway.add_hooks(std::sync::Arc::new(self.clone()));

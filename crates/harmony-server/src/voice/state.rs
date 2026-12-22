@@ -91,6 +91,9 @@ struct Sub {
     attached: bool,
     /// Bumped on every attach and detach, so a stale timer does nothing.
     epoch: u64,
+    /// The newest subscription run (see [`Voice::subscribed`]); only it sends `voice.ready`.
+    /// Not the `epoch`, which a resume or a detach bumps too.
+    run: u64,
     /// `voice.ready` was sent: until then every other event waits in `pending`, so ready is
     /// the first voice event of the subscription (§8.1).
     ready: bool,
@@ -102,6 +105,7 @@ impl Sub {
         Self {
             attached: true,
             epoch: 0,
+            run: 0,
             ready,
             pending: Vec::new(),
         }
@@ -133,6 +137,38 @@ pub(crate) struct Inner {
     settings: VoiceSettings,
     ice_limiter: super::turn::IceLimiter,
     rooms: Mutex<Rooms>,
+    /// The per-member locks of [`Inner::flag_lock`]; an entry exists only while somebody
+    /// holds or waits for the lock.
+    flag_locks: Mutex<HashMap<Device, Arc<tokio::sync::Mutex<()>>>>,
+    /// Numbers the subscription runs of every device.
+    next_run: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) gates: super::gates::Gates,
+}
+
+/// The lock of one community member's server mute and deafen (see [`Inner::flag_lock`]).
+struct FlagGuard {
+    inner: Weak<Inner>,
+    key: Device,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut locks = inner
+            .flag_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Ours and the map's: nobody else waits (waiters clone under the map's lock).
+        if Arc::strong_count(&self.lock) == 2 {
+            locks.remove(&self.key);
+        }
+    }
 }
 
 /// The voice extension's state. Cheap to clone.
@@ -235,6 +271,10 @@ impl Voice {
             ),
             settings: services.settings,
             rooms: Mutex::default(),
+            flag_locks: Mutex::default(),
+            next_run: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(feature = "test-hooks")]
+            gates: super::gates::Gates::default(),
         });
         let sink = SfuSink::default();
         let handler: Weak<dyn SfuEventHandler> = Arc::downgrade(&inner) as Weak<Inner>;
@@ -258,6 +298,38 @@ impl Voice {
 }
 
 impl Inner {
+    /// The lock that covers storing a member's server mute and deafen and applying them to
+    /// the member's live connections, so live and stored cannot end up different. A join
+    /// takes it to read the flags again once its connection exists. Nothing held under it
+    /// takes it again.
+    async fn flag_lock(&self, community_id: &str, fid: &str) -> FlagGuard {
+        let key = (community_id.to_owned(), fid.to_owned());
+        let lock = Arc::clone(
+            self.flag_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let guard = Arc::clone(&lock).lock_owned().await;
+        FlagGuard {
+            inner: self.me.clone(),
+            key,
+            lock,
+            guard: Some(guard),
+        }
+    }
+
+    /// Holds the code that reaches the point `_point` until a test lets it go.
+    #[cfg(feature = "test-hooks")]
+    async fn gate(&self, point: &'static str) {
+        self.gates.pass(point).await;
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::unused_async)]
+    async fn gate(&self, _point: &'static str) {}
+
     pub(crate) const fn chat(&self) -> &ChatState {
         &self.chat
     }
@@ -347,24 +419,34 @@ impl Inner {
 
     // ---- gateway ----
 
+    /// The device subscribed. Each call is a run with its own number: only the newest run
+    /// sends `voice.ready`, flushes what was held meanwhile and sets the flag. An older run
+    /// stops where it finds a newer one; what was held stays for the newer run, whose
+    /// snapshot is the later one.
     pub(crate) async fn subscribed(&self, fid: &str, session: &str) {
+        let device = (fid.to_owned(), session.to_owned());
+        let run = self
+            .next_run
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut rooms = self.rooms();
-            if rooms
-                .baseline
-                .contains(&(fid.to_owned(), session.to_owned()))
-            {
+            if rooms.baseline.contains(&device) {
                 return;
             }
             let sub = rooms
                 .subs
-                .entry((fid.to_owned(), session.to_owned()))
+                .entry(device.clone())
                 .or_insert_with(|| Sub::new(false));
             sub.attached = true;
             sub.ready = false;
             sub.epoch += 1;
+            sub.run = run;
         }
         let ready = self.ready(fid, session).await;
+        self.gate("ready_built").await;
+        if !self.is_run(&device, run) {
+            return;
+        }
         self.events
             .to_session(fid, session, "voice.ready", &ready)
             .await;
@@ -373,8 +455,8 @@ impl Inner {
         loop {
             let batch = {
                 let mut rooms = self.rooms();
-                let Some(sub) = rooms.subs.get_mut(&(fid.to_owned(), session.to_owned())) else {
-                    break;
+                let Some(sub) = rooms.subs.get_mut(&device).filter(|s| s.run == run) else {
+                    return;
                 };
                 if sub.pending.is_empty() {
                     sub.ready = true;
@@ -392,6 +474,11 @@ impl Inner {
         for id in self.device_conns(fid, session) {
             self.resync(&id).await;
         }
+    }
+
+    /// Whether `run` is still the device's newest subscription run.
+    fn is_run(&self, device: &Device, run: u64) -> bool {
+        self.rooms().subs.get(device).is_some_and(|s| s.run == run)
     }
 
     pub(crate) async fn unsubscribed(&self, fid: &str, session: &str) {
@@ -824,8 +911,9 @@ impl Inner {
             Some(id) => stored(&self.chat, id, &caller.fid).await?,
             None => (false, false),
         };
+        self.gate("join_flags_read").await;
         let connection_id = ulid();
-        let state = VoiceState {
+        let mut state = VoiceState {
             channel_id: channel_id.to_owned(),
             community_id: community_id.clone(),
             connection_id: connection_id.clone(),
@@ -913,6 +1001,33 @@ impl Inner {
             self.sfu.remove(&connection_id).await;
             return Err(ChatError::not_found());
         }
+        // A server mute stored since the flags were read found no connection to apply to
+        // (and one applied before `add` reached the SFU did not reach it): read them again,
+        // now that the connection exists, and apply the difference.
+        if let Some(id) = &community_id {
+            let _flags = self.flag_lock(id, &caller.fid).await;
+            let (mute, deaf) = match stored(&self.chat, id, &caller.fid).await {
+                Ok(flags) => flags,
+                Err(err) => {
+                    self.end(&connection_id, "disconnected", None, None).await;
+                    return Err(err);
+                }
+            };
+            let differs = self
+                .with_conn(&connection_id, |c| {
+                    c.state.server_mute != mute || c.state.server_deaf != deaf
+                })
+                .unwrap_or(false);
+            if let Some(now) = self
+                .change(&connection_id, differs, |c| {
+                    c.state.server_mute = mute;
+                    c.state.server_deaf = deaf;
+                })
+                .await
+            {
+                state = now;
+            }
+        }
         self.watch_media(&connection_id, 0);
         let call = if is_dm {
             self.call_joined(
@@ -977,8 +1092,10 @@ impl Inner {
         deaf: Option<bool>,
         channel_id: Option<&str>,
     ) -> Result<(bool, bool), ChatError> {
-        // Read and write in one transaction under a lock per member, so concurrent moderators
-        // neither lose an update nor record `old` values that do not chain.
+        // Storing and applying to the live connections happen under one lock per member, so
+        // the live state cannot end up as the older of two moderators' changes. The database
+        // lock below chains the stored values and the `old` values of the audit.
+        let flags = self.flag_lock(community_id, fid).await;
         let mut tx = self.chat.pool().begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(format!("voice-flags/{community_id}/{fid}"))
@@ -1004,6 +1121,7 @@ impl Inner {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.gate("flags_committed").await;
         let live: Vec<String> = self
             .rooms()
             .conns
@@ -1020,6 +1138,7 @@ impl Inner {
             })
             .await;
         }
+        drop(flags);
         for (action, field, old, new) in [
             ("voice.mute", "server_mute", old_mute, new_mute),
             ("voice.deafen", "server_deaf", old_deaf, new_deaf),
