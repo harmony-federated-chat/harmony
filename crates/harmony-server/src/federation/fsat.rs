@@ -406,6 +406,20 @@ impl FsatRepo {
         rows.iter().map(session).collect()
     }
 
+    /// The server addresses this one has held a session or saved a certificate of.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn known_servers(&self) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT split_part(fid, '@', 2) FROM foreign_sessions \
+             UNION SELECT split_part(fid, '@', 2) FROM foreign_certs",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// The active session of the device `(fid, session_id)`, whatever its token kind.
     ///
     /// # Errors

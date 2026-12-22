@@ -15,7 +15,7 @@ use std::{
 
 use axum::{
     extract::{ConnectInfo, Path, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 
@@ -214,9 +214,8 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
 }
 
 /// The caller's address: the peer, or the forwarded one when the peer is a proxy next to us.
-pub(super) fn client_ip(request: &Request) -> String {
-    let peer = request
-        .extensions()
+pub(super) fn client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
+    let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
     let proxied = peer.is_none_or(|ip| match ip {
@@ -224,8 +223,7 @@ pub(super) fn client_ip(request: &Request) -> String {
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     });
     if proxied
-        && let Some(forwarded) = request
-            .headers()
+        && let Some(forwarded) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next_back())
@@ -246,9 +244,10 @@ const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 pub(super) fn limit_starts(
     state: &AppState,
     what: &str,
-    request: &Request,
+    headers: &HeaderMap,
+    extensions: &Extensions,
 ) -> Result<(), ApiError> {
-    let key = format!("{what}:{}", client_ip(request));
+    let key = format!("{what}:{}", client_ip(headers, extensions));
     state
         .start_limits
         .check(&key, MAX_STARTS, START_WINDOW)
@@ -309,7 +308,7 @@ pub async fn signup(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("3600"));
         response
     };
-    let ip = client_ip(&request);
+    let ip = client_ip(request.headers(), request.extensions());
     if state
         .signup_limits
         .check(&format!("signup-ip:{ip}"), PER_IP_PER_HOUR, HOUR)

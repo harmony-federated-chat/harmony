@@ -127,7 +127,7 @@ async fn authorize(
     Query(params): Query<AuthorizeParams>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    limit_starts(&state, "sign-ins", &request)?;
+    limit_starts(&state, "sign-ins", request.headers(), request.extensions())?;
     let mut errors = Vec::new();
     let mut bad = |field: &str, message: &str| errors.push(FieldError::new(field, message));
     if params.response_type.as_deref() != Some("code") {

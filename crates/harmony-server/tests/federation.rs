@@ -283,6 +283,34 @@ async fn a_signed_invalidation_at_the_foreign_server_ends_the_session_at_once() 
 }
 
 #[tokio::test]
+async fn one_address_can_only_send_so_many_notices_and_trials() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let mut forged = alice.invalidation(harmony_server::identity::now_secs());
+    forged["signature"] = json!("00".repeat(64));
+    let trial = json!({
+        "challenge": "nonsense",
+        "signature": "00",
+        "federation_id": alice.fid.to_string(),
+        "cert_serial": "1",
+    });
+    for (path, body) in [("idcert/invalidate", forged), ("session/auth", trial)] {
+        let mut statuses = Vec::new();
+        for _ in 0..61 {
+            let (status, _) = b
+                .call("POST", &format!("{BASE}/{path}"), None, Some(body.clone()))
+                .await;
+            statuses.push(status);
+        }
+        assert_eq!(statuses[60], StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(
+            !statuses[..60].contains(&StatusCode::TOO_MANY_REQUESTS),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_signed_invalidation_at_the_home_server_revokes_the_session_and_the_cert() {
     two!(a, b, mesh);
     let alice = a.actor("alice").await;

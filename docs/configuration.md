@@ -111,6 +111,10 @@ therefore ends at the latest one cache window after its certificate is revoked,
 or at once when the actor's notice of the invalidation reaches this server
 (`POST /.p2/core/v1/idcert/invalidate`).
 
+At most 4 fetches run at once to one domain and 64 in total, 16 of them kept
+for servers this server already has users of. When there is no place within 10
+seconds the request answers `503`; that does not count against the other server.
+
 Both servers' clocks should be within a few seconds of each other: cache
 validity windows are judged in whole seconds.
 

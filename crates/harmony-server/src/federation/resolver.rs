@@ -123,6 +123,8 @@ impl Tracked {
     fn note<T>(&self, domain: &str, result: &Result<T, PeerError>) {
         match result {
             Err(PeerError::Unreachable(_)) => self.reach.failed(domain),
+            // Not asked at all.
+            Err(PeerError::Busy) => {}
             _ => self.reach.reached(domain),
         }
     }
@@ -251,7 +253,7 @@ impl CertResolver {
         }
         !matches!(
             self.peers().server_cert(domain).await,
-            Err(PeerError::Unreachable(_))
+            Err(PeerError::Unreachable(_) | PeerError::Busy)
         )
     }
 
@@ -305,6 +307,14 @@ impl CertResolver {
     /// Replaces the peers (tests wire in-process servers here).
     pub fn set_peers(&self, peers: Arc<dyn Peers>) {
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = peers;
+    }
+
+    /// Keeps fetch places back for the server at `server`, one this server has dealings with.
+    pub fn keep_places_for(&self, server: &str) {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keep_places_for(server);
     }
 
     /// How other servers are reached.
@@ -414,8 +424,8 @@ impl CertResolver {
                 tracing::warn!(fid = %fid, "invalid certificate answer: {why}");
                 CertStatus::Rejected
             }
-            Err(PeerError::Unreachable(why)) => {
-                tracing::warn!(domain = fid.domain(), "cannot fetch certificate: {why}");
+            Err(err @ (PeerError::Unreachable(_) | PeerError::Busy)) => {
+                tracing::warn!(domain = fid.domain(), "cannot fetch certificate: {err}");
                 CertStatus::Unavailable
             }
         }
@@ -527,4 +537,35 @@ fn check_server_cert(domain: &str, bundle: &CertBundle, now: u64) -> Result<(), 
         .cache
         .verify(&bundle.cert, &bundle.cert)
         .map_err(|_| invalid("its cache information is not signed by itself"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Has no place for any fetch.
+    struct Full;
+
+    impl Peers for Full {
+        fn server_cert<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
+            Box::pin(async { Err(PeerError::Busy) })
+        }
+
+        fn actor_certs<'a>(
+            &'a self,
+            _: &'a Fid,
+            _: Option<u64>,
+        ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
+            Box::pin(async { Err(PeerError::Busy) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_got_no_place_does_not_count_against_the_home_server() {
+        let policy = ServerPolicy::from_config(&crate::config::FederationConfig::default());
+        let resolver = CertResolver::new(Arc::new(Full), policy);
+        resolver.set_unreachable_rule(1, 0);
+        assert!(!resolver.probe("b.test").await);
+        assert!(!resolver.home_unreachable("b.test"));
+    }
 }

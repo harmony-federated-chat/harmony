@@ -21,8 +21,13 @@ type Tls = StreamOwned<ServerConnection, std::net::TcpStream>;
 /// A TLS server on a free port of localhost that answers every request with `answer`; returns
 /// its domain and its certificate.
 fn stub(answer: impl Fn(&mut Tls) + Send + Sync + 'static) -> (String, String) {
+    stub_as("localhost", answer)
+}
+
+/// Like [`stub`], known by `name`.
+fn stub_as(name: &str, answer: impl Fn(&mut Tls) + Send + Sync + 'static) -> (String, String) {
     harmony_server::tls::install_crypto_provider();
-    let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let key = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let config = Arc::new(
         ServerConfig::builder()
             .with_no_client_auth()
@@ -33,7 +38,7 @@ fn stub(answer: impl Fn(&mut Tls) + Send + Sync + 'static) -> (String, String) {
             .unwrap(),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let domain = format!("localhost:{}", listener.local_addr().unwrap().port());
+    let domain = format!("{name}:{}", listener.local_addr().unwrap().port());
     let answer = Arc::new(answer);
     thread::spawn(move || {
         for tcp in listener.incoming() {
@@ -102,7 +107,8 @@ async fn a_slow_server_gets_few_fetches_at_a_time_and_holds_up_no_other() {
         now.fetch_sub(1, Ordering::SeqCst);
         not_found(tls);
     });
-    let (quick, quick_certificate) = stub(not_found);
+    // Another domain: ports of one domain share its places.
+    let (quick, quick_certificate) = stub_as("127.0.0.1", not_found);
     let peers = peers(&[&slow_certificate, &quick_certificate]);
     let waiting: Vec<_> = (0..10)
         .map(|_| {
@@ -121,4 +127,27 @@ async fn a_slow_server_gets_few_fetches_at_a_time_and_holds_up_no_other() {
         assert!(matches!(task.await.unwrap(), Err(PeerError::NotFound)));
     }
     assert!(most.load(Ordering::SeqCst) <= 4, "{most:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_ports_of_one_domain_do_not_take_the_places_of_others() {
+    let hang = |_: &mut Tls| thread::sleep(Duration::from_secs(30));
+    let slow: Vec<_> = (0..16).map(|_| stub(hang)).collect();
+    let (quick, quick_certificate) = stub_as("127.0.0.1", not_found);
+    let mut certificates: Vec<&str> = slow.iter().map(|(_, cert)| cert.as_str()).collect();
+    certificates.push(&quick_certificate);
+    let peers = peers(&certificates);
+    for (domain, _) in &slow {
+        for _ in 0..4 {
+            let (peers, domain) = (peers.clone(), domain.clone());
+            tokio::spawn(async move { peers.server_cert(&domain).await });
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = Instant::now();
+    assert!(matches!(
+        peers.server_cert(&quick).await,
+        Err(PeerError::NotFound)
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

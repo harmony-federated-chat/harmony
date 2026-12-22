@@ -17,7 +17,7 @@
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -81,7 +81,7 @@ fn no_store(mut response: Response) -> Response {
 /// `GET /session/auth`: a fresh challenge string, as its canonical JSON. The
 /// bytes of the body are exactly what the actor signs.
 async fn challenge(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
-    limit_starts(&state, "key trials", &request)?;
+    limit_starts(&state, "key trials", request.headers(), request.extensions())?;
     let expires = now_secs() + CHALLENGE_TTL_SECS;
     let challenge =
         ChallengeString::generate(&mut rand::rngs::OsRng, &state.config.domain, expires).map_err(
@@ -121,8 +121,11 @@ fn trial_failed(why: &str) -> ApiError {
 /// and hands out an FSAT (§6.8).
 async fn key_trial(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
     ApiJson(body): ApiJson<TrialBody>,
 ) -> Result<Response, ApiError> {
+    limit_starts(&state, "key trial answers", &headers, &extensions)?;
     let bad = |field: &str, why: String| ApiError::validation(vec![FieldError::new(field, why)]);
     let challenge = ChallengeString::parse(body.challenge.as_bytes())
         .map_err(|err| bad("challenge", err.to_string()))?;
@@ -178,6 +181,7 @@ async fn key_trial(
             now,
         )
         .await?;
+        federation.resolver.keep_places_for(&fid.host());
     }
     let (token, hash) = match kind {
         TokenKind::Fsat => new_fsat(),
@@ -350,7 +354,7 @@ async fn baseline(
 /// session authenticates with its FSAT.
 async fn upgrade(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<TrialBody>,
 ) -> Result<Response, ApiError> {
     let token = headers
@@ -448,8 +452,11 @@ struct InvalidateBody {
 /// foreign sessions that use it and makes the cache treat it as revoked.
 async fn invalidate(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
     ApiJson(body): ApiJson<InvalidateBody>,
 ) -> Result<StatusCode, ApiError> {
+    limit_starts(&state, "invalidation notices", &headers, &extensions)?;
     let bad = |field: &str, why: &str| ApiError::validation(vec![FieldError::new(field, why)]);
     let fid: Fid = body
         .federation_id

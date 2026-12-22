@@ -10,12 +10,16 @@
 //! substitute an in-process directory.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use harmony_core::{certs::IdCert, fid::Fid, message::CacheValidity};
+use harmony_core::{
+    certs::IdCert,
+    fid::{Fid, without_port},
+    message::CacheValidity,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -32,6 +36,9 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// hostile server then holds only its own few, not the fetches to the others.
 const MAX_PER_DOMAIN: usize = 4;
 const MAX_FETCHES: usize = 64;
+/// How many of those places only servers this one already has dealings with may take, so that
+/// strangers, however many names they make up, cannot use them all.
+const KEPT_FETCHES: usize = 16;
 
 /// An ID-Cert with the cache validity information that came with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +59,9 @@ pub enum PeerError {
     NotFound,
     /// The answer is not what the protocol defines.
     Invalid(String),
+    /// Too many fetches are running here, so the server was not asked. This says nothing about
+    /// it: the question is open.
+    Busy,
 }
 
 impl std::fmt::Display for PeerError {
@@ -60,6 +70,7 @@ impl std::fmt::Display for PeerError {
             Self::Unreachable(why) => write!(f, "server unreachable: {why}"),
             Self::NotFound => f.write_str("no such certificate"),
             Self::Invalid(why) => write!(f, "invalid answer: {why}"),
+            Self::Busy => f.write_str("too many fetches waiting"),
         }
     }
 }
@@ -68,6 +79,10 @@ impl std::error::Error for PeerError {}
 
 /// Where other servers' certificates come from.
 pub trait Peers: Send + Sync + 'static {
+    /// Notes that this server has sessions or a saved certificate from the server at
+    /// `server` (the part of a FID after the `@`): fetches to it may use the places kept back.
+    fn keep_places_for(&self, _server: &str) {}
+
     /// The server ID-Cert of `domain` (`GET /idcert/server`).
     fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>>;
 
@@ -134,23 +149,47 @@ pub struct HttpPeers {
 /// Permits for the fetches in progress.
 #[derive(Debug)]
 struct Fetches {
-    total: Arc<Semaphore>,
+    open: Arc<Semaphore>,
+    kept: Arc<Semaphore>,
+    /// The domains that may use the kept places too.
+    known: Mutex<HashSet<String>>,
     domains: Mutex<HashMap<String, Arc<Semaphore>>>,
     per_domain: usize,
 }
 
+/// The domain of a server address, which is what places are counted by: any number of ports
+/// can lead to one host.
+fn domain_of(server: &str) -> String {
+    without_port(server).to_ascii_lowercase()
+}
+
 impl Fetches {
-    fn new(total: usize, per_domain: usize) -> Self {
+    fn new(total: usize, kept: usize, per_domain: usize) -> Self {
         Self {
-            total: Arc::new(Semaphore::new(total)),
+            open: Arc::new(Semaphore::new(total - kept)),
+            kept: Arc::new(Semaphore::new(kept)),
+            known: Mutex::default(),
             domains: Mutex::default(),
             per_domain,
         }
     }
 
-    /// Waits for a place to fetch from `domain`. Its own permit comes first, so that a waiting
-    /// fetch takes none of the total.
-    async fn start(&self, domain: &str) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    fn keep_places_for(&self, server: &str) {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(domain_of(server));
+    }
+
+    /// Waits for a place to fetch from `server`. Its domain's own permit comes first, so that a
+    /// waiting fetch takes none of the total.
+    async fn start(&self, server: &str) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let domain = domain_of(server);
+        let known = self
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&domain);
         let own = {
             let mut domains = self
                 .domains
@@ -160,13 +199,22 @@ impl Fetches {
                 domains.retain(|_, permits| Arc::strong_count(permits) > 1);
             }
             domains
-                .entry(domain.to_owned())
+                .entry(domain)
                 .or_insert_with(|| Arc::new(Semaphore::new(self.per_domain)))
                 .clone()
         };
         let own = own.acquire_owned().await.ok()?;
-        let total = self.total.clone().acquire_owned().await.ok()?;
-        Some((own, total))
+        let open = self.open.clone().acquire_owned();
+        let place = if known {
+            tokio::select! {
+                biased;
+                place = self.kept.clone().acquire_owned() => place,
+                place = open => place,
+            }
+        } else {
+            open.await
+        };
+        Some((own, place.ok()?))
     }
 }
 
@@ -201,7 +249,7 @@ impl HttpPeers {
         Ok(Self {
             client,
             discovered: Mutex::new(HashMap::new()),
-            fetches: Fetches::new(MAX_FETCHES, MAX_PER_DOMAIN),
+            fetches: Fetches::new(MAX_FETCHES, KEPT_FETCHES, MAX_PER_DOMAIN),
         })
     }
 
@@ -218,7 +266,7 @@ impl HttpPeers {
             return Ok(base.clone());
         }
         let well_known = format!("https://{domain}/.well-known/polyproto-core");
-        let base = match self.get_json(&well_known).await {
+        let base = match self.get_json(domain, &well_known).await {
             Ok(value) => {
                 let doc: WellKnown = serde_json::from_value(value)
                     .map_err(|err| PeerError::Invalid(format!("well-known: {err}")))?;
@@ -238,19 +286,14 @@ impl HttpPeers {
         Ok(base)
     }
 
-    async fn get_json(&self, url: &str) -> Result<Value, PeerError> {
-        // The host and port, which is what can be slow.
-        let server = reqwest::Url::parse(url).map_err(|err| PeerError::Invalid(err.to_string()))?;
-        let server = format!(
-            "{}:{}",
-            server.host_str().unwrap_or_default(),
-            server.port_or_known_default().unwrap_or_default()
-        );
-        let _permits = tokio::time::timeout(REQUEST_TIMEOUT, self.fetches.start(&server))
+    /// The JSON at `url`, asked of the server at `server`. Places are counted by that
+    /// server's domain, wherever its API is.
+    async fn get_json(&self, server: &str, url: &str) -> Result<Value, PeerError> {
+        let _permits = tokio::time::timeout(REQUEST_TIMEOUT, self.fetches.start(server))
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| PeerError::Unreachable("too many fetches waiting".into()))?;
+            .ok_or(PeerError::Busy)?;
         let mut response = self
             .client
             .get(url)
@@ -308,6 +351,10 @@ pub fn parse_bundle(value: &Value) -> Result<CertBundle, PeerError> {
 }
 
 impl Peers for HttpPeers {
+    fn keep_places_for(&self, server: &str) {
+        self.fetches.keep_places_for(server);
+    }
+
     fn api_base<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<String, PeerError>> {
         Box::pin(self.discover_api_base(domain))
     }
@@ -315,7 +362,9 @@ impl Peers for HttpPeers {
     fn server_cert<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
         Box::pin(async move {
             let base = self.discover_api_base(domain).await?;
-            let value = self.get_json(&format!("{base}/idcert/server")).await?;
+            let value = self
+                .get_json(domain, &format!("{base}/idcert/server"))
+                .await?;
             parse_bundle(&value)
         })
     }
@@ -331,7 +380,7 @@ impl Peers for HttpPeers {
                 Some(at) => format!("{base}/idcert/actor/{fid}?timestamp={at}"),
                 None => format!("{base}/idcert/actor/{fid}"),
             };
-            let value = self.get_json(&url).await?;
+            let value = self.get_json(&fid.host(), &url).await?;
             value["certs"]
                 .as_array()
                 .ok_or_else(|| PeerError::Invalid("no certs array".into()))?
@@ -348,14 +397,18 @@ impl Peers for HttpPeers {
             let chat = base
                 .strip_suffix("/core/v1")
                 .map_or_else(|| base.clone(), |p| format!("{p}/harmony-chat/v0"));
-            self.get_json(&format!("{chat}/approvals/{fid}")).await
+            self.get_json(&fid.host(), &format!("{chat}/approvals/{fid}"))
+                .await
         })
     }
 
     fn redirect_of<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Option<Fid>, PeerError>> {
         Box::pin(async move {
             let base = self.discover_api_base(&fid.host()).await?;
-            match self.get_json(&format!("{base}/redirect/{fid}")).await {
+            match self
+                .get_json(&fid.host(), &format!("{base}/redirect/{fid}"))
+                .await
+            {
                 Ok(value) => value["target"]
                     .as_str()
                     .and_then(|t| t.parse().ok())
@@ -382,13 +435,35 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_are_capped_per_domain_and_in_total() {
-        let fetches = Fetches::new(2, 1);
+        let fetches = Fetches::new(2, 0, 1);
         let first = fetches.start("a").await;
         assert!(!starts(&fetches, "a").await);
+        assert!(!starts(&fetches, "a:8443").await, "ports do not count");
         let second = fetches.start("b").await;
         assert!(!starts(&fetches, "c").await, "the total is reached");
         drop(first);
         assert!(starts(&fetches, "c").await);
         drop(second);
+    }
+
+    #[tokio::test]
+    async fn made_up_names_leave_the_places_kept_for_known_servers() {
+        let fetches = Fetches::new(8, 2, 4);
+        fetches.keep_places_for("home.test:8443");
+        let mut held = Vec::new();
+        for i in 0..6 {
+            held.push(fetches.start(&format!("{i}.evil.test")).await);
+        }
+        assert!(!starts(&fetches, "x.evil.test").await);
+        assert!(!starts(&fetches, "stranger.test").await);
+        let first = fetches.start("home.test").await;
+        let second = fetches.start("home.test:8443").await;
+        assert!(!starts(&fetches, "home.test").await, "the total holds");
+        drop((first, second));
+        held.clear();
+        // With room to spare a known server takes the open places too.
+        for _ in 0..4 {
+            held.push(fetches.start("home.test").await);
+        }
     }
 }

@@ -97,6 +97,19 @@ impl Federation {
         }
     }
 
+    /// Keeps fetch places for every server this one holds sessions or a saved certificate of,
+    /// so that they are known again after a start.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn keep_known_servers(&self) -> Result<(), sqlx::Error> {
+        for server in self.sessions.known_servers().await? {
+            self.resolver.keep_places_for(&server);
+        }
+        Ok(())
+    }
+
     /// Replaces how other servers are reached (tests).
     pub fn set_peers(&self, peers: Arc<dyn Peers>) {
         self.resolver.set_peers(peers);

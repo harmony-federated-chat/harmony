@@ -896,9 +896,14 @@ harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing 
   (`federation::continuity::sweep`) and probes at least every `HARMONY_CONTINUITY_PROBE_SECS`
   (300). The spec's TODO (a server could just claim a home server is down) is not solved;
   it only reads what this server itself observed.
-- **Limits on starting.** `GET /auth/authorize` and `GET /session/auth` store a row for anyone, so
-  each takes 60 starts per client address in 5 minutes (the address as for the device flow:
-  `X-Forwarded-For` from a proxy on a private address). Expired rows are swept every minute.
+- **Limits on starting.** `GET /auth/authorize` and `GET /session/auth` store a row for anyone,
+  and `POST /session/auth` and `POST /idcert/invalidate` make this server ask another one for
+  anyone, so each takes 60 requests per client address in 5 minutes (the address as for the device
+  flow: `X-Forwarded-For` from a proxy on a private address). Expired rows are swept every minute.
+- **Places for fetches.** At most 4 fetches run at once to one domain (all its ports together) and
+  64 to all servers. 16 of those are kept for servers this server has held a session or saved a
+  certificate of, so that made-up names cannot take them all. A fetch that gets no place in 10
+  seconds answers `503` and is not an attempt against that home server.
 - **State machine.** `ContinuityState::next` is the table of §11.2.2/§11.2.3: normal to restricted
   when the cache information ran out and the home server is unreachable; restricted and
   availability back to normal when cache information is valid; to baseline when the certificate
