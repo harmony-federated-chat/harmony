@@ -268,6 +268,15 @@ impl<S: ClientStorage> ChatClient<S> {
         })
     }
 
+    /// Puts this device's keys into the backup at once, so that a new way to open it opens
+    /// something. What fails is tried again in the background.
+    async fn fill_vault(&self) {
+        if let Err(err) = self.inner.upload_vault_records().await {
+            tracing::warn!(%err, "filling the new key backup failed; trying again");
+            self.inner.vault_upload_soon().await;
+        }
+    }
+
     /// Makes sure this device holds the vault key and the provider has the vault: creates both
     /// on the first device. Fails if the provider has a vault this device cannot open (restore
     /// it with a recovery code or a passkey first).
@@ -336,6 +345,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 ),
             )
             .await?;
+        self.fill_vault().await;
         Ok(code)
     }
 
@@ -370,13 +380,14 @@ impl<S: ClientStorage> ChatClient<S> {
                 ),
             )
             .await?;
+        self.fill_vault().await;
         Ok(wrapper)
     }
 
     /// Uploads the keys this device has that the vault does not. Returns how many records
     /// were uploaded; nothing is uploaded without a vault key. The client also does this by
-    /// itself (after new keys and at start, at most every five minutes), so this is only
-    /// needed to upload at once, for example right after creating a recovery code.
+    /// itself (after new keys and at start, at most every five minutes), and
+    /// when a recovery code or a passkey is added, so this is only needed to upload at once.
     ///
     /// # Errors
     ///

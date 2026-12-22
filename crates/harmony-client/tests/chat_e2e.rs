@@ -1098,9 +1098,8 @@ async fn a_recovery_code_restores_the_key_backup_on_a_new_device() {
     assert!(code.len() >= 25, "{code}");
     let status = one.c().vault_status().await.unwrap();
     assert!(status.exists && status.has_recovery_code && status.this_device_holds_key);
-    let uploaded = one.c().vault_upload().await.unwrap();
-    assert!(uploaded >= 1, "the keys of this device are in the vault");
-    assert_eq!(one.c().vault_status().await.unwrap().record_count, 1);
+    // Making the code has put this device's keys there already.
+    assert_eq!(status.record_count, 1);
 
     // A second device with the code gets the keys back; a wrong code gets nothing.
     let mut two = w.device(&fid).await;
@@ -1519,7 +1518,8 @@ async fn a_passkey_approves_a_new_device_that_reads_the_old_history() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, wrapper.id);
     assert_eq!(listed[0].rp_id.as_deref(), Some(DOMAIN));
-    assert!(one.c().vault_upload().await.unwrap() >= 1);
+    // Adding the passkey has put this device's keys into the backup.
+    assert!(one.c().vault_status().await.unwrap().record_count >= 1);
     one.stop();
 
     let two = w.unapproved_device(&fid).await;
@@ -4662,6 +4662,7 @@ async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
     let fid = w.actor();
     let mut one = w.device(&fid).await;
     one.c().vault_create_recovery_code().await.unwrap();
+    let before = one.c().vault_status().await.unwrap().record_count;
     // Another device made a new backup: the server has another vault ID.
     sqlx::query("UPDATE chat_vaults SET vault_id = $2 WHERE fid = $1")
         .bind(&fid)
@@ -4670,9 +4671,13 @@ async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
         .await
         .unwrap();
     assert!(!one.c().vault_status().await.unwrap().this_device_holds_key);
-    let err = one.c().vault_upload().await.unwrap_err();
-    assert_eq!(err.code(), Some(&ChatErrorCode::VaultReplaced), "{err}");
-    assert_eq!(one.c().vault_status().await.unwrap().record_count, 0);
+    community(&one).await;
+    // Either this upload is refused, or the client's own was a moment ago.
+    match one.c().vault_upload().await {
+        Err(err) => assert_eq!(err.code(), Some(&ChatErrorCode::VaultReplaced), "{err}"),
+        Ok(sent) => assert_eq!(sent, 0),
+    }
+    assert_eq!(one.c().vault_status().await.unwrap().record_count, before);
     assert_eq!(one.c().vault_upload().await.unwrap(), 0, "the key is gone");
     let err = one.c().vault_create_recovery_code().await.unwrap_err();
     assert!(err.to_string().contains("restore it"), "{err}");
@@ -4683,7 +4688,7 @@ async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
         .await
         .unwrap();
     one.c().vault_create_recovery_code().await.unwrap();
-    assert!(one.c().vault_upload().await.unwrap() >= 1);
+    assert!(one.c().vault_status().await.unwrap().record_count >= 1);
     one.stop();
 }
 
