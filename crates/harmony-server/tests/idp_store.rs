@@ -14,6 +14,11 @@ async fn credentials_round_trip_through_the_database() {
         .await
         .unwrap();
     harmony_server::db::migrate(&pool).await.unwrap();
+    // Other test binaries share the database and may have stored credentials.
+    sqlx::query("DELETE FROM idp_config")
+        .execute(&pool)
+        .await
+        .unwrap();
     let store = PgStore(pool);
 
     assert!(store.load().await.unwrap().is_none());
