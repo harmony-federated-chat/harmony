@@ -139,6 +139,8 @@ async fn put_user(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     keyed(&headers).map_err(|c| (c, Json(json!({}))))?;
+    // Slow, so that two changes made at the same moment overlap.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let mut p = p.lock().unwrap();
     let user = p
         .users
@@ -1062,6 +1064,26 @@ async fn the_last_administrator_cannot_be_removed() {
         )
         .await;
     assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn two_administrators_cannot_disable_or_delete_each_other_at_once() {
+    for (method, suffix, done) in [("POST", "/disable", 200), ("DELETE", "", 204)] {
+        let Some(env) = env().await else { return };
+        let (boss, _) = env.session("boss").await;
+        let (flagged, _) = env.session("flagged").await;
+        let (on_flagged, on_boss) = (
+            format!("/admin/users/flagged{suffix}"),
+            format!("/admin/users/boss{suffix}"),
+        );
+        let (first, second) = tokio::join!(
+            env.sensitive(method, &on_flagged, &boss, "boss", None),
+            env.sensitive(method, &on_boss, &flagged, "flagged", None),
+        );
+        let mut got = [first.0, second.0];
+        got.sort_unstable();
+        assert_eq!(got, [done, 403], "{method}: {first:?} {second:?}");
+    }
 }
 
 #[tokio::test]

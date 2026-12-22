@@ -71,7 +71,7 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | `GET /admin/users/{id}` | `{ user, passkeys, sessions }` (the Harmony sessions, as in core §6.7 records). |
 | `PATCH /admin/users/{id}` | `{ username?, display_name?, email? }` Step-up when `email` is a new address or `username` a new name. A new `username` follows the rules for a new user (409 `conflict` if it is or was in use) and is possible only while the user has no ID-Cert (409 afterwards). |
 | `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
-| `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
+| `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. Disabling and deleting are done one at a time, and the caller is checked again just before: of two administrators doing it to each other at once, the second gets 403. |
 | `POST /admin/users/{id}/enable` | Enables it again. |
 | `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The administrator appointed through `ADMIN_EMAIL` stays one whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. Step-up to grant. |
 | `POST /admin/users/{id}/login-link` | Step-up. `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |

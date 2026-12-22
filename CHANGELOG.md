@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: two administrators disabling or deleting each other at the same moment can no longer leave the server without one; a disabled administrator is refused on the admin routes.
 - Server: a flood from many IPv6 networks can no longer easily stop all new sign-ins: the /64 networks of one /48 share a limit of 10 times that of one, and 500,000 sign-ins (not 10,000) may be open, the oldest above that removed once a minute.
 - Server: a kicked, banned or departed member whose device is still in an encryption group can no longer commit to it or send application messages (which kept the removal and the new keys from ever happening), and is served nothing of the group apart from the commit that removes it.
 - Server: a kick or ban voids the pending reconcile leases of the community's groups, so the MLS removal is leased at once instead of after the old lease runs out.

@@ -337,12 +337,12 @@ impl crate::chat::ServerAdmins for PocketAdmins {
     }
 }
 
-/// The pocket client for a server administrator; everybody else gets 403.
+/// The pocket client for a server administrator who is not disabled; everybody else gets 403.
 async fn admin(state: &AppState, session: &AuthenticatedSession) -> Result<PocketAdmin, ApiError> {
     let pocket = pocket(state)?;
     match caller(state, &pocket, session).await {
-        Ok((_, true)) => Ok(pocket),
-        Ok((_, false)) => Err(forbidden()),
+        Ok((user, true)) if !user.disabled => Ok(pocket),
+        Ok(_) => Err(forbidden()),
         Err(err) if err.code() == ErrorCode::NotFound => Err(forbidden()),
         Err(err) => Err(err),
     }
@@ -793,6 +793,9 @@ async fn disable_user(
     not_yourself(&session, &id)?;
     pocket.user(&id).await?;
     step_up(&state, &headers).await?;
+    // Two administrators may be at each other: one at a time, and the second is checked again.
+    let _one_at_a_time = state.admin_removal.lock().await;
+    admin(&state, &session).await?;
     let user = pocket
         .update_user(
             &id,
@@ -888,6 +891,8 @@ async fn delete_user(
     not_yourself(&session, &id)?;
     pocket.user(&id).await?;
     step_up(&state, &headers).await?;
+    let _one_at_a_time = state.admin_removal.lock().await;
+    admin(&state, &session).await?;
     // Sessions first: once the user is gone nothing maps their sessions back to them.
     end_sessions_of(&state, &session.oidc_iss, &id).await;
     pocket.delete_user(&id).await?;
