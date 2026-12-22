@@ -6,7 +6,8 @@
 //! objects the client passes through unchanged.
 
 use harmony_client::chat::{
-    Event, Member, Message, MessageBody, MessageContent, Pending, Role, SubscriptionKeys, Webhook,
+    Event, HostEvent, Member, Message, MessageBody, MessageContent, Pending, Role,
+    SubscriptionKeys, Webhook,
 };
 use harmony_e2ee::{ApprovalStatus, Verification};
 use serde_json::{Value, json};
@@ -102,6 +103,18 @@ fn variant_name(event: &Event) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_ascii_lowercase().to_string() + chars.as_str()
     })
+}
+
+/// [`chat_event_json`] with the `host` the event came from.
+#[must_use]
+pub fn host_event_json(event: &HostEvent) -> Value {
+    let mut json = chat_event_json(&event.event);
+    if let Value::Object(fields) = &mut json {
+        fields
+            .entry("host")
+            .or_insert_with(|| Value::String(event.host.clone()));
+    }
+    json
 }
 
 /// The object for a chat event: `{type, ...}`. The events of messages, communities, channels,

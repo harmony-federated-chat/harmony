@@ -109,10 +109,8 @@ impl<S: ClientStorage> Registry<S> {
     /// The DMs `host` has for this actor, remembered for routing.
     async fn dms_on(&self, host: &Arc<Inner<S>>, with: Option<&str>) -> ChatResult<Vec<Channel>> {
         let query: Vec<(&str, String)> = with.map(|w| ("with", w.to_owned())).into_iter().collect();
-        let page: Paged<Channel> = host.api.typed(Method::GET, "/dms", &query, None).await?;
-        for c in &page.items {
-            host.remember(c);
-        }
+        let mut page: Paged<Channel> = host.api.typed(Method::GET, "/dms", &query, None).await?;
+        host.remember_all(&mut page.items);
         Ok(page.items)
     }
 
@@ -135,7 +133,10 @@ impl<S: ClientStorage> Registry<S> {
 
     /// Remembers a DM that lives on another host: the space list keeps it across restarts.
     pub(crate) async fn adopt(&self, host: &Arc<Inner<S>>, channel: &Channel) {
-        host.remember(channel);
+        if let Err(err) = host.remember(channel) {
+            tracing::warn!(%err, "not taking a DM");
+            return;
+        }
         if host.home {
             return;
         }

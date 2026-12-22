@@ -23,7 +23,8 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate, WebhookPost, post_webhook,
+    HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate, WebhookPost,
+    post_webhook,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -139,6 +140,17 @@ async fn start(
     urls: &HashMap<String, String>,
     dir: &Directory,
 ) -> Client {
+    start_with(domain, actor, urls, dir, MemoryStore::new()).await
+}
+
+/// The same with the keys of an earlier run.
+async fn start_with(
+    domain: &str,
+    actor: &Actor,
+    urls: &HashMap<String, String>,
+    dir: &Directory,
+    store: MemoryStore,
+) -> Client {
     let mut config = ChatClientConfig::new(&urls[domain]).unwrap();
     config.host = domain.to_owned();
     config.server_urls = urls.clone();
@@ -147,7 +159,7 @@ async fn start(
         actor.key.clone(),
         actor.cert.clone(),
     ));
-    ChatClient::start(config, source, MemoryStore::new(), Arc::new(dir.clone()))
+    ChatClient::start(config, source, store, Arc::new(dir.clone()))
         .await
         .unwrap()
 }
@@ -2532,6 +2544,187 @@ async fn servers_that_hang_are_asked_at_the_same_time() {
     );
     assert_eq!(bob_c.unavailable_hosts().len(), 3);
     let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}
+
+/// What `node`'s operator can do: any event to the devices of `fid`.
+async fn say(node: &Node, fid: &str, name: &str, data: serde_json::Value) {
+    let event = harmony_server::gateway::service_event(
+        harmony_core::gateway::GatewayNamespace::Extension(
+            harmony_server::chat::SERVICE.parse().unwrap(),
+        ),
+        0,
+        serde_json::json!({ "t": name, "data": data }),
+    );
+    let hub = node.state.gateway.hub();
+    let fid: Fid = fid.parse().unwrap();
+    let told = hub.publish_to_actor(&fid, None, &event).await;
+    assert!(told > 0, "{fid} is not connected to {}", node.domain);
+}
+
+/// The events of `client` until each of `hosts` said that `fid` types in one of its channels.
+async fn until_typing(events: &mut ChatEvents, hosts: &[&str]) -> Vec<HostEvent> {
+    let mut missing: Vec<&str> = hosts.to_vec();
+    let mut seen = Vec::new();
+    let all = tokio::time::timeout(WAIT, async {
+        while !missing.is_empty() {
+            let e = events.next_from_host().await.unwrap();
+            if matches!(&e.event, Event::Typing { fid, .. } if fid == "marker@a.test") {
+                missing.retain(|h| *h != e.host);
+            } else {
+                seen.push(e);
+            }
+        }
+    });
+    all.await.expect("the events after the attack");
+    seen
+}
+
+/// K5 of the review: two servers with ids of each other's. Neither can touch or take over what
+/// is the other's, the home server included, and only the home server speaks about the account.
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_cannot_touch_each_others_communities() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, _bob_ev),
+        nodes: (a, b),
+        actors,
+        directory,
+        urls,
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let general = |view: &harmony_client::chat::CommunityView| {
+        let named = |c: &&harmony_client::chat::Channel| c.name.as_deref() == Some("general");
+        view.channels.iter().find(named).unwrap().clone()
+    };
+    let at_home = alice_c.create_community("At home").await.unwrap();
+    let away = bob_c.create_community("Away").await.unwrap();
+    let (home_room, away_room) = (general(&at_home), general(&away));
+    let (home_id, away_id) = (at_home.community.id.clone(), away.community.id.clone());
+    let invite = bob_c.create_invite(&away_id, &NewInvite::default()).await;
+    let code = invite.unwrap().code;
+    alice_c.accept_invite_on("b.test", &code).await.unwrap();
+    bob_c.send_text(&away_room.id, "hi alice").await.unwrap();
+    expect_text(&mut alice_ev, "hi alice").await;
+    let me = actors.0.fid.to_string();
+
+    // Each about the other's: gone, renamed, taken over, or slipped into something of its own.
+    for (by, own, room, id) in [
+        (&b, &away_room, &home_room, &home_id),
+        (&a, &home_room, &away_room, &away_id),
+    ] {
+        let mut taken = serde_json::to_value(room).unwrap();
+        taken["name"] = "taken".into();
+        let mut child = serde_json::to_value(own).unwrap();
+        child["parent_id"] = room.id.clone().into();
+        for (name, data) in [
+            (
+                "message.delete",
+                serde_json::json!({ "channel_id": room.id, "id": "x" }),
+            ),
+            (
+                "typing.start",
+                serde_json::json!({ "channel_id": room.id, "fid": me, "until": 0 }),
+            ),
+            (
+                "community.remove",
+                serde_json::json!({ "community_id": id, "reason": "" }),
+            ),
+            (
+                "channel.delete",
+                serde_json::json!({ "id": room.id, "community_id": id }),
+            ),
+            ("channel.update", taken),
+            ("channel.update", child),
+        ] {
+            say(by, &me, name, data).await;
+        }
+    }
+    // About the account, from a server that only has a community of hers.
+    let profile = serde_json::json!({ "fid": me, "display_name": "Mallory" });
+    let session = serde_json::json!({ "session_id": "s1" });
+    for (name, data) in [
+        ("spaces.update", serde_json::json!({ "items": [] })),
+        ("profile.update", profile),
+        ("status.update", serde_json::json!({ "status": "online" })),
+        ("device.add", session.clone()),
+        ("device.remove", session.clone()),
+        (
+            "notification_settings.update",
+            serde_json::json!({ "scope": "community", "id": home_id, "level": "none", "muted_until": null }),
+        ),
+    ] {
+        say(&b, &me, name, data).await;
+    }
+    // A setting for its own community counts.
+    let own = serde_json::json!({ "scope": "community", "id": away_id, "level": "none", "muted_until": null });
+    say(&b, &me, "notification_settings.update", own).await;
+    for (node, room) in [(&a, &home_room), (&b, &away_room)] {
+        let typing =
+            serde_json::json!({ "channel_id": room.id, "fid": "marker@a.test", "until": 1 });
+        say(node, &me, "typing.start", typing).await;
+    }
+    let mut settings = 0;
+    for e in until_typing(&mut alice_ev, &["a.test", "b.test"]).await {
+        match &e.event {
+            Event::NotificationSettingsUpdated(s) => {
+                assert_eq!((e.host.as_str(), &s.id), ("b.test", &away_id));
+                settings += 1;
+            }
+            Event::MessageDeleted { .. }
+            | Event::Typing { .. }
+            | Event::CommunityRemoved { .. }
+            | Event::ChannelDeleted { .. }
+            | Event::ProfileUpdated(_)
+            | Event::StatusUpdated(_)
+            | Event::DeviceAdded { .. }
+            | Event::DeviceRemoved { .. } => panic!("taken: {e:?}"),
+            Event::SpacesUpdated(list) => assert!(!list.is_empty(), "taken: {e:?}"),
+            Event::ChannelUpdated(c) => {
+                assert_ne!(c.name.as_deref(), Some("taken"), "{e:?}");
+                assert_eq!(c.parent_id, None, "{e:?}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(settings, 1, "the setting for its own community");
+    // Everything still goes to its own server.
+    alice_c.send_text(&home_room.id, "home").await.unwrap();
+    alice_c.send_text(&away_room.id, "away").await.unwrap();
+    for (node, room) in [(&a, &home_room), (&b, &away_room)] {
+        let there: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_messages WHERE channel_id = $1 AND author = $2",
+        )
+        .bind(&room.id)
+        .bind(&me)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+        assert_eq!(there, 1, "{}", node.domain);
+    }
+    // After a restart it is known at once whose they are. The home server's ready names the
+    // other server's community in its space list, and still counts.
+    let kept = alice_c.storage_for_tests(MemoryStore::export).await;
+    alice_c.close();
+    let store = MemoryStore::import(&kept.unwrap()).unwrap();
+    let (alice_c, mut alice_ev) = start_with("a.test", &actors.0, &urls, &directory, store).await;
+    let taken = serde_json::to_value(&away_room).unwrap();
+    expect_event(&mut alice_ev, |e| {
+        matches!(e, Event::Ready(r) if r.is_home && !r.communities.is_empty()).then_some(())
+    })
+    .await;
+    say(&a, &me, "channel.update", taken).await;
+    let typing =
+        serde_json::json!({ "channel_id": home_room.id, "fid": "marker@a.test", "until": 1 });
+    say(&a, &me, "typing.start", typing).await;
+    for e in until_typing(&mut alice_ev, &["a.test"]).await {
+        let taken = matches!(&e.event, Event::ChannelUpdated(c) if c.id == away_room.id);
+        assert!(!taken, "{e:?}");
+    }
     alice_c.close();
     bob_c.close();
 }

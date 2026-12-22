@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::{ChatError, ChatResult};
-use super::events::Event;
+use super::events::{Event, HostEvent};
 use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner};
 use super::model::{Community, CommunityView, Paged, Space};
@@ -238,14 +238,12 @@ impl<S: ClientStorage> Registry<S> {
     async fn communities_of(self: &Arc<Self>, domain: &str) -> ChatResult<Vec<Community>> {
         let ask = async {
             let host = self.host(domain).await?;
-            let page: Paged<Community> = host
+            let mut page: Paged<Community> = host
                 .api
                 .typed(Method::GET, "/communities", &[], None)
                 .await?;
             // Later calls on the community (open, edit, leave) go to this host.
-            for c in &page.items {
-                host.route(&c.id);
-            }
+            page.items.retain(|c| host.route(&c.id));
             Ok(page.items)
         };
         crate::rt::timeout(ANSWER, ask)
@@ -307,8 +305,11 @@ impl<S: ClientStorage> Registry<S> {
 
     fn host_answers(&self, domain: &str) {
         if lock(&self.space.down).remove(domain).is_some() {
-            let _ = self.events.send(Event::HostAvailable {
+            let _ = self.events.send(HostEvent {
                 host: domain.to_owned(),
+                event: Event::HostAvailable {
+                    host: domain.to_owned(),
+                },
             });
         }
     }
@@ -323,9 +324,12 @@ impl<S: ClientStorage> Registry<S> {
         let ids: Vec<String> = named_on(spaces, domain).map(str::to_owned).collect();
         let before = lock(&self.space.down).insert(domain.to_owned(), ids.clone());
         if before.as_ref() != Some(&ids) {
-            let _ = self.events.send(Event::HostUnavailable {
+            let _ = self.events.send(HostEvent {
                 host: domain.to_owned(),
-                community_ids: ids,
+                event: Event::HostUnavailable {
+                    host: domain.to_owned(),
+                    community_ids: ids,
+                },
             });
         }
         if before.is_some() {
@@ -355,22 +359,23 @@ impl<S: ClientStorage> Registry<S> {
 impl<S: ClientStorage> Inner<S> {
     /// The actor is in a new community of this host, or no longer in one: the latter leaves
     /// the space list.
-    pub(crate) fn on_community(&self, name: &str, data: &Value) {
+    pub(crate) fn on_community(&self, name: &str, data: &Value) -> ChatResult<()> {
         if name == "community.create" {
             if let Ok(view) = serde_json::from_value::<CommunityView>(data.clone()) {
-                self.remember_view(&view);
+                self.remember_view(&view)?;
             }
-            return;
+            return Ok(());
         }
         let Some(id) = data["community_id"].as_str() else {
-            return;
+            return Ok(());
         };
         let Some(registry) = self.registry.upgrade() else {
-            return;
+            return Ok(());
         };
         let (host, id) = (self.host.clone(), id.to_owned());
         super::life::spawn(&self.life, async move {
             registry.list_community(&host, &id, false).await;
         });
+        Ok(())
     }
 }

@@ -55,7 +55,7 @@ pub use client::{
 pub use dm::{InboxItem, canonical_dms};
 pub use dm_request::{DmRequest, DmSettings, RequestMessage};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
-pub use events::{Event, SignIn, translate_plain};
+pub use events::{Event, HostEvent, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
 pub use http::BASE_PATH;
 pub use inner::{ClientStorage, set_retry_pause, set_vault_upload_interval};

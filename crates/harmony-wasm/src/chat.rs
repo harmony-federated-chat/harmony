@@ -43,7 +43,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::chat_json::{approval_name, chat_event_json, message_json, push_keys};
+use crate::chat_json::{approval_name, host_event_json, message_json, push_keys};
 use crate::localstore::{EngineStore, Flusher, engine_record};
 use crate::prf::{self, named_error};
 use crate::web::{Session, WebKeyStore, js_error, to_js};
@@ -524,10 +524,10 @@ impl ChatClient {
             // A certificate that arrived may make readable the messages that waited for it.
             client.retry_pending_when(updated);
             wasm_bindgen_futures::spawn_local(async move {
-                while let Some(event) = events.next_event().await {
+                while let Some(event) = events.next_from_host().await {
                     // An exception in the callback is the application's; the next event still
                     // comes.
-                    let _ = on_event.call1(&JsValue::NULL, &to_js(&chat_event_json(&event)));
+                    let _ = on_event.call1(&JsValue::NULL, &to_js(&host_event_json(&event)));
                 }
             });
             Ok(Self {

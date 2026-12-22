@@ -418,6 +418,15 @@ pub enum Event {
     },
 }
 
+/// An [`Event`] with the server it came from. IDs in the event are that server's.
+#[derive(Debug, Clone)]
+pub struct HostEvent {
+    /// The server's domain.
+    pub host: String,
+    /// The event.
+    pub event: Event,
+}
+
 fn de<T: serde::de::DeserializeOwned>(data: &Value) -> Option<T> {
     serde_json::from_value(data.clone()).ok()
 }

@@ -1452,8 +1452,8 @@ async fn a_dm_the_host_redirects_to_a_community_is_not_encrypted_to_it() {
         assert_eq!(messages_in(&w, &dm).await, 1, "sent to the community");
         set_group_of(&w, &dm, &own).await;
     };
-    let (sent, ()) = tokio::join!(send, host);
-    sent.unwrap();
+    let (result, ()) = tokio::join!(send, host);
+    result.unwrap();
     bob.expect_text(&dm, "secret").await;
 }
 
@@ -1530,9 +1530,9 @@ async fn messages_follow_a_channel_through_its_groups() {
         alice.c().update_channel(id, &patch).await.unwrap();
         for (from, to) in [(&alice, 0), (&bob, 1)] {
             let text = format!("{n} from {to}");
-            let send = from.c().send_text(&room, &text);
-            let sent_in = tokio::time::timeout(Duration::from_secs(8), send).await;
-            sent_in.expect("the message waits too long").unwrap();
+            let posting = from.c().send_text(&room, &text);
+            let posted = tokio::time::timeout(Duration::from_secs(8), posting).await;
+            posted.expect("the message waits too long").unwrap();
             sent.push(text);
         }
         groups.insert(channel_group_of(&w, &room).await);

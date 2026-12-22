@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
 
 use super::error::{ChatError, ChatErrorCode, ChatResult};
-use super::events::{Event, translate_plain};
+use super::events::{Event, HostEvent, translate_plain};
 use super::http::Api;
 use super::message::{Message, MessageContent, Pending, Reaction, body_from, content_from};
 use super::model::{Channel, CommunityView, Paged, Ready};
@@ -110,7 +110,7 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) life: Arc<super::life::Life>,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     pub(crate) me: DeviceRef,
-    pub(crate) events: mpsc::UnboundedSender<Event>,
+    pub(crate) events: mpsc::UnboundedSender<HostEvent>,
     pub(crate) gateway: GatewayClient,
     channels: StdMutex<HashMap<String, Channel>>,
     group_changed: Notify,
@@ -252,7 +252,7 @@ impl<S: ClientStorage> Inner<S> {
         engine: Arc<Mutex<E2eeEngine<S>>>,
         me: DeviceRef,
         resolver: Arc<dyn CertResolver + Send + Sync>,
-        events: mpsc::UnboundedSender<Event>,
+        events: mpsc::UnboundedSender<HostEvent>,
         gateway: GatewayClient,
         registry: std::sync::Weak<super::hosts::Registry<S>>,
         life: Arc<super::life::Life>,
@@ -291,7 +291,10 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     pub(crate) fn emit(&self, event: Event) {
-        let _ = self.events.send(event);
+        let _ = self.events.send(HostEvent {
+            host: self.host.clone(),
+            event,
+        });
     }
 
     /// New keys arrived: tell the application and retry the messages announced as pending.
@@ -406,7 +409,13 @@ impl<S: ClientStorage> Inner<S> {
 
     // ---- channel cache ----------------------------------------------------
 
-    pub(crate) fn remember(&self, channel: &Channel) {
+    /// Takes over what this host says about a channel.
+    ///
+    /// # Errors
+    ///
+    /// If it is known to be another server's: then this host does not get to serve it.
+    pub(crate) fn remember(&self, channel: &Channel) -> ChatResult<()> {
+        self.claim_ids(channel.community_id.iter().chain([&channel.id]))?;
         let mut channels = self
             .channels
             .lock()
@@ -418,30 +427,58 @@ impl<S: ClientStorage> Inner<S> {
         {
             channel.group_id.clone_from(&known.group_id);
         }
-        channels.insert(channel.id.clone(), channel.clone());
+        channels.insert(channel.id.clone(), channel);
         drop(channels);
-        self.route(&channel.id);
-        if let Some(c) = &channel.community_id {
-            self.route(c);
-        }
         self.group_changed.notify_waiters();
+        Ok(())
     }
 
-    /// Records that object `id` lives on this host.
-    pub(crate) fn route(&self, id: &str) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry.route(id, &self.host);
-        }
+    /// Like [`Self::remember`] for each of a list; the ones of another server are left out.
+    pub(crate) fn remember_all(&self, channels: &mut Vec<Channel>) {
+        channels.retain(|c| match self.remember(c) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, "leaving out a channel");
+                false
+            }
+        });
     }
 
-    pub(crate) fn remember_view(&self, view: &CommunityView) {
-        self.route(&view.community.id);
-        for r in &view.roles {
-            self.route(&r.id);
+    /// Records that these objects live on this host.
+    fn claim_ids<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> ChatResult<()> {
+        for id in ids {
+            if !self.route(id) {
+                return Err(ChatError::protocol(format!(
+                    "{} names {id}, which is another server's",
+                    self.host
+                )));
+            }
         }
+        Ok(())
+    }
+
+    /// Records that object `id` lives on this host; whether it does.
+    pub(crate) fn route(&self, id: &str) -> bool {
+        self.registry
+            .upgrade()
+            .is_none_or(|registry| registry.route(id, &self.host))
+    }
+
+    /// Takes over what this host says about a community.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remember`], for the community or anything in it.
+    pub(crate) fn remember_view(&self, view: &CommunityView) -> ChatResult<()> {
+        self.claim_ids(
+            [&view.community.id]
+                .into_iter()
+                .chain(view.roles.iter().map(|r| &r.id)),
+        )?;
         for c in &view.channels {
-            self.remember(c);
+            self.remember(c)?;
         }
+        Ok(())
     }
 
     fn forget(&self, channel_id: &str) {
@@ -474,12 +511,10 @@ impl<S: ClientStorage> Inner<S> {
                     None,
                 )
                 .await?;
-            self.remember_view(&view);
+            self.remember_view(&view)?;
         }
-        let dms: Paged<Channel> = self.api.typed(Method::GET, "/dms", &[], None).await?;
-        for c in dms.items {
-            self.remember(&c);
-        }
+        let mut dms: Paged<Channel> = self.api.typed(Method::GET, "/dms", &[], None).await?;
+        self.remember_all(&mut dms.items);
         Ok(())
     }
 
@@ -530,8 +565,7 @@ impl<S: ClientStorage> Inner<S> {
         };
         let path = api_path!("/communities/{}", community);
         let view: CommunityView = self.api.typed(Method::GET, &path, &[], None).await?;
-        self.remember_view(&view);
-        Ok(())
+        self.remember_view(&view)
     }
 
     /// Waits a moment for news about channels and groups.
@@ -722,19 +756,70 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    /// Whether an event of another server than the home server is about what is not its own.
-    fn names_anothers_object(&self, name: &str, data: &Value) -> bool {
-        !self.home
-            && self.registry.upgrade().is_some_and(|registry| {
-                !super::hosts::foreign_event_allowed(name, data, &self.host, |id| {
-                    registry.host_of(id)
-                })
+    /// Whether an event of this host is about what is not its own.
+    pub(crate) fn names_anothers_object(&self, name: &str, data: &Value) -> bool {
+        self.registry.upgrade().is_some_and(|registry| {
+            !super::hosts::event_allowed(name, data, &self.host, self.home, |id| {
+                registry.host_of(id)
             })
+        })
+    }
+
+    /// Whether an event is about an encryption group of another host.
+    async fn names_anothers_group(&self, name: &str, data: &Value) -> bool {
+        if !name.starts_with("mls.") && name != "history.request" {
+            return false;
+        }
+        let Ok(gid) = b64_of(&data["group_id"]) else {
+            return false;
+        };
+        let at = self.engine.lock().await.group_host(&gid);
+        at.is_some_and(|at| at != self.host)
+    }
+
+    /// A snapshot of this host without the entries that name what is another server's.
+    pub(crate) fn own_part(&self, data: &Value) -> Value {
+        let mut data = data.clone();
+        if let (Some(registry), Value::Object(fields)) = (self.registry.upgrade(), &mut data) {
+            for list in fields.values_mut().filter_map(Value::as_array_mut) {
+                let all = list.len();
+                list.retain(|item| {
+                    !super::hosts::names_elsewhere(item, &self.host, &|id: &str| {
+                        registry.host_of(id)
+                    })
+                });
+                if list.len() < all {
+                    tracing::warn!(host = %self.host, "ignoring another server's objects in a snapshot");
+                }
+            }
+        }
+        data
+    }
+
+    /// Records where the objects live that an event of this host brings.
+    fn note_objects(&self, name: &str, data: &Value) {
+        match name {
+            "role.create" | "role.update" | "thread.create" | "thread.update" | "emoji.create"
+            | "sticker.create" | "webhook.create" => {
+                if let Some(id) = data["id"].as_str() {
+                    self.route(id);
+                }
+            }
+            "spaces.update" => {
+                if let (Some(registry), Ok(spaces)) = (
+                    self.registry.upgrade(),
+                    serde_json::from_value::<Vec<_>>(data["items"].clone()),
+                ) {
+                    registry.route_spaces(&spaces);
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
-        if self.names_anothers_object(name, data) {
+        if self.names_anothers_object(name, data) || self.names_anothers_group(name, data).await {
             tracing::warn!(event = %name, host = %self.host, "ignoring an event about another server's object");
             return Ok(());
         }
@@ -800,7 +885,7 @@ impl<S: ClientStorage> Inner<S> {
                     }
                     "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
                         if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
-                            self.remember(&c);
+                            self.remember(&c)?;
                             // A voice channel's scope may have changed (harmony-voice §6.4).
                             self.voice_push_keys().await;
                         }
@@ -810,8 +895,8 @@ impl<S: ClientStorage> Inner<S> {
                             self.forget(id);
                         }
                     }
-                    "community.create" | "community.remove" => self.on_community(name, data),
-                    _ => {}
+                    "community.create" | "community.remove" => self.on_community(name, data)?,
+                    _ => self.note_objects(name, data),
                 }
                 self.emit(
                     translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
@@ -968,15 +1053,23 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let data = &self.own_part(data);
         let mut ready: Ready = parse(data, "ready")?;
+        if !self.home {
+            ready.profile = None;
+        }
         ready.is_home = self.home;
         ready.host.clone_from(&self.host);
-        for view in &ready.communities {
-            self.remember_view(view);
-        }
-        for dm in &ready.dms {
-            self.remember(dm);
-        }
+        ready
+            .communities
+            .retain(|view| match self.remember_view(view) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(%err, "leaving out a community");
+                    false
+                }
+            });
+        self.remember_all(&mut ready.dms);
         let groups: Vec<B64> = data["groups"]
             .as_array()
             .into_iter()
@@ -1057,7 +1150,11 @@ impl<S: ClientStorage> Inner<S> {
     /// outlasts a restart.
     async fn groups_to_settle(&self, members: &[B64]) -> Vec<B64> {
         let mut engine = self.engine.lock().await;
-        for gid in members {
+        let members: Vec<&B64> = members
+            .iter()
+            .filter(|gid| engine.group_host(gid).is_none_or(|at| at == self.host))
+            .collect();
+        for gid in members.iter().copied() {
             if engine.group_epoch(gid).is_none()
                 && !self.welcomed(gid)
                 && let Err(err) = engine.set_rejoin(&self.host, gid)
@@ -1068,7 +1165,7 @@ impl<S: ClientStorage> Inner<S> {
         Self::save(&engine);
         let mut seen = HashSet::new();
         members
-            .iter()
+            .into_iter()
             .cloned()
             .chain(
                 engine

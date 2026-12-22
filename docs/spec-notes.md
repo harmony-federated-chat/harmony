@@ -853,6 +853,18 @@ vault key and history. Harmony adds approval statements on top of core rather th
   that then answers "no approvals", and had never seen another device of its own, migrates once
   more; it approves only the leaves it already had.
 
+### Which server may say what (chat §6.3)
+
+- **First come, first kept.** An object's ID belongs to the first server that names it, for as long
+  as the client runs, and across restarts for what has been used with encryption. IDs are random,
+  so honest servers never collide. A malicious server that learns an ID before the user joins the
+  real community can occupy it: the join then fails with an error, and nothing goes to the wrong
+  server. That is a denial of service by a server the user has joined, not a takeover.
+- **Notification settings** are not the home server's alone: every host keeps those of its own
+  communities and channels, and tells the user's other devices. They count from the host of the
+  community or channel they are for.
+- **Messages** are checked by their channel; their own IDs are not kept.
+
 ### The group of a channel (chat §4.3.9)
 
 - **The scope is computed, not pinned.** The client hashes the overwrites it shows for the channel

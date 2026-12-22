@@ -26,7 +26,7 @@ use super::model::{
 use super::session::VoiceSession;
 use super::{BASE_PATH, VoiceEvent, voice_namespace};
 use crate::chat::error::{ChatError, ChatResult};
-use crate::chat::events::Event;
+use crate::chat::events::{Event, HostEvent};
 use crate::chat::http::Api;
 use crate::chat::inner::{ClientStorage, Inner};
 use crate::gateway::GatewayClient;
@@ -175,7 +175,7 @@ pub(crate) struct VoiceHost {
 /// The gateway side of a session.
 struct HostIo {
     gateway: GatewayClient,
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::UnboundedSender<HostEvent>,
     host: String,
 }
 
@@ -189,9 +189,12 @@ impl SessionIo for HostIo {
     }
 
     fn emit(&self, event: VoiceEvent) {
-        let _ = self.events.send(Event::Voice {
+        let _ = self.events.send(HostEvent {
             host: self.host.clone(),
-            event,
+            event: Event::Voice {
+                host: self.host.clone(),
+                event,
+            },
         });
     }
 }
@@ -325,8 +328,13 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn voice_dispatch(self: &Arc<Self>, name: &str, data: &Value) {
+        if name != "voice.ready" && self.names_anothers_object(name, data) {
+            tracing::warn!(event = %name, host = %self.host, "ignoring an event about another server's object");
+            return;
+        }
         match name {
             "voice.ready" => {
+                let data = &self.own_part(data);
                 // A session installed during this gateway session joined after the snapshot
                 // was taken (the host takes a join only once the subscription is attached).
                 let newer = self.voice_installed_now();

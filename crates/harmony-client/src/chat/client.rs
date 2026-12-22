@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
-use super::events::Event;
+use super::events::{Event, HostEvent};
 use super::hosts::Registry;
 use super::http::Api;
 use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
@@ -85,12 +85,17 @@ pub(crate) use crate::gateway::gateway_url;
 /// The stream of [`Event`]s of a [`ChatClient`].
 #[derive(Debug)]
 pub struct ChatEvents {
-    rx: mpsc::UnboundedReceiver<Event>,
+    rx: mpsc::UnboundedReceiver<HostEvent>,
 }
 
 impl ChatEvents {
     /// The next event, or `None` after the client ended.
     pub async fn next_event(&mut self) -> Option<Event> {
+        self.next_from_host().await.map(|e| e.event)
+    }
+
+    /// The next event with the server it came from, or `None` after the client ended.
+    pub async fn next_from_host(&mut self) -> Option<HostEvent> {
         self.rx.recv().await
     }
 }
@@ -99,7 +104,7 @@ impl Stream for ChatEvents {
     type Item = Event;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
-        self.rx.poll_recv(cx)
+        self.rx.poll_recv(cx).map(|e| e.map(|e| e.event))
     }
 }
 
@@ -241,6 +246,9 @@ impl<S: ClientStorage> ChatClient<S> {
         server_urls
             .entry(config.host.clone())
             .or_insert_with(|| config.server_url.clone());
+        // What is known from its encryption to live on a server is not another's, whoever speaks
+        // first.
+        let known = engine.known_hosts().map_err(ChatError::crypto)?;
         let registry = Registry::new(
             config.host,
             tokens,
@@ -251,6 +259,9 @@ impl<S: ClientStorage> ChatClient<S> {
             tx,
             http,
         );
+        for (id, host) in known {
+            registry.route(&id, &host);
+        }
         let inner = registry.add_home(api, gateway, gateway_events);
         inner.set_waiting(approval != harmony_e2ee::ApprovalStatus::Approved);
         Ok((Self { inner, registry }, ChatEvents { rx }))
@@ -293,6 +304,12 @@ impl<S: ClientStorage> ChatClient<S> {
 
     pub(super) fn engine(&self) -> &tokio::sync::Mutex<E2eeEngine<S>> {
         &self.inner.engine
+    }
+
+    /// Runs `f` on the key storage; for tests only.
+    #[doc(hidden)]
+    pub async fn storage_for_tests<T>(&self, f: impl FnOnce(&S) -> T) -> T {
+        f(self.inner.engine.lock().await.storage())
     }
 
     pub(super) fn on_id(&self, id: &str) -> Arc<Inner<S>> {
@@ -529,7 +546,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "name": name })),
             )
             .await?;
-        self.inner.remember_view(&view);
+        self.inner.remember_view(&view)?;
         Ok(view)
     }
 
@@ -582,7 +599,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "name": name })),
             )
             .await?;
-        host.remember_view(&view);
+        host.remember_view(&view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &view.community.id, true)
@@ -609,10 +626,9 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let mut all = page.items;
         // So that no other server can claim them.
-        for c in &all {
-            self.inner.route(&c.id);
-        }
+        all.retain(|c| self.inner.route(&c.id));
         let spaces = self.list_spaces().await?;
+        self.registry.route_spaces(&spaces);
         let mut domains: std::collections::BTreeSet<String> = spaces
             .iter()
             .filter(|s| s.kind == "community" && s.host != self.registry.home_domain)
@@ -659,7 +675,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(Method::GET, &api_path!("/communities/{}", id), &[], None)
             .await?;
-        host.remember_view(&view);
+        host.remember_view(&view)?;
         Ok(view)
     }
 
@@ -962,7 +978,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json_of(channel)?),
             )
             .await?;
-        host.remember(&c);
+        host.remember(&c)?;
         Ok(c)
     }
 
@@ -983,7 +999,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(patch),
             )
             .await?;
-        host.remember(&c);
+        host.remember(&c)?;
         Ok(c)
     }
 
@@ -1005,7 +1021,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 json!({ "id": id, "position": position, "parent_id": parent })
             })
             .collect();
-        let page: Paged<Channel> = host
+        let mut page: Paged<Channel> = host
             .api
             .typed(
                 Method::PUT,
@@ -1014,9 +1030,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&Value::Array(body)),
             )
             .await?;
-        for c in &page.items {
-            host.remember(c);
-        }
+        host.remember_all(&mut page.items);
         Ok(page.items)
     }
 
@@ -1246,7 +1260,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
-        host.remember_view(&view);
+        host.remember_view(&view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &joined.community.id, true)
@@ -1376,7 +1390,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(Method::POST, "/dms", &[], Some(&body))
             .await?;
-        self.inner.remember(&c);
+        self.inner.remember(&c)?;
         Ok(c)
     }
 

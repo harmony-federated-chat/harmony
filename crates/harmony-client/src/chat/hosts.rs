@@ -18,7 +18,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatResult};
-use super::events::Event;
+use super::events::HostEvent;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner};
 use crate::federation::FederationClient;
@@ -83,37 +83,83 @@ impl TokenSource for FsatSource {
     }
 }
 
-/// A server's address as FIDs and community hosts write it: its certificate names the domain
-/// only, so an explicit port of an `https://` URL is added (`https://a.localhost:8443` is
-/// `a.localhost:8443`). Plain HTTP URLs are development setups whose port is not part of the name.
-/// Whether an event of another server than the home server is taken. It may not name what is
-/// known to live elsewhere (`known` gives the server of an object), and it takes away only a
-/// community that is known to live on `host`.
-pub(super) fn foreign_event_allowed(
+/// Whether a server may say `name` at all: these are about the account, which only its home
+/// server has (spec §6.3.4).
+fn home_only(name: &str) -> bool {
+    name.starts_with("device.")
+        || matches!(
+            name,
+            "profile.update"
+                | "spaces.update"
+                | "status.update"
+                | "inbox.item"
+                | "mls.key_packages_low"
+        )
+}
+
+/// Whether `data` names, in any ID field at any depth, an object known to live on another
+/// server than `host` (`known` gives the server of an object).
+pub(super) fn names_elsewhere(
+    data: &Value,
+    host: &str,
+    known: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    fn is_id_field(key: &str) -> bool {
+        key == "id" || key == "roles" || key.ends_with("_id") || key.ends_with("_ids")
+    }
+    let elsewhere = |v: &Value| {
+        v.as_str()
+            .and_then(known)
+            .is_some_and(|at| !at.eq_ignore_ascii_case(host))
+    };
+    match data {
+        Value::Object(fields) => fields.iter().any(|(key, v)| {
+            (is_id_field(key)
+                && (elsewhere(v) || v.as_array().is_some_and(|ids| ids.iter().any(elsewhere))))
+                || names_elsewhere(v, host, known)
+        }),
+        Value::Array(items) => items.iter().any(|v| names_elsewhere(v, host, known)),
+        _ => false,
+    }
+}
+
+/// Whether an event of the server `host` is taken. No server, the home server included, may name
+/// what is known to live elsewhere, and each takes away only a community that is known to live
+/// on it. What is about the account itself comes from the home server only.
+pub(super) fn event_allowed(
     name: &str,
     data: &Value,
     host: &str,
+    home: bool,
     known: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let elsewhere = [
-        &data["community_id"],
-        &data["channel_id"],
-        &data["id"],
-        &data["community"]["id"],
-    ]
-    .into_iter()
-    .filter_map(Value::as_str)
-    .any(|id| known(id).is_some_and(|at| at != host));
-    if elsewhere {
+    if home_only(name) {
+        // The home server's lists name communities of other servers.
+        return home;
+    }
+    // Read entry by entry (`Inner::own_part`); the home server's holds the space list too.
+    if name == "ready" {
+        return true;
+    }
+    if names_elsewhere(data, host, &known) {
         return false;
     }
-    name != "community.remove"
-        || data["community_id"]
-            .as_str()
-            .and_then(known)
-            .is_some_and(|at| at == host)
+    let own = |id: &Value| {
+        id.as_str()
+            .and_then(&known)
+            .is_some_and(|at| at.eq_ignore_ascii_case(host))
+    };
+    match name {
+        "community.remove" => own(&data["community_id"]),
+        // Every host keeps the settings of its own communities and channels (§2.21.3).
+        "notification_settings.update" => home || own(&data["id"]),
+        _ => true,
+    }
 }
 
+/// A server's address as FIDs and community hosts write it: its certificate names the domain
+/// only, so an explicit port of an `https://` URL is added (`https://a.localhost:8443` is
+/// `a.localhost:8443`). Plain HTTP URLs are development setups whose port is not part of the name.
 pub(crate) fn with_url_port(domain: String, url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(u) if u.scheme() == "https" => match u.port() {
@@ -134,7 +180,7 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
     pub(crate) me: DeviceRef,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
-    pub(super) events: mpsc::UnboundedSender<Event>,
+    pub(super) events: mpsc::UnboundedSender<HostEvent>,
     http: reqwest::Client,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
@@ -171,7 +217,7 @@ impl<S: ClientStorage> Registry<S> {
         engine: Arc<Mutex<E2eeEngine<S>>>,
         me: DeviceRef,
         resolver: Arc<dyn CertResolver + Send + Sync>,
-        events: mpsc::UnboundedSender<Event>,
+        events: mpsc::UnboundedSender<HostEvent>,
         http: reqwest::Client,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -194,19 +240,26 @@ impl<S: ClientStorage> Registry<S> {
         })
     }
 
-    /// Records that object `id` lives on `host`. The first server to name an ID keeps it,
-    /// unless the home server names it: another server cannot take over what is not its own.
-    pub(crate) fn route(&self, id: &str, host: &str) {
+    /// Records that object `id` lives on `host`, and tells whether it does: the first server to
+    /// name an ID keeps it. None can take over what is another's, not even the home server.
+    pub(crate) fn route(&self, id: &str, host: &str) -> bool {
         let mut routes = self
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if host == self.home_domain {
-            routes.insert(id.to_owned(), host.to_owned());
-        } else {
-            routes
-                .entry(id.to_owned())
-                .or_insert_with(|| host.to_owned());
+        routes
+            .entry(id.to_owned())
+            .or_insert_with(|| host.to_owned())
+            .eq_ignore_ascii_case(host)
+    }
+
+    /// The home server's space list says where the communities and DMs of other servers are,
+    /// before those servers are connected.
+    pub(crate) fn route_spaces(&self, spaces: &[super::model::Space]) {
+        for s in spaces {
+            if s.kind != "folder" {
+                self.route(&s.id, &s.host);
+            }
         }
     }
 
@@ -528,33 +581,118 @@ mod tests {
 
     use super::with_url_port;
 
-    #[test]
-    fn another_server_changes_only_what_is_its_own() {
-        let known = |id: &str| match id {
-            "home-community" | "home-channel" => Some("home.test".to_owned()),
-            "theirs" => Some("evil.test".to_owned()),
+    fn known(id: &str) -> Option<String> {
+        match id {
+            "home-community" | "home-channel" | "home-role" | "home-thread" => {
+                Some("home.test".to_owned())
+            }
+            "theirs" | "their-channel" => Some("evil.test".to_owned()),
             _ => None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_server_changes_only_what_is_its_own() {
         let allowed =
-            |name: &str, data: Value| super::foreign_event_allowed(name, &data, "evil.test", known);
+            |name: &str, data: Value| super::event_allowed(name, &data, "evil.test", false, known);
         let remove = |id: &str| allowed("community.remove", json!({ "community_id": id }));
         assert!(remove("theirs"));
         assert!(!remove("home-community"));
         assert!(!remove("never-seen"));
         assert!(!remove(r"\..\..\communities\home-community"));
-        assert!(!allowed("channel.delete", json!({ "id": "home-channel" })));
-        assert!(!allowed(
-            "message.create",
-            json!({ "channel_id": "home-channel" })
-        ));
-        assert!(!allowed(
-            "community.create",
-            json!({ "community": { "id": "home-community" } })
-        ));
+        for (name, data) in [
+            ("channel.delete", json!({ "id": "home-channel" })),
+            ("message.create", json!({ "channel_id": "home-channel" })),
+            (
+                "community.create",
+                json!({ "community": { "id": "home-community" } }),
+            ),
+            // Not only in the first fields: K5 of the review.
+            (
+                "community.create",
+                json!({ "community": { "id": "new" }, "channels": [{ "id": "home-channel" }] }),
+            ),
+            (
+                "channel.update",
+                json!({ "id": "their-channel", "community_id": "theirs", "parent_id": "home-channel" }),
+            ),
+            (
+                "channel.update",
+                json!({ "id": "their-channel", "overwrites": [{ "type": "role", "id": "home-role" }] }),
+            ),
+            (
+                "thread.delete",
+                json!({ "channel_id": "their-channel", "thread_id": "home-thread" }),
+            ),
+            (
+                "member.update",
+                json!({ "community_id": "theirs", "roles": ["home-role"] }),
+            ),
+        ] {
+            assert!(!allowed(name, data.clone()), "{name} {data}");
+        }
         assert!(allowed(
             "channel.create",
             json!({ "id": "new", "community_id": "theirs" })
         ));
+    }
+
+    #[test]
+    fn the_home_server_changes_only_what_is_its_own() {
+        let allowed =
+            |name: &str, data: Value| super::event_allowed(name, &data, "home.test", true, known);
+        assert!(allowed(
+            "message.create",
+            json!({ "channel_id": "home-channel" })
+        ));
+        assert!(!allowed(
+            "message.create",
+            json!({ "channel_id": "their-channel" })
+        ));
+        assert!(!allowed(
+            "community.remove",
+            json!({ "community_id": "theirs" })
+        ));
+        // Its space list names the communities of other servers.
+        assert!(allowed(
+            "spaces.update",
+            json!({ "items": [{ "id": "theirs", "host": "evil.test" }] })
+        ));
+        assert!(allowed(
+            "ready",
+            json!({ "spaces": [{ "id": "theirs", "host": "evil.test" }] })
+        ));
+    }
+
+    #[test]
+    fn only_the_home_server_speaks_about_the_account() {
+        for name in [
+            "profile.update",
+            "spaces.update",
+            "status.update",
+            "inbox.item",
+            "device.add",
+            "device.remove",
+            "device.reset",
+        ] {
+            let by = |host: &str, home| super::event_allowed(name, &json!({}), host, home, known);
+            assert!(!by("evil.test", false), "{name}");
+            assert!(by("home.test", true), "{name}");
+        }
+        // A notification setting is kept by the host of what it is for.
+        let setting = |id: &str| {
+            let data = json!({ "scope": "community", "id": id });
+            super::event_allowed(
+                "notification_settings.update",
+                &data,
+                "evil.test",
+                false,
+                known,
+            )
+        };
+        assert!(setting("theirs"));
+        assert!(!setting("home-community"));
+        assert!(!setting("never-seen"));
     }
 
     #[test]

@@ -109,7 +109,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
-        host.remember_view(&view);
+        host.remember_view(&view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &joined.community.id, true)
@@ -161,7 +161,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         }
-        self.inner.remember(&channel);
+        self.inner.remember(&channel)?;
         Ok(channel)
     }
 

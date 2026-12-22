@@ -20,8 +20,10 @@ fn group_home_key(gid: &B64) -> String {
     format!("home/group/{gid}")
 }
 
+const CHANNEL_HOMES: &str = "home/channel/";
+
 fn channel_home_key(channel: &str) -> String {
-    format!("home/channel/{channel}")
+    format!("{CHANNEL_HOMES}{channel}")
 }
 
 impl<S: Storage> E2eeEngine<S> {
@@ -43,6 +45,45 @@ impl<S: Storage> E2eeEngine<S> {
             Some(raw) => Some(Home::of(&serde_json::from_slice::<GroupRecord>(&raw)?.ext)),
             None => None,
         })
+    }
+
+    /// The host of a group this device was in or has keys of.
+    #[must_use]
+    pub fn group_host(&self, gid: &B64) -> Option<String> {
+        self.group_home(gid).ok().flatten().map(|h| h.host)
+    }
+
+    /// The communities, channels and DMs whose host is known from their encryption, with it.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn known_hosts(&self) -> Result<Vec<(String, String)>, E2eeError> {
+        let mut out = Vec::new();
+        let mut add = |home: Home| {
+            for id in [home.community_id, home.channel_id].into_iter().flatten() {
+                out.push((id, home.host.clone()));
+            }
+        };
+        for (_, raw) in self.storage.scan("group/")? {
+            if let Ok(r) = serde_json::from_slice::<GroupRecord>(&raw) {
+                add(Home::of(&r.ext));
+            }
+        }
+        for (_, raw) in self.storage.scan("home/group/")? {
+            if let Ok(home) = serde_json::from_slice(&raw) {
+                add(home);
+            }
+        }
+        for (k, raw) in self.storage.scan(CHANNEL_HOMES)? {
+            if let (Some(id), Ok(home)) = (
+                k.strip_prefix(CHANNEL_HOMES),
+                serde_json::from_slice::<Home>(&raw),
+            ) {
+                out.push((id.to_owned(), home.host));
+            }
+        }
+        Ok(out)
     }
 
     /// Notes where a group lives. A group id keeps its home for good: keys of its epochs may
