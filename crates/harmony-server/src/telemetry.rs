@@ -46,9 +46,7 @@ fn acceptable(id: &str) -> bool {
 /// `path` as the logs may have it: a one-time sign-in code is a secret, and is left out.
 fn logged_path(path: &str) -> &str {
     match path.strip_prefix(CORE_BASE_PATH) {
-        Some(rest) if rest.starts_with("/auth/code/") => {
-            "/.p2/core/v1/auth/code/{code}"
-        }
+        Some(rest) if rest.starts_with("/auth/code/") => "/.p2/core/v1/auth/code/{code}",
         _ => path,
     }
 }
