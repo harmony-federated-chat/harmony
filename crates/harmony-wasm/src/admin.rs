@@ -107,7 +107,7 @@ impl ChatClient {
             server_url: self.server_url.clone(),
             hsat: self.hsat.clone(),
             key: self.key.clone(),
-            cert: self.cert.clone(),
+            tokens: std::sync::Arc::clone(&self.tokens),
         }
     }
 
@@ -159,7 +159,7 @@ impl ChatClient {
         profile: harmony_core::persona::PersonaProfile,
     ) -> Result<(), JsValue> {
         let (fid, session) = self.me()?;
-        let serial = self.cert.serial();
+        let serial = self.cert().serial().clone();
         let (key, now) = (&self.key, now_secs());
         match place {
             Place::Community(c) => {
@@ -351,7 +351,7 @@ impl ChatClient {
         let this = self.clone_handle();
         future_to_promise(async move {
             let (fid, session) = this.me()?;
-            let serial = this.cert.serial();
+            let serial = this.cert().serial().clone();
             let (id, profile) = own_persona(&this.personas_client()?, &pid).await?;
             let now = now_secs();
             let sign = |scope: &str| {
@@ -717,7 +717,7 @@ impl ChatClient {
     #[wasm_bindgen(js_name = requestAccountMove, unchecked_return_type = "Promise<string>")]
     pub fn request_account_move(&self, new_account: String) -> js_sys::Promise {
         let (migration, me) = (self.migration(), self.me());
-        let (key, serial) = (self.key.clone(), self.cert.serial().clone());
+        let (key, serial) = (self.key.clone(), self.cert().serial().clone());
         future_to_promise(async move {
             let target: Fid = new_account
                 .trim()
@@ -740,7 +740,7 @@ impl ChatClient {
     #[wasm_bindgen(js_name = finishAccountMove, unchecked_return_type = "Promise<string>")]
     pub fn finish_account_move(&self, old_account: String) -> js_sys::Promise {
         let (migration, me) = (self.migration(), self.me());
-        let (key, serial) = (self.key.clone(), self.cert.serial().clone());
+        let (key, serial) = (self.key.clone(), self.cert().serial().clone());
         future_to_promise(async move {
             let source: Fid = old_account
                 .trim()

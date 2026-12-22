@@ -34,7 +34,7 @@ use std::sync::Arc;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
-    NotificationLevel, NotificationUpdate, Space, StaticTokenSource,
+    NotificationLevel, NotificationUpdate, RenewEvent, RenewingTokenSource, Space,
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::attachment::AttachmentRef;
@@ -387,6 +387,8 @@ export type ChatEvent =
   | { type: "connected"; resumed: boolean }
   | { type: "disconnected"; reason: string }
   | { type: "closed"; reason: string }
+  | { type: "certRenewed"; cert_pem: string }
+  | { type: "sessionEnded"; reason: string }
   | { type: "messageCreated" | "messageDecrypted"; message: ChatMessage }
   | { type: "messageUpdated"; channel_id: string; message_id: string; body: ChatMessage["body"] | null }
   | { type: "messageDeleted"; channel_id: string; id: string }
@@ -439,7 +441,64 @@ pub struct ChatClient {
     /// The session's key and ID-Cert: they sign persona certificates and the key trial of an
     /// account move.
     pub(crate) key: harmony_core::keys::SigningKey,
-    pub(crate) cert: harmony_core::certs::IdCert,
+    /// Renews the session's certificate on schedule; [`Self::cert`] is its current one.
+    pub(crate) tokens: Arc<RenewingTokenSource>,
+}
+
+impl ChatClient {
+    /// The session's current ID-Cert (it changes when the session renews it).
+    pub(crate) fn cert(&self) -> harmony_core::certs::IdCert {
+        self.tokens.cert()
+    }
+}
+
+/// Renews the session's certificate on schedule. Every renewal is applied to the encryption
+/// engine, and `on_event` hears of it as `{ type: "certRenewed", cert_pem }`: save that
+/// certificate in the session record, or the next page load starts with the old one. A session
+/// the server dropped, or a certificate that ran out while renewal kept failing, comes as
+/// `{ type: "sessionEnded", reason }`: the user has to sign in again.
+fn spawn_renewal(
+    client: &Client<crate::localstore::EngineStore>,
+    tokens: &Arc<RenewingTokenSource>,
+    on_event: &js_sys::Function,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RenewEvent>();
+    wasm_bindgen_futures::spawn_local(Arc::clone(tokens).run(move |event| {
+        let _ = tx.send(event);
+        Box::pin(async {})
+    }));
+    let (client, tokens, on_event) = (client.clone(), Arc::clone(tokens), on_event.clone());
+    wasm_bindgen_futures::spawn_local(async move {
+        let tell = |value: serde_json::Value| {
+            let _ = on_event.call1(&JsValue::NULL, &to_js(&value));
+        };
+        while let Some(event) = rx.recv().await {
+            match event {
+                RenewEvent::Renewed(cert) => {
+                    if let Err(err) = client.refresh_identity(&*tokens).await {
+                        tracing::warn!(%err, "the renewed certificate was not applied");
+                    }
+                    tell(serde_json::json!({ "type": "certRenewed", "cert_pem": cert.to_pem() }));
+                }
+                RenewEvent::Failed(why) => {
+                    tracing::warn!(%why, "renewing the session failed; trying again");
+                    // Only an expired certificate is the user's business.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let now = (js_sys::Date::now() / 1000.0) as u64;
+                    if tokens.cert().validity().not_after <= now {
+                        tell(serde_json::json!({
+                            "type": "sessionEnded",
+                            "reason": "Your certificate expired and could not be renewed. Sign in again to continue.",
+                        }));
+                    }
+                }
+                RenewEvent::SessionEnded(_) => tell(serde_json::json!({
+                    "type": "sessionEnded",
+                    "reason": "Your session is no longer valid on the server. Sign in again to continue.",
+                })),
+            }
+        }
+    });
 }
 
 #[wasm_bindgen]
@@ -469,16 +528,20 @@ impl ChatClient {
             let flusher = engine.flusher();
             let resolver = HttpCertResolver::new(reqwest::Client::new())
                 .with_server(&fid.host(), &stored.server_url);
-            let tokens = Arc::new(StaticTokenSource::new(
-                stored.hsat.clone(),
+            let tokens = Arc::new(RenewingTokenSource::new(
+                reqwest::Client::new(),
+                &stored.server_url,
+                Hsat::new(stored.hsat.clone()),
                 key.clone(),
                 cert.clone(),
             ));
             let config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
             let updated = resolver.updated();
-            let (client, mut events) = Client::start(config, tokens, engine, Arc::new(resolver))
-                .await
-                .map_err(js_error)?;
+            let (client, mut events) =
+                Client::start(config, tokens.clone(), engine, Arc::new(resolver))
+                    .await
+                    .map_err(js_error)?;
+            spawn_renewal(&client, &tokens, &on_event);
             // A certificate that arrived may make readable the messages that waited for it.
             client.retry_pending_when(updated);
             wasm_bindgen_futures::spawn_local(async move {
@@ -494,7 +557,7 @@ impl ChatClient {
                 server_url: stored.server_url,
                 hsat: stored.hsat,
                 key,
-                cert,
+                tokens,
             }
             .into())
         })
