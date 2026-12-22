@@ -90,10 +90,7 @@ async fn standing(
 ) -> ChatResult<(bool, bool)> {
     let me: Device = (caller.fid.clone(), caller.session.clone());
     // A leaf that a kick or a block has not removed yet is served nothing.
-    if !scope::served_actors(state, group)
-        .await?
-        .contains(&caller.fid)
-    {
+    if !scope::serves_actor(state, group, &caller.fid).await? {
         return Ok((false, false));
     }
     if scope::roster(state, &group.group_id).await?.contains(&me) {

@@ -11,7 +11,7 @@ mod chat_support;
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
-use harmony_server::chat::{Target, b64u, perms};
+use harmony_server::chat::{Target, b64u, perms, testing::served_both};
 use serde_json::{Value, json};
 
 /// The newest `mls.reconcile` lease this device got.
@@ -647,4 +647,138 @@ async fn webhooks_of_hidden_channels_are_out_of_reach() {
     );
     let (_, list) = o.w.get(&o.owner, &base).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn asking_about_one_actor_agrees_with_all_who_are_served() {
+    let Some(o) = office().await else {
+        return;
+    };
+    let w = &o.w;
+    let (blocked, outsider) = (w.user_on("evil.test"), w.user());
+    w.join(&o.owner, &o.id, &blocked).await;
+    block(w, &o.owner, &o.id, &["evil.test"]).await;
+    let (status, dm) = w
+        .post(&o.owner, "/dms", json!({ "recipients": [o.helper.fid] }))
+        .await;
+    assert!(status.is_success(), "{dm}");
+    let dm = dm["id"].as_str().unwrap();
+    // It may start as a request, which its recipient is not part of until accepting it.
+    w.post(&o.helper, &format!("/dms/{dm}/accept"), json!({}))
+        .await;
+    let scope_of = async |channel: &str| {
+        sqlx::query_scalar::<_, String>("SELECT scope_id FROM chat_channels WHERE id = $1")
+            .bind(channel)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let (open, hidden, mods) = (
+        scope_of(&o.general).await,
+        scope_of(&o.board_chat).await,
+        scope_of(&o.mod_chat).await,
+    );
+    let (owner, helper) = (o.owner.fid.as_str(), o.helper.fid.as_str());
+    let everyone = [owner, helper, blocked.fid.as_str(), outsider.fid.as_str()];
+    let id = Some(o.id.as_str());
+    // (group, kind, community, scope, channel, fid, archived, who is served)
+    let groups = [
+        (
+            "open",
+            "scope",
+            id,
+            Some(&open),
+            None,
+            None,
+            false,
+            vec![owner, helper],
+        ),
+        (
+            "hidden",
+            "scope",
+            id,
+            Some(&hidden),
+            None,
+            None,
+            false,
+            vec![owner],
+        ),
+        (
+            "mods",
+            "scope",
+            id,
+            Some(&mods),
+            None,
+            None,
+            false,
+            vec![owner, helper],
+        ),
+        ("empty", "scope", id, None, None, None, false, vec![]),
+        (
+            "old",
+            "scope",
+            id,
+            Some(&hidden),
+            None,
+            None,
+            true,
+            vec![owner, helper],
+        ),
+        (
+            "dm",
+            "dm",
+            None,
+            None,
+            Some(dm),
+            None,
+            false,
+            vec![owner, helper],
+        ),
+        ("old-dm", "dm", None, None, Some(dm), None, true, vec![]),
+        (
+            "own",
+            "personal",
+            None,
+            None,
+            None,
+            Some(helper),
+            false,
+            vec![helper],
+        ),
+        (
+            "old-own",
+            "personal",
+            None,
+            None,
+            None,
+            Some(helper),
+            true,
+            vec![],
+        ),
+    ];
+    for (gid, kind, community, scope, channel, fid, archived, served) in groups {
+        sqlx::query(
+            "INSERT INTO chat_groups (group_id, kind, community_id, scope_id, channel_id, fid, \
+             archived, group_info, created_at, last_commit_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, '', 0, 0)",
+        )
+        .bind(format!("{}-{gid}", o.id))
+        .bind(kind)
+        .bind(community)
+        .bind(scope)
+        .bind(channel)
+        .bind(fid)
+        .bind(archived)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        for who in everyone {
+            let answers = served_both(&w.handle, &format!("{}-{gid}", o.id), who)
+                .await
+                .unwrap();
+            let expected = served.contains(&who);
+            assert_eq!(answers, (expected, expected), "{gid} {who}");
+        }
+    }
 }

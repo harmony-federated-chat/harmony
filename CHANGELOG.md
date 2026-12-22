@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
+
 ### Security
 - Server: fetches to servers this one knows take open places first, so the places kept for them are still there when strangers fill the rest.
 - Server: `compose.yaml` and `.env.example` pass `HARMONY_TRUSTED_PROXY_HOPS` on (a value in `.env` had no effect); proxies connecting from 100.64.0.0/10 or a link-local IPv6 address count as private.

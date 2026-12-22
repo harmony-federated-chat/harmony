@@ -14,6 +14,31 @@ use crate::gateway::{
     AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey,
 };
 
+use super::{ChatHandle, error::ChatResult, scope};
+
+/// Whether `fid` is served the group, asked both ways: for that one actor, and by looking it up
+/// among all who are served. The two must agree.
+///
+/// # Errors
+///
+/// The database error.
+///
+/// # Panics
+///
+/// If there is no such group.
+pub async fn served_both(
+    handle: &ChatHandle,
+    group_id: &str,
+    fid: &str,
+) -> ChatResult<(bool, bool)> {
+    let state = handle.state();
+    let group = scope::group(state, group_id).await?.expect("the group");
+    Ok((
+        scope::serves_actor(state, &group, fid).await?,
+        scope::served_actors(state, &group).await?.contains(fid),
+    ))
+}
+
 /// Maps bearer tokens to devices.
 #[derive(Debug, Default)]
 pub struct StaticTokens {

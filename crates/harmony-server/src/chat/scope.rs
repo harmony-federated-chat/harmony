@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::{
     access,
     auth::Caller,
-    error::ChatResult,
+    error::{ChatCode, ChatResult},
     ids::{b64u, lease_id, now_ms},
     model::ChannelRow,
     perms::{self, Overwrite},
@@ -266,14 +266,7 @@ async fn entitled_actors(state: &ChatState, group: &GroupRow) -> ChatResult<Vec<
             let (Some(community), Some(scope)) = (&group.community_id, &group.scope_id) else {
                 return Ok(Vec::new());
             };
-            let Some(channel_id) = sqlx::query_scalar::<_, String>(
-                "SELECT id FROM chat_channels WHERE community_id = $1 AND scope_id = $2 LIMIT 1",
-            )
-            .bind(community)
-            .bind(scope)
-            .fetch_optional(state.pool())
-            .await?
-            else {
+            let Some(channel_id) = scope_channel(state, community, scope).await? else {
                 return Ok(Vec::new());
             };
             let Some(channel) = access::channel(state.pool(), &channel_id).await? else {
@@ -301,6 +294,66 @@ pub(crate) async fn served_actors(
         _ => entitled_actors(state, group).await?,
     };
     Ok(fids.into_iter().collect())
+}
+
+/// Whether `fid` is one of [`served_actors`], without working out everybody else.
+pub(crate) async fn serves_actor(
+    state: &ChatState,
+    group: &GroupRow,
+    fid: &str,
+) -> ChatResult<bool> {
+    let pool = state.pool();
+    if group.archived {
+        return Ok(match &group.community_id {
+            Some(community) => {
+                access::member(pool, community, fid).await?.is_some()
+                    && access::admission(state, Some(community)).await?(fid)
+            }
+            None => false,
+        });
+    }
+    Ok(match group.kind.as_str() {
+        "scope" => {
+            let (Some(community), Some(scope)) = (&group.community_id, &group.scope_id) else {
+                return Ok(false);
+            };
+            let Some(channel_id) = scope_channel(state, community, scope).await? else {
+                return Ok(false);
+            };
+            match access::channel_access(state, fid, &channel_id).await {
+                Ok(_) => true,
+                Err(err)
+                    if matches!(err.code(), ChatCode::NotFound | ChatCode::MissingPermission) =>
+                {
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        "dm" => match &group.channel_id {
+            Some(id) => access::dm_recipients(pool, id)
+                .await?
+                .iter()
+                .any(|r| r == fid),
+            None => false,
+        },
+        _ => group.fid.as_deref() == Some(fid),
+    })
+}
+
+/// One channel of a scope: all of them have the same viewers.
+async fn scope_channel(
+    state: &ChatState,
+    community: &str,
+    scope: &str,
+) -> ChatResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM chat_channels WHERE community_id = $1 AND scope_id = $2 LIMIT 1",
+    )
+    .bind(community)
+    .bind(scope)
+    .fetch_optional(state.pool())
+    .await?)
 }
 
 /// The active devices of some actors that may receive key material: approved ones (spec
