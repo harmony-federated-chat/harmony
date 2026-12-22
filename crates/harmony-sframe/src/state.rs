@@ -41,7 +41,8 @@ pub struct KeyUpdate {
     /// `MLS-Exporter("harmony-voice.v0 sframe", channel_id, 32)` at `epoch`.
     #[serde(with = "hex32")]
     pub epoch_secret: [u8; 32],
-    /// This device's leaf, `None` while it is not in the roster (then it sends nothing).
+    /// This device's leaf, `None` while it is not in the roster or must not send (then it sends
+    /// nothing).
     pub own_leaf: Option<u32>,
     /// The ratchet tree's devices at `epoch`.
     pub members: Vec<MediaMember>,
@@ -117,6 +118,8 @@ struct SendKey {
 #[derive(Default)]
 pub struct Sender {
     key: Option<SendKey>,
+    /// Nothing is sent for now; the key and its counter stay, in case it goes on in the epoch.
+    stopped: bool,
     /// The newest epoch sent with, per group and connection: a key is never taken up again
     /// (its counter would start over).
     spent: HashMap<(String, String), u64>,
@@ -134,7 +137,7 @@ impl Sender {
     pub fn set_keys(&mut self, update: &KeyUpdate) {
         let Some(leaf) = update.own_leaf else {
             // Not in the roster (any more): send nothing.
-            self.key = None;
+            self.stopped = true;
             return;
         };
         let id = SendId {
@@ -144,12 +147,14 @@ impl Sender {
             connection_id: update.connection_id.clone(),
         };
         if self.key.as_ref().is_some_and(|k| k.id == id) {
+            self.stopped = false;
             return;
         }
         let slot = (id.group_id.clone(), id.connection_id.clone());
         if self.spent.get(&slot).is_some_and(|&e| e >= id.epoch) {
             return;
         }
+        self.stopped = false;
         self.spent.insert(slot, id.epoch);
         let k = kid(leaf, id.epoch);
         let base = base_key(&update.epoch_secret, leaf, &id.connection_id);
@@ -164,7 +169,8 @@ impl Sender {
     /// The KID frames are sent with, if any.
     #[must_use]
     pub fn kid(&self) -> Option<u64> {
-        self.key.as_ref().map(|k| k.kid)
+        let key = self.key.as_ref().filter(|_| !self.stopped);
+        key.map(|k| k.kid)
     }
 
     /// `clear_prefix || SFrame header || ciphertext` of an encoded frame.
@@ -173,7 +179,11 @@ impl Sender {
     ///
     /// [`Error::NoKey`] before the first key (send nothing), [`Error::CounterExhausted`].
     pub fn encrypt_frame(&mut self, codec: Codec, frame: &[u8]) -> Result<Vec<u8>, Error> {
-        let key = self.key.as_mut().ok_or(Error::NoKey)?;
+        let key = self
+            .key
+            .as_mut()
+            .filter(|_| !self.stopped)
+            .ok_or(Error::NoKey)?;
         if key.ctr == u64::MAX {
             return Err(Error::CounterExhausted);
         }

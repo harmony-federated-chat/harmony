@@ -615,3 +615,21 @@ fn key_update_json_carries_the_secret_as_hex() {
     assert_eq!(back, u);
     assert!(!format!("{u:?}").contains("epoch_secret"));
 }
+
+/// A call whose group is held sends nothing, and goes on in the same epoch, never with a counter
+/// used before.
+#[test]
+fn a_stopped_sender_goes_on_where_it_was() {
+    let mut tx = Sender::new();
+    let ctr = |f: &[u8]| decode_header(&f[1..]).unwrap().1;
+    tx.set_keys(&update("g", 5, Some(0), ALICE_CONN));
+    assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap()), 0);
+    tx.set_keys(&update("g", 5, None, ALICE_CONN));
+    assert_eq!(tx.kid(), None);
+    assert_eq!(tx.encrypt_frame(Codec::Opus, &opus()), Err(Error::NoKey));
+    tx.set_keys(&update("g", 5, Some(0), ALICE_CONN));
+    assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap()), 1);
+    tx.set_keys(&update("g", 5, None, ALICE_CONN));
+    tx.set_keys(&update("g", 6, Some(0), ALICE_CONN));
+    assert_eq!(ctr(&tx.encrypt_frame(Codec::Opus, &opus()).unwrap()), 0);
+}
