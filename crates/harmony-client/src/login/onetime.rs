@@ -85,12 +85,26 @@ pub fn link_to_open(input: &OneTimeInput, idp_origin: &str) -> Result<String, On
     }
 }
 
-/// The page of the identity provider where the user adds and renames passkeys. It is opened
-/// without a login link: making one asks for a passkey, which a user without any cannot give,
-/// and after a sign-in the browser is usually still signed in there.
+/// Where the user adds and renames passkeys at the identity provider: the server `server_url`
+/// redirects there. It is opened without a login link: making one asks for a passkey, which a
+/// user without any cannot give, and after a sign-in the browser is usually still signed in there.
 #[must_use]
-pub fn passkeys_page(idp_origin: &str) -> String {
-    format!("{}/settings/account", idp_origin.trim_end_matches('/'))
+pub fn passkeys_page(server_url: &str) -> String {
+    format!(
+        "{}/.p2/core/v1/auth/passkeys",
+        server_url.trim_end_matches('/')
+    )
+}
+
+/// Where `input` signs in: the server `server_url` redirects the code to its identity provider.
+/// For web clients, which cannot find the provider and so cannot check a pasted link's host.
+#[must_use]
+pub fn one_time_page(server_url: &str, input: &OneTimeInput) -> String {
+    let (OneTimeInput::Code(code) | OneTimeInput::Link { code, .. }) = input;
+    format!(
+        "{}/.p2/core/v1/auth/code/{code}",
+        server_url.trim_end_matches('/')
+    )
 }
 
 /// The origin of the identity provider that `server_url` sends logins to: asks the authorize
@@ -117,11 +131,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_passkeys_page_is_on_the_identity_provider() {
+    fn the_passkeys_page_is_asked_of_the_server() {
         assert_eq!(
-            passkeys_page("https://id.example.org/"),
-            "https://id.example.org/settings/account"
+            passkeys_page("https://chat.example.org/"),
+            "https://chat.example.org/.p2/core/v1/auth/passkeys"
         );
+    }
+
+    /// A web client cannot know the identity provider's host, so a pasted link's is not
+    /// checked: only its code is used, at the own provider.
+    #[test]
+    fn a_code_or_link_is_asked_of_the_server() {
+        for typed in ["BBm jB5", "https://elsewhere.example/lc/BBmjB5"] {
+            let input = parse_one_time(typed).unwrap();
+            assert_eq!(
+                one_time_page("https://chat.example.org/", &input),
+                "https://chat.example.org/.p2/core/v1/auth/code/BBmjB5"
+            );
+        }
     }
 
     #[test]

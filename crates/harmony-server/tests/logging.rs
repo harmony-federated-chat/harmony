@@ -114,3 +114,28 @@ async fn request_logs_have_the_id_and_no_secrets() {
     assert!(logs.contains("/.p2/core/v1/capabilities"), "{logs}");
     assert!(!logs.contains("sekrit"), "{logs}");
 }
+
+/// A one-time code signs its holder in, so the request for it is logged without it.
+#[tokio::test]
+async fn request_logs_do_not_have_one_time_codes() {
+    let capture = capture();
+
+    let response = common::with_config(&[
+        ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411"),
+        ("HARMONY_POCKET_ID_API_KEY", "key-123"),
+    ])
+    .oneshot(
+        Request::get("/.p2/core/v1/auth/code/sekritCode")
+            .header("x-request-id", "trace-code")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(response.status().is_redirection());
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("trace-code"), "{logs}");
+    assert!(logs.contains("/.p2/core/v1/auth/code/{code}"), "{logs}");
+    assert!(!logs.contains("sekritCode"), "{logs}");
+}

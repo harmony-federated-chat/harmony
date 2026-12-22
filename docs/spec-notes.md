@@ -454,6 +454,7 @@ challenge body. Harmony's choices, all below `/.p2/core/v1/`:
 | `POST /auth/token` | Form `grant_type=authorization_code`, `code`, `redirect_uri`, `code_verifier`. Returns `{access_token, token_type: "Bearer", session}`. |
 | `POST /auth/oidc/backchannel-logout` | OIDC Back-Channel Logout 1.0 receiver (form `logout_token`). |
 | `POST /auth/logout` | Revokes the calling session. |
+| `GET /auth/passkeys`, `GET /auth/code/{code}` | `302` to the bundled Pocket ID's pages, for web clients, which cannot find its address (`docs/admin-api.md`). |
 | `GET /sessions` | The caller's active sessions, `{sessions: [...]}`. |
 | `DELETE /sessions/{id}` | Revokes one session by its record handle. |
 | `DELETE /sessions[?keep_current=true]` | Revokes all sessions of the actor, `{revoked: n}`. |

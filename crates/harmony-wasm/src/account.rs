@@ -14,7 +14,7 @@ use std::rc::Rc;
 use harmony_client::chat::{Activity, CustomStatus, StatusUpdate};
 use harmony_client::login::{
     AccountClient, DeviceApprover, DeviceLogin, DevicePoll, Hsat, LoginError, SessionsClient,
-    StepUpPrompt, idp_origin, link_to_open, parse_one_time, passkeys_page,
+    StepUpPrompt, one_time_page, parse_one_time,
 };
 use harmony_client::migration::{MigrationClient, new_export_name};
 use serde::Deserialize;
@@ -331,34 +331,19 @@ pub fn export_file_name(fid: &str) -> Result<String, JsValue> {
 }
 
 /// The link to open to sign in with a one-time code or link the user typed: `input` is a code,
-/// or a whole link; the identity provider is found out from the home server `serverUrl`.
-#[wasm_bindgen(js_name = oneTimeLink, unchecked_return_type = "Promise<string>")]
+/// or a whole link. It goes to the home server `serverUrl`, which redirects to its identity
+/// provider: the browser does not let a web client find that provider itself.
+///
+/// # Errors
+///
+/// If `input` is neither.
+#[wasm_bindgen(js_name = oneTimeLink)]
 pub fn one_time_link(
-    #[wasm_bindgen(js_name = serverUrl)] server_url: String,
-    input: String,
-) -> js_sys::Promise {
-    future_to_promise(async move {
-        let input = parse_one_time(&input).map_err(js_error)?;
-        let origin = idp_origin(&reqwest::Client::new(), &server_url)
-            .await
-            .map_err(|_| js_error("Cannot reach that server."))?;
-        let link = link_to_open(&input, &origin).map_err(js_error)?;
-        Ok(JsValue::from_str(&link))
-    })
-}
-
-/// The identity provider's page where the user adds and renames passkeys; the provider is found
-/// out from the home server `serverUrl`.
-#[wasm_bindgen(js_name = passkeysPage, unchecked_return_type = "Promise<string>")]
-pub fn passkeys_page_of(
-    #[wasm_bindgen(js_name = serverUrl)] server_url: String,
-) -> js_sys::Promise {
-    future_to_promise(async move {
-        let origin = idp_origin(&reqwest::Client::new(), &server_url)
-            .await
-            .map_err(|_| js_error("Cannot reach that server."))?;
-        Ok(JsValue::from_str(&passkeys_page(&origin)))
-    })
+    #[wasm_bindgen(js_name = serverUrl)] server_url: &str,
+    input: &str,
+) -> Result<String, JsValue> {
+    let input = parse_one_time(input).map_err(js_error)?;
+    Ok(one_time_page(server_url, &input))
 }
 
 /// The QR code of `text`, or `null` if it does not fit one.

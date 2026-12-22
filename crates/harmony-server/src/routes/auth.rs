@@ -39,6 +39,10 @@ const AUTHORIZE: &str = "/auth/authorize";
 const TOKEN: &str = "/auth/token";
 const LOGOUT: &str = "/auth/logout";
 const STEP_UP: &str = "/auth/step-up";
+/// Where the identity provider's pages are: a web client cannot find it itself, because the
+/// browser does not let it follow [`AUTHORIZE`] to another origin.
+const PASSKEYS: &str = "/auth/passkeys";
+const ONE_TIME_CODE: &str = "/auth/code/{code}";
 /// Marks a login attempt that is a step-up (core §6.6.2): in `code_challenge`, followed by the
 /// session's record ID. A login's own challenge never contains a colon.
 const STEP_UP_MARK: &str = "step-up:";
@@ -56,6 +60,8 @@ pub fn register(capabilities: &mut Capabilities) {
     capabilities.register_endpoint(Endpoint::post(OIDC_BACKCHANNEL_LOGOUT_PATH));
     capabilities.register_endpoint(Endpoint::post(full(LOGOUT)));
     capabilities.register_endpoint(Endpoint::post(full(STEP_UP)));
+    capabilities.register_endpoint(Endpoint::get(full(PASSKEYS)));
+    capabilities.register_endpoint(Endpoint::get(full(ONE_TIME_CODE)));
     capabilities.register_endpoint(Endpoint::get(full(SESSIONS)));
     capabilities.register_endpoint(Endpoint::new(&axum::http::Method::DELETE, full(SESSIONS)));
     capabilities.register_endpoint(Endpoint::new(
@@ -81,6 +87,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route(LOGOUT, post(logout))
         .route(STEP_UP, post(step_up))
+        .route(PASSKEYS, get(passkeys_page))
+        .route(ONE_TIME_CODE, get(one_time_code_page))
         .route(SESSIONS, get(list_sessions).delete(revoke_all))
         .route("/sessions/{id}", delete(revoke_one))
 }
@@ -107,6 +115,42 @@ fn no_store(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// The identity provider's page where the user adds and renames passkeys.
+async fn passkeys_page(State(state): State<AppState>) -> Result<Response, ApiError> {
+    identity_provider_page(&state, "settings/account")
+}
+
+/// Signs in at the identity provider with a one-time code. Only what has the form of such a
+/// code is passed on, so this redirects nowhere else.
+async fn one_time_code_page(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Result<Response, ApiError> {
+    let is_code = (4..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !is_code {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    identity_provider_page(&state, &format!("lc/{code}"))
+}
+
+/// A redirect to `page` of the bundled identity provider, as browsers reach it.
+fn identity_provider_page(state: &AppState, page: &str) -> Result<Response, ApiError> {
+    let pocket_id = state
+        .config
+        .pocket_id
+        .as_ref()
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    let url = format!("{}/{page}", pocket_id.public_url.trim_end_matches('/'));
+    let headers = [
+        (header::LOCATION, url),
+        (header::REFERRER_POLICY, "no-referrer".to_owned()),
+    ];
+    Ok(no_store((StatusCode::FOUND, headers).into_response()))
 }
 
 #[derive(Deserialize)]

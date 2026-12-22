@@ -16,7 +16,7 @@ use axum::{
 use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
 
-use crate::{Config, LogFormat};
+use crate::{Config, LogFormat, capabilities::CORE_BASE_PATH};
 
 /// Header carrying the request ID, in both directions.
 pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -43,6 +43,16 @@ fn acceptable(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// `path` as the logs may have it: a one-time sign-in code is a secret, and is left out.
+fn logged_path(path: &str) -> &str {
+    match path.strip_prefix(CORE_BASE_PATH) {
+        Some(rest) if rest.starts_with("/auth/code/") => {
+            "/.p2/core/v1/auth/code/{code}"
+        }
+        _ => path,
+    }
+}
+
 /// Middleware: assigns a request ID, runs the request in a span with it,
 /// logs the outcome and echoes the ID in the response.
 pub async fn request_context(request: Request, next: Next) -> Response {
@@ -56,7 +66,7 @@ pub async fn request_context(request: Request, next: Next) -> Response {
         "request",
         request_id = %id,
         method = %request.method(),
-        path = %request.uri().path(),
+        path = %logged_path(request.uri().path()),
     );
     let start = Instant::now();
     let mut response = next.run(request).instrument(span.clone()).await;

@@ -257,8 +257,8 @@ impl AccountClient {
         .await
     }
 
-    /// A one-time login link for the own account, for signing in on a new device or adding a
-    /// passkey at the identity provider. A sensitive action.
+    /// A one-time login link for the own account, for signing in on a new device. A sensitive
+    /// action, so not the way to add a first passkey: see [`super::passkeys_page`].
     ///
     /// # Errors
     ///
