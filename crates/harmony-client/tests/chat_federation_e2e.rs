@@ -2099,3 +2099,214 @@ async fn a_community_listed_from_another_server_opens_there() {
     fresh.close();
     bob_c.close();
 }
+
+/// A way to a server that can be cut and restored: what a client sees of a server that is down.
+struct Way {
+    url: String,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Way {
+    async fn to(url: &str) -> Self {
+        let target = url.trim_start_matches("http://").to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let way = format!("http://{}", listener.local_addr().unwrap());
+        let (open, state) = tokio::sync::watch::channel(true);
+        tokio::spawn(async move {
+            loop {
+                let (mut from, _) = listener.accept().await.unwrap();
+                if !*state.borrow() {
+                    continue;
+                }
+                let (target, mut state) = (target.clone(), state.clone());
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(target).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}
+                        _ = state.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        Self { url: way, open }
+    }
+
+    fn set(&self, open: bool) {
+        self.open.send_replace(open);
+    }
+}
+
+async fn space_keys(client: &ChatClient<MemoryStore>) -> Vec<String> {
+    let spaces = client.list_spaces().await.unwrap();
+    spaces.into_iter().map(|s| s.key).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_of_another_server_is_listed_and_leaving_takes_it_out() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        ..
+    }) = pair_with(&[
+        ("HARMONY_COMMUNITY_CREATION_FOREIGN", "allowlist"),
+        ("HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW", "b.test"),
+    ])
+    .await
+    else {
+        return;
+    };
+    // Never arranged: the home community keeps its place before the joined one.
+    let own = bob_c.create_community("Own").await.unwrap().community;
+    let view = alice_c.create_community("Theirs").await.unwrap();
+    let invite = alice_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    let made = bob_c
+        .create_community_on("a.test", "Bob's, on A")
+        .await
+        .unwrap()
+        .community;
+    assert_eq!(
+        space_keys(&bob_c).await,
+        [
+            format!("b.test/{}", own.id),
+            format!("a.test/{}", view.community.id),
+            format!("a.test/{}", made.id),
+        ]
+    );
+    bob_c.leave_community(&view.community.id).await.unwrap();
+    bob_c.delete_community(&made.id).await.unwrap();
+    assert_eq!(space_keys(&bob_c).await, [format!("b.test/{}", own.id)]);
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_answer_is_named_and_tried_again() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_first, _first_ev),
+        directory,
+        urls,
+        nodes,
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = alice_c.create_community("Theirs").await.unwrap();
+    let id = view.community.id.clone();
+    let invite = alice_c
+        .create_invite(&id, &NewInvite::default())
+        .await
+        .unwrap();
+    bob_first
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    bob_first.close();
+
+    // Down at the start.
+    let way = Way::to(&urls["a.test"]).await;
+    way.set(false);
+    let mut through = urls.clone();
+    through.insert("a.test".to_owned(), way.url.clone());
+    let (bob_c, mut bob_ev) = start("b.test", &bob, &through, &directory).await;
+    assert!(bob_c.list_communities().await.unwrap().is_empty());
+    let down = bob_c.unavailable_hosts();
+    assert_eq!(down.len(), 1, "{down:?}");
+    assert_eq!(down[0].host, "a.test");
+    assert_eq!(down[0].community_ids, std::slice::from_ref(&id));
+    let wanted = id.clone();
+    expect_event(&mut bob_ev, move |e| match e {
+        Event::HostUnavailable {
+            host,
+            community_ids,
+        } if host == "a.test" && community_ids == std::slice::from_ref(&wanted) => Some(()),
+        _ => None,
+    })
+    .await;
+    way.set(true);
+    expect_event(&mut bob_ev, |e| match e {
+        Event::HostAvailable { host } if host == "a.test" => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(bob_c.unavailable_hosts().is_empty());
+    assert_eq!(bob_c.list_communities().await.unwrap()[0].id, id);
+    // Connections name their server.
+    expect_event(&mut bob_ev, |e| match e {
+        Event::Ready(r) if r.host == "a.test" && !r.is_home => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Down during use: the list keeps naming it until it answers.
+    way.set(false);
+    expect_event(&mut bob_ev, |e| match e {
+        Event::Disconnected { host, home, .. } if host == "a.test" && !home => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(bob_c.list_communities().await.unwrap().is_empty());
+    assert_eq!(bob_c.unavailable_hosts()[0].community_ids, [id]);
+    assert_eq!(space_keys(&bob_c).await.len(), 1, "it stays listed");
+    way.set(true);
+    expect_event(&mut bob_ev, |e| match e {
+        Event::HostAvailable { host } if host == "a.test" => Some(()),
+        _ => None,
+    })
+    .await;
+    let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_could_not_be_written_is_written_later() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_first, _first_ev),
+        directory,
+        urls,
+        nodes,
+        actors: (_, bob),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    bob_first.close();
+    let way = Way::to(&urls["b.test"]).await;
+    let mut through = urls.clone();
+    through.insert("b.test".to_owned(), way.url.clone());
+    let (bob_c, _bob_ev) = start("b.test", &bob, &through, &directory).await;
+    let view = alice_c.create_community("Theirs").await.unwrap();
+    let id = view.community.id.clone();
+    let invite = alice_c
+        .create_invite(&id, &NewInvite::default())
+        .await
+        .unwrap();
+    way.set(false);
+    bob_c
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .expect("the join does not fail with the write");
+    way.set(true);
+    tokio::time::timeout(WAIT, async {
+        while !space_keys(&bob_c).await.contains(&format!("a.test/{id}")) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the space is written");
+    let _ = nodes;
+    alice_c.close();
+    bob_c.close();
+}

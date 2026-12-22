@@ -110,8 +110,19 @@ fn variant_name(event: &Event) -> String {
 #[allow(clippy::too_many_lines)] // one arm per event
 pub fn chat_event_json(event: &Event) -> Value {
     match event {
-        Event::Connected { resumed } => json!({"type": "connected", "resumed": resumed}),
-        Event::Disconnected { reason } => json!({"type": "disconnected", "reason": reason}),
+        Event::Connected {
+            host,
+            home,
+            resumed,
+        } => json!({"type": "connected", "host": host, "home": home, "resumed": resumed}),
+        Event::Disconnected { host, home, reason } => {
+            json!({"type": "disconnected", "host": host, "home": home, "reason": reason})
+        }
+        Event::HostUnavailable {
+            host,
+            community_ids,
+        } => json!({"type": "hostUnavailable", "host": host, "communityIds": community_ids}),
+        Event::HostAvailable { host } => json!({"type": "hostAvailable", "host": host}),
         Event::Closed { reason } => json!({"type": "closed", "reason": reason}),
         Event::MessageCreated(m) => json!({"type": "messageCreated", "message": message_json(m)}),
         Event::MessageDecrypted(m) => {
@@ -268,7 +279,11 @@ pub fn chat_event_json(event: &Event) -> Value {
                     })
                 })
                 .collect();
-            json!({"type": "ready", "presences": presences})
+            // A ready follows only a connection that was not resumed.
+            json!({
+                "type": "ready", "host": ready.host, "home": ready.is_home, "resumed": false,
+                "presences": presences,
+            })
         }
         Event::Voice { host, event } => crate::voice_json::voice_event_json(host, event),
         other => json!({"type": "other", "name": variant_name(other)}),
@@ -463,7 +478,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             chat_event_json(&Event::Ready(Box::new(ready))),
-            json!({"type": "ready", "presences": [
+            json!({"type": "ready", "host": "", "home": false, "resumed": false, "presences": [
                 {"fid": "b@x", "status": "online", "custom_status": null, "activity": null}
             ]})
         );

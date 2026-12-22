@@ -22,11 +22,19 @@ use super::threads::{Thread, ThreadReadState};
 pub enum Event {
     /// The gateway connected (`resumed` after a short outage, no state was lost).
     Connected {
+        /// The domain of the server.
+        host: String,
+        /// Whether it is the actor's home server.
+        home: bool,
         /// Whether the earlier session was resumed.
         resumed: bool,
     },
     /// The connection was lost; the client reconnects on its own.
     Disconnected {
+        /// The domain of the server.
+        host: String,
+        /// Whether it is the actor's home server.
+        home: bool,
         /// The close reason.
         reason: String,
     },
@@ -34,6 +42,18 @@ pub enum Event {
     Closed {
         /// The close reason.
         reason: String,
+    },
+    /// Another server does not answer. It is tried again until it does.
+    HostUnavailable {
+        /// The domain of the server.
+        host: String,
+        /// The communities of it the account is in.
+        community_ids: Vec<String>,
+    },
+    /// A server reported with [`Event::HostUnavailable`] answers again.
+    HostAvailable {
+        /// The domain of the server.
+        host: String,
     },
     /// The initial state after (re)subscribing. Rebuild everything from it.
     Ready(Box<Ready>),

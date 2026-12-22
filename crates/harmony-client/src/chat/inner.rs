@@ -500,11 +500,27 @@ impl<S: ClientStorage> Inner<S> {
                     if !resumed {
                         self.set_continuity(harmony_core::continuity::ContinuityState::Normal);
                     }
-                    self.emit(Event::Connected { resumed });
+                    self.emit(Event::Connected {
+                        host: self.host.clone(),
+                        home: self.home,
+                        resumed,
+                    });
+                    // What could not be written to the space list while the home server was away.
+                    if self.home
+                        && let Some(registry) = self.registry.upgrade()
+                    {
+                        super::life::spawn(&self.life, async move {
+                            let _ = registry.write_spaces().await;
+                        });
+                    }
                     self.voice_connected(resumed);
                 }
                 GatewayEvent::Disconnected { reason, .. } => {
-                    self.emit(Event::Disconnected { reason });
+                    self.emit(Event::Disconnected {
+                        host: self.host.clone(),
+                        home: self.home,
+                        reason,
+                    });
                 }
                 GatewayEvent::Closed { reason, .. } => {
                     self.emit(Event::Closed { reason });
@@ -662,11 +678,7 @@ impl<S: ClientStorage> Inner<S> {
                             self.forget(id);
                         }
                     }
-                    "community.create" => {
-                        if let Ok(v) = serde_json::from_value::<CommunityView>(data.clone()) {
-                            self.remember_view(&v);
-                        }
-                    }
+                    "community.create" | "community.remove" => self.on_community(name, data),
                     _ => {}
                 }
                 self.emit(
@@ -826,6 +838,7 @@ impl<S: ClientStorage> Inner<S> {
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let mut ready: Ready = parse(data, "ready")?;
         ready.is_home = self.home;
+        ready.host.clone_from(&self.host);
         for view in &ready.communities {
             self.remember_view(view);
         }

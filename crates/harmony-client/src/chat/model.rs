@@ -425,6 +425,9 @@ pub struct Ready {
     /// fields above cannot tell them apart.
     #[serde(skip)]
     pub is_home: bool,
+    /// The domain of the server this came from. Set by the client.
+    #[serde(skip)]
+    pub host: String,
 }
 
 /// Settings of a new channel.

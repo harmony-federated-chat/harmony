@@ -37,6 +37,7 @@ mod moderation;
 mod profiles;
 mod push;
 mod renew;
+mod spaces;
 mod status;
 mod storage;
 mod threads;
@@ -83,6 +84,7 @@ pub use push::{
     decrypt_push, generate_push_keys,
 };
 pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
+pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

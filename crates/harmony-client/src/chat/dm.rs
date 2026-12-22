@@ -457,7 +457,14 @@ impl<S: ClientStorage> ChatClient<S> {
             .iter()
             .filter(|s| s.kind == "dm" && s.host != self.registry.home_domain)
         {
-            let _ = self.registry.host(&space.host).await;
+            let opened = crate::rt::timeout(
+                std::time::Duration::from_secs(10),
+                self.registry.host(&space.host),
+            )
+            .await;
+            if !matches!(opened, Ok(Ok(_))) {
+                self.registry.host_silent(&space.host, &spaces);
+            }
         }
         for host in self.registry.all().into_iter().filter(|h| !h.home) {
             if let Ok(dms) = self.registry.dms_on(&host, with).await {

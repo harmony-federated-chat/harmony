@@ -32,6 +32,7 @@ use super::model::{
     Role, ServerInfo, Space,
 };
 use super::renew::{RenewEvent, Renewals, RenewingTokenSource};
+use super::spaces::UnavailableHost;
 use super::threads::SendTarget;
 use crate::gateway::{GatewayClientConfig, MaybeSend};
 
@@ -580,12 +581,19 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember_view(&view);
+        if !host.home {
+            self.registry
+                .list_community(&host.host, &view.community.id, true)
+                .await;
+        }
         Ok(view)
     }
 
     /// The communities this actor is a member of, on every host: the home server's, those the
     /// space list names on other servers (their hosts are connected first), and those of any
-    /// other connected host. A host that cannot be reached is skipped.
+    /// other connected host. A host that does not answer is left out here; it is reported
+    /// ([`Event::HostUnavailable`], [`ChatClient::unavailable_hosts`]) and tried again until it
+    /// does ([`Event::HostAvailable`]).
     ///
     /// # Errors
     ///
@@ -598,26 +606,33 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let mut all = page.items;
         let spaces = self.list_spaces().await.unwrap_or_default();
-        for space in spaces
+        let mut domains: std::collections::BTreeSet<String> = spaces
             .iter()
             .filter(|s| s.kind == "community" && s.host != self.registry.home_domain)
-        {
-            let _ = self.registry.host(&space.host).await;
-        }
-        for host in self.registry.all().into_iter().filter(|h| !h.home) {
-            let other: Result<Paged<Community>, _> =
-                host.api.typed(Method::GET, "/communities", &[], None).await;
-            if let Ok(page) = other {
-                for c in page.items {
-                    // Later calls on the community (open, edit, leave) go to this host.
-                    host.route(&c.id);
-                    if !all.iter().any(|known| known.id == c.id) {
-                        all.push(c);
-                    }
+            .map(|s| s.host.clone())
+            .collect();
+        domains.extend(
+            self.registry
+                .all()
+                .iter()
+                .filter(|h| !h.home)
+                .map(|h| h.host.clone()),
+        );
+        for domain in domains {
+            let found = self.registry.listed_communities(&domain, &spaces).await;
+            for c in found.into_iter().flatten() {
+                if !all.iter().any(|known| known.id == c.id) {
+                    all.push(c);
                 }
             }
         }
         Ok(all)
+    }
+
+    /// The other servers that did not answer at the last look and have not answered since.
+    #[must_use]
+    pub fn unavailable_hosts(&self) -> Vec<UnavailableHost> {
+        self.registry.unavailable()
     }
 
     /// A community with the channels the caller can view.
@@ -674,6 +689,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(Method::DELETE, &format!("/communities/{id}"), &[], None)
             .await?;
+        self.registry.list_community(&host.host, id, false).await;
         Ok(())
     }
 
@@ -846,6 +862,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        self.registry
+            .list_community(&host.host, community_id, false)
+            .await;
         Ok(())
     }
 
@@ -1215,6 +1234,11 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember_view(&view);
+        if !host.home {
+            self.registry
+                .list_community(&host.host, &joined.community.id, true)
+                .await;
+        }
         Ok(joined)
     }
 

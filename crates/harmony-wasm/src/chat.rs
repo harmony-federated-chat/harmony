@@ -385,8 +385,10 @@ export interface VaultWrapper {
 }
 /** What the callback of `ChatClient.start` receives. */
 export type ChatEvent =
-  | { type: "connected"; resumed: boolean }
-  | { type: "disconnected"; reason: string }
+  | { type: "connected"; host: string; home: boolean; resumed: boolean }
+  | { type: "disconnected"; host: string; home: boolean; reason: string }
+  | { type: "hostUnavailable"; host: string; communityIds: string[] }
+  | { type: "hostAvailable"; host: string }
   | { type: "closed"; reason: string }
   | { type: "certRenewed"; cert_pem: string }
   | { type: "sessionEnded"; reason: string }
@@ -419,7 +421,7 @@ export type ChatEvent =
   | { type: "expressionsChanged"; community_id: string }
   | { type: "webhooksChanged"; community_id: string }
   | { type: "commandsUpdated"; community_id: string; bot: string; commands: BotCommands["commands"] }
-  | { type: "ready"; presences: { fid: string; status: string }[] }
+  | { type: "ready"; host: string; home: boolean; resumed: boolean; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
   | { type: "other"; name: string };
@@ -1433,6 +1435,9 @@ chat_methods! {
 }
 
 chat_methods! {
+    /// The other servers that do not answer, with their communities.
+    "unavailableHosts" fn unavailable_hosts() -> "Promise<{ host: string; community_ids: string[] }[]>" =
+        |c| json(&c.unavailable_hosts());
     /// The account's space list: the rail's folders and communities, and the pinned channels.
     "listSpaces" fn list_spaces() -> "Promise<Space[]>" =
         |c| json(&c.list_spaces().await.map_err(chat_error)?);

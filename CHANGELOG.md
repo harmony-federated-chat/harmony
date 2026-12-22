@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Client library and wasm: joining or creating a community on another server writes it into the account's space list (and leaving takes it out), retried until it works. A server that does not answer is reported with its communities (`hostUnavailable`, `hostAvailable`, `unavailable_hosts`) and tried again. `connected`, `disconnected` and `ready` name their server.
 - Server: TURN credentials for voice (V1d, harmony-voice §5.3): `GET /ice-servers` (10 per minute per session) and the join response carry a TURN REST credential (`username` `<expiry>:<random id>`, `credential` base64 HMAC-SHA1 with the shared secret, 1 hour by default, at most 24) when `HARMONY_VOICE_TURN_URLS` and `HARMONY_VOICE_TURN_SECRET` are set (`HARMONY_VOICE_TURN_TTL_SECS`); the list is empty otherwise. `scripts/turn-smoke.sh` checks a coturn configured as the spec asks (S-60, S-61). The federation dev stack publishes each server's media port (7882, 7883) and can take a TURN server (`FED_TURN_URLS`, `FED_TURN_SECRET`).
 - Media encryption for voice (V1f, harmony-voice §6): new crate `harmony-sframe` (SFrame, RFC 9605, `AES_128_GCM_SHA256_128`, no I/O): sender base keys and KIDs from the room's MLS exporter secret, VP8/Opus clear prefixes as authenticated metadata, a per-sender counter, epoch switching (past epochs kept 10 s, at most 3; the old group's 10 s after a scope change; future epochs reported for catch-up, `FutureBuffer` for 500 ms), and the KID leaf checked against the track's source. Conformance cases C-1 to C-6 and the RFC 9605 vectors run native and on wasm (`wasm-bindgen-test`, Node). `ChatClient` hands the media engine the keys on joining and on every epoch of the scope or DM group (`PeerMedia::set_media_keys`, `voice_media_catch_up`; wasm `setMediaKeys`, `voiceMediaCatchUp`). New crate `harmony-sframe-wasm`: `SframeContext` for the web client's transform worker, a module of its own (`make wasm-pkg`, image `src/lib/wasm-sframe`).
 - Client library and wasm API: voice (V1e). `ChatClient` joins and leaves voice rooms, keeps the voice state cache (`voice.ready`, `voice_state.*`, speaking, calls), does server mute/move/disconnect and the DM call routes, and drives the `rtc.*` signalling of the media engine behind the `PeerMedia` trait (perfect negotiation with the client polite, rollback, resume, ICE restart, msid rewrite). The wasm client exports it (`joinVoice`, `voiceRoom`, ...), the browser owns the `RTCPeerConnection`.
@@ -177,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.
 
 ### Fixed
+- Server: the lease to reconcile a group is no longer given to a device the group is to lose, which left a removed member in it until the lease ran out.
 
 - Flaky `login::stepup` test: the TLS crypto provider is installed first.
 - `POST /dms` is atomic per pair (unique pair key), so concurrent creation yields one `dm`.
