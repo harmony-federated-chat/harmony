@@ -13,7 +13,9 @@ use harmony_core::certs::IdCert;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace};
 use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor};
 use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind, MentionHints};
-use harmony_e2ee::{B64, CertResolver, DeviceIdentity, E2eeEngine, E2eeError, EnvelopeDraft};
+use harmony_e2ee::{
+    B64, CertResolver, ChannelGroup, DeviceIdentity, E2eeEngine, E2eeError, EnvelopeDraft,
+};
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -24,7 +26,7 @@ use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::Event;
 use super::hosts::Registry;
 use super::http::Api;
-use super::inner::{ClientStorage, Inner, chat_namespace};
+use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
     Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
@@ -1546,7 +1548,12 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         method: Method,
         path: &str,
-        build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
+        build: impl FnMut(
+            &mut E2eeEngine<S>,
+            &B64,
+            Option<&B64>,
+            &ChannelGroup,
+        ) -> Result<Envelope, E2eeError>,
     ) -> ChatResult<Value> {
         self.post_signed_with(channel_id, method, path, None, build)
             .await
@@ -1560,20 +1567,30 @@ impl<S: ClientStorage> ChatClient<S> {
         method: Method,
         path: &str,
         extra: Option<&Value>,
-        mut build: impl FnMut(&mut E2eeEngine<S>, &B64, Option<&B64>) -> Result<Envelope, E2eeError>,
+        mut build: impl FnMut(
+            &mut E2eeEngine<S>,
+            &B64,
+            Option<&B64>,
+            &ChannelGroup,
+        ) -> Result<Envelope, E2eeError>,
     ) -> ChatResult<Value> {
         let host = self.on(channel_id);
         let mut client_ref: Option<B64> = None;
         let mut held = 0;
+        let mut misfits = 0;
         let mut tries = 0;
         while tries < 12 {
             tries += 1;
             let gid = host.channel_group(channel_id).await?;
-            let built = {
-                let mut engine = host.engine.lock().await;
-                let r = build(&mut engine, &gid, client_ref.as_ref());
-                let _ = engine.storage().persist();
-                r
+            let expected = host.expected_group(channel_id);
+            let built = match expected {
+                Some(expected) => {
+                    let mut engine = host.engine.lock().await;
+                    let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
+                    let _ = engine.storage().persist();
+                    r
+                }
+                None => Err(E2eeError::GroupMismatch),
             };
             let envelope = match built {
                 Ok(e) => e,
@@ -1581,6 +1598,22 @@ impl<S: ClientStorage> ChatClient<S> {
                     // Not in the group yet: the welcome is on its way.
                     crate::rt::sleep(Duration::from_millis(200)).await;
                     continue;
+                }
+                // The channel's permissions and its group change one after the other. If they do
+                // not come to fit, the host names a group that is not the channel's.
+                Err(E2eeError::GroupMismatch) if misfits < GROUP_NEWS_TRIES => {
+                    misfits += 1;
+                    tries -= 1;
+                    host.group_news().await;
+                    if refresh_due(misfits) {
+                        host.refresh_channel(channel_id).await?;
+                    }
+                    continue;
+                }
+                Err(E2eeError::GroupMismatch) => {
+                    return Err(ChatError::protocol(
+                        "the server names an encryption group that does not belong to this channel",
+                    ));
                 }
                 // A device without approval is in the group. Usually it is on its way out (its
                 // user started fresh), so this waits a few seconds before it gives up.
@@ -1685,12 +1718,12 @@ impl<S: ClientStorage> ChatClient<S> {
                 Method::POST,
                 &path,
                 extra.as_ref(),
-                |engine, gid, cref| {
+                |engine, gid, cref, expected| {
                     let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
                     d.mention_hints.clone_from(&hints);
                     d.attachment_ids.clone_from(&ids);
                     d.client_ref = cref.cloned();
-                    engine.encrypt(d)
+                    engine.encrypt(d, expected)
                 },
             )
             .await?;
@@ -1725,18 +1758,21 @@ impl<S: ClientStorage> ChatClient<S> {
             channel_id,
             Method::POST,
             &api_path!("/channels/{}/messages/{}/edits", channel_id, message_id),
-            |engine, gid, cref| {
-                engine.encrypt(EnvelopeDraft {
-                    channel_id: channel_id.to_owned(),
-                    group_id: gid.clone(),
-                    kind: EnvelopeKind::Edit,
-                    target_id: Some(message_id.to_owned()),
-                    body: body.clone(),
-                    attachment_ids: Vec::new(),
-                    mention_hints: None,
-                    reaction_tag: None,
-                    client_ref: cref.cloned(),
-                })
+            |engine, gid, cref, expected| {
+                engine.encrypt(
+                    EnvelopeDraft {
+                        channel_id: channel_id.to_owned(),
+                        group_id: gid.clone(),
+                        kind: EnvelopeKind::Edit,
+                        target_id: Some(message_id.to_owned()),
+                        body: body.clone(),
+                        attachment_ids: Vec::new(),
+                        mention_hints: None,
+                        reaction_tag: None,
+                        client_ref: cref.cloned(),
+                    },
+                    expected,
+                )
             },
         )
         .await?;
@@ -1787,7 +1823,7 @@ impl<S: ClientStorage> ChatClient<S> {
             channel_id,
             Method::PUT,
             &api_path!("/channels/{}/messages/{}/reactions", channel_id, message_id),
-            |engine, gid, _| engine.react(gid, &target, emoji),
+            |engine, gid, _, expected| engine.react(gid, &target, emoji, expected),
         )
         .await?;
         Ok(())

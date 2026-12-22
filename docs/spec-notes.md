@@ -853,6 +853,28 @@ vault key and history. Harmony adds approval statements on top of core rather th
   that then answers "no approvals", and had never seen another device of its own, migrates once
   more; it approves only the leaves it already had.
 
+### The group of a channel (chat §4.3.9)
+
+- **The scope is computed, not pinned.** The client hashes the overwrites it shows for the channel
+  into the scope id and compares it with the group's extension. Pinning the first scope would
+  break every permission change; computing it means a host must show other permissions to move a
+  channel. Clients have what they need: the community view and the events carry the overwrites of
+  every visible channel and of its category (who sees an inheriting channel sees the category).
+  The definition of the scope id has not changed since the first version of the server.
+- **Order.** The overwrites and the new `group_id` arrive in separate events, and servers before
+  this version do not announce the inheriting channels of a changed category at all. A mismatch is
+  therefore a wait: the channel is read again after 0.2 s, then every 5 s, for 20 s in all (as
+  long as a channel without a group is waited for).
+- **Threads** have no group of their own; they use their channel's.
+- **Keys whose group is not known.** A channel key is bound to the channel's id, not to a host or
+  kind, so the id alone is not enough: a host can show a DM's id as a channel of a community, and
+  two hosts can have the same id. Each group's home (host and community or DM) is therefore kept
+  after the group is gone, and goes along in `device_sync` and vault records (`home`; older
+  devices ignore it). A key from before that, whose group this device never was in, is shared
+  only once the channel's own home is known here, which is when this device has written in it or
+  read a valid message of a known group in it. What honest sharing loses: a device that has such
+  keys and has not used the channel since does not answer; others do, or it does later.
+
 ## §12 Migrations
 
 The pinned spec fixes the behaviour but names no routes (the API documentation does, and is not

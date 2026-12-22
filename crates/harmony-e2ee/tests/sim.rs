@@ -101,7 +101,12 @@ fn wire_formats_and_padding() {
                     epoch: 1,
                 }],
             };
-            let m = w.engine(&a).answer_history_request(&ev).unwrap().remove(0);
+            let expected = w.expected(GENERAL, &gid);
+            let m = w
+                .engine(&a)
+                .answer_history_request(&ev, &expected)
+                .unwrap()
+                .remove(0);
             let parsed = MlsMessageIn::tls_deserialize_exact(m.message.as_slice()).unwrap();
             assert!(matches!(
                 parsed.extract(),
@@ -179,7 +184,12 @@ fn removal_rotates_keys() {
             epoch,
         }],
     };
-    assert_eq!(w.engine(&c2).answer_history_request(&ev).unwrap().len(), 0);
+    let expected = w.expected(GENERAL, &gid);
+    let r = w.engine(&c2).answer_history_request(&ev, &expected);
+    assert!(
+        matches!(r, Err(harmony_e2ee::E2eeError::NotMember)),
+        "{r:?}"
+    );
 }
 
 #[test]
@@ -360,7 +370,12 @@ fn out_of_order_and_duplicate_delivery() {
         w.engine(&c).missing_history(GENERAL, &epochs).is_some(),
         "only keys that were asked for are taken"
     );
-    let m = w.engine(&b).answer_history_request(&ev).unwrap().remove(0);
+    let expected = w.expected(GENERAL, &gid);
+    let m = w
+        .engine(&b)
+        .answer_history_request(&ev, &expected)
+        .unwrap()
+        .remove(0);
     w.route_app(&b, &m);
     w.route_app(&b, &m);
     w.pump();
@@ -459,7 +474,8 @@ fn attachment_round_trip() {
             "mentions": { "users": [], "roles": [], "everyone": false } }),
     );
     draft.attachment_ids = vec![att.id.clone()];
-    let env = w.engine(&a1).encrypt(draft).unwrap();
+    let expected = w.expected(GENERAL, &gid);
+    let env = w.engine(&a1).encrypt(draft, &expected).unwrap();
     let env = w.host.accept_envelope(env, w.clock.ms()).unwrap();
     let resolver = w.resolver.clone();
     let Decrypted::Ready(r) = w.engine(&b1).decrypt(&env, &resolver) else {
@@ -480,9 +496,10 @@ fn reaction_tags_equal_for_equal_emoji() {
     // A rotation happens before the reactions.
     w.reconcile(&gid, &b1, &[], &[], true);
     w.pump();
-    let r1 = w.engine(&b1).react(&gid, &msg, "👍").unwrap();
-    let r2 = w.engine(&c1).react(&gid, &msg, "👍").unwrap();
-    let r3 = w.engine(&a2).react(&gid, &msg, "🎉").unwrap();
+    let expected = w.expected(GENERAL, &gid);
+    let r1 = w.engine(&b1).react(&gid, &msg, "👍", &expected).unwrap();
+    let r2 = w.engine(&c1).react(&gid, &msg, "👍", &expected).unwrap();
+    let r3 = w.engine(&a2).react(&gid, &msg, "🎉", &expected).unwrap();
     assert_eq!(r1.reaction_tag, r2.reaction_tag);
     assert_ne!(r1.reaction_tag, r3.reaction_tag);
     assert_eq!(r1.reaction_tag.as_ref().unwrap().as_slice().len(), 16);
@@ -530,13 +547,13 @@ fn inner_and_outer_signatures_are_verified() {
     ));
     // A member (bob) forges content in alice's name: he can encrypt under
     // the channel key, but cannot make alice's signatures.
+    let expected = w.expected(GENERAL, &gid);
     let mut forged = w
         .engine(&b1)
-        .encrypt(EnvelopeDraft::message(
-            GENERAL,
-            &gid,
-            serde_json::json!({ "text": "forged" }),
-        ))
+        .encrypt(
+            EnvelopeDraft::message(GENERAL, &gid, serde_json::json!({ "text": "forged" })),
+            &expected,
+        )
         .unwrap();
     forged.author = env.author.clone();
     forged.session_id = env.session_id.clone();
@@ -553,11 +570,10 @@ fn inner_and_outer_signatures_are_verified() {
     let key: [u8; 32] = w.engine(&b1).history_key(GENERAL, &gid, env.epoch).unwrap();
     let mut mine = w
         .engine(&b1)
-        .encrypt(EnvelopeDraft::message(
-            GENERAL,
-            &gid,
-            serde_json::json!({ "text": "x" }),
-        ))
+        .encrypt(
+            EnvelopeDraft::message(GENERAL, &gid, serde_json::json!({ "text": "x" })),
+            &expected,
+        )
         .unwrap();
     let content = harmony_e2ee::content::SignedContent::parse(&real.plaintext).unwrap();
     harmony_e2ee::content::seal_content(&mut mine, &content, &key, [9; 24]).unwrap();
@@ -946,8 +962,10 @@ fn keeper_answers_history_requests_first() {
 fn c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal() {
     const VOICE: &str = "01JE7R5C0000000000000VOICE";
     let (mut w, [a1, _a2, b1, c1, c2, c3], gid) = community();
-    let ma = w.engine(&a1).media_secret(&gid, VOICE).unwrap();
-    let mb = w.engine(&b1).media_secret(&gid, VOICE).unwrap();
+    let voice = w.expected(VOICE, &gid);
+    let general = w.expected(GENERAL, &gid);
+    let ma = w.engine(&a1).media_secret(&gid, &voice).unwrap();
+    let mb = w.engine(&b1).media_secret(&gid, &voice).unwrap();
     assert_eq!((ma.epoch, mb.epoch), (2, 2));
     assert_eq!(ma.secret, mb.secret);
     assert_ne!(ma.own_leaf, mb.own_leaf);
@@ -959,17 +977,17 @@ fn c7_media_secret_is_shared_per_room_and_epoch_and_lost_on_removal() {
     assert_eq!(own.device.as_ref(), Some(&b1));
     // Bound to the room: another channel of the same group has another secret.
     assert_ne!(
-        w.engine(&a1).media_secret(&gid, GENERAL).unwrap().secret,
+        w.engine(&a1).media_secret(&gid, &general).unwrap().secret,
         ma.secret
     );
     // Kick carol: a new epoch, a new secret, and carol has none.
     w.reconcile(&gid, &a1, &[], &[c1.clone(), c2.clone(), c3.clone()], false)
         .unwrap();
     w.pump();
-    let after = w.engine(&b1).media_secret(&gid, VOICE).unwrap();
+    let after = w.engine(&b1).media_secret(&gid, &voice).unwrap();
     assert_eq!(after.epoch, 3);
     assert_ne!(after.secret, ma.secret);
-    assert!(w.engine(&c1).media_secret(&gid, VOICE).is_err());
+    assert!(w.engine(&c1).media_secret(&gid, &voice).is_err());
 }
 
 /// E5: an external join that the host does not accept must leave no key behind.

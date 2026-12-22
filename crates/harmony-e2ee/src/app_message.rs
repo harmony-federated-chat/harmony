@@ -6,6 +6,7 @@
 use harmony_core::canonical_json;
 use serde::{Deserialize, Serialize};
 
+use crate::group_ext::Home;
 use crate::labels::CTX_APP;
 use crate::{B64, E2eeError};
 
@@ -38,6 +39,9 @@ pub struct SyncKey {
     pub channel_id: Option<String>,
     /// The key.
     pub key: B64,
+    /// Where the group lives, with the first key of a group in a message (§4.3.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Home>,
 }
 
 /// The vault key in `device_sync` part 0.

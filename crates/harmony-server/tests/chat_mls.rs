@@ -455,7 +455,7 @@ async fn application_messages_and_history_requests() {
     w.join(&alice, id, &bob).await;
     w.join_roster(&gid, &bob, 0).await;
     // Bob asks for epoch 0 keys: READ_MESSAGE_HISTORY is in the defaults, so it is accepted;
-    // unknown groups are accepted too (there may be history there), a foreign channel is not found.
+    // a foreign channel is not found.
     let entries = json!([{ "group_id": gid, "epoch": 0 }]);
     let (status, req) = w
         .post(
@@ -562,6 +562,58 @@ async fn application_messages_and_history_requests() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// E4 of the review: only entries of groups the channel has or had are passed on.
+#[tokio::test]
+async fn a_history_request_names_only_groups_of_the_channel() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let (id, general) = (
+        view["community"]["id"].as_str().unwrap(),
+        World::general(&view),
+    );
+    let own = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    w.join_roster(&own, &bob, 0).await;
+    w.community(&alice, "Other").await;
+    let other = w.make_group(&alice).await;
+    let unknown = blob("nowhere");
+    let entries: Vec<_> = [&own, &other, &unknown]
+        .iter()
+        .map(|g| json!({ "group_id": g, "epoch": 0 }))
+        .collect();
+    let body = json!({ "channel_id": general, "entries": entries });
+    let (status, req) = w.post(&bob, "/history/requests", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{req}");
+    assert_eq!(req["accepted"], json!([{ "group_id": own, "epoch": 0 }]));
+    assert_eq!(req["denied"].as_array().unwrap().len(), 2);
+}
+
+/// A category's new overwrites give the channels that inherit them another group: they are told
+/// too, or their clients would hold on to the old one.
+#[tokio::test]
+async fn a_categorys_channels_are_updated_with_its_overwrites() {
+    let w = world!();
+    let alice = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let path = format!("/communities/{id}/channels");
+    let make = json!({ "type": "category", "name": "Staff" });
+    let (_, category) = w.post(&alice, &path, make).await;
+    let cat = category["id"].as_str().unwrap();
+    let make = json!({ "type": "text", "name": "room", "parent_id": cat });
+    let (_, room) = w.post(&alice, &path, make).await;
+    let updates = |w: &World| {
+        let events = w.events.for_actor(&alice.fid, "channel.update");
+        events.iter().filter(|e| e.data["id"] == room["id"]).count()
+    };
+    let before = updates(&w);
+    let deny = json!({ "overwrites": [{ "type": "role", "id": id, "allow": "0", "deny": "1" }] });
+    let (status, body) = w.patch(&alice, &format!("/channels/{cat}"), deny).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(updates(&w), before + 1);
 }
 
 #[tokio::test]

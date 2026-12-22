@@ -6,8 +6,9 @@
 use harmony_core::canonical_json;
 use openmls::prelude::{Extension, Extensions, GroupContext, UnknownExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use crate::labels::CTX_GROUP;
+use crate::labels::{CTX_GROUP, CTX_SCOPE};
 use crate::wire::{Group, GroupKind};
 use crate::{B64, E2eeError, GROUP_EXTENSION_TYPE};
 
@@ -30,6 +31,133 @@ pub struct GroupExt {
     /// The owner, for `personal` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
+}
+
+/// The `VIEW_CHANNEL` permission bit (§2.5.1).
+const VIEW_CHANNEL: u64 = 1;
+
+/// The scope id of a channel (§4.3.2) from its effective overwrites: `(type, id, allow, deny)`.
+/// The host and its clients compute it alike, so a host cannot name another scope's group for a
+/// channel without showing other permissions for it.
+///
+/// # Panics
+///
+/// Never: the object is always canonicalizable.
+#[must_use]
+pub fn scope_id<'a>(
+    community_id: &str,
+    overwrites: impl IntoIterator<Item = (&'a str, &'a str, u64, u64)>,
+) -> B64 {
+    let mut view: Vec<(&str, &str, &str)> = Vec::new();
+    for (kind, id, allow, deny) in overwrites {
+        if allow & VIEW_CHANNEL != 0 {
+            view.push((kind, id, "allow"));
+        }
+        if deny & VIEW_CHANNEL != 0 {
+            view.push((kind, id, "deny"));
+        }
+    }
+    view.sort_unstable();
+    let view: Vec<serde_json::Value> = view
+        .into_iter()
+        .map(|(kind, id, effect)| serde_json::json!({ "type": kind, "id": id, "effect": effect }))
+        .collect();
+    let object = serde_json::json!({
+        "context": CTX_SCOPE,
+        "community_id": community_id,
+        "view": view,
+    });
+    let bytes = canonical_json::to_vec(&object).expect("JSON is canonicalizable");
+    B64(Sha256::digest(bytes).to_vec())
+}
+
+/// What the group of a channel has to be (§4.3.9). Made from what the client knows about the
+/// channel, never from the group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelGroup {
+    /// The host the channel is on.
+    pub host: String,
+    /// The channel.
+    pub channel_id: String,
+    /// The community and [`scope_id`] of a community's channel; `None` for a DM.
+    pub scope: Option<(String, B64)>,
+}
+
+impl ChannelGroup {
+    /// The group of a DM.
+    #[must_use]
+    pub fn dm(host: &str, channel_id: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            channel_id: channel_id.to_owned(),
+            scope: None,
+        }
+    }
+
+    /// The group of a community's channel.
+    #[must_use]
+    pub fn scope(host: &str, channel_id: &str, community_id: &str, scope_id: B64) -> Self {
+        Self {
+            host: host.to_owned(),
+            channel_id: channel_id.to_owned(),
+            scope: Some((community_id.to_owned(), scope_id)),
+        }
+    }
+
+    /// Whether a group with this extension is the channel's.
+    #[must_use]
+    pub fn fits(&self, ext: &GroupExt) -> bool {
+        ext.check_shape().is_ok()
+            && ext.host == self.host
+            && match &self.scope {
+                None => {
+                    ext.kind == GroupKind::Dm
+                        && ext.channel_id.as_deref() == Some(self.channel_id.as_str())
+                }
+                Some((community, scope)) => {
+                    ext.kind == GroupKind::Scope
+                        && ext.community_id.as_ref() == Some(community)
+                        && ext.scope_id.as_ref() == Some(scope)
+                }
+            }
+    }
+
+    pub(crate) fn home(&self) -> Home {
+        let community_id = self.scope.as_ref().map(|(c, _)| c.clone());
+        Home {
+            host: self.host.clone(),
+            channel_id: community_id.is_none().then(|| self.channel_id.clone()),
+            community_id,
+        }
+    }
+}
+
+/// Where a group or channel lives, for good: the host, and the community or DM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Home {
+    /// The host's domain.
+    pub host: String,
+    /// The community of a scope group or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_id: Option<String>,
+    /// The DM channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+impl Home {
+    pub(crate) fn of(ext: &GroupExt) -> Self {
+        Self {
+            host: ext.host.clone(),
+            community_id: ext.community_id.clone(),
+            channel_id: ext.channel_id.clone(),
+        }
+    }
+
+    /// Whether `channel` can be a channel of this home.
+    pub(crate) fn may_hold(&self, channel: &str) -> bool {
+        self.community_id.is_some() || self.channel_id.as_deref() == Some(channel)
+    }
 }
 
 impl GroupExt {

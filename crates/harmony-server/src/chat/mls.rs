@@ -1328,11 +1328,26 @@ async fn history_request(
     let floor = access.history_floor();
     let all = access.has(perms::READ_MESSAGE_HISTORY);
     let (mut accepted, mut denied) = (Vec::new(), Vec::new());
+    // Every group the channel ever had: its DM's, or one of its community (spec §4.6.4).
+    let groups: Vec<String> = body.entries.iter().map(|e| e.group_id.clone()).collect();
+    let own: BTreeSet<String> = sqlx::query_scalar(
+        "SELECT group_id FROM chat_groups WHERE group_id = ANY($1) AND CASE WHEN $3::text IS NULL \
+           THEN kind = 'dm' AND channel_id = $2 ELSE kind = 'scope' AND community_id = $3 END",
+    )
+    .bind(&groups)
+    .bind(&body.channel_id)
+    .bind(&access.channel.community_id)
+    .fetch_all(state.pool())
+    .await?
+    .into_iter()
+    .collect();
     for e in &body.entries {
-        let allowed = all
-            || access.channel.is_dm()
-            || {
-                sqlx::query_scalar::<_, bool>(
+        let of_channel = own.contains(&e.group_id);
+        let allowed = of_channel
+            && (all
+                || access.channel.is_dm()
+                || {
+                    sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM chat_messages WHERE channel_id = $1 AND group_id = $2 \
                  AND epoch = $3 AND created_at >= $4)",
             )
@@ -1342,7 +1357,7 @@ async fn history_request(
             .bind(floor)
             .fetch_one(state.pool())
             .await?
-            };
+                });
         let entry = json!({ "group_id": e.group_id, "epoch": e.epoch });
         if allowed {
             accepted.push(entry);

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use harmony_core::gateway::{Envelope, GatewayNamespace};
+use harmony_e2ee::E2eeError;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -30,6 +31,7 @@ use crate::chat::http::Api;
 use crate::chat::inner::{ClientStorage, Inner};
 use crate::gateway::GatewayClient;
 use crate::gateway::transport::{BoxFuture, MaybeSend, MaybeSync};
+use crate::rt::Instant;
 
 /// How long a join waits for `voice.ready` of the new service channel (§8.1).
 const READY_WAIT: Duration = Duration::from_secs(10);
@@ -894,8 +896,16 @@ impl<S: ClientStorage> Inner<S> {
         if self.media_group(&session.channel_id).as_ref() != Some(&gid) {
             return;
         }
-        let Ok(secret) = engine.media_secret(&gid, &session.channel_id) else {
+        let Some(expected) = self.expected_group(&session.channel_id) else {
             return;
+        };
+        let secret = match engine.media_secret(&gid, &expected) {
+            Ok(secret) => secret,
+            Err(E2eeError::GroupMismatch) => {
+                self.voice_group_misfit(&session.channel_id);
+                return;
+            }
+            Err(_) => return,
         };
         let members = engine.group_members(&gid).unwrap_or_default();
         session.set_media_keys(KeyUpdate {
@@ -917,6 +927,37 @@ impl<S: ClientStorage> Inner<S> {
                 })
                 .collect(),
         });
+    }
+
+    /// The group named for the room does not fit it (§4.3.9): no keys come from it. What is
+    /// known about the channel may be out of date, so it is read again, not too often.
+    fn voice_group_misfit(&self, channel_id: &str) {
+        const PAUSE: Duration = Duration::from_secs(5);
+        {
+            let mut last = self
+                .voice_misfit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|t| t.elapsed() < PAUSE) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        tracing::warn!(host = %self.host, channel = %channel_id, "the group named for a voice channel is not the channel's");
+        let Some(this) = self
+            .registry
+            .upgrade()
+            .and_then(|r| r.connected(&self.host))
+        else {
+            return;
+        };
+        let channel_id = channel_id.to_owned();
+        let again: BoxFuture<'static, ()> = Box::pin(async move {
+            if this.refresh_channel(&channel_id).await.is_ok() {
+                this.voice_push_keys().await;
+            }
+        });
+        super::super::life::spawn(&self.life, again);
     }
 
     pub(crate) async fn voice_media_catch_up(self: &Arc<Self>, channel_id: &str) -> ChatResult<()> {

@@ -500,6 +500,16 @@ impl World {
         req.group_id
     }
 
+    /// What a client that knows the channel expects of its group (an honest host's one).
+    pub fn expected(&self, channel: &str, gid: &B64) -> harmony_e2ee::ChannelGroup {
+        let g = &self.host.group(gid).group;
+        let host = expected_ext(g).host;
+        match (&g.community_id, &g.scope_id) {
+            (Some(c), Some(s)) => harmony_e2ee::ChannelGroup::scope(&host, channel, c, s.clone()),
+            _ => harmony_e2ee::ChannelGroup::dm(&host, channel),
+        }
+    }
+
     pub fn bind_channel(&mut self, channel: &str, gid: &B64) {
         self.host
             .channel_group
@@ -771,7 +781,11 @@ impl World {
                     }
                 }
                 Ev::HistoryRequest(r) => {
-                    let msgs = self.engine(&d).answer_history_request(&r).unwrap();
+                    let expected = self.expected(&r.channel_id, &r.group_id);
+                    let msgs = self
+                        .engine(&d)
+                        .answer_history_request(&r, &expected)
+                        .unwrap();
                     for m in msgs {
                         self.route_app(&d, &m);
                     }
@@ -790,8 +804,9 @@ impl World {
                 "attachments": [], "embeds": [], "silent": false,
                 "mentions": { "users": [], "roles": [], "everyone": false } }),
         );
+        let expected = self.expected(channel, &gid);
         for _ in 0..3 {
-            let env = self.engine(d).encrypt(draft.clone()).unwrap();
+            let env = self.engine(d).encrypt(draft.clone(), &expected).unwrap();
             match self.host.accept_envelope(env.clone(), self.clock.ms()) {
                 Ok(stored) => return stored,
                 Err(HostError::StaleEpoch) => {

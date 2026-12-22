@@ -376,11 +376,16 @@ impl<S: ClientStorage> ChatClient<S> {
                 continue;
             }
             let body = json!({ "automod_rules": rules });
-            self.post_signed(channel_id, Method::PUT, &path, |engine, gid, cref| {
-                let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
-                d.client_ref = cref.cloned();
-                engine.encrypt(d)
-            })
+            self.post_signed(
+                channel_id,
+                Method::PUT,
+                &path,
+                |engine, gid, cref, expected| {
+                    let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
+                    d.client_ref = cref.cloned();
+                    engine.encrypt(d, expected)
+                },
+            )
             .await?;
         }
         Ok(())

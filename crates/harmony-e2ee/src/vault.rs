@@ -271,6 +271,7 @@ mod tests {
             key: B64(vec![9; 32]),
             source: KeySource::Derived,
             added_at: 1,
+            home: None,
         }];
         let r = seal_record("V", "R", &[5; 32], [6; 24], &keys).unwrap();
         assert_eq!(r.ciphertext.as_slice().len() % RECORD_PAD, 16);

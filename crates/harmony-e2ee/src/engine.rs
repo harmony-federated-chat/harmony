@@ -6,7 +6,7 @@
 //! network layer sends and receives it.
 
 use harmony_core::certs::IdCert;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use harmony_core::keys::{Ed25519Key, SigningKey, VerifyingKey};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -37,7 +37,7 @@ use crate::credential::{DeviceId, HarmonyCredential};
 use crate::dm_request::{
     KEPT_KEYS, RequestDraft, RequestKeyPair, RequestKeyStatement, RequestPayload, SealedRequest,
 };
-use crate::group_ext::GroupExt;
+use crate::group_ext::{ChannelGroup, GroupExt, Home};
 use crate::history::{HistoryKeyEntry, Key32, KeySource, channel_key};
 use crate::labels::{CTX_CONTENT, EXPORTER_HISTORY};
 use crate::provider::{MlsSigner, Provider};
@@ -53,6 +53,7 @@ use crate::wire::{
 };
 use crate::{B64, CIPHERSUITE, CREDENTIAL_TYPE, E2eeError, GROUP_EXTENSION_TYPE};
 
+mod channel;
 #[cfg(test)]
 mod hostile_tests;
 mod keys;
@@ -871,9 +872,16 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// # Errors
     ///
-    /// If the group is unknown or this device is not in it.
-    pub fn media_secret(&self, gid: &B64, channel_id: &str) -> Result<MediaSecret, E2eeError> {
+    /// [`E2eeError::GroupMismatch`] if the group is not the one `expected` describes; or if it
+    /// is unknown or this device is not in it.
+    pub fn media_secret(
+        &self,
+        gid: &B64,
+        expected: &ChannelGroup,
+    ) -> Result<MediaSecret, E2eeError> {
+        let channel_id = &expected.channel_id;
         let group = self.active_group(gid)?;
+        self.channel_group(gid, channel_id, expected)?;
         let exported = group
             .export_secret(
                 &self.crypto,
@@ -907,6 +915,10 @@ impl<S: Storage> E2eeEngine<S> {
     pub fn forget_group(&mut self, gid: &B64) -> Result<(), E2eeError> {
         if let Some(mut g) = self.load_group(gid)? {
             g.delete(self.storage.mls()).map_err(E2eeError::mls)?;
+        }
+        // The keys stay, and with them the note where they belong.
+        if let Some(home) = self.group_home(gid)? {
+            self.note_group_home(gid, &home)?;
         }
         self.storage.delete(&group_key(gid))?;
         Ok(())
@@ -985,6 +997,7 @@ impl<S: Storage> E2eeEngine<S> {
         unapproved: Vec<HeldLeaf>,
     ) -> Result<(), E2eeError> {
         let gid = B64(group.group_id().as_slice().to_vec());
+        self.note_group_home(&gid, &Home::of(&ext))?;
         let mls_key = group.own_leaf_node().map_or_else(
             || self.device.mls_key.clone(),
             |l| B64(l.signature_key().as_slice().to_vec()),
@@ -1037,6 +1050,7 @@ impl<S: Storage> E2eeEngine<S> {
                 key: B64(sk.as_slice().to_vec()),
                 source: KeySource::Derived,
                 added_at: self.now_ms(),
+                home: None,
             },
             own_live,
         )
@@ -1309,6 +1323,12 @@ impl<S: Storage> E2eeEngine<S> {
         if kind == CommitKind::ExternalJoin && existing.as_ref().is_some_and(MlsGroup::is_active) {
             return Err(E2eeError::Profile("already a member".into()));
         }
+        let home = Home {
+            host: host.to_owned(),
+            community_id: group.community_id.clone(),
+            channel_id: group.channel_id.clone(),
+        };
+        self.check_group_home(&group.group_id, &home)?;
         // Every leaf is checked before the old state goes. A device that refused a commit joins
         // only a group that is clean again (§4.2.7).
         let held = match self.check_group_info(host, group, info, resolver) {
@@ -1612,6 +1632,7 @@ impl<S: Storage> E2eeEngine<S> {
         {
             return Err(E2eeError::GroupMismatch);
         }
+        self.check_group_home(&item.group_id, &Home::of(&ext))?;
         let own = staged.own_leaf_index();
         let leaves = staged
             .members()
@@ -1857,6 +1878,7 @@ impl<S: Storage> E2eeEngine<S> {
                 epoch: s.entry.epoch,
                 channel_id: s.entry.channel_id,
                 key: s.entry.key,
+                home: None,
             })
             .collect();
         let vault = self.vault_state()?.map(|v| VaultKeyShare {
@@ -1876,11 +1898,18 @@ impl<S: Storage> E2eeEngine<S> {
         let n = chunks.len();
         let mut out = Vec::new();
         for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut keys = chunk.to_vec();
+            let mut told = HashSet::new();
+            for k in &mut keys {
+                if told.insert(k.group_id.clone()) {
+                    k.home = self.group_home(&k.group_id)?;
+                }
+            }
             let body = AppBody::DeviceSync {
                 part: u32::try_from(i).unwrap_or(u32::MAX),
                 last: i + 1 == n,
                 vault: if i == 0 { vault.clone() } else { None },
-                keys: chunk.to_vec(),
+                keys,
                 request_key: if i == 0 { request_key.clone() } else { None },
             };
             out.push(self.app_message(group, &body, to.to_vec(), None, None)?);
@@ -1950,6 +1979,7 @@ impl<S: Storage> E2eeEngine<S> {
                         key: k.key,
                         source: KeySource::Shared,
                         added_at: self.now_ms(),
+                        home: None,
                     };
                     stored += usize::from(self.store_candidate(entry, &sender)?);
                 }
@@ -1979,6 +2009,7 @@ impl<S: Storage> E2eeEngine<S> {
                     if k.key.as_slice().len() != 32 {
                         continue;
                     }
+                    self.take_home(&k.group_id, k.home.as_ref())?;
                     self.store_own_key(
                         HistoryKeyEntry {
                             group_id: k.group_id,
@@ -1987,6 +2018,7 @@ impl<S: Storage> E2eeEngine<S> {
                             key: k.key,
                             source: KeySource::DeviceSync,
                             added_at: self.now_ms(),
+                            home: None,
                         },
                         Some(sender.clone()),
                     )?;
@@ -2241,19 +2273,35 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Answers `history.request` (§4.6.4 step 4): a `history_share` with the
     /// channel keys this device holds, addressed to the requester only, in
-    /// the current epoch of the event's group. Empty if it holds none.
+    /// the current epoch of the event's group. Empty if it holds none. Keys of a group that
+    /// belongs elsewhere are left out.
     ///
     /// # Errors
     ///
+    /// [`E2eeError::GroupMismatch`] if the group to answer in is not the one `expected`
+    /// describes, [`E2eeError::NotMember`] if the requester (or this device) is not in it;
     /// [`E2eeError::Limit`] when the epoch's budget of targeted messages is
     /// used up (retry in the next epoch), or if this device is not in the
     /// group.
     pub fn answer_history_request(
         &mut self,
         ev: &HistoryRequestEvent,
+        expected: &ChannelGroup,
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
+        let mut group = self.active_group(&ev.group_id)?;
+        self.channel_group(&ev.group_id, &ev.channel_id, expected)?;
+        if !self
+            .group_members(&ev.group_id)?
+            .iter()
+            .any(|m| m.device.as_ref() == Some(&ev.requester))
+        {
+            return Err(E2eeError::NotMember);
+        }
         let mut keys = Vec::new();
         for e in &ev.entries {
+            if !self.keys_belong(&e.group_id, expected)? {
+                continue;
+            }
             for k in self.keys_to_hand_on(&ev.channel_id, &e.group_id, e.epoch)? {
                 keys.push(SharedKey {
                     channel_id: ev.channel_id.clone(),
@@ -2266,7 +2314,6 @@ impl<S: Storage> E2eeEngine<S> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut group = self.active_group(&ev.group_id)?;
         let mut out = Vec::new();
         for chunk in keys.chunks(MAX_KEYS_PER_MESSAGE) {
             let mut fulfills: Vec<FulfillEntry> = chunk
@@ -2301,13 +2348,18 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// # Errors
     ///
-    /// If the device is not in the group or the plaintext is too large.
-    pub fn encrypt(&mut self, draft: EnvelopeDraft) -> Result<Envelope, E2eeError> {
+    /// [`E2eeError::GroupMismatch`] if the group is not the one `expected` describes; or if the
+    /// device is not in the group or the plaintext is too large.
+    pub fn encrypt(
+        &mut self,
+        draft: EnvelopeDraft,
+        expected: &ChannelGroup,
+    ) -> Result<Envelope, E2eeError> {
         let group = self.active_group(&draft.group_id)?;
         let epoch = group.epoch().as_u64();
         // Only the live group says what the key of this epoch is: a stored key may be wrong or
         // come from somebody else. While a join is unconfirmed not even the group is right.
-        let record = self.record(&draft.group_id)?;
+        let record = self.channel_group(&draft.group_id, &draft.channel_id, expected)?;
         if record.unconfirmed_join {
             return Err(E2eeError::KeyMissing);
         }
@@ -2362,6 +2414,7 @@ impl<S: Storage> E2eeEngine<S> {
         let content = SignedContent::sign(payload, &self.identity)?;
         seal_content(&mut env, &content, &ck, self.random::<24>()?)?;
         env.sign_outer(&self.identity)?;
+        self.channel_used(&env.channel_id, &env.group_id)?;
         Ok(env)
     }
 
@@ -2376,20 +2429,24 @@ impl<S: Storage> E2eeEngine<S> {
         group_id: &B64,
         target: &Envelope,
         emoji: &str,
+        expected: &ChannelGroup,
     ) -> Result<Envelope, E2eeError> {
         let emoji = Emoji::parse(emoji);
         let tag = self.reaction_tag(target, &emoji)?;
-        self.encrypt(EnvelopeDraft {
-            channel_id: target.channel_id.clone(),
-            group_id: group_id.clone(),
-            kind: EnvelopeKind::Reaction,
-            target_id: target.id.clone(),
-            body: serde_json::json!({ "emoji": emoji }),
-            attachment_ids: Vec::new(),
-            mention_hints: None,
-            reaction_tag: Some(B64(tag.to_vec())),
-            client_ref: None,
-        })
+        self.encrypt(
+            EnvelopeDraft {
+                channel_id: target.channel_id.clone(),
+                group_id: group_id.clone(),
+                kind: EnvelopeKind::Reaction,
+                target_id: target.id.clone(),
+                body: serde_json::json!({ "emoji": emoji }),
+                attachment_ids: Vec::new(),
+                mention_hints: None,
+                reaction_tag: Some(B64(tag.to_vec())),
+                client_ref: None,
+            },
+            expected,
+        )
     }
 
     /// The reaction tag of `emoji` on `target` (§4.7.4).
@@ -2430,6 +2487,7 @@ impl<S: Storage> E2eeEngine<S> {
                         Ok(d) => {
                             if matches!(d, Decrypted::Ready(_)) {
                                 self.key_proven(env, k, key)?;
+                                self.channel_used(&env.channel_id, &env.group_id)?;
                             }
                             return Ok(d);
                         }
@@ -2761,8 +2819,14 @@ impl<S: Storage> E2eeEngine<S> {
         let mut records = Vec::new();
         let mut keys = Vec::new();
         for chunk in pending.chunks(vault::MAX_KEYS_PER_RECORD) {
-            let entries: Vec<HistoryKeyEntry> =
+            let mut entries: Vec<HistoryKeyEntry> =
                 chunk.iter().map(|(_, s)| s.entry.clone()).collect();
+            let mut told = HashSet::new();
+            for e in &mut entries {
+                if told.insert(e.group_id.clone()) {
+                    e.home = self.group_home(&e.group_id)?;
+                }
+            }
             let id = self.new_ulid()?;
             records.push(vault::seal_record(
                 &vault_id,
@@ -2831,6 +2895,8 @@ impl<S: Storage> E2eeEngine<S> {
                     continue;
                 }
                 e.source = KeySource::Vault;
+                let home = e.home.take();
+                self.take_home(&e.group_id, home.as_ref())?;
                 self.store_own_key(e, None)?;
                 done.keys += 1;
             }

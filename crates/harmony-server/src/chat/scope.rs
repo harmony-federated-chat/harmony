@@ -7,15 +7,14 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{
     access,
     auth::Caller,
     error::{ChatCode, ChatResult},
-    ids::{b64u, lease_id, now_ms},
+    ids::{lease_id, now_ms},
     model::ChannelRow,
-    perms::{self, Overwrite},
+    perms::Overwrite,
     state::ChatState,
 };
 
@@ -34,27 +33,18 @@ pub type Device = (String, String);
 /// The scope id of spec §4.3.2.
 #[must_use]
 pub fn scope_id(community_id: &str, overwrites: &[Overwrite]) -> String {
-    let mut view: Vec<(String, String, &str)> = Vec::new();
-    for o in overwrites {
-        if o.allow_bits() & perms::VIEW_CHANNEL != 0 {
-            view.push((o.kind.clone(), o.id.clone(), "allow"));
-        }
-        if o.deny_bits() & perms::VIEW_CHANNEL != 0 {
-            view.push((o.kind.clone(), o.id.clone(), "deny"));
-        }
-    }
-    view.sort();
-    let view: Vec<Value> = view
-        .into_iter()
-        .map(|(kind, id, effect)| json!({ "type": kind, "id": id, "effect": effect }))
-        .collect();
-    let object = json!({
-        "context": "harmony-chat.v0.scope",
-        "community_id": community_id,
-        "view": view,
-    });
-    let bytes = harmony_core::canonical_json::to_vec(&object).expect("JSON is canonicalizable");
-    b64u(&Sha256::digest(bytes))
+    harmony_e2ee::scope_id(
+        community_id,
+        overwrites.iter().map(|o| {
+            (
+                o.kind.as_str(),
+                o.id.as_str(),
+                o.allow_bits(),
+                o.deny_bits(),
+            )
+        }),
+    )
+    .to_b64u()
 }
 
 /// Recomputes the scope of a text channel and points it at the active group of that scope, or
@@ -715,6 +705,9 @@ pub async fn after_channel_change(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::super::ids::b64u;
     use super::*;
 
     fn deny_view(kind: &str, id: &str) -> Overwrite {

@@ -9,6 +9,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::B64;
+use crate::group_ext::Home;
 use crate::labels::CHANNEL_KEY;
 
 /// A 32-byte secret, zeroized on drop.
@@ -68,6 +69,9 @@ pub struct HistoryKeyEntry {
     pub source: KeySource,
     /// When it was stored (ms).
     pub added_at: u64,
+    /// Where the group lives, with the first key of a group in a vault record (§4.3.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Home>,
 }
 
 impl std::fmt::Debug for HistoryKeyEntry {

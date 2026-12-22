@@ -20,7 +20,8 @@ use harmony_e2ee::wire::{
     KeyEpoch, ReconcileLease, RemoveEntry, WelcomeItem,
 };
 use harmony_e2ee::{
-    AppMessageOutcome, B64, CertResolver, CommitOutcome, Decrypted, E2eeEngine, E2eeError,
+    AppMessageOutcome, B64, CertResolver, ChannelGroup, CommitOutcome, Decrypted, E2eeEngine,
+    E2eeError, scope_id,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -77,6 +78,17 @@ const KEY_PACKAGE_TARGET: usize = 30;
 const KEY_PACKAGE_LOW: usize = 20;
 /// How long a channel without a group is waited for.
 const GROUP_WAIT: Duration = Duration::from_secs(20);
+/// One wait for a channel's group to fit its permissions, which change one after the other, and
+/// how many of them there are before the group counts as wrong. The channel is read again on the
+/// second and then every few seconds.
+const GROUP_NEWS_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const GROUP_NEWS_TRIES: u32 = 100;
+const HISTORY_TRIES: u32 = 25;
+
+/// Whether to read the channel again on the `n`th wait for its group to fit.
+pub(crate) fn refresh_due(n: u32) -> bool {
+    n % 25 == 1
+}
 /// How long `Ready` waits for the groups that can be brought up to date at once; the others are
 /// finished afterwards.
 const READY_BUDGET: Duration = Duration::from_secs(3);
@@ -103,6 +115,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     channels: StdMutex<HashMap<String, Channel>>,
     group_changed: Notify,
     history_asked: StdMutex<HashMap<String, Instant>>,
+    /// When a voice channel was last read again because its group did not fit it.
+    pub(super) voice_misfit: StdMutex<Option<Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
     pending: StdMutex<Vec<Value>>,
     /// Welcomes that waited in vain for a member's certificate, retried when one arrives.
@@ -257,6 +271,7 @@ impl<S: ClientStorage> Inner<S> {
             channels: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
+            voice_misfit: StdMutex::default(),
             pending: StdMutex::default(),
             welcomes: StdMutex::default(),
             waiting: std::sync::atomic::AtomicBool::new(false),
@@ -466,6 +481,63 @@ impl<S: ClientStorage> Inner<S> {
             self.remember(&c);
         }
         Ok(())
+    }
+
+    /// The group a channel has to have by what this client knows about the channel (§4.3.9):
+    /// the scope comes from the overwrites that apply to it (§4.3.2), not from the host's
+    /// `group_id`. `None` for a channel that is not known.
+    pub(crate) fn expected_group(&self, channel_id: &str) -> Option<ChannelGroup> {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let channel = channels.get(channel_id)?;
+        let Some(community) = &channel.community_id else {
+            return Some(ChannelGroup::dm(&self.host, channel_id));
+        };
+        let bits = |b: &str| b.parse().unwrap_or(0);
+        let list = |o: &[super::model::Overwrite]| {
+            scope_id(
+                community,
+                o.iter().map(|o| {
+                    (
+                        o.kind.as_str(),
+                        o.id.as_str(),
+                        bits(&o.allow),
+                        bits(&o.deny),
+                    )
+                }),
+            )
+        };
+        let scope = match &channel.parent_id {
+            Some(parent) if channel.inherit_overwrites => match channels.get(parent) {
+                Some(parent) => list(&parent.overwrites),
+                // A category that is not there hides the channel from @everyone (§2.5.3).
+                None => scope_id(community, [("role", community.as_str(), 0, 1)]),
+            },
+            _ => list(&channel.overwrites),
+        };
+        Some(ChannelGroup::scope(
+            &self.host, channel_id, community, scope,
+        ))
+    }
+
+    /// Reads a channel and what applies to it again: the overwrites or the group known here may
+    /// be out of date.
+    pub(crate) async fn refresh_channel(&self, channel_id: &str) -> ChatResult<()> {
+        let Some(community) = self.cached(channel_id).and_then(|c| c.community_id) else {
+            return self.refresh_channels().await;
+        };
+        let path = api_path!("/communities/{}", community);
+        let view: CommunityView = self.api.typed(Method::GET, &path, &[], None).await?;
+        self.remember_view(&view);
+        Ok(())
+    }
+
+    /// Waits a moment for news about channels and groups.
+    pub(crate) async fn group_news(&self) {
+        let changed = self.group_changed.notified();
+        let _ = crate::rt::timeout(GROUP_NEWS_WAIT, changed).await;
     }
 
     /// The channel's current MLS group; waits while the group is being created (§4.3.4).
@@ -2108,11 +2180,44 @@ impl<S: ClientStorage> Inner<S> {
         Ok((r?, saved))
     }
 
-    async fn on_history_request(&self, data: &Value) -> ChatResult<()> {
+    async fn on_history_request(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let ev: HistoryRequestEvent = parse(data, "history.request")?;
+        if self.answer_history(&ev).await? {
+            return Ok(());
+        }
+        // The channel is changing groups, or the requester is just being added: later, beside
+        // the events that bring the news.
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            for n in 0..HISTORY_TRIES {
+                if refresh_due(n) {
+                    let _ = this.refresh_channel(&ev.channel_id).await;
+                    let _ = this.catch_up(&ev.group_id).await;
+                }
+                this.group_news().await;
+                match this.answer_history(&ev).await {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(err) => {
+                        tracing::debug!(%err, "answering a history request failed");
+                        return;
+                    }
+                }
+            }
+            tracing::warn!(host = %this.host, channel = %ev.channel_id, "a history request for a group or member that is not the channel's");
+        });
+        Ok(())
+    }
+
+    /// Whether the request is settled; not if the group does not fit the channel or the
+    /// requester is not in it (yet).
+    async fn answer_history(&self, ev: &HistoryRequestEvent) -> ChatResult<bool> {
+        let Some(expected) = self.expected_group(&ev.channel_id) else {
+            return Ok(false);
+        };
         let answers = {
             let mut engine = self.engine.lock().await;
-            let r = engine.answer_history_request(&ev);
+            let r = engine.answer_history_request(ev, &expected);
             Self::save(&engine);
             r
         };
@@ -2121,11 +2226,12 @@ impl<S: ClientStorage> Inner<S> {
                 for m in &messages {
                     self.post_app(m).await?;
                 }
-                Ok(())
+                Ok(true)
             }
+            Err(E2eeError::GroupMismatch | E2eeError::NotMember) => Ok(false),
             Err(err) => {
                 tracing::debug!(%err, "cannot answer the history request");
-                Ok(())
+                Ok(true)
             }
         }
     }

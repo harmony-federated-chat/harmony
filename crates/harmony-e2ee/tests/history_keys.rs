@@ -107,7 +107,12 @@ impl Setup {
         let kept = self.records(from);
         self.old_record(from, Some(GENERAL), key, "derived");
         let ev = self.request(to);
-        let msgs = self.w.engine(from).answer_history_request(&ev).unwrap();
+        let expected = self.w.expected(GENERAL, &self.gid);
+        let msgs = self
+            .w
+            .engine(from)
+            .answer_history_request(&ev, &expected)
+            .unwrap();
         assert_eq!(msgs.len(), 1);
         for (k, _) in self.records(from) {
             self.w.engine(from).storage().delete(&k).unwrap();
@@ -156,7 +161,8 @@ impl Setup {
     fn message_with_key(&mut self, d: &DeviceRef, key: &[u8; 32], nonce: u8) -> Envelope {
         let gid = self.gid.clone();
         let draft = EnvelopeDraft::message(GENERAL, &gid, serde_json::json!({ "text": "x" }));
-        let mut env = self.w.engine(d).encrypt(draft).unwrap();
+        let expected = self.w.expected(GENERAL, &gid);
+        let mut env = self.w.engine(d).encrypt(draft, &expected).unwrap();
         let Decrypted::Ready(real) = self.decrypt(d, &env) else {
             panic!("own message")
         };
@@ -254,21 +260,26 @@ fn an_unproven_or_doubted_key_is_not_handed_on() {
         e.vault_import_records(&batch.records).unwrap();
         e.storage().scan(&s.slot()).unwrap().len()
     };
+    let expected = s.w.expected(GENERAL, &s.gid);
+    let answers = |s: &mut Setup, ev: &HistoryRequestEvent| {
+        let r = s.w.engine(&b).answer_history_request(ev, &expected);
+        r.unwrap().len()
+    };
     assert_eq!(uploaded(&mut s), 1);
     // Doubt: a message fails.
     assert!(!s.reads(&b, &forged));
     let ev = s.request(&a);
-    assert_eq!(s.w.engine(&b).answer_history_request(&ev).unwrap().len(), 0);
+    assert_eq!(answers(&mut s, &ev), 0);
     assert_eq!(uploaded(&mut s), 0);
     // The false key opens the forged message, whose signatures are wrong.
     assert!(s.asks(&b));
     s.share(&m, &b, &false_key);
     assert!(matches!(s.decrypt(&b, &forged), Decrypted::Rejected(_)));
-    assert_eq!(s.w.engine(&b).answer_history_request(&ev).unwrap().len(), 0);
+    assert_eq!(answers(&mut s, &ev), 0);
     assert_eq!(uploaded(&mut s), 0);
     // A real message ends the doubt about the good one.
     assert!(s.reads(&b, &real));
-    assert_eq!(s.w.engine(&b).answer_history_request(&ev).unwrap().len(), 1);
+    assert_eq!(answers(&mut s, &ev), 1);
     assert_eq!(uploaded(&mut s), 1);
 }
 

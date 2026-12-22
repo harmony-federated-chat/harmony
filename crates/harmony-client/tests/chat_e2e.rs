@@ -1382,6 +1382,182 @@ async fn a_device_the_host_slips_in_reads_nothing() {
     assert!(reads_nothing(&minted, &general).await, "no message keys");
 }
 
+/// A DM of alice and bob, who share a community with mallory; the DM's and the community's group.
+async fn dm_beside_a_community(w: &mut World) -> (Dev, Dev, Dev, String, String, String) {
+    let (alice_fid, bob_fid, mallory_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut mallory = w.device(&mallory_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &mallory).await;
+    alice.c().send_text(&general, "all here").await.unwrap();
+    bob.expect_text(&general, "all here").await;
+    mallory.expect_text(&general, "all here").await;
+    let dm = alice.c().create_dm(&[&bob_fid], None).await.unwrap().id;
+    let request = bob.expect(|e| match e {
+        Event::DmRequest(r) => Some(r.id.clone()),
+        _ => None,
+    });
+    let request = request.await;
+    bob.c().accept_dm_request(&request).await.unwrap();
+    alice.c().send_text(&dm, "between us").await.unwrap();
+    bob.expect_text(&dm, "between us").await;
+    let (own, theirs) = (
+        channel_group_of(w, &dm).await,
+        channel_group_of(w, &general).await,
+    );
+    (alice, bob, mallory, dm, own, theirs)
+}
+
+async fn channel_group_of(w: &World, channel: &str) -> String {
+    sqlx::query_scalar("SELECT group_id FROM chat_channels WHERE id = $1")
+        .bind(channel)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn set_group_of(w: &World, channel: &str, group: &str) {
+    sqlx::query("UPDATE chat_channels SET group_id = $2 WHERE id = $1")
+        .bind(channel)
+        .bind(group)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn messages_in(w: &World, channel: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM chat_messages WHERE channel_id = $1")
+        .bind(channel)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// E3 of the review: the host names the community's group as the group of a DM. Nothing is
+/// encrypted to it; when the right group is named again, the message goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_the_host_redirects_to_a_community_is_not_encrypted_to_it() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, _mallory, dm, own, theirs) = dm_beside_a_community(&mut w).await;
+    set_group_of(&w, &dm, &theirs).await;
+    alice.stop();
+    alice.boot(&w).await;
+    let send = alice.c().send_text(&dm, "secret");
+    let host = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(messages_in(&w, &dm).await, 1, "sent to the community");
+        set_group_of(&w, &dm, &own).await;
+    };
+    let (sent, ()) = tokio::join!(send, host);
+    sent.unwrap();
+    bob.expect_text(&dm, "secret").await;
+}
+
+/// E4 of the review: the host adds its account to a DM's readers and asks alice's client for
+/// the keys, in the community's group. She answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dms_history_is_not_shared_with_the_community() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (_alice, _bob, mut mallory, dm, _, theirs) = dm_beside_a_community(&mut w).await;
+    set_group_of(&w, &dm, &theirs).await;
+    sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
+        .bind(&dm)
+        .bind(&mallory.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    mallory.stop();
+    mallory.boot(&w).await;
+    for _ in 0..8 {
+        assert!(reads_nothing(&mallory, &dm).await, "the DM's keys went out");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Permission changes on a category and a channel, and a member kicked and invited back: the
+/// channel changes groups each time, and messages go through at once, old ones stay readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_follow_a_channel_through_its_groups() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let new = |kind: &str, parent: Option<String>| NewChannel {
+        kind: kind.into(),
+        name: "plans".into(),
+        topic: None,
+        parent_id: parent,
+    };
+    let category = new("category", None);
+    let category = alice.c().create_channel(&community_id, &category);
+    let category = category.await.unwrap().id;
+    let room = new("text", Some(category.clone()));
+    let room = alice
+        .c()
+        .create_channel(&community_id, &room)
+        .await
+        .unwrap()
+        .id;
+    let private = serde_json::json!([
+        { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
+        { "type": "member", "id": bob_fid, "allow": "1", "deny": "0" },
+    ]);
+    let mut sent = Vec::new();
+    let mut groups = HashSet::new();
+    for (n, (id, patch)) in [
+        (&category, serde_json::json!({ "overwrites": [] })),
+        (&category, serde_json::json!({ "overwrites": private })),
+        (&category, serde_json::json!({ "overwrites": [] })),
+        (
+            &room,
+            serde_json::json!({ "inherit_overwrites": false, "overwrites": private }),
+        ),
+        (&room, serde_json::json!({ "inherit_overwrites": true })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        alice.c().update_channel(id, &patch).await.unwrap();
+        for (from, to) in [(&alice, 0), (&bob, 1)] {
+            let text = format!("{n} from {to}");
+            let send = from.c().send_text(&room, &text);
+            let sent_in = tokio::time::timeout(Duration::from_secs(8), send).await;
+            sent_in.expect("the message waits too long").unwrap();
+            sent.push(text);
+        }
+        groups.insert(channel_group_of(&w, &room).await);
+        let last = sent.last().unwrap().clone();
+        alice.expect_text(&room, &last).await;
+        bob.expect_text(&room, &last).await;
+        // The host's limit of messages in a row.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(groups.len() > 1, "the channel changed groups");
+    alice
+        .c()
+        .kick_member(&community_id, &bob_fid)
+        .await
+        .unwrap();
+    join(&alice, &community_id, &bob).await;
+    bob.c().send_text(&room, "back").await.unwrap();
+    alice.expect_text(&room, "back").await;
+    sent.push("back".into());
+    let mut read = bob.texts(&room).await;
+    read.sort();
+    sent.sort();
+    assert_eq!(read, sent);
+}
+
 /// Both devices show the comparison code for `new` (§4.2.7); the test is the user who checks
 /// that they match.
 async fn compare_codes(approver: &ChatClient<FileStore>, new: &mut Dev) -> String {

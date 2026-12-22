@@ -51,6 +51,7 @@ pub use engine::{
     RequestKeyUpdate, VaultBatch, VaultImport, Verification,
 };
 pub use error::E2eeError;
+pub use group_ext::{ChannelGroup, scope_id};
 /// The openmls version this crate is built on.
 pub use openmls;
 pub use resolver::{CertResolver, Clock, Lookup, SessionCerts};
@@ -88,6 +89,8 @@ pub mod labels {
     pub const CTX_CREDENTIAL: &str = "harmony-chat.v0.credential";
     /// `context` of the group extension (§4.2.3).
     pub const CTX_GROUP: &str = "harmony-chat.v0.group";
+    /// Scope id (§4.3.2).
+    pub const CTX_SCOPE: &str = "harmony-chat.v0.scope";
     /// `context` of the envelope AAD (§4.7.1).
     pub const CTX_AAD: &str = "harmony-chat.v0.aad";
     /// `context` of MLS application messages (§4.6.5).

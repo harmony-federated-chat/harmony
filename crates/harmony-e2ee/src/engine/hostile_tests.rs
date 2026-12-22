@@ -10,11 +10,12 @@
 mod common;
 
 use super::*;
-use crate::ApprovalStatus;
+use crate::{ApprovalStatus, ChannelGroup};
 use common::{Ev, World, dref, host_of};
 
 const COMMUNITY: &str = "01JE7R2V0000000000000000AA";
 const GENERAL: &str = "01JE7R5C0000000000000000GN";
+const DM: &str = "01JE7R5C0000000000000000DM";
 const ALICE: &str = "alice@a.example";
 const BOB: &str = "bob@b.example";
 const MALLORY: &str = "mallory@evil.example";
@@ -64,13 +65,27 @@ fn process(w: &mut World, d: &DeviceRef, c: &CommitEvent) -> Result<CommitOutcom
 }
 
 fn say(w: &mut World, d: &DeviceRef, gid: &B64) -> Result<Envelope, E2eeError> {
-    w.engine(d).encrypt(EnvelopeDraft::message(
-        GENERAL,
-        gid,
-        serde_json::json!({ "text": "hi", "format": "markdown", "reply_to": null,
-            "attachments": [], "embeds": [], "silent": false,
-            "mentions": { "users": [], "roles": [], "everyone": false } }),
-    ))
+    let expected = w.expected(GENERAL, gid);
+    say_in(w, d, gid, GENERAL, &expected)
+}
+
+fn say_in(
+    w: &mut World,
+    d: &DeviceRef,
+    gid: &B64,
+    channel: &str,
+    expected: &ChannelGroup,
+) -> Result<Envelope, E2eeError> {
+    w.engine(d).encrypt(
+        EnvelopeDraft::message(
+            channel,
+            gid,
+            serde_json::json!({ "text": "hi", "format": "markdown", "reply_to": null,
+                "attachments": [], "embeds": [], "silent": false,
+                "mentions": { "users": [], "roles": [], "everyone": false } }),
+        ),
+        expected,
+    )
 }
 
 fn approve(w: &mut World, by: &DeviceRef, d: &DeviceRef) {
@@ -356,4 +371,184 @@ fn an_empty_approvals_answer_after_a_root_is_a_rollback() {
     let other = w.create_group(&x, GroupKind::Scope, Some(COMMUNITY), None);
     w.external_join(&b, &other, CommitKind::ExternalJoin);
     assert_eq!(w.engine(&b).held_by(&other), Some(x));
+}
+
+fn is_mismatch<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
+    matches!(r, Err(E2eeError::GroupMismatch))
+}
+
+/// Alice's DM with bob, beside their community with mallory in it.
+fn dm_and_community(w: &mut World) -> (DeviceRef, DeviceRef, B64, B64) {
+    let (a, b, community) = community(w);
+    let m = w.add_device(MALLORY, "m1");
+    w.reconcile(&community, &a, std::slice::from_ref(&m), &[], false);
+    let dm = w.create_group(&a, GroupKind::Dm, None, Some(DM));
+    w.bind_channel(DM, &dm);
+    w.reconcile(&dm, &a, std::slice::from_ref(&b), &[], false);
+    w.pump();
+    (a, b, dm, community)
+}
+
+fn wants(w: &World, group: &B64, channel: &str, keys: &B64, by: &DeviceRef) -> HistoryRequestEvent {
+    HistoryRequestEvent {
+        request_id: "r".into(),
+        requester: by.clone(),
+        channel_id: channel.into(),
+        group_id: group.clone(),
+        entries: (0..=w.host.group(keys).group.epoch)
+            .map(|epoch| crate::wire::EpochRef {
+                group_id: keys.clone(),
+                epoch,
+            })
+            .collect(),
+    }
+}
+
+/// E3: the host names another group for a channel.
+#[test]
+fn nothing_is_encrypted_for_a_channel_in_a_group_that_is_not_its() {
+    let mut w = World::new();
+    let (a, _, dm, community) = dm_and_community(&mut w);
+    let as_dm = w.expected(DM, &dm);
+    // The DM redirected to the community, for messages, reactions and calls.
+    let r = say_in(&mut w, &a, &community, DM, &as_dm);
+    assert!(is_mismatch(&r), "{r:?}");
+    let target = say_in(&mut w, &a, &dm, DM, &as_dm).unwrap();
+    let r = w.engine(&a).react(&community, &target, "x", &as_dm);
+    assert!(is_mismatch(&r), "{r:?}");
+    let r = w.engine(&a).media_secret(&community, &as_dm);
+    assert!(is_mismatch(&r), "{r:?}");
+    // The target of a reaction is of the channel it is made in.
+    let general = w.expected(GENERAL, &community);
+    let r = w.engine(&a).react(&community, &target, "x", &general);
+    assert!(is_mismatch(&r), "{r:?}");
+    // Another scope, community or host.
+    let scope = general.scope.clone().unwrap();
+    for wrong in [
+        ChannelGroup::scope(&general.host, GENERAL, &scope.0, B64(vec![1; 32])),
+        ChannelGroup::scope(&general.host, GENERAL, "01OTHER", scope.1.clone()),
+        ChannelGroup::scope("evil.example", GENERAL, &scope.0, scope.1.clone()),
+        ChannelGroup::dm(&general.host, GENERAL),
+    ] {
+        let r = say_in(&mut w, &a, &community, GENERAL, &wrong);
+        assert!(is_mismatch(&r), "{wrong:?}: {r:?}");
+    }
+    say(&mut w, &a, &community).unwrap();
+}
+
+/// E3: the host shows the DM as a channel of the community, now or after a restart.
+#[test]
+fn a_dm_does_not_become_a_channel() {
+    let mut w = World::new();
+    let (a, _, dm, community) = dm_and_community(&mut w);
+    let as_dm = w.expected(DM, &dm);
+    say_in(&mut w, &a, &dm, DM, &as_dm).unwrap();
+    let as_channel = w.expected(DM, &community);
+    let r = say_in(&mut w, &a, &community, DM, &as_channel);
+    assert!(is_mismatch(&r), "{r:?}");
+    let store = crate::MemoryStore::import(&w.engine(&a).storage().export().unwrap()).unwrap();
+    let clock = w.clock.clone();
+    w.dev(&a).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
+    let r = say_in(&mut w, &a, &community, DM, &as_channel);
+    assert!(is_mismatch(&r), "{r:?}");
+}
+
+/// E4: the host asks for the DM's keys for a member of the community.
+#[test]
+fn a_dms_keys_are_not_answered_in_another_group() {
+    let mut w = World::new();
+    let (a, b, dm, community) = dm_and_community(&mut w);
+    let m = dref(MALLORY, "m1");
+    let as_dm = w.expected(DM, &dm);
+    let ev = wants(&w, &community, DM, &dm, &m);
+    let r = w.engine(&a).answer_history_request(&ev, &as_dm);
+    assert!(is_mismatch(&r), "{r:?}");
+    // The DM shown as a channel of the community: neither while the group is there nor when it
+    // is forgotten. Alice never wrote in it.
+    let as_channel = w.expected(DM, &community);
+    let r = w.engine(&a).answer_history_request(&ev, &as_channel);
+    assert_eq!(r.unwrap(), Vec::new());
+    w.engine(&a).forget_group(&dm).unwrap();
+    let r = w.engine(&a).answer_history_request(&ev, &as_channel);
+    assert_eq!(r.unwrap(), Vec::new());
+    // Nor for somebody who is not in the DM.
+    let ev = wants(&w, &dm, DM, &dm, &m);
+    let r = w.engine(&b).answer_history_request(&ev, &as_dm);
+    assert!(matches!(r, Err(E2eeError::NotMember)), "{r:?}");
+}
+
+/// E4: another host has a channel with the same id, or a group with the same id.
+#[test]
+fn keys_stay_with_their_host() {
+    let mut w = World::new();
+    let (a, _, gid) = community(&mut w);
+    w.send(&a, GENERAL, "secret");
+    let lease = GroupNeeded {
+        lease_id: "l".into(),
+        kind: GroupKind::Scope,
+        community_id: Some(COMMUNITY.into()),
+        scope_id: Some(B64(vec![0xAB; 32])),
+        channel_id: None,
+        expires_at: u64::MAX,
+    };
+    let evil = w.engine(&a).create_group("evil.example", &lease).unwrap();
+    let there = ChannelGroup::scope("evil.example", GENERAL, COMMUNITY, B64(vec![0xAB; 32]));
+    let ev = wants(&w, &evil.group_id, GENERAL, &gid, &a);
+    let r = w.engine(&a).answer_history_request(&ev, &there);
+    assert!(!matches!(&r, Ok(m) if !m.is_empty()), "{r:?}");
+    // The host says the group of the other host is its own.
+    w.engine(&a).forget_group(&gid).unwrap();
+    let refused = join(&mut w, &a, &gid, "evil.example", CommitKind::ExternalJoin);
+    assert!(is_mismatch(&refused), "{refused:?}");
+}
+
+/// E4, honest: after a permission change the channel has another group. The keys of the old one
+/// are still shared, by a device that forgot it and by one that has them from the vault only.
+#[test]
+fn keys_of_a_channels_older_groups_are_still_shared() {
+    let mut w = World::new();
+    let (a, b, old) = community(&mut w);
+    let first = w.send(&a, GENERAL, "before");
+    w.engine(&a).vault_create().unwrap();
+    let new = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &new);
+    let c = w.add_device("carol@c.example", "c1");
+    w.reconcile(&new, &a, &[b.clone(), c.clone()], &[], false);
+    w.pump();
+    let expected = w.expected(GENERAL, &new);
+    let mut ev = wants(&w, &new, GENERAL, &old, &c);
+    ev.entries.retain(|e| e.epoch == first.epoch);
+    w.engine(&a).forget_group(&old).unwrap();
+    let r = w.engine(&a).answer_history_request(&ev, &expected);
+    assert_eq!(r.unwrap().len(), 1);
+
+    // Bob's keys as an older version put them into the vault: without the group's home.
+    w.engine(&b).forget_group(&old).unwrap();
+    let homes = w.engine(&b).storage().scan("home/").unwrap();
+    for (k, _) in homes {
+        w.engine(&b).storage().delete(&k).unwrap();
+    }
+    // Unknown whose they are, until the channel was used here.
+    let r = w.engine(&b).answer_history_request(&ev, &expected);
+    assert_eq!(r.unwrap(), Vec::new());
+    let env = w.send(&a, GENERAL, "after");
+    let resolver = w.resolver.clone();
+    assert!(matches!(
+        w.engine(&b).decrypt(&env, &resolver),
+        Decrypted::Ready(_)
+    ));
+    let r = w.engine(&b).answer_history_request(&ev, &expected);
+    assert_eq!(r.unwrap().len(), 1);
+
+    // A new vault carries the home along.
+    let batch = w.engine(&a).vault_records_to_upload().unwrap();
+    let (key, record) = (w.engine(&a).vault_key32().unwrap(), &batch.records[0]);
+    let keys = crate::vault::open_record(&key.0, &key.1, record).unwrap();
+    let home = keys
+        .iter()
+        .find(|k| k.group_id == old)
+        .unwrap()
+        .home
+        .clone();
+    assert_eq!(home.unwrap().community_id.as_deref(), Some(COMMUNITY));
 }

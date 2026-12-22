@@ -352,7 +352,17 @@ async fn update(
     tx.commit().await?;
     scope::refresh_community(&state, &community_id).await?;
     scope::reconcile_community(&state, &community_id).await?;
-    let updated: BTreeSet<String> = std::iter::once(cid.clone()).collect();
+    let mut updated: BTreeSet<String> = std::iter::once(cid.clone()).collect();
+    if channel.kind == "category" && !same_overwrites(&old.overwrites.0, &channel.overwrites.0) {
+        // Its channels got other groups with it (spec §4.3.6).
+        let children: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM chat_channels WHERE parent_id = $1 AND inherit_overwrites",
+        )
+        .bind(&cid)
+        .fetch_all(state.pool())
+        .await?;
+        updated.extend(children);
+    }
     util::emit_visibility_diff(&state, &community_id, &before, &updated).await?;
     let channel = access::channel(state.pool(), &cid)
         .await?
