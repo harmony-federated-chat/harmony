@@ -199,9 +199,34 @@ fn new_device_recovers_history_from_vault_with_prf() {
         .vault_prf_wrapper(b"passkey-1", "a.example", &prf)
         .unwrap();
     info.wrappers.push(wrapper);
-    let records = w.engine(&a1).vault_records_to_upload().unwrap();
+    let batch = w.engine(&a1).vault_records_to_upload().unwrap();
+    let records = batch.records.clone();
     assert_ne!(records.len(), 0);
-    assert_eq!(w.engine(&a1).vault_records_to_upload().unwrap().len(), 0);
+    // Nothing is marked before the server answered: a failed upload is made again.
+    assert_eq!(
+        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        records.len()
+    );
+    w.engine(&a1).vault_mark_uploaded(&batch).unwrap();
+    assert_eq!(
+        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        0
+    );
+    // Keys marked by an old version before the answer are uploaded once more.
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&w.engine(&a1).storage().get("vault").unwrap().unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("resent");
+    w.engine(&a1)
+        .storage()
+        .put("vault", &serde_json::to_vec(&v).unwrap())
+        .unwrap();
+    let again = w.engine(&a1).vault_records_to_upload().unwrap();
+    assert_ne!(again.records.len(), 0);
+    w.engine(&a1).vault_mark_uploaded(&again).unwrap();
+    assert_eq!(
+        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        0
+    );
     // New device of alice: external join, then unlock with the passkey.
     let a3 = w.add_device("alice@a.example", "a3");
     w.external_join(&a3, &gid, CommitKind::ExternalJoin);

@@ -37,6 +37,27 @@ use crate::gateway::{GatewayClient, GatewayEvent};
 pub trait ClientStorage: harmony_e2ee::Storage + Persist + Send + Sync + 'static {}
 impl<T: harmony_e2ee::Storage + Persist + Send + Sync + 'static> ClientStorage for T {}
 
+/// The shortest time between two uploads of keys to the vault (spec §4.9.1: five minutes).
+static VAULT_INTERVAL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(300_000);
+
+/// Changes the time between vault uploads; for tests only.
+#[doc(hidden)]
+pub fn set_vault_upload_interval(interval: Duration) {
+    VAULT_INTERVAL_MS.store(
+        u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Where the upload of keys to the vault stands.
+#[derive(Default)]
+struct VaultSchedule {
+    /// A task is uploading, or waiting out the interval after an upload.
+    running: bool,
+    /// Keys arrived while the task ran: upload again once the interval is over.
+    dirty: bool,
+}
+
 /// How many unused key packages a device keeps on the server.
 const KEY_PACKAGE_TARGET: usize = 30;
 /// Below this the device tops up.
@@ -71,6 +92,7 @@ pub(crate) struct Inner<S: ClientStorage> {
     continuity: StdMutex<harmony_core::continuity::ContinuityState>,
     /// harmony-voice: the host's voice state and this device's connection.
     pub(crate) voice: super::voice::VoiceHost,
+    vault_upload: StdMutex<VaultSchedule>,
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -145,6 +167,7 @@ impl<S: ClientStorage> Inner<S> {
             pairing: StdMutex::default(),
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
             voice: super::voice::VoiceHost::default(),
+            vault_upload: StdMutex::default(),
         }
     }
 
@@ -155,6 +178,12 @@ impl<S: ClientStorage> Inner<S> {
     /// New keys arrived: tell the application and retry the messages announced as pending.
     pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
+        // The vault belongs to the home server; the engine and its keys are shared by all hosts.
+        if let Some(registry) = self.registry.upgrade()
+            && let Some(home) = registry.all().into_iter().find(|h| h.home)
+        {
+            home.vault_upload_soon().await;
+        }
         self.voice_push_keys().await;
         let resets = self.engine.lock().await.take_approval_resets();
         for fid in resets.unwrap_or_default() {
@@ -554,6 +583,99 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Uploads the keys the vault lacks, as records, and marks them as uploaded only after the
+    /// server answered with success. Returns the number of records; without a vault key
+    /// nothing is uploaded.
+    pub(crate) async fn upload_vault_records(&self) -> ChatResult<usize> {
+        let batch = {
+            let engine = self.engine.lock().await;
+            if engine
+                .vault_id()
+                .map_err(|e| ChatError::protocol(e.to_string()))?
+                .is_none()
+            {
+                return Ok(0);
+            }
+            engine
+                .vault_records_to_upload()
+                .map_err(|e| ChatError::protocol(e.to_string()))?
+        };
+        for chunk in batch.records.chunks(50) {
+            self.api
+                .post("/vault/records", &json!({ "records": chunk }))
+                .await?;
+        }
+        let mut engine = self.engine.lock().await;
+        engine
+            .vault_mark_uploaded(&batch)
+            .map_err(|e| ChatError::protocol(e.to_string()))?;
+        Self::save(&engine);
+        Ok(batch.records.len())
+    }
+
+    /// Starts uploading new keys to the vault (spec §4.9.1: at most every five minutes), when
+    /// there is a vault and this device holds its key. Keys that arrive while the interval runs
+    /// are uploaded when it is over; a failed upload is repeated with growing pauses.
+    pub(crate) async fn vault_upload_soon(self: &Arc<Self>) {
+        if !self.home
+            || self
+                .engine
+                .lock()
+                .await
+                .vault_id()
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            return;
+        }
+        {
+            let mut st = self
+                .vault_upload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.running {
+                st.dirty = true;
+                return;
+            }
+            st.running = true;
+            st.dirty = false;
+        }
+        crate::rt::spawn(Arc::clone(self).vault_upload_loop());
+    }
+
+    async fn vault_upload_loop(self: Arc<Self>) {
+        let mut failures: u32 = 0;
+        loop {
+            let interval =
+                VAULT_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed);
+            let wait = match self.upload_vault_records().await {
+                Ok(_) => {
+                    failures = 0;
+                    interval
+                }
+                Err(err) => {
+                    failures = failures.saturating_add(1);
+                    tracing::warn!(%err, failures, "uploading keys to the vault failed; trying again");
+                    interval
+                        .min(30_000)
+                        .saturating_mul(1 << failures.min(7))
+                        .min(3_600_000)
+                }
+            };
+            crate::rt::sleep(Duration::from_millis(wait)).await;
+            let mut st = self
+                .vault_upload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if failures == 0 && !st.dirty {
+                st.running = false;
+                return;
+            }
+            st.dirty = false;
+        }
+    }
+
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let mut ready: Ready = parse(data, "ready")?;
         ready.is_home = self.home;
@@ -570,6 +692,7 @@ impl<S: ClientStorage> Inner<S> {
             .filter(|g| g["member"].as_bool() == Some(true))
             .filter_map(|g| b64_of(&g["group"]["group_id"]).ok())
             .collect();
+        self.vault_upload_soon().await;
         // A join that was posted but never answered (a crash, a lost answer) has no key and
         // an unknown fate: drop it and rejoin, which also replaces a leaf that was accepted.
         let unanswered = self

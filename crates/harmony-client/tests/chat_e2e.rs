@@ -951,6 +951,34 @@ async fn a_restarted_client_still_decrypts() {
     carol.c().close();
 }
 
+/// E11: new keys reach the vault without the user doing anything (spec §4.9.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn new_keys_are_uploaded_to_the_vault_by_the_client() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    one.c().vault_create_recovery_code().await.unwrap();
+    one.c().vault_upload().await.unwrap();
+    let before = one.c().vault_status().await.unwrap().record_count;
+    // A second device of the actor changes the epoch of the personal group: a new key.
+    let mut two = w.device(&fid).await;
+    let mut seen = before;
+    for _ in 0..60 {
+        seen = one.c().vault_status().await.unwrap().record_count;
+        if seen > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
+    assert!(seen > before, "the new key was uploaded without a call ({seen})");
+    one.stop();
+    two.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recovery_code_restores_the_key_backup_on_a_new_device() {
     let Some(mut w) = World::new().await else {

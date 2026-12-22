@@ -350,10 +350,24 @@ pub struct RequestKeyUpdate {
     pub messages: Vec<AppMessageRequest>,
 }
 
+/// Records to upload to the vault, and the keys in them (see
+/// [`E2eeEngine::vault_records_to_upload`]).
+#[derive(Debug, Clone)]
+pub struct VaultBatch {
+    /// The records for `POST /vault/records`.
+    pub records: Vec<vault::Record>,
+    keys: Vec<(String, B64)>,
+    full: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct VaultState {
     vault_id: String,
     key: B64,
+    /// Keys marked as uploaded by versions that marked them before the server answered were
+    /// uploaded once more. A vault made by this version needs no repair.
+    #[serde(default)]
+    resent: bool,
 }
 
 fn group_key(gid: &B64) -> String {
@@ -1721,7 +1735,8 @@ impl<S: Storage> E2eeEngine<S> {
                         self.save_vault(&VaultState {
                             vault_id: v.vault_id,
                             key: v.key,
-                        })?;
+                resent: false,
+})?;
                         true
                     }
                     _ => false,
@@ -2509,7 +2524,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: vault_id.clone(),
             key: B64(key.to_vec()),
-        })?;
+                resent: true,
+})?;
         Ok(VaultInfo {
             vault_id,
             wrappers: Vec::new(),
@@ -2569,7 +2585,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: info.vault_id.clone(),
             key: B64(vk.to_vec()),
-        })
+                resent: false,
+})
     }
 
     /// A recovery-code wrapper (§4.9.2; deferred in v0.1, §9.2). Returns the
@@ -2616,26 +2633,39 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: info.vault_id.clone(),
             key: B64(vk.to_vec()),
-        })
+                resent: false,
+})
     }
 
     /// Records with every key not yet in the vault, for
-    /// `POST /vault/records` (§4.9.1). The keys are marked as uploaded; the
-    /// network layer calls this at most every 5 minutes.
+    /// `POST /vault/records` (§4.9.1); the network layer calls this at most
+    /// every 5 minutes. The keys are not marked: when the server has answered
+    /// with success, hand the batch to [`Self::vault_mark_uploaded`], so a
+    /// failed upload is made again. Once per vault, keys that older versions
+    /// marked before the server answered are included again.
     ///
     /// # Errors
     ///
     /// [`E2eeError::VaultUnavailable`] without a vault key.
-    pub fn vault_records_to_upload(&mut self) -> Result<Vec<Record>, E2eeError> {
+    pub fn vault_records_to_upload(&self) -> Result<VaultBatch, E2eeError> {
         let (vault_id, vk) = self.vault_key32()?;
+        let full = !self.vault_state()?.is_some_and(|v| v.resent);
         let pending: Vec<(String, StoredKey)> = self
             .storage
             .scan("hk/")?
             .into_iter()
             .filter_map(|(k, v)| serde_json::from_slice::<StoredKey>(&v).ok().map(|s| (k, s)))
-            .filter(|(_, s)| !s.in_vault && s.confirmed)
+            .filter(|(_, s)| {
+                s.confirmed
+                    && if full {
+                        s.entry.source != KeySource::Vault
+                    } else {
+                        !s.in_vault
+                    }
+            })
             .collect();
         let mut records = Vec::new();
+        let mut keys = Vec::new();
         for chunk in pending.chunks(vault::MAX_KEYS_PER_RECORD) {
             let entries: Vec<HistoryKeyEntry> =
                 chunk.iter().map(|(_, s)| s.entry.clone()).collect();
@@ -2647,13 +2677,38 @@ impl<S: Storage> E2eeEngine<S> {
                 self.random::<24>()?,
                 &entries,
             )?);
-            for (k, s) in chunk {
-                let mut s = s.clone();
-                s.in_vault = true;
-                self.storage.put(k, &serde_json::to_vec(&s)?)?;
+            keys.extend(chunk.iter().map(|(k, s)| (k.clone(), s.entry.key.clone())));
+        }
+        Ok(VaultBatch {
+            records,
+            keys,
+            full,
+        })
+    }
+
+    /// The server accepted the records of `batch`: mark its keys as in the vault. A key that
+    /// was replaced meanwhile stays unmarked.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn vault_mark_uploaded(&mut self, batch: &VaultBatch) -> Result<(), E2eeError> {
+        for (k, key) in &batch.keys {
+            if let Some(raw) = self.storage.get(k)? {
+                let mut s: StoredKey = serde_json::from_slice(&raw)?;
+                if s.entry.key == *key && !s.in_vault {
+                    s.in_vault = true;
+                    self.storage.put(k, &serde_json::to_vec(&s)?)?;
+                }
             }
         }
-        Ok(records)
+        if batch.full
+            && let Some(mut v) = self.vault_state()?
+        {
+            v.resent = true;
+            self.save_vault(&v)?;
+        }
+        Ok(())
     }
 
     /// Imports vault records (`GET /vault/records`). Returns the number of

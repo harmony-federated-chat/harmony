@@ -54,7 +54,7 @@ pub use error::{ChatError, ChatErrorCode, ChatResult};
 pub use events::{Event, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
 pub use http::BASE_PATH;
-pub use inner::ClientStorage;
+pub use inner::{ClientStorage, set_vault_upload_interval};
 pub use integrations::{
     BotCommand, BotCommands, CommandOption, CommandUse, CreatedWebhook, OptionKind, Webhook,
     WebhookPost, WebhookSource, post_webhook,

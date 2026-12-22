@@ -44,7 +44,7 @@ pub use b64::B64;
 pub use engine::{
     AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine,
     EnvelopeDraft, GroupMember, Joined, MediaSecret, ReadyContent, ReconcileOutcome,
-    RequestKeyUpdate, Verification,
+    RequestKeyUpdate, VaultBatch, Verification,
 };
 pub use error::E2eeError;
 /// The openmls version this crate is built on.

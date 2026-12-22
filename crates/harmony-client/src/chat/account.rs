@@ -20,7 +20,6 @@ use super::model::{Community, Paged, Profile, Report, VaultStatus};
 pub const REPORT_REASONS: [&str; 5] = ["spam", "harassment", "illegal", "self_harm", "other"];
 
 /// Records per upload request; the server accepts at most this many.
-const RECORDS_PER_REQUEST: usize = 50;
 
 fn e2ee(err: E2eeError) -> ChatError {
     ChatError::from(err)
@@ -377,29 +376,16 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Uploads the keys this device has that the vault does not. Returns how many records
-    /// were uploaded; nothing is uploaded without a vault key. Call it from time to time (the
-    /// spec asks for at most every 5 minutes).
+    /// were uploaded; nothing is uploaded without a vault key. The client also does this by
+    /// itself (after new keys and at start, at most every five minutes), so this is only
+    /// needed to upload at once, for example right after creating a recovery code.
     ///
     /// # Errors
     ///
-    /// On any API error; the keys are marked as uploaded only after the records were made, so
-    /// a failed upload is not retried automatically.
+    /// On any API error. The keys are marked as uploaded only after the server accepted the
+    /// records, so the client's own upload (or a later call) sends them again.
     pub async fn vault_upload(&self) -> ChatResult<usize> {
-        let records: Vec<Record> = {
-            let mut engine = self.engine().lock().await;
-            if engine.vault_id().map_err(e2ee)?.is_none() {
-                return Ok(0);
-            }
-            let records = engine.vault_records_to_upload().map_err(e2ee)?;
-            super::inner::Inner::save(&engine);
-            records
-        };
-        for chunk in records.chunks(RECORDS_PER_REQUEST) {
-            self.api()
-                .post("/vault/records", &json!({ "records": chunk }))
-                .await?;
-        }
-        Ok(records.len())
+        self.inner.upload_vault_records().await
     }
 
     /// Downloads every record of the vault and imports its keys. Returns how many keys were
