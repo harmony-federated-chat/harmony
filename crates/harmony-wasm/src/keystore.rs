@@ -112,6 +112,33 @@ impl StoredSession {
         IdCert::from_pem(&self.cert_pem).map_err(|e| KeyStoreError(format!("certificate: {e}")))
     }
 
+    /// The session with its renewed certificate, or `None` when the stored one is as new.
+    ///
+    /// # Errors
+    ///
+    /// If `cert_pem` is malformed or not a renewal of this session's certificate.
+    pub fn with_renewed_cert(&self, cert_pem: &str) -> Result<Option<Self>, KeyStoreError> {
+        let new =
+            IdCert::from_pem(cert_pem).map_err(|e| KeyStoreError(format!("certificate: {e}")))?;
+        let old = self.cert()?;
+        if new == old {
+            return Ok(None);
+        }
+        if !new.renews(&old) {
+            return Err(KeyStoreError(
+                "the certificate belongs to another session".into(),
+            ));
+        }
+        // Another tab may have saved a newer one already.
+        if new.validity().not_before < old.validity().not_before {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            cert_pem: new.to_pem(),
+            ..self.clone()
+        }))
+    }
+
     /// The session as the text a store keeps.
     ///
     /// # Panics
@@ -225,12 +252,21 @@ mod tests {
     }
 
     fn enrollment() -> Enrollment {
-        let key = SigningKey::from_test_seed([7; 32]);
+        enrollment_from(7, 5, 0)
+    }
+
+    /// Alice's enrolment with the key of `seed` and a certificate valid from `not_before`.
+    fn enrollment_from(seed: u8, serial: u64, not_before: u64) -> Enrollment {
+        let key = SigningKey::from_test_seed([seed; 32]);
         let fid: Fid = "alice@example.org".parse().unwrap();
         let session_id = "d0123456789ab".parse().unwrap();
         let validity = ValidityPeriod {
             not_before: 0,
             not_after: 4_000_000_000,
+        };
+        let own_validity = ValidityPeriod {
+            not_before,
+            ..validity
         };
         let home_key = SigningKey::from_test_seed([1; 32]);
         let home_csr = IdCsr::home_server("example.org", &home_key).unwrap();
@@ -241,9 +277,9 @@ mod tests {
             &csr,
             &home,
             &home_key,
-            Serial::try_from(5).unwrap(),
-            validity,
-            1,
+            Serial::try_from(serial).unwrap(),
+            own_validity,
+            not_before + 1,
         )
         .unwrap();
         Enrollment {
@@ -276,6 +312,25 @@ mod tests {
             !debug.contains("hsat-1") && !debug.contains("PRIVATE KEY"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn a_renewed_certificate_replaces_only_an_older_one_of_the_same_session() {
+        let old = session();
+        let renewed = enrollment_from(7, 6, 1000).cert;
+        let new = old
+            .with_renewed_cert(&renewed.to_pem())
+            .unwrap()
+            .expect("the renewed certificate is taken");
+        assert_eq!(new.cert().unwrap(), renewed);
+        assert_eq!((&new.hsat, &new.key_pem), (&old.hsat, &old.key_pem));
+        // The same one again, or the old one from a slower tab, changes nothing.
+        assert_eq!(new.with_renewed_cert(&new.cert_pem).unwrap(), None);
+        assert_eq!(new.with_renewed_cert(&old.cert_pem).unwrap(), None);
+        // A certificate of another key, or none at all.
+        let other = enrollment_from(8, 7, 2000).cert;
+        assert!(old.with_renewed_cert(&other.to_pem()).is_err());
+        assert!(old.with_renewed_cert("not a certificate").is_err());
     }
 
     #[test]

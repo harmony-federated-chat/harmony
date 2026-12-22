@@ -372,6 +372,25 @@ impl WebKeyStore {
         })
     }
 
+    /// Puts a renewed certificate (`certRenewed`) into the session saved under `name`. Nothing
+    /// happens if there is no such session any more, or if its certificate is as new.
+    #[wasm_bindgen(js_name = saveCertificate, unchecked_return_type = "Promise<void>")]
+    pub fn save_certificate(
+        &self,
+        name: String,
+        #[wasm_bindgen(js_name = certPem)] cert_pem: String,
+    ) -> js_sys::Promise {
+        let store = Rc::clone(&self.inner);
+        future_to_promise(async move {
+            if let Some(stored) = store.load(&name).await.map_err(js_error)?
+                && let Some(renewed) = stored.with_renewed_cert(&cert_pem).map_err(js_error)?
+            {
+                store.save(&name, &renewed).await.map_err(js_error)?;
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Forgets the session under `name`.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn remove(&self, name: String) -> js_sys::Promise {
