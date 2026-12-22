@@ -601,3 +601,73 @@ async fn a_rotated_key_cannot_push_the_new_one_out() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_rotated_key_cannot_push_out_a_baseline_session_of_the_new_one() {
+    // Making a second certificate is a sensitive action.
+    let mesh = std::sync::Arc::new(fed_support::Mesh::default());
+    let Some(a) = fed_support::Node::with_header_sensitive("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let outage = [
+        ("HARMONY_CONTINUITY_ATTEMPTS", "3"),
+        ("HARMONY_CONTINUITY_ATTEMPT_GAP_SECS", "0"),
+    ];
+    let b = fed_support::Node::with_header_sensitive("b.test", &mesh, &outage)
+        .await
+        .unwrap();
+    let alice = a.actor("alice").await;
+    fsat(&b, &alice).await;
+    // Alice rotates her key: same session ID, new certificate.
+    let key = harmony_core::keys::SigningKey::generate(&mut rand::rngs::OsRng);
+    let csr =
+        harmony_core::certs::IdCsr::actor(&alice.fid, alice.session_id.clone(), &key).unwrap();
+    let (status, _, body) = a
+        .raw(
+            "POST",
+            &format!("{BASE}/idcert/generate"),
+            Some(&alice.hsat),
+            &[
+                ("content-type", "application/json"),
+                ("x-sensitive-action", "1"),
+            ],
+            json!({ "idCsr": csr.to_pem() }).to_string().into_bytes(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let cert = harmony_core::certs::IdCert::from_pem(body["idCert"].as_str().unwrap()).unwrap();
+    let rotated = Actor {
+        fid: alice.fid.clone(),
+        session_id: alice.session_id.clone(),
+        key,
+        cert,
+        hsat: alice.hsat.clone(),
+        record: alice.record,
+    };
+    fsat(&b, &rotated).await;
+    // Alice's server goes away, and her device goes on with a baseline session.
+    mesh.set_down("a.test", true);
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    for _ in 0..3 {
+        b.state.federation.resolver.probe("a.test").await;
+    }
+    let (status, answer) = b.key_trial(&rotated).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["profile"], "baseline");
+    // The old key, in somebody else's hands.
+    let (status, answer) = b.key_trial(&alice).await;
+    // No baseline session: with the home server away that is all this trial could get.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    let live: Vec<String> = sqlx::query_scalar(
+        "SELECT cert_serial FROM foreign_sessions WHERE fid = $1 AND revoked_at IS NULL",
+    )
+    .bind(alice.fid.to_string())
+    .fetch_all(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, vec![rotated.cert.serial().to_decimal()]);
+    // The new one still replaces its own token.
+    let (status, answer) = b.key_trial(&rotated).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+}

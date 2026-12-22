@@ -349,7 +349,7 @@ async fn baseline(
     let serial = trial.cert_serial.to_decimal();
     if let Some(session_id) = cert.session_id()
         && sessions
-            .has_session_of_another_cert(&trial.federation_id, session_id.as_str(), &serial, now)
+            .has_session_of_a_newer_cert(&trial.federation_id, session_id.as_str(), &cert, now)
             .await?
     {
         return Ok(None);

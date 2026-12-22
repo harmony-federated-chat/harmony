@@ -926,7 +926,7 @@ harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing 
   session ends, which also closes its connection with 4003.
 - **When there is no BSAT.** §11.2.1 gives one for any certificate this server knows and the home
   server cannot vouch for. Harmony refuses it (401) where it would let an old key act against the
-  actor: the device has a full session made with a newer certificate of the same session ID (a BSAT
+  actor: the device has a session, full or baseline, made with a newer certificate of the same session ID (a BSAT
   would replace it), or the actor's own signed notice (§9.2) invalidated the certificate. A notice
   that downgraded a session in continuity mode (§11.2.2) is the exception, so that the actor can
   still migrate its content.

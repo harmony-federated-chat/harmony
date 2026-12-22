@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use harmony_core::{fid::Fid, gateway::ContinuityProfile, session_id::SessionId};
+use harmony_core::{certs::IdCert, fid::Fid, gateway::ContinuityProfile, session_id::SessionId};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
@@ -191,30 +191,41 @@ impl FsatRepo {
             == 1)
     }
 
-    /// Whether the device has a full session in use that was made with another certificate than
-    /// `cert_serial` (after a key rotation, which keeps the session ID).
+    /// Whether the device has a session in use, full or baseline, that was made with a newer
+    /// certificate than `cert` (after a key rotation, which keeps the session ID). Newer is the
+    /// later start of validity, then the higher serial number.
     ///
     /// # Errors
     ///
     /// The database error.
-    pub async fn has_session_of_another_cert(
+    pub async fn has_session_of_a_newer_cert(
         &self,
         fid: &Fid,
         session_id: &str,
-        cert_serial: &str,
+        cert: &IdCert,
         now: u64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM foreign_sessions WHERE fid = $1 AND session_id = $2 \
-             AND cert_serial <> $3 AND token_kind = 'fsat' AND revoked_at IS NULL \
-             AND expires_at > $4)",
+        let others: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT c.cert_pem FROM foreign_sessions s LEFT JOIN foreign_certs c \
+             ON c.fid = s.fid AND c.cert_serial = s.cert_serial \
+             WHERE s.fid = $1 AND s.session_id = $2 AND s.cert_serial <> $3 \
+             AND s.revoked_at IS NULL AND s.expires_at > $4",
         )
         .bind(fid.to_string())
         .bind(session_id)
-        .bind(cert_serial)
+        .bind(cert.serial().to_decimal())
         .bind(secs(now))
-        .fetch_one(&self.pool)
-        .await
+        .fetch_all(&self.pool)
+        .await?;
+        let age = |c: &IdCert| {
+            let serial = c.serial().as_be_bytes();
+            (c.validity().not_before, serial.len(), serial.to_vec())
+        };
+        // A session whose certificate cannot be read counts as newer.
+        Ok(others.into_iter().any(|pem| {
+            pem.and_then(|pem| IdCert::from_pem(&pem).ok())
+                .is_none_or(|other| age(&other) > age(cert))
+        }))
     }
 
     /// Whether a session of the certificate was moved to the baseline profile (§11.2.2), which
