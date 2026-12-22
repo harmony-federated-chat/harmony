@@ -254,14 +254,15 @@ pub(crate) async fn remove_member(
         )
         .await;
     // A pending lease may be held by the removed member's device, or not name its removal; it
-    // would hold the removal back until it expires.
+    // would hold the removal, or a new channel's group, back until it expires.
     sqlx::query(
-        "UPDATE chat_leases SET used = true WHERE kind = 'reconcile' AND NOT used \
-         AND group_id IN (SELECT group_id FROM chat_groups WHERE community_id = $1)",
+        "UPDATE chat_leases SET used = true WHERE NOT used AND (community_id = $1 \
+         OR group_id IN (SELECT group_id FROM chat_groups WHERE community_id = $1))",
     )
     .bind(community_id)
     .execute(state.pool())
     .await?;
+    scope::refresh_community(state, community_id).await?;
     scope::reconcile_community(state, community_id).await
 }
 

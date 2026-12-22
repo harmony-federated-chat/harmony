@@ -247,6 +247,26 @@ async fn create_group(
     }
     let lease = live_lease(&state, &caller, &body.lease_id, "group_needed").await?;
     let kind = lease.group_kind.clone().unwrap_or_default();
+    // The holder may have been removed since it was asked, by a kick that was under way while
+    // the lease was made.
+    let wanted = GroupRow {
+        group_id: body.group_id.clone(),
+        kind: kind.clone(),
+        community_id: lease.community_id.clone(),
+        scope_id: lease.scope_id.clone(),
+        channel_id: lease.channel_id.clone(),
+        fid: lease.fid.clone(),
+        epoch: 0,
+        archived: false,
+        created_at: 0,
+        last_commit_at: 0,
+    };
+    if !scope::serves_actor(&state, &wanted, &caller.fid).await? {
+        return Err(ChatError::new(
+            ChatCode::NotEntitled,
+            "the group is not yours to create",
+        ));
+    }
     if let Some(validator) = state.validator() {
         let ext = expected_ext(
             state.host(),

@@ -227,6 +227,48 @@ async fn groups_need_a_lease_and_only_one_per_scope() {
 }
 
 #[tokio::test]
+async fn a_kick_voids_the_group_needed_lease_of_the_removed_member() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    w.join(&alice, id, &bob).await;
+    let lease = w.group_lease(&alice).unwrap();
+    // As if the host had asked bob for the group instead.
+    sqlx::query("UPDATE chat_leases SET device_fid = $2, device_session = $3 WHERE id = $1")
+        .bind(&lease)
+        .bind(&bob.fid)
+        .bind(&bob.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.clear();
+    w.delete(&alice, &format!("/communities/{id}/members/{}", bob.fid))
+        .await;
+    let next = w.group_lease(&alice).expect("alice is asked at once");
+    assert_ne!(next, lease);
+    let body = json!({ "group_id": b64u(&rand::random::<[u8; 16]>()), "lease_id": lease, "group_info": blob("gi") });
+    let (status, resp) = w.post(&bob, "/mls/groups", body.clone()).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED"),
+        "{resp}"
+    );
+    // A lease that the kick missed (made while it was under way) does not help him either.
+    sqlx::query("UPDATE chat_leases SET used = false WHERE id = $1")
+        .bind(&lease)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, resp) = w.post(&bob, "/mls/groups", body).await;
+    assert_eq!(
+        (status, code(&resp)),
+        (StatusCode::CONFLICT, "NOT_ENTITLED"),
+        "{resp}"
+    );
+}
+
+#[tokio::test]
 async fn commits_are_ordered_leased_and_deliver_welcomes() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());

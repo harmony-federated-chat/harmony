@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: two administrators disabling or deleting each other at the same moment can no longer leave the server without one; a disabled administrator is refused on the admin routes.
 - Server: a flood from many IPv6 networks can no longer easily stop all new sign-ins: the /64 networks of one /48 share a limit of 10 times that of one, and 500,000 sign-ins (not 10,000) may be open, the oldest above that removed once a minute.
 - Server: a kicked, banned or departed member whose device is still in an encryption group can no longer commit to it or send application messages (which kept the removal and the new keys from ever happening), and is served nothing of the group apart from the commit that removes it.
-- Server: a kick or ban voids the pending reconcile leases of the community's groups, so the MLS removal is leased at once instead of after the old lease runs out.
+- Server: a kick or ban voids the pending leases of the community, so the MLS removal, and the group of a new channel, are asked for at once instead of after the old lease runs out; a removed holder of a lease can no longer create the group with it.
 - Server: two last administrators deleting their accounts (or dropping the role) at the same moment can no longer both pass the check and leave the server without one.
 - Server: a removed member's unapproved device from before device approval no longer keeps its place in the encryption groups; it did, while approval was enforced, until the device was retired.
 - Server: an old certificate can no longer replace a device's baseline token made with a newer one either; only sessions with a newer certificate hold an older one back.
