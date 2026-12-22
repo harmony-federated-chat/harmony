@@ -52,7 +52,11 @@ pub(super) fn expected_group(
 ) -> Option<ChannelGroup> {
     let channel = channels.get(id)?;
     let Some(community) = &channel.community_id else {
-        let people = channel.recipients.clone()?;
+        let mut people = channel
+            .recipients
+            .clone()
+            .filter(|_| names_everybody(channel))?;
+        people.extend(channel.pending_recipients.iter().flatten().cloned());
         return Some(ChannelGroup::dm(
             host,
             id,
@@ -62,6 +66,26 @@ pub(super) fn expected_group(
     };
     let scope = scope_id(community, in_force(channels, channel, community)?);
     Some(ChannelGroup::scope(host, id, community, scope))
+}
+
+/// Whether the host names everybody in the DM. Older servers left out those who have not accepted
+/// yet in some answers, which then have no `pending_recipients` either; two people are all there
+/// can be in a one-to-one DM.
+pub(super) fn names_everybody(dm: &Channel) -> bool {
+    dm.pending_recipients.is_some()
+        || (dm.kind == "dm" && dm.recipients.as_ref().is_some_and(|r| r.len() == 2))
+}
+
+/// Keeps who is known to be in the DM if the host's news about it does not name everybody.
+pub(super) fn keep_people(known: Option<&Channel>, news: &mut Channel) {
+    if news.community_id.is_none()
+        && !names_everybody(news)
+        && let Some(known) = known.filter(|k| names_everybody(k))
+    {
+        news.recipients.clone_from(&known.recipients);
+        news.pending_recipients
+            .clone_from(&known.pending_recipients);
+    }
 }
 
 /// Who can see the channel: whether it is private, and the scope of its group. A change of it is
@@ -198,7 +222,8 @@ mod tests {
     #[test]
     fn a_dm_group_is_for_its_people() {
         let dm = |kind: &str| {
-            let all = list(&[json!({ "id": "d", "type": kind, "recipients": ["a@x", "b@x"] })]);
+            let all = list(&[json!({ "id": "d", "type": kind, "recipients": ["a@x", "b@x"],
+                "pending_recipients": [] })]);
             expected_group(&all, HOST, "d").unwrap()
         };
         assert_eq!(dm("dm").participants.len(), 2);
@@ -206,5 +231,42 @@ mod tests {
         assert!(!dm("group_dm").fixed);
         let silent = list(&[json!({ "id": "d", "type": "dm" })]);
         assert_eq!(expected_group(&silent, HOST, "d"), None);
+    }
+
+    /// J5: older servers name only those who accepted after the DM's group was made, and in
+    /// `ready`. That says nothing about the others.
+    #[test]
+    fn a_list_without_those_who_have_not_accepted_changes_nobody() {
+        let dm = |kind: &str, more: Value| -> Channel {
+            let mut c = json!({ "id": "d", "type": kind });
+            c.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            serde_json::from_value(c).unwrap()
+        };
+        let people = |c: &Channel| {
+            let all = HashMap::from([(c.id.clone(), c.clone())]);
+            expected_group(&all, HOST, "d").map(|g| g.participants.len())
+        };
+        let full = dm(
+            "group_dm",
+            json!({ "recipients": ["a@x"], "pending_recipients": ["b@x", "c@x"] }),
+        );
+        assert_eq!(people(&full), Some(3));
+        let mut short = dm("group_dm", json!({ "recipients": ["a@x"], "name": "new" }));
+        assert_eq!(people(&short), None);
+        keep_people(None, &mut short);
+        assert_eq!(people(&short), None);
+        keep_people(Some(&full), &mut short);
+        assert_eq!((people(&short), short.name.as_deref()), (Some(3), Some("new")));
+        // A full list counts, also a shorter one.
+        let mut left = dm(
+            "group_dm",
+            json!({ "recipients": ["a@x", "b@x"], "pending_recipients": [] }),
+        );
+        keep_people(Some(&full), &mut left);
+        assert_eq!(people(&left), Some(2));
+        assert_eq!(people(&dm("dm", json!({ "recipients": ["a@x", "b@x"] }))), Some(2));
+        assert_eq!(people(&dm("dm", json!({ "recipients": ["a@x"] }))), None);
     }
 }

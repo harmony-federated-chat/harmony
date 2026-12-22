@@ -493,6 +493,7 @@ impl<S: ClientStorage> Inner<S> {
             {
                 channel.group_id.clone_from(&known.group_id);
             }
+            super::scope::keep_people(channels.get(&channel.id), &mut channel);
             channels.insert(channel.id.clone(), channel);
         }
         // What is new altogether is looked at when this device comes into its groups.
@@ -709,6 +710,11 @@ impl<S: ClientStorage> Inner<S> {
                 tracing::warn!(%err, "leaving out a community");
             }
         }
+        self.refresh_dms().await
+    }
+
+    /// Reads who is in the DMs.
+    async fn refresh_dms(&self) -> ChatResult<()> {
         let mut dms: Paged<Channel> = self.api.typed(Method::GET, "/dms", &[], None).await?;
         self.remember_all(&mut dms.items);
         let engine = self.engine.lock().await;
@@ -1295,6 +1301,12 @@ impl<S: ClientStorage> Inner<S> {
                 }
             });
         self.remember_all(&mut ready.dms);
+        // An older server does not say here who has not accepted yet.
+        if !ready.dms.iter().all(super::scope::names_everybody)
+            && let Err(err) = self.refresh_dms().await
+        {
+            tracing::warn!(%err, "cannot read who is in the DMs");
+        }
         // Before the groups are brought up to date: it says who may be in them.
         self.note_participants(&ready.dms).await;
         let groups: Vec<B64> = data["groups"]

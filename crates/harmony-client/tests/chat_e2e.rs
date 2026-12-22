@@ -7169,6 +7169,34 @@ async fn a_call_in_a_channel_that_opens_waits_until_the_app_knows() {
     .await;
 }
 
+/// J5: nobody is said to have left a group DM that was just made, or to have come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_group_dm_starts_without_changes() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fids = [w.actor(), w.actor(), w.actor()];
+    let mut alice = w.device(&fids[0]).await;
+    let mut bob = w.device(&fids[1]).await;
+    let mut carol = w.device(&fids[2]).await;
+    let people: [&str; 2] = [&fids[1], &fids[2]];
+    let dm = alice.c().create_dm(&people, Some("trip")).await.unwrap().id;
+    has_group(&w, &dm).await;
+    accept_request(&mut bob).await;
+    // Devices that start while carol has not accepted.
+    for dev in [&mut alice, &mut bob] {
+        dev.stop();
+        dev.boot(&w).await;
+    }
+    accept_request(&mut carol).await;
+    alice.c().send_text(&dm, "three").await.unwrap();
+    bob.expect_text(&dm, "three").await;
+    for dev in [&alice, &bob] {
+        let changes = dev.c().participant_changes(&dm).await.unwrap();
+        assert_eq!(changes, [], "nobody came or left");
+    }
+}
+
 /// J4, J10: when carol leaves a group DM during its call, the others are told that she left, and
 /// not that she is in it wrongly.
 #[tokio::test(flavor = "multi_thread")]

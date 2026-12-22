@@ -131,9 +131,10 @@ pub struct Channel {
     /// DMs: the actor has not accepted this DM yet, it is a message request (§3.3.1).
     #[serde(default)]
     pub request: bool,
-    /// DMs: the participants who have not accepted yet (§3.3.1).
-    #[serde(default)]
-    pub pending_recipients: Vec<String>,
+    /// DMs: the participants who have not accepted yet (§3.3.1). `None`: the server does not
+    /// say, and `recipients` may lack them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recipients: Option<Vec<String>>,
     /// Slow mode in seconds (0 = off, §2.13); missing on hosts that predate v0.2.
     #[serde(default)]
     pub slowmode_seconds: u32,

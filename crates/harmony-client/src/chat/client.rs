@@ -1433,9 +1433,9 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         // Adding someone is a request for them (§3.3.1).
-        if channel.pending_recipients.iter().any(|f| f == fid) {
+        if channel.pending().iter().any(|f| f == fid) {
             let mut only_them = channel.clone();
-            only_them.pending_recipients = vec![fid.to_owned()];
+            only_them.pending_recipients = Some(vec![fid.to_owned()]);
             self.announce_pending(&only_them).await?;
         }
         Ok(channel)

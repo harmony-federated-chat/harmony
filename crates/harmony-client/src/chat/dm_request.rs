@@ -79,11 +79,17 @@ pub struct DmSettings {
 }
 
 impl Channel {
+    /// The participants of a DM who have not accepted it yet, as far as the server says.
+    #[must_use]
+    pub fn pending(&self) -> &[String] {
+        self.pending_recipients.as_deref().unwrap_or_default()
+    }
+
     /// Whether this DM is still a message request (spec §3.3.1): the actor has not accepted it,
     /// or somebody in it has not. Read receipts, typing and presence do not apply while it is.
     #[must_use]
     pub fn is_request(&self) -> bool {
-        self.request || !self.pending_recipients.is_empty()
+        self.request || !self.pending().is_empty()
     }
 }
 

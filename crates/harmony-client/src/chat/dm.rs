@@ -293,7 +293,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .get(&self.inner.me.fid)
             .and_then(|c| c.statement().profile().display_name())
             .map(str::to_owned);
-        for peer in &channel.pending_recipients {
+        for peer in channel.pending() {
             // Where discovery knows nothing, an actor of this server has its provider here.
             let provider = match self.registry.chat_provider_of(peer).await {
                 Ok(p) => p,

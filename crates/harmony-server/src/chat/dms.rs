@@ -54,7 +54,7 @@ struct CreateBody {
 /// The Channel of a DM as `viewer` sees it, and its accepted participants (the ones that get
 /// events). `recipients` lists everyone, those who have not accepted yet (`pending_recipients`)
 /// included; `request` says whether the viewer is one of them (spec §3.3.1).
-async fn dm_json(
+pub(super) async fn dm_json(
     state: &ChatState,
     channel: &ChannelRow,
     viewer: &str,

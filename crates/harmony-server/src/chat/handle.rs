@@ -223,7 +223,9 @@ impl ChatHandle {
                         presences.push(json!({ "fid": r, "status": status }));
                     }
                 }
-                dms.push(channel.json(state.host(), Some(&recipients)));
+                // With those who have not accepted yet, as everywhere else.
+                let (dm, _) = super::dms::dm_json(state, &channel, &caller.fid).await?;
+                dms.push(dm);
             }
         }
         state.decorate_presences(&mut presences).await?;

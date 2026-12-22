@@ -397,23 +397,14 @@ async fn create_group(
     for cid in channels {
         if let Some(channel) = access::channel(state.pool(), &cid).await? {
             let viewers = access::channel_viewers(&state, &channel).await?;
-            let recipients = if channel.is_dm() {
-                Some(access::dm_recipients(state.pool(), &cid).await?)
+            let (event, json) = if channel.is_dm() {
+                // It goes to those who accepted: for none of them it is a request.
+                let (json, _) = super::dms::dm_json(&state, &channel, "").await?;
+                ("dm.update", json)
             } else {
-                None
+                ("channel.update", channel.json(state.host(), None))
             };
-            let event = if channel.is_dm() {
-                "dm.update"
-            } else {
-                "channel.update"
-            };
-            state
-                .publish(
-                    &viewers,
-                    event,
-                    channel.json(state.host(), recipients.as_deref()),
-                )
-                .await;
+            state.publish(&viewers, event, json).await;
         }
     }
     scope::reconcile_group(&state, &body.group_id).await?;
