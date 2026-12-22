@@ -7168,3 +7168,46 @@ async fn a_call_in_a_channel_that_opens_waits_until_the_app_knows() {
     })
     .await;
 }
+
+/// J4, J10: when carol leaves a group DM during its call, the others are told that she left, and
+/// not that she is in it wrongly.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_group_dm_during_its_call_accuses_nobody() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fids = [w.actor(), w.actor(), w.actor()];
+    let mut alice = w.device(&fids[0]).await;
+    let mut bob = w.device(&fids[1]).await;
+    let mut carol = w.device(&fids[2]).await;
+    let people: [&str; 2] = [&fids[1], &fids[2]];
+    let dm = alice.c().create_dm(&people, Some("trip")).await.unwrap().id;
+    let media = ScriptedMedia::new();
+    join_dm_call(&alice, &dm, &media).await;
+    accept_request(&mut bob).await;
+    accept_request(&mut carol).await;
+    alice.c().send_text(&dm, "three").await.unwrap();
+    bob.expect_text(&dm, "three").await;
+    carol.expect_text(&dm, "three").await;
+    let known = alice.c().participant_changes(&dm).await.unwrap().len();
+    refusals(&mut alice).await;
+    let before = keys_at(&media, 0).await;
+
+    carol.c().remove_dm_recipient(&dm, &fids[2]).await.unwrap();
+    alice
+        .expect(calm(|e| {
+            matches!(e, Event::ParticipantsChanged { channel_id } if *channel_id == dm)
+                .then_some(())
+        }))
+        .await;
+    eventually("the call goes on", || {
+        let last = media.keys().last().cloned();
+        let on = last.is_some_and(|k| k.own_leaf.is_some() && k.epoch > before.epoch);
+        async move { on }
+    })
+    .await;
+    alice.c().send_text(&dm, "two").await.unwrap();
+    assert_eq!(refusals(&mut alice).await, [""; 0]);
+    let changes = alice.c().participant_changes(&dm).await.unwrap();
+    assert_eq!(changes.len(), known + 1, "{changes:?}");
+}

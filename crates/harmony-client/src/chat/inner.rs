@@ -644,19 +644,18 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    fn note_dm(&self, engine: &E2eeEngine<S>, channel_id: &str) -> Result<bool, E2eeError> {
-        match self.expected_group(channel_id) {
-            Some(expected) => engine.note_participants(&expected),
-            None => Ok(false),
+    /// [`Self::note_expected`] for the DM a group is for, if it is known.
+    fn note_dm_of(&self, engine: &E2eeEngine<S>, channel_id: Option<&String>) {
+        if let Some(expected) = channel_id.and_then(|id| self.expected_group(id)) {
+            self.note_expected(engine, &expected);
         }
     }
 
-    /// [`Self::note_dm`] for the DM a group is for, if it is known.
-    fn note_dm_of(&self, engine: &E2eeEngine<S>, channel_id: Option<&String>) {
-        let Some(id) = channel_id else {
-            return;
-        };
-        match self.note_dm(engine, id) {
+    /// Tells the engine who is in the DM `expected` describes, before the engine finds out by
+    /// itself, and the application if that changed in a group DM. Nothing for a channel.
+    pub(crate) fn note_expected(&self, engine: &E2eeEngine<S>, expected: &ChannelGroup) {
+        let id = &expected.channel_id;
+        match engine.note_participants(expected) {
             Ok(true) => self.emit(Event::ParticipantsChanged {
                 channel_id: id.clone(),
             }),
@@ -2715,6 +2714,7 @@ impl<S: ClientStorage> Inner<S> {
         };
         let answers = {
             let mut engine = self.engine.lock().await;
+            self.note_expected(&engine, &expected);
             let r = engine.answer_history_request(ev, &expected);
             Self::save(&engine);
             r

@@ -1643,6 +1643,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some((_, false)) if was_private => return Err(ChatError::ChannelOpened),
                 Some((expected, _)) => {
                     let mut engine = host.engine.lock().await;
+                    host.note_expected(&engine, &expected);
                     let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
                     let _ = engine.storage().persist();
                     r

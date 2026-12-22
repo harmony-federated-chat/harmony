@@ -918,6 +918,7 @@ impl<S: ClientStorage> Inner<S> {
             self.go_on_once_told(session);
             return;
         }
+        self.note_expected(&engine, &expected);
         let secret = match engine.media_secret(&gid, &expected) {
             Ok(secret) => secret,
             Err(E2eeError::GroupMismatch) => {
