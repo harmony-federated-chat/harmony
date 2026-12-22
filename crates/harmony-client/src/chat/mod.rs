@@ -30,6 +30,7 @@ mod hosts;
 mod http;
 mod inner;
 mod integrations;
+mod life;
 mod message;
 mod model;
 mod moderation;
@@ -47,7 +48,9 @@ pub use automod::{
     CompiledRules, ContentRule, ContentRules, MAX_PATTERN_CHARS, MAX_PATTERNS, MAX_RULES,
     RuleAction, RuleKind,
 };
-pub use client::{ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery};
+pub use client::{
+    ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery, SessionEvent,
+};
 pub use dm::{InboxItem, canonical_dms};
 pub use dm_request::{DmRequest, DmSettings, RequestMessage};
 pub use error::{ChatError, ChatErrorCode, ChatResult};
@@ -79,7 +82,7 @@ pub use push::{
     NotificationUpdate, PushPayload, PushSubscription, SubscriptionKeys, WebPushError,
     decrypt_push, generate_push_keys,
 };
-pub use renew::{RenewEvent, RenewingTokenSource};
+pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;

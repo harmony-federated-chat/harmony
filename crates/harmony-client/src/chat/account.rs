@@ -241,19 +241,14 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn vault_status(&self) -> ChatResult<VaultStatus> {
-        let holds = self
-            .engine()
-            .lock()
-            .await
-            .vault_id()
-            .map_err(e2ee)?
-            .is_some();
+        let held = self.engine().lock().await.vault_id().map_err(e2ee)?;
         let Some(info) = self.vault_info().await? else {
             return Ok(VaultStatus {
-                this_device_holds_key: holds,
+                this_device_holds_key: held.is_some(),
                 ..VaultStatus::default()
             });
         };
+        let holds = held.is_some_and(|id| id == info.vault_id);
         Ok(VaultStatus {
             exists: true,
             this_device_holds_key: holds,
@@ -273,25 +268,24 @@ impl<S: ClientStorage> ChatClient<S> {
     /// on the first device. Fails if the provider has a vault this device cannot open (restore
     /// it with a recovery code or a passkey first).
     async fn ensure_vault(&self) -> ChatResult<()> {
-        let held = self.engine().lock().await.vault_id().map_err(e2ee)?;
+        let mut held = self.engine().lock().await.vault_id().map_err(e2ee)?;
         let remote = self.vault_info().await?;
+        // A key of a vault that was deleted or replaced opens nothing.
+        if let Some(id) = &held
+            && remote.as_ref().is_none_or(|r| r.vault_id != *id)
+        {
+            self.inner.forget_vault(Some(id)).await?;
+            held = None;
+        }
         match (held, remote) {
             (Some(_), Some(_)) => Ok(()),
             (None, Some(_)) => Err(ChatError::protocol(
                 "a key backup exists but this device cannot open it; restore it with the recovery code",
             )),
-            (held, None) => {
+            (_, None) => {
                 let info = {
                     let mut engine = self.engine().lock().await;
-                    let info = if held.is_some() {
-                        // The key is here but the provider lost the vault (it was deleted).
-                        // Start over with a new one.
-                        return Err(ChatError::protocol(
-                            "the key backup was deleted on the server; turn it on again after signing in anew",
-                        ));
-                    } else {
-                        engine.vault_create().map_err(e2ee)?
-                    };
+                    let info = engine.vault_create().map_err(e2ee)?;
                     super::inner::Inner::save(&engine);
                     info
                 };

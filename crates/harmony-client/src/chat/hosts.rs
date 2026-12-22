@@ -113,6 +113,22 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) inbox_lock: Mutex<()>,
     /// Requests already announced with [`Event::DmRequest`] (spec §3.3.1).
     pub(crate) requests_seen: StdMutex<std::collections::HashSet<String>>,
+    /// Ends the background work of every connection.
+    pub(crate) life: Arc<super::life::Life>,
+}
+
+/// Dropping the client ends it like [`super::ChatClient::close`].
+impl<S: ClientStorage> Drop for Registry<S> {
+    fn drop(&mut self) {
+        self.life.end();
+        let hosts = self
+            .hosts
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for host in hosts.values() {
+            host.gateway.close();
+        }
+    }
 }
 
 impl<S: ClientStorage> Registry<S> {
@@ -142,6 +158,7 @@ impl<S: ClientStorage> Registry<S> {
             connecting: Mutex::new(()),
             inbox_lock: Mutex::new(()),
             requests_seen: StdMutex::default(),
+            life: Arc::default(),
         })
     }
 
@@ -328,6 +345,7 @@ impl<S: ClientStorage> Registry<S> {
             self.events.clone(),
             gateway,
             Arc::downgrade(self),
+            Arc::clone(&self.life),
         ));
         self.hosts
             .lock()
@@ -413,6 +431,7 @@ impl<S: ClientStorage> Registry<S> {
             self.events.clone(),
             gateway,
             Arc::downgrade(self),
+            Arc::clone(&self.life),
         ));
         self.hosts
             .lock()

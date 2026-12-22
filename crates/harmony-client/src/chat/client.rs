@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::Stream;
+use harmony_core::certs::IdCert;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace};
 use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor};
 use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind, MentionHints};
@@ -30,8 +31,9 @@ use super::model::{
     NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
     Role, ServerInfo, Space,
 };
+use super::renew::{RenewEvent, Renewals, RenewingTokenSource};
 use super::threads::SendTarget;
-use crate::gateway::GatewayClientConfig;
+use crate::gateway::{GatewayClientConfig, MaybeSend};
 
 /// Settings of a [`ChatClient`].
 #[derive(Debug, Clone)]
@@ -125,6 +127,17 @@ pub struct MessagePage {
     pub has_more_after: bool,
 }
 
+/// What [`ChatClient::keep_session`] reports.
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// The session has a new certificate, already applied: save it in the session record.
+    CertRenewed(Box<IdCert>),
+    /// The certificate ran out while renewing it kept failing: the user has to sign in again.
+    Expired,
+    /// The server no longer accepts the session: the user has to sign in again.
+    Refused,
+}
+
 /// The chat client of one device on one server. Cheap to clone.
 pub struct ChatClient<S: ClientStorage> {
     /// The connection to the home server (the provider).
@@ -187,6 +200,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 ));
             }
             engine.update_cert(cert)?;
+            // The application may not have saved the last renewal.
+            tokens.adopt_cert(engine.cert());
             engine
         } else {
             E2eeEngine::create(
@@ -199,12 +214,19 @@ impl<S: ClientStorage> ChatClient<S> {
             )?
         };
         engine.storage().persist()?;
+        // The server dropped the session with its certificate; say so instead of a 401.
+        if engine.cert().validity().not_after <= super::now_ms() / 1000 {
+            return Err(ChatError::SessionExpired);
+        }
         let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
         let mut engine = engine;
         super::inner::top_up_key_packages(&api, &mut engine).await?;
         let approval = super::approval::settle(&api, &engine, &*resolver).await?;
         let me = engine.device();
         let token = tokens.token().await?;
+        // Asking for the token may have renewed the certificate.
+        engine.update_cert(tokens.identity()?.1)?;
+        engine.storage().persist()?;
         let mut gateway_config = GatewayClientConfig::new(config.gateway(), token);
         gateway_config.token_provider = Some(super::auth::provider_of(&tokens));
         gateway_config.services = vec![super::SERVICE.to_owned()];
@@ -301,6 +323,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Disconnects and stops the client; the event stream ends. A voice session ends locally
     /// (its media is closed) and nothing is joined again.
     pub fn close(&self) {
+        self.inner.life.end();
         for host in self.registry.all() {
             host.voice_shutdown();
             host.gateway.close();
@@ -352,7 +375,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// is dropped.
     pub fn retry_pending_when(&self, updated: Arc<tokio::sync::Notify>) {
         let (inner, registry) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.registry));
-        crate::rt::spawn(async move {
+        super::life::spawn(&self.inner.life, async move {
             loop {
                 updated.notified().await;
                 let (Some(inner), Some(registry)) = (inner.upgrade(), registry.upgrade()) else {
@@ -405,6 +428,67 @@ impl<S: ClientStorage> ChatClient<S> {
         engine.update_cert(cert)?;
         engine.storage().persist()?;
         Ok(())
+    }
+
+    /// Keeps the session of `tokens` alive until the client is closed or dropped: renews the
+    /// certificate on schedule, gives every renewal (also one a request caused) to the
+    /// encryption engine and then to `on_event`, and says when the session is over. Call
+    /// [`RenewingTokenSource::subscribe`] before [`ChatClient::start`] for `renewals`, so that
+    /// a renewal during the start is not missed.
+    pub fn keep_session(
+        &self,
+        tokens: Arc<RenewingTokenSource>,
+        renewals: Renewals,
+        mut on_event: impl FnMut(SessionEvent) + MaybeSend + 'static,
+    ) {
+        let (inner, registry) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.registry));
+        let life = Arc::clone(&self.inner.life);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let renew = Arc::clone(&tokens).run_from(renewals, move |event| {
+            let _ = tx.send(event);
+            Box::pin(async {})
+        });
+        super::life::spawn(&self.inner.life, async move {
+            let report = async move {
+                while let Some(event) = rx.recv().await {
+                    if life.ended() {
+                        return;
+                    }
+                    match event {
+                        RenewEvent::Renewed(cert) => {
+                            let (Some(inner), Some(_registry)) =
+                                (inner.upgrade(), registry.upgrade())
+                            else {
+                                return;
+                            };
+                            {
+                                let mut engine = inner.engine.lock().await;
+                                if let Err(err) = engine.update_cert((*cert).clone()) {
+                                    tracing::warn!(%err, "the renewed certificate was not applied");
+                                }
+                                super::inner::Inner::save(&engine);
+                            }
+                            on_event(SessionEvent::CertRenewed(cert));
+                        }
+                        RenewEvent::Failed(why) => {
+                            tracing::warn!(%why, "renewing the session failed; trying again");
+                            // Only an expired certificate is the user's business.
+                            if tokens.cert().validity().not_after <= super::now_ms() / 1000 {
+                                on_event(SessionEvent::Expired);
+                                return;
+                            }
+                        }
+                        RenewEvent::SessionEnded(_) => on_event(SessionEvent::Refused),
+                    }
+                }
+            };
+            let mut report = std::pin::pin!(report);
+            tokio::select! {
+                () = &mut report => {}
+                // The task ends after its last event, which is still to be reported.
+                () = renew => report.await,
+            }
+        });
     }
 
     // ---- communities ----------------------------------------------------------

@@ -73,6 +73,7 @@ pub(crate) struct Inner<S: ClientStorage> {
     /// Whether this is the connection to the actor's home server (the provider, §3.1).
     pub(crate) home: bool,
     pub(crate) registry: std::sync::Weak<super::hosts::Registry<S>>,
+    pub(crate) life: Arc<super::life::Life>,
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     pub(crate) me: DeviceRef,
     pub(crate) events: mpsc::UnboundedSender<Event>,
@@ -173,12 +174,14 @@ impl<S: ClientStorage> Inner<S> {
         events: mpsc::UnboundedSender<Event>,
         gateway: GatewayClient,
         registry: std::sync::Weak<super::hosts::Registry<S>>,
+        life: Arc<super::life::Life>,
     ) -> Self {
         Self {
             api,
             host,
             home,
             registry,
+            life,
             engine,
             resolver,
             me,
@@ -636,9 +639,17 @@ impl<S: ClientStorage> Inner<S> {
                 .map_err(|e| ChatError::protocol(e.to_string()))?
         };
         for chunk in batch.records.chunks(50) {
-            self.api
-                .post("/vault/records", &json!({ "records": chunk }))
-                .await?;
+            let body = json!({ "vault_id": batch.vault_id, "records": chunk });
+            if let Err(err) = self.api.post("/vault/records", &body).await {
+                // The backup was deleted or replaced: this device's key opens nothing.
+                if matches!(
+                    err.code(),
+                    Some(ChatErrorCode::NotFound | ChatErrorCode::VaultReplaced)
+                ) {
+                    self.forget_vault(Some(&batch.vault_id)).await?;
+                }
+                return Err(err);
+            }
         }
         let mut engine = self.engine.lock().await;
         engine
@@ -646,6 +657,21 @@ impl<S: ClientStorage> Inner<S> {
             .map_err(|e| ChatError::protocol(e.to_string()))?;
         Self::save(&engine);
         Ok(batch.records.len())
+    }
+
+    /// Forgets the key of the vault `id`, unless the device has another one by now.
+    pub(crate) async fn forget_vault(&self, id: Option<&str>) -> ChatResult<()> {
+        let mut engine = self.engine.lock().await;
+        let held = engine
+            .vault_id()
+            .map_err(|e| ChatError::protocol(e.to_string()))?;
+        if held.as_deref() == id {
+            engine
+                .vault_forget()
+                .map_err(|e| ChatError::protocol(e.to_string()))?;
+            Self::save(&engine);
+        }
+        Ok(())
     }
 
     /// Starts uploading new keys to the vault (spec §4.9.1: at most every five minutes), when
@@ -667,7 +693,7 @@ impl<S: ClientStorage> Inner<S> {
             st.running = true;
             st.dirty = false;
         }
-        crate::rt::spawn(Arc::clone(self).vault_upload_loop());
+        super::life::spawn(&self.life, Arc::clone(self).vault_upload_loop());
     }
 
     async fn vault_upload_loop(self: Arc<Self>) {
@@ -678,6 +704,21 @@ impl<S: ClientStorage> Inner<S> {
                 Ok(_) => {
                     failures = 0;
                     interval
+                }
+                // The session is over or the vault is not this device's: the next `ready` or
+                // key tries again.
+                Err(
+                    err @ ChatError::Api {
+                        status: 401 | 403 | 404 | 409,
+                        ..
+                    },
+                ) => {
+                    tracing::warn!(%err, "uploading keys to the vault was refused");
+                    self.vault_upload
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .running = false;
+                    return;
                 }
                 Err(err) => {
                     failures = failures.saturating_add(1);
@@ -1317,7 +1358,7 @@ impl<S: ClientStorage> Inner<S> {
 
     fn settle_later(self: &Arc<Self>, gid: B64) {
         let this = Arc::clone(self);
-        crate::rt::spawn(async move {
+        super::life::spawn(&self.life, async move {
             let mut delay = Duration::from_secs(1);
             for _ in 0..8 {
                 crate::rt::sleep(delay).await;
@@ -1651,7 +1692,7 @@ impl<S: ClientStorage> Inner<S> {
             return;
         }
         let this = Arc::clone(self);
-        crate::rt::spawn(async move {
+        super::life::spawn(&self.life, async move {
             let mut delay = Duration::from_secs(1);
             for _ in 0..8 {
                 crate::rt::sleep(delay).await;

@@ -24,6 +24,10 @@ pub trait TokenSource: Send + Sync + 'static {
     ///
     /// If the session has no key or certificate yet.
     fn identity(&self) -> ChatResult<(SigningKey, IdCert)>;
+
+    /// The client holds a newer certificate of this session than [`TokenSource::identity`]
+    /// gave (the application did not save a renewed one). A source that renews takes it over.
+    fn adopt_cert(&self, _cert: &IdCert) {}
 }
 
 /// A fixed token with a fixed key and certificate.

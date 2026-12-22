@@ -55,6 +55,8 @@ pub enum ChatErrorCode {
     AutomodBlocked,
     /// `COMMUNITY_CREATION_RESTRICTED`: the host does not let this actor create communities.
     CommunityCreationRestricted,
+    /// `VAULT_REPLACED`: the records are sealed for a key backup that is not the current one.
+    VaultReplaced,
     /// A code this client does not know.
     Other(String),
 }
@@ -65,6 +67,7 @@ impl ChatErrorCode {
     pub fn parse(code: &str) -> Self {
         match code {
             "VALIDATION_FAILED" => Self::ValidationFailed,
+            "VAULT_REPLACED" => Self::VaultReplaced,
             "COMMUNITY_CREATION_RESTRICTED" => Self::CommunityCreationRestricted,
             "SIGNATURE_INVALID" => Self::SignatureInvalid,
             "INVALID_COMMIT" => Self::InvalidCommit,
@@ -132,6 +135,9 @@ pub enum ChatError {
     /// The client was closed.
     #[error("the client is closed")]
     Closed,
+    /// The session's certificate ran out (core §9.1): the user has to sign in again.
+    #[error("your session has ended; sign in again")]
+    SessionExpired,
     /// The actor has no key backup (vault, spec §4.9) on the provider.
     #[error("there is no key backup to restore")]
     NoVault,

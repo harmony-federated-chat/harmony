@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use harmony_core::certs::IdCert;
 use harmony_core::keys::SigningKey;
+use tokio::sync::mpsc;
 
 use super::auth::TokenSource;
 use super::error::ChatResult;
@@ -31,6 +32,10 @@ pub enum RenewEvent {
     SessionEnded(String),
 }
 
+/// The certificates of the renewals of a session, as [`RenewingTokenSource::subscribe`] gives
+/// them.
+pub type Renewals = mpsc::UnboundedReceiver<Box<IdCert>>;
+
 /// Never wait longer than this between looks at the clock, so a machine that slept notices.
 const MAX_SLEEP: Duration = Duration::from_secs(300);
 
@@ -46,6 +51,7 @@ pub struct RenewingTokenSource {
     retry: Duration,
     /// When the last renewal failed: requests do not hammer a server that is down.
     failed_at: Mutex<Option<crate::rt::Instant>>,
+    listeners: Mutex<Vec<mpsc::UnboundedSender<Box<IdCert>>>>,
 }
 
 impl std::fmt::Debug for RenewingTokenSource {
@@ -85,6 +91,7 @@ impl RenewingTokenSource {
             renewing: tokio::sync::Mutex::new(()),
             retry: Duration::from_secs(60),
             failed_at: Mutex::new(None),
+            listeners: Mutex::default(),
         }
     }
 
@@ -93,6 +100,18 @@ impl RenewingTokenSource {
     pub const fn with_retry(mut self, retry: Duration) -> Self {
         self.retry = retry;
         self
+    }
+
+    /// Every renewal from now on, whoever causes it (a request that needed a token, or the
+    /// task of [`Self::run`]).
+    #[must_use]
+    pub fn subscribe(&self) -> Renewals {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tx);
+        rx
     }
 
     /// The session's current certificate.
@@ -173,24 +192,56 @@ impl RenewingTokenSource {
             }
         };
         *self.cert.lock().unwrap_or_else(PoisonError::into_inner) = renewed.clone();
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|tx| tx.send(Box::new(renewed.clone())).is_ok());
         Ok(Some(renewed))
     }
 
-    /// Renews on schedule for as long as the session lives, telling `on_event` what happens.
-    /// Returns after [`RenewEvent::SessionEnded`]. Run it as a task; dropping it stops it.
-    pub async fn run<F>(self: Arc<Self>, mut on_event: F)
+    /// Renews on schedule for as long as the session lives, telling `on_event` what happens
+    /// (also of renewals that requests caused). Returns after [`RenewEvent::SessionEnded`]. Run
+    /// it as a task; dropping it stops it.
+    pub async fn run<F>(self: Arc<Self>, on_event: F)
+    where
+        F: FnMut(RenewEvent) -> BoxFuture<'static, ()> + Send,
+    {
+        let renewals = self.subscribe();
+        self.run_from(renewals, on_event).await;
+    }
+
+    /// [`Self::run`] for a subscription made earlier, so that renewals between then and now are
+    /// reported too.
+    pub async fn run_from<F>(self: Arc<Self>, mut renewals: Renewals, mut on_event: F)
     where
         F: FnMut(RenewEvent) -> BoxFuture<'static, ()> + Send,
     {
         loop {
+            while let Ok(cert) = renewals.try_recv() {
+                on_event(RenewEvent::Renewed(cert)).await;
+            }
             let wait = due_in(&self.cert(), now()).min(MAX_SLEEP);
             if !wait.is_zero() {
-                crate::rt::sleep(wait).await;
+                if let Ok(Some(cert)) = crate::rt::timeout(wait, renewals.recv()).await {
+                    on_event(RenewEvent::Renewed(cert)).await;
+                }
                 continue;
             }
             match self.renew_if_due().await {
-                Ok(Some(cert)) => on_event(RenewEvent::Renewed(Box::new(cert))).await,
-                Ok(None) => {}
+                // Reported through `renewals`.
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    // Still due: a renewal failed a moment ago. Wait for the rest of the pause.
+                    if due_in(&self.cert(), now()).is_zero() {
+                        let since = self
+                            .failed_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .map(|t| t.elapsed());
+                        let rest = self.retry.saturating_sub(since.unwrap_or_default());
+                        crate::rt::sleep(rest.max(Duration::from_millis(10))).await;
+                    }
+                }
                 Err(LoginError::Server {
                     status: 401 | 403, ..
                 }) => {
@@ -223,5 +274,12 @@ impl TokenSource for RenewingTokenSource {
 
     fn identity(&self) -> ChatResult<(SigningKey, IdCert)> {
         Ok((self.key.clone(), self.cert()))
+    }
+
+    fn adopt_cert(&self, cert: &IdCert) {
+        let mut current = self.cert.lock().unwrap_or_else(PoisonError::into_inner);
+        if cert.validity().not_before >= current.validity().not_before {
+            *current = cert.clone();
+        }
     }
 }

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
-    NotificationLevel, NotificationUpdate, RenewEvent, RenewingTokenSource, Space,
+    NotificationLevel, NotificationUpdate, RenewingTokenSource, SessionEvent, Space,
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::attachment::AttachmentRef;
@@ -361,6 +361,7 @@ export interface Paged<T> {
 export type ChatErrorName =
   | "StepUpRequired"
   | "NoVault"
+  | "SessionExpired"
   | "VaultKeyWrong"
   | "VaultLocked"
   | "NoPasskey"
@@ -452,53 +453,22 @@ impl ChatClient {
     }
 }
 
-/// Renews the session's certificate on schedule. Every renewal is applied to the encryption
-/// engine, and `on_event` hears of it as `{ type: "certRenewed", cert_pem }`: save that
-/// certificate in the session record, or the next page load starts with the old one. A session
-/// the server dropped, or a certificate that ran out while renewal kept failing, comes as
-/// `{ type: "sessionEnded", reason }`: the user has to sign in again.
-fn spawn_renewal(
-    client: &Client<crate::localstore::EngineStore>,
-    tokens: &Arc<RenewingTokenSource>,
-    on_event: &js_sys::Function,
-) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RenewEvent>();
-    wasm_bindgen_futures::spawn_local(Arc::clone(tokens).run(move |event| {
-        let _ = tx.send(event);
-        Box::pin(async {})
-    }));
-    let (client, tokens, on_event) = (client.clone(), Arc::clone(tokens), on_event.clone());
-    wasm_bindgen_futures::spawn_local(async move {
-        let tell = |value: serde_json::Value| {
-            let _ = on_event.call1(&JsValue::NULL, &to_js(&value));
-        };
-        while let Some(event) = rx.recv().await {
-            match event {
-                RenewEvent::Renewed(cert) => {
-                    if let Err(err) = client.refresh_identity(&*tokens).await {
-                        tracing::warn!(%err, "the renewed certificate was not applied");
-                    }
-                    tell(serde_json::json!({ "type": "certRenewed", "cert_pem": cert.to_pem() }));
-                }
-                RenewEvent::Failed(why) => {
-                    tracing::warn!(%why, "renewing the session failed; trying again");
-                    // Only an expired certificate is the user's business.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let now = (js_sys::Date::now() / 1000.0) as u64;
-                    if tokens.cert().validity().not_after <= now {
-                        tell(serde_json::json!({
-                            "type": "sessionEnded",
-                            "reason": "Your certificate expired and could not be renewed. Sign in again to continue.",
-                        }));
-                    }
-                }
-                RenewEvent::SessionEnded(_) => tell(serde_json::json!({
-                    "type": "sessionEnded",
-                    "reason": "Your session is no longer valid on the server. Sign in again to continue.",
-                })),
-            }
+/// What `on_event` hears of the session: `{ type: "certRenewed", cert_pem }` (save that
+/// certificate in the session record, or the next page load starts with the old one), or
+/// `{ type: "sessionEnded", reason }` when the user has to sign in again.
+fn session_event_json(event: &SessionEvent) -> serde_json::Value {
+    let ended = |reason: &str| serde_json::json!({ "type": "sessionEnded", "reason": reason });
+    match event {
+        SessionEvent::CertRenewed(cert) => {
+            serde_json::json!({ "type": "certRenewed", "cert_pem": cert.to_pem() })
         }
-    });
+        SessionEvent::Expired => {
+            ended("Your certificate expired and could not be renewed. Sign in again to continue.")
+        }
+        SessionEvent::Refused => {
+            ended("Your session is no longer valid on the server. Sign in again to continue.")
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -537,11 +507,16 @@ impl ChatClient {
             ));
             let config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
             let updated = resolver.updated();
+            // Before the start, which may renew the certificate by itself.
+            let renewals = tokens.subscribe();
             let (client, mut events) =
                 Client::start(config, tokens.clone(), engine, Arc::new(resolver))
                     .await
-                    .map_err(js_error)?;
-            spawn_renewal(&client, &tokens, &on_event);
+                    .map_err(chat_error)?;
+            let report = on_event.clone();
+            client.keep_session(tokens.clone(), renewals, move |event| {
+                let _ = report.call1(&JsValue::NULL, &to_js(&session_event_json(&event)));
+            });
             // A certificate that arrived may make readable the messages that waited for it.
             client.retry_pending_when(updated);
             wasm_bindgen_futures::spawn_local(async move {
@@ -675,6 +650,7 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
             let _ = js_sys::Reflect::set(&js, &"nonce".into(), &nonce.into());
             js
         }
+        ChatError::SessionExpired => named_error("SessionExpired", &err.to_string()),
         ChatError::NoVault => named_error("NoVault", &err.to_string()),
         ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
         _ => js_error(&err),

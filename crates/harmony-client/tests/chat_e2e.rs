@@ -24,11 +24,12 @@ use tokio::sync::Notify;
 
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack, MediaFactory, MediaState,
-    Message, MessageContent, MessageDraft, MessageQuery, ModerationPatch, NewChannel, NewInvite,
-    NotificationLevel, NotificationUpdate, PeerMedia, Pending, StaticTokenSource, StatusEmoji,
-    StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
+    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents,
+    CustomStatus, Event, FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack,
+    MediaFactory, MediaState, Message, MessageContent, MessageDraft, MessageQuery, ModerationPatch,
+    NewChannel, NewInvite, NotificationLevel, NotificationUpdate, PeerMedia, Pending, Renewals,
+    RenewingTokenSource, SessionEvent, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
+    VoiceEvent, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -132,23 +133,33 @@ impl HomeServer {
 
     /// A new certificate for the same key and session, as a renewal gives.
     fn issue_with(&mut self, key: &SigningKey, fid: &str, session: &str) -> IdCert {
+        let validity = ValidityPeriod {
+            not_before: now_s() - 3600,
+            not_after: now_s() + 30 * 86400,
+        };
+        self.issue_between(key, fid, session, validity)
+    }
+
+    fn issue_between(
+        &mut self,
+        key: &SigningKey,
+        fid: &str,
+        session: &str,
+        validity: ValidityPeriod,
+    ) -> IdCert {
         let csr = IdCsr::actor(
             &fid.parse::<Fid>().unwrap(),
             session.parse::<SessionId>().unwrap(),
             key,
         )
         .unwrap();
-        let validity = ValidityPeriod {
-            not_before: now_s() - 3600,
-            not_after: now_s() + 30 * 86400,
-        };
         let cert = IdCert::issue(
             &csr,
             &self.cert,
             &self.key,
             Serial::try_from(self.next_serial).unwrap(),
             validity,
-            now_s(),
+            now_s().min(validity.not_after - 1),
         )
         .unwrap();
         self.next_serial += 1;
@@ -273,6 +284,35 @@ impl World {
             voice: voice_handle,
             via: None,
         })
+    }
+
+    /// Another certificate for the key and session of `dev`, known to the server.
+    fn cert_of(&mut self, dev: &Dev, not_before: u64, not_after: u64) -> IdCert {
+        let (key, _) = dev.source.identity().unwrap();
+        let cert = self.home.issue_between(
+            &key,
+            &dev.fid,
+            &dev.session,
+            ValidityPeriod {
+                not_before,
+                not_after,
+            },
+        );
+        self.certs.insert(
+            &dev.fid,
+            &dev.session,
+            &serial_to_uint64s(cert.serial()).unwrap(),
+            CertLookup::Verified(key.verifying_key()),
+        );
+        self.directory
+            .0
+            .write()
+            .unwrap()
+            .get_mut(&(dev.fid.clone(), dev.session.clone()))
+            .unwrap()
+            .certs
+            .push(cert.clone());
+        cert
     }
 
     fn actor(&self) -> String {
@@ -4531,4 +4571,251 @@ async fn a_lost_group_is_joined_again_until_it_works() {
     bob.expect_text(&general, "welcome back").await;
     alice.stop();
     bob.stop();
+}
+
+/// R7: a device whose key is of a replaced vault stops uploading, forgets the key and can make
+/// a backup again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    one.c().vault_create_recovery_code().await.unwrap();
+    // Another device made a new backup: the server has another vault ID.
+    sqlx::query("UPDATE chat_vaults SET vault_id = $2 WHERE fid = $1")
+        .bind(&fid)
+        .bind(harmony_server::chat::ulid())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(!one.c().vault_status().await.unwrap().this_device_holds_key);
+    let err = one.c().vault_upload().await.unwrap_err();
+    assert_eq!(err.code(), Some(&ChatErrorCode::VaultReplaced), "{err}");
+    assert_eq!(one.c().vault_status().await.unwrap().record_count, 0);
+    assert_eq!(one.c().vault_upload().await.unwrap(), 0, "the key is gone");
+    let err = one.c().vault_create_recovery_code().await.unwrap_err();
+    assert!(err.to_string().contains("restore it"), "{err}");
+    // And deleted: a new one can be made from here.
+    sqlx::query("DELETE FROM chat_vaults WHERE fid = $1")
+        .bind(&fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    one.c().vault_create_recovery_code().await.unwrap();
+    assert!(one.c().vault_upload().await.unwrap() >= 1);
+    one.stop();
+}
+
+/// R9: nothing keeps being uploaded after the client is closed or dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_or_dropped_client_stops_uploading() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
+    for drop_only in [false, true] {
+        let (url, faults) = fault_proxy(&w.url).await;
+        w.via = Some(url);
+        let fid = w.actor();
+        let mut one = w.device(&fid).await;
+        w.via = None;
+        one.c().vault_create_recovery_code().await.unwrap();
+        one.c().vault_upload().await.unwrap();
+        faults.fail_next("POST", "/vault/records", 1000, false);
+        let left = || {
+            faults
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f.left)
+                .sum::<usize>()
+        };
+        // A second device changes an epoch: a new key, whose upload fails again and again.
+        let mut two = w.device(&fid).await;
+        for _ in 0..60 {
+            if left() < 1000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(left() < 1000, "an upload was tried");
+        if drop_only {
+            // The approving device's client is kept by the world as well.
+            w.approvers.remove(&fid);
+            one.client = None;
+        } else {
+            one.stop();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = left();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(left(), after, "uploads went on (dropped: {drop_only})");
+        two.stop();
+    }
+    harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
+}
+
+/// A server that only renews certificates, and counts the requests; `None` fails each.
+async fn renewal_stub(answer: Option<IdCert>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::http::StatusCode;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/.p2/core/v1/idcert/renew",
+        axum::routing::post(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answer.as_ref().map(IdCert::to_pem);
+            async move {
+                match answer {
+                    Some(pem) => Ok((
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "idCert": pem })),
+                    )),
+                    None => Err(StatusCode::BAD_GATEWAY),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, calls)
+}
+
+/// Starts `dev` again with the saved certificate `saved`, renewed at `renew_url`.
+async fn start_renewing(
+    w: &World,
+    dev: &Dev,
+    renew_url: &str,
+    saved: IdCert,
+) -> Result<
+    (
+        ChatClient<FileStore>,
+        ChatEvents,
+        Arc<RenewingTokenSource>,
+        Renewals,
+    ),
+    ChatError,
+> {
+    let (key, _) = dev.source.identity().unwrap();
+    let token = dev.source.token().await.unwrap();
+    let tokens = Arc::new(
+        RenewingTokenSource::new(
+            harmony_client::tls::http_client().unwrap(),
+            renew_url,
+            harmony_client::login::Hsat::new(token),
+            key,
+            saved,
+        )
+        .with_retry(Duration::from_millis(200)),
+    );
+    let renewals = tokens.subscribe();
+    let store = FileStore::open_device(&dev.dir, &dev.fid, &dev.session).unwrap();
+    let mut config = ChatClientConfig::new(&w.url).unwrap();
+    config.host = DOMAIN.to_owned();
+    let (client, events) =
+        ChatClient::start(config, tokens.clone(), store, Arc::new(w.directory.clone())).await?;
+    Ok((client, events, tokens, renewals))
+}
+
+/// R5: the renewal that the start of the client causes is applied and reported once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_during_the_start_is_applied_and_reported_once() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    let (community_id, general) = community(&one).await;
+    let _ = community_id;
+    one.stop();
+    let now = now_s();
+    // Past half its life, and newer than the certificate the engine has.
+    let saved = w.cert_of(&one, now - 3000, now + 600);
+    let renewed = w.cert_of(&one, now, now + 30 * 86400);
+    let (url, calls) = renewal_stub(Some(renewed.clone())).await;
+    let (client, _events, tokens, renewals) = start_renewing(&w, &one, &url, saved).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    client.keep_session(tokens, renewals, move |e| {
+        let _ = tx.send(e);
+    });
+    let report = tokio::time::timeout(WAIT, reports.recv()).await.unwrap();
+    assert!(
+        matches!(&report, Some(SessionEvent::CertRenewed(c)) if c.serial() == renewed.serial()),
+        "{report:?}"
+    );
+    let sent = client.send_text(&general, "new cert").await.unwrap();
+    assert_eq!(
+        sent.envelope.cert_serial,
+        serial_to_uint64s(renewed.serial()).unwrap()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), reports.recv())
+            .await
+            .is_err(),
+        "reported twice"
+    );
+    client.close();
+}
+
+/// R5, R16: an older saved certificate does not replace the engine's, and an expired one says
+/// that the session is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_saved_certificate_gives_way_and_an_expired_one_ends_the_session() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    let newest = one.source.identity().unwrap().1;
+    one.stop();
+    let now = now_s();
+    let old = w.cert_of(&one, now - 7000, now + 600);
+    let (url, calls) = renewal_stub(None).await;
+    let (client, _events, tokens, _renewals) = start_renewing(&w, &one, &url, old).await.unwrap();
+    assert_eq!(tokens.cert().serial(), newest.serial());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    client.close();
+    drop(client);
+
+    // A device that was closed for longer than its certificate lives.
+    let fid = w.actor();
+    let mut two = w.device(&fid).await;
+    two.stop();
+    std::fs::remove_file(FileStore::path_for(&two.dir, &two.fid, &two.session)).unwrap();
+    let expired = w.cert_of(&two, now - 7000, now - 10);
+    let result = start_renewing(&w, &two, &url, expired).await;
+    assert!(
+        matches!(result, Err(ChatError::SessionExpired)),
+        "{:?}",
+        result.err()
+    );
+}
+
+/// R9: the renewal stops with the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_client_stops_renewing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    one.stop();
+    let now = now_s();
+    let due = w.cert_of(&one, now - 3000, now + 600);
+    let (url, calls) = renewal_stub(None).await;
+    let (client, _events, tokens, renewals) = start_renewing(&w, &one, &url, due).await.unwrap();
+    client.keep_session(tokens, renewals, |_| {});
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(before >= 3, "retried: {before}");
+    client.close();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after = calls.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after);
 }

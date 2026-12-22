@@ -4,8 +4,10 @@
 //! Automatic renewal of the session's ID-Cert (core §9.1) against a stub of
 //! `POST /idcert/renew` that issues short-lived certificates.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -35,6 +37,8 @@ struct Home {
     calls: AtomicU32,
     /// Answer 401 from this call on (the session was revoked).
     revoked_after: AtomicU32,
+    /// Answer 502 (a server in trouble).
+    broken: AtomicBool,
     seen: Mutex<Vec<String>>,
 }
 
@@ -52,6 +56,9 @@ async fn renew(
         || call > home.revoked_after.load(Ordering::SeqCst)
     {
         return Err(StatusCode::UNAUTHORIZED);
+    }
+    if home.broken.load(Ordering::SeqCst) {
+        return Err(StatusCode::BAD_GATEWAY);
     }
     let csr = IdCsr::from_pem(body["idCsr"].as_str().unwrap()).unwrap();
     let t = now();
@@ -102,6 +109,7 @@ async fn fixture(lifetime: u64) -> Fixture {
         serial: AtomicU64::new(100),
         calls: AtomicU32::new(0),
         revoked_after: AtomicU32::new(u32::MAX),
+        broken: AtomicBool::new(false),
         seen: Mutex::new(Vec::new()),
     });
     let app = Router::new()
@@ -282,4 +290,41 @@ async fn a_network_failure_is_retried_and_does_not_end_the_session() {
     assert!(failures >= 2, "retried: {failures}");
     // The old token still works for requests meanwhile.
     assert_eq!(src.token().await.unwrap(), "hsat_good");
+}
+
+/// R6: after a renewal that just failed, the task waits; it does not spin (the browser has one
+/// thread, which a spinning task never gives back).
+#[test]
+fn a_renewal_that_just_failed_does_not_make_the_task_spin() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (f, src) = rt.block_on(async {
+            let f = fixture(4).await;
+            f.home.broken.store(true, Ordering::SeqCst);
+            let src = source(&f);
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            src.token().await.unwrap(); // the renewal fails
+            (f, src)
+        });
+        // One poll by hand, outside of Tokio's tasks and their budget, as in the browser: a
+        // task that loops without waiting never returns from it.
+        let _timers = rt.enter();
+        let mut task = std::pin::pin!(src.run(|_| Box::pin(async {})));
+        let pending = task
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending();
+        done.send((pending, f.home.calls.load(Ordering::SeqCst)))
+            .unwrap();
+    });
+    let (pending, calls) = wait
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the task yields");
+    assert!(pending);
+    assert_eq!(calls, 1, "one attempt, then a pause");
 }
