@@ -222,8 +222,10 @@ mod tests {
     #[test]
     fn a_dm_group_is_for_its_people() {
         let dm = |kind: &str| {
-            let all = list(&[json!({ "id": "d", "type": kind, "recipients": ["a@x", "b@x"],
-                "pending_recipients": [] })]);
+            let all = list(&[
+                json!({ "id": "d", "type": kind, "recipients": ["a@x", "b@x"],
+                "pending_recipients": [] }),
+            ]);
             expected_group(&all, HOST, "d").unwrap()
         };
         assert_eq!(dm("dm").participants.len(), 2);
@@ -258,7 +260,10 @@ mod tests {
         keep_people(None, &mut short);
         assert_eq!(people(&short), None);
         keep_people(Some(&full), &mut short);
-        assert_eq!((people(&short), short.name.as_deref()), (Some(3), Some("new")));
+        assert_eq!(
+            (people(&short), short.name.as_deref()),
+            (Some(3), Some("new"))
+        );
         // A full list counts, also a shorter one.
         let mut left = dm(
             "group_dm",
@@ -266,7 +271,10 @@ mod tests {
         );
         keep_people(Some(&full), &mut left);
         assert_eq!(people(&left), Some(2));
-        assert_eq!(people(&dm("dm", json!({ "recipients": ["a@x", "b@x"] }))), Some(2));
+        assert_eq!(
+            people(&dm("dm", json!({ "recipients": ["a@x", "b@x"] }))),
+            Some(2)
+        );
         assert_eq!(people(&dm("dm", json!({ "recipients": ["a@x"] }))), None);
     }
 }

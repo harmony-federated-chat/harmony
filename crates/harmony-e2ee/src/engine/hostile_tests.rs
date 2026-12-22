@@ -1136,7 +1136,10 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
 
         let used = [gid.clone()].into();
         let e = w.engine(&d);
-        assert!(e.note_no_member(common::HOST, COMMUNITY, MALLORY, &used).unwrap());
+        assert!(
+            e.note_no_member(common::HOST, COMMUNITY, MALLORY, &used)
+                .unwrap()
+        );
         assert_eq!(e.members_to_ask(&gid, false).unwrap(), [].into());
         let why = e.held_by(&gid).unwrap();
         assert_eq!((why.device, why.reason), (m.clone(), HoldReason::NotMember));
@@ -1154,8 +1157,14 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
         w.pump();
         let e = w.engine(&d);
         assert_eq!(e.held_by(&gid), None);
-        assert_eq!(e.take_gone(common::HOST, COMMUNITY, &used).unwrap(), [MALLORY]);
-        assert_eq!(e.take_gone(common::HOST, COMMUNITY, &used).unwrap(), [""; 0]);
+        assert_eq!(
+            e.take_gone(common::HOST, COMMUNITY, &used).unwrap(),
+            [MALLORY]
+        );
+        assert_eq!(
+            e.take_gone(common::HOST, COMMUNITY, &used).unwrap(),
+            [""; 0]
+        );
         say(&mut w, &d, &gid).unwrap();
     }
 }
@@ -1182,7 +1191,10 @@ fn members_come_and_go_in_any_order() {
     clock.advance(10);
     let used = [gid.clone()].into();
     let e = w.engine(&a);
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
+    assert!(
+        e.note_no_member(common::HOST, COMMUNITY, BOB, &used)
+            .unwrap()
+    );
     e.note_members(common::HOST, COMMUNITY, [BOB.to_owned()], Some(asked))
         .unwrap();
     assert_eq!(e.held_by(&gid).unwrap().reason, HoldReason::NotMember);
@@ -1194,7 +1206,10 @@ fn members_come_and_go_in_any_order() {
         e.members_to_ask(&gid, true).unwrap(),
         [BOB.to_owned()].into()
     );
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
+    assert!(
+        e.note_no_member(common::HOST, COMMUNITY, BOB, &used)
+            .unwrap()
+    );
     clock.advance(5_000);
     assert_eq!(e.quiet_for(&gid), None);
     let r = say(&mut w, &a, &gid);
@@ -1213,7 +1228,10 @@ fn members_come_and_go_in_any_order() {
     reload(&mut w);
     say(&mut w, &a, &gid).unwrap();
     let e = w.engine(&a);
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
+    assert!(
+        e.note_no_member(common::HOST, COMMUNITY, BOB, &used)
+            .unwrap()
+    );
     reload(&mut w);
     let r = say(&mut w, &a, &gid);
     assert!(is_unknown(&r), "{r:?}");
@@ -1230,7 +1248,10 @@ fn members_come_and_go_in_any_order() {
     w.reconcile(&gid, &a, &[], &[b], false).unwrap();
     w.pump();
     let e = w.engine(&a);
-    assert!(!e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
+    assert!(
+        !e.note_no_member(common::HOST, COMMUNITY, BOB, &used)
+            .unwrap()
+    );
     say(&mut w, &a, &gid).unwrap();
 }
 
@@ -1249,14 +1270,20 @@ fn an_old_group_accuses_nobody_and_is_still_not_used() {
     // The channel got another group while he was being removed: he is gone, and that is said once.
     assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [BOB]);
     assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [""; 0]);
-    assert_eq!(e.people_in_groups(host, COMMUNITY, &none).unwrap(), [].into());
+    assert_eq!(
+        e.people_in_groups(host, COMMUNITY, &none).unwrap(),
+        [].into()
+    );
     assert_eq!(e.groups_with_outsiders(host, COMMUNITY, &none).unwrap(), []);
     assert!(!e.note_no_member(host, COMMUNITY, BOB, &none).unwrap());
     let r = say(&mut w, &a, &gid);
     assert!(is_refused(&r), "{r:?}");
     // A channel names it again: he is there.
     let e = w.engine(&a);
-    assert_eq!(e.groups_with_outsiders(host, COMMUNITY, &used).unwrap(), [gid]);
+    assert_eq!(
+        e.groups_with_outsiders(host, COMMUNITY, &used).unwrap(),
+        [gid]
+    );
     assert_eq!(e.take_gone(host, COMMUNITY, &used).unwrap(), [""; 0]);
     assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [BOB]);
 }

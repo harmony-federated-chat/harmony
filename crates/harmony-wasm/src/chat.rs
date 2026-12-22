@@ -648,7 +648,7 @@ macro_rules! chat_methods {
 
 /// A chat error as a JavaScript `Error`. A sensitive action the user must confirm is named
 /// `StepUpRequired` and has the challenge's `nonce`, for `StepUp.start`; the key backup's
-/// errors are named too (`ChatErrorName`).
+/// errors and `ChannelOpened` are named too (`ChatErrorName`).
 #[allow(clippy::needless_pass_by_value)] // for `map_err`
 pub(crate) fn chat_error(err: ChatError) -> JsValue {
     match &err {
@@ -659,6 +659,7 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
         }
         ChatError::SessionExpired => named_error("SessionExpired", &err.to_string()),
         ChatError::NoVault => named_error("NoVault", &err.to_string()),
+        ChatError::ChannelOpened => named_error("ChannelOpened", &err.to_string()),
         ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
         _ => js_error(&err),
     }

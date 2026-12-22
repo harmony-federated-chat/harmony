@@ -1008,8 +1008,7 @@ impl<S: ClientStorage> Inner<S> {
         else {
             return;
         };
-        let again: BoxFuture<'static, ()> =
-            Box::pin(async move { this.voice_push_keys().await });
+        let again: BoxFuture<'static, ()> = Box::pin(async move { this.voice_push_keys().await });
         super::super::life::spawn(&self.life, again);
     }
 

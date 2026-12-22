@@ -372,6 +372,7 @@ impl<S: ClientStorage> Inner<S> {
         let Some(registry) = self.registry.upgrade() else {
             return Ok(());
         };
+        self.forget_channels_of(id);
         let (host, id) = (self.host.clone(), id.to_owned());
         super::life::spawn(&self.life, async move {
             registry.list_community(&host, &id, false).await;

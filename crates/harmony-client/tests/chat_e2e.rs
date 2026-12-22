@@ -6940,7 +6940,7 @@ async fn whoever_leaves_is_gone_although_an_old_group_has_them() {
         }))
         .await;
     for _ in 0..2 {
-        assert_eq!(shown(&alice, &community_id).await, [alice_fid.clone()]);
+        assert_eq!(shown(&alice, &community_id).await, [alice_fid.as_str()]);
         alice.c().send_text(&general, "alone").await.unwrap();
         tokio::time::sleep(Duration::from_secs(14)).await;
         assert_eq!(refusals(&mut alice).await, [""; 0]);
@@ -7000,10 +7000,7 @@ async fn a_call_goes_on_when_the_news_about_a_member_comes_by_itself() {
     })
     .await;
     // The application opens her profile.
-    bob.c()
-        .get_member(&community_id, &carol_fid)
-        .await
-        .unwrap();
+    bob.c().get_member(&community_id, &carol_fid).await.unwrap();
     joining.await.unwrap().unwrap();
     eventually("the call goes on", || {
         let last = media.keys().last().cloned();
@@ -7133,9 +7130,7 @@ async fn a_call_in_a_channel_that_opens_waits_until_the_app_knows() {
     let (community_id, _) = community(&alice).await;
     join(&alice, &community_id, &carol).await;
     let room = voice_channel(&alice, &community_id, "lounge").await;
-    let set = |overwrites: serde_json::Value| {
-        serde_json::json!({ "inherit_overwrites": false, "overwrites": overwrites })
-    };
+    let set = |overwrites: serde_json::Value| serde_json::json!({ "inherit_overwrites": false, "overwrites": overwrites });
     let hidden = serde_json::json!([
         { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
     ]);

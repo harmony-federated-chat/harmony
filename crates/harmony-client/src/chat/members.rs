@@ -124,7 +124,8 @@ impl<S: ClientStorage> Inner<S> {
                 r.map(|()| false)
             }
             "member.remove" => {
-                let stays = engine.note_no_member(&self.host, community, fid, &self.groups_in_use());
+                let stays =
+                    engine.note_no_member(&self.host, community, fid, &self.groups_in_use());
                 if !matches!(stays, Ok(true))
                     && let Some(shown) = lock(&self.lists.shown).get_mut(community)
                 {
@@ -202,7 +203,10 @@ impl<S: ClientStorage> Inner<S> {
             return Ok(());
         };
         let result = self.ask_about(&community, people).await;
-        *failed = result.as_ref().err().map(|e| (Instant::now(), e.to_string()));
+        *failed = result
+            .as_ref()
+            .err()
+            .map(|e| (Instant::now(), e.to_string()));
         result
     }
 
@@ -310,7 +314,8 @@ impl<S: ClientStorage> Inner<S> {
                 ..
             }) => {
                 let mut engine = self.engine.lock().await;
-                let stays = engine.note_no_member(&self.host, community, fid, &self.groups_in_use())?;
+                let stays =
+                    engine.note_no_member(&self.host, community, fid, &self.groups_in_use())?;
                 Self::save(&engine);
                 drop(engine);
                 if !stays {
@@ -358,11 +363,11 @@ impl<S: ClientStorage> Inner<S> {
                 break;
             }
         }
-        let mut missing = self
-            .engine
-            .lock()
-            .await
-            .people_in_groups(&self.host, community, &self.groups_in_use())?;
+        let mut missing = self.engine.lock().await.people_in_groups(
+            &self.host,
+            community,
+            &self.groups_in_use(),
+        )?;
         missing.retain(|fid| !members.contains_key(fid));
         for fid in &missing {
             members.insert(fid.clone(), only_named(community, fid));

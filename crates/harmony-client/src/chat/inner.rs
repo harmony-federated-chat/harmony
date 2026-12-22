@@ -668,7 +668,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// This user left the community: its channels name no groups any more.
-    fn forget_channels_of(&self, community: &str) {
+    pub(crate) fn forget_channels_of(&self, community: &str) {
         self.channels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1087,26 +1087,11 @@ impl<S: ClientStorage> Inner<S> {
                             self.forget(id);
                         }
                     }
-                    "community.create" | "community.remove" => {
-                        if name == "community.remove"
-                            && let Some(id) = data["community_id"].as_str()
-                        {
-                            self.forget_channels_of(id);
-                        }
-                        self.on_community(name, data)?;
-                    }
+                    "community.create" | "community.remove" => self.on_community(name, data)?,
                     _ => self.note_objects(name, data),
                 }
                 if !self.on_member(name, data).await {
                     self.tell(name, data).await;
-                }
-                if matches!(
-                    name,
-                    "channel.create" | "channel.update" | "dm.create" | "dm.update"
-                ) {
-                    // A voice channel's scope may have changed (harmony-voice §6.4), or who is
-                    // in a DM. The application has been told.
-                    self.voice_push_keys().await;
                 }
                 if name == "device.remove"
                     && self.home
@@ -1138,9 +1123,13 @@ impl<S: ClientStorage> Inner<S> {
             name,
             "dm.create" | "dm.update" | "channel.create" | "channel.update"
         ) && let Ok(c) = serde_json::from_value::<Channel>(data.clone())
-            && c.community_id.is_none()
         {
-            self.note_participants(&[c]).await;
+            if c.community_id.is_none() {
+                self.note_participants(&[c]).await;
+            }
+            // A voice channel's scope may have changed (harmony-voice §6.4), or who is in a DM.
+            // The application has been told.
+            self.voice_push_keys().await;
         }
     }
 
@@ -1531,10 +1520,7 @@ impl<S: ClientStorage> Inner<S> {
                     Err(err) => {
                         late = true;
                         tracing::warn!(%err, group = %gid, "the group is not up to date yet");
-                        if is_not_approved(&err)
-                            && refusals >= 3
-                            && this.is_left_over(&gid).await
-                        {
+                        if is_not_approved(&err) && refusals >= 3 && this.is_left_over(&gid).await {
                             // Nobody is ever removed from it. If a channel gets it again, this
                             // starts again.
                             let mut settling = this.settling();
