@@ -6,6 +6,7 @@
 //! `ApiError` with `?`. A new feature adds a repository struct here (or a
 //! submodule when it grows) and a getter on `AppState`.
 
+mod cleanup;
 pub mod sessions;
 
 use sqlx::PgPool;
@@ -18,6 +19,8 @@ mod migration;
 mod personas;
 mod services;
 
+pub(crate) use cleanup::spawn_sweeper;
+pub use cleanup::sweep_expired;
 pub use actors::{
     Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
 };

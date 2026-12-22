@@ -16,7 +16,7 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -44,6 +44,7 @@ use crate::{
     },
     gateway::SessionAuthenticator,
     identity::now_secs,
+    routes::invite_page::limit_starts,
 };
 
 /// How long a challenge string can be answered.
@@ -79,7 +80,11 @@ fn no_store(mut response: Response) -> Response {
 
 /// `GET /session/auth`: a fresh challenge string, as its canonical JSON. The
 /// bytes of the body are exactly what the actor signs.
-async fn challenge(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn challenge(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    limit_starts(&state, "key trials", &request)?;
     let expires = now_secs() + CHALLENGE_TTL_SECS;
     let challenge =
         ChallengeString::generate(&mut rand::rngs::OsRng, &state.config.domain, expires).map_err(

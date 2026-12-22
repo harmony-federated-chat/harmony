@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: starting a sign-in (`GET /auth/authorize`) or a key trial (`GET /session/auth`) is limited to 60 per client address in 5 minutes (`429`). Once a minute the server deletes expired login attempts (with the identity provider's code verifier), key-trial challenges, unused sensitive-action challenges, authorization codes (used ones after a day) and dead sessions (never collected, or revoked or expired for 30 days with a later one of the same account).
 - Server: an answer from another server is read only up to 1 MiB, also without a `Content-Length`; before, one could stream without limit. At most 4 fetches run at once to one server and 64 in total, waiting up to 10 seconds for a place.
 - Server: an attachment upload is checked (slot, caller) before its content is read, and streams to a temporary file in `chat_storage_dir/attachments/tmp/` with the announced size as the limit; downloads stream, seeking for `Range`. Temporary files a crash leaves are removed after an hour.
 - Server: the upload routes (data import, re-signing commit, RawR upload) check the caller before they read the body, and each stops at its own limit, counted after decompression; before, anyone could make the server hold hundreds of MiB per small request. `POST /import` refuses `Content-Encoding` (`415`), and an actor runs one import at a time (`429`). The RawR access route is back under the general body limit.

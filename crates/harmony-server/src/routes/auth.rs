@@ -32,6 +32,7 @@ use crate::{
     error::{ApiError, ErrorCode, FieldError},
     idp::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH},
     repo::sessions::{CodeOutcome, LoginAttempt, NewCode, NewSession, SessionRepo},
+    routes::invite_page::limit_starts,
 };
 
 const AUTHORIZE: &str = "/auth/authorize";
@@ -124,7 +125,9 @@ struct AuthorizeParams {
 async fn authorize(
     State(state): State<AppState>,
     Query(params): Query<AuthorizeParams>,
+    request: Request,
 ) -> Result<Response, ApiError> {
+    limit_starts(&state, "sign-ins", &request)?;
     let mut errors = Vec::new();
     let mut bad = |field: &str, message: &str| errors.push(FieldError::new(field, message));
     if params.response_type.as_deref() != Some("code") {

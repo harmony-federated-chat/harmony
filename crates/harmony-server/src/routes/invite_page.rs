@@ -22,6 +22,7 @@ use axum::{
 use crate::{
     AppState,
     chat::now_ms,
+    error::{ApiError, ErrorCode},
     signup::{PER_INVITE_PER_HOUR, PER_IP_PER_HOUR, TOKEN_TTL},
 };
 
@@ -234,6 +235,27 @@ pub(super) fn client_ip(request: &Request) -> String {
         return forwarded.to_owned();
     }
     peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
+}
+
+/// Sign-ins and key trials one address may start in [`START_WINDOW`]. Each stores a row, and
+/// anyone may ask.
+const MAX_STARTS: usize = 60;
+const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Counts a start of `what` against the caller's address.
+pub(super) fn limit_starts(
+    state: &AppState,
+    what: &str,
+    request: &Request,
+) -> Result<(), ApiError> {
+    let key = format!("{what}:{}", client_ip(request));
+    state
+        .start_limits
+        .check(&key, MAX_STARTS, START_WINDOW)
+        .map_err(|_| {
+            ApiError::new(ErrorCode::RateLimited)
+                .detail(format!("too many {what}; wait a few minutes"))
+        })
 }
 
 /// `POST /invite/<code>/signup`: makes a signup token and sends the browser to the provider.

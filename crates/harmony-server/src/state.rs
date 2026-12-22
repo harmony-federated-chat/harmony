@@ -43,6 +43,8 @@ pub struct AppState {
     pub signup: Option<Arc<dyn SignupIssuer>>,
     /// Rate limits of the signup start.
     pub signup_limits: Arc<crate::chat::RateLimiter>,
+    /// Rate limits of the requests that store a row for anyone who asks.
+    pub(crate) start_limits: Arc<crate::chat::RateLimiter>,
     /// The extensions that store messages, for migrations (core §12).
     pub migration: Arc<crate::migration::Migration>,
     /// The voice media server, when one is running (started by the binary from
@@ -119,6 +121,7 @@ impl AppState {
             tokens,
             signup,
             signup_limits: Arc::new(crate::chat::RateLimiter::default()),
+            start_limits: Arc::new(crate::chat::RateLimiter::default()),
             voice_sfu: None,
             migration,
         }
