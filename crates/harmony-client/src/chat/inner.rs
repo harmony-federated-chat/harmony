@@ -1871,10 +1871,6 @@ impl<S: ClientStorage> Inner<S> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dropped = {
             let mut edits = self.queued_edits();
-            // The host may announce an edit more than once.
-            if edits.iter().any(|e| e.data == *data) {
-                return;
-            }
             edits.push(QueuedEdit {
                 data: data.clone(),
                 attempts: 0,
