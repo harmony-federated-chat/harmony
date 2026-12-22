@@ -754,6 +754,9 @@ impl<S: ClientStorage> Inner<S> {
             Ok(media) => media,
             Err(err) => {
                 self.take_pending(&conn);
+                // The cache must not show us in the room until the host's `voice_state.remove`.
+                lock(&self.voice.cache)
+                    .remove(&json!({ "channel_id": channel_id, "connection_id": conn }));
                 // The host holds a connection now: give it back.
                 self.voice_give_back(&api, &path, joins).await;
                 return Err(err);
