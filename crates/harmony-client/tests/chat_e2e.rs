@@ -126,10 +126,16 @@ impl HomeServer {
 
     fn issue(&mut self, fid: &str, session: &str) -> (SigningKey, IdCert) {
         let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let cert = self.issue_with(&key, fid, session);
+        (key, cert)
+    }
+
+    /// A new certificate for the same key and session, as a renewal gives.
+    fn issue_with(&mut self, key: &SigningKey, fid: &str, session: &str) -> IdCert {
         let csr = IdCsr::actor(
             &fid.parse::<Fid>().unwrap(),
             session.parse::<SessionId>().unwrap(),
-            &key,
+            key,
         )
         .unwrap();
         let validity = ValidityPeriod {
@@ -146,7 +152,7 @@ impl HomeServer {
         )
         .unwrap();
         self.next_serial += 1;
-        (key, cert)
+        cert
     }
 }
 
@@ -186,6 +192,8 @@ struct World {
     sfu: Arc<harmony_server::voice::testing::FakeSfu>,
     /// The voice extension, to hold requests at its test gates.
     voice: harmony_server::voice::VoiceHandle,
+    /// The next device reaches the server's HTTP API through this fault proxy.
+    via: Option<String>,
 }
 
 fn hex(n: usize) -> String {
@@ -263,6 +271,7 @@ impl World {
             _attachments: attachments,
             sfu,
             voice: voice_handle,
+            via: None,
         })
     }
 
@@ -356,6 +365,7 @@ impl World {
             client: None,
             events: None,
             dir: self.data.path().to_path_buf(),
+            via: self.via.clone(),
         };
         dev.boot(self).await;
         dev
@@ -369,6 +379,8 @@ struct Dev {
     client: Option<ChatClient<FileStore>>,
     events: Option<ChatEvents>,
     dir: PathBuf,
+    /// A fault proxy in front of the HTTP API (the gateway connects directly).
+    via: Option<String>,
 }
 
 impl Dev {
@@ -377,6 +389,10 @@ impl Dev {
         let store = FileStore::open_device(&self.dir, &self.fid, &self.session).unwrap();
         let mut config = ChatClientConfig::new(&world.url).unwrap();
         config.host = DOMAIN.to_owned();
+        if let Some(proxy) = &self.via {
+            config.gateway_url = Some(harmony_client::gateway::gateway_url(&world.url));
+            config.server_url.clone_from(proxy);
+        }
         let (client, mut events) = ChatClient::start(
             config,
             self.source.clone(),
@@ -4175,4 +4191,308 @@ async fn call_state_an_installed_app_join_ends_a_pending_rejoin() {
     // The rejoin waits 1 s: it must find the app's join newer and leave the device alone.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(bob.c().voice_own().unwrap().channel_id, two);
+}
+
+// ---- fault injection ----------------------------------------------------------------
+
+/// Requests to fail: `method`, a part of the path, how many, and whether the request still
+/// reaches the server first (the answer is lost) or not.
+struct Fault {
+    method: String,
+    contains: String,
+    left: usize,
+    after: bool,
+}
+
+#[derive(Clone, Default)]
+struct Faults(Arc<std::sync::Mutex<Vec<Fault>>>);
+
+impl Faults {
+    fn fail_next(&self, method: &str, contains: &str, n: usize, after: bool) {
+        self.0.lock().unwrap().push(Fault {
+            method: method.to_owned(),
+            contains: contains.to_owned(),
+            left: n,
+            after,
+        });
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    /// The fault that applies to this request, if any (`Some(after)`).
+    fn take(&self, method: &str, uri: &str) -> Option<bool> {
+        let mut faults = self.0.lock().unwrap();
+        let f = faults
+            .iter_mut()
+            .find(|f| f.left > 0 && f.method == method && uri.contains(&f.contains))?;
+        f.left -= 1;
+        Some(f.after)
+    }
+}
+
+/// An HTTP forwarder in front of `target` that fails requests on demand with a 502.
+async fn fault_proxy(target: &str) -> (String, Faults) {
+    use axum::body::Body;
+    use axum::http::{Response, StatusCode};
+    let faults = Faults::default();
+    let state = (
+        target.trim_end_matches('/').to_owned(),
+        faults.clone(),
+        reqwest::Client::new(),
+    );
+    let app = axum::Router::new()
+        .fallback(
+            |axum::extract::State((target, faults, http)): axum::extract::State<(
+                String,
+                Faults,
+                reqwest::Client,
+            )>,
+             req: axum::extract::Request| async move {
+                let bad = || {
+                    Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(Body::empty())
+                        .unwrap()
+                };
+                let (parts, body) = req.into_parts();
+                let uri = parts
+                    .uri
+                    .path_and_query()
+                    .map_or_else(String::new, |p| p.as_str().to_owned());
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let fault = faults.take(parts.method.as_str(), &uri);
+                if fault == Some(false) {
+                    return bad();
+                }
+                let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap();
+                let mut rb = http.request(method, format!("{target}{uri}")).body(bytes);
+                for (k, v) in &parts.headers {
+                    let name = k.as_str();
+                    if !["host", "connection", "transfer-encoding", "content-length"]
+                        .contains(&name)
+                    {
+                        rb = rb.header(name, v.as_bytes());
+                    }
+                }
+                let Ok(resp) = rb.send().await else {
+                    return bad();
+                };
+                let mut out = Response::builder().status(resp.status().as_u16());
+                for (k, v) in resp.headers() {
+                    let name = k.as_str();
+                    if !["connection", "transfer-encoding", "content-length"].contains(&name) {
+                        out = out.header(name, v.as_bytes());
+                    }
+                }
+                let body = resp.bytes().await.unwrap_or_default();
+                if fault == Some(true) {
+                    return bad();
+                }
+                out.body(Body::from(body)).unwrap()
+            },
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, faults)
+}
+
+/// K4: a commit request that fails does not lose a message, an edit, or a page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_catch_up_loses_no_message_edit_or_page() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    // Bob's state before Carol joins (a new epoch); he comes back with exactly that state,
+    // behind the epoch, with the commit requests failing.
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol
+        .c()
+        .send_text(&general, "carol is here")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "carol is here").await;
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    let sent = alice.c().send_text(&general, "late").await.unwrap();
+    // The message shows up (pending), and the page lists the others.
+    bob.expect(|e| match e {
+        Event::MessageCreated(m) if m.text().is_none() && m.channel_id == general => Some(()),
+        _ => None,
+    })
+    .await;
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().any(|m| m.text() == Some("before")));
+    // The edit's original cannot be fetched either, at first.
+    faults.fail_next("GET", &format!("/messages/{}", sent.id), 1, false);
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "late, edited")
+        .await
+        .unwrap();
+    faults.clear();
+    // Without a reload: the message decrypts, and the edit arrives.
+    bob.expect_text(&general, "late").await;
+    let edit = bob
+        .expect(|e| match e {
+            Event::MessageUpdated { edit: Some(b), .. } => Some(b.text.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(edit, "late, edited");
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
+/// E11: a failed upload to the vault is repeated until the key is in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_vault_upload_is_repeated() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    w.via = None;
+    one.c().vault_create_recovery_code().await.unwrap();
+    one.c().vault_upload().await.unwrap();
+    let before = one.c().vault_status().await.unwrap().record_count;
+    faults.fail_next("POST", "/vault/records", 2, false);
+    let mut two = w.device(&fid).await;
+    let mut seen = before;
+    for _ in 0..60 {
+        seen = one.c().vault_status().await.unwrap().record_count;
+        if seen > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
+    assert!(
+        seen > before,
+        "the key reached the vault after the failures"
+    );
+    assert!(
+        faults
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.left)
+            .sum::<usize>()
+            < 2,
+        "at least one upload failed first"
+    );
+    one.stop();
+    two.stop();
+}
+
+/// A device rejoins by external commit (as after lost state); the answer is lost after the host
+/// took the commit: the device finds out, keeps its key, and messages work both ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_an_external_join_still_works() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut bob = w.device(&bob_fid).await;
+    w.via = None;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    let gid: String =
+        sqlx::query_scalar("SELECT group_id FROM chat_groups WHERE community_id = $1")
+            .bind(&community_id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    faults.fail_next("POST", "/commits", 1, true);
+    // The host takes the commit but the answer never arrives.
+    let _ = bob.c().rejoin_group_for_tests(&gid).await;
+    bob.c().send_text(&general, "to alice").await.unwrap();
+    alice.expect_text(&general, "to alice").await;
+    alice.c().send_text(&general, "to bob").await.unwrap();
+    bob.expect_text(&general, "to bob").await;
+    assert_eq!(
+        faults
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.left)
+            .sum::<usize>(),
+        0,
+        "the fault was used"
+    );
+    alice.stop();
+    bob.stop();
+}
+
+/// K3: a renewed certificate, given to the client with `refresh_identity`, is the one it signs
+/// with from then on (the renewal itself is tested in `renew.rs`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_certificate_is_applied_to_the_client() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "old cert").await.unwrap();
+    let old = bob.expect_text(&general, "old cert").await;
+    let (key, _) = alice.source.identity().unwrap();
+    let renewed = w.home.issue_with(&key, &alice.fid, &alice.session);
+    w.certs.insert(
+        &alice.fid,
+        &alice.session,
+        &serial_to_uint64s(renewed.serial()).unwrap(),
+        CertLookup::Verified(key.verifying_key()),
+    );
+    w.directory
+        .0
+        .write()
+        .unwrap()
+        .get_mut(&(alice.fid.clone(), alice.session.clone()))
+        .unwrap()
+        .certs
+        .push(renewed.clone());
+    let tokens = StaticTokenSource::new("unused".to_owned(), key, renewed);
+    alice.c().refresh_identity(&tokens).await.unwrap();
+    alice.c().send_text(&general, "new cert").await.unwrap();
+    let new = bob.expect_text(&general, "new cert").await;
+    assert_ne!(old.envelope.cert_serial, new.envelope.cert_serial);
+    alice.stop();
+    bob.stop();
 }

@@ -363,6 +363,21 @@ impl<S: ClientStorage> ChatClient<S> {
         });
     }
 
+    /// Rejoins a group by external commit as after lost state (§4.4.7); for tests.
+    ///
+    /// # Errors
+    ///
+    /// If the id is malformed or the join fails.
+    #[doc(hidden)]
+    pub async fn rejoin_group_for_tests(&self, group_id: &str) -> ChatResult<()> {
+        let gid = harmony_e2ee::B64::decode(group_id)
+            .map(harmony_e2ee::B64)
+            .ok_or_else(|| ChatError::protocol("group id"))?;
+        self.inner
+            .external_join(&gid, harmony_e2ee::wire::CommitKind::Resync)
+            .await
+    }
+
     /// Replaces the session's ID-Cert after renewal (core §9.1).
     ///
     /// # Errors

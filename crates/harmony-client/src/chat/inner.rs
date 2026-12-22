@@ -99,6 +99,16 @@ pub(crate) struct Inner<S: ClientStorage> {
     pending_retry: std::sync::atomic::AtomicBool,
 }
 
+/// The host answered and said no (an error code with a 4xx status). Anything else (the
+/// network, a timeout, a 5xx) leaves open whether it took the request.
+fn is_refusal(err: &ChatError) -> bool {
+    matches!(
+        err,
+        ChatError::Api { status: 400..=499, code, .. }
+            if !matches!(code, ChatErrorCode::Other(c) if c.starts_with("HTTP_"))
+    )
+}
+
 fn b64_of(value: &Value) -> ChatResult<B64> {
     value
         .as_str()
@@ -689,8 +699,8 @@ impl<S: ClientStorage> Inner<S> {
             .filter_map(|g| b64_of(&g["group"]["group_id"]).ok())
             .collect();
         self.vault_upload_soon().await;
-        // A join that was posted but never answered (a crash, a lost answer) has no key and
-        // an unknown fate: drop it and rejoin, which also replaces a leaf that was accepted.
+        // A join that was posted but never answered (a crash, a lost answer) has no key: find
+        // out whether the host took it, and rejoin if it did not.
         let unanswered = self
             .engine
             .lock()
@@ -698,18 +708,8 @@ impl<S: ClientStorage> Inner<S> {
             .unconfirmed_external_joins()
             .unwrap_or_default();
         for gid in unanswered {
-            tracing::warn!(group = %gid, "an external join was never answered; rejoining");
-            let dropped = {
-                let mut engine = self.engine.lock().await;
-                let r = engine.external_join_rejected(&gid);
-                Self::save(&engine);
-                r
-            };
-            if let Err(err) = dropped {
-                tracing::warn!(%err, "dropping the unanswered join failed");
-            } else if let Err(err) = self.external_join(&gid, CommitKind::Resync).await {
-                tracing::warn!(%err, "rejoining failed");
-            }
+            tracing::warn!(group = %gid, "an external join was never answered; asking the host");
+            self.settle_or_retry(&gid).await;
         }
         if let Err(err) = self.sync_mls(&groups).await {
             tracing::warn!(%err, "resynchronising the encryption state failed");
@@ -1011,12 +1011,12 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    async fn on_commit(&self, data: &Value) -> ChatResult<()> {
+    async fn on_commit(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let ev: CommitEvent = parse(data, "mls.commit")?;
         self.apply_commit(&ev).await
     }
 
-    async fn apply_commit(&self, ev: &CommitEvent) -> ChatResult<()> {
+    async fn apply_commit(self: &Arc<Self>, ev: &CommitEvent) -> ChatResult<()> {
         let mut attempt = 0;
         loop {
             let result = {
@@ -1103,7 +1103,28 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Joins a group by external commit (§4.4.5) or rejoins it after lost state (§4.4.7).
-    async fn external_join(&self, gid: &B64, kind: CommitKind) -> ChatResult<()> {
+    ///
+    /// Only an answer that refuses the commit counts as a rejection. When the answer is lost
+    /// (the network, a timeout, a 5xx) the host may have taken the commit: the join stays
+    /// unconfirmed until the host's commits tell, so a key is never stored for a join that
+    /// failed and never lost for one that worked.
+    pub(crate) async fn external_join(
+        self: &Arc<Self>,
+        gid: &B64,
+        kind: CommitKind,
+    ) -> ChatResult<()> {
+        for _ in 0..3 {
+            if self.external_join_once(gid, kind).await? {
+                return Ok(());
+            }
+        }
+        Err(ChatError::protocol(
+            "the host kept refusing the external join",
+        ))
+    }
+
+    /// One attempt. `false`: the commit did not win and the state was dropped; try again.
+    async fn external_join_once(self: &Arc<Self>, gid: &B64, kind: CommitKind) -> ChatResult<bool> {
         let group: Group = self
             .api
             .typed(Method::GET, &format!("/mls/groups/{gid}"), &[], None)
@@ -1127,14 +1148,103 @@ impl<S: ClientStorage> Inner<S> {
                 Self::save(&engine);
                 drop(engine);
                 self.keys_updated().await;
-                Ok(())
+                Ok(true)
             }
-            Err(err) => {
+            Err(err) if is_refusal(&err) => {
                 engine.external_join_rejected(gid)?;
                 Self::save(&engine);
                 Err(err)
             }
+            Err(err) => {
+                drop(engine);
+                tracing::warn!(%err, "the answer to an external join is unknown; asking the host");
+                match self.settle_unanswered_join(gid).await {
+                    Ok(joined) => Ok(joined),
+                    Err(again) => {
+                        tracing::warn!(%again, "cannot tell yet whether the join worked");
+                        self.settle_later(gid.clone());
+                        Err(err)
+                    }
+                }
+            }
         }
+    }
+
+    /// Asks the host whether it stored the commit of an unconfirmed external join as the next
+    /// epoch's. If so the join is confirmed and its key stored (`true`); if not, the join is
+    /// dropped (`false`).
+    async fn settle_unanswered_join(&self, gid: &B64) -> ChatResult<bool> {
+        let Some((base, commit)) = self
+            .engine
+            .lock()
+            .await
+            .unconfirmed_join_commit(gid)
+            .map_err(|e| ChatError::protocol(e.to_string()))?
+        else {
+            return Ok(true);
+        };
+        let page = self
+            .api
+            .get(&format!(
+                "/mls/groups/{gid}/commits?after_epoch={base}&limit=1"
+            ))
+            .await?;
+        let won = page["items"]
+            .as_array()
+            .and_then(|i| i.first())
+            .is_some_and(|item| {
+                item["epoch"].as_u64() == Some(base + 1)
+                    && b64_of(&item["commit"]).ok() == Some(commit)
+            });
+        let mut engine = self.engine.lock().await;
+        if won {
+            engine.external_join_accepted(gid)?;
+        } else {
+            engine.external_join_rejected(gid)?;
+        }
+        Self::save(&engine);
+        drop(engine);
+        if won {
+            self.keys_updated().await;
+        }
+        Ok(won)
+    }
+
+    /// Settles an unconfirmed join now; when that cannot be told yet, again later.
+    async fn settle_or_retry(self: &Arc<Self>, gid: &B64) {
+        match self.settle_unanswered_join(gid).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = self.external_join(gid, CommitKind::ExternalJoin).await {
+                    tracing::warn!(%err, "rejoining failed");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "cannot tell yet whether the join worked");
+                self.settle_later(gid.clone());
+            }
+        }
+    }
+
+    fn settle_later(self: &Arc<Self>, gid: B64) {
+        let this = Arc::clone(self);
+        crate::rt::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            for _ in 0..8 {
+                crate::rt::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+                match this.settle_unanswered_join(&gid).await {
+                    Ok(true) => return,
+                    Ok(false) => {
+                        if let Err(err) = this.external_join(&gid, CommitKind::ExternalJoin).await {
+                            tracing::warn!(%err, "rejoining failed");
+                        }
+                        return;
+                    }
+                    Err(err) => tracing::debug!(%err, "still cannot tell whether the join worked"),
+                }
+            }
+        });
     }
 
     async fn on_welcome(&self, data: &Value) -> ChatResult<()> {
@@ -1490,6 +1600,20 @@ impl<S: ClientStorage> Inner<S> {
                     break;
                 }
             }
+            // What is still unreadable now is shown without its edit rather than held back.
+            let stuck: Vec<Value> = std::mem::take(
+                &mut *this
+                    .edits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for data in stuck {
+                this.emit(Event::MessageUpdated {
+                    channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+                    message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
+                    edit: None,
+                });
+            }
             this.pending_retry
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         });
@@ -1556,9 +1680,19 @@ impl<S: ClientStorage> Inner<S> {
             .api
             .get(&format!("/channels/{channel_id}/messages/{message_id}"))
             .await?;
-        let edit = match self.decrypt(&env).await {
+        let mut decrypted = self.decrypt(&env).await;
+        if matches!(decrypted, Decrypted::PendingEpoch) {
+            // The edit is from an epoch this device has not reached: catch up first. A failure
+            // keeps the edit queued instead of dropping it.
+            self.catch_up(&env.group_id).await?;
+            decrypted = self.decrypt(&env).await;
+        }
+        let edit = match decrypted {
             Decrypted::Ready(r) if original["author"] == r.payload.author.as_str() => {
                 Some(body_from(&r.payload.body, r.verification))
+            }
+            Decrypted::PendingEpoch | Decrypted::PendingKey | Decrypted::PendingVerify => {
+                return Err(ChatError::Transport("the edit is not readable yet".into()));
             }
             _ => None,
         };

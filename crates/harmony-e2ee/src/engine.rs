@@ -304,6 +304,9 @@ struct GroupRecord {
     /// not stored (§4.4.5, §4.6.1).
     #[serde(default)]
     unconfirmed_join: bool,
+    /// The commit of that join, to find out whether the host took it.
+    #[serde(default)]
+    unconfirmed_commit: Option<B64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -952,6 +955,7 @@ impl<S: Storage> E2eeEngine<S> {
             targeted_epoch: group.epoch().as_u64(),
             targeted_count: 0,
             unconfirmed_join: !secret,
+            unconfirmed_commit: None,
         })?;
         if secret {
             self.store_epoch_secret(group)?;
@@ -1248,6 +1252,9 @@ impl<S: Storage> E2eeEngine<S> {
             .cloned()
             .ok_or_else(|| E2eeError::mls("no group info"))?;
         self.after_join(&joined, ext, false)?;
+        let mut record = self.record(&group.group_id)?;
+        record.unconfirmed_commit = Some(commit.clone());
+        self.save_record(&record)?;
         Ok(CommitRequest {
             group_id: group.group_id.clone(),
             epoch: info.epoch,
@@ -1289,6 +1296,7 @@ impl<S: Storage> E2eeEngine<S> {
         let group = self.active_group(gid)?;
         self.store_epoch_secret(&group)?;
         record.unconfirmed_join = false;
+        record.unconfirmed_commit = None;
         self.save_record(&record)
     }
 
@@ -1310,6 +1318,20 @@ impl<S: Storage> E2eeEngine<S> {
             }
         }
         Ok(out)
+    }
+
+    /// For a join listed by [`Self::unconfirmed_external_joins`]: the epoch the commit was made
+    /// in and the commit itself, to compare with what the host stored at the next epoch.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn unconfirmed_join_commit(&self, gid: &B64) -> Result<Option<(u64, B64)>, E2eeError> {
+        let record = self.record(gid)?;
+        let (Some(commit), Some(epoch)) = (record.unconfirmed_commit, self.group_epoch(gid)) else {
+            return Ok(None);
+        };
+        Ok(Some((epoch.saturating_sub(1), commit)))
     }
 
     /// The host rejected an external join: drop the group state.
