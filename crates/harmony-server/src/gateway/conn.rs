@@ -316,12 +316,12 @@ impl Connection {
         }
     }
 
-    /// Tells the hooks the profile a session in continuity mode authenticated under, so that
-    /// extensions know it before the session subscribes (e.g. baseline: no voice service).
+    /// Tells the hooks the profile a session authenticated under, so that extensions know it
+    /// before the session subscribes (e.g. baseline: no voice service). Normal rules (`None`)
+    /// are announced too: a mark left by an earlier baseline session of the same id must not
+    /// outlive it.
     async fn announce_profile(&self, key: &SessionKey, continuity: Option<ContinuityProfile>) {
-        if continuity.is_some()
-            && let Some(hooks) = self.state.hooks()
-        {
+        if let Some(hooks) = self.state.hooks() {
             hooks.continuity_changed(key, continuity).await;
         }
     }

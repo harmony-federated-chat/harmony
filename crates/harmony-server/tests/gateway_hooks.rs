@@ -485,3 +485,25 @@ async fn every_drop_after_a_resume_is_a_disconnect() {
     }
     panic!("the second drop gave no disconnect: {:?}", rec.lines());
 }
+
+#[tokio::test]
+async fn a_session_under_normal_rules_is_announced_as_such_on_identify_and_resume() {
+    let (rec, url) = serve_one_session().await;
+    let raw = identify(&url).await;
+    // Before the session can subscribe, so a stale baseline mark is cleared first.
+    eventually(&rec, "continuity a@example.org None").await;
+    drop(raw);
+    eventually(&rec, "disconnected a@example.org").await;
+    let _raw = resume(&url, 0).await;
+    for _ in 0..100 {
+        if count(&rec, "continuity a@example.org None") == 2 {
+            let lines = rec.lines();
+            let last_resumed = lines.iter().rposition(|l| l.starts_with("resumed")).unwrap();
+            let last_profile = lines.iter().rposition(|l| l.starts_with("continuity")).unwrap();
+            assert!(last_profile < last_resumed, "{lines:?}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("no second announcement: {:?}", rec.lines());
+}

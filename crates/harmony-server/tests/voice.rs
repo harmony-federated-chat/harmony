@@ -1907,3 +1907,36 @@ async fn a_drop_after_a_resume_ends_the_call_after_the_grace() {
     .expect("voice_state.remove after the second grace");
     assert_eq!(removed["reason"], "timeout");
 }
+
+#[tokio::test]
+async fn a_baseline_device_that_authenticates_normally_again_gets_voice_ready_and_can_join() {
+    let w = world!();
+    let owner = w.user();
+    let b = w.user();
+    let room = setup(&w, &owner, &[&b]).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice
+        .continuity_changed(&b.fid, &b.session, Some(ContinuityProfile::Baseline))
+        .await;
+    // The gateway announces the profile on every identify and resume, `None` included.
+    voice.continuity_changed(&b.fid, &b.session, None).await;
+    subscribe(&w, &b).await;
+    assert_eq!(events(&w, &b, "voice.ready").len(), 1);
+    let (status, body) = join(&w, &b, &room.lounge, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn announcing_normal_rules_to_a_verified_connection_sends_no_update() {
+    let w = world!();
+    let owner = w.user();
+    let (watcher, u) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&watcher, &u]).await;
+    enter(&w, &u, &room.lounge).await;
+    subscribe(&w, &watcher).await;
+    let before = events(&w, &watcher, "voice_state.update").len();
+    let voice = w.voice.as_ref().unwrap();
+    voice.continuity_changed(&u.fid, &u.session, None).await;
+    voice.continuity_changed(&u.fid, &u.session, None).await;
+    assert_eq!(events(&w, &watcher, "voice_state.update").len(), before);
+}

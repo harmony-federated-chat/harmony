@@ -511,8 +511,14 @@ impl Inner {
                     "currentVerified"
                 };
                 for id in self.device_conns(fid, session) {
-                    self.change(&id, true, |c| c.state.verification = verification)
-                        .await;
+                    // Only a real change is told to the room: every identify announces.
+                    let differs = self
+                        .with_conn(&id, |c| c.state.verification != verification)
+                        .unwrap_or(false);
+                    if differs {
+                        self.change(&id, true, |c| c.state.verification = verification)
+                            .await;
+                    }
                 }
             }
         }
