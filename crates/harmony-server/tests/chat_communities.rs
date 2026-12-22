@@ -480,6 +480,91 @@ async fn channels_create_edit_delete_and_overwrites() {
 }
 
 #[tokio::test]
+async fn deleting_a_private_category_keeps_its_children_private() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    w.join(&alice, id, &bob).await;
+    let (_, cat) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "category", "name": "Staff" }),
+        )
+        .await;
+    let cat_id = cat["id"].as_str().unwrap();
+    let (status, child) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "text", "name": "staff-chat", "parent_id": cat_id }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let cid = child["id"].as_str().unwrap().to_owned();
+    // A child that does not inherit keeps its own (empty) list.
+    let (_, own) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "text", "name": "open", "parent_id": cat_id }),
+        )
+        .await;
+    let own_id = own["id"].as_str().unwrap().to_owned();
+    let (status, body) = w
+        .patch(
+            &alice,
+            &format!("/channels/{own_id}"),
+            json!({ "inherit_overwrites": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hide = json!([{ "type": "role", "id": id, "allow": "0", "deny": "1" }]);
+    let (status, body) = w
+        .patch(
+            &alice,
+            &format!("/channels/{cat_id}"),
+            json!({ "overwrites": hide }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = w.get(&bob, &format!("/channels/{cid}/messages")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "hidden by the category");
+    let creates = w.events.for_actor(&bob.fid, "channel.create").len();
+    let deletes = w.events.for_actor(&bob.fid, "channel.delete").len();
+
+    let (status, _) = w.delete(&alice, &format!("/channels/{cat_id}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = w.get(&bob, &format!("/channels/{cid}/messages")).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
+    assert_eq!(
+        w.events.for_actor(&bob.fid, "channel.create").len(),
+        creates,
+        "no channel.create for the private child"
+    );
+    assert_eq!(
+        w.events.for_actor(&bob.fid, "channel.delete").len(),
+        deletes,
+        "bob never saw the category, so he gets no delete"
+    );
+    let (_, alice_view) = w.get(&alice, &format!("/communities/{id}")).await;
+    let found = |cid: &str| {
+        alice_view["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == cid)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(found(&cid)["parent_id"], json!(null));
+    assert_eq!(found(&cid)["inherit_overwrites"], json!(false));
+    assert_eq!(found(&cid)["overwrites"].as_array().unwrap().len(), 1);
+    assert_eq!(found(&own_id)["overwrites"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn members_nicknames_kick_ban_and_leave() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());

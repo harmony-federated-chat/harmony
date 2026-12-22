@@ -333,7 +333,8 @@ async fn delete(
     };
     access.require(perms::MANAGE_CHANNELS)?;
     let community_id = community.community.id.clone();
-    let viewers = access::channel_viewers(&state, &access.channel).await?;
+    // Taken before the change: the category's own viewers and the children's current viewers.
+    let before = util::visibility(&state, &community_id).await?;
     let (kind, name) = (access.channel.kind.clone(), access.channel.name.clone());
     super::attachments::remove_files_where(&state, "channel_id = $1", &cid).await?;
     let children: Vec<String> =
@@ -341,22 +342,25 @@ async fn delete(
             .bind(&cid)
             .fetch_all(state.pool())
             .await?;
+    // One transaction: children that inherit take the category's overwrites with them, so
+    // a private category does not make its channels public (spec §5.5).
+    let mut tx = state.pool().begin().await?;
+    sqlx::query(
+        "UPDATE chat_channels c SET overwrites = p.overwrites, inherit_overwrites = false \
+         FROM chat_channels p WHERE c.parent_id = $1 AND p.id = $1 AND c.inherit_overwrites",
+    )
+    .bind(&cid)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE chat_channels SET parent_id = NULL WHERE parent_id = $1")
         .bind(&cid)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM chat_channels WHERE id = $1")
         .bind(&cid)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
-    state
-        .publish(
-            &viewers,
-            "channel.delete",
-            json!({ "id": cid, "community_id": community_id }),
-        )
-        .await;
-    let before = util::visibility(&state, &community_id).await?;
+    tx.commit().await?;
     scope::refresh_community(&state, &community_id).await?;
     scope::reconcile_community(&state, &community_id).await?;
     let updated: BTreeSet<String> = children.into_iter().collect();
