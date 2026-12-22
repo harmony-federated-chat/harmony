@@ -721,17 +721,19 @@ async fn slot(w: &World, user: &User, channel: &str, size: usize, hash: &str) ->
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    format!("{BASE}/attachments/{}/content", body["id"].as_str().unwrap())
+    format!(
+        "{BASE}/attachments/{}/content",
+        body["id"].as_str().unwrap()
+    )
 }
 
 /// The names of the unfinished uploads.
 fn temporary_files(w: &World) -> Vec<String> {
-    std::fs::read_dir(w.dir.path().join("attachments/tmp"))
-        .map(|dir| {
-            dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(dir) = std::fs::read_dir(w.dir.path().join("attachments/tmp")) else {
+        return Vec::new();
+    };
+    dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 async fn wait_for_files(w: &World, count: usize) {
@@ -741,7 +743,10 @@ async fn wait_for_files(w: &World, count: usize) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("expected {count} unfinished uploads: {:?}", temporary_files(w));
+    panic!(
+        "expected {count} unfinished uploads: {:?}",
+        temporary_files(w)
+    );
 }
 
 #[tokio::test]
@@ -786,7 +791,7 @@ async fn the_sweep_removes_temporary_files_a_crash_left() {
     let dir = w.dir.path().join("attachments/tmp");
     std::fs::create_dir_all(&dir).unwrap();
     let old = std::fs::File::create(dir.join("old")).unwrap();
-    old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600))
+    old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))
         .unwrap();
     std::fs::File::create(dir.join("new")).unwrap();
     w.handle.sweep().await.unwrap();

@@ -1510,7 +1510,11 @@ async fn large_uploads_are_refused_before_the_body_is_read() {
         &[("authorization", &auth), ("content-encoding", "zstd")],
     )
     .await;
-    assert_eq!(request.status().await, 415, "an archive is compressed already");
+    assert_eq!(
+        request.status().await,
+        415,
+        "an archive is compressed already"
+    );
 }
 
 #[tokio::test]

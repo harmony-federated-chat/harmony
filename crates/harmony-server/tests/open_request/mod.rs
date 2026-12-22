@@ -4,7 +4,7 @@
 //! A request over a real connection whose chunked body is sent piece by piece and never has to
 //! end, to see what the server answers before (or without) reading all of it.
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use axum::Router;
 use tokio::{
@@ -29,7 +29,7 @@ pub async fn open(
     let mut head =
         format!("{method} {path} HTTP/1.1\r\nhost: test\r\ntransfer-encoding: chunked\r\n");
     for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();

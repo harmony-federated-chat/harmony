@@ -19,8 +19,6 @@ mod migration;
 mod personas;
 mod services;
 
-pub(crate) use cleanup::spawn_sweeper;
-pub use cleanup::sweep_expired;
 pub use actors::{
     Actor, ActorData, ActorRepo, ActorStatus, Email, ListError, unique_violation, user_column,
 };
@@ -28,6 +26,8 @@ pub use bots::{
     BOT_ISS, BotRepo, BotRow, CreateError, KeyOwner, KeyRow, MAX_BOTS_PER_OWNER, MAX_KEYS_PER_BOT,
     MAX_SESSIONS_PER_BOT, NewKey,
 };
+pub(crate) use cleanup::spawn_sweeper;
+pub use cleanup::sweep_expired;
 pub use device::{Approval, DeviceRepo, MAX_PENDING, PendingDevice, Poll};
 pub use groups::{Group, GroupData, GroupRepo};
 pub use migration::{AccountRepo, Grant, GrantRepo, RawrRepo, Redirect, RedirectRepo, Resource};

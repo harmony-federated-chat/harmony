@@ -240,8 +240,7 @@ impl HttpPeers {
 
     async fn get_json(&self, url: &str) -> Result<Value, PeerError> {
         // The host and port, which is what can be slow.
-        let server = reqwest::Url::parse(url)
-            .map_err(|err| PeerError::Invalid(err.to_string()))?;
+        let server = reqwest::Url::parse(url).map_err(|err| PeerError::Invalid(err.to_string()))?;
         let server = format!(
             "{}:{}",
             server.host_str().unwrap_or_default(),

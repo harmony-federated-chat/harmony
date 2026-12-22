@@ -173,9 +173,8 @@ async fn upload(
 
 /// Streams the content of a slot to a temporary file and checks its size and hash.
 async fn receive(state: &ChatState, mut body: Body, row: &AttachmentRow) -> ChatResult<Temporary> {
-    let wrong_size = || {
-        ChatError::validation("size", "the body size differs from the announced size")
-    };
+    let wrong_size =
+        || ChatError::validation("size", "the body size differs from the announced size");
     let size = u64::try_from(row.size).unwrap_or(0);
     let dir = temporary_dir(state);
     tokio::fs::create_dir_all(&dir).await?;
@@ -323,10 +322,10 @@ async fn sweep_temporary(state: &ChatState) {
     let Ok(mut entries) = tokio::fs::read_dir(temporary_dir(state)).await else {
         return;
     };
-    let stale = SystemTime::now() - Duration::from_millis(SLOT_MS.unsigned_abs());
+    let cutoff = SystemTime::now() - Duration::from_millis(SLOT_MS.unsigned_abs());
     while let Ok(Some(entry)) = entries.next_entry().await {
         let modified = entry.metadata().await.and_then(|m| m.modified());
-        if modified.is_ok_and(|t| t < stale) {
+        if modified.is_ok_and(|t| t < cutoff) {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
     }
