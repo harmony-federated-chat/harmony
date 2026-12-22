@@ -200,7 +200,13 @@ async fn receive(state: &ChatState, mut body: Body, row: &AttachmentRow) -> Chat
             "the body does not match the announced hash",
         ));
     }
+    // The file is written in the background: only `flush` reports that a write failed
+    // (a full disk), `sync_all` does not.
+    file.flush().await?;
     file.sync_all().await?;
+    if file.metadata().await?.len() != size {
+        return Err(std::io::Error::other("the stored attachment is incomplete").into());
+    }
     Ok(temporary)
 }
 
