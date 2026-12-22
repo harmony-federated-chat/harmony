@@ -471,7 +471,7 @@ async fn retire(
         .execute(state.pool())
         .await?;
     // Before `device.remove`: the devices that hear it make the next key.
-    super::dm_requests::unpublish_request_key(&state, &caller.fid).await?;
+    super::dm_requests::unpublish_request_key(state.pool(), &caller.fid).await?;
     state
         .publish(
             std::slice::from_ref(&caller.fid),

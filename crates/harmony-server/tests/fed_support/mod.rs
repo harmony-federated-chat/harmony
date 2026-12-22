@@ -48,6 +48,10 @@ pub struct Mesh {
     down: Mutex<Vec<String>>,
     api_bases: Mutex<HashMap<String, String>>,
     fetches: std::sync::atomic::AtomicUsize,
+    /// How often servers asked for device approvals.
+    approval_fetches: std::sync::atomic::AtomicUsize,
+    /// What every server answers to that, instead of what it has.
+    approvals: Mutex<Option<Value>>,
 }
 
 impl Mesh {
@@ -78,6 +82,17 @@ impl Mesh {
     /// How many requests other servers made so far.
     pub fn fetches(&self) -> usize {
         self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times servers asked another one for device approvals so far.
+    pub fn approval_fetches(&self) -> usize {
+        self.approval_fetches
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Every server answers this when asked for device approvals.
+    pub fn answer_approvals(&self, answer: Option<Value>) {
+        *self.approvals.lock().unwrap() = answer;
     }
 
     /// A core fetch (certificates); [`Mesh::fetches`] counts these.
@@ -116,6 +131,11 @@ impl Mesh {
 impl Peers for Mesh {
     fn device_approvals<'a>(&'a self, fid: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
         Box::pin(async move {
+            self.approval_fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(answer) = self.approvals.lock().unwrap().clone() {
+                return Ok(answer);
+            }
             self.get_path(
                 &fid.host(),
                 &format!("/.p2/harmony-chat/v0/approvals/{fid}"),

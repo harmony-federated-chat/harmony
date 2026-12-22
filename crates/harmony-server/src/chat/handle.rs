@@ -86,8 +86,11 @@ impl ChatHandle {
     pub async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
         // The device holds the actor's DM request key: the next device to be ready makes a new
         // one (§4.3.8).
-        super::dm_requests::unpublish_request_key(&self.state, fid).await?;
-        self.state.device_retired(fid, session).await
+        super::dm_requests::unpublish_request_key(self.state.pool(), fid).await?;
+        self.state.device_retired(fid, session).await?;
+        // Its key may have been revoked, and with it what it approved.
+        super::approvals::ask_after_invalidation(&self.state, fid);
+        Ok(())
     }
 
     /// Records the outcome of resolving a `degradedContinuity` message (core §11.4): the stored

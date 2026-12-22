@@ -7,6 +7,10 @@
 //! devices are in `D(g)` (spec §4.3.3), so unapproved ones get no lease, no Welcome, no
 //! GroupInfo and none of the key packages of others.
 //!
+//! A [`Revocation`] takes a key's power away and ends the sessions of that key. The provider
+//! knows which statement came first, so it evaluates every request with the revocations in force
+//! as pinned and refuses what would make them doubtful for somebody who sees the list later.
+//!
 //! The host's flag does not bind keys: a provider could make a certificate with another key for
 //! an approved session. Members check that binding themselves (`harmony_e2ee` engine).
 
@@ -21,10 +25,14 @@ use axum::{
     routing::{get, post},
 };
 use harmony_core::fid::Fid;
-use harmony_e2ee::approval::{ApprovalKind, ApprovalSet, ApprovalStatement};
+use harmony_e2ee::approval::{
+    ApprovalKind, ApprovalSet, ApprovalStatement, MAX_REVOCATIONS, MAX_STATEMENTS, Revocation,
+    Statements,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 
 use super::{
     auth::{Caller, ChatJson},
@@ -35,9 +43,18 @@ use super::{
     state::ChatState,
     util,
 };
+use crate::{auth, gateway::SessionKey, repo::sessions::USABLE};
 
 /// How often a host asks a provider again about an unapproved foreign device.
-pub(crate) const FOREIGN_RECHECK_MS: i64 = 10_000;
+const FOREIGN_RECHECK_MS: i64 = 10_000;
+/// How often about an approved one: its approval may have been revoked.
+const FOREIGN_APPROVED_RECHECK_MS: i64 = 600_000;
+/// How long after a certificate was invalidated: a client ends the session first and publishes
+/// the revocation after it.
+const INVALIDATED_RECHECK: Duration = Duration::from_secs(3);
+/// How far ahead of this server's clock a statement may be dated. A root dated years ahead would
+/// make every later one an older one, for good.
+const MAX_AHEAD_MS: i64 = 24 * 3600 * 1000;
 /// Statements per request.
 const MAX_PER_REQUEST: usize = 50;
 
@@ -49,18 +66,35 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/me/approvals/verify", post(verify))
 }
 
-/// The stored statements of a local actor, oldest first.
-pub(crate) async fn statements(state: &ChatState, fid: &str) -> ChatResult<Vec<ApprovalStatement>> {
+/// The stored statements of a local actor, oldest first, from its newest root on. What came before
+/// that means nothing any more.
+async fn load(db: impl sqlx::PgExecutor<'_>, fid: &str) -> ChatResult<Vec<Value>> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT statement FROM chat_device_approvals WHERE fid = $1 ORDER BY id",
+        "SELECT statement FROM chat_device_approvals WHERE fid = $1 AND id >= COALESCE( \
+         (SELECT max(id) FROM chat_device_approvals WHERE fid = $1 AND kind = 'root'), 0) \
+         ORDER BY id",
     )
     .bind(fid)
-    .fetch_all(state.pool())
+    .fetch_all(db)
     .await?;
     Ok(rows
         .iter()
         .filter_map(|r| serde_json::from_str(r).ok())
         .collect())
+}
+
+/// One at a time for the statements of an actor, until the transaction ends.
+async fn lock(db: &mut PgConnection, fid: &str) -> ChatResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("approvals:{fid}"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether `issued_at` is further in the future than a clock that is a little off explains.
+fn too_far_ahead(issued_at: u64) -> bool {
+    i64::try_from(issued_at).unwrap_or(i64::MAX) > now_ms() + MAX_AHEAD_MS
 }
 
 fn is_local(state: &ChatState, fid: &str) -> bool {
@@ -76,7 +110,7 @@ async fn served(
     if !is_local(&state, &fid) {
         return Err(ChatError::not_found());
     }
-    Ok(Json(json!({ "items": statements(&state, &fid).await? })))
+    Ok(Json(json!({ "items": load(state.pool(), &fid).await? })))
 }
 
 #[derive(Deserialize)]
@@ -94,52 +128,28 @@ async fn publish(
     ChatJson(body): ChatJson<PublishBody>,
 ) -> Result<Json<Value>, Response> {
     caller.own().map_err(IntoResponse::into_response)?;
-    let parsed = parse(&caller, &body).map_err(IntoResponse::into_response)?;
-    // Approving a device and starting fresh need the person, not only the device (core §6.6),
-    // unless the person let that device in from this session moments ago (device flow,
-    // new-device link), as this server's own records say.
-    let mut sensitive = body.reset;
-    for st in parsed.iter().filter(|s| {
-        s.kind == ApprovalKind::Device
-            && matches!(s.via.as_str(), "prompt" | "device_flow" | "new_device_link")
-    }) {
-        if !let_in_by(&state, &caller, st)
+    let new = parse(&caller, &body).map_err(IntoResponse::into_response)?;
+    state
+        .limiter()
+        .check(
+            &format!("approvals:{}", caller.fid),
+            30,
+            Duration::from_secs(60),
+        )
+        .map_err(IntoResponse::into_response)?;
+    let run = async |confirmed| {
+        store(&state, &caller, &new, body.reset, confirmed)
             .await
-            .map_err(IntoResponse::into_response)?
-        {
-            sensitive = true;
-        }
-    }
-    if sensitive {
-        state.sensitive().check(&headers).await?;
-    }
-    store(&state, &caller, parsed, body.reset)
-        .await
-        .map(Json)
-        .map_err(IntoResponse::into_response)
-}
-
-/// Whether the session `st` approves signed in through a device flow or new-device link that
-/// the caller's session approved or made.
-async fn let_in_by(state: &ChatState, caller: &Caller, st: &ApprovalStatement) -> ChatResult<bool> {
-    let Some(session) = &st.session_id else {
-        return Ok(false);
+            .map_err(IntoResponse::into_response)
     };
-    if st.via != "device_flow" && st.via != "new_device_link" {
-        return Ok(false);
+    // Whether it needs the person, not only the device (core §6.6), is decided under the same
+    // lock as the rest; the proof is checked outside of it.
+    if let Some(done) = run(false).await? {
+        return Ok(Json(done));
     }
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM sessions s JOIN sessions a ON a.id = s.sign_in_approver \
-         WHERE s.actor_fid = $1 AND s.session_id = $2 AND s.sign_in_method = $3 \
-         AND a.session_id = $4 AND a.revoked_at IS NULL LIMIT 1",
-    )
-    .bind(&caller.fid)
-    .bind(session)
-    .bind(&st.via)
-    .bind(&caller.session)
-    .fetch_optional(state.pool())
-    .await?;
-    Ok(found.is_some())
+    state.sensitive().check(&headers).await?;
+    let done = run(true).await?;
+    Ok(Json(done.unwrap_or_default()))
 }
 
 #[derive(Deserialize)]
@@ -233,157 +243,546 @@ async fn verify(
     Ok(Json(json!({})))
 }
 
-fn parse(caller: &Caller, body: &PublishBody) -> ChatResult<Vec<ApprovalStatement>> {
+fn parse(caller: &Caller, body: &PublishBody) -> ChatResult<Statements> {
+    let bad = |why: &str| ChatError::validation("statements", why);
     if body.statements.is_empty() || body.statements.len() > MAX_PER_REQUEST {
-        return Err(ChatError::validation("statements", "1 to 50 statements"));
+        return Err(bad("1 to 50 statements"));
     }
-    body.statements
-        .iter()
-        .map(|v| {
-            let st: ApprovalStatement = serde_json::from_value(v.clone())
-                .map_err(|e| ChatError::validation("statements", e.to_string()))?;
-            if st.fid != caller.fid {
-                return Err(ChatError::validation(
-                    "statements",
-                    "a statement is for another actor",
-                ));
-            }
-            Ok(st)
-        })
-        .collect()
+    let mut out = Statements::default();
+    for v in &body.statements {
+        // Only a revocation lists what it revokes.
+        let (fid, issued_at) = if v.get("revoked").is_some() {
+            let st = Revocation::deserialize(v).map_err(|e| bad(&e.to_string()))?;
+            out.revocations.push(st);
+            out.revocations.last().map(|s| (&s.fid, s.issued_at))
+        } else {
+            let st = ApprovalStatement::deserialize(v).map_err(|e| bad(&e.to_string()))?;
+            out.approvals.push(st);
+            out.approvals.last().map(|s| (&s.fid, s.issued_at))
+        }
+        .ok_or_else(ChatError::not_found)?;
+        if *fid != caller.fid {
+            return Err(bad("a statement is for another actor"));
+        }
+        if too_far_ahead(issued_at) {
+            return Err(bad("a statement is dated in the future: check the clock"));
+        }
+    }
+    Ok(out)
 }
 
+fn no_chain() -> ChatError {
+    ChatError::new(ChatCode::SignatureInvalid, "no approval chain")
+}
+
+fn fingerprint(st: &ApprovalStatement) -> Option<[u8; 32]> {
+    st.subject().ok().map(|k| k.fingerprint())
+}
+
+/// What a request does to the statements of its actor.
+struct Change<'a> {
+    caller: &'a Caller,
+    before: Option<ApprovalSet>,
+    after: ApprovalSet,
+    /// The statements that were stored before.
+    old: Statements,
+    /// Those of the request that say something new.
+    new: Statements,
+}
+
+impl<'a> Change<'a> {
+    /// Evaluates the request. Every statement must take effect.
+    fn weigh(
+        caller: &'a Caller,
+        old: Statements,
+        mut new: Statements,
+        reset: bool,
+    ) -> ChatResult<Self> {
+        let fid = &caller.fid;
+        let before = ApprovalSet::evaluate(fid, &old, &[]);
+        let has_root = new.approvals.iter().any(|s| s.kind == ApprovalKind::Root);
+        if before.is_some() && !reset && has_root {
+            return Err(ChatError::new(
+                ChatCode::AlreadyExists,
+                "the actor has a root; a new one needs reset",
+            ));
+        }
+        // Who was first is known here: the stored revocations are in force, and a later one by a
+        // key they revoked counts for nothing.
+        let pinned = before.as_ref().map_or(&[][..], ApprovalSet::in_force);
+        // The new ones first: they are not to fall victim to a limit.
+        let mut all = new.clone();
+        all.approvals.extend(old.approvals.iter().cloned());
+        all.revocations.extend(old.revocations.iter().cloned());
+        let after = ApprovalSet::evaluate(fid, &all, pinned).ok_or_else(no_chain)?;
+        for st in &new.approvals {
+            let subject = st.subject().map_err(|_| no_chain())?;
+            let effective = match st.kind {
+                ApprovalKind::Root => {
+                    after.root == subject.fingerprint() && after.root_issued_at == st.issued_at
+                }
+                ApprovalKind::Device => st
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| after.is_device_approved(s, &subject)),
+                ApprovalKind::Vault => after.is_approver(&subject.fingerprint()),
+            };
+            if !effective {
+                return Err(no_chain());
+            }
+        }
+        if new
+            .revocations
+            .iter()
+            .any(|r| !after.in_force().contains(r))
+        {
+            return Err(no_chain());
+        }
+        // Said before, as when an answer was lost: nothing to store.
+        new.approvals.retain(|s| {
+            !old.approvals.iter().any(|o| {
+                (o.kind, &o.session_id, &o.subject_key, &o.signer)
+                    == (s.kind, &s.session_id, &s.subject_key, &s.signer)
+                    && s.kind != ApprovalKind::Root
+                    && (before.as_ref()).is_some_and(|b| {
+                        let signer = <[u8; 32]>::try_from(o.signer.as_slice());
+                        let counting =
+                            signer.map_or_else(|_| Vec::new(), |k| b.statements_by(&[k]));
+                        o.hash().is_ok_and(|h| counting.contains(&h))
+                    })
+            })
+        });
+        new.revocations.retain(|r| !old.revocations.contains(r));
+        let change = Self {
+            caller,
+            before,
+            after,
+            old,
+            new,
+        };
+        if !has_root && change.old.approvals.len() + change.new.approvals.len() > MAX_STATEMENTS {
+            return Err(ChatError::limit("device approvals"));
+        }
+        change.check_revocations(&all, has_root)?;
+        Ok(change)
+    }
+
+    fn check_revocations(&self, all: &Statements, new_root: bool) -> ChatResult<()> {
+        let new = &self.new.revocations;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let fid = &self.caller.fid;
+        let stored = if new_root {
+            0
+        } else {
+            self.old.revocations.len()
+        };
+        if stored + new.len() > MAX_REVOCATIONS {
+            return Err(ChatError::limit("device revocations"));
+        }
+        // What there is to take away: the keys approved before, or by this request.
+        let without = Statements {
+            approvals: all.approvals.clone(),
+            revocations: self.old.revocations.clone(),
+        };
+        let pinned = (self.before.as_ref()).map_or(&[][..], ApprovalSet::in_force);
+        let without = ApprovalSet::evaluate(fid, &without, pinned).ok_or_else(no_chain)?;
+        let mut taken = BTreeSet::new();
+        for r in new {
+            let before = taken.len();
+            taken.extend(revoked_keys(r).filter(|k| without.is_approver(k)));
+            if taken.len() == before {
+                return Err(ChatError::validation(
+                    "statements",
+                    "a revocation that takes nothing away",
+                ));
+            }
+        }
+        let own_sign_out = self.own_keys().iter().any(|k| taken.contains(k));
+        if !self.after.has_session(&self.caller.session) && !own_sign_out {
+            return Err(ChatError::validation(
+                "statements",
+                "the caller would not be approved any more: keep its own approval",
+            ));
+        }
+        // Somebody who sees the list for the first time has nothing pinned and must come to the
+        // same result. Otherwise a revocation in force is void or doubtful for them, because the
+        // new one does not keep it (its signer had an old list).
+        let newcomer = ApprovalSet::evaluate(fid, all, &[]).ok_or_else(no_chain)?;
+        let same = newcomer.devices() == self.after.devices()
+            && (self.after.in_force().iter()).all(|r| newcomer.in_force().contains(r))
+            && (all.approvals.iter().filter_map(fingerprint))
+                .all(|k| newcomer.is_approver(&k) == self.after.is_approver(&k));
+        if same {
+            Ok(())
+        } else {
+            Err(ChatError::new(
+                ChatCode::StaleApprovals,
+                "the revocation does not keep an earlier one: fetch the statements again",
+            ))
+        }
+    }
+
+    /// The sessions the statements name for this key, whether they still count or not.
+    fn sessions_of(&self, key: &[u8; 32]) -> BTreeSet<&str> {
+        (self.old.approvals.iter().chain(&self.new.approvals))
+            .filter(|s| fingerprint(s).as_ref() == Some(key))
+            .filter_map(|s| s.session_id.as_deref())
+            .collect()
+    }
+
+    /// The keys the caller's session is or was approved with.
+    fn own_keys(&self) -> BTreeSet<[u8; 32]> {
+        (self.old.approvals.iter().chain(&self.new.approvals))
+            .filter(|s| s.session_id.as_deref() == Some(&self.caller.session))
+            .filter_map(fingerprint)
+            .collect()
+    }
+
+    /// The sessions of the keys the request revokes.
+    fn ended(&self) -> Vec<String> {
+        (self.new.revocations.iter().flat_map(revoked_keys))
+            .flat_map(|key| self.sessions_of(&key))
+            .filter(|s| !self.after.has_session(s))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether the person must confirm this at the identity provider (spec §5.10.7). `via` has
+    /// no say in it: the caller writes it.
+    async fn needs_step_up(&self, db: &mut PgConnection) -> ChatResult<bool> {
+        let Some(before) = &self.before else {
+            // The first root, and what comes with it.
+            return Ok(false);
+        };
+        let vaults: BTreeSet<_> = (self.old.approvals.iter())
+            .filter(|s| s.kind == ApprovalKind::Vault)
+            .filter_map(fingerprint)
+            .filter(|k| before.is_approver(k))
+            .collect();
+        let mut new_vaults = 0;
+        for st in &self.new.approvals {
+            let allowed = match (st.kind, &st.session_id) {
+                (ApprovalKind::Vault, _) => {
+                    new_vaults += 1;
+                    new_vaults == 1 && self.is_first_vault_key(db, before).await?
+                }
+                (ApprovalKind::Device, Some(session)) => {
+                    let by_vault = vaults.iter().any(|k| st.signer.as_slice() == k);
+                    (by_vault && *session == self.caller.session)
+                        || let_in_by(db, self.caller, session).await?
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Ok(true);
+            }
+        }
+        let own = self.own_keys();
+        for key in self.new.revocations.iter().flat_map(revoked_keys) {
+            if !own.contains(&key) && !have_ended(db, self.caller, &self.sessions_of(&key)).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether no approved vault key was registered since the actor's vault was made. Making one
+    /// needs none before it, and deleting that one was confirmed.
+    async fn is_first_vault_key(
+        &self,
+        db: &mut PgConnection,
+        before: &ApprovalSet,
+    ) -> ChatResult<bool> {
+        let since: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM chat_device_approvals WHERE fid = $1 AND kind = 'vault' \
+             AND created_at >= COALESCE((SELECT created_at FROM chat_vaults WHERE fid = $1), 0)",
+        )
+        .bind(&self.caller.fid)
+        .fetch_all(db)
+        .await?;
+        Ok(!(since.iter())
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .filter_map(|s| fingerprint(&s))
+            .any(|k| before.is_approver(&k)))
+    }
+}
+
+fn revoked_keys(r: &Revocation) -> impl Iterator<Item = [u8; 32]> + '_ {
+    r.revoked
+        .iter()
+        .filter_map(|k| k.as_slice().try_into().ok())
+}
+
+/// Whether `session` signed in through a device flow or new-device link that the caller's
+/// session approved or made, by this server's own records.
+async fn let_in_by(db: &mut PgConnection, caller: &Caller, session: &str) -> ChatResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s JOIN sessions a ON a.id = s.sign_in_approver \
+         WHERE s.actor_fid = $1 AND s.session_id = $2 \
+         AND s.sign_in_method IN ('device_flow', 'new_device_link') \
+         AND a.session_id = $3 AND a.revoked_at IS NULL)",
+    )
+    .bind(&caller.fid)
+    .bind(session)
+    .bind(&caller.session)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Whether none of these sessions of the caller's actor can be used any more. A key without a
+/// session, such as the vault key, has none that ended.
+async fn have_ended(
+    db: &mut PgConnection,
+    caller: &Caller,
+    sessions: &BTreeSet<&str>,
+) -> ChatResult<bool> {
+    let open: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE actor_fid = $1 AND session_id = ANY($2) \
+         AND {USABLE})"
+    ))
+    .bind(&caller.fid)
+    .bind(sessions.iter().copied().collect::<Vec<_>>())
+    .fetch_one(db)
+    .await?;
+    Ok(!sessions.is_empty() && !open)
+}
+
+/// Checks and stores the statements of a request, all or none, and ends the sessions of the keys
+/// it revokes. `None` if the person has to confirm it first and `confirmed` does not say so.
 async fn store(
     state: &ChatState,
     caller: &Caller,
-    new: Vec<ApprovalStatement>,
+    new: &Statements,
     reset: bool,
-) -> ChatResult<Value> {
-    state.limiter().check(
-        &format!("approvals:{}", caller.fid),
-        30,
-        Duration::from_secs(60),
-    )?;
-    let existing = statements(state, &caller.fid).await?;
-    let before = ApprovalSet::evaluate(&caller.fid, &existing.clone().into(), &[]);
-    if before.is_some() && !reset && new.iter().any(|s| s.kind == ApprovalKind::Root) {
-        return Err(ChatError::new(
-            ChatCode::AlreadyExists,
-            "the actor has a root; a new one needs reset",
-        ));
+    confirmed: bool,
+) -> ChatResult<Option<Value>> {
+    let fid = &caller.fid;
+    let mut tx = state.pool().begin().await?;
+    lock(&mut tx, fid).await?;
+    let old = Statements::from_items(&load(&mut *tx, fid).await?);
+    let change = Change::weigh(caller, old, new.clone(), reset)?;
+    if !confirmed && change.needs_step_up(&mut tx).await? {
+        return Ok(None);
     }
-    let mut all = existing.clone();
-    all.extend(new.iter().cloned());
-    let invalid = || ChatError::new(ChatCode::SignatureInvalid, "no approval chain");
-    let after = ApprovalSet::evaluate(&caller.fid, &all.clone().into(), &[]).ok_or_else(invalid)?;
-    // Every new statement must take effect: a valid signature by an approved key.
-    for st in &new {
-        let subject = st.subject().map_err(|_| invalid())?;
-        let effective = match st.kind {
-            ApprovalKind::Root => after.root == subject.fingerprint(),
-            ApprovalKind::Device => st
-                .session_id
-                .as_deref()
-                .is_some_and(|s| after.is_device_approved(s, &subject)),
-            ApprovalKind::Vault => after.is_approver(&subject.fingerprint()),
-        };
-        if !effective {
-            return Err(invalid());
-        }
-    }
-    let now = now_ms();
-    for st in &new {
+    let Change {
+        before, after, new, ..
+    } = &change;
+    // The root first: the statements that count are those from it on.
+    let (roots, others): (Vec<_>, Vec<_>) =
+        (new.approvals.iter()).partition(|s| s.kind == ApprovalKind::Root);
+    for st in roots.into_iter().chain(others) {
         let kind = match st.kind {
             ApprovalKind::Root => "root",
             ApprovalKind::Device => "device",
             ApprovalKind::Vault => "vault",
         };
-        let text = String::from_utf8(st.to_jcs().map_err(|_| invalid())?).map_err(|_| invalid())?;
-        sqlx::query(
-            "INSERT INTO chat_device_approvals \
-             (fid, kind, session_id, statement, signature_hash, issued_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fid, signature_hash) DO NOTHING",
+        let text = st.to_jcs().map_err(|_| no_chain())?;
+        let session = st.session_id.as_deref();
+        insert(
+            &mut tx,
+            fid,
+            kind,
+            session,
+            text,
+            &st.signature.0,
+            st.issued_at,
         )
-        .bind(&caller.fid)
-        .bind(kind)
-        .bind(&st.session_id)
-        .bind(text)
-        .bind(Sha256::digest(st.signature.as_slice()).to_vec())
-        .bind(i64::try_from(st.issued_at).unwrap_or(i64::MAX))
-        .bind(now)
-        .execute(state.pool())
         .await?;
     }
-    if before.as_ref().is_some_and(|b| b.root != after.root) {
-        super::dm_requests::unpublish_request_key(state, &caller.fid).await?;
-        state
-            .publish(
-                std::slice::from_ref(&caller.fid),
-                "device.reset",
-                json!({ "session_id": after.root_session }),
-            )
-            .await;
+    for st in &new.revocations {
+        let text = st.to_jcs().map_err(|_| no_chain())?;
+        insert(
+            &mut tx,
+            fid,
+            "revoke",
+            None,
+            text,
+            &st.signature.0,
+            st.issued_at,
+        )
+        .await?;
     }
-    recompute(state, &caller.fid).await?;
+    let ended = change.ended();
+    let new_root = before.as_ref().is_some_and(|b| b.root != after.root);
+    if new_root || !ended.is_empty() {
+        super::dm_requests::unpublish_request_key(&mut *tx, fid).await?;
+    }
+    auth::end_sessions(&mut tx, fid, &ended).await?;
+    let changed = flag(&mut tx, fid, Some(after)).await?;
+    tx.commit().await?;
+
+    let to_actor = std::slice::from_ref(fid);
+    if new_root {
+        let data = json!({ "session_id": after.root_session });
+        state.publish(to_actor, "device.reset", data).await;
+    }
+    for session in &ended {
+        let data = json!({ "session_id": session, "client_hint": null });
+        state.publish(to_actor, "device.remove", data).await;
+        disconnect(state, fid, session).await?;
+    }
+    announce(state, fid, &changed, true).await?;
     if after.has_session(&caller.session) {
         ensure_personal_group(state, caller).await?;
     }
-    Ok(json!({
+    Ok(Some(json!({
         "approved": after.sessions(),
         "root": b64u(&after.root),
-    }))
+    })))
+}
+
+async fn insert(
+    db: &mut PgConnection,
+    fid: &str,
+    kind: &str,
+    session: Option<&str>,
+    statement: Vec<u8>,
+    signature: &[u8],
+    issued_at: u64,
+) -> ChatResult<()> {
+    sqlx::query(
+        "INSERT INTO chat_device_approvals \
+         (fid, kind, session_id, statement, signature_hash, issued_at, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fid, signature_hash) DO NOTHING",
+    )
+    .bind(fid)
+    .bind(kind)
+    .bind(session)
+    .bind(String::from_utf8(statement).map_err(|_| no_chain())?)
+    .bind(Sha256::digest(signature).to_vec())
+    .bind(i64::try_from(issued_at).unwrap_or(i64::MAX))
+    .bind(now_ms())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A session of a local actor ended and its device is retired: its connections are closed and
+/// its groups get a lease to remove it.
+async fn disconnect(state: &ChatState, fid: &str, session: &str) -> ChatResult<()> {
+    if let (Ok(fid), Ok(session)) = (fid.parse(), session.parse()) {
+        auth::disconnect_session(state.app(), &SessionKey::new(fid, session)).await;
+    }
+    // The gateway's hooks do this too, where they are installed.
+    state.device_retired(fid, session).await
 }
 
 /// Sets the `approved` flag of every device of a local actor from its statements, announces
 /// newly approved devices (`device.approved`) and reconciles the actor's groups.
 pub(crate) async fn recompute(state: &ChatState, fid: &str) -> ChatResult<()> {
-    let set = ApprovalSet::evaluate(fid, &statements(state, fid).await?.into(), &[]);
-    apply(state, fid, set.as_ref(), true).await
+    let mut tx = state.pool().begin().await?;
+    lock(&mut tx, fid).await?;
+    let statements = Statements::from_items(&load(&mut *tx, fid).await?);
+    let set = ApprovalSet::evaluate(fid, &statements, &[]);
+    let changed = flag(&mut tx, fid, set.as_ref()).await?;
+    tx.commit().await?;
+    announce(state, fid, &changed, true).await
 }
 
-async fn apply(
-    state: &ChatState,
+/// Sets the `approved` flags; returns the devices for which it changed.
+async fn flag(
+    db: &mut PgConnection,
     fid: &str,
     set: Option<&ApprovalSet>,
-    local: bool,
-) -> ChatResult<()> {
+) -> ChatResult<Vec<(String, bool)>> {
     let sessions: BTreeSet<String> = set.map_or_else(BTreeSet::new, ApprovalSet::sessions);
-    let changed: Vec<(String, bool)> = sqlx::query_as(
-        "UPDATE chat_devices SET approved = (session_id = ANY($2)), approval_checked_at = $3 \
+    Ok(sqlx::query_as(
+        "UPDATE chat_devices SET approved = (session_id = ANY($2)) \
          WHERE fid = $1 AND approved <> (session_id = ANY($2)) RETURNING session_id, approved",
     )
     .bind(fid)
-    .bind(sessions.iter().cloned().collect::<Vec<_>>())
-    .bind(now_ms())
-    .fetch_all(state.pool())
-    .await?;
+    .bind(sessions.into_iter().collect::<Vec<_>>())
+    .fetch_all(db)
+    .await?)
+}
+
+async fn announce(
+    state: &ChatState,
+    fid: &str,
+    changed: &[(String, bool)],
+    local: bool,
+) -> ChatResult<()> {
     if changed.is_empty() {
         return Ok(());
     }
-    if local {
-        for (session, approved) in &changed {
-            if *approved {
-                state
-                    .publish(
-                        &[fid.to_owned()],
-                        "device.approved",
-                        json!({ "session_id": session }),
-                    )
-                    .await;
-            }
-        }
+    for (session, _) in changed.iter().filter(|(_, approved)| local && *approved) {
+        let data = json!({ "session_id": session });
+        state
+            .publish(&[fid.to_owned()], "device.approved", data)
+            .await;
     }
     scope::reconcile_actor(state, fid).await
 }
 
+/// A device of a foreign actor made a request; its approval was last asked for at `checked_at`.
+/// An unapproved one waits for the answer. For an approved one it is asked in the background, so
+/// that a slow provider holds nobody up.
+pub(crate) async fn check_if_due(
+    state: &ChatState,
+    fid: &str,
+    approved: bool,
+    checked_at: i64,
+) -> ChatResult<()> {
+    let every = if approved {
+        FOREIGN_APPROVED_RECHECK_MS
+    } else {
+        FOREIGN_RECHECK_MS
+    };
+    if now_ms() - checked_at <= every || !claim(state, fid, every).await? {
+        return Ok(());
+    }
+    if approved {
+        let (state, fid) = (state.clone(), fid.to_owned());
+        tokio::spawn(async move { check_in_background(&state, &fid).await });
+        return Ok(());
+    }
+    check_foreign(state, fid).await
+}
+
+/// The certificate of a device of `fid` was invalidated: if the actor is a foreign one, asks a
+/// moment later what holds for its other devices.
+pub(crate) fn ask_after_invalidation(state: &ChatState, fid: &str) {
+    if is_local(state, fid) || !state.approvals_enforced() {
+        return;
+    }
+    let (state, fid) = (state.clone(), fid.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(INVALIDATED_RECHECK).await;
+        // Several at the same moment (all other devices signed out) are one question.
+        if claim(&state, &fid, 1000).await.unwrap_or(false) {
+            check_in_background(&state, &fid).await;
+        }
+    });
+}
+
+async fn check_in_background(state: &ChatState, fid: &str) {
+    if let Err(err) = check_foreign(state, fid).await {
+        tracing::warn!(%fid, code = err.code().as_str(), "checking device approvals failed");
+    }
+}
+
+/// Whether the caller is the one to ask about `fid` now: nobody did for `every` ms.
+async fn claim(state: &ChatState, fid: &str, every: i64) -> ChatResult<bool> {
+    let now = now_ms();
+    let claimed = sqlx::query(
+        "UPDATE chat_devices SET approval_checked_at = $2 \
+         WHERE fid = $1 AND approval_checked_at < $3",
+    )
+    .bind(fid)
+    .bind(now)
+    .bind(now - every)
+    .execute(state.pool())
+    .await?;
+    Ok(claimed.rows_affected() > 0)
+}
+
 /// Asks the provider of a foreign actor for its statements and updates the actor's devices on
-/// this host.
-pub(crate) async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
-    sqlx::query("UPDATE chat_devices SET approval_checked_at = $2 WHERE fid = $1")
-        .bind(fid)
-        .bind(now_ms())
-        .execute(state.pool())
-        .await?;
+/// this host. Without an answer everything stays as it is.
+async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
     let Ok(parsed) = fid.parse::<Fid>() else {
         return Ok(());
     };
@@ -395,13 +794,50 @@ pub(crate) async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()
             return Ok(());
         }
     };
-    let items: Vec<ApprovalStatement> = answer["items"].as_array().map_or_else(Vec::new, |a| {
-        a.iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect()
-    });
-    let set = ApprovalSet::evaluate(fid, &items.into(), &[]);
-    apply(state, fid, set.as_ref(), false).await
+    let Some(items) = answer["items"].as_array() else {
+        tracing::debug!(%fid, "an answer without device approvals");
+        return Ok(());
+    };
+    let mut statements = Statements::from_items(items);
+    statements.approvals.retain(|s| !too_far_ahead(s.issued_at));
+
+    let mut tx = state.pool().begin().await?;
+    lock(&mut tx, fid).await?;
+    let known: Option<(i64, Value)> = sqlx::query_as(
+        "SELECT root_issued_at, revocations FROM chat_foreign_revocations WHERE fid = $1",
+    )
+    .bind(fid)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let pinned = known.as_ref().and_then(|(_, r)| r.as_array());
+    let pinned = pinned.map_or_else(Vec::new, |r| Statements::from_items(r).revocations);
+    let mut set = ApprovalSet::evaluate(fid, &statements, &pinned);
+    if let Some(s) = &set {
+        let date = i64::try_from(s.root_issued_at).unwrap_or(i64::MAX);
+        if known.as_ref().is_some_and(|(at, _)| date < *at) {
+            tracing::warn!(%fid, "device approvals from before a newer root");
+            return Ok(());
+        }
+        if s.in_force().len() > MAX_REVOCATIONS {
+            // No honest provider has so many. Which one is not kept must not be up to it.
+            tracing::warn!(%fid, "too many device revocations: no device is approved");
+            set = None;
+        } else if known.is_some() || !s.in_force().is_empty() {
+            sqlx::query(
+                "INSERT INTO chat_foreign_revocations (fid, root_issued_at, revocations) \
+                 VALUES ($1, $2, $3) ON CONFLICT (fid) DO UPDATE \
+                 SET root_issued_at = EXCLUDED.root_issued_at, revocations = EXCLUDED.revocations",
+            )
+            .bind(fid)
+            .bind(date)
+            .bind(json!(s.in_force()))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let changed = flag(&mut tx, fid, set.as_ref()).await?;
+    tx.commit().await?;
+    announce(state, fid, &changed, false).await
 }
 
 /// The `device.add` event of a local device (spec §6.3.4): what the prompt on the actor's

@@ -182,6 +182,7 @@ struct Inner {
     push: super::push::PushHub,
     federation: Arc<crate::federation::Federation>,
     device_approval: bool,
+    app: AppState,
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -215,8 +216,14 @@ impl ChatState {
                 push: super::push::PushHub::default(),
                 federation: Arc::clone(&state.federation),
                 device_approval: services.device_approval,
+                app: state.clone(),
             }),
         }
+    }
+
+    /// The state of the whole server, to end sessions.
+    pub(crate) fn app(&self) -> &AppState {
+        &self.inner.app
     }
 
     pub(crate) fn pool(&self) -> &PgPool {
@@ -345,12 +352,8 @@ impl ChatState {
                 super::approvals::device_add_event(self, &caller.fid, &caller.session).await?;
             self.publish(std::slice::from_ref(&caller.fid), "device.add", data)
                 .await;
-        } else if !caller.local
-            && !approved
-            && self.approvals_enforced()
-            && now - checked_at > super::approvals::FOREIGN_RECHECK_MS
-        {
-            super::approvals::check_foreign(self, &caller.fid).await?;
+        } else if !caller.local && self.approvals_enforced() {
+            super::approvals::check_if_due(self, &caller.fid, approved, checked_at).await?;
         }
         Ok(())
     }

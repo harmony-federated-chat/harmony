@@ -126,7 +126,7 @@ const RECORD_COLUMNS: &str = "id, session_id, id_cert_serial, \
 
 /// Sessions that may authenticate: not revoked, token delivered, and either
 /// active (ID-Cert not expired) or still pending and younger than a day.
-const USABLE: &str = "revoked_at IS NULL AND token_hash IS NOT NULL AND \
+pub(crate) const USABLE: &str = "revoked_at IS NULL AND token_hash IS NOT NULL AND \
     ((id_cert_expires_at IS NULL AND issued_at > now() - interval '1 day') \
      OR id_cert_expires_at > now())";
 

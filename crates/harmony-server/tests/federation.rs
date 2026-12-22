@@ -12,8 +12,9 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use fed_support::{Actor, BASE, Mesh, Node, fsat};
 use harmony_core::keys::SigningKey;
+use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement, Revocation};
 use harmony_server::federation::lifecycle;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const CHAT: &str = "/.p2/harmony-chat/v0";
 
@@ -670,4 +671,256 @@ async fn a_rotated_key_cannot_push_out_a_baseline_session_of_the_new_one() {
     // The new one still replaces its own token.
     let (status, answer) = b.key_trial(&rotated).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+// ---- device approvals of foreign actors (harmony-chat §4.2.7) ------------------------
+
+fn now_ms() -> u64 {
+    u64::try_from(harmony_server::chat::now_ms()).unwrap()
+}
+
+/// `by` approves `new`; the root if both are the same.
+fn approval(by: &Actor, new: &Actor) -> Value {
+    let kind = if by.session_id == new.session_id {
+        ApprovalKind::Root
+    } else {
+        ApprovalKind::Device
+    };
+    let (fid, session) = (by.fid.to_string(), new.session_id.to_string());
+    let key = new.key.verifying_key();
+    let st = ApprovalStatement::sign(&by.key, &fid, kind, Some(&session), &key, "code", now_ms());
+    serde_json::to_value(st.unwrap()).unwrap()
+}
+
+fn revocation(by: &Actor, root: &Actor, of: &Actor, keep: &[&Value]) -> Value {
+    let hash = |s: &&Value| {
+        let st: ApprovalStatement = serde_json::from_value((*s).clone()).unwrap();
+        st.hash().unwrap()
+    };
+    let keep: Vec<_> = keep.iter().map(hash).collect();
+    let print = |a: &Actor| a.key.verifying_key().fingerprint();
+    let fid = by.fid.to_string();
+    let st = Revocation::sign(
+        &by.key,
+        &fid,
+        &print(root),
+        &[print(of)],
+        &keep,
+        "lost",
+        now_ms(),
+    );
+    serde_json::to_value(st.unwrap()).unwrap()
+}
+
+/// Posts a statement at the actor's home server.
+async fn publish(home: &Node, actor: &Actor, statement: Value) {
+    let body = json!({ "statements": [statement] });
+    let path = format!("{CHAT}/me/approvals");
+    let (status, body) = home
+        .call("POST", &path, Some(&actor.hsat), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// `by` approves `new`, whose sign-in it let in: that needs no confirmation.
+async fn approve(home: &Node, by: &Actor, new: &Actor) {
+    sqlx::query(
+        "UPDATE sessions SET sign_in_method = 'device_flow', sign_in_approver = $2 WHERE id = $1",
+    )
+    .bind(new.record)
+    .bind(by.record)
+    .execute(&home.pool)
+    .await
+    .unwrap();
+    publish(home, by, approval(by, new)).await;
+}
+
+/// `by` signs `of` out and revokes its key, as a client does: that needs none either.
+async fn sign_out(home: &Node, by: &Actor, root: &Actor, of: &Actor, keep: &[&Value]) {
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1")
+        .bind(of.record)
+        .execute(&home.pool)
+        .await
+        .unwrap();
+    publish(home, by, revocation(by, root, of, keep)).await;
+}
+
+/// Whether `host` has the device as approved, and as retired.
+async fn device_at(host: &Node, actor: &Actor) -> (bool, bool) {
+    sqlx::query_as("SELECT approved, retired FROM chat_devices WHERE session_id = $1")
+        .bind(actor.session_id.as_str())
+        .fetch_one(&host.pool)
+        .await
+        .unwrap()
+}
+
+/// As if `minutes` had passed since `host` asked for approvals.
+async fn later(host: &Node, minutes: i64) {
+    sqlx::query("UPDATE chat_devices SET approval_checked_at = approval_checked_at - $1")
+        .bind(minutes * 60_000)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+}
+
+async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// Two servers; alice of the first has a phone and a tablet with approval, both known at the
+/// second with these tokens.
+async fn known_abroad() -> Option<(Node, Node, Arc<Mesh>, [Actor; 2], [String; 2])> {
+    let mesh = Arc::new(Mesh::default());
+    let a = Node::new("a.test", &mesh, &[]).await?;
+    let b = Node::new("b.test", &mesh, &[]).await?;
+    let (phone, tablet) = (a.actor("alice").await, a.actor("alice").await);
+    publish(&a, &phone, approval(&phone, &phone)).await;
+    approve(&a, &phone, &tablet).await;
+    let tokens = [fsat(&b, &phone).await, fsat(&b, &tablet).await];
+    for (actor, token) in [(&phone, &tokens[0]), (&tablet, &tokens[1])] {
+        // The first request makes the device known, the second asks for its approval.
+        for _ in 0..2 {
+            assert_eq!(chat_ok(&b, token).await, StatusCode::OK);
+        }
+        eventually("approved at b", async || device_at(&b, actor).await.0).await;
+    }
+    Some((a, b, mesh, [phone, tablet], tokens))
+}
+
+#[tokio::test]
+async fn a_host_asks_again_about_approved_devices_of_other_servers() {
+    let Some((a, b, mesh, [phone, tablet], tokens)) = known_abroad().await else {
+        return;
+    };
+    // The home server keeps the end of the session to itself: b sees only the statements.
+    // The phone approved the tablet: that stays.
+    let kept: Value = a
+        .call(
+            "GET",
+            &format!("{CHAT}/approvals/{}", phone.fid),
+            None,
+            None,
+        )
+        .await
+        .1["items"][1]
+        .clone();
+    sign_out(&a, &tablet, &phone, &phone, &[&kept]).await;
+    sqlx::query("UPDATE chat_devices SET approved = true, retired = false")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let asked = mesh.approval_fetches();
+    later(&b, 9).await;
+    assert_eq!(chat_ok(&b, &tokens[1]).await, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mesh.approval_fetches(), asked, "not within 10 minutes");
+
+    later(&b, 2).await;
+    let b = Arc::new(b);
+    let burst: Vec<_> = (tokens.iter().cycle().take(20).cloned())
+        .map(|t| {
+            let b = Arc::clone(&b);
+            tokio::spawn(async move { chat_ok(&b, &t).await })
+        })
+        .collect();
+    for request in burst {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+    eventually("the revoked device is out", async || {
+        !device_at(&b, &phone).await.0
+    })
+    .await;
+    assert!(device_at(&b, &tablet).await.0);
+    // Now that it is not approved, the phone is asked about every 10 seconds, not at once.
+    assert_eq!(mesh.approval_fetches(), asked + 1, "one question for all");
+
+    // The home server leaves the revocation out: here it stays in force.
+    let path = format!("{CHAT}/approvals/{}", phone.fid);
+    let (_, mut list) = a.call("GET", &path, None, None).await;
+    let items = list["items"].as_array_mut().unwrap();
+    items.retain(|s| s.get("revoked").is_none());
+    assert_eq!(items.len(), 2);
+    mesh.answer_approvals(Some(list));
+    later(&b, 11).await;
+    assert_eq!(chat_ok(&b, &tokens[0]).await, StatusCode::OK);
+    assert_eq!(chat_ok(&b, &tokens[1]).await, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mesh.approval_fetches(), asked + 2);
+    assert!(!device_at(&b, &phone).await.0 && device_at(&b, &tablet).await.0);
+}
+
+#[tokio::test]
+async fn approved_devices_keep_their_place_when_their_server_does_not_answer() {
+    let Some((_a, b, mesh, [phone, tablet], tokens)) = known_abroad().await else {
+        return;
+    };
+    let mut asked = mesh.approval_fetches();
+    let mut ask = async |what: &str| {
+        later(&b, 11).await;
+        assert_eq!(chat_ok(&b, &tokens[0]).await, StatusCode::OK, "{what}");
+        eventually(what, async || mesh.approval_fetches() > asked).await;
+        asked = mesh.approval_fetches();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for u in [&phone, &tablet] {
+            assert_eq!(device_at(&b, u).await, (true, false), "{what}");
+        }
+    };
+    mesh.set_down("a.test", true);
+    ask("down").await;
+    mesh.set_down("a.test", false);
+    mesh.answer_approvals(Some(json!({ "error": "maintenance" })));
+    ask("another answer").await;
+    mesh.answer_approvals(None);
+    ask("back").await;
+}
+
+/// A revocation ends the session of the key. Hosts learn of that by the certificate and then
+/// look at the other devices too: one that only the lost device approved is out as well.
+#[tokio::test]
+async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
+    let Some((a, b, mesh, [phone, tablet], tokens)) = known_abroad().await else {
+        return;
+    };
+    let third = a.actor("alice").await;
+    approve(&a, &tablet, &third).await;
+    let token = fsat(&b, &third).await;
+    for _ in 0..2 {
+        assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
+    }
+    eventually("approved", async || device_at(&b, &third).await.0).await;
+
+    sign_out(&a, &phone, &phone, &tablet, &[]).await;
+    assert_eq!(chat_ok(&a, &tablet.hsat).await, StatusCode::UNAUTHORIZED);
+    let invalid: bool =
+        sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM id_certs WHERE session_id = $1")
+            .bind(tablet.session_id.as_str())
+            .fetch_one(&a.pool)
+            .await
+            .unwrap();
+    assert!(invalid, "its certificate ends with the session");
+
+    let asked = mesh.approval_fetches();
+    let now = harmony_server::identity::now_secs();
+    let (status, _) = b
+        .call(
+            "POST",
+            &format!("{BASE}/idcert/invalidate"),
+            None,
+            Some(tablet.invalidation(now)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(chat_ok(&b, &tokens[1]).await, StatusCode::UNAUTHORIZED);
+    eventually("the third device is out", async || {
+        !device_at(&b, &third).await.0
+    })
+    .await;
+    assert!(device_at(&b, &phone).await.0);
+    assert_eq!(mesh.approval_fetches(), asked + 1);
 }

@@ -617,10 +617,13 @@ async fn put_request_key(
 /// Unpublishes the DM request key of `fid` after one of its devices was removed (spec §4.3.8):
 /// the removed device holds it. The first remaining device to publish a new key makes the
 /// actor's next one.
-pub(crate) async fn unpublish_request_key(state: &ChatState, fid: &str) -> ChatResult<()> {
+pub(crate) async fn unpublish_request_key(
+    db: impl sqlx::PgExecutor<'_>,
+    fid: &str,
+) -> ChatResult<()> {
     sqlx::query("DELETE FROM chat_request_keys WHERE fid = $1")
         .bind(fid)
-        .execute(state.pool())
+        .execute(db)
         .await?;
     Ok(())
 }

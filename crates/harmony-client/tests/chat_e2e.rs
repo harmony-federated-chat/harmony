@@ -197,8 +197,9 @@ impl HomeServer {
 // ---- the world --------------------------------------------------------------------
 
 /// Every sensitive action passes: the SDK's step-up against an identity provider is tested
-/// elsewhere.
-struct OpenSensitive;
+/// elsewhere. Counts them: each one is a prompt the user would see.
+#[derive(Default)]
+struct OpenSensitive(std::sync::atomic::AtomicUsize);
 
 impl ChatSensitive for OpenSensitive {
     fn check<'a>(
@@ -206,6 +207,7 @@ impl ChatSensitive for OpenSensitive {
         _: &'a axum::http::HeaderMap,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), axum::response::Response>> + Send + 'a>>
     {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
 }
@@ -234,6 +236,7 @@ struct World {
     via: Option<String>,
     /// What the server says about the members of its communities.
     lies: Arc<RwLock<Lies>>,
+    sensitive: Arc<OpenSensitive>,
 }
 
 /// What the server does not say when it is asked who is in a community.
@@ -325,10 +328,11 @@ impl World {
         let state = AppState::new(config, pool.clone()).with_gateway(gateway);
         let mut settings = state.config.chat.clone();
         settings.storage_dir = attachments.path().to_path_buf();
+        let sensitive = Arc::new(OpenSensitive::default());
         let services = ChatServices::new(&state)
             .with_auth(tokens.clone())
             .with_certs(certs.clone())
-            .with_sensitive(Arc::new(OpenSensitive))
+            .with_sensitive(sensitive.clone())
             .with_settings(settings);
         let (extension, handle) = harmony_server::chat::extension_with_handle(&state, services);
         handle.install(&state.gateway);
@@ -363,7 +367,24 @@ impl World {
             voice: voice_handle,
             via: None,
             lies,
+            sensitive,
         })
+    }
+
+    /// How often a user had to confirm something at the login page.
+    fn step_ups(&self) -> usize {
+        self.sensitive.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The approved vault keys the server has of `fid`.
+    async fn vault_keys(&self, fid: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM chat_device_approvals WHERE fid = $1 AND kind = 'vault'",
+        )
+        .bind(fid)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
     }
 
     /// Another certificate for the key and session of `dev`, known to the server.
@@ -1809,6 +1830,64 @@ async fn both_devices_show_the_same_code_and_approving_needs_it() {
         two.c().approval_status().await.unwrap(),
         ApprovalStatus::Approved
     );
+    assert_eq!(w.step_ups(), 1, "only the approval is confirmed");
+}
+
+/// Whoever let a device in (approved its device flow, made its link) has confirmed that already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_let_in_by_this_one_is_approved_without_a_step_up() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let alice = w.device(&fid).await;
+    w.label(&fid, &alice.session, "browser", None).await;
+    for method in ["device_flow", "new_device_link"] {
+        let session = format!("s{}", hex(6));
+        w.label(&fid, &session, method, Some(&alice.session)).await;
+        let mut new = w.unapproved_device_as(&fid, session).await;
+        compare_codes(alice.c(), &mut new).await;
+        alice
+            .c()
+            .approve_device(&new.session, &prompt())
+            .await
+            .unwrap();
+        assert_eq!(
+            new.c().approval_status().await.unwrap(),
+            ApprovalStatus::Approved
+        );
+    }
+    assert_eq!(w.step_ups(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_fresh_is_confirmed_once_and_a_backup_after_it_is_not() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    one.c().vault_create_recovery_code().await.unwrap();
+    one.stop();
+    let two = w.unapproved_device(&fid).await;
+    two.c().start_fresh(&prompt()).await.unwrap();
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+    assert_eq!(w.step_ups(), 1, "starting fresh");
+    // The old backup cannot be opened any more: it is deleted and a new one made.
+    two.c().delete_vault(&prompt()).await.unwrap();
+    assert_eq!(w.step_ups(), 2, "deleting the backup");
+    let code = two.c().vault_create_recovery_code().await.unwrap();
+    assert_eq!((w.step_ups(), w.vault_keys(&fid).await), (2, 2));
+    // The new backup can approve a device.
+    let three = w.unapproved_device(&fid).await;
+    three.c().approve_with_recovery_code(&code).await.unwrap();
+    // Once more, with the key of the last one still approved.
+    three.c().delete_vault(&prompt()).await.unwrap();
+    three.c().vault_create_recovery_code().await.unwrap();
+    assert_eq!((w.step_ups(), w.vault_keys(&fid).await), (3, 3));
 }
 
 /// The home server labels a session it made itself "signed in with your new-device link":
@@ -1875,6 +1954,7 @@ async fn a_server_labelled_sign_in_without_the_link_secret_is_not_approved() {
         forged.c().approval_status().await.unwrap(),
         ApprovalStatus::Waiting
     );
+    assert_eq!(w.step_ups(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1913,6 +1993,7 @@ async fn a_recovery_code_approves_a_device_when_no_other_is_left() {
     );
     bob.c().send_text(&general, "welcome back").await.unwrap();
     two.expect_text(&general, "welcome back").await;
+    assert_eq!((w.step_ups(), w.vault_keys(&fid).await), (0, 1));
 }
 
 /// The first device backs its keys up behind a passkey (PRF wrapper, spec §4.9.2) and is lost.
@@ -2001,6 +2082,7 @@ async fn a_passkey_approves_a_new_device_that_reads_the_old_history() {
         .await
         .unwrap_err();
     assert!(matches!(err, ChatError::VaultKeyWrong), "{err}");
+    assert_eq!((w.step_ups(), w.vault_keys(&fid).await), (0, 1));
 }
 
 // ---- moderation (chat spec v0.2 §2.12-§2.15) ------------------------------------------------
@@ -5172,6 +5254,7 @@ async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
     one.c().vault_create_recovery_code().await.unwrap();
     assert!(one.c().vault_status().await.unwrap().record_count >= 1);
     one.stop();
+    assert_eq!((w.step_ups(), w.vault_keys(&fid).await), (0, 2));
 }
 
 /// R9: nothing keeps being uploaded after the client is closed or dropped.

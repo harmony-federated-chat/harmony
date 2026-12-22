@@ -11,7 +11,8 @@ mod chat_support;
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
-use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement};
+use harmony_core::keys::SigningKey;
+use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement, Revocation, vault_approver_key};
 use harmony_server::chat::{Target, b64u};
 use serde_json::{Value, json};
 
@@ -63,7 +64,11 @@ async fn publish(w: &World, u: &User, statements: Value) -> (StatusCode, Value) 
 
 /// Publishes with the sensitive action proof the test worlds accept.
 async fn publish_stepped(w: &World, u: &User, statements: Value) -> (StatusCode, Value) {
-    let body = serde_json::to_vec(&json!({ "statements": statements })).unwrap();
+    post_stepped(w, u, json!({ "statements": statements })).await
+}
+
+async fn post_stepped(w: &World, u: &User, body: Value) -> (StatusCode, Value) {
+    let body = serde_json::to_vec(&body).unwrap();
     let (status, _, bytes) = w
         .raw(
             Some(u),
@@ -348,4 +353,633 @@ async fn a_device_from_before_approvals_leaves_the_groups_once_its_actor_has_a_r
     let (status, body) = publish(&w, &new, json!([root(&new)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(removes_old(&lease().await), "it waits like a new device");
+}
+
+// ---- revocations (§4.2.7) and who needs the step-up (§5.10.7) ----------------------
+
+fn print(key: &SigningKey) -> [u8; 32] {
+    key.verifying_key().fingerprint()
+}
+
+/// A device statement for `new`'s session, or a vault statement for `key` without one.
+fn signed(by: &SigningKey, fid: &str, new: Option<&str>, key: &SigningKey, via: &str) -> Value {
+    let kind = if new.is_some() {
+        ApprovalKind::Device
+    } else {
+        ApprovalKind::Vault
+    };
+    let st = ApprovalStatement::sign(by, fid, kind, new, &key.verifying_key(), via, now());
+    serde_json::to_value(st.unwrap()).unwrap()
+}
+
+fn hash(statement: &Value) -> [u8; 32] {
+    serde_json::from_value::<ApprovalStatement>(statement.clone())
+        .map(|s| s.hash())
+        .or_else(|_| serde_json::from_value::<Revocation>(statement.clone()).map(|s| s.hash()))
+        .unwrap()
+        .unwrap()
+}
+
+/// `by` revokes `keys` under the root of `first`, and `keep` stays.
+fn revocation(by: &User, first: &User, keys: &[[u8; 32]], keep: &[&Value]) -> Value {
+    let keep: Vec<_> = keep.iter().map(|s| hash(s)).collect();
+    let root = print(&first.key);
+    let st = Revocation::sign(&by.key, &by.fid, &root, keys, &keep, "lost", now());
+    serde_json::to_value(st.unwrap()).unwrap()
+}
+
+/// The session record a sign-in leaves, let in by the session of `by` with `method`.
+async fn signed_in(w: &World, u: &User, method: &str, by: Option<&User>) {
+    sqlx::query(
+        "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, session_id, token_hash, \
+         id_cert_expires_at, sign_in_method, sign_in_approver) VALUES (gen_random_uuid(), $1, \
+         'test', $1, $2, sha256($3::text::bytea), now() + interval '1 day', $4, \
+         (SELECT id FROM sessions WHERE actor_fid = $1 AND session_id = $5))",
+    )
+    .bind(&u.fid)
+    .bind(&u.session)
+    .bind(&u.token)
+    .bind(method)
+    .bind(by.map(|b| &b.session))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn sign_out(w: &World, u: &User) {
+    sqlx::query("UPDATE sessions SET revoked_at = now() WHERE session_id = $1")
+        .bind(&u.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// An actor with its first device and `more` devices that one approved, all signed in; with the
+/// statements that approve them.
+async fn devices(w: &World, more: usize) -> (User, Vec<(User, Value)>) {
+    let first = w.user();
+    signed_in(w, &first, "browser", None).await;
+    w.get(&first, "/mls/key-packages/count").await;
+    let (status, body) = publish(w, &first, json!([root(&first)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut out = Vec::new();
+    for _ in 0..more {
+        let u = w.device_of(&first);
+        signed_in(w, &u, "browser", None).await;
+        w.get(&u, "/mls/key-packages/count").await;
+        let st = approval(&first, &u, "prompt");
+        let (status, body) = publish_stepped(w, &first, json!([st.clone()])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        out.push((u, st));
+    }
+    (first, out)
+}
+
+async fn served(w: &World, fid: &str) -> Vec<Value> {
+    let (status, body) = get_public(w, &format!("/approvals/{fid}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"].as_array().unwrap().clone()
+}
+
+/// Whether the device may still use the chat routes.
+async fn alive(w: &World, u: &User) -> bool {
+    w.get(u, "/mls/key-packages/count").await.0 == StatusCode::OK
+}
+
+async fn approved(w: &World, u: &User) -> bool {
+    sqlx::query_scalar("SELECT approved FROM chat_devices WHERE fid = $1 AND session_id = $2")
+        .bind(&u.fid)
+        .bind(&u.session)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+fn is(answer: &(StatusCode, Value), status: StatusCode, name: &str) {
+    assert_eq!((answer.0, code(&answer.1)), (status, name), "{answer:?}");
+}
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+
+#[tokio::test]
+async fn a_revocation_is_served_and_ends_the_session_of_the_key() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 2).await;
+    let (laptop, phone) = (&others[0].0, &others[1].0);
+    w.post(
+        laptop,
+        "/mls/key-packages",
+        json!({ "key_packages": [b64u(b"kp-x")], "last_resort": b64u(b"lr-x") }),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO chat_request_keys (fid, key_id, issued_at, statement) \
+         VALUES ($1, 'k', 1, '{}')",
+    )
+    .bind(&alice.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let revoke = revocation(phone, &alice, &[print(&laptop.key)], &[]);
+    let (status, body) = publish_stepped(&w, phone, json!([revoke.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut left = vec![alice.session.clone(), phone.session.clone()];
+    left.sort();
+    assert_eq!(body["approved"], json!(left));
+    assert_eq!(served(&w, &alice.fid).await.last(), Some(&revoke));
+
+    assert!(!alive(&w, laptop).await, "the revoked device is signed out");
+    assert!(alive(&w, phone).await && alive(&w, &alice).await);
+    assert!(!approved(&w, laptop).await);
+    let count = async |sql: &str| -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(&alice.fid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let open = "SELECT count(*) FROM sessions WHERE actor_fid = $1 AND revoked_at IS NULL";
+    assert_eq!(count(open).await, 2);
+    let packages = "SELECT count(*) FROM chat_key_packages WHERE fid = $1";
+    assert_eq!(count(packages).await, 0);
+    let request_key = "SELECT count(*) FROM chat_request_keys WHERE fid = $1";
+    assert_eq!(count(request_key).await, 0, "the lost device had it");
+    let removed = w.events.for_actor(&alice.fid, "device.remove");
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].data["session_id"], laptop.session);
+
+    // The same request once more, as after a lost answer.
+    let (status, body) = publish_stepped(&w, phone, json!([revoke])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(served(&w, &alice.fid).await.len(), 4);
+
+    // What the thief signs with the key approves nothing, whatever date it carries.
+    let new = w.device_of(&alice);
+    let forged = approval(laptop, &new, "prompt");
+    let answer = publish_stepped(&w, &new, json!([forged])).await;
+    is(&answer, BAD, "SIGNATURE_INVALID");
+}
+
+/// A date years ahead would make every later root an older one, for good.
+#[tokio::test]
+async fn statements_dated_in_the_future_are_refused() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let hours = |h: u64| now() + h * 3_600_000;
+    let alice = w.user();
+    let own = alice.key.verifying_key();
+    let root_at = |at: u64| {
+        let session = Some(alice.session.as_str());
+        let via = "first_device";
+        ApprovalStatement::sign(
+            &alice.key,
+            &alice.fid,
+            ApprovalKind::Root,
+            session,
+            &own,
+            via,
+            at,
+        )
+        .unwrap()
+    };
+    let answer = publish(&w, &alice, json!([root_at(hours(25))])).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    let (status, body) = publish(&w, &alice, json!([root_at(now())])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let vault = vault_approver_key(&[1; 32]);
+    let vault_at = |at: u64| {
+        let key = vault.verifying_key();
+        ApprovalStatement::sign(
+            &alice.key,
+            &alice.fid,
+            ApprovalKind::Vault,
+            None,
+            &key,
+            "vault",
+            at,
+        )
+        .unwrap()
+    };
+    let answer = publish_stepped(&w, &alice, json!([vault_at(hours(25))])).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    // A clock that is some hours ahead does no harm.
+    let (status, body) = publish_stepped(&w, &alice, json!([vault_at(hours(23))])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let root = print(&alice.key);
+    let keys = [print(&vault)];
+    let revoke =
+        Revocation::sign(&alice.key, &alice.fid, &root, &keys, &[], "lost", hours(25)).unwrap();
+    let answer = publish_stepped(&w, &alice, json!([revoke])).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+}
+
+/// Two devices that revoke each other are both disputed for whoever sees both at once. The
+/// server knows who was first, so the second one is refused.
+#[tokio::test]
+async fn the_later_revocation_of_a_revoked_key_is_refused() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 3).await;
+    let [(thief, _), (phone, _), (tablet, _)] = others.as_slice() else {
+        unreachable!()
+    };
+    let first = revocation(phone, &alice, &[print(&thief.key)], &[]);
+    let (status, body) = publish_stepped(&w, phone, json!([first])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = served(&w, &alice.fid).await;
+    // Posted from a session the thief still has.
+    let later = revocation(thief, &alice, &[print(&phone.key)], &[]);
+    let answer = publish_stepped(&w, tablet, json!([later])).await;
+    is(&answer, BAD, "SIGNATURE_INVALID");
+    assert_eq!(served(&w, &alice.fid).await, before);
+    assert!(alive(&w, phone).await && approved(&w, phone).await);
+}
+
+#[tokio::test]
+async fn a_revocation_must_take_something_away_and_leave_the_caller_approved() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 2).await;
+    let [(phone, _), (old, _)] = others.as_slice() else {
+        unreachable!()
+    };
+    let tablet = w.device_of(&alice);
+    signed_in(&w, &tablet, "browser", None).await;
+    assert!(alive(&w, &tablet).await);
+    let by_phone = approval(phone, &tablet, "prompt");
+    let (status, _) = publish_stepped(&w, phone, json!([by_phone.clone()])).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = served(&w, &alice.fid).await;
+
+    // A key nobody approved.
+    let nothing = revocation(&alice, &alice, &[[7; 32]], &[]);
+    let answer = publish_stepped(&w, &alice, json!([nothing])).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    // The tablet drops the approval it stands on.
+    let phones = [print(&phone.key)];
+    let own_branch = revocation(&tablet, &alice, &phones, &[]);
+    let answer = publish_stepped(&w, &tablet, json!([own_branch])).await;
+    is(&answer, BAD, "SIGNATURE_INVALID");
+    // The same with a signature that still counts afterwards.
+    let by_first = revocation(&alice, &alice, &phones, &[]);
+    let answer = publish_stepped(&w, &tablet, json!([by_first])).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    // Two for the same key: the second takes nothing away.
+    let olds = [print(&old.key)];
+    let twice = json!([
+        revocation(&alice, &alice, &olds, &[]),
+        revocation(phone, &alice, &olds, &[])
+    ]);
+    let answer = publish_stepped(&w, &alice, twice).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    assert_eq!(served(&w, &alice.fid).await, before);
+    for u in [&alice, phone, &tablet, old] {
+        assert!(alive(&w, u).await && approved(&w, u).await);
+    }
+
+    // The phone revokes the old device. Whoever revokes the phone has to keep that, or
+    // those who come later would see the old device approved again.
+    let of_old = revocation(phone, &alice, &olds, &[]);
+    let (status, body) = publish_stepped(&w, phone, json!([of_old.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let forgets = revocation(&tablet, &alice, &phones, &[&by_phone]);
+    let answer = publish_stepped(&w, &tablet, json!([forgets])).await;
+    is(&answer, StatusCode::CONFLICT, "STALE_APPROVALS");
+    assert!(alive(&w, phone).await);
+    let keeps = revocation(&tablet, &alice, &phones, &[&by_phone, &of_old]);
+    let (status, body) = publish_stepped(&w, &tablet, json!([keeps])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!alive(&w, phone).await && !approved(&w, old).await);
+    assert!(approved(&w, &tablet).await, "it kept its own approval");
+
+    // Its own sign-out may leave the caller unapproved. It keeps what it approved: the
+    // revocations of the others stand on that too.
+    let own = |keep: &[&Value]| revocation(&alice, &alice, &[print(&alice.key)], keep);
+    let answer = publish(&w, &alice, json!([own(&[])])).await;
+    is(&answer, StatusCode::CONFLICT, "STALE_APPROVALS");
+    let own = own(&[&others[0].1, &others[1].1]);
+    let (status, body) = publish(&w, &alice, json!([own])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!alive(&w, &alice).await);
+}
+
+#[tokio::test]
+async fn all_statements_of_a_request_are_stored_or_none() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 1).await;
+    let phone = &others[0].0;
+    let before = served(&w, &alice.fid).await;
+    let stranger = w.user();
+    let new = w.device_of(&alice);
+    let mixed = json!([
+        revocation(&alice, &alice, &[print(&phone.key)], &[]),
+        approval_as(&stranger, &alice.fid, &new, "prompt"),
+    ]);
+    let answer = publish_stepped(&w, &alice, mixed).await;
+    is(&answer, BAD, "SIGNATURE_INVALID");
+    assert_eq!(served(&w, &alice.fid).await, before);
+    assert!(alive(&w, phone).await && approved(&w, phone).await);
+
+    // Nor if the database fails on the way: here at the end of the sessions.
+    sqlx::query(&format!(
+        "CREATE FUNCTION {0}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.fid = '{1}' AND NEW.retired THEN RAISE EXCEPTION 'no'; END IF; \
+         RETURN NEW; END $$",
+        phone.session, alice.fid
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER {0} BEFORE UPDATE ON chat_devices FOR EACH ROW EXECUTE FUNCTION {0}()",
+        phone.session
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let revoke = revocation(&alice, &alice, &[print(&phone.key)], &[]);
+    let (status, _) = publish_stepped(&w, &alice, json!([revoke])).await;
+    sqlx::query(&format!("DROP FUNCTION {} CASCADE", phone.session))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(served(&w, &alice.fid).await, before);
+    assert!(alive(&w, phone).await && approved(&w, phone).await);
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE actor_fid = $1 AND revoked_at IS NULL",
+    )
+    .bind(&alice.fid)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 2);
+}
+
+/// Stores `n` rows as they are, without the checks of the route.
+async fn seed(w: &World, fid: &str, kind: &str, statement: &Value, n: i32) {
+    sqlx::query(
+        "INSERT INTO chat_device_approvals \
+         (fid, kind, statement, signature_hash, issued_at, created_at) \
+         SELECT $1, $2, $3, sha256(('seed' || $2 || i)::bytea), 0, 0 FROM generate_series(1, $4) i",
+    )
+    .bind(fid)
+    .bind(kind)
+    .bind(statement.to_string())
+    .bind(n)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn neither_approvals_nor_revocations_can_push_the_others_out() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    // 500 approvals: another one is refused, a revocation is not, and neither is a new root.
+    let (alice, others) = devices(&w, 2).await;
+    let mut junk = others[0].1.clone();
+    junk["signer"] = json!(b64u(&[0; 32]));
+    seed(&w, &alice.fid, "device", &junk, 497).await;
+    let new = w.device_of(&alice);
+    let one_more = approval(&alice, &new, "prompt");
+    let answer = publish_stepped(&w, &alice, json!([one_more])).await;
+    is(&answer, BAD, "LIMIT_REACHED");
+    let revoke = revocation(&alice, &alice, &[print(&others[0].0.key)], &[]);
+    let (status, body) = publish_stepped(&w, &alice, json!([revoke])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fresh = json!({ "statements": [root(&new)], "reset": true });
+    let (status, body) = post_stepped(&w, &new, fresh).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approved"], json!([new.session]));
+    // The statements under the old root mean nothing any more and take up no place.
+    assert_eq!(served(&w, &alice.fid).await.len(), 1);
+
+    // 50 revocations: another one is refused, an approval is not.
+    let (bob, others) = devices(&w, 2).await;
+    let old = revocation(&bob, &bob, &[print(&others[0].0.key)], &[]);
+    seed(&w, &bob.fid, "revoke", &old, 50).await;
+    let revoke = revocation(&bob, &bob, &[print(&others[1].0.key)], &[]);
+    let answer = publish_stepped(&w, &bob, json!([revoke])).await;
+    is(&answer, BAD, "LIMIT_REACHED");
+    let new = w.device_of(&bob);
+    let st = approval(&bob, &new, "prompt");
+    let (status, body) = publish_stepped(&w, &bob, json!([st])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+const NO: StatusCode = StatusCode::UNAUTHORIZED;
+
+/// E7: `via` is what the caller writes and decides nothing.
+#[tokio::test]
+async fn approving_a_device_needs_the_step_up_whatever_via_says() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 1).await;
+    let phone = &others[0].0;
+    let new = w.device_of(&alice);
+    let vias = ["recovery", "passkey", "migration", "first_device", "code"];
+    for via in vias
+        .into_iter()
+        .chain(["device_flow", "new_device_link", "x"])
+    {
+        let st = approval(&alice, &new, via);
+        assert_eq!(publish(&w, &alice, json!([st])).await.0, NO, "{via}");
+        // Nor if the new session posts it itself.
+        let st = approval(&alice, &new, via);
+        assert_eq!(publish(&w, &new, json!([st])).await.0, NO, "{via}");
+    }
+
+    // Let in by the caller's session, as the server's records say: none is needed.
+    for method in ["device_flow", "new_device_link"] {
+        let let_in = w.device_of(&alice);
+        signed_in(&w, &let_in, method, Some(&alice)).await;
+        let st = approval(phone, &let_in, method);
+        assert_eq!(
+            publish(&w, phone, json!([st])).await.0,
+            NO,
+            "not by the phone"
+        );
+        let st = approval(&alice, &let_in, "prompt");
+        let (status, body) = publish(&w, &alice, json!([st])).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+    }
+    // By an administrator's link: needed.
+    let admins = w.device_of(&alice);
+    signed_in(&w, &admins, "admin_link", Some(&alice)).await;
+    let st = approval(&alice, &admins, "new_device_link");
+    assert_eq!(publish(&w, &alice, json!([st])).await.0, NO);
+}
+
+#[tokio::test]
+async fn the_vault_key_approves_only_the_callers_own_device_without_the_step_up() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, _) = devices(&w, 0).await;
+    let vault = vault_approver_key(&[1; 32]);
+    let st = signed(&alice.key, &alice.fid, None, &vault, "vault");
+    let (status, body) = publish(&w, &alice, json!([st])).await;
+    assert_eq!(status, StatusCode::OK, "the first backup: {body}");
+
+    let new = w.device_of(&alice);
+    let own = signed(&vault, &alice.fid, Some(&new.session), &new.key, "recovery");
+    assert_eq!(publish(&w, &alice, json!([own.clone()])).await.0, NO);
+    let (status, body) = publish(&w, &new, json!([own])).await;
+    assert_eq!(status, StatusCode::OK, "recovery code: {body}");
+
+    // Another vault key needs it, until the vault was deleted (which needs it) and made again.
+    let other = |seed: u8| {
+        let key = vault_approver_key(&[seed; 32]);
+        json!([signed(&alice.key, &alice.fid, None, &key, "vault")])
+    };
+    assert_eq!(publish(&w, &alice, other(2)).await.0, NO);
+    let make = async || {
+        let body = json!({ "vault_id": harmony_server::chat::ulid(), "wrappers": [] });
+        w.post(&alice, "/vault", body).await.0
+    };
+    // No vault was stored in this test so far; the key above counts for the one made now.
+    sqlx::query("INSERT INTO chat_vaults (fid, vault_id, created_at) VALUES ($1, 'v', 1)")
+        .bind(&alice.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(publish(&w, &alice, other(2)).await.0, NO);
+    let (status, ..) = w
+        .raw(
+            Some(&alice),
+            "DELETE",
+            "/vault",
+            None,
+            Vec::new(),
+            &[("X-P2-Sensitive-Solution", "ok")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(make().await, StatusCode::CREATED);
+    // Two at once are not "the first one".
+    let two = json!([other(2)[0], other(3)[0]]);
+    assert_eq!(publish(&w, &alice, two).await.0, NO);
+    let (status, body) = publish(&w, &alice, other(2)).await;
+    assert_eq!(status, StatusCode::OK, "a new backup: {body}");
+    assert_eq!(publish(&w, &alice, other(3)).await.0, NO);
+    let (status, _) = publish_stepped(&w, &alice, other(3)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn revoking_needs_the_step_up_unless_the_session_has_ended() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 3).await;
+    let key = |i: usize| print(&others[i].0.key);
+    let vault = vault_approver_key(&[1; 32]);
+    let st = signed(&alice.key, &alice.fid, None, &vault, "vault");
+    assert_eq!(publish(&w, &alice, json!([st])).await.0, StatusCode::OK);
+    let revoke = |keys: &[[u8; 32]]| json!([revocation(&alice, &alice, keys, &[])]);
+
+    assert_eq!(
+        publish(&w, &alice, revoke(&[key(0)])).await.0,
+        NO,
+        "signed in"
+    );
+    sign_out(&w, &others[0].0).await;
+    let mixed = revoke(&[key(0), key(1)]);
+    assert_eq!(publish(&w, &alice, mixed).await.0, NO, "one is signed in");
+    let vaults = revoke(&[key(0), print(&vault)]);
+    assert_eq!(publish(&w, &alice, vaults).await.0, NO, "the backup key");
+    let unknown = revoke(&[key(0), [7; 32]]);
+    assert_eq!(publish(&w, &alice, unknown).await.0, NO, "an unknown key");
+    let (status, body) = publish(&w, &alice, revoke(&[key(0)])).await;
+    assert_eq!(status, StatusCode::OK, "ended: {body}");
+
+    // An expired session has ended too. Its own key and ended ones go together.
+    sqlx::query("UPDATE sessions SET id_cert_expires_at = now() WHERE session_id = $1")
+        .bind(&others[1].0.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (phone, keep) = (&others[2].0, &others[2].1);
+    let own = revocation(phone, &alice, &[key(2), key(1)], &[keep]);
+    let (status, body) = publish(&w, phone, json!([own])).await;
+    assert_eq!(status, StatusCode::OK, "its own sign-out: {body}");
+    assert!(!alive(&w, phone).await);
+}
+
+/// The devices from before approvals, and the first device with its vault key.
+#[tokio::test]
+async fn the_statements_with_the_first_root_need_no_step_up() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let alice = w.user();
+    let (phone, vault) = (w.device_of(&alice), vault_approver_key(&[1; 32]));
+    let all = json!([
+        root(&alice),
+        approval(&alice, &phone, "migration"),
+        signed(&alice.key, &alice.fid, None, &vault, "vault"),
+    ]);
+    let (status, body) = publish(&w, &alice, all).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approved"].as_array().unwrap().len(), 2);
+}
+
+/// Migration 0244 on a database with statements in it.
+#[tokio::test]
+async fn the_migration_keeps_the_statements_and_allows_revocations() {
+    use sqlx::Connection as _;
+    let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
+        return;
+    };
+    let mut db = sqlx::PgConnection::connect(&url).await.unwrap();
+    let schema = format!("mig_{:x}", rand::random::<u64>());
+    for sql in [
+        format!("CREATE SCHEMA {schema}"),
+        format!("SET search_path TO {schema}"),
+    ] {
+        sqlx::raw_sql(&sql).execute(&mut db).await.unwrap();
+    }
+    let insert = |kind: &str| {
+        format!(
+            "INSERT INTO chat_device_approvals (fid, kind, statement, signature_hash, issued_at, \
+             created_at) VALUES ('a@b.c', '{kind}', '{{}}', '{kind}', 1, 1)"
+        )
+    };
+    for m in sqlx::migrate!("./migrations").iter() {
+        if m.version == 244 {
+            for kind in ["root", "device", "vault"] {
+                sqlx::raw_sql(&insert(kind)).execute(&mut db).await.unwrap();
+            }
+            assert!(
+                sqlx::raw_sql(&insert("revoke"))
+                    .execute(&mut db)
+                    .await
+                    .is_err()
+            );
+        }
+        sqlx::raw_sql(&m.sql).execute(&mut db).await.unwrap();
+    }
+    sqlx::raw_sql(&insert("revoke"))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(sqlx::raw_sql(&insert("x")).execute(&mut db).await.is_err());
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_device_approvals")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+    let drop = format!("DROP SCHEMA {schema} CASCADE");
+    sqlx::raw_sql(&drop).execute(&mut db).await.unwrap();
 }

@@ -97,6 +97,29 @@ async fn an_answer_without_a_length_is_cut_off_at_the_limit() {
     );
 }
 
+/// 500 approvals and 50 revocations are some 6 MB: a list that long must get through, or the
+/// revocations in it would be lost with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_of_device_approvals_gets_through() {
+    for (megabytes, fits) in [(7, true), (9, false)] {
+        let asked = AtomicUsize::new(0);
+        let (domain, certificate) = stub(move |tls| {
+            // First the `.well-known` document, which this server does not have.
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                return not_found(tls);
+            }
+            let body = format!("{{\"items\":[\"{}\"]}}", "x".repeat(megabytes << 20));
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            let _ = tls.write_all(head.as_bytes());
+            let _ = tls.write_all(body.as_bytes());
+            let _ = tls.flush();
+        });
+        let fid = format!("alice@{domain}").parse().unwrap();
+        let answer = peers(&[&certificate]).device_approvals(&fid).await;
+        assert_eq!(answer.is_ok(), fits, "{:?}", answer.err());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_server_gets_few_fetches_at_a_time_and_holds_up_no_other() {
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

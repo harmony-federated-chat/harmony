@@ -25,6 +25,8 @@ pub enum ChatCode {
     RoleHierarchy,
     NotFound,
     StaleEpoch,
+    /// A device statement was made from an old list of them (spec §5.10.7).
+    StaleApprovals,
     GroupPending,
     CommitConflict,
     NotEntitled,
@@ -63,6 +65,7 @@ impl ChatCode {
             Self::RoleHierarchy => "ROLE_HIERARCHY",
             Self::NotFound => "NOT_FOUND",
             Self::StaleEpoch => "STALE_EPOCH",
+            Self::StaleApprovals => "STALE_APPROVALS",
             Self::GroupPending => "GROUP_PENDING",
             Self::CommitConflict => "COMMIT_CONFLICT",
             Self::NotEntitled => "NOT_ENTITLED",
@@ -102,6 +105,7 @@ impl ChatCode {
             | Self::AutomodBlocked => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::StaleEpoch
+            | Self::StaleApprovals
             | Self::GroupPending
             | Self::CommitConflict
             | Self::NotEntitled

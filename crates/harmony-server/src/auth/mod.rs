@@ -524,7 +524,6 @@ pub(crate) async fn end_actor_sessions(state: &AppState, fid: &Fid) {
 /// information) and their gateway connections are closed, so their tokens
 /// stop working there too.
 pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[RevokedSession]) {
-    use harmony_core::gateway::CloseCode;
     for session in revoked {
         let (Some(session_id), Ok(fid)) = (&session.session_id, session.actor_fid.parse::<Fid>())
         else {
@@ -541,22 +540,47 @@ pub(crate) async fn terminate_gateway_sessions(state: &AppState, revoked: &[Revo
             // The device leaves its MLS groups at the next reconcile (harmony-chat §3.2); a
             // device of an ended session never comes back to do it itself.
             retire_chat_device(&state.pool, &fid, &session_id).await;
-            if let Some(hooks) = state.gateway.hooks() {
-                hooks
-                    .device_retired(&SessionKey::new(fid.clone(), session_id.clone()))
-                    .await;
-            }
-            state
-                .gateway
-                .hub()
-                .terminate_session(
-                    &SessionKey::new(fid, session_id),
-                    CloseCode::NotAuthenticated,
-                    "session revoked",
-                )
-                .await;
+            disconnect_session(state, &SessionKey::new(fid, session_id)).await;
         }
     }
+}
+
+/// Tells the extensions that the session of `key` ended and closes its gateway connection.
+pub(crate) async fn disconnect_session(state: &AppState, key: &SessionKey) {
+    use harmony_core::gateway::CloseCode;
+    if let Some(hooks) = state.gateway.hooks() {
+        hooks.device_retired(key).await;
+    }
+    state
+        .gateway
+        .hub()
+        .terminate_session(key, CloseCode::NotAuthenticated, "session revoked")
+        .await;
+}
+
+/// Ends the sessions `sessions` of a local actor in the transaction `db`: the records, their
+/// ID-Certs and chat devices, as [`terminate_gateway_sessions`] does for a sign-out. The caller
+/// calls [`disconnect_session`] for each once it is committed.
+pub(crate) async fn end_sessions(
+    db: &mut sqlx::PgConnection,
+    fid: &str,
+    sessions: &[String],
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "UPDATE sessions SET revoked_at = now() \
+         WHERE actor_fid = $1 AND session_id = ANY($2) AND revoked_at IS NULL",
+        "UPDATE id_certs SET invalidated_at = extract(epoch FROM now())::bigint \
+         WHERE fid = $1 AND session_id = ANY($2) AND invalidated_at IS NULL",
+        "UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = ANY($2)",
+        "DELETE FROM chat_key_packages WHERE fid = $1 AND session_id = ANY($2)",
+    ] {
+        sqlx::query(sql)
+            .bind(fid)
+            .bind(sessions)
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

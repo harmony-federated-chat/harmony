@@ -32,6 +32,8 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest accepted answer.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Largest accepted list of device statements: 500 approvals of 10 kB and 50 revocations (§7).
+const MAX_APPROVALS_BYTES: usize = 8 * 1024 * 1024;
 /// Fetches running at once to one server, and to all of them together. Somebody's slow or
 /// hostile server then holds only its own few, not the fetches to the others.
 const MAX_PER_DOMAIN: usize = 4;
@@ -290,6 +292,16 @@ impl HttpPeers {
     /// The JSON at `url`, asked of the server at `server`. Places are counted by that
     /// server's domain, wherever its API is.
     async fn get_json(&self, server: &str, url: &str) -> Result<Value, PeerError> {
+        self.get_json_up_to(server, url, MAX_RESPONSE_BYTES).await
+    }
+
+    /// [`Self::get_json`] of at most `limit` bytes.
+    async fn get_json_up_to(
+        &self,
+        server: &str,
+        url: &str,
+        limit: usize,
+    ) -> Result<Value, PeerError> {
         let _permits = tokio::time::timeout(REQUEST_TIMEOUT, self.fetches.start(server))
             .await
             .ok()
@@ -308,10 +320,7 @@ impl HttpPeers {
         if !status.is_success() {
             return Err(PeerError::Unreachable(format!("answered {status}")));
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-        {
+        if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(PeerError::Invalid("answer too large".into()));
         }
         // Without a length the answer could go on for ever: stop at the limit while reading.
@@ -321,7 +330,7 @@ impl HttpPeers {
             .await
             .map_err(|err| PeerError::Unreachable(err.without_url().to_string()))?
         {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            if bytes.len() + chunk.len() > limit {
                 return Err(PeerError::Invalid("answer too large".into()));
             }
             bytes.extend_from_slice(&chunk);
@@ -398,7 +407,8 @@ impl Peers for HttpPeers {
             let chat = base
                 .strip_suffix("/core/v1")
                 .map_or_else(|| base.clone(), |p| format!("{p}/harmony-chat/v0"));
-            self.get_json(&fid.host(), &format!("{chat}/approvals/{fid}"))
+            let url = format!("{chat}/approvals/{fid}");
+            self.get_json_up_to(&fid.host(), &url, MAX_APPROVALS_BYTES)
                 .await
         })
     }
