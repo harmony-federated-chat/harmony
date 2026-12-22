@@ -204,7 +204,7 @@ pub(crate) async fn top_up_key_packages<S: ClientStorage>(
         return Ok(());
     }
     let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
-    Inner::<S>::save(engine);
+    Inner::<S>::save_for_good(engine).await?;
     api.post(
         "/mls/key-packages",
         &serde_json::to_value(&upload).map_err(ChatError::crypto)?,
@@ -340,6 +340,23 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) fn save(engine: &E2eeEngine<S>) {
         if let Err(err) = engine.storage().persist() {
             tracing::error!(%err, "cannot persist the key storage");
+        }
+    }
+
+    /// Like [`Self::save`], and returns a wait for the write: a private key must be stored
+    /// before its public key is published. The wait does not need the engine's lock.
+    pub(crate) fn save_for_good(
+        engine: &E2eeEngine<S>,
+    ) -> impl Future<Output = ChatResult<()>> + Send + use<S> {
+        let saved = engine
+            .storage()
+            .persist()
+            .map(|()| engine.storage().saved());
+        async move {
+            saved
+                .map_err(ChatError::crypto)?
+                .await
+                .map_err(ChatError::crypto)
         }
     }
 

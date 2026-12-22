@@ -14,7 +14,18 @@ pub trait Persist {
     ///
     /// If the write fails.
     fn persist(&self) -> Result<(), StorageError>;
+
+    /// Waits until everything persisted so far is really stored. Await it before a public key
+    /// is published: if the app stops in between, others use a key whose private part is gone.
+    /// The default suits stores whose [`Persist::persist`] returns after the write.
+    fn saved(&self) -> Saved {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
+
+/// See [`Persist::saved`].
+pub type Saved =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StorageError>> + Send>>;
 
 impl Persist for MemoryStore {
     fn persist(&self) -> Result<(), StorageError> {

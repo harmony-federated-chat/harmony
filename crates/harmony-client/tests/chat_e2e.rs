@@ -402,6 +402,13 @@ impl World {
     }
 
     async fn unapproved_device_as(&mut self, fid: &str, session: String) -> Dev {
+        let mut dev = self.unbooted_device_as(fid, session);
+        dev.boot(self).await;
+        dev
+    }
+
+    /// A new device whose client has not been started.
+    fn unbooted_device_as(&mut self, fid: &str, session: String) -> Dev {
         let (key, cert) = self.home.issue(fid, &session);
         let token = format!("tok-{}", hex(16));
         self.tokens.insert(&token, fid, &session);
@@ -424,7 +431,7 @@ impl World {
             .certs
             .push(cert.clone());
         let source = Arc::new(StaticTokenSource::new(token, key, cert));
-        let mut dev = Dev {
+        Dev {
             fid: fid.to_owned(),
             session,
             source,
@@ -433,9 +440,7 @@ impl World {
             dir: self.data.path().to_path_buf(),
             via: self.via.clone(),
             directory: None,
-        };
-        dev.boot(self).await;
-        dev
+        }
     }
 }
 
@@ -5322,4 +5327,94 @@ async fn an_upload_during_the_making_of_a_backup_waits_for_it() {
     making.await.unwrap().unwrap();
     assert!(one.c().vault_status().await.unwrap().this_device_holds_key);
     one.stop();
+}
+
+/// A store that is written later than it says, like the one in the browser: each wait for the
+/// write takes one permit of `writes`.
+struct LateStore {
+    inner: harmony_e2ee::MemoryStore,
+    writes: Arc<tokio::sync::Semaphore>,
+}
+
+impl harmony_e2ee::Storage for LateStore {
+    type Mls = <harmony_e2ee::MemoryStore as harmony_e2ee::Storage>::Mls;
+
+    fn mls(&self) -> &Self::Mls {
+        self.inner.mls()
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, harmony_e2ee::StorageError> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), harmony_e2ee::StorageError> {
+        self.inner.put(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), harmony_e2ee::StorageError> {
+        self.inner.delete(key)
+    }
+    fn scan(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, harmony_e2ee::StorageError> {
+        self.inner.scan(prefix)
+    }
+}
+
+impl harmony_client::chat::Persist for LateStore {
+    fn persist(&self) -> Result<(), harmony_e2ee::StorageError> {
+        Ok(())
+    }
+    fn saved(&self) -> harmony_client::chat::Saved {
+        let writes = Arc::clone(&self.writes);
+        Box::pin(async move {
+            writes.acquire_owned().await.unwrap().forget();
+            Ok(())
+        })
+    }
+}
+
+/// A page that is reloaded right after the first sign-in must not leave public keys behind whose
+/// private part was never written: requests sealed to such a key can never be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn public_keys_are_published_only_once_their_private_part_is_stored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let dev = w.unbooted_device_as(&fid, format!("s{}", hex(6)));
+    let writes = Arc::new(tokio::sync::Semaphore::new(0));
+    let store = LateStore {
+        inner: harmony_e2ee::MemoryStore::new(),
+        writes: Arc::clone(&writes),
+    };
+    let mut config = ChatClientConfig::new(&w.url).unwrap();
+    config.host = DOMAIN.to_owned();
+    let start = tokio::spawn(ChatClient::start(
+        config,
+        dev.source.clone(),
+        store,
+        Arc::new(w.directory.clone()),
+    ));
+    let count = async |table: &str| -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE fid = $1"))
+            .bind(&fid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let appears = async |table: &str| {
+        tokio::time::timeout(WAIT, async {
+            while count(table).await == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("nothing in {table}"));
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(count("chat_key_packages").await, 0, "not stored yet");
+    writes.add_permits(1);
+    appears("chat_key_packages").await;
+    let (client, _events) = start.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(count("chat_request_keys").await, 0, "not stored yet");
+    writes.add_permits(10);
+    appears("chat_request_keys").await;
+    client.close();
 }

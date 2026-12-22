@@ -88,7 +88,7 @@ pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileStore;
-pub use storage::Persist;
+pub use storage::{Persist, Saved};
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 pub use voice::{
     Call, CallPage, IceServer, IceServers, JoinInfo, JoinOptions, KeyUpdate, LayerChoice,

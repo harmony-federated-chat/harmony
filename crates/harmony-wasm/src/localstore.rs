@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use harmony_client::chat::Persist;
+use harmony_client::chat::{Persist, Saved};
 use harmony_e2ee::{MemoryStore, Storage, StorageError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -292,6 +292,11 @@ impl Persist for EngineStore {
             .send(bytes)
             .map_err(|_| StorageError("the engine store's writer stopped".into()))
     }
+
+    fn saved(&self) -> Saved {
+        let flusher = self.flusher.clone();
+        Box::pin(async move { flusher.flush().await.map_err(|e| StorageError(e.0)) })
+    }
 }
 
 impl Storage for EngineStore {
@@ -553,11 +558,14 @@ mod tests {
         {
             let mut flush = std::pin::pin!(engine.flush());
             assert!(flush.as_mut().poll(&mut cx).is_pending(), "not written yet");
+            let mut saved = engine.saved();
+            assert!(saved.as_mut().poll(&mut cx).is_pending(), "nor saved");
             assert!(
                 writer.as_mut().poll(&mut cx).is_pending(),
                 "the writer waits for more"
             );
             assert_eq!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            assert_eq!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
         }
         assert!(backend.raw("e").is_some());
     }

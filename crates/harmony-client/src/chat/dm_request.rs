@@ -105,12 +105,12 @@ impl<S: ClientStorage> Inner<S> {
         if let Some(published) = self.published_request_key().await? {
             return self.keep_request_key(&published).await;
         }
-        let statement = {
+        let (statement, saved) = {
             let mut engine = self.engine.lock().await;
             let update = engine.rotate_request_key().map_err(ChatError::crypto)?;
-            Self::save(&engine);
-            update.statement
+            (update.statement, Self::save_for_good(&engine))
         };
+        saved.await?;
         match self.publish_request_key(&statement).await {
             Ok(()) => self.share_request_key().await,
             // Another device published first: its key is the actor's.
@@ -319,6 +319,9 @@ impl<S: ClientStorage> Registry<S> {
                 &item.from,
                 &item.channel_id,
             );
+            if let Err(err) = &opened {
+                tracing::warn!(%err, "the first message of a request does not open");
+            }
             if let Ok(payload) = opened {
                 let mut checked = false;
                 for _ in 0..CERT_TRIES {
