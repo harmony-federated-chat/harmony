@@ -572,6 +572,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         self.inner.route_own(&view.community.id);
         self.inner.remember_view(&mut view)?;
+        self.inner.note_told_view(&view);
         Ok(view)
     }
 
@@ -631,6 +632,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 .list_community(&host.host, &view.community.id, true)
                 .await;
         }
+        host.note_told_view(&view);
         Ok(view)
     }
 
@@ -702,6 +704,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .typed(Method::GET, &api_path!("/communities/{}", id), &[], None)
             .await?;
         host.remember_view(&mut view)?;
+        host.note_told_view(&view);
         Ok(view)
     }
 
@@ -1630,7 +1633,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ) -> ChatResult<Value> {
         let host = self.on(channel_id);
         // What the user saw when they wrote this.
-        let was_private = host.is_private(channel_id);
+        let was_private = host.told_private(channel_id);
         let mut client_ref: Option<B64> = None;
         let mut held = 0;
         let mut misfits = 0;
@@ -1640,7 +1643,11 @@ impl<S: ClientStorage> ChatClient<S> {
             let gid = host.channel_group(channel_id).await?;
             let built = match host.expected_group_and_lock(channel_id) {
                 // Not for more people than it was written for. Whoever sends again knows.
-                Some((_, false)) if was_private => return Err(ChatError::ChannelOpened),
+                Some((_, false)) if was_private => {
+                    // So that the next send goes through.
+                    host.tell_channel_if_changed(channel_id);
+                    return Err(ChatError::ChannelOpened);
+                }
                 Some((expected, _)) => {
                     let mut engine = host.engine.lock().await;
                     host.note_expected(&engine, &expected);

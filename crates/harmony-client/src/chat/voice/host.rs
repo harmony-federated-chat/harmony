@@ -748,7 +748,7 @@ impl<S: ClientStorage> Inner<S> {
         app: bool,
     ) -> ChatResult<Option<JoinInfo>> {
         // What the user saw when they joined.
-        let was_private = self.is_private(channel_id);
+        let was_private = self.told_private(channel_id);
         self.voice_ready().await?;
         // Read before the check below: a newer join that comes after it is then always seen.
         let joins = self.voice.joins.load(Ordering::SeqCst);
@@ -980,6 +980,8 @@ impl<S: ClientStorage> Inner<S> {
         if !session.start_telling() {
             return;
         }
+        // The news may not be on its way: the cache can have lost the channel in between.
+        self.tell_channel_if_changed(&session.channel_id);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = self.events.send(ToApp::Told(tx));
         let again: BoxFuture<'static, ()> = Box::pin(async move {

@@ -103,6 +103,13 @@ const GROUPS_AT_ONCE: usize = 8;
 const READ_AGAIN: Duration = Duration::from_secs(3);
 const SETTLE_PAUSE: Duration = Duration::from_millis(200);
 
+/// What the application was told about a community channel.
+struct Told {
+    community: String,
+    /// [`super::scope::view_of`].
+    view: (bool, Option<B64>),
+}
+
 pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) api: Api,
     pub(crate) host: String,
@@ -117,6 +124,10 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) events: mpsc::UnboundedSender<ToApp>,
     pub(crate) gateway: GatewayClient,
     channels: StdMutex<HashMap<String, Channel>>,
+    /// What the application was last told about each community channel. It stays when the channel
+    /// leaves the cache: an answer without it is no news for the application. Locked after
+    /// `channels` where both are.
+    told: StdMutex<HashMap<String, Told>>,
     group_changed: Notify,
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// When a voice channel was last read again because its group did not fit it.
@@ -277,6 +288,7 @@ impl<S: ClientStorage> Inner<S> {
             events,
             gateway,
             channels: StdMutex::default(),
+            told: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
             voice_misfit: StdMutex::default(),
@@ -467,14 +479,6 @@ impl<S: ClientStorage> Inner<S> {
         let used = super::scope::groups_in_use(&channels);
         // A category's permissions are those of the channels in it, so all of them are compared.
         let touched: HashSet<String> = new.iter().filter_map(|c| c.community_id.clone()).collect();
-        let look = |channels: &HashMap<String, Channel>| -> HashMap<String, _> {
-            channels
-                .iter()
-                .filter(|(_, c)| c.community_id.as_ref().is_some_and(|c| touched.contains(c)))
-                .map(|(id, c)| (id.clone(), super::scope::view_of(channels, c)))
-                .collect()
-        };
-        let before = look(&channels);
         let known: HashSet<String> = channels
             .values()
             .filter_map(|c| c.community_id.clone())
@@ -505,13 +509,9 @@ impl<S: ClientStorage> Inner<S> {
             .collect();
         // The application hears of it whatever this was read for, and before anybody else can
         // see it: nothing is sent to more people while a lock is shown.
-        for (id, now) in look(&channels) {
-            if before.get(&id).is_some_and(|was| *was != now)
-                && let Some(c) = channels.get(&id)
-            {
-                let mut c = c.clone();
-                c.private = now.0;
-                self.emit(Event::ChannelUpdated(c));
+        for (id, c) in channels.iter() {
+            if c.community_id.as_ref().is_some_and(|c| touched.contains(c)) {
+                self.tell_if_changed(&channels, id);
             }
         }
         drop(channels);
@@ -615,14 +615,70 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    /// The channel with [`Channel::private`] set.
+    /// The channel with [`Channel::private`] set, for the application: it counts as told.
     pub(crate) fn with_lock(&self, mut channel: Channel) -> Channel {
         let channels = self
             .channels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         channel.private = super::scope::is_private(&channels, &channel);
+        self.note_told(&channels, &channel);
         channel
+    }
+
+    /// The application gets this community as it is here.
+    pub(crate) fn note_told_view(&self, view: &CommunityView) {
+        let channels: HashMap<String, Channel> = view
+            .channels
+            .iter()
+            .map(|c| (c.id.clone(), c.clone()))
+            .collect();
+        for c in &view.channels {
+            self.note_told(&channels, c);
+        }
+    }
+
+    /// Records what the application is told about `channel`, among `channels`.
+    fn note_told(&self, channels: &HashMap<String, Channel>, channel: &Channel) {
+        let Some(community) = channel.community_id.clone() else {
+            return;
+        };
+        // The lock is the one the application gets; an older answer may say another than now.
+        let view = (channel.private, super::scope::view_of(channels, channel).1);
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel.id.clone(), Told { community, view });
+    }
+
+    /// Sends [`Event::ChannelUpdated`] if who can see the channel is not what the application was
+    /// last told. Nothing about a channel it was never told about.
+    fn tell_if_changed(&self, channels: &HashMap<String, Channel>, channel_id: &str) {
+        let Some(channel) = channels.get(channel_id) else {
+            return;
+        };
+        let now = super::scope::view_of(channels, channel);
+        let mut told = self
+            .told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(told) = told.get_mut(channel_id)
+            && told.view != now
+        {
+            let mut channel = channel.clone();
+            channel.private = now.0;
+            told.view = now;
+            self.emit(Event::ChannelUpdated(channel));
+        }
+    }
+
+    /// [`Self::tell_if_changed`] for a channel of the cache.
+    pub(crate) fn tell_channel_if_changed(&self, channel_id: &str) {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.tell_if_changed(&channels, channel_id);
     }
 
     /// Tells the engine who is in these DMs, before anything is sent or anybody joins their
@@ -673,10 +729,18 @@ impl<S: ClientStorage> Inner<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, c| c.community_id.as_deref() != Some(community));
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, t| t.community != community);
     }
 
     fn forget(&self, channel_id: &str) {
         self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(channel_id);
+        self.told
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(channel_id);
@@ -747,10 +811,13 @@ impl<S: ClientStorage> Inner<S> {
         Some((expected, private))
     }
 
-    /// Whether the channel is known to be private.
-    pub(crate) fn is_private(&self, channel_id: &str) -> bool {
-        self.expected_group_and_lock(channel_id)
-            .is_some_and(|(_, private)| private)
+    /// Whether the application was last told that the channel is private.
+    pub(crate) fn told_private(&self, channel_id: &str) -> bool {
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel_id)
+            .is_some_and(|t| t.view.0)
     }
 
     /// Reads a channel and what applies to it again: the overwrites or the group known here may
@@ -1117,6 +1184,14 @@ impl<S: ClientStorage> Inner<S> {
         self.emit(match event {
             Event::ChannelCreated(c) => Event::ChannelCreated(self.with_lock(c)),
             Event::ChannelUpdated(c) => Event::ChannelUpdated(self.with_lock(c)),
+            Event::CommunityCreated(mut view) => {
+                view.channels = view
+                    .channels
+                    .into_iter()
+                    .map(|c| self.with_lock(c))
+                    .collect();
+                Event::CommunityCreated(view)
+            }
             other => other,
         });
         if matches!(
@@ -1325,6 +1400,9 @@ impl<S: ClientStorage> Inner<S> {
         // must find a key, or it arrives without its sealed first message (spec §4.3.8).
         if let Err(err) = self.ensure_request_key().await {
             tracing::warn!(%err, "publishing the DM request key failed");
+        }
+        for view in &ready.communities {
+            self.note_told_view(view);
         }
         self.emit(Event::Ready(Box::new(ready)));
         if self.home && self.is_waiting() {

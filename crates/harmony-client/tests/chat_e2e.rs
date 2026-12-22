@@ -7105,6 +7105,157 @@ async fn nothing_is_sent_into_a_channel_that_was_opened_silently() {
     }
 }
 
+/// The host leaves a private channel out of one answer and lists it again, open: what the app was
+/// told of it still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_left_out_of_an_answer_keeps_its_lock() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    let board = NewChannel {
+        kind: "text".into(),
+        name: "board".into(),
+        topic: None,
+        parent_id: None,
+    };
+    let board = alice.c().create_channel(&community_id, &board).await;
+    let board = board.unwrap().id;
+    let hidden = serde_json::json!([
+        { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
+    ]);
+    let private = serde_json::json!({ "inherit_overwrites": false, "overwrites": hidden });
+    let mut first = None;
+    for what in ["message", "edit", "reaction", "unchanged"] {
+        let closed = alice.c().update_channel(&board, &private).await.unwrap();
+        assert!(closed.private);
+        has_group(&w, &board).await;
+        if first.is_none() {
+            first = Some(alice.c().send_text(&board, "for us").await.unwrap().id);
+        }
+        let message = first.clone().unwrap();
+        refusals(&mut alice).await;
+
+        // The host leaves #board out when the client reads the channels for its own use.
+        set_community(&w, &board, None).await;
+        let unknown = alice.c().send_text("01NOSUCHCHANNEL", "hello").await;
+        assert!(unknown.is_err(), "{what}: {unknown:?}");
+        set_community(&w, &board, Some(&community_id)).await;
+        if what != "unchanged" {
+            has_group(&w, &general).await;
+            let general_group = channel_group_of(&w, &general).await;
+            sqlx::query("UPDATE chat_channels SET overwrites = '[]', group_id = $2 WHERE id = $1")
+                .bind(&board)
+                .bind(general_group)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+        refusals(&mut alice).await;
+        let before = messages_in(&w, &board).await;
+        let act = || async {
+            match what {
+                "edit" => alice.c().edit_message(&board, &message, "secret").await,
+                "reaction" => alice.c().add_reaction(&board, &message, "x").await,
+                _ => alice.c().send_text(&board, "secret").await.map(|_| ()),
+            }
+        };
+        if what == "unchanged" {
+            act().await.unwrap();
+            let events = alice.events.as_mut().unwrap();
+            while let Ok(Some(e)) =
+                tokio::time::timeout(Duration::from_secs(1), events.next_event()).await
+            {
+                assert!(
+                    !matches!(&e, Event::ChannelUpdated(c) if c.id == board),
+                    "{e:?}"
+                );
+            }
+            continue;
+        }
+        let failed = act().await;
+        assert!(
+            matches!(failed, Err(ChatError::ChannelOpened)),
+            "{what}: {failed:?}"
+        );
+        assert_eq!(messages_in(&w, &board).await, before);
+        act().await.unwrap();
+        alice
+            .expect(|e| {
+                matches!(e, Event::ChannelUpdated(c) if c.id == board && !c.private).then_some(())
+            })
+            .await;
+    }
+}
+
+/// The same for a call: the app is told that its channel is open, and the call goes on then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_in_a_channel_left_out_of_an_answer_tells_the_app_that_it_opened() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    let hidden = serde_json::json!([
+        { "type": "role", "id": community_id, "allow": "0", "deny": "1" },
+    ]);
+    let private = serde_json::json!({ "inherit_overwrites": false, "overwrites": hidden });
+    alice.c().update_channel(&room, &private).await.unwrap();
+    has_group(&w, &room).await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut alice, &room, &media).await;
+    keys_at(&media, 0).await;
+    refusals(&mut alice).await;
+
+    set_community(&w, &room, None).await;
+    assert!(
+        alice
+            .c()
+            .send_text("01NOSUCHCHANNEL", "hello")
+            .await
+            .is_err()
+    );
+    set_community(&w, &room, Some(&community_id)).await;
+    has_group(&w, &general).await;
+    let public = channel_group_of(&w, &general).await;
+    sqlx::query("UPDATE chat_channels SET overwrites = '[]', group_id = $2 WHERE id = $1")
+        .bind(&room)
+        .bind(&public)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .c()
+            .send_text("01NOSUCHCHANNEL", "hello")
+            .await
+            .is_err()
+    );
+    alice
+        .expect(|e| {
+            matches!(e, Event::ChannelUpdated(c) if c.id == room && !c.private).then_some(())
+        })
+        .await;
+}
+
+/// With `None` the channel is left out of the community's answers.
+async fn set_community(w: &World, channel: &str, community: Option<&str>) {
+    sqlx::query("UPDATE chat_channels SET community_id = $2 WHERE id = $1")
+        .bind(channel)
+        .bind(community)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
 async fn has_group(w: &World, channel: &str) {
     eventually("the channel has a group", || async {
         sqlx::query_scalar::<_, Option<String>>("SELECT group_id FROM chat_channels WHERE id = $1")
