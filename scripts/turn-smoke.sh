@@ -27,7 +27,7 @@ SECRET=$(openssl rand -hex 16)
 SFU_IP=10.89.77.9
 
 cleanup() {
-    $PODMAN rm -f "$NAME" >/dev/null 2>&1 || true
+    $PODMAN rm -f -v "$NAME" >/dev/null 2>&1 || true
     $PODMAN network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
