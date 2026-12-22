@@ -79,6 +79,20 @@ pub(crate) async fn channel(pool: &PgPool, id: &str) -> ChatResult<Option<Channe
     .await?)
 }
 
+/// Loads the channel row with a lock until the transaction ends, so that concurrent edits are
+/// applied one after the other on top of each other instead of overwriting each other.
+pub(crate) async fn channel_for_update(
+    tx: &mut sqlx::PgConnection,
+    id: &str,
+) -> ChatResult<Option<ChannelRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(tx)
+    .await?)
+}
+
 pub(crate) async fn channels(pool: &PgPool, community_id: &str) -> ChatResult<Vec<ChannelRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY position, id"

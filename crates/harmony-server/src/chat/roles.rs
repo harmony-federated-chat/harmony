@@ -20,7 +20,7 @@ use super::{
     auth::{Caller, ChatJson},
     error::{ChatError, ChatResult},
     ids::ulid,
-    model::RoleRow,
+    model::{CHANNEL_COLS, ChannelRow, RoleRow},
     perms, scope,
     state::ChatState,
     util::{self, double_option},
@@ -186,27 +186,48 @@ async fn update(
     Path(rid): Path<String>,
     ChatJson(body): ChatJson<UpdateBody>,
 ) -> ChatResult<Json<Value>> {
-    let (access, mut role) = role_access(&state, &caller, &rid).await?;
+    let (access, role) = role_access(&state, &caller, &rid).await?;
     access.require(perms::MANAGE_ROLES)?;
     let is_everyone = role.id == role.community_id;
     // @everyone sits at position 0, below every other role, so the hierarchy check passes for
     // anyone with MANAGE_ROLES except that nobody may rename it.
     check_below(&access, &role)?;
-    let before = util::visibility(&state, &role.community_id).await?;
-    let old = role.clone();
-    if let Some(name) = &body.name {
-        if is_everyone {
-            return Err(ChatError::validation("name", "@everyone cannot be renamed"));
-        }
-        role.name = util::text("name", name, 1, 100)?;
+    if body.name.is_some() && is_everyone {
+        return Err(ChatError::validation("name", "@everyone cannot be renamed"));
     }
-    if let Some(p) = &body.permissions {
-        let bits = util::bitset("permissions", p)?;
+    let name = match &body.name {
+        Some(name) => Some(util::text("name", name, 1, 100)?),
+        None => None,
+    };
+    let bits = match &body.permissions {
+        Some(p) => Some(util::bitset("permissions", p)?),
+        None => None,
+    };
+    if let Some(color) = body.color {
+        check_color(color)?;
+    }
+    let before = util::visibility(&state, &role.community_id).await?;
+    // The row is read again under a lock and only the fields of the body change, so two
+    // edits of different fields both hold, and the grant check sees the current permissions.
+    let mut tx = state.pool().begin().await?;
+    let old: RoleRow = sqlx::query_as(
+        "SELECT id, community_id, name, color, position, permissions, hoist, mentionable \
+         FROM chat_roles WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&rid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ChatError::not_found)?;
+    check_below(&access, &old)?;
+    let mut role = old.clone();
+    if let Some(name) = name {
+        role.name = name;
+    }
+    if let Some(bits) = bits {
         check_grant(&access, bits & !role.bits())?;
         role.permissions = i64::try_from(bits).unwrap_or(0);
     }
     if let Some(color) = body.color {
-        check_color(color)?;
         role.color = color;
     }
     if let Some(h) = body.hoist {
@@ -224,8 +245,9 @@ async fn update(
     .bind(role.permissions)
     .bind(role.hoist)
     .bind(role.mentionable)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let members = access::member_fids(state.pool(), &role.community_id).await?;
     state.publish(&members, "role.update", role.json()).await;
     util::emit_visibility_diff(&state, &role.community_id, &before, &BTreeSet::new()).await?;
@@ -273,7 +295,14 @@ async fn delete(
     let before = util::visibility(&state, &community_id).await?;
     // Overwrites naming the role go with it.
     let mut changed = BTreeSet::new();
-    for channel in access::channels(state.pool(), &community_id).await? {
+    let mut tx = state.pool().begin().await?;
+    for channel in sqlx::query_as::<_, ChannelRow>(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 FOR UPDATE"
+    ))
+    .bind(&community_id)
+    .fetch_all(&mut *tx)
+    .await?
+    {
         let kept: Vec<_> = channel
             .overwrites
             .0
@@ -285,15 +314,16 @@ async fn delete(
             sqlx::query("UPDATE chat_channels SET overwrites = $2 WHERE id = $1")
                 .bind(&channel.id)
                 .bind(sqlx::types::Json(&kept))
-                .execute(state.pool())
+                .execute(&mut *tx)
                 .await?;
             changed.insert(channel.id);
         }
     }
     sqlx::query("DELETE FROM chat_roles WHERE id = $1")
         .bind(&rid)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let members = access::member_fids(state.pool(), &community_id).await?;
     state
         .publish(

@@ -206,19 +206,21 @@ async fn update(
     };
     access.require(perms::MANAGE_CHANNELS)?;
     let community_id = community.community.id.clone();
-    let mut channel = access.channel.clone();
-    let old = access.channel.clone();
-    let is_category = channel.kind == "category";
-    if let Some(name) = &body.name {
-        channel.name = Some(if is_category {
+    let is_category = access.channel.kind == "category";
+    // Everything that needs no database row is validated first, so the transaction below
+    // holds its lock only for the read-modify-write of this one row.
+    let name = match &body.name {
+        Some(name) => Some(if is_category {
             util::text("name", name, 1, 100)?
         } else {
             util::channel_name(name)?
-        });
-    }
-    if let Some(topic) = &body.topic {
-        channel.topic = util::optional_text("topic", topic.as_deref(), 1024)?;
-    }
+        }),
+        None => None,
+    };
+    let topic = match &body.topic {
+        Some(topic) => Some(util::optional_text("topic", topic.as_deref(), 1024)?),
+        None => None,
+    };
     if let Some(parent) = &body.parent_id {
         if is_category && parent.is_some() {
             return Err(ChatError::validation(
@@ -227,11 +229,37 @@ async fn update(
             ));
         }
         check_parent(&state, &community_id, parent.as_deref()).await?;
+    }
+    let overwrites = match &body.overwrites {
+        Some(raw) => {
+            access.require(perms::MANAGE_ROLES)?;
+            Some(sqlx::types::Json(util::overwrites(raw, &role_ids(community))?))
+        }
+        None => None,
+    };
+    let slowmode = match body.slowmode_seconds {
+        Some(seconds) => Some(moderation::check_slowmode(&access.channel.kind, seconds)?),
+        None => None,
+    };
+    let before = util::visibility(&state, &community_id).await?;
+    // The row is read again under a lock and only the fields of the body change, so two edits
+    // of different fields both hold, and the permission check sees the current row.
+    let mut tx = state.pool().begin().await?;
+    let old = access::channel_for_update(&mut tx, &cid)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let mut channel = old.clone();
+    if let Some(name) = name {
+        channel.name = Some(name);
+    }
+    if let Some(topic) = topic {
+        channel.topic = topic;
+    }
+    if let Some(parent) = &body.parent_id {
         channel.parent_id.clone_from(parent);
     }
-    if let Some(raw) = &body.overwrites {
-        access.require(perms::MANAGE_ROLES)?;
-        channel.overwrites = sqlx::types::Json(util::overwrites(raw, &role_ids(community))?);
+    if let Some(overwrites) = overwrites {
+        channel.overwrites = overwrites;
     }
     if let Some(inherit) = body.inherit_overwrites {
         if inherit != channel.inherit_overwrites {
@@ -239,10 +267,9 @@ async fn update(
         }
         channel.inherit_overwrites = inherit;
     }
-    if let Some(seconds) = body.slowmode_seconds {
-        channel.slowmode_seconds = moderation::check_slowmode(&channel.kind, seconds)?;
+    if let Some(seconds) = slowmode {
+        channel.slowmode_seconds = seconds;
     }
-    let before = util::visibility(&state, &community_id).await?;
     sqlx::query(
         "UPDATE chat_channels SET name = $2, topic = $3, parent_id = $4, overwrites = $5, \
          inherit_overwrites = $6, slowmode_seconds = $7 WHERE id = $1",
@@ -254,8 +281,9 @@ async fn update(
     .bind(&channel.overwrites)
     .bind(channel.inherit_overwrites)
     .bind(channel.slowmode_seconds)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     scope::refresh_community(&state, &community_id).await?;
     scope::reconcile_community(&state, &community_id).await?;
     let updated: BTreeSet<String> = std::iter::once(cid.clone()).collect();

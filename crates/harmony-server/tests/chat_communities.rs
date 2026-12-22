@@ -565,6 +565,79 @@ async fn deleting_a_private_category_keeps_its_children_private() {
 }
 
 #[tokio::test]
+async fn concurrent_edits_of_a_channel_and_of_a_role_both_hold() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    w.join(&alice, id, &bob).await;
+    w.join(&alice, id, &carol).await;
+    let (_, ch) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/channels"),
+            json!({ "type": "text", "name": "plans" }),
+        )
+        .await;
+    let cid = ch["id"].as_str().unwrap().to_owned();
+    let (_, role) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/roles"),
+            json!({ "name": "crew", "permissions": "0" }),
+        )
+        .await;
+    let rid = role["id"].as_str().unwrap().to_owned();
+    let hide = json!([{ "type": "role", "id": id, "allow": "0", "deny": "1" }]);
+    for round in 0..12 {
+        // Alternate: hide the channel while the topic changes, then show it again.
+        let overwrites = if round % 2 == 0 { hide.clone() } else { json!([]) };
+        let topic = format!("topic {round}");
+        let path = format!("/channels/{cid}");
+        let (a, b) = tokio::join!(
+            w.patch(
+                &alice,
+                &path,
+                json!({ "overwrites": overwrites, "inherit_overwrites": false }),
+            ),
+            w.patch(&alice, &path, json!({ "topic": topic })),
+        );
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
+        let (_, view) = w.get(&alice, &format!("/communities/{id}")).await;
+        let found = view["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == cid)
+            .unwrap()
+            .clone();
+        assert_eq!(found["topic"], json!(topic), "round {round}");
+        assert_eq!(
+            found["overwrites"].as_array().unwrap().len(),
+            usize::from(round % 2 == 0),
+            "round {round}: the overwrites were undone"
+        );
+        let bits = if round % 2 == 0 { "1" } else { "0" };
+        let path = format!("/roles/{rid}");
+        let (a, b) = tokio::join!(
+            w.patch(&alice, &path, json!({ "permissions": bits })),
+            w.patch(&alice, &path, json!({ "color": round })),
+        );
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{a:?} {b:?}");
+        let (_, view) = w.get(&alice, &format!("/communities/{id}")).await;
+        let found = view["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == rid)
+            .unwrap()
+            .clone();
+        assert_eq!(found["color"], json!(round), "round {round}");
+        assert_eq!(found["permissions"], json!(bits), "round {round}: permissions undone");
+    }
+}
+
+#[tokio::test]
 async fn members_nicknames_kick_ban_and_leave() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
