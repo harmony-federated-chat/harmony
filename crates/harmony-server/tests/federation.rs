@@ -895,7 +895,15 @@ async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
     }
     eventually("approved", async || device_at(&b, &third).await.0).await;
 
+    let log = Arc::new(RetiredLog::default());
+    a.state.gateway.add_hooks(log.clone());
     sign_out(&a, &phone, &phone, &tablet, &[]).await;
+    let retired = log.0.lock().unwrap().clone();
+    assert_eq!(
+        retired,
+        [tablet.session_id.to_string()],
+        "voice hears it too"
+    );
     assert_eq!(chat_ok(&a, &tablet.hsat).await, StatusCode::UNAUTHORIZED);
     let invalid: bool =
         sqlx::query_scalar("SELECT invalidated_at IS NOT NULL FROM id_certs WHERE session_id = $1")

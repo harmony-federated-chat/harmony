@@ -182,7 +182,7 @@ struct Inner {
     push: super::push::PushHub,
     federation: Arc<crate::federation::Federation>,
     device_approval: bool,
-    app: AppState,
+    gateway: crate::gateway::WeakGateway,
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -216,14 +216,14 @@ impl ChatState {
                 push: super::push::PushHub::default(),
                 federation: Arc::clone(&state.federation),
                 device_approval: services.device_approval,
-                app: state.clone(),
+                gateway: state.gateway.downgrade(),
             }),
         }
     }
 
-    /// The state of the whole server, to end sessions.
-    pub(crate) fn app(&self) -> &AppState {
-        &self.inner.app
+    /// The gateway, to end sessions; `None` while the server shuts down.
+    pub(crate) fn gateway(&self) -> Option<crate::gateway::GatewayState> {
+        self.inner.gateway.get()
     }
 
     pub(crate) fn pool(&self) -> &PgPool {

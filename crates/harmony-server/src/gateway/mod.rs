@@ -96,6 +96,17 @@ pub struct GatewayState {
     inner: Arc<StateInner>,
 }
 
+/// A [`GatewayState`] for the extensions whose hooks it holds: they must not keep it alive.
+#[derive(Clone)]
+pub(crate) struct WeakGateway(std::sync::Weak<StateInner>);
+
+impl WeakGateway {
+    /// The gateway, unless the server is gone.
+    pub(crate) fn get(&self) -> Option<GatewayState> {
+        self.0.upgrade().map(|inner| GatewayState { inner })
+    }
+}
+
 impl std::fmt::Debug for GatewayState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayState").finish_non_exhaustive()
@@ -209,6 +220,24 @@ impl GatewayState {
             1 => hooks.into_iter().next(),
             _ => Some(Arc::new(auth::HookChain(hooks))),
         }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakGateway {
+        WeakGateway(Arc::downgrade(&self.inner))
+    }
+
+    /// The session of `key` was revoked: tells the extensions and closes its connection.
+    pub(crate) async fn session_ended(&self, key: &SessionKey) {
+        if let Some(hooks) = self.hooks() {
+            hooks.device_retired(key).await;
+        }
+        self.hub()
+            .terminate_session(
+                key,
+                harmony_core::gateway::CloseCode::NotAuthenticated,
+                "session revoked",
+            )
+            .await;
     }
 
     pub(crate) fn config(&self) -> &GatewayConfig {

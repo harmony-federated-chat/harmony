@@ -882,7 +882,7 @@ async fn revoking_needs_the_step_up_unless_the_session_has_ended() {
     let Some(w) = World::approving().await else {
         return;
     };
-    let (alice, others) = devices(&w, 3).await;
+    let (alice, others) = devices(&w, 4).await;
     let key = |i: usize| print(&others[i].0.key);
     let vault = vault_approver_key(&[1; 32]);
     let st = signed(&alice.key, &alice.fid, None, &vault, "vault");
@@ -903,6 +903,14 @@ async fn revoking_needs_the_step_up_unless_the_session_has_ended() {
     assert_eq!(publish(&w, &alice, unknown).await.0, NO, "an unknown key");
     let (status, body) = publish(&w, &alice, revoke(&[key(0)])).await;
     assert_eq!(status, StatusCode::OK, "ended: {body}");
+
+    // A statement that names another device's key for the caller's session (the vault key signs
+    // it, so it needs none) does not make that key the caller's own.
+    let victim = &others[3].0;
+    let false_own = signed(&vault, &alice.fid, Some(&alice.session), &victim.key, "x");
+    let (status, body) = publish(&w, &alice, json!([false_own])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(publish(&w, &alice, revoke(&[key(3)])).await.0, NO);
 
     // An expired session has ended too. Its own key and ended ones go together.
     sqlx::query("UPDATE sessions SET id_cert_expires_at = now() WHERE session_id = $1")

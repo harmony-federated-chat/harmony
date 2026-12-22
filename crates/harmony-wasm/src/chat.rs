@@ -410,7 +410,7 @@ export type ChatEvent =
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
   /** A device its user did not approve is in an encrypted group: nothing is sent there. */
-  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member"; call: string | null }
+  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member" | "unchecked"; call: string | null }
   | { type: "participantsChanged"; channel_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }

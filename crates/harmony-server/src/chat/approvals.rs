@@ -481,9 +481,12 @@ impl<'a> Change<'a> {
                 return Ok(true);
             }
         }
-        let own = self.own_keys();
         for key in self.new.revocations.iter().flat_map(revoked_keys) {
-            if !own.contains(&key) && !have_ended(db, self.caller, &self.sessions_of(&key)).await? {
+            // A key without a session, such as the vault key, has none that ended.
+            let mut sessions = self.sessions_of(&key);
+            let known = !sessions.is_empty();
+            sessions.remove(self.caller.session.as_str());
+            if !known || !have_ended(db, self.caller, &sessions).await? {
                 return Ok(true);
             }
         }
@@ -533,8 +536,7 @@ async fn let_in_by(db: &mut PgConnection, caller: &Caller, session: &str) -> Cha
     .await?)
 }
 
-/// Whether none of these sessions of the caller's actor can be used any more. A key without a
-/// session, such as the vault key, has none that ended.
+/// Whether none of these sessions of the caller's actor can be used any more.
 async fn have_ended(
     db: &mut PgConnection,
     caller: &Caller,
@@ -548,7 +550,7 @@ async fn have_ended(
     .bind(sessions.iter().copied().collect::<Vec<_>>())
     .fetch_one(db)
     .await?;
-    Ok(!sessions.is_empty() && !open)
+    Ok(!open)
 }
 
 /// Checks and stores the statements of a request, all or none, and ends the sessions of the keys
@@ -623,7 +625,10 @@ async fn store(
     for session in &ended {
         let data = json!({ "session_id": session, "client_hint": null });
         state.publish(to_actor, "device.remove", data).await;
-        disconnect(state, fid, session).await?;
+        // It is stored: what can still fail here is not to keep the others from it.
+        if let Err(err) = disconnect(state, fid, session).await {
+            tracing::warn!(%fid, code = err.code().as_str(), "removing a revoked device failed");
+        }
     }
     announce(state, fid, &changed, true).await?;
     if after.has_session(&caller.session) {
@@ -664,8 +669,8 @@ async fn insert(
 /// A session of a local actor ended and its device is retired: its connections are closed and
 /// its groups get a lease to remove it.
 async fn disconnect(state: &ChatState, fid: &str, session: &str) -> ChatResult<()> {
-    if let (Ok(fid), Ok(session)) = (fid.parse(), session.parse()) {
-        auth::disconnect_session(state.app(), &SessionKey::new(fid, session)).await;
+    if let (Some(gateway), Ok(fid), Ok(session)) = (state.gateway(), fid.parse(), session.parse()) {
+        gateway.session_ended(&SessionKey::new(fid, session)).await;
     }
     // The gateway's hooks do this too, where they are installed.
     state.device_retired(fid, session).await
