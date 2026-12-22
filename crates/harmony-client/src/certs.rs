@@ -14,6 +14,7 @@
 //! the application can retry what was waiting.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -39,6 +40,8 @@ const SKEW_SECS: u64 = 5;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How many sessions' certificates are fetched at a time.
 const FETCHES_AT_ONCE: usize = 32;
+/// How many of those may be of one domain: a server that does not answer keeps only these.
+const FETCHES_PER_DOMAIN: usize = 6;
 /// The longest a blocking lookup waits; the fetch goes on after it.
 #[cfg(not(target_arch = "wasm32"))]
 const BLOCKING_WAIT: Duration = Duration::from_secs(2);
@@ -82,6 +85,7 @@ struct Shared {
     state: Mutex<State>,
     updated: Arc<Notify>,
     fetches: tokio::sync::Semaphore,
+    domain_fetches: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
 /// Resolves certificates over HTTP. Cheap to clone.
@@ -122,6 +126,7 @@ impl HttpCertResolver {
             shared: Arc::new(Shared {
                 http,
                 fetches: tokio::sync::Semaphore::new(FETCHES_AT_ONCE),
+                domain_fetches: Mutex::default(),
                 servers: Mutex::new(HashMap::new()),
                 state: Mutex::new(State::default()),
                 updated: Arc::new(Notify::new()),
@@ -182,8 +187,21 @@ impl HttpCertResolver {
 }
 
 /// Fetches one session's certificates and files the answer.
-async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId) {
+/// `queued` is set while the fetch waits for one of the places all domains share.
+async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId, queued: Arc<AtomicBool>) {
+    let domain = Arc::clone(
+        shared
+            .domain_fetches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(fid.domain().to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_DOMAIN))),
+    );
+    // The domain's own place first, so that its queue takes none of the shared ones.
+    let _of_domain = domain.acquire().await;
+    queued.store(true, Ordering::Relaxed);
     let _permit = shared.fetches.acquire().await;
+    queued.store(false, Ordering::Relaxed);
     let result = fetch(&shared, &fid, &session).await;
     let key = (fid.to_string(), session.to_string());
     let entry = match result {
@@ -283,7 +301,12 @@ impl HttpCertResolver {
 impl HttpCertResolver {
     /// Runs a fetch and waits for it, but not for long and not at all for a domain that just
     /// kept a caller waiting: the callers hold the lock of the key storage.
-    fn wait_for(&self, fid: &Fid, task: impl Future<Output = ()> + Send + 'static) {
+    fn wait_for(
+        &self,
+        fid: &Fid,
+        queued: &AtomicBool,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
         let fid = fid.to_string();
         let domain = fid.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
         let fetch = self.runtime.spawn(task);
@@ -301,7 +324,8 @@ impl HttpCertResolver {
         let mut state = lock(&self.shared.state);
         if answered {
             state.slow.remove(&domain);
-        } else {
+        } else if !queued.load(Ordering::Relaxed) {
+            // Waiting behind other domains says nothing about this one.
             state.slow.insert(domain, Instant::now());
         }
     }
@@ -320,7 +344,8 @@ impl CertResolver for HttpCertResolver {
             let task = resolve_approvals(Arc::clone(&self.shared), fid.clone());
             #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
-                self.wait_for(fid, task);
+                // These fetches wait for no place.
+                self.wait_for(fid, &AtomicBool::new(false), task);
                 return lock(&self.shared.state)
                     .approvals
                     .get(&key)
@@ -343,10 +368,16 @@ impl CertResolver for HttpCertResolver {
         );
         if start && state.inflight.insert(key.clone()) {
             drop(state);
-            let task = resolve(Arc::clone(&self.shared), fid.clone(), session_id.clone());
+            let queued = Arc::new(AtomicBool::new(false));
+            let task = resolve(
+                Arc::clone(&self.shared),
+                fid.clone(),
+                session_id.clone(),
+                Arc::clone(&queued),
+            );
             #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
-                self.wait_for(fid, task);
+                self.wait_for(fid, &queued, task);
                 return self.cached(&key).unwrap_or(Lookup::Pending);
             }
             self.spawn(task);

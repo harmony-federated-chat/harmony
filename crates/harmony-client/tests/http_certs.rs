@@ -308,3 +308,47 @@ async fn a_silent_server_does_not_hold_up_a_blocking_resolver() {
     let took = began.elapsed();
     assert!(took < Duration::from_secs(5), "waited {took:?}");
 }
+
+/// T4: many sessions of a server that never answers do not take the places of the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_server_leaves_places_for_the_others() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    // Counts what it is asked, and answers 404.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let app = Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_FOUND }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server("silent.example", &silent)
+        .with_server("healthy.example", &healthy);
+    let fid: Fid = "bob@silent.example".parse().unwrap();
+    for n in 0..100 {
+        let session: SessionId = format!("s{n}").parse().unwrap();
+        assert!(matches!(
+            resolver.session_certs(&fid, &session),
+            Lookup::Pending
+        ));
+    }
+    let fid: Fid = "carol@healthy.example".parse().unwrap();
+    let session: SessionId = "s".parse().unwrap();
+    let _ = resolver.session_certs(&fid, &session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the healthy server is asked while the silent one hangs");
+}
