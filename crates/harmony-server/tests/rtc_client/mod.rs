@@ -36,6 +36,16 @@ pub enum Transport {
     Tcp,
 }
 
+/// What the client knows of the host's candidate addresses (for deployments with several
+/// public addresses, or addresses that are not the server's own).
+#[derive(Clone, Copy, Debug)]
+pub enum RemoteView {
+    /// Only the candidates with this address.
+    Only(std::net::IpAddr),
+    /// Every candidate, reached at this address instead.
+    Rewrite(std::net::IpAddr),
+}
+
 /// The first payload byte of the synthetic packets: what they carry.
 pub const AUDIO: u8 = b'A';
 
@@ -73,6 +83,7 @@ fn video_parts(p: &[u8]) -> Option<(char, bool)> {
 pub struct RtcClient {
     rtc: Box<Rtc>,
     transport: Transport,
+    view: Option<RemoteView>,
     udp: Option<Arc<UdpSocket>>,
     /// The local candidate address packets are reported to.
     local: SocketAddr,
@@ -82,6 +93,8 @@ pub struct RtcClient {
     /// The client's own offer counter.
     pub seq: u64,
     pub connected: bool,
+    /// The addresses UDP packets arrived from.
+    pub heard_from: std::collections::BTreeSet<SocketAddr>,
     pub received: Vec<Received>,
     /// Keyframe requests for the client's own streams: the `rid`.
     pub keyframe_requests: Vec<Option<Rid>>,
@@ -132,6 +145,7 @@ impl RtcClient {
         Self {
             rtc,
             transport,
+            view: None,
             udp,
             local,
             tcp: None,
@@ -139,6 +153,7 @@ impl RtcClient {
             pending: None,
             seq: 0,
             connected: false,
+            heard_from: std::collections::BTreeSet::new(),
             received: Vec::new(),
             keyframe_requests: Vec::new(),
             audio_mid: None,
@@ -150,6 +165,36 @@ impl RtcClient {
             sent: Vec::new(),
             want_key: Vec::new(),
         }
+    }
+
+    /// The client sees the host's candidates through `view`.
+    #[must_use]
+    pub const fn with_view(mut self, view: RemoteView) -> Self {
+        self.view = Some(view);
+        self
+    }
+
+    fn seen(&self, sdp: &str) -> String {
+        let Some(view) = self.view else {
+            return sdp.to_owned();
+        };
+        let mut out = Vec::new();
+        for line in sdp.lines() {
+            if !line.starts_with("a=candidate:") {
+                out.push(line.to_owned());
+                continue;
+            }
+            let mut f: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            match view {
+                RemoteView::Only(ip) if f.get(4).map(String::as_str) != Some(&ip.to_string()) => {}
+                RemoteView::Only(_) => out.push(line.to_owned()),
+                RemoteView::Rewrite(ip) => {
+                    f[4] = ip.to_string();
+                    out.push(f.join(" "));
+                }
+            }
+        }
+        out.join("\r\n") + "\r\n"
     }
 
     /// An offer adding `audio` and a simulcast `camera` with `rids` (none: no camera), with
@@ -230,6 +275,7 @@ impl RtcClient {
 
     /// Applies the host's answer to the outstanding offer.
     pub async fn accept_answer(&mut self, sdp: &str) {
+        let sdp = &self.seen(sdp);
         let answer = SdpAnswer::from_sdp_string(sdp).expect("an SDP answer");
         let pending = self.pending.take().expect("an outstanding offer");
         self.rtc
@@ -241,6 +287,7 @@ impl RtcClient {
 
     /// Answers a host offer (polite: an outstanding own offer is rolled back).
     pub async fn accept_offer(&mut self, sdp: &str) -> String {
+        let sdp = &self.seen(sdp);
         self.pending = None;
         let offer = SdpOffer::from_sdp_string(sdp).expect("an SDP offer");
         let answer = self
@@ -337,6 +384,9 @@ impl RtcClient {
             let now = Instant::now();
             match input {
                 Some((proto, from, data)) => {
+                    if proto == Protocol::Udp {
+                        self.heard_from.insert(from);
+                    }
                     if let Ok(receive) = Receive::new(proto, from, self.local, &data) {
                         let _ = self.rtc.handle_input(Input::Receive(now, receive));
                     }

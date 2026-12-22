@@ -1977,10 +1977,7 @@ async fn two_moderators_changes_at_once_leave_live_equal_to_stored() {
     // The second change was stored last: that is what is live.
     assert_eq!(b2["server_mute"], false);
     let live = participants(&w, &owner, &room.lounge).await;
-    let live = live
-        .iter()
-        .find(|p| p["fid"] == target.fid.to_string())
-        .unwrap();
+    let live = live.iter().find(|p| p["fid"] == target.fid).unwrap();
     assert_eq!(live["server_mute"], false, "the later change wins: {live}");
 }
 

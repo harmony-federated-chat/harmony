@@ -101,16 +101,16 @@ pub(super) fn spawn(
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (net_tx, net_rx) = mpsc::channel(4096);
     let (emit, emit_rx) = mpsc::unbounded_channel();
-    let Sockets {
-        udp,
-        tcp,
-        udp_addr,
-        tcp_addr,
-        public,
-    } = sockets;
-    net::spawn(udp.clone(), tcp, net_tx);
+    let Sockets { listeners, .. } = sockets;
+    let mut served = Vec::new();
+    let mut ends = Vec::new();
+    for l in listeners {
+        served.push((l.udp.clone(), l.tcp));
+        ends.push((l.udp, l.udp_addr.port(), l.tcp_addr.port(), l.ips));
+    }
+    net::spawn(served, &net_tx);
     tokio::spawn(emit_all(sink, emit_rx));
-    let engine = Engine::new(config, udp, udp_addr.port(), tcp_addr.port(), &public, emit);
+    let engine = Engine::new(config, ends, emit);
     tokio::spawn(engine.run(command_rx, net_rx));
     commands
 }
@@ -264,7 +264,10 @@ struct Packet {
 }
 
 struct Engine {
+    /// The socket that sends, unless `udps` has one for the packet's source address.
     udp: Arc<UdpSocket>,
+    /// With one socket per public address: the socket of each (see [`net::bind`]).
+    udps: HashMap<IpAddr, Arc<UdpSocket>>,
     /// The host candidates every PeerConnection offers.
     candidates: Vec<Candidate>,
     initial_bitrate: u64,
@@ -284,28 +287,38 @@ struct Engine {
 impl Engine {
     fn new(
         config: &MediaConfig,
-        udp: Arc<UdpSocket>,
-        udp_port: u16,
-        tcp_port: u16,
-        public: &[IpAddr],
+        listeners: Vec<(Arc<UdpSocket>, u16, u16, Vec<IpAddr>)>,
         emit: mpsc::UnboundedSender<Emit>,
     ) -> Self {
         let mut candidates = Vec::new();
-        for ip in public {
-            if let Ok(c) = Candidate::host(SocketAddr::new(*ip, udp_port), "udp") {
-                candidates.push(c);
-            }
-            if let Ok(c) = Candidate::builder()
-                .tcp()
-                .host(SocketAddr::new(*ip, tcp_port))
-                .tcptype(TcpType::Passive)
-                .build()
-            {
-                candidates.push(c);
+        let mut udps = HashMap::new();
+        let several = listeners.len() > 1;
+        for (udp, udp_port, tcp_port, ips) in &listeners {
+            for ip in ips {
+                if several {
+                    udps.insert(*ip, udp.clone());
+                }
+                if let Ok(c) = Candidate::host(SocketAddr::new(*ip, *udp_port), "udp") {
+                    candidates.push(c);
+                }
+                if let Ok(c) = Candidate::builder()
+                    .tcp()
+                    .host(SocketAddr::new(*ip, *tcp_port))
+                    .tcptype(TcpType::Passive)
+                    .build()
+                {
+                    candidates.push(c);
+                }
             }
         }
+        let udp = listeners
+            .into_iter()
+            .next()
+            .map(|(udp, ..)| udp)
+            .expect("one listener at least");
         Self {
             udp,
+            udps,
             candidates,
             initial_bitrate: config.initial_bitrate,
             offer_timeout: config.offer_timeout,
@@ -720,8 +733,9 @@ impl Engine {
             NetIn::Packet {
                 proto,
                 source,
+                local,
                 data,
-            } => self.packet(proto, source, &data),
+            } => self.packet(proto, source, local, &data),
             NetIn::TcpOpen { peer, writer } => {
                 self.tcp.insert(peer, writer);
             }
@@ -732,8 +746,21 @@ impl Engine {
         }
     }
 
-    /// The local address str0m sees a packet arrive on: the matching host candidate.
-    fn destination(&self, proto: Protocol, source: SocketAddr) -> Option<SocketAddr> {
+    /// The local address str0m sees a packet arrive on: the host candidate it came to when
+    /// that is known (`local` is a candidate), else the first matching one.
+    fn destination(
+        &self,
+        proto: Protocol,
+        source: SocketAddr,
+        local: SocketAddr,
+    ) -> Option<SocketAddr> {
+        if let Some(c) = self
+            .candidates
+            .iter()
+            .find(|c| c.proto() == proto && c.addr() == local)
+        {
+            return Some(c.addr());
+        }
         let same_family = |c: &&Candidate| c.addr().is_ipv4() == source.is_ipv4();
         let matching = |c: &&Candidate| c.proto() == proto;
         self.candidates
@@ -744,8 +771,8 @@ impl Engine {
             .map(Candidate::addr)
     }
 
-    fn packet(&mut self, proto: Protocol, source: SocketAddr, data: &[u8]) {
-        let Some(destination) = self.destination(proto, source) else {
+    fn packet(&mut self, proto: Protocol, source: SocketAddr, local: SocketAddr, data: &[u8]) {
+        let Some(destination) = self.destination(proto, source, local) else {
             return;
         };
         let Ok(receive) = Receive::new(proto, source, destination, data) else {
@@ -776,10 +803,18 @@ impl Engine {
         }
     }
 
-    fn transmit(&self, proto: Protocol, destination: SocketAddr, contents: &[u8]) {
+    fn transmit(
+        &self,
+        proto: Protocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+        contents: &[u8],
+    ) {
         match proto {
             Protocol::Udp => {
-                let _ = self.udp.try_send_to(contents, destination);
+                // From the address the peer knows: the one its candidate pair was made with.
+                let udp = self.udps.get(&source.ip()).unwrap_or(&self.udp);
+                let _ = udp.try_send_to(contents, destination);
             }
             _ => {
                 if let Some(writer) = self.tcp.get(&destination) {
@@ -922,7 +957,7 @@ impl Engine {
                     break;
                 }
                 Ok(Output::Transmit(t)) => {
-                    transmits.push((t.proto, t.destination, t.contents.to_vec()));
+                    transmits.push((t.proto, t.source, t.destination, t.contents.to_vec()));
                 }
                 Ok(Output::Event(e)) => events.push(e),
                 Err(_) => {
@@ -932,8 +967,8 @@ impl Engine {
             }
         }
         let dead = peer.dead || !peer.rtc.is_alive();
-        for (proto, destination, contents) in transmits {
-            self.transmit(proto, destination, &contents);
+        for (proto, source, destination, contents) in transmits {
+            self.transmit(proto, source, destination, &contents);
         }
         if dead {
             self.died(id);

@@ -19,7 +19,7 @@ use std::{
 use axum::http::StatusCode;
 use chat_support::{User, World};
 use harmony_server::voice::{MediaConfig, MediaSfu};
-use rtc_client::{RtcClient, Transport};
+use rtc_client::{RemoteView, RtcClient, Transport};
 use serde_json::{Value, json};
 
 async fn media_world() -> Option<World> {
@@ -32,7 +32,7 @@ async fn media_world_sfu() -> Option<(World, Arc<MediaSfu>)> {
 
 /// A world whose SFU sends an unanswered host offer again after `offer_timeout`.
 async fn media_world_timed(offer_timeout: Duration) -> Option<(World, Arc<MediaSfu>)> {
-    let sfu = MediaSfu::start(MediaConfig {
+    media_world_with(MediaConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
         public_ips: Vec::new(),
@@ -40,7 +40,10 @@ async fn media_world_timed(offer_timeout: Duration) -> Option<(World, Arc<MediaS
         offer_timeout,
     })
     .await
-    .expect("the SFU starts");
+}
+
+async fn media_world_with(config: MediaConfig) -> Option<(World, Arc<MediaSfu>)> {
+    let sfu = MediaSfu::start(config).await.expect("the SFU starts");
     World::voice_media(sfu.clone()).await.map(|w| (w, sfu))
 }
 
@@ -129,6 +132,18 @@ async fn try_join(
     h264: bool,
     rids: &[&str],
 ) -> (Peer, Result<(), String>) {
+    try_join_seeing(w, u, cid, transport, None, h264, rids).await
+}
+
+async fn try_join_seeing(
+    w: &World,
+    u: &User,
+    cid: &str,
+    transport: Transport,
+    view: Option<RemoteView>,
+    h264: bool,
+    rids: &[&str],
+) -> (Peer, Result<(), String>) {
     w.voice
         .as_ref()
         .unwrap()
@@ -145,6 +160,9 @@ async fn try_join(
     assert_eq!(status, StatusCode::OK, "{body}");
     let conn = body["state"]["connection_id"].as_str().unwrap().to_owned();
     let mut c = RtcClient::new(transport, h264).await;
+    if let Some(view) = view {
+        c = c.with_view(view);
+    }
     let (sdp, seq) = c.offer(&conn, true, rids);
     let result = command(
         w,
@@ -1258,4 +1276,114 @@ async fn the_engine_reports_a_client_offer_during_a_host_offer() {
     a.auto_answer = true;
     let source = b.conn.clone();
     wait_track(&w, &mut [&mut a, &mut b], 0, &source, "audio").await;
+}
+
+/// Two clients that see the host through `view` connect and hear each other.
+async fn two_hear_each_other(
+    w: &World,
+    transport: Transport,
+    view: RemoteView,
+) -> (RtcClient, RtcClient) {
+    let (owner, other) = (w.user(), w.user());
+    let cid = lounge(w, &owner, &[&other]).await;
+    let mut peers = Vec::new();
+    for u in [&owner, &other] {
+        let (peer, result) = try_join_seeing(w, u, &cid, transport, Some(view), false, &[]).await;
+        result.expect("the offer is accepted");
+        peers.push(peer);
+    }
+    let mut b = peers.pop().unwrap();
+    let mut a = peers.pop().unwrap();
+    connect(w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    let audio = wait_track(w, &mut [&mut a, &mut b], 1, &a_conn, "audio").await;
+    stream(w, &mut [&mut a, &mut b], 0, 1000, false).await;
+    assert!(b.c.received_on(&audio).len() > 10, "audio flows");
+    (a.c, b.c)
+}
+
+fn loopbacks() -> Vec<IpAddr> {
+    vec!["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()]
+}
+
+/// V1t3a 4: several public addresses, all local: a client that knows only the second one
+/// connects (the packets are answered from the address they came to).
+#[tokio::test]
+async fn a_client_that_knows_only_the_second_of_two_local_addresses_connects() {
+    for transport in [Transport::Udp, Transport::Tcp] {
+        let Some((w, sfu)) = media_world_with(MediaConfig {
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            public_ips: loopbacks(),
+            ..MediaConfig::default()
+        })
+        .await
+        else {
+            return;
+        };
+        assert_eq!(sfu.public_ips(), loopbacks());
+        let (a, b) = two_hear_each_other(&w, transport, RemoteView::Only(loopbacks()[1])).await;
+        if transport == Transport::Udp {
+            // Answered from the address the client sent to, not from the first candidate's.
+            for c in [&a, &b] {
+                assert!(
+                    c.heard_from.iter().all(|f| f.ip() == loopbacks()[1]),
+                    "{:?}",
+                    c.heard_from
+                );
+            }
+        }
+    }
+}
+
+/// V1t3a 4: an address the bind cannot serve is not advertised.
+#[tokio::test]
+async fn an_ipv6_address_with_an_ipv4_bind_is_not_advertised() {
+    let Some((w, sfu)) = media_world_with(MediaConfig {
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        public_ips: vec!["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+        ..MediaConfig::default()
+    })
+    .await
+    else {
+        return;
+    };
+    assert_eq!(sfu.public_ips(), ["127.0.0.1".parse::<IpAddr>().unwrap()]);
+    let owner = w.user();
+    let cid = lounge(&w, &owner, &[]).await;
+    let (peer, result) = try_join(&w, &owner, &cid, Transport::Udp, false, &[]).await;
+    result.expect("the offer is accepted");
+    let _ = peer;
+    let sdp = w
+        .voice_events
+        .for_session(&owner.fid, &owner.session, "rtc.answer")
+        .pop()
+        .unwrap()["sdp"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sdp.contains("a=candidate:"), "{sdp}");
+    assert!(!sdp.contains("::1"), "{sdp}");
+}
+
+/// V1t3a 4: addresses that are not the machine's own (behind NAT or a container) stay on one
+/// socket, and a client that reaches them through the container's address connects.
+#[tokio::test]
+async fn two_addresses_that_are_not_local_fall_back_to_one_socket_and_connect() {
+    let public: Vec<IpAddr> = vec!["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()];
+    for transport in [Transport::Udp, Transport::Tcp] {
+        let Some((w, sfu)) = media_world_with(MediaConfig {
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            public_ips: public.clone(),
+            ..MediaConfig::default()
+        })
+        .await
+        else {
+            return;
+        };
+        assert_eq!(sfu.public_ips(), public);
+        two_hear_each_other(&w, transport, RemoteView::Rewrite(loopbacks()[0])).await;
+    }
 }

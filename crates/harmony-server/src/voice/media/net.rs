@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The SFU's sockets (§5.1): one UDP socket and one TCP listener for every room. TCP carries
+//! The SFU's sockets (§5.1): one UDP socket and one TCP listener for every room, or, with
+//! several public addresses that are all local to the machine, one pair per address (the
+//! engine then knows which address a packet came to). TCP carries
 //! ICE-TCP with RFC 4571 framing (a 16-bit length before each packet). The tasks here only move
 //! bytes; the engine decides which participant a packet belongs to.
 
@@ -85,13 +87,22 @@ impl Drop for TcpSlot {
     }
 }
 
-/// The bound sockets and the addresses to advertise.
-pub(super) struct Sockets {
+/// One UDP socket and TCP listener, with the public addresses advertised for them.
+pub(super) struct Listener {
     pub udp: Arc<UdpSocket>,
     pub tcp: TcpListener,
     pub udp_addr: SocketAddr,
     pub tcp_addr: SocketAddr,
-    /// The candidate addresses: each public IP with the UDP resp. TCP port.
+    /// The candidate addresses served: each IP with the UDP resp. TCP port.
+    pub ips: Vec<IpAddr>,
+}
+
+/// The bound sockets and the addresses to advertise.
+pub(super) struct Sockets {
+    /// One, unless the public addresses are all local and one family has several: then one
+    /// per address.
+    pub listeners: Vec<Listener>,
+    /// Every advertised address.
     pub public: Vec<IpAddr>,
 }
 
@@ -101,6 +112,8 @@ pub(super) enum NetIn {
     Packet {
         proto: Protocol,
         source: SocketAddr,
+        /// The local address it came to: the socket's, or the accepted connection's.
+        local: SocketAddr,
         data: Vec<u8>,
     },
     /// A new ICE-TCP connection: frames for `peer` go to `writer`.
@@ -112,30 +125,76 @@ pub(super) enum NetIn {
     TcpClosed { peer: SocketAddr },
 }
 
-/// Binds the UDP socket and the TCP listener, on the same port when possible.
+/// Binds the UDP socket and the TCP listener, on the same port when possible: one pair, or
+/// one per public address (see [`Sockets::listeners`]).
 pub(super) async fn bind(config: &MediaConfig) -> io::Result<Sockets> {
-    let udp = UdpSocket::bind(SocketAddr::new(config.bind, config.port)).await?;
-    let udp_addr = udp.local_addr()?;
-    let tcp = match TcpListener::bind(SocketAddr::new(config.bind, udp_addr.port())).await {
-        Ok(tcp) => tcp,
-        Err(e) if config.port != 0 => return Err(e),
-        Err(_) => TcpListener::bind(SocketAddr::new(config.bind, 0)).await?,
-    };
-    let tcp_addr = tcp.local_addr()?;
-    let public = if !config.public_ips.is_empty() {
-        config.public_ips.clone()
+    let mut public = if !config.public_ips.is_empty() {
+        let mut ips = config.public_ips.clone();
+        let mut seen = std::collections::HashSet::new();
+        ips.retain(|ip| seen.insert(*ip));
+        ips
     } else if !config.bind.is_unspecified() {
         vec![config.bind]
     } else {
         vec![default_route_ip(config.bind)?]
     };
-    Ok(Sockets {
+    // An address of a family the bind cannot serve would be a candidate nobody can reach.
+    let before = public.len();
+    public.retain(|ip| config.bind.is_ipv6() || ip.is_ipv4());
+    if public.len() != before {
+        tracing::warn!(
+            bind = %config.bind,
+            "voice media public IPs of a family the bind address cannot serve are not advertised"
+        );
+    }
+    if public.is_empty() {
+        public = vec![if config.bind.is_unspecified() {
+            default_route_ip(config.bind)?
+        } else {
+            config.bind
+        }];
+    }
+    let several = |v4: bool| public.iter().filter(|ip| ip.is_ipv4() == v4).count() > 1;
+    let per_address = config.bind.is_unspecified()
+        && (several(true) || several(false))
+        && public.iter().all(|ip| is_local(*ip));
+    let mut listeners = Vec::new();
+    if per_address {
+        for ip in &public {
+            let (udp, tcp) = bind_pair(*ip, config.port).await?;
+            listeners.push(listener(udp, tcp, vec![*ip])?);
+        }
+    } else {
+        let (udp, tcp) = bind_pair(config.bind, config.port).await?;
+        listeners.push(listener(udp, tcp, public.clone())?);
+    }
+    Ok(Sockets { listeners, public })
+}
+
+fn listener(udp: UdpSocket, tcp: TcpListener, ips: Vec<IpAddr>) -> io::Result<Listener> {
+    Ok(Listener {
+        udp_addr: udp.local_addr()?,
+        tcp_addr: tcp.local_addr()?,
         udp: Arc::new(udp),
         tcp,
-        udp_addr,
-        tcp_addr,
-        public,
+        ips,
     })
+}
+
+async fn bind_pair(ip: IpAddr, port: u16) -> io::Result<(UdpSocket, TcpListener)> {
+    let udp = UdpSocket::bind(SocketAddr::new(ip, port)).await?;
+    let udp_port = udp.local_addr()?.port();
+    let tcp = match TcpListener::bind(SocketAddr::new(ip, udp_port)).await {
+        Ok(tcp) => tcp,
+        Err(e) if port != 0 => return Err(e),
+        Err(_) => TcpListener::bind(SocketAddr::new(ip, 0)).await?,
+    };
+    Ok((udp, tcp))
+}
+
+/// Whether `ip` is an address of this machine (a socket can be bound to it).
+fn is_local(ip: IpAddr) -> bool {
+    StdUdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
 /// The local address the system would use to reach the internet (no packet is sent).
@@ -161,11 +220,28 @@ fn default_route_ip(bind: IpAddr) -> io::Result<IpAddr> {
     Ok(ip)
 }
 
-/// Starts the UDP reader and the TCP acceptor; they stop when the engine is gone.
-pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Sender<NetIn>) {
+/// Starts the UDP readers and the TCP acceptors; they stop when the engine is gone.
+pub(super) fn spawn(sockets: Vec<(Arc<UdpSocket>, TcpListener)>, to_engine: &mpsc::Sender<NetIn>) {
+    let slots = TcpSlots::default();
+    for (udp, tcp) in sockets {
+        spawn_pair(udp, tcp, to_engine.clone(), slots.clone());
+    }
+}
+
+fn spawn_pair(
+    udp: Arc<UdpSocket>,
+    tcp: TcpListener,
+    to_engine: mpsc::Sender<NetIn>,
+    slots: TcpSlots,
+) {
     let tx = to_engine.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
+        // For a wildcard-bound socket this is unspecified: it names no candidate, and the
+        // engine picks one by the packet's family.
+        let Ok(local) = udp.local_addr() else {
+            return;
+        };
         loop {
             // Errors are ICMP reports of earlier sends (Windows, Linux with IP_RECVERR).
             let Ok((n, source)) = udp.recv_from(&mut buf).await else {
@@ -174,6 +250,7 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
             let packet = NetIn::Packet {
                 proto: Protocol::Udp,
                 source,
+                local,
                 data: buf[..n].to_vec(),
             };
             if tx.send(packet).await.is_err() {
@@ -181,7 +258,6 @@ pub(super) fn spawn(udp: Arc<UdpSocket>, tcp: TcpListener, to_engine: mpsc::Send
             }
         }
     });
-    let slots = TcpSlots::default();
     tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = tcp.accept().await else {
@@ -214,6 +290,8 @@ async fn serve_tcp(
     idle: Duration,
     handshake: Duration,
 ) {
+    // The address the connection came to: of the candidates, or the wildcard's own.
+    let local = stream.local_addr().unwrap_or(peer);
     let (mut read, mut write) = stream.into_split();
     let (writer, mut frames) = mpsc::channel::<Vec<u8>>(256);
     if to_engine
@@ -266,6 +344,7 @@ async fn serve_tcp(
         let packet = NetIn::Packet {
             proto: Protocol::Tcp,
             source: peer,
+            local,
             data,
         };
         if to_engine.send(packet).await.is_err() {

@@ -42,6 +42,7 @@ impl VoiceHandle {
     /// returned gate is released. Points: `join_flags_read`, `flags_committed`,
     /// `ready_built`.
     #[cfg(feature = "test-hooks")]
+    #[must_use]
     pub fn gate(&self, point: &'static str) -> std::sync::Arc<super::gates::Gate> {
         self.voice.gates.arm(point)
     }

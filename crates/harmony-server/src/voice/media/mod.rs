@@ -44,7 +44,10 @@ pub struct MediaConfig {
     pub port: u16,
     /// The addresses offered as host candidates: the server's public addresses when it runs
     /// behind NAT or in a container. Empty: the bind address, or when that is unspecified the
-    /// address of the interface with the default route.
+    /// address of the interface with the default route. An address of a family the bind
+    /// cannot serve is dropped with a warning. With the unspecified bind and several
+    /// addresses of one family that are all the machine's own, each gets its own UDP and TCP
+    /// socket (the port setting then applies to each); otherwise there is one socket.
     pub public_ips: Vec<IpAddr>,
     /// The bandwidth estimate a receiver starts with, in bit/s (TWCC raises or lowers it).
     pub initial_bitrate: u64,
@@ -91,7 +94,11 @@ impl MediaSfu {
     /// When a port cannot be bound or no address to advertise is found.
     pub async fn start(config: MediaConfig) -> std::io::Result<Arc<Self>> {
         let sockets = net::bind(&config).await?;
-        let (udp, tcp, public) = (sockets.udp_addr, sockets.tcp_addr, sockets.public.clone());
+        let (udp, tcp, public) = (
+            sockets.listeners[0].udp_addr,
+            sockets.listeners[0].tcp_addr,
+            sockets.public.clone(),
+        );
         let sink = Arc::new(OnceLock::new());
         let commands = engine::spawn(&config, sockets, sink.clone());
         Ok(Arc::new(Self {
