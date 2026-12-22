@@ -93,6 +93,10 @@ pub(crate) struct Inner<S: ClientStorage> {
     /// harmony-voice: the host's voice state and this device's connection.
     pub(crate) voice: super::voice::VoiceHost,
     vault_upload: StdMutex<VaultSchedule>,
+    /// Edits whose original could not be fetched yet, in the order they arrived.
+    edits: StdMutex<Vec<Value>>,
+    /// A task that retries the catch-up of pending messages and the queued edits.
+    pending_retry: std::sync::atomic::AtomicBool,
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -168,6 +172,8 @@ impl<S: ClientStorage> Inner<S> {
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
             voice: super::voice::VoiceHost::default(),
             vault_upload: StdMutex::default(),
+            edits: StdMutex::default(),
+            pending_retry: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1390,8 +1396,15 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn readable_message(self: &Arc<Self>, raw: &Value) -> ChatResult<Message> {
         let mut message = self.message_from(raw).await?;
         if message.content == MessageContent::Pending(Pending::Epoch) {
-            self.catch_up(&message.envelope.group_id).await?;
-            message = self.message_from(raw).await?;
+            // A failed catch-up must not lose the message or fail a whole page: it stays
+            // pending, is tried again later with growing pauses, and then shows up decrypted.
+            match self.catch_up(&message.envelope.group_id).await {
+                Ok(()) => message = self.message_from(raw).await?,
+                Err(err) => {
+                    tracing::debug!(%err, "catching up failed; the message stays pending");
+                    self.park(raw);
+                }
+            }
         }
         if message.content == MessageContent::Pending(Pending::Key) {
             let this = Arc::clone(self);
@@ -1408,20 +1421,143 @@ impl<S: ClientStorage> Inner<S> {
     async fn on_message_create(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let message = self.readable_message(data).await?;
         if matches!(message.content, MessageContent::Pending(_)) {
-            let mut pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.len() >= 500 {
-                pending.remove(0);
-            }
-            pending.push(data.clone());
+            self.park(data);
         }
         self.emit(Event::MessageCreated(message));
         Ok(())
     }
 
+    /// Keeps a message that cannot be read yet, once, to try again when keys or commits arrive
+    /// and, for a missing epoch, on a timer.
+    fn park(self: &Arc<Self>, raw: &Value) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !raw["id"].is_string() || !pending.iter().any(|p| p["id"] == raw["id"]) {
+                if pending.len() >= 500 {
+                    pending.remove(0);
+                }
+                pending.push(raw.clone());
+            }
+        }
+        self.retry_pending_soon();
+    }
+
+    /// Starts the task that tries again, with growing pauses, to catch up on the commits of
+    /// pending messages and to fetch the originals of queued edits.
+    fn retry_pending_soon(self: &Arc<Self>) {
+        if self
+            .pending_retry
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        crate::rt::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            for _ in 0..8 {
+                crate::rt::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+                let raws: Vec<Value> = this
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let mut groups: Vec<B64> = Vec::new();
+                for raw in &raws {
+                    let (Some(gid), Some(epoch)) =
+                        (b64_of(&raw["group_id"]).ok(), raw["epoch"].as_u64())
+                    else {
+                        continue;
+                    };
+                    let behind = this
+                        .engine
+                        .lock()
+                        .await
+                        .group_epoch(&gid)
+                        .is_some_and(|have| have < epoch);
+                    if behind && !groups.contains(&gid) {
+                        groups.push(gid);
+                    }
+                }
+                for gid in &groups {
+                    if let Err(err) = this.catch_up(gid).await {
+                        tracing::debug!(%err, "catching up again failed");
+                    }
+                }
+                this.flush_edits().await;
+                if !groups.is_empty() {
+                    this.keys_updated().await;
+                }
+                let queued = !this
+                    .edits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if groups.is_empty() && !queued {
+                    break;
+                }
+            }
+            this.pending_retry
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    /// Applies the queued edits in order; stops at the first one whose original cannot be
+    /// fetched, so that edits are never reordered.
+    async fn flush_edits(&self) {
+        loop {
+            let Some(next) = self
+                .edits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .cloned()
+            else {
+                return;
+            };
+            match self.apply_edit(&next).await {
+                Err(err) if !matches!(err.code(), Some(ChatErrorCode::NotFound)) => {
+                    tracing::debug!(%err, "fetching the original of an edit failed again");
+                    return;
+                }
+                _ => {
+                    self.edits
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(0);
+                }
+            }
+        }
+    }
+
     async fn on_message_update(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let _: Envelope = parse(&data["edit"], "edit")?;
+        // Edits wait behind earlier ones that could not be applied yet, to keep their order.
+        let queued = !self
+            .edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if !queued && let Err(err) = self.apply_edit(data).await {
+            if matches!(err.code(), Some(ChatErrorCode::NotFound)) {
+                return Ok(());
+            }
+            tracing::debug!(%err, "fetching the original of an edit failed; trying again later");
+        } else if !queued {
+            return Ok(());
+        }
+        self.edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(data.clone());
+        self.retry_pending_soon();
+        Ok(())
+    }
+
+    async fn apply_edit(&self, data: &Value) -> ChatResult<()> {
         let channel_id = data["channel_id"].as_str().unwrap_or_default().to_owned();
         let message_id = data["message_id"].as_str().unwrap_or_default().to_owned();
         let env: Envelope = parse(&data["edit"], "edit")?;
