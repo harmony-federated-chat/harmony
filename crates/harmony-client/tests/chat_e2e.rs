@@ -4316,6 +4316,8 @@ async fn a_failed_catch_up_loses_no_message_edit_or_page() {
     join(&alice, &community_id, &bob).await;
     alice.c().send_text(&general, "before").await.unwrap();
     bob.expect_text(&general, "before").await;
+    // Either device may make the commit that adds Carol. If it is Bob's, his old state cannot
+    // process it, and he has to join again.
     // Bob's state before Carol joins (a new epoch); he comes back with exactly that state,
     // behind the epoch, with the commit requests failing.
     let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
@@ -4334,7 +4336,6 @@ async fn a_failed_catch_up_loses_no_message_edit_or_page() {
     bob.via = Some(url);
     bob.boot(&w).await;
     let sent = alice.c().send_text(&general, "late").await.unwrap();
-    // The message shows up (pending), and the page lists the others.
     bob.expect(|e| match e {
         Event::MessageCreated(m) if m.text().is_none() && m.channel_id == general => Some(()),
         _ => None,
@@ -4346,7 +4347,6 @@ async fn a_failed_catch_up_loses_no_message_edit_or_page() {
         .await
         .unwrap();
     assert!(page.items.iter().any(|m| m.text() == Some("before")));
-    // The edit's original cannot be fetched either, at first.
     faults.fail_next("GET", &format!("/messages/{}", sent.id), 1, false);
     alice
         .c()
@@ -4354,15 +4354,19 @@ async fn a_failed_catch_up_loses_no_message_edit_or_page() {
         .await
         .unwrap();
     faults.clear();
-    // Without a reload: the message decrypts, and the edit arrives.
-    bob.expect_text(&general, "late").await;
-    let edit = bob
-        .expect(|e| match e {
-            Event::MessageUpdated { edit: Some(b), .. } => Some(b.text.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(edit, "late, edited");
+    // Without a reload the edited text shows up, with the message or after it, and stays.
+    let shown = |e: &Event| match e {
+        Event::MessageDecrypted(m) if m.id == sent.id => m.text().map(str::to_owned),
+        Event::MessageUpdated { edit: Some(b), .. } => Some(b.text.clone()),
+        _ => None,
+    };
+    let edited = |e: &Event| shown(e).filter(|text| text == "late, edited");
+    bob.expect(edited).await;
+    let events = bob.events.as_mut().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(e)) = tokio::time::timeout_at(until, events.next_event()).await {
+        assert_ne!(shown(&e).as_deref(), Some("late"), "the edit was undone");
+    }
     alice.c().close();
     carol.c().close();
     bob.stop();

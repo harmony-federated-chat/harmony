@@ -1153,6 +1153,14 @@ impl<S: ClientStorage> Inner<S> {
                             attempt += 1;
                             crate::rt::sleep(Duration::from_millis(200)).await;
                         }
+                        Err(err) if !matches!(err, E2eeError::CertPending) => {
+                            // Lost or corrupted state (§4.4.7), for example an own commit that
+                            // was not saved: `rejoin_lost_groups` joins again.
+                            let mut engine = self.engine.lock().await;
+                            engine.set_rejoin(&self.host, gid)?;
+                            Self::save(&engine);
+                            return Err(err.into());
+                        }
                         other => break other?,
                     }
                 };
@@ -1675,6 +1683,7 @@ impl<S: ClientStorage> Inner<S> {
                         tracing::debug!(%err, "catching up again failed");
                     }
                 }
+                this.rejoin_lost_groups(&[]).await;
                 this.flush_edits().await;
                 if !groups.is_empty() {
                     this.keys_updated().await;
@@ -1737,6 +1746,18 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn on_message_update(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let _: Envelope = parse(&data["edit"], "edit")?;
+        // A message that still waits to be read must come back with the edit, not without it.
+        if data["message_id"].is_string() {
+            for raw in self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+                .filter(|raw| raw["id"] == data["message_id"])
+            {
+                raw["latest_edit"] = data["edit"].clone();
+            }
+        }
         // Edits wait behind earlier ones that could not be applied yet, to keep their order.
         let queued = !self
             .edits
