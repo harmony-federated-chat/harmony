@@ -975,7 +975,7 @@ chat_methods! {
 
     /// How the people of a group DM changed, as this device saw it, the oldest first.
     "participantChanges" fn participant_changes(channel: String) -> "Promise<ParticipantChange[]>" =
-        |c| Ok(to_value(c.participant_changes(&channel).await.map_err(chat_error)?));
+        |c| json(&c.participant_changes(&channel).await.map_err(chat_error)?);
 
     /// The pinned messages of a channel or DM, newest pin first.
     "listPins" fn list_pins(channel: String) -> "Promise<Pin[]>" =
