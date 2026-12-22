@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: a removed member's unapproved device from before device approval no longer keeps its place in the encryption groups; it did, while approval was enforced, until the device was retired.
 - Server: an old certificate can no longer replace a device's baseline token made with a newer one either; only sessions with a newer certificate hold an older one back.
 - Server: a user who signed up at the identity provider with a name Harmony never gives out again is no longer stuck: the sign-in error (`error_description`) and the user list (`problem: "username_reserved"`) say why, and an administrator can change the username (`PATCH /admin/users/{id}`, step-up) of any user without an ID-Cert.
 - Server: when a SCIM change is refused because of its new name (`409`), its other attributes are stored all the same, so a user disabled at the identity provider is still deactivated here.

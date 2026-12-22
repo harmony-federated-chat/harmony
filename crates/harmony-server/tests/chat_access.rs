@@ -60,6 +60,38 @@ async fn focus(w: &World, u: &User, community: &str) {
 }
 
 #[tokio::test]
+async fn a_kicked_members_device_from_before_approvals_leaves_the_groups() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    w.join_roster(&gid, &bob, 0).await;
+    sqlx::query("UPDATE chat_devices SET legacy = true, approved = false WHERE fid = $1")
+        .bind(&bob.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    // The join left a lease pending, which would hold the next one back until it expires.
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.clear();
+    w.delete(&alice, &format!("/communities/{id}/members/{}", bob.fid))
+        .await;
+    let lease = reconcile_lease(&w, &alice).expect("a removal lease");
+    assert_eq!(lease["remove"][0]["fid"], bob.fid, "{lease}");
+    assert_eq!(lease["remove"][0]["session_id"], bob.session, "{lease}");
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn blocked_members_get_no_more_events_and_leave_the_groups() {
     let w = world!();

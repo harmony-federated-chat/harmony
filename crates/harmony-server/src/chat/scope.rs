@@ -253,13 +253,18 @@ pub(crate) async fn group(state: &ChatState, group_id: &str) -> ChatResult<Optio
 
 /// D(g): the devices that should be in the group (spec §4.3.3).
 pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<BTreeSet<Device>> {
+    devices_of(state, &entitled_actors(state, group).await?).await
+}
+
+/// The actors whose devices belong in the group.
+async fn entitled_actors(state: &ChatState, group: &GroupRow) -> ChatResult<Vec<String>> {
     if group.archived {
-        return Ok(BTreeSet::new());
+        return Ok(Vec::new());
     }
-    let fids: Vec<String> = match group.kind.as_str() {
+    Ok(match group.kind.as_str() {
         "scope" => {
             let (Some(community), Some(scope)) = (&group.community_id, &group.scope_id) else {
-                return Ok(BTreeSet::new());
+                return Ok(Vec::new());
             };
             let Some(channel_id) = sqlx::query_scalar::<_, String>(
                 "SELECT id FROM chat_channels WHERE community_id = $1 AND scope_id = $2 LIMIT 1",
@@ -269,10 +274,10 @@ pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<
             .fetch_optional(state.pool())
             .await?
             else {
-                return Ok(BTreeSet::new());
+                return Ok(Vec::new());
             };
             let Some(channel) = access::channel(state.pool(), &channel_id).await? else {
-                return Ok(BTreeSet::new());
+                return Ok(Vec::new());
             };
             access::channel_viewers(state, &channel).await?
         }
@@ -281,8 +286,7 @@ pub async fn desired_devices(state: &ChatState, group: &GroupRow) -> ChatResult<
             None => Vec::new(),
         },
         _ => group.fid.iter().cloned().collect(),
-    };
-    devices_of(state, &fids).await
+    })
 }
 
 /// The active devices of some actors that may receive key material: approved ones (spec
@@ -300,7 +304,8 @@ pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeS
 }
 
 /// Devices that existed before approvals and are not approved yet: they keep the leaves they
-/// have, but are added nowhere new (spec §4.2.7, migration).
+/// have while their actor belongs in the group, but are added nowhere new (spec §4.2.7,
+/// migration).
 async fn legacy_devices(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired \
@@ -351,9 +356,10 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     let fids: Vec<String> = current.iter().map(|d| d.0.clone()).collect();
     let legacy = legacy_devices(state, &fids).await?;
     let admitted = access::admission(state, group.community_id.as_deref()).await?;
+    let entitled: BTreeSet<String> = entitled_actors(state, &group).await?.into_iter().collect();
     let mut removes: Vec<&Device> = current
         .difference(&desired)
-        .filter(|d| !legacy.contains(*d) || !admitted(&d.0))
+        .filter(|d| !legacy.contains(*d) || !entitled.contains(&d.0) || !admitted(&d.0))
         .collect();
     let extra: Vec<&Device> = reported.iter().filter(|d| !removes.contains(d)).collect();
     removes.extend(extra);
