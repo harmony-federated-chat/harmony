@@ -236,35 +236,43 @@ impl AccountClient {
         self.plain(Method::GET, "/me", None).await
     }
 
-    /// Changes the own display name and email (`None` leaves a field alone).
+    /// Changes the own display name and email (`None` leaves a field alone). A new email is a
+    /// sensitive action.
     ///
     /// # Errors
     ///
     /// Fails if a value is invalid or the server refuses.
     pub async fn update_profile(
         &self,
+        prompt: &StepUpPrompt,
         display_name: Option<&str>,
         email: Option<&str>,
     ) -> Result<AccountUser, LoginError> {
-        self.plain(
+        self.sensitive_with(
+            prompt,
             Method::PATCH,
             "/me",
-            Some(json!({ "display_name": display_name, "email": email })),
+            Some(&json!({ "display_name": display_name, "email": email })),
         )
         .await
     }
 
     /// A one-time login link for the own account, for signing in on a new device or adding a
-    /// passkey at the identity provider.
+    /// passkey at the identity provider. A sensitive action.
     ///
     /// # Errors
     ///
     /// Fails if the server refuses (rate limit) or is unreachable.
-    pub async fn login_link(&self, minutes: Option<u64>) -> Result<AccessLink, LoginError> {
-        self.plain(
+    pub async fn login_link(
+        &self,
+        prompt: &StepUpPrompt,
+        minutes: Option<u64>,
+    ) -> Result<AccessLink, LoginError> {
+        self.sensitive_with(
+            prompt,
             Method::POST,
             "/me/login-link",
-            Some(json!({ "minutes": minutes })),
+            Some(&json!({ "minutes": minutes })),
         )
         .await
     }
@@ -354,21 +362,23 @@ impl AccountClient {
         .await
     }
 
-    /// Changes a user's display name and email.
+    /// Changes a user's display name and email. A new email is a sensitive action.
     ///
     /// # Errors
     ///
     /// Fails if a value is invalid.
     pub async fn update_user(
         &self,
+        prompt: &StepUpPrompt,
         id: &str,
         display_name: Option<&str>,
         email: Option<&str>,
     ) -> Result<AccountUser, LoginError> {
-        self.plain(
+        self.sensitive_with(
+            prompt,
             Method::PATCH,
             &api_path!("/admin/users/{}", id),
-            Some(json!({ "display_name": display_name, "email": email })),
+            Some(&json!({ "display_name": display_name, "email": email })),
         )
         .await
     }
@@ -402,16 +412,23 @@ impl AccountClient {
     }
 
     /// Makes a user a server administrator, or removes that (`PUT /admin/users/{id}/admin`).
+    /// Granting it is a sensitive action.
     ///
     /// # Errors
     ///
     /// Fails (409) when it would remove the last administrator, (403) unless the caller is a
     /// server administrator.
-    pub async fn set_user_admin(&self, id: &str, admin: bool) -> Result<AccountUser, LoginError> {
-        self.plain(
+    pub async fn set_user_admin(
+        &self,
+        prompt: &StepUpPrompt,
+        id: &str,
+        admin: bool,
+    ) -> Result<AccountUser, LoginError> {
+        self.sensitive_with(
+            prompt,
             Method::PUT,
             &api_path!("/admin/users/{}/admin", id),
-            Some(json!({ "admin": admin })),
+            Some(&json!({ "admin": admin })),
         )
         .await
     }
@@ -427,20 +444,23 @@ impl AccountClient {
             .map(drop)
     }
 
-    /// A one-time login link for a user, for example after they lost their passkey.
+    /// A one-time login link for a user, for example after they lost their passkey. A sensitive
+    /// action.
     ///
     /// # Errors
     ///
     /// Fails if the server refuses (rate limit) or the user is unknown.
     pub async fn user_login_link(
         &self,
+        prompt: &StepUpPrompt,
         id: &str,
         minutes: Option<u64>,
     ) -> Result<AccessLink, LoginError> {
-        self.plain(
+        self.sensitive_with(
+            prompt,
             Method::POST,
             &api_path!("/admin/users/{}/login-link", id),
-            Some(json!({ "minutes": minutes })),
+            Some(&json!({ "minutes": minutes })),
         )
         .await
     }

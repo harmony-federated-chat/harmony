@@ -162,13 +162,19 @@ impl ChatClient {
         })
     }
 
-    /// Changes the display name and email of the account at the identity provider.
+    /// Changes the display name and email of the account at the identity provider. A new email
+    /// is a sensitive action.
     #[wasm_bindgen(js_name = updateAccount, unchecked_return_type = "Promise<void>")]
-    pub fn update_account(&self, name: String, email: String) -> js_sys::Promise {
+    pub fn update_account(
+        &self,
+        name: String,
+        email: String,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account();
         future_to_promise(async move {
             account?
-                .update_profile(Some(&name), Some(&email))
+                .update_profile(&StepUpPrompt::with_proof(proof), Some(&name), Some(&email))
                 .await
                 .map_err(login_error)?;
             undefined()
@@ -176,13 +182,13 @@ impl ChatClient {
     }
 
     /// Makes a one-time login link valid for `minutes` (the new-device link: append
-    /// `#harmony-pair=` and `newDeviceLinkSecret()` to its `url`).
+    /// `#harmony-pair=` and `newDeviceLinkSecret()` to its `url`). A sensitive action.
     #[wasm_bindgen(js_name = loginLink, unchecked_return_type = "Promise<AccessLink>")]
-    pub fn login_link(&self, minutes: Option<u32>) -> js_sys::Promise {
+    pub fn login_link(&self, minutes: Option<u32>, proof: Option<String>) -> js_sys::Promise {
         let account = self.account();
         future_to_promise(async move {
             let link = account?
-                .login_link(minutes.map(u64::from))
+                .login_link(&StepUpPrompt::with_proof(proof), minutes.map(u64::from))
                 .await
                 .map_err(login_error)?;
             json(&json!({"url": link.url, "token": link.token, "expires_at": link.expires_at}))

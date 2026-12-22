@@ -100,10 +100,15 @@ async fn own_account_calls_decode_and_send_the_token() {
     assert_eq!(me.user.username, "alice");
     assert_eq!(me.passkeys[0].name, "Laptop");
     assert_eq!(seen.lock().unwrap()[0].1, "Bearer hsat_test");
-    let link = c.login_link(None).await.unwrap();
+    let link = c
+        .login_link(&StepUpPrompt::with_proof(None), None)
+        .await
+        .unwrap();
     assert_eq!(link.url, "http://pid/lc/abc123");
     assert_eq!(link.token, "abc123");
-    c.update_profile(Some("Alice L"), None).await.unwrap();
+    c.update_profile(&StepUpPrompt::with_proof(None), Some("Alice L"), None)
+        .await
+        .unwrap();
     let body = seen
         .lock()
         .unwrap()
@@ -133,7 +138,10 @@ async fn administration_calls_decode() {
             .1,
         json!({ "hours": 24, "uses": 3 })
     );
-    let promoted = c.set_user_admin("u1", true).await.unwrap();
+    let promoted = c
+        .set_user_admin(&StepUpPrompt::with_proof(None), "u1", true)
+        .await
+        .unwrap();
     assert!(promoted.is_admin && !promoted.admin_by_config);
     assert_eq!(
         seen.lock()

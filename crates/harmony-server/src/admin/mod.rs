@@ -216,10 +216,12 @@ fn is_admin_user(appointed: Option<&str>, user: &PocketUser) -> bool {
     user.is_admin || appointed == Some(user.id.as_str())
 }
 
-/// Refuses to give `ADMIN_EMAIL` to anyone but the appointed administrator: a later start
-/// would take the address as theirs.
-async fn check_not_admin_email(
+/// What it takes to change the address of the user `id`, if `email` is a new one: the step-up
+/// (whoever reads the mail can sign in), and `ADMIN_EMAIL` goes to nobody but the appointed
+/// administrator, because a later start would take the address as theirs.
+async fn check_email_change(
     state: &AppState,
+    headers: &HeaderMap,
     pocket: &PocketAdmin,
     id: &str,
     email: Option<&str>,
@@ -227,21 +229,24 @@ async fn check_not_admin_email(
     let Some(email) = email else {
         return Ok(());
     };
+    let user = pocket.user(id).await?;
+    if user
+        .email
+        .is_some_and(|have| have.eq_ignore_ascii_case(email))
+    {
+        return Ok(());
+    }
     let configured = state
         .config
         .pocket_id
         .as_ref()
         .and_then(|p| p.admin_email.as_deref());
-    if !configured.is_some_and(|want| want.eq_ignore_ascii_case(email))
-        || appointed_admin(&state.pool).await?.as_deref() == Some(id)
+    if configured.is_some_and(|want| want.eq_ignore_ascii_case(email))
+        && appointed_admin(&state.pool).await?.as_deref() != Some(id)
     {
-        return Ok(());
+        return Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"));
     }
-    let user = pocket.user(id).await?;
-    if user.email.is_some_and(|have| have.eq_ignore_ascii_case(email)) {
-        return Ok(());
-    }
-    Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"))
+    step_up(state, headers).await
 }
 
 /// Tells chat which local actors are server administrators: the actor's identity provider
@@ -417,12 +422,20 @@ async fn me(
 
 async fn update_me(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     ApiJson(body): ApiJson<ProfileBody>,
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = pocket(&state)?;
     let fields = body.into_fields()?;
-    check_not_admin_email(&state, &pocket, &session.oidc_sub, fields.email.as_deref()).await?;
+    check_email_change(
+        &state,
+        &headers,
+        &pocket,
+        &session.oidc_sub,
+        fields.email.as_deref(),
+    )
+    .await?;
     let user = pocket.update_user(&session.oidc_sub, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(UserDto::new(&user, None)))
@@ -430,10 +443,13 @@ async fn update_me(
 
 async fn my_login_link(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
     body: Bytes,
 ) -> Result<Json<LinkDto>, ApiError> {
+    // The link signs in at the identity provider, where a passkey can be added.
+    step_up(&state, &headers).await?;
     limiter.check(&session.actor_fid)?;
     let pocket = pocket(&state)?;
     let minutes = link_minutes(&body)?;
@@ -597,6 +613,7 @@ async fn list_users(
 
 async fn create_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     ApiJson(body): ApiJson<NewUserBody>,
 ) -> Result<(StatusCode, Json<UserDto>), ApiError> {
@@ -611,6 +628,9 @@ async fn create_user(
         .await?
     {
         return Err(ApiError::new(ErrorCode::Conflict).detail("that username is already in use"));
+    }
+    if body.is_admin {
+        step_up(&state, &headers).await?;
     }
     let user = pocket
         .create_user(&UserFields {
@@ -646,13 +666,14 @@ async fn user_detail(
 
 async fn update_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ProfileBody>,
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
     let fields = body.into_fields()?;
-    check_not_admin_email(&state, &pocket, &id, fields.email.as_deref()).await?;
+    check_email_change(&state, &headers, &pocket, &id, fields.email.as_deref()).await?;
     let user = pocket.update_user(&id, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
@@ -706,12 +727,16 @@ async fn enable_user(
 /// Pocket ID on every check ([`PocketAdmins`]), so the change is effective at once.
 async fn set_user_admin(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<AdminBody>,
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
     let target = pocket.user(&id).await?;
+    if body.admin && !target.is_admin {
+        step_up(&state, &headers).await?;
+    }
     let appointed = appointed_admin(&state.pool).await?;
     let appointed = appointed.as_deref();
     if !body.admin && is_admin_user(appointed, &target) {
@@ -778,12 +803,14 @@ async fn delete_user(
 
 async fn user_login_link(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthSession(session): AuthSession,
     AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<LinkDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
+    step_up(&state, &headers).await?;
     limiter.check(&session.actor_fid)?;
     let minutes = link_minutes(&body)?;
     let link = link_for(&pocket, &id, minutes).await?;

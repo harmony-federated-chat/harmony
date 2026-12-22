@@ -755,7 +755,11 @@ async fn a_certified_localpart_is_fixed_and_the_new_user_name_is_reported_back()
 
     // Nobody else gets the old name; a PATCH of the same user still works.
     let (status, body) = h
-        .call(Method::POST, "/Users", Some(user_body(&old, &unique("ext-"))))
+        .call(
+            Method::POST,
+            "/Users",
+            Some(user_body(&old, &unique("ext-"))),
+        )
         .await;
     taken(status, &body);
     let (status, body) = h

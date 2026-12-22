@@ -28,7 +28,7 @@ and on nothing else.
 
 ## Sensitive actions
 
-Routes marked "step-up" are sensitive actions of core §6.6. The first request answers 401 with a
+Routes marked "step-up" are sensitive actions of core §6.6 (all that give lasting access to an account or to the administration are, so that a stolen session token is not enough). The first request answers 401 with a
 challenge; the client has the user confirm at the identity provider (a browser, with their
 passkey), then repeats the request with the proof in `X-P2-Sensitive-Solution`. The admin check
 comes first, so a non-admin never gets a challenge. `harmony-client` does this in
@@ -39,8 +39,8 @@ comes first, so a non-admin never gets a challenge. `harmony-client` does this i
 | Route | Meaning |
 |---|---|
 | `GET /me` | `{ user, is_admin, passkeys: [{ id, name, created_at }] }` |
-| `PATCH /me` | `{ display_name?, email? }` Changes the own name and email. The username stays. |
-| `POST /me/login-link` | `{ minutes? }` (1 to 1440, default 15). `{ url, token, expires_at }`: a one-time link that signs in at the identity provider, for a new device (the app shows it as a QR code) or for adding and renaming passkeys, which Pocket ID's admin API cannot do on a user's behalf. Rate limited. |
+| `PATCH /me` | `{ display_name?, email? }` Changes the own name and email. The username stays. Step-up when `email` is a new address. |
+| `POST /me/login-link` | Step-up. `{ minutes? }` (1 to 1440, default 15). `{ url, token, expires_at }`: a one-time link that signs in at the identity provider, for a new device (the app shows it as a QR code) or for adding and renaming passkeys, which Pocket ID's admin API cannot do on a user's behalf. Rate limited. |
 | `DELETE /me/login-link/{token}` | Cancels a link made above by using the token up (Pocket ID cannot delete one). `204`, also for a token that is already used or expired. Rate limited. |
 | `GET /me/passkeys` | `{ passkeys: [...] }` |
 | `DELETE /me/passkeys/{id}` | Step-up. Refused with 400 for the last passkey. |
@@ -65,14 +65,14 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | Route | Meaning |
 |---|---|
 | `GET /admin/users?search&page&limit` | `{ users, total, page, pages }`. Each user has `id, username, display_name, email, is_admin, admin_by_config, disabled, last_seen_at` (from Harmony's sessions). |
-| `POST /admin/users` | `{ username, email, display_name, is_admin? }` creates the user. 201 with the user. |
+| `POST /admin/users` | `{ username, email, display_name, is_admin? }` creates the user. 201 with the user. Step-up when `is_admin` is true. |
 | `GET /admin/users/{id}` | `{ user, passkeys, sessions }` (the Harmony sessions, as in core §6.7 records). |
-| `PATCH /admin/users/{id}` | `{ display_name?, email? }` |
+| `PATCH /admin/users/{id}` | `{ display_name?, email? }` Step-up when `email` is a new address. |
 | `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/enable` | Enables it again. |
-| `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The administrator appointed through `ADMIN_EMAIL` stays one whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. |
-| `POST /admin/users/{id}/login-link` | `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |
+| `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The administrator appointed through `ADMIN_EMAIL` stays one whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. Step-up to grant. |
+| `POST /admin/users/{id}/login-link` | Step-up. `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |
 | `DELETE /admin/users/{id}/passkeys/{passkey}` | Step-up. |
 | `DELETE /admin/users/{id}/sessions` | Step-up. Ends every Harmony session of the user: `{ revoked }`. |
 | `DELETE /admin/users/{id}/sessions/{session}` | Step-up. Ends one. |

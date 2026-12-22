@@ -540,6 +540,26 @@ impl Env {
         self.call("GET", path, Some(hsat), None, None).await
     }
 
+    /// A call that may ask for the step-up, which the person `sub` then gives.
+    async fn approved(
+        &self,
+        method: &str,
+        path: &str,
+        hsat: &str,
+        sub: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let (status, first) = self
+            .call(method, path, Some(hsat), None, body.clone())
+            .await;
+        if first["type"] != "sensitive_action_required" {
+            return (status, first);
+        }
+        let proof = self.proof(sub, first["nonce"].as_str().unwrap());
+        self.call(method, path, Some(hsat), Some(&proof), body)
+            .await
+    }
+
     /// A destructive call: first the challenge, then the proof of the person `sub`.
     async fn sensitive(
         &self,
@@ -731,12 +751,7 @@ async fn a_user_is_created_edited_and_a_sync_is_requested() {
     let (boss, _) = env.session("boss").await;
     let syncs = env.pocket.lock().unwrap().syncs;
     let (status, created) = env
-        .call(
-            "POST",
-            "/admin/users",
-            Some(&boss),
-            None,
-            Some(json!({ "username": "carol", "email": "carol@example.org", "display_name": "Carol C" })),
+        .approved("POST", "/admin/users", &boss, "boss", Some(json!({ "username": "carol", "email": "carol@example.org", "display_name": "Carol C" })),
         )
         .await;
     assert_eq!(status, 201, "{created}");
@@ -750,11 +765,11 @@ async fn a_user_is_created_edited_and_a_sync_is_requested() {
 
     // Taken names and bad fields are refused before or by Pocket ID.
     let (status, _) = env
-        .call(
+        .approved(
             "POST",
             "/admin/users",
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             Some(json!({ "username": "carol", "email": "x@example.org", "display_name": "X" })),
         )
         .await;
@@ -765,17 +780,17 @@ async fn a_user_is_created_edited_and_a_sync_is_requested() {
         json!({ "username": "dave", "email": "d@example.org", "display_name": "" }),
     ] {
         let (status, _) = env
-            .call("POST", "/admin/users", Some(&boss), None, Some(bad))
+            .approved("POST", "/admin/users", &boss, "boss", Some(bad))
             .await;
         assert_eq!(status, 422);
     }
 
     let (status, edited) = env
-        .call(
+        .approved(
             "PATCH",
             &format!("/admin/users/{id}"),
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             Some(json!({ "display_name": "Carol Q", "email": "carol.q@example.org" })),
         )
         .await;
@@ -849,11 +864,11 @@ async fn an_administrator_grants_and_revokes_server_admin() {
     let (flagged, _) = env.session("flagged").await;
     let (alice, _) = env.session("alice").await;
     let (status, user) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/alice/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": true })),
         )
         .await;
@@ -867,11 +882,11 @@ async fn an_administrator_grants_and_revokes_server_admin() {
     let (status, _) = env.get("/admin/users", &alice).await;
     assert_eq!(status, 200);
     let (status, user) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/alice/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": false })),
         )
         .await;
@@ -881,11 +896,11 @@ async fn an_administrator_grants_and_revokes_server_admin() {
     let (status, _) = env.get("/admin/users", &alice).await;
     assert_eq!(status, 403);
     let (status, _) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/nobody/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": true })),
         )
         .await;
@@ -930,11 +945,11 @@ async fn the_last_administrator_cannot_be_removed() {
         .users
         .retain(|u| u["id"] != "boss");
     let (status, body) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/flagged/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": false })),
         )
         .await;
@@ -943,21 +958,21 @@ async fn the_last_administrator_cannot_be_removed() {
     assert!(flag_of(&env, "flagged"));
     // With a second administrator it works.
     let (status, _) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/alice/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": true })),
         )
         .await;
     assert_eq!(status, 200);
     let (status, _) = env
-        .call(
+        .approved(
             "PUT",
             "/admin/users/flagged/admin",
-            Some(&flagged),
-            None,
+            &flagged,
+            "flagged",
             Some(json!({ "admin": false })),
         )
         .await;
@@ -1037,13 +1052,7 @@ async fn one_time_login_links_are_made_and_rate_limited() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;
     let (status, link) = env
-        .call(
-            "POST",
-            "/admin/users/alice/login-link",
-            Some(&boss),
-            None,
-            None,
-        )
+        .approved("POST", "/admin/users/alice/login-link", &boss, "boss", None)
         .await;
     assert_eq!(status, 200, "{link}");
     let url = link["url"].as_str().unwrap();
@@ -1054,31 +1063,31 @@ async fn one_time_login_links_are_made_and_rate_limited() {
     );
     assert!(link["expires_at"].as_u64().unwrap() > unix_now());
     let (_, custom) = env
-        .call(
+        .approved(
             "POST",
             "/admin/users/alice/login-link",
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             Some(json!({ "minutes": 60 })),
         )
         .await;
     assert!(custom["url"].as_str().unwrap().ends_with("alice-60m"));
     let (status, _) = env
-        .call(
+        .approved(
             "POST",
             "/admin/users/alice/login-link",
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             Some(json!({ "minutes": 0 })),
         )
         .await;
     assert_eq!(status, 422);
     let (status, _) = env
-        .call(
+        .approved(
             "POST",
             "/admin/users/nobody/login-link",
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             None,
         )
         .await;
@@ -1087,13 +1096,7 @@ async fn one_time_login_links_are_made_and_rate_limited() {
     let mut limited = false;
     for _ in 0..15 {
         let (status, _) = env
-            .call(
-                "POST",
-                "/admin/users/alice/login-link",
-                Some(&boss),
-                None,
-                None,
-            )
+            .approved("POST", "/admin/users/alice/login-link", &boss, "boss", None)
             .await;
         if status == 429 {
             limited = true;
@@ -1108,7 +1111,7 @@ async fn everybody_gets_a_new_device_link_for_themselves() {
     let Some(env) = env().await else { return };
     let (alice, _) = env.session("alice").await;
     let (status, link) = env
-        .call("POST", "/me/login-link", Some(&alice), None, None)
+        .approved("POST", "/me/login-link", &alice, "alice", None)
         .await;
     assert_eq!(status, 200, "{link}");
     assert!(
@@ -1118,6 +1121,72 @@ async fn everybody_gets_a_new_device_link_for_themselves() {
     assert!(link["token"].as_str().unwrap().starts_with("otp"));
     let (status, _) = env.call("POST", "/me/login-link", None, None, None).await;
     assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn what_gives_lasting_access_needs_the_step_up() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let (alice, _) = env.session("alice").await;
+    for (method, path, hsat, body) in [
+        ("POST", "/me/login-link", &alice, None),
+        ("POST", "/admin/users/alice/login-link", &boss, None),
+        (
+            "PATCH",
+            "/me",
+            &alice,
+            Some(json!({ "email": "thief@example.org" })),
+        ),
+        (
+            "PATCH",
+            "/admin/users/bob",
+            &boss,
+            Some(json!({ "email": "thief@example.org" })),
+        ),
+        (
+            "PUT",
+            "/admin/users/alice/admin",
+            &boss,
+            Some(json!({ "admin": true })),
+        ),
+        (
+            "POST",
+            "/admin/users",
+            &boss,
+            Some(json!({ "username": "eve", "email": "eve@example.org",
+                         "display_name": "Eve", "is_admin": true })),
+        ),
+    ] {
+        let (status, challenge) = env.call(method, path, Some(hsat), None, body).await;
+        assert_eq!(status, 401, "{method} {path}: {challenge}");
+        assert_eq!(challenge["type"], "sensitive_action_required", "{path}");
+    }
+    assert_eq!(env.pocket.lock().unwrap().users.len(), 4);
+    assert!(!flag_of(&env, "alice"));
+    // Nothing that gives no new access asks: the name, the same address, removing the role.
+    for (method, path, hsat, body) in [
+        ("PATCH", "/me", &alice, json!({ "display_name": "A" })),
+        (
+            "PATCH",
+            "/me",
+            &alice,
+            json!({ "display_name": "A", "email": "Alice@example.org" }),
+        ),
+        (
+            "PUT",
+            "/admin/users/bob/admin",
+            &boss,
+            json!({ "admin": false }),
+        ),
+    ] {
+        let (status, body) = env.call(method, path, Some(hsat), None, Some(body)).await;
+        assert_eq!(status, 200, "{method} {path}: {body}");
+    }
+    // With the proof it goes through.
+    let (status, link) = env
+        .sensitive("POST", "/me/login-link", &alice, "alice", None)
+        .await;
+    assert_eq!(status, 200, "{link}");
 }
 
 #[tokio::test]
@@ -1320,11 +1389,11 @@ async fn everybody_edits_their_own_name_and_email() {
     let Some(env) = env().await else { return };
     let (alice, _) = env.session("alice").await;
     let (status, edited) = env
-        .call(
+        .approved(
             "PATCH",
             "/me",
-            Some(&alice),
-            None,
+            &alice,
+            "alice",
             Some(json!({ "display_name": "Alice Liddell", "email": "alice@new.example.org" })),
         )
         .await;
@@ -1347,7 +1416,7 @@ async fn everybody_edits_their_own_name_and_email() {
         json!({ "display_name": "x".repeat(65) }),
     ] {
         let (status, _) = env
-            .call("PATCH", "/me", Some(&alice), None, Some(bad))
+            .approved("PATCH", "/me", &alice, "alice", Some(bad))
             .await;
         assert_eq!(status, 422);
     }
@@ -1436,7 +1505,7 @@ async fn a_new_device_link_can_be_cancelled_by_using_it_up() {
     let Some(env) = env().await else { return };
     let (alice, _) = env.session("alice").await;
     let (_, link) = env
-        .call("POST", "/me/login-link", Some(&alice), None, None)
+        .approved("POST", "/me/login-link", &alice, "alice", None)
         .await;
     let token = link["token"].as_str().unwrap().to_owned();
     let (status, _) = env
@@ -1490,7 +1559,7 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     );
     // A link bob makes for his new device: the next sign-in counts as approved by this session.
     let (status, _) = env
-        .call("POST", "/me/login-link", Some(&bob), None, None)
+        .approved("POST", "/me/login-link", &bob, &carol, None)
         .await;
     assert_eq!(status, 200);
     let (_, bob_new) = env.session(&carol).await;
@@ -1506,11 +1575,11 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     );
     // An administrator's link for bob is recorded, labels the sign-in and is shown to bob.
     let (status, _) = env
-        .call(
+        .approved(
             "POST",
             &format!("/admin/users/{carol}/login-link"),
-            Some(&boss),
-            None,
+            &boss,
+            "boss",
             None,
         )
         .await;

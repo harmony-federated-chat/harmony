@@ -533,14 +533,25 @@ impl ChatClient {
         })
     }
 
-    /// Changes a user's name and email.
+    /// Changes a user's name and email. A new email is a sensitive action.
     #[wasm_bindgen(js_name = adminUpdateUser, unchecked_return_type = "Promise<AdminUserRecord>")]
-    pub fn admin_update_user(&self, id: String, name: String, email: String) -> js_sys::Promise {
+    pub fn admin_update_user(
+        &self,
+        id: String,
+        name: String,
+        email: String,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             json(
                 &account?
-                    .update_user(&id, Some(&name), Some(&email))
+                    .update_user(
+                        &StepUpPrompt::with_proof(proof),
+                        &id,
+                        Some(&name),
+                        Some(&email),
+                    )
                     .await
                     .map_err(login_error)?,
             )
@@ -571,12 +582,17 @@ impl ChatClient {
 
     /// Makes a user an administrator, or takes that away.
     #[wasm_bindgen(js_name = adminSetAdmin, unchecked_return_type = "Promise<AdminUserRecord>")]
-    pub fn admin_set_admin(&self, id: String, admin: bool) -> js_sys::Promise {
+    pub fn admin_set_admin(
+        &self,
+        id: String,
+        admin: bool,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             json(
                 &account?
-                    .set_user_admin(&id, admin)
+                    .set_user_admin(&StepUpPrompt::with_proof(proof), &id, admin)
                     .await
                     .map_err(login_error)?,
             )
@@ -596,14 +612,23 @@ impl ChatClient {
         })
     }
 
-    /// A one-time login link for a user.
+    /// A one-time login link for a user. A sensitive action.
     #[wasm_bindgen(js_name = adminUserLoginLink, unchecked_return_type = "Promise<AccessLink>")]
-    pub fn admin_user_login_link(&self, id: String, minutes: u32) -> js_sys::Promise {
+    pub fn admin_user_login_link(
+        &self,
+        id: String,
+        minutes: u32,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             json(
                 &account?
-                    .user_login_link(&id, Some(u64::from(minutes)))
+                    .user_login_link(
+                        &StepUpPrompt::with_proof(proof),
+                        &id,
+                        Some(u64::from(minutes)),
+                    )
                     .await
                     .map_err(login_error)?,
             )

@@ -773,10 +773,7 @@ async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<(String
         )
         .await?;
     let token = string_field(&token, "token", "one-time-access-token")?;
-    let link = format!(
-        "{}/lc/{token}",
-        config.public_url.trim_end_matches('/')
-    );
+    let link = format!("{}/lc/{token}", config.public_url.trim_end_matches('/'));
     Ok((id, link))
 }
 

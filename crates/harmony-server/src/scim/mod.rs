@@ -453,7 +453,9 @@ async fn save_user(
     // A new name must be free even when the localpart stays (after the first ID-Cert).
     if !data.user_name.eq_ignore_ascii_case(&current.user_name)
         && data.localpart != current.localpart
-        && repo.localpart_is_reserved(&data.localpart, Some(id)).await?
+        && repo
+            .localpart_is_reserved(&data.localpart, Some(id))
+            .await?
     {
         warn_taken(&data.user_name);
         return Err(ScimError::uniqueness("userName is already in use"));
