@@ -178,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `HARMONY_POCKET_ID_API_KEY`, `HARMONY_POCKET_ID_PUBLIC_URL`, `HARMONY_INTERNAL_URL`, `ADMIN_EMAIL`.
 
 ### Fixed
+- Client library and wasm: a private key is stored before its public part is published. A web page reloaded right after the first sign-in could lose the DM request key, so message requests showed no text.
 - Server: the lease to reconcile a group is no longer given to a device the group is to lose, which left a removed member in it until the lease ran out.
 
 - Flaky `login::stepup` test: the TLS crypto provider is installed first.

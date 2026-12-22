@@ -565,7 +565,7 @@ mod tests {
                 "the writer waits for more"
             );
             assert_eq!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-            assert_eq!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            assert!(matches!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         }
         assert!(backend.raw("e").is_some());
     }
