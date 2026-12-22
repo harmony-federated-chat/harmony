@@ -1195,6 +1195,12 @@ impl<S: Storage> E2eeEngine<S> {
         self.record(gid).is_ok_and(|r| r.pending_commit.is_some())
     }
 
+    /// The commit that waits for the host's answer.
+    #[must_use]
+    pub fn pending_commit(&self, gid: &B64) -> Option<B64> {
+        self.record(gid).ok().and_then(|r| r.pending_commit)
+    }
+
     /// The host rejected the pending commit (`COMMIT_CONFLICT`): discard it
     /// (§4.4.3 step 5). Process the winning commit next.
     ///

@@ -5910,6 +5910,24 @@ async fn a_new_group_with_an_unknown_answer(timeout: bool) {
     bob.stop();
 }
 
+/// The commit never reaches the host, and the app goes on without connecting again: it is
+/// posted again while the lease is live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_never_reached_the_host_is_posted_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, faults, community_id, general) = inviter(&mut w).await;
+    let gid = group_of(&w, &community_id).await;
+    faults.fail_next("POST", "/commits", 1, false);
+    join(&alice, &community_id, &bob).await;
+    read_soon(&alice, &mut bob, &general, "to bob").await;
+    read_soon(&bob, &mut alice, &general, "to alice").await;
+    assert_eq!(commit_kinds(&w, &gid).await, ["reconcile"]);
+    alice.stop();
+    bob.stop();
+}
+
 // ---- a store that fails or never answers ---------------------------------------------
 
 /// Alice, on a store that can be made to fail, with a community and its group, and Bob not in

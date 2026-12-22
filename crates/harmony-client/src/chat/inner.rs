@@ -24,7 +24,7 @@ use harmony_e2ee::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
 
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::{Event, translate_plain};
@@ -132,6 +132,13 @@ pub(crate) struct Inner<S: ClientStorage> {
     /// A task that retries the catch-up of pending messages and the queued edits.
     pending_retry: std::sync::atomic::AtomicBool,
 }
+
+/// The pauses before a commit that got no answer is posted again.
+const COMMIT_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(9),
+];
 
 /// How long a write of the key storage may take.
 const STORE_LIMIT: Duration = Duration::from_secs(10);
@@ -1357,35 +1364,97 @@ impl<S: ClientStorage> Inner<S> {
             Self::save(&engine);
             return Err(err);
         }
-        let added: Vec<&DeviceRef> = add.iter().filter(|d| !out.skipped.contains(d)).collect();
+        let added: Vec<DeviceRef> = add
+            .into_iter()
+            .filter(|d| !out.skipped.contains(d))
+            .collect();
+        if self.post_reconcile(engine, &req, &added, &remove).await? {
+            self.settle_soon(gid, None);
+            self.post_again_soon(req, added, remove, expires_at);
+        }
+        Ok(())
+    }
+
+    /// Posts a stored reconciliation commit and acts on the answer. `true`: the answer is
+    /// unknown, and the commit still pending.
+    async fn post_reconcile(
+        self: &Arc<Self>,
+        mut engine: MutexGuard<'_, E2eeEngine<S>>,
+        req: &CommitRequest,
+        added: &[DeviceRef],
+        removed: &[DeviceRef],
+    ) -> ChatResult<bool> {
+        let gid = &req.group_id;
         let posted = self
-            .post_commit(&req, &added, &remove.iter().collect::<Vec<_>>())
+            .post_commit(
+                req,
+                &added.iter().collect::<Vec<_>>(),
+                &removed.iter().collect::<Vec<_>>(),
+            )
             .await;
         match posted {
             Ok(()) => {
-                let outcome = engine.commit_accepted(&gid)?;
+                let outcome = engine.commit_accepted(gid)?;
                 Self::save(&engine);
                 drop(engine);
-                self.after_commit(&gid, outcome).await;
-                Ok(())
+                self.after_commit(gid, outcome).await;
+                Ok(false)
             }
             // Another commit won, or this one did in an earlier request: the host's log tells.
             Err(err) if matches!(err.code(), Some(ChatErrorCode::CommitConflict)) => {
                 drop(engine);
-                self.catch_up(&gid).await
+                self.catch_up(gid).await?;
+                Ok(false)
             }
             Err(err) if is_refusal(&err) => {
-                engine.commit_rejected(&gid)?;
+                engine.commit_rejected(gid)?;
                 Self::save(&engine);
                 Err(err)
             }
             Err(err) => {
                 drop(engine);
                 tracing::warn!(%err, "the answer to a commit is unknown; asking the host");
-                self.settle_soon(gid, None);
-                Ok(())
+                Ok(true)
             }
         }
+    }
+
+    /// The answer to a commit is unknown, and the request may not have arrived: a resumed
+    /// connection brings no new lease. While the lease is live and the host's log does not have
+    /// the commit, the same commit is posted again, a few times. The same bytes: if the first
+    /// request still gets there, one of the two wins and the log tells.
+    fn post_again_soon(
+        self: &Arc<Self>,
+        req: CommitRequest,
+        added: Vec<DeviceRef>,
+        removed: Vec<DeviceRef>,
+        expires_at: u64,
+    ) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            for pause in COMMIT_RETRY_PAUSES {
+                crate::rt::sleep(pause).await;
+                if expires_at < super::now_ms() {
+                    return;
+                }
+                // The log first: a commit that was taken is merged from it.
+                if this.catch_up(&req.group_id).await.is_err() {
+                    continue;
+                }
+                let engine = this.engine.lock().await;
+                if engine.pending_commit(&req.group_id).as_ref() != Some(&req.commit) {
+                    return;
+                }
+                match this.post_reconcile(engine, &req, &added, &removed).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => {
+                        tracing::warn!(%err, "posting a commit again failed");
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// `POST /mls/groups/{gid}/commits`. The host learns who joins and leaves from the
