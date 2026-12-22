@@ -789,7 +789,7 @@ impl harmony_e2ee::CertResolver for PendingResolver {
         &self,
         _fid: &harmony_core::fid::Fid,
         _session_id: &harmony_core::session_id::SessionId,
-    ) -> harmony_e2ee::Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+    ) -> harmony_e2ee::Lookup<harmony_e2ee::approval::Statements> {
         harmony_e2ee::Lookup::Pending
     }
 }
@@ -1094,7 +1094,7 @@ impl harmony_e2ee::CertResolver for Cold {
         &self,
         _fid: &harmony_core::fid::Fid,
         _session_id: &harmony_core::session_id::SessionId,
-    ) -> harmony_e2ee::Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+    ) -> harmony_e2ee::Lookup<harmony_e2ee::approval::Statements> {
         harmony_e2ee::Lookup::Pending
     }
 

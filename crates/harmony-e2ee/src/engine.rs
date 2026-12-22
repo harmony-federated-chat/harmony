@@ -6,7 +6,8 @@
 //! network layer sends and receives it.
 
 use harmony_core::certs::IdCert;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use harmony_core::keys::{Ed25519Key, SigningKey, VerifyingKey};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -27,7 +28,10 @@ use crate::app_message::{
     AppBody, MAX_KEYS_PER_MESSAGE, MAX_TARGETED_PER_EPOCH, RequestKeyShare, SharedKey, SyncKey,
     VaultKeyShare,
 };
-use crate::approval::{ApprovalKind, ApprovalSet, ApprovalStatement, vault_approver_key};
+use crate::approval::{
+    ApprovalKind, ApprovalSet, ApprovalStatement, MAX_REVOCATIONS, Revocation, Statements,
+    vault_approver_key,
+};
 use crate::attachment::{FileKey, encrypt_file};
 use crate::content::{
     Emoji, Envelope, EnvelopeKind, Evidence, MentionHints, Payload, SignedContent, open_content,
@@ -477,6 +481,9 @@ pub struct E2eeEngine<S: Storage> {
     cert: IdCert,
     /// Evaluated approval statements by actor, keyed by a digest of the statements (§4.2.7).
     approval_cache: std::sync::Mutex<HashMap<String, CachedApprovals>>,
+    /// The identity keys of leaves whose certificates were checked, by their MLS keys, until they
+    /// are noted with the group ([`Self::keep_keys`]).
+    checked_keys: std::sync::Mutex<HashMap<Vec<u8>, [u8; 32]>>,
     /// Messages that no key opened, by channel, group and epoch (§4.6.4).
     failed_keys: FailedKeys,
     /// Set when a message proves a key ([`Self::take_key_proven`]).
@@ -555,6 +562,7 @@ impl<S: Storage> E2eeEngine<S> {
             identity: identity.identity_key,
             cert: identity.cert,
             approval_cache: std::sync::Mutex::default(),
+            checked_keys: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
             refused_leaf: None,
@@ -592,6 +600,7 @@ impl<S: Storage> E2eeEngine<S> {
             identity,
             cert,
             approval_cache: std::sync::Mutex::default(),
+            checked_keys: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
             refused_leaf: None,
@@ -941,6 +950,7 @@ impl<S: Storage> E2eeEngine<S> {
             self.note_group_home(gid, &home)?;
         }
         self.storage.delete(&group_key(gid))?;
+        self.storage.delete(&trust::leaf_key(gid))?;
         Ok(())
     }
 
@@ -1044,6 +1054,7 @@ impl<S: Storage> E2eeEngine<S> {
             owed_request_key: false,
             rules: trust::RULES,
         })?;
+        self.keep_keys(group)?;
         if secret {
             self.clear_rejoin(&B64(group.group_id().as_slice().to_vec()))?;
             self.store_epoch_secret(group)?;
@@ -1252,6 +1263,7 @@ impl<S: Storage> E2eeEngine<S> {
             record.owed_sync.extend(own_adds);
         }
         Self::forget_gone(&mut record, &group);
+        self.keep_keys(&group)?;
         if let Some(l) = group.own_leaf_node() {
             record.mls_key = B64(l.signature_key().as_slice().to_vec());
         }
@@ -1874,6 +1886,7 @@ impl<S: Storage> E2eeEngine<S> {
             );
         }
         Self::forget_gone(&mut record, &group);
+        self.keep_keys(&group)?;
         self.save_record(&record)?;
         let outgoing = self.sync_when_approved(&ev.group_id, resolver)?;
         Ok(CommitOutcome::Applied {
@@ -2989,14 +3002,32 @@ const RESET_PREFIX: &str = "approval-reset/";
 /// Set once a root of the own actor was seen: from then on there is one (§4.2.7).
 const OWN_ROOT_SEEN: &str = "approval-own-root";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Pin {
     root: B64,
     issued_at: u64,
+    /// The revocations under this root that were in force, at most [`MAX_REVOCATIONS`]: they stay
+    /// so, whatever the server shows later.
+    #[serde(default)]
+    revocations: Vec<Revocation>,
+    /// The devices that were approved when the statements were last looked at: session and
+    /// fingerprint. `None` from an older version.
+    #[serde(default)]
+    devices: Option<BTreeSet<(String, B64)>>,
 }
 
-/// An actor's evaluated approvals, keyed by a digest of the statements they came from.
-type CachedApprovals = ([u8; 32], Option<ApprovalSet>);
+/// What an actor's statements come to, given what this device pinned of them.
+#[derive(Clone)]
+enum Judgement {
+    /// There is no valid root.
+    NoRoot,
+    /// The root is older than the pinned one: a server cannot roll a reset back.
+    Older,
+    Approvals(Arc<ApprovalSet>),
+}
+
+/// A judgement, keyed by a digest of the statements and the pin it came from.
+type CachedApprovals = ([u8; 32], Judgement);
 
 impl<S: Storage> E2eeEngine<S> {
     /// The session's identity key: the key approvals of this device name.
@@ -3164,6 +3195,50 @@ impl<S: Storage> E2eeEngine<S> {
         })
     }
 
+    /// Whether the vault approver key this device holds is still to be registered (§4.2.7): it is
+    /// neither approved nor revoked.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn vault_key_unregistered(&self, statements: &Statements) -> Result<bool, E2eeError> {
+        let Some(approver) = self.vault_approver()? else {
+            return Ok(false);
+        };
+        let fid = &self.device.fid;
+        Ok(match weigh(fid, statements, self.pin_of(fid)?.as_ref()) {
+            Judgement::Approvals(s) => {
+                !s.is_approver(&approver) && s.revoked_by(&approver).is_none()
+            }
+            Judgement::NoRoot | Judgement::Older => true,
+        })
+    }
+
+    /// Verifies a published DM request key of `fid` end to end (§4.3.8): the signer's certificate
+    /// chain, the signature, and that the signing session is approved with that key, by what this
+    /// device knows of the actor too. It notes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::CertPending`] while certificates or approvals are fetched;
+    /// [`E2eeError::Verification`], [`E2eeError::InvalidCredential`] or
+    /// [`E2eeError::NotApproved`] if the statement does not hold.
+    pub fn verify_request_key(
+        &self,
+        statement: &crate::dm_request::RequestKeyStatement,
+        fid: &str,
+        resolver: &dyn CertResolver,
+    ) -> Result<(), E2eeError> {
+        let (key, statements) = statement.verify_signer(fid, resolver, self.now_ms())?;
+        match weigh(fid, &statements, self.pin_of(fid)?.as_ref()) {
+            Judgement::Approvals(s) if s.is_device_approved(&statement.session_id, &key) => Ok(()),
+            _ => Err(E2eeError::NotApproved(format!(
+                "{fid}/{}",
+                statement.session_id
+            ))),
+        }
+    }
+
     /// This device approves itself with the vault approver key, after unlocking the vault with
     /// the recovery code or a passkey.
     ///
@@ -3233,39 +3308,30 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If storage fails.
-    pub fn own_approval(
-        &self,
-        statements: &[ApprovalStatement],
-    ) -> Result<ApprovalStatus, E2eeError> {
-        let pin_key = format!("{PIN_PREFIX}{}", self.device.fid);
-        let pin: Option<Pin> = match self.storage.get(&pin_key)? {
-            Some(raw) => Some(serde_json::from_slice(&raw)?),
-            None => None,
-        };
+    pub fn own_approval(&self, statements: &Statements) -> Result<ApprovalStatus, E2eeError> {
+        let fid = &self.device.fid;
+        let pin = self.pin_of(fid)?;
         let seen = pin.is_some() || self.storage.get(OWN_ROOT_SEEN)?.is_some();
-        let Some(set) = ApprovalSet::evaluate(&self.device.fid, &statements.to_vec().into(), &[])
-        else {
-            return Ok(if seen {
-                ApprovalStatus::Waiting
-            } else {
-                ApprovalStatus::NoRoot
-            });
+        let set = match weigh(fid, statements, pin.as_ref()) {
+            Judgement::NoRoot if !seen => return Ok(ApprovalStatus::NoRoot),
+            Judgement::NoRoot | Judgement::Older => return Ok(ApprovalStatus::Waiting),
+            Judgement::Approvals(set) => set,
         };
         if !seen {
-            self.first_root_seen(&self.device.fid)?;
+            self.look_again(fid)?;
         }
         self.storage.put(OWN_ROOT_SEEN, b"1")?;
-        let rolled_back =
-            pin.is_some_and(|p| p.root.as_slice() != set.root && set.root_issued_at <= p.issued_at);
-        if rolled_back || !set.is_device_approved(&self.device.session_id, &self.identity_key()) {
-            return Ok(ApprovalStatus::Waiting);
+        let approved = set.is_device_approved(&self.device.session_id, &self.identity_key());
+        // A waiting device does not take a new root: it may be the server's. What is revoked
+        // under the root it knows it takes.
+        if approved || pin.as_ref().is_some_and(|p| p.root.as_slice() == set.root) {
+            self.save_pin(fid, pin.as_ref(), &set)?;
         }
-        let pin = Pin {
-            root: B64(set.root.to_vec()),
-            issued_at: set.root_issued_at,
-        };
-        self.storage.put(&pin_key, &serde_json::to_vec(&pin)?)?;
-        Ok(ApprovalStatus::Approved)
+        Ok(if approved {
+            ApprovalStatus::Approved
+        } else {
+            ApprovalStatus::Waiting
+        })
     }
 
     /// Actors whose root changed (a reset, §4.2.7) since the last call. Each is reported once.
@@ -3295,70 +3361,98 @@ impl<S: Storage> E2eeEngine<S> {
         let statements = match resolver.approvals(&device.fid, &device.session_id) {
             Lookup::Found(s) => s,
             Lookup::Pending => return Err(E2eeError::CertPending),
-            Lookup::NotFound => Vec::new(),
+            Lookup::NotFound => Statements::default(),
         };
-        let set = self.evaluated(&fid, &statements);
-        let Some(set) = set else {
-            return Err(E2eeError::NotApproved(format!(
+        match self.judge(&fid, &statements)? {
+            Judgement::NoRoot => Err(E2eeError::NotApproved(format!(
                 "{fid} has no approved devices"
-            )));
-        };
-        self.pin(&fid, &set)?;
-        if set.is_device_approved(device.session_id.as_ref(), key) {
-            Ok(())
-        } else {
-            Err(E2eeError::NotApproved(format!(
+            ))),
+            Judgement::Older => Err(E2eeError::NotApproved(format!(
+                "{fid} presents an older root than the one seen before"
+            ))),
+            Judgement::Approvals(set)
+                if set.is_device_approved(device.session_id.as_ref(), key) =>
+            {
+                Ok(())
+            }
+            Judgement::Approvals(_) => Err(E2eeError::NotApproved(format!(
                 "{fid}/{} has no approval chain",
                 device.session_id
-            )))
+            ))),
         }
     }
 
-    fn evaluated(&self, fid: &str, statements: &[ApprovalStatement]) -> Option<ApprovalSet> {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        for st in statements {
-            h.update(st.signature.as_slice());
-        }
-        let digest: [u8; 32] = h.finalize().into();
-        let mut cache = self
-            .approval_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((d, set)) = cache.get(fid)
+    fn pin_of(&self, fid: &str) -> Result<Option<Pin>, E2eeError> {
+        let raw = self.storage.get(&format!("{PIN_PREFIX}{fid}"))?;
+        Ok(raw.map(|raw| serde_json::from_slice(&raw)).transpose()?)
+    }
+
+    /// Evaluates an actor's statements with what this device pinned, and pins what is new: the
+    /// root on first sight, a newer root (which is reported as a reset) and revocations.
+    fn judge(&self, fid: &str, statements: &Statements) -> Result<Judgement, E2eeError> {
+        let key = format!("{PIN_PREFIX}{fid}");
+        let raw = self.storage.get(&key)?;
+        let digest = digest_of(statements, raw.as_deref());
+        if let Some((d, judgement)) = self.approval_cache().get(fid)
             && *d == digest
         {
-            return set.clone();
+            return Ok(judgement.clone());
         }
-        let set = ApprovalSet::evaluate(fid, &statements.to_vec().into(), &[]);
-        cache.insert(fid.to_owned(), (digest, set.clone()));
-        set
+        let pin: Option<Pin> = raw.map(|raw| serde_json::from_slice(&raw)).transpose()?;
+        let judgement = weigh(fid, statements, pin.as_ref());
+        if let Judgement::Approvals(set) = &judgement {
+            if (pin.as_ref()).is_some_and(|p| p.root.as_slice() != set.root) {
+                self.storage
+                    .put(&format!("{RESET_PREFIX}{fid}"), set.root.as_slice())?;
+            }
+            self.save_pin(fid, pin.as_ref(), set)?;
+        }
+        let digest = digest_of(statements, self.storage.get(&key)?.as_deref());
+        self.approval_cache()
+            .insert(fid.to_owned(), (digest, judgement.clone()));
+        Ok(judgement)
     }
 
-    /// Pins the actor's root on first sight. A newer root replaces the pin and is reported as
-    /// a reset; an older one is refused (a server cannot roll a reset back).
-    fn pin(&self, fid: &str, set: &ApprovalSet) -> Result<(), E2eeError> {
-        let key = format!("{PIN_PREFIX}{fid}");
-        if let Some(raw) = self.storage.get(&key)? {
-            let pin: Pin = serde_json::from_slice(&raw)?;
-            if pin.root.as_slice() == set.root {
-                return Ok(());
-            }
-            if set.root_issued_at <= pin.issued_at {
-                return Err(E2eeError::NotApproved(format!(
-                    "{fid} presents an older root than the one seen before"
-                )));
-            }
-            self.storage
-                .put(&format!("{RESET_PREFIX}{fid}"), set.root.as_slice())?;
-        } else {
-            self.first_root_seen(fid)?;
-        }
-        let pin = Pin {
+    fn approval_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedApprovals>> {
+        self.approval_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Pins what `set` says in place of `old`. If devices that were approved may not be any more
+    /// (another root, a new revocation, a contradiction), the actor's devices are looked at again
+    /// in every group.
+    fn save_pin(&self, fid: &str, old: Option<&Pin>, set: &ApprovalSet) -> Result<(), E2eeError> {
+        let new = Pin {
             root: B64(set.root.to_vec()),
             issued_at: set.root_issued_at,
+            // Those pinned before come first, so that they stay if there are too many.
+            revocations: (set.in_force().iter().take(MAX_REVOCATIONS))
+                .cloned()
+                .collect(),
+            devices: Some(
+                (set.devices().iter())
+                    .map(|(session, key)| (session.clone(), B64(key.to_vec())))
+                    .collect(),
+            ),
         };
-        self.storage.put(&key, &serde_json::to_vec(&pin)?)?;
+        if old == Some(&new) {
+            return Ok(());
+        }
+        let look_again = old.is_none_or(|old| {
+            old.root != new.root
+                || new.revocations.len() > old.revocations.len()
+                || old.devices.as_ref().map_or(set.has_disputes(), |devices| {
+                    devices.iter().any(|(_, key)| {
+                        <[u8; 32]>::try_from(key.as_slice()).is_ok_and(|k| set.is_disputed(&k))
+                    })
+                })
+        });
+        if look_again {
+            self.look_again(fid)?;
+        }
+        self.storage
+            .put(&format!("{PIN_PREFIX}{fid}"), &serde_json::to_vec(&new)?)?;
         Ok(())
     }
 
@@ -3375,9 +3469,42 @@ impl<S: Storage> E2eeEngine<S> {
             self.now_ms(),
             false,
         )?;
+        self.note_key(leaf.signature_key().as_slice(), &key);
         self.check_approved(&device, &key, resolver)?;
         Ok(device)
     }
+}
+
+/// Evaluates an actor's statements with what this device pinned of them. Every use of approval
+/// statements goes through here, so that none forgets the pins.
+fn weigh(fid: &str, statements: &Statements, pin: Option<&Pin>) -> Judgement {
+    let pinned = pin.map_or(&[][..], |p| &p.revocations);
+    match ApprovalSet::evaluate(fid, statements, pinned) {
+        None => Judgement::NoRoot,
+        Some(set)
+            if pin.is_some_and(|p| {
+                p.root.as_slice() != set.root && set.root_issued_at <= p.issued_at
+            }) =>
+        {
+            Judgement::Older
+        }
+        Some(set) => Judgement::Approvals(Arc::new(set)),
+    }
+}
+
+fn digest_of(statements: &Statements, pin: Option<&[u8]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for st in &statements.approvals {
+        h.update(st.signature.as_slice());
+    }
+    h.update(b"revocations");
+    for st in &statements.revocations {
+        h.update(st.signature.as_slice());
+    }
+    h.update(b"pin");
+    h.update(pin.unwrap_or_default());
+    h.finalize().into()
 }
 
 fn new_crypto() -> Result<CryptoProvider, E2eeError> {

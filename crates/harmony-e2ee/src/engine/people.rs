@@ -312,8 +312,8 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// How long (ms) the hold of the group is still nothing to tell the user: it is only
-    /// because of somebody who left the community or the group DM a moment ago and is about to
-    /// be removed.
+    /// because of somebody who left the community or the group DM a moment ago, or of a device
+    /// that was revoked, and is about to be removed.
     #[must_use]
     pub fn quiet_for(&self, gid: &B64) -> Option<u64> {
         let held = self.held_by(gid)?;
@@ -326,7 +326,11 @@ impl<S: Storage> E2eeEngine<S> {
             HoldReason::NotInDm => {
                 self.dropped_at(&ext.host, ext.channel_id.as_deref()?, &held.device.fid)?
             }
-            HoldReason::Unapproved => return None,
+            HoldReason::Unapproved => {
+                let left = self.quiet_until(gid)?.saturating_sub(self.now_ms());
+                return (left > 0).then_some(left);
+            }
+            HoldReason::Unchecked => return None,
         };
         let left = (since + QUIET_MS).saturating_sub(self.now_ms());
         (left > 0).then_some(left)

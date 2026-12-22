@@ -434,14 +434,19 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
-    /// Has an actor's devices looked at once more, as when their first root is seen; for tests.
+    /// Has an actor's devices looked at once more, as when their first root is seen, in groups
+    /// from before their identity keys were noted, so that it takes their certificates; for tests.
     ///
     /// # Errors
     ///
     /// If storage fails.
     #[doc(hidden)]
     pub async fn look_again_for_tests(&self, fid: &str) -> ChatResult<()> {
-        self.inner.engine.lock().await.look_again_for_tests(fid)?;
+        {
+            let engine = self.inner.engine.lock().await;
+            engine.forget_keys_for_tests()?;
+            engine.look_again_for_tests(fid)?;
+        }
         self.inner.voice_push_keys().await;
         Ok(())
     }

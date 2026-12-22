@@ -51,11 +51,7 @@ pub trait CertResolver {
     /// when `session_id` must be approved; an implementation that caches fetches again when
     /// its copy does not name `session_id` and is more than a few seconds old, so that a
     /// device approved a moment ago is seen. The engine verifies the statements itself.
-    fn approvals(
-        &self,
-        fid: &Fid,
-        session_id: &SessionId,
-    ) -> Lookup<Vec<crate::approval::ApprovalStatement>>;
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<crate::approval::Statements>;
 }
 
 /// The current time, injected so the engine never reads a clock itself.

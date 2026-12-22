@@ -25,7 +25,7 @@ use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::message::CacheValidity;
 use harmony_core::session_id::SessionId;
-use harmony_e2ee::approval::ApprovalStatement;
+use harmony_e2ee::approval::Statements;
 use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -37,6 +37,10 @@ pub const MAX_AGE: Duration = Duration::from_secs(300);
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How far back the point-in-time query looks, so the server does not call it "in the future".
 const SKEW_SECS: u64 = 5;
+/// Largest answer that is read.
+const MAX_ANSWER: usize = 1024 * 1024;
+/// Largest list of approval statements: 500 of about 10 kB and 50 revocations of up to 32 kB.
+const MAX_APPROVALS: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How many sessions' certificates are fetched at a time.
 const FETCHES_AT_ONCE: usize = 32;
@@ -70,7 +74,7 @@ struct State {
     entries: HashMap<Key, Entry>,
     inflight: HashSet<Key>,
     /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
-    approvals: HashMap<String, (Vec<ApprovalStatement>, Instant)>,
+    approvals: HashMap<String, (Statements, Instant)>,
     approvals_inflight: HashSet<String>,
     /// Domains that did not answer a blocking lookup in time, with when: nothing waits for
     /// them for a while.
@@ -224,14 +228,15 @@ async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId, queued: Arc<
     shared.updated.notify_one();
 }
 
-pub(crate) fn names_session(statements: &[ApprovalStatement], session: &str) -> bool {
+pub(crate) fn names_session(statements: &Statements, session: &str) -> bool {
     statements
+        .approvals
         .iter()
         .any(|s| s.session_id.as_deref() == Some(session))
 }
 
 impl HttpCertResolver {
-    fn cached_approvals(&self, fid: &str, session: &str) -> Option<Vec<ApprovalStatement>> {
+    fn cached_approvals(&self, fid: &str, session: &str) -> Option<Statements> {
         let state = lock(&self.shared.state);
         let (statements, at) = state.approvals.get(fid)?;
         let age = at.elapsed();
@@ -257,6 +262,7 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
     };
     let found = get_json(
         &shared,
+        MAX_APPROVALS,
         &format!("{base}{CHAT}/approvals/{}", crate::path::seg(&fid)),
     )
     .await;
@@ -267,11 +273,7 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
             let statements = value
                 .as_ref()
                 .and_then(|v| v["items"].as_array())
-                .map_or_else(Vec::new, |a| {
-                    a.iter()
-                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                        .collect()
-                });
+                .map_or_else(Statements::default, |a| Statements::from_items(a));
             state
                 .approvals
                 .insert(fid.to_string(), (statements, Instant::now()));
@@ -332,7 +334,7 @@ impl HttpCertResolver {
 }
 
 impl CertResolver for HttpCertResolver {
-    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Statements> {
         let (key, session) = (fid.to_string(), session_id.to_string());
         if let Some(found) = self.cached_approvals(&key, &session) {
             return Lookup::Found(found);
@@ -471,7 +473,7 @@ fn parse_bundle(value: &Value) -> Result<Bundle, String> {
 }
 
 /// `Ok(None)` for a 404.
-async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
+async fn get_json(shared: &Shared, max: usize, url: &str) -> Result<Option<Value>, String> {
     let response = shared
         .http
         .get(url)
@@ -490,7 +492,7 @@ async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
         .bytes()
         .await
         .map_err(|e| e.without_url().to_string())?;
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > max {
         return Err("answer too large".into());
     }
     serde_json::from_slice(&bytes)
@@ -499,7 +501,7 @@ async fn get_json(shared: &Shared, url: &str) -> Result<Option<Value>, String> {
 }
 
 async fn get_bundle(shared: &Shared, url: &str) -> Result<Option<Bundle>, String> {
-    match get_json(shared, url).await? {
+    match get_json(shared, MAX_ANSWER, url).await? {
         Some(v) => parse_bundle(&v).map(Some),
         None => Ok(None),
     }
@@ -519,7 +521,7 @@ async fn actor_bundles(
         ),
         None => format!("{base}{CORE}/idcert/actor/{}", crate::path::seg(&fid)),
     };
-    let Some(value) = get_json(shared, &url).await? else {
+    let Some(value) = get_json(shared, MAX_ANSWER, &url).await? else {
         return Ok(Vec::new());
     };
     value["certs"]

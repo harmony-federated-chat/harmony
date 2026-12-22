@@ -21,7 +21,7 @@ use openmls_traits::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::approval::ApprovalSet;
+use crate::approval::Statements;
 use crate::labels::{CTX_DM_REQUEST, CTX_DM_REQUEST_KEY, DM_REQUEST_INFO};
 use crate::resolver::{CertResolver, Lookup};
 use crate::signing::{sign_jcs, verify_jcs};
@@ -278,41 +278,33 @@ impl RequestKeyStatement {
             .map_err(|_| bad("bad request key signature"))
     }
 
-    /// Verifies a published statement of `fid` end to end (§4.3.8): the signer's certificate
-    /// chain, the signature, and that the signing session is approved with that key.
+    /// Checks a published statement of `fid` (§4.3.8) but for the approval of the signing
+    /// session: the signer's certificate chain and the signature. Returns the signer's key and
+    /// the actor's approval statements, which the engine evaluates with what it pinned
+    /// ([`crate::E2eeEngine::verify_request_key`]).
     ///
     /// # Errors
     ///
     /// [`E2eeError::CertPending`] while certificates or approvals are fetched;
     /// [`E2eeError::Verification`] or [`E2eeError::InvalidCredential`] if the statement does not
     /// hold.
-    pub fn verify(
+    pub(crate) fn verify_signer(
         &self,
         fid: &str,
         resolver: &dyn CertResolver,
         now_ms: u64,
-    ) -> Result<(), E2eeError> {
+    ) -> Result<(VerifyingKey, Statements), E2eeError> {
         if self.fid != fid {
             return Err(E2eeError::Verification("statement of another actor".into()));
         }
         let key = signer_key(fid, &self.session_id, &self.serial, resolver, now_ms)?;
         self.verify_by(&key)?;
         let (f, s) = parse_ids(fid, &self.session_id)?;
-        let statements = match resolver.approvals(&f, &s) {
-            Lookup::Found(a) => a,
-            Lookup::Pending => return Err(E2eeError::CertPending),
-            Lookup::NotFound => {
-                return Err(E2eeError::InvalidCredential("no approvals".into()));
-            }
-        };
-        let set = ApprovalSet::evaluate(fid, &statements.into(), &[])
-            .ok_or_else(|| E2eeError::InvalidCredential("actor has no approved device".into()))?;
-        if !set.is_device_approved(&self.session_id, &key) {
-            return Err(E2eeError::InvalidCredential(
-                "the signing session is not approved".into(),
-            ));
+        match resolver.approvals(&f, &s) {
+            Lookup::Found(statements) => Ok((key, statements)),
+            Lookup::Pending => Err(E2eeError::CertPending),
+            Lookup::NotFound => Err(E2eeError::InvalidCredential("no approvals".into())),
         }
-        Ok(())
     }
 }
 

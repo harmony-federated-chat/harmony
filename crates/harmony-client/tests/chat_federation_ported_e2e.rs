@@ -56,7 +56,7 @@ impl CertResolver for Directory {
         &self,
         fid: &Fid,
         session_id: &SessionId,
-    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+    ) -> Lookup<harmony_e2ee::approval::Statements> {
         self.1
             .get()
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))

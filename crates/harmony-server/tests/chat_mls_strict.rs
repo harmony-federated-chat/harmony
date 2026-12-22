@@ -382,7 +382,7 @@ async fn commits_are_read_by_the_host_and_forgeries_are_refused() {
 /// The certificates the engine's own checks need, taken from what the test registered.
 struct Directory(
     std::collections::HashMap<(String, String), SessionCerts>,
-    std::collections::HashMap<String, Vec<harmony_e2ee::approval::ApprovalStatement>>,
+    std::collections::HashMap<String, harmony_e2ee::approval::Statements>,
 );
 
 impl Directory {
@@ -390,7 +390,7 @@ impl Directory {
         let mut map = std::collections::HashMap::new();
         let mut roots = std::collections::HashMap::new();
         for m in [a, b] {
-            roots.insert(m.user.fid.clone(), vec![m.root()]);
+            roots.insert(m.user.fid.clone(), vec![m.root()].into());
             map.insert(
                 (m.user.fid.clone(), m.user.session.clone()),
                 SessionCerts {
@@ -405,11 +405,7 @@ impl Directory {
 }
 
 impl CertResolver for Directory {
-    fn approvals(
-        &self,
-        fid: &Fid,
-        _: &SessionId,
-    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+    fn approvals(&self, fid: &Fid, _: &SessionId) -> Lookup<harmony_e2ee::approval::Statements> {
         self.1
             .get(&fid.to_string())
             .cloned()

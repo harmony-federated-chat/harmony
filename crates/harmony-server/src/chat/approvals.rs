@@ -265,7 +265,7 @@ async fn store(
         Duration::from_secs(60),
     )?;
     let existing = statements(state, &caller.fid).await?;
-    let before = ApprovalSet::evaluate(&caller.fid, &existing);
+    let before = ApprovalSet::evaluate(&caller.fid, &existing.clone().into(), &[]);
     if before.is_some() && !reset && new.iter().any(|s| s.kind == ApprovalKind::Root) {
         return Err(ChatError::new(
             ChatCode::AlreadyExists,
@@ -275,7 +275,7 @@ async fn store(
     let mut all = existing.clone();
     all.extend(new.iter().cloned());
     let invalid = || ChatError::new(ChatCode::SignatureInvalid, "no approval chain");
-    let after = ApprovalSet::evaluate(&caller.fid, &all).ok_or_else(invalid)?;
+    let after = ApprovalSet::evaluate(&caller.fid, &all.clone().into(), &[]).ok_or_else(invalid)?;
     // Every new statement must take effect: a valid signature by an approved key.
     for st in &new {
         let subject = st.subject().map_err(|_| invalid())?;
@@ -337,7 +337,7 @@ async fn store(
 /// Sets the `approved` flag of every device of a local actor from its statements, announces
 /// newly approved devices (`device.approved`) and reconciles the actor's groups.
 pub(crate) async fn recompute(state: &ChatState, fid: &str) -> ChatResult<()> {
-    let set = ApprovalSet::evaluate(fid, &statements(state, fid).await?);
+    let set = ApprovalSet::evaluate(fid, &statements(state, fid).await?.into(), &[]);
     apply(state, fid, set.as_ref(), true).await
 }
 
@@ -400,7 +400,7 @@ pub(crate) async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()
             .filter_map(|v| serde_json::from_value(v.clone()).ok())
             .collect()
     });
-    let set = ApprovalSet::evaluate(fid, &items);
+    let set = ApprovalSet::evaluate(fid, &items.into(), &[]);
     apply(state, fid, set.as_ref(), false).await
 }
 

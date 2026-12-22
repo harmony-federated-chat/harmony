@@ -803,12 +803,13 @@ impl CertResolver for Slow {
         &self,
         fid: &harmony_core::fid::Fid,
         session_id: &harmony_core::session_id::SessionId,
-    ) -> Lookup<Vec<ApprovalStatement>> {
+    ) -> Lookup<Statements> {
         self.inner.approvals(fid, session_id)
     }
 }
 
-/// H4: a certificate that is not there at that moment: nothing goes out until it is.
+/// J8: the certificate was seen when the device was accepted, so withholding it now changes
+/// nothing: whoever is not approved holds the group, by name, and nobody else does.
 #[test]
 fn a_member_that_cannot_be_checked_yet_is_not_forgotten() {
     let mut w = World::new();
@@ -821,12 +822,10 @@ fn a_member_that_cannot_be_checked_yet_is_not_forgotten() {
         slow: x.clone(),
     };
     w.engine(&c).process_commit(&e, &slow).unwrap();
+    say(&mut w, &c, &clean).unwrap();
     let sent = say(&mut w, &c, &other);
-    assert!(matches!(sent, Err(E2eeError::CertPending)), "{sent:?}");
+    assert!(is_refused(&sent), "{sent:?}");
     let r = w.engine(&c).settle_group(&other, &slow);
-    assert!(matches!(r, Err(E2eeError::CertPending)), "{r:?}");
-    let resolver = w.resolver.clone();
-    let r = w.engine(&c).settle_group(&other, &resolver);
     assert!(is_refused(&r), "{r:?}");
     assert_eq!(held(&mut w, &c, &other), Some(x));
 }
@@ -1332,4 +1331,248 @@ fn leaving_a_group_dm_is_quiet_for_a_moment() {
         clock.advance(10_000);
         assert_eq!(e.quiet_for(&gid), None);
     }
+}
+
+// ----- revoked devices (§4.2.7) -----
+
+const PINS: &str = "approval-pin/alice@a.example";
+
+/// Alice's a1 and a2 and bob's b1 in two groups of a community.
+fn two_groups(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
+    let a1 = w.add_device(ALICE, "a1");
+    let a2 = w.add_device(ALICE, "a2");
+    let b = w.add_device(BOB, "b1");
+    let make = |w: &mut World| {
+        let gid = w.create_group(&a1, GroupKind::Scope, Some(COMMUNITY), None);
+        w.reconcile(&gid, &a1, &[a2.clone(), b.clone()], &[], false);
+        w.pump();
+        gid
+    };
+    let (one, two) = (make(w), make(w));
+    (a1, a2, b, one, two)
+}
+
+/// Lets `d` look at alice's statements, as when a device of hers joins somewhere.
+fn see_alice(w: &mut World, d: &DeviceRef) {
+    let gid = w.create_group(d, GroupKind::Scope, Some(COMMUNITY), None);
+    let new = w.add_device(ALICE, &format!("a{}", w.clock.ms()));
+    w.reconcile(&gid, d, &[new], &[], false).unwrap();
+    w.pump();
+}
+
+fn restart(w: &mut World, d: &DeviceRef) {
+    let clock = w.clock.clone();
+    let store =
+        crate::storage::MemoryStore::import(&w.engine(d).storage().export().unwrap()).unwrap();
+    w.dev(d).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
+}
+
+fn drop_revocations(w: &World) {
+    let mut all = w.resolver.1.write().unwrap();
+    all.get_mut(ALICE).unwrap().revocations.clear();
+}
+
+/// A device that was revoked holds the groups it is still in; removing it frees them.
+#[test]
+fn a_revoked_device_holds_its_groups_until_it_is_removed() {
+    let mut w = World::new();
+    let (a1, a2, b, one, two) = two_groups(&mut w);
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r);
+    see_alice(&mut w, &b);
+    for gid in [&one, &two] {
+        assert!(is_refused(&say(&mut w, &b, gid)));
+        assert_eq!(held(&mut w, &b, gid), Some(a2.clone()));
+    }
+    // For a while that is nothing to tell anybody: the host is about to remove it.
+    let quiet = w.engine(&b).quiet_for(&one).unwrap();
+    assert!((10_000..=20_000).contains(&quiet));
+    w.clock.advance(20_000);
+    assert_eq!(w.engine(&b).quiet_for(&one), None);
+    w.reconcile(&one, &a1, &[], std::slice::from_ref(&a2), false);
+    w.pump();
+    say(&mut w, &b, &one).unwrap();
+    assert!(is_refused(&say(&mut w, &b, &two)));
+}
+
+/// What was accepted once counts, whatever the server shows later.
+#[test]
+fn a_revocation_that_is_not_served_any_more_still_counts() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r);
+    see_alice(&mut w, &b);
+    drop_revocations(&w);
+    // The thief approves a device of theirs.
+    let x = w.add_unapproved_device(ALICE, "ax");
+    approve(&mut w, &a2, &x);
+    w.engine(&a1).lax = true;
+    assert!(
+        w.reconcile(
+            &one,
+            &a1,
+            std::slice::from_ref(&x),
+            std::slice::from_ref(&a2),
+            false
+        )
+        .is_some()
+    );
+    let c = next_commit(&mut w, &b);
+    let r = process(&mut w, &b, &c);
+    assert!(is_refused(&r), "{r:?}");
+    assert_eq!(held(&mut w, &b, &one), Some(x));
+}
+
+/// The thief revokes alice's own device after she revoked theirs.
+#[test]
+fn a_revoked_device_cannot_revoke_who_revoked_it() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    let r = w.revocation(&a1, &[&a2]);
+    let back = w.revocation(&a2, &[&a1]);
+    w.resolver.publish_revocation(r);
+    see_alice(&mut w, &b);
+    w.reconcile(&one, &a1, &[], std::slice::from_ref(&a2), false);
+    w.pump();
+    w.resolver.publish_revocation(back);
+    let resolver = w.resolver.clone();
+    w.engine(&b).look_again_for_tests(ALICE).unwrap();
+    w.engine(&b).settle_group(&one, &resolver).unwrap();
+    say(&mut w, &b, &one).unwrap();
+}
+
+/// Who sees both at once cannot tell who is right: nothing is sent, and alice is named.
+#[test]
+fn devices_that_contradict_each_other_hold_their_groups() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    let (r, back) = (w.revocation(&a1, &[&a2]), w.revocation(&a2, &[&a1]));
+    w.resolver.publish_revocation(r);
+    w.resolver.publish_revocation(back);
+    let gid = w.create_group(&b, GroupKind::Scope, Some(COMMUNITY), None);
+    let new = w.add_unapproved_device(ALICE, "ax");
+    let resolver = w.resolver.clone();
+    let _ = w.reconcile(&gid, &b, &[new], &[], false);
+    w.engine(&b).settle_group(&one, &resolver).unwrap_err();
+    assert!(is_refused(&say(&mut w, &b, &one)));
+    assert_eq!(w.engine(&b).held_by(&one).unwrap().device.fid, ALICE);
+}
+
+/// J7: a newer root is a reason to look again too, and it ends the revocations under the old one.
+#[test]
+fn a_replaced_root_looks_again_and_clears_the_revocations() {
+    let mut w = World::new();
+    let (a1, a2, b, one, two) = two_groups(&mut w);
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r);
+    see_alice(&mut w, &b);
+    w.clock.advance(1000);
+    let root = w.engine(&a2).approval_root("reset").unwrap();
+    w.resolver.publish(root);
+    see_alice_with(&mut w, &b, &a2);
+    assert_eq!(w.engine(&b).take_approval_resets().unwrap(), [ALICE]);
+    for gid in [&one, &two] {
+        assert!(is_refused(&say(&mut w, &b, gid)));
+        let resolver = w.resolver.clone();
+        w.engine(&b).settle_group(gid, &resolver).unwrap_err();
+        assert_eq!(held(&mut w, &b, gid), Some(a1.clone()));
+        w.reconcile(gid, &b, &[], std::slice::from_ref(&a1), false);
+        w.pump();
+        say(&mut w, &b, gid).unwrap();
+    }
+}
+
+/// [`see_alice`] with a device she has.
+fn see_alice_with(w: &mut World, d: &DeviceRef, a: &DeviceRef) {
+    let gid = w.create_group(d, GroupKind::Scope, Some(COMMUNITY), None);
+    w.reconcile(&gid, d, std::slice::from_ref(a), &[], false)
+        .unwrap();
+    w.pump();
+}
+
+/// J8: a group from before the keys were noted, and a server that withholds the certificate.
+#[test]
+fn a_device_that_cannot_be_checked_is_named_after_a_while() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    w.engine(&b).forget_keys_for_tests().unwrap();
+    let slow = Slow {
+        inner: w.resolver.clone(),
+        slow: a2.clone(),
+    };
+    w.engine(&b).look_again_for_tests(ALICE).unwrap();
+    let r = w.engine(&b).settle_group(&one, &slow);
+    assert!(matches!(r, Err(E2eeError::CertPending)), "{r:?}");
+    assert!(w.engine(&b).held_by(&one).is_none());
+    w.clock.advance(60_000);
+    let r = w.engine(&b).settle_group(&one, &slow);
+    assert!(is_refused(&r), "{r:?}");
+    assert!(is_refused(&say(&mut w, &b, &one)));
+    let why = w.engine(&b).held_by(&one).unwrap();
+    assert_eq!(
+        (why.device, why.reason),
+        (a2.clone(), HoldReason::Unchecked)
+    );
+    // Removing the device ends it, and so does the certificate.
+    let resolver = w.resolver.clone();
+    w.engine(&b).settle_group(&one, &resolver).unwrap();
+    say(&mut w, &b, &one).unwrap();
+    // From now on the key is noted.
+    w.engine(&b).look_again_for_tests(ALICE).unwrap();
+    w.engine(&b).settle_group(&one, &slow).unwrap();
+    w.reconcile(&one, &a1, &[], &[a2], false);
+}
+
+/// The keys that sign DM request keys and the own devices go by the same pins.
+#[test]
+fn every_use_of_the_statements_goes_by_the_pins() {
+    let mut w = World::new();
+    let (a1, a2, b, _, _) = two_groups(&mut w);
+    let resolver = w.resolver.clone();
+    let key = w.engine(&a2).rotate_request_key(&resolver).unwrap();
+    w.engine(&b)
+        .verify_request_key(&key.statement, ALICE, &resolver)
+        .unwrap();
+    assert_eq!(w.status(&a1), ApprovalStatus::Approved);
+    assert_eq!(w.status(&a2), ApprovalStatus::Approved);
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r);
+    see_alice(&mut w, &b);
+    assert_eq!(w.status(&a1), ApprovalStatus::Approved);
+    assert_eq!(w.status(&a2), ApprovalStatus::Waiting);
+    drop_revocations(&w);
+    assert_eq!(w.status(&a2), ApprovalStatus::Waiting);
+    let r = w
+        .engine(&b)
+        .verify_request_key(&key.statement, ALICE, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    let raw = w.engine(&a1).storage().get(PINS).unwrap().unwrap();
+    let pin: Pin = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(pin.revocations.len(), 1);
+}
+
+/// A store from before the revocations: the pin has only the root.
+#[test]
+fn a_pin_from_before_revocations_still_counts() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    let raw = w.engine(&b).storage().get(PINS).unwrap().unwrap();
+    let mut pin: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    pin.as_object_mut()
+        .unwrap()
+        .retain(|k, _| k == "root" || k == "issued_at");
+    let old = serde_json::to_vec(&pin).unwrap();
+    w.engine(&b).storage().put(PINS, &old).unwrap();
+    restart(&mut w, &b);
+    say(&mut w, &b, &one).unwrap();
+    // Nobody is looked at again for that alone, and a revocation is taken as before.
+    see_alice(&mut w, &b);
+    assert_eq!(w.engine(&b).take_approval_resets().unwrap().len(), 0);
+    say(&mut w, &b, &one).unwrap();
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r);
+    w.clock.advance(1);
+    see_alice(&mut w, &b);
+    assert_eq!(held(&mut w, &b, &one), Some(a2));
 }

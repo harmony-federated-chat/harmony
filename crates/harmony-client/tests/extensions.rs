@@ -121,11 +121,7 @@ impl CertResolver for NoCerts {
         Lookup::NotFound
     }
 
-    fn approvals(
-        &self,
-        _: &Fid,
-        _: &SessionId,
-    ) -> Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+    fn approvals(&self, _: &Fid, _: &SessionId) -> Lookup<harmony_e2ee::approval::Statements> {
         Lookup::NotFound
     }
 }

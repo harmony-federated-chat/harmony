@@ -565,6 +565,12 @@ impl ApprovalSet {
         self.disputed.contains(fingerprint)
     }
 
+    /// Whether the actor's devices contradict each other about any key.
+    #[must_use]
+    pub fn has_disputes(&self) -> bool {
+        !self.disputed.is_empty()
+    }
+
     /// The revocations that are surely in force: what a device pins.
     #[must_use]
     pub fn in_force(&self) -> &[Revocation] {
@@ -687,7 +693,8 @@ fn usable<'a>(
 /// Notes for each statement which revocations make it void: those that revoke its signer and do
 /// not keep it. A revocation never makes itself void.
 fn mark_void(approvals: &mut [Approval<'_>], revocations: &mut [Revoking<'_>]) {
-    let rules: Vec<(BTreeSet<&[u8]>, BTreeSet<&[u8]>)> = (revocations.iter())
+    type Hashes<'a> = BTreeSet<&'a [u8]>;
+    let rules: Vec<(Hashes<'_>, Hashes<'_>)> = (revocations.iter())
         .map(|r| {
             (
                 r.st.revoked.iter().map(B64::as_slice).collect(),
@@ -1037,7 +1044,7 @@ mod tests {
         assert!(!set.has_session("s1") && !set.has_session("s2"));
         // Both keep `c`, so nobody contradicts it.
         assert!(set.is_device_approved("s3", &c.verifying_key()));
-        assert!(set.in_force().is_empty());
+        assert_eq!(set.in_force(), []);
         for (pin, left) in [(by_a, "s1"), (by_b, "s2")] {
             let set = eval_with(&st, &both, std::slice::from_ref(&pin));
             assert!(set.has_session(left));
@@ -1227,6 +1234,7 @@ mod tests {
 
     /// Small random families, always the same ones.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn random_families_follow_the_rules() {
         let keys: Vec<SigningKey> = (1..=5).map(key).collect();
         let outsider = key(8);
@@ -1266,9 +1274,9 @@ mod tests {
             let edges: Vec<(Fp, Fp, Fp)> = st[1..]
                 .iter()
                 .map(|s| {
-                    let signer = s.signer.as_slice().try_into().unwrap();
+                    let by = s.signer.as_slice().try_into().unwrap();
                     (
-                        signer,
+                        by,
                         Sha256::digest(s.subject_key.as_slice()).into(),
                         s.hash().unwrap(),
                     )

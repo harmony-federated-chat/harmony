@@ -20,7 +20,7 @@ use crate::rt::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use harmony_core::keys::VerifyingKey;
-use harmony_e2ee::approval::{ApprovalSet, ApprovalStatement};
+use harmony_e2ee::approval::{ApprovalStatement, Statements};
 use harmony_e2ee::pairing::{self, MAX_ROUNDS, SECRET_LEN};
 use harmony_e2ee::{ApprovalStatus, E2eeEngine, E2eeError};
 use reqwest::Method;
@@ -76,13 +76,11 @@ fn e2ee(err: E2eeError) -> ChatError {
 }
 
 /// The approval statements of `fid` at its provider.
-pub(crate) async fn statements(api: &Api, fid: &str) -> ChatResult<Vec<ApprovalStatement>> {
+pub(crate) async fn statements(api: &Api, fid: &str) -> ChatResult<Statements> {
     let answer = api.get(&api_path!("/approvals/{}", fid)).await?;
-    Ok(answer["items"].as_array().map_or_else(Vec::new, |a| {
-        a.iter()
-            .filter_map(|v| serde_json::from_value(v.clone()).ok())
-            .collect()
-    }))
+    Ok(answer["items"]
+        .as_array()
+        .map_or_else(Statements::default, |a| Statements::from_items(a)))
 }
 
 pub(crate) async fn publish(
@@ -136,13 +134,10 @@ pub(crate) async fn settle<S: ClientStorage>(
 pub(crate) async fn register_vault<S: ClientStorage>(
     api: &Api,
     engine: &E2eeEngine<S>,
-    current: &[ApprovalStatement],
+    current: &Statements,
 ) {
-    let Ok(Some(approver)) = engine.vault_approver() else {
-        return;
-    };
-    let fid = engine.device().fid;
-    if ApprovalSet::evaluate(&fid, current).is_some_and(|s| s.is_approver(&approver)) {
+    // Nothing to do either for a key that was revoked: it can never count again.
+    if !matches!(engine.vault_key_unregistered(current), Ok(true)) {
         return;
     }
     let result = match engine.approve_vault_key() {

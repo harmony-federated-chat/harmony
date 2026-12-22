@@ -28,7 +28,7 @@ use harmony_client::chat::{
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
-use harmony_e2ee::approval::ApprovalStatement;
+use harmony_e2ee::approval::Statements;
 use harmony_e2ee::{ApprovalStatus, CertResolver, Lookup, MemoryStore, SessionCerts};
 use harmony_server::repo::ServiceRepo;
 
@@ -66,7 +66,7 @@ impl Directory {
 }
 
 impl CertResolver for Directory {
-    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Statements> {
         self.1
             .get()
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))

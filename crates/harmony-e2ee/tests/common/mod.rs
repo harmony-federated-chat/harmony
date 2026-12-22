@@ -15,7 +15,7 @@ use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
-use harmony_e2ee::approval::ApprovalStatement;
+use harmony_e2ee::approval::{ApprovalSet, ApprovalStatement, Revocation, Statements};
 use harmony_e2ee::content::Envelope;
 use harmony_e2ee::host::HostValidator;
 use harmony_e2ee::wire::{
@@ -59,7 +59,7 @@ impl Clock for TestClock {
 }
 
 /// Approval statements by actor, as their providers serve them (§4.2.7).
-pub type Approvals = Arc<RwLock<HashMap<String, Vec<ApprovalStatement>>>>;
+pub type Approvals = Arc<RwLock<HashMap<String, Statements>>>;
 
 /// Certificate directory shared by everyone, and the approval statements of every actor.
 #[derive(Default, Clone)]
@@ -69,7 +69,7 @@ pub struct TestResolver(
 );
 
 impl CertResolver for TestResolver {
-    fn approvals(&self, fid: &Fid, _session_id: &SessionId) -> Lookup<Vec<ApprovalStatement>> {
+    fn approvals(&self, fid: &Fid, _session_id: &SessionId) -> Lookup<Statements> {
         match self.1.read().unwrap().get(&fid.to_string()) {
             Some(s) => Lookup::Found(s.clone()),
             None => Lookup::NotFound,
@@ -97,10 +97,22 @@ impl TestResolver {
             .unwrap()
             .entry(st.fid.clone())
             .or_default()
+            .approvals
             .push(st);
     }
 
-    pub fn statements(&self, fid: &str) -> Vec<ApprovalStatement> {
+    /// Publishes a revocation on the actor's provider.
+    pub fn publish_revocation(&self, st: Revocation) {
+        self.1
+            .write()
+            .unwrap()
+            .entry(st.fid.clone())
+            .or_default()
+            .revocations
+            .push(st);
+    }
+
+    pub fn statements(&self, fid: &str) -> Statements {
         self.1.read().unwrap().get(fid).cloned().unwrap_or_default()
     }
     pub fn revoke(&self, d: &DeviceRef, at_ms: u64) {
@@ -399,6 +411,23 @@ impl World {
         self.resolver.publish(st);
         self.approved_devices.push(d.clone());
         d
+    }
+
+    /// A revocation of the devices `of` signed by `by`; it keeps all they signed so far.
+    pub fn revocation(&mut self, by: &DeviceRef, of: &[&DeviceRef]) -> Revocation {
+        let key = |w: &Self, d: &DeviceRef| w.identities[d].0.verifying_key().fingerprint();
+        let set = ApprovalSet::evaluate(&by.fid, &self.resolver.statements(&by.fid), &[]).unwrap();
+        let revoked: Vec<_> = of.iter().map(|d| key(self, d)).collect();
+        Revocation::sign(
+            &self.identities[by].0,
+            &by.fid,
+            &set.root,
+            &revoked,
+            &set.statements_by(&revoked),
+            "signed_out",
+            self.clock.ms(),
+        )
+        .unwrap()
     }
 
     /// Restarts the device with the store a version from before approvals left.

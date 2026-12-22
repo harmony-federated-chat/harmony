@@ -23,9 +23,15 @@ fn a_published_statement_verifies_and_a_request_opens() {
     let update = w.engine(&b1).rotate_request_key(&resolver).unwrap();
     let resolver = w.resolver.clone();
     let now = w.clock.ms();
-    update.statement.verify(BOB, &resolver, now).unwrap();
+    w.engine(&a1)
+        .verify_request_key(&update.statement, BOB, &resolver)
+        .unwrap();
     // The statement of another actor is not accepted for bob.
-    assert!(update.statement.verify(ALICE, &resolver, now).is_err());
+    assert!(
+        w.engine(&a1)
+            .verify_request_key(&update.statement, ALICE, &resolver)
+            .is_err()
+    );
 
     let payload = w
         .engine(&a1)
@@ -80,8 +86,11 @@ fn a_statement_signed_by_an_unapproved_session_does_not_verify() {
     let resolver = w.resolver.clone();
     let update = w.engine(&x).rotate_request_key(&resolver).unwrap();
     let resolver = w.resolver.clone();
-    let now = w.clock.ms();
-    assert!(update.statement.verify(BOB, &resolver, now).is_err());
+    assert!(
+        w.engine(&x)
+            .verify_request_key(&update.statement, BOB, &resolver)
+            .is_err()
+    );
 }
 
 #[test]

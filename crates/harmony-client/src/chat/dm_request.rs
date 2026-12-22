@@ -252,7 +252,12 @@ impl<S: ClientStorage> Registry<S> {
             .ok()?;
         let statement: RequestKeyStatement = serde_json::from_value(v["statement"].clone()).ok()?;
         for _ in 0..CERT_TRIES {
-            match statement.verify(peer, &*self.resolver, super::now_ms()) {
+            let checked =
+                self.engine
+                    .lock()
+                    .await
+                    .verify_request_key(&statement, peer, &*self.resolver);
+            match checked {
                 Ok(()) => return Some(statement),
                 Err(E2eeError::CertPending) => {
                     crate::rt::sleep(Duration::from_millis(200)).await;
