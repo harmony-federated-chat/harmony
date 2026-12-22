@@ -205,11 +205,12 @@ impl Fetches {
         };
         let own = own.acquire_owned().await.ok()?;
         let open = self.open.clone().acquire_owned();
+        // Open places first: the kept ones are for when strangers have filled those.
         let place = if known {
             tokio::select! {
                 biased;
-                place = self.kept.clone().acquire_owned() => place,
                 place = open => place,
+                place = self.kept.clone().acquire_owned() => place,
             }
         } else {
             open.await
@@ -465,5 +466,25 @@ mod tests {
         for _ in 0..4 {
             held.push(fetches.start("home.test").await);
         }
+    }
+
+    #[tokio::test]
+    async fn known_servers_use_the_open_places_before_the_kept_ones() {
+        // 4 open places and 2 kept ones.
+        let fetches = Fetches::new(6, 2, 4);
+        let take = async |server: &str| {
+            tokio::time::timeout(Duration::from_millis(20), fetches.start(server))
+                .await
+                .ok()
+                .flatten()
+        };
+        for server in ["a.test", "b.test", "c.test"] {
+            fetches.keep_places_for(server);
+        }
+        let mut held = vec![take("a.test").await, take("b.test").await];
+        for n in 0..4 {
+            held.push(take(&format!("stranger{n}.test")).await);
+        }
+        assert!(take("c.test").await.is_some());
     }
 }

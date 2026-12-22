@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: fetches to servers this one knows take open places first, so the places kept for them are still there when strangers fill the rest.
 - Server: `compose.yaml` and `.env.example` pass `HARMONY_TRUSTED_PROXY_HOPS` on (a value in `.env` had no effect); proxies connecting from 100.64.0.0/10 or a link-local IPv6 address count as private.
 - Server: two administrators disabling or deleting each other at the same moment can no longer leave the server without one; a disabled administrator is refused on the admin routes.
 - Server: a flood from many IPv6 networks can no longer easily stop all new sign-ins: the /64 networks of one /48 share a limit of 10 times that of one, and 500,000 sign-ins (not 10,000) may be open, the oldest above that removed once a minute.
