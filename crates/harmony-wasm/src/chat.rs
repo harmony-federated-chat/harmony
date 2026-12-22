@@ -407,6 +407,8 @@ export type ChatEvent =
   | { type: "keysUpdated" }
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
+  /** A device its user did not approve is in an encrypted group: nothing is sent there. */
+  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
   | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; fid: string; count: number }

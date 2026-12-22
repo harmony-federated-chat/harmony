@@ -1564,7 +1564,10 @@ impl<S: ClientStorage> ChatClient<S> {
     ) -> ChatResult<Value> {
         let host = self.on(channel_id);
         let mut client_ref: Option<B64> = None;
-        for _ in 0..12 {
+        let mut held = 0;
+        let mut tries = 0;
+        while tries < 12 {
+            tries += 1;
             let gid = host.channel_group(channel_id).await?;
             let built = {
                 let mut engine = host.engine.lock().await;
@@ -1576,6 +1579,14 @@ impl<S: ClientStorage> ChatClient<S> {
                 Ok(e) => e,
                 Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
                     // Not in the group yet: the welcome is on its way.
+                    crate::rt::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                // A device without approval is in the group. Usually it is on its way out (its
+                // user started fresh), so this waits a few seconds before it gives up.
+                Err(E2eeError::NotApproved(_)) if held < 25 => {
+                    held += 1;
+                    tries -= 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
                     continue;
                 }

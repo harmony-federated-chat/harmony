@@ -184,6 +184,11 @@ fn is_cert_pending(err: &ChatError) -> bool {
     matches!(err, ChatError::Crypto(m) if *m == E2eeError::CertPending.to_string())
 }
 
+/// A device without approval is in the group or is being added to it (§4.2.7).
+fn is_not_approved(err: &ChatError) -> bool {
+    matches!(err, ChatError::Crypto(m) if m.starts_with("device not approved"))
+}
+
 fn b64_of(value: &Value) -> ChatResult<B64> {
     value
         .as_str()
@@ -1066,6 +1071,8 @@ impl<S: ClientStorage> Inner<S> {
             let mut pause = SETTLE_PAUSE;
             let mut failures: u32 = 0;
             let mut late = false;
+            let mut refusals: u32 = 0;
+            let mut asked_again: u32 = 0;
             loop {
                 let mut arrived = std::pin::pin!(this.cert_arrived.notified());
                 arrived.as_mut().enable();
@@ -1090,12 +1097,28 @@ impl<S: ClientStorage> Inner<S> {
                             settling.insert(key.clone(), false);
                         }
                         late = true;
+                        refusals = 0;
                         pause = SETTLE_PAUSE;
                     }
                     Err(err) => {
                         late = true;
                         tracing::warn!(%err, group = %gid, "the group is not up to date yet");
-                        if !is_cert_pending(&err) {
+                        if is_not_approved(&err) {
+                            // Until the device is approved or gone. The first tries say
+                            // nothing: approvals and removals take a moment to get through.
+                            refusals += 1;
+                            if refusals == 3 {
+                                this.tell_refused(&gid).await;
+                            }
+                            pause = Duration::from_secs(1 << refusals.min(6));
+                        } else if is_cert_pending(&err) {
+                            // The resolver asks again for approvals that did not name the
+                            // device, and its answer is fresh for a few seconds only.
+                            if asked_again != refusals {
+                                asked_again = refusals;
+                                pause = SETTLE_PAUSE;
+                            }
+                        } else {
                             failures += 1;
                             // What keeps failing for no passing reason is left to the next
                             // `ready`.
@@ -1137,7 +1160,48 @@ impl<S: ClientStorage> Inner<S> {
             tracing::warn!(group = %gid, "this device has to join a group again");
             self.join_group(gid, CommitKind::Resync).await?;
         }
-        self.catch_up_pass(gid).await
+        match self.catch_up_pass(gid).await {
+            // The refused device may be gone by now: the engine joins only then (or to take it
+            // out, `on_reconcile`), and keeps the group as it is otherwise.
+            Err(err) if is_not_approved(&err) && self.commit_refused(gid).await => {
+                self.join_group(gid, CommitKind::Resync).await?;
+                self.catch_up_pass(gid).await
+            }
+            other => other,
+        }
+    }
+
+    async fn commit_refused(&self, gid: &B64) -> bool {
+        self.engine.lock().await.commit_refused(gid)
+    }
+
+    /// Tells the application which device keeps this one from sending in the group.
+    async fn tell_refused(&self, gid: &B64) {
+        if let Some(device) = self.engine.lock().await.held_by(gid) {
+            self.emit(Event::DeviceRefused {
+                host: self.host.clone(),
+                group_id: gid.to_b64u(),
+                fid: device.fid,
+                session_id: device.session_id,
+            });
+        }
+    }
+
+    /// Looks whether the group is free of devices without approval, and sends what waited for
+    /// that. Fails while it is not.
+    async fn settle_held(&self, gid: &B64) -> ChatResult<()> {
+        let messages = {
+            let mut engine = self.engine.lock().await;
+            let r = engine.settle_group(gid, &*self.resolver);
+            Self::save(&engine);
+            r?
+        };
+        for m in &messages {
+            if let Err(err) = self.post_app(m).await {
+                tracing::warn!(%err, "sending to the personal group failed");
+            }
+        }
+        Ok(())
     }
 
     /// Tries at once what waits in the background, and starts it for the groups that have to be
@@ -1322,9 +1386,20 @@ impl<S: ClientStorage> Inner<S> {
         // A commit from before whose answer never came (a restart) may have been taken.
         if engine.group_epoch(&gid) != Some(epoch) || engine.has_pending_commit(&gid) {
             drop(engine);
-            self.catch_up(&gid).await?;
+            match self.catch_up(&gid).await {
+                Err(err) if is_not_approved(&err) => {}
+                other => other?,
+            }
             engine = self.engine.lock().await;
             if engine.group_epoch(&gid) != Some(epoch) {
+                // The host wants the refused device out, and every member may have refused it:
+                // join to be able to commit that. Nothing is sent until it is done.
+                if engine.join_to_remove(&gid, &remove)? {
+                    Self::save(&engine);
+                    drop(engine);
+                    self.settle_soon(gid, None);
+                    self.cert_arrived.notify_waiters();
+                }
                 return Ok(()); // the lease is outdated; the host issues a new one
             }
         }
@@ -1394,7 +1469,7 @@ impl<S: ClientStorage> Inner<S> {
             .await;
         match posted {
             Ok(()) => {
-                let outcome = engine.commit_accepted(gid)?;
+                let outcome = engine.commit_accepted(gid, &*self.resolver)?;
                 Self::save(&engine);
                 drop(engine);
                 self.after_commit(gid, outcome).await;
@@ -1506,6 +1581,8 @@ impl<S: ClientStorage> Inner<S> {
                     });
                 } else {
                     self.keys_updated().await;
+                    // A task that waits for the group to be free of a refused device.
+                    self.cert_arrived.notify_waiters();
                 }
                 false
             }
@@ -1534,6 +1611,7 @@ impl<S: ClientStorage> Inner<S> {
         // The task at work on the group fetches this commit too.
         if self.is_settling(&ev.group_id) {
             self.settle_soon(ev.group_id.clone(), None);
+            self.cert_arrived.notify_waiters();
             return Ok(());
         }
         let _one = self.group_guard(&ev.group_id).await;
@@ -1548,10 +1626,11 @@ impl<S: ClientStorage> Inner<S> {
                 if self.after_commit(&ev.group_id, outcome).await {
                     self.catch_up_pass(&ev.group_id).await
                 } else {
-                    Ok(())
+                    self.settle_held(&ev.group_id).await
                 }
             }
-            Err(E2eeError::CertPending) => Err(E2eeError::CertPending.into()),
+            // Never joined again for this: that would let the device in (§4.2.7).
+            Err(err @ (E2eeError::CertPending | E2eeError::NotApproved(_))) => Err(err.into()),
             Err(err) => {
                 // Lost or corrupted state: rejoin with a fresh key (§4.4.7).
                 tracing::warn!(%err, "invalid commit; resyncing the group");
@@ -1564,8 +1643,9 @@ impl<S: ClientStorage> Inner<S> {
             }
         };
         match result {
-            // The group is kept; the commit is taken again once the certificate is there.
-            Err(err) if is_cert_pending(&err) => {
+            // The group is kept; the commit is taken again once the certificate or the approval
+            // is there.
+            Err(err) if is_cert_pending(&err) || is_not_approved(&err) => {
                 self.settle_soon(ev.group_id.clone(), None);
                 Ok(())
             }
@@ -1589,6 +1669,10 @@ impl<S: ClientStorage> Inner<S> {
                     attempt += 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
                 }
+                Err(err) if is_not_approved(&err) => {
+                    self.settle_soon(gid.clone(), None);
+                    return Err(err);
+                }
                 // The state is lost (§4.4.7). The task at work on the group may have joined it
                 // again by now.
                 Err(ChatError::Crypto(err)) if rejoined < 3 => {
@@ -1599,7 +1683,7 @@ impl<S: ClientStorage> Inner<S> {
                     }
                     tracing::warn!(%err, group = %gid, "the group's state is lost; joining again");
                     match self.join_group(gid, CommitKind::Resync).await {
-                        Err(err) if is_cert_pending(&err) => {
+                        Err(err) if is_cert_pending(&err) || is_not_approved(&err) => {
                             // Goes on in the background.
                             self.settle_soon(gid.clone(), None);
                             return Ok(());
@@ -1626,14 +1710,22 @@ impl<S: ClientStorage> Inner<S> {
         }
         let _one = self.group_guard(gid).await;
         let result = self.catch_up_pass(gid).await;
-        if result.as_ref().is_err_and(is_cert_pending) {
+        if result
+            .as_ref()
+            .is_err_and(|e| is_cert_pending(e) || is_not_approved(e))
+        {
             self.settle_soon(gid.clone(), None);
         }
         result
     }
 
-    /// One pass over the missed commits, under the group's guard.
+    /// One pass over the missed commits, under the group's guard, and a look at who is in it.
     async fn catch_up_pass(&self, gid: &B64) -> ChatResult<()> {
+        self.missed_commits(gid).await?;
+        self.settle_held(gid).await
+    }
+
+    async fn missed_commits(&self, gid: &B64) -> ChatResult<()> {
         loop {
             let Some(have) = self.engine.lock().await.group_epoch(gid) else {
                 return Ok(());
@@ -1668,7 +1760,12 @@ impl<S: ClientStorage> Inner<S> {
                     let r = engine.process_commit(&ev, &*self.resolver);
                     Self::save(&engine);
                     match r {
-                        Err(err) if !matches!(err, E2eeError::CertPending) => {
+                        Err(err)
+                            if !matches!(
+                                err,
+                                E2eeError::CertPending | E2eeError::NotApproved(_)
+                            ) =>
+                        {
                             // Lost or corrupted state (§4.4.7), for example an own commit that
                             // was not saved: the group is joined again.
                             engine.set_rejoin(&self.host, gid)?;
@@ -1704,7 +1801,10 @@ impl<S: ClientStorage> Inner<S> {
             let _one = self.group_guard(gid).await;
             self.join_group(gid, kind).await
         };
-        if result.as_ref().is_err_and(is_cert_pending) {
+        if result
+            .as_ref()
+            .is_err_and(|e| is_cert_pending(e) || is_not_approved(e))
+        {
             self.settle_soon(gid.clone(), None);
         }
         result
@@ -1719,7 +1819,10 @@ impl<S: ClientStorage> Inner<S> {
                 Err(err) => {
                     // The host does not want this device in the group (any more); if that
                     // changes, it says so with `mls.join_needed` or `ready`.
-                    if is_shut_out(&err) {
+                    // Nor is a group joined that is not what the host may name (§4.3.7).
+                    let not_ours = matches!(&err, ChatError::Crypto(m)
+                        if *m == E2eeError::GroupMismatch.to_string());
+                    if is_shut_out(&err) || not_ours {
                         let mut engine = self.engine.lock().await;
                         engine.clear_rejoin(gid)?;
                         Self::save(&engine);

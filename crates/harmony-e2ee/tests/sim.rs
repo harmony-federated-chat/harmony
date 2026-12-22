@@ -905,7 +905,7 @@ fn commit_conflict_is_resolved() {
         CommitOutcome::Applied { epoch: 3, .. }
     ));
     assert_eq!(
-        w.engine(&a).commit_accepted(&gid).unwrap(),
+        w.engine(&a).commit_accepted(&gid, &resolver).unwrap(),
         CommitOutcome::Duplicate
     );
 }

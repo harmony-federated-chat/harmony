@@ -204,10 +204,18 @@ pub enum HostError {
     Invalid(String),
 }
 
+/// The host a group is on: personal groups are on their owner's home server.
+pub fn host_of(kind: GroupKind, fid: Option<&str>) -> String {
+    match (kind, fid) {
+        (GroupKind::Personal, Some(fid)) => fid.parse::<Fid>().unwrap().host(),
+        _ => HOST.to_owned(),
+    }
+}
+
 /// The group extension the host expects for `g`.
 pub fn expected_ext(g: &Group) -> harmony_e2ee::group_ext::GroupExt {
     harmony_e2ee::group_ext::GroupExt::new(
-        HOST,
+        &host_of(g.kind, g.fid.as_deref()),
         g.kind,
         g.community_id.clone(),
         g.scope_id.clone(),
@@ -386,10 +394,21 @@ impl World {
         d
     }
 
+    /// Restarts the device with the store a version from before approvals left.
+    pub fn before_approvals(&mut self, d: &DeviceRef) {
+        use harmony_e2ee::Storage as _;
+        let clock = self.clock.clone();
+        let store = MemoryStore::import(&self.engine(d).storage().export().unwrap()).unwrap();
+        for (key, _) in store.scan("approval-").unwrap() {
+            store.delete(&key).unwrap();
+        }
+        self.dev(d).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
+    }
+
     /// The device's approval status, from its actor's published statements.
     pub fn status(&mut self, d: &DeviceRef) -> harmony_e2ee::ApprovalStatus {
         let statements = self.resolver.statements(&d.fid);
-        self.engine(d).own_approval(&statements)
+        self.engine(d).own_approval(&statements).unwrap()
     }
 
     /// A new device that no other device of the actor approved yet.
@@ -455,7 +474,8 @@ impl World {
             channel_id: channel.map(str::to_owned),
             expires_at: self.clock.ms() + 30_000,
         };
-        let req = self.engine(creator).create_group(HOST, &lease).unwrap();
+        let host = host_of(kind, Some(&creator.fid));
+        let req = self.engine(creator).create_group(&host, &lease).unwrap();
         let group = Group {
             group_id: req.group_id.clone(),
             kind,
@@ -558,7 +578,11 @@ impl World {
         let gid = req.group_id.clone();
         match self.host.post_commit(req, committer) {
             Ok(epoch) => {
-                let outcome = self.engine(committer).commit_accepted(&gid).unwrap();
+                let resolver = self.resolver.clone();
+                let outcome = self
+                    .engine(committer)
+                    .commit_accepted(&gid, &resolver)
+                    .unwrap();
                 let ev = self.host.group(&gid).commits.last().unwrap().clone();
                 let old: Vec<DeviceRef> = self.host.group(&gid).roster.clone();
                 for d in &old {
@@ -619,7 +643,13 @@ impl World {
         let resolver = self.resolver.clone();
         let req = self
             .engine(d)
-            .external_join(HOST, &group, &info, kind, &resolver)
+            .external_join(
+                &host_of(group.kind, group.fid.as_deref()),
+                &group,
+                &info,
+                kind,
+                &resolver,
+            )
             .unwrap();
         let epoch = self
             .host
@@ -721,7 +751,12 @@ impl World {
                     let group = self.host.group(&w.group_id).group.clone();
                     let j = self
                         .engine(&d)
-                        .process_welcome(HOST, &w, &group, &resolver)
+                        .process_welcome(
+                            &host_of(group.kind, group.fid.as_deref()),
+                            &w,
+                            &group,
+                            &resolver,
+                        )
                         .unwrap();
                     self.dev(&d).log.push(format!("welcome {j:?}"));
                     // Commits after the welcome may have been queued already.

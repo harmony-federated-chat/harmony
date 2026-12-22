@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
+- Encryption: a personal group (the one that carries a user's keys to their other devices) is accepted only on the user's own home server, for the user, with only their own devices in it. Another server could offer a false one and get all history keys and the backup key. The keys are sent only while every member is an approved device of the user, and wait until then.
+- Encryption: approvals are checked for every member when a device enters a group by a Welcome or on its own, not only for devices added later. A commit that adds a device without approval no longer makes the client join again with that device inside: it stays where it was, sends nothing in the group, reports `Event::DeviceRefused` (wasm: `deviceRefused`), and goes on by itself once the device is approved or removed.
+- Encryption: the migration of accounts from before device approval runs once, takes only devices that were there before the update, and never runs again after a root was seen; an answer without approvals counts as a rollback.
+- Server: a device from before device approval leaves the encryption groups once its user has an approved device, and waits for approval like a new one.
 - Server: fetches to servers this one knows take open places first, so the places kept for them are still there when strangers fill the rest.
 - Server: `compose.yaml` and `.env.example` pass `HARMONY_TRUSTED_PROXY_HOPS` on (a value in `.env` had no effect); proxies connecting from 100.64.0.0/10 or a link-local IPv6 address count as private.
 - Server: two administrators disabling or deleting each other at the same moment can no longer leave the server without one; a disabled administrator is refused on the admin routes.

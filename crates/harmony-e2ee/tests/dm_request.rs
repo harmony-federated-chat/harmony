@@ -19,7 +19,8 @@ fn a_published_statement_verifies_and_a_request_opens() {
     let mut w = World::new();
     let a1 = w.add_device(ALICE, "a1");
     let b1 = w.add_device(BOB, "b1");
-    let update = w.engine(&b1).rotate_request_key().unwrap();
+    let resolver = w.resolver.clone();
+    let update = w.engine(&b1).rotate_request_key(&resolver).unwrap();
     let resolver = w.resolver.clone();
     let now = w.clock.ms();
     update.statement.verify(BOB, &resolver, now).unwrap();
@@ -62,7 +63,8 @@ fn a_published_statement_verifies_and_a_request_opens() {
     );
     // Eve cannot open it.
     let eve = w.add_device("eve@e.example", "e1");
-    w.engine(&eve).rotate_request_key().unwrap();
+    let resolver = w.resolver.clone();
+    w.engine(&eve).rotate_request_key(&resolver).unwrap();
     assert!(
         w.engine(&eve)
             .open_request(&sealed, BOB, ALICE, CHANNEL)
@@ -75,7 +77,8 @@ fn a_statement_signed_by_an_unapproved_session_does_not_verify() {
     let mut w = World::new();
     let _b1 = w.add_device(BOB, "b1");
     let x = w.add_unapproved_device(BOB, "bx");
-    let update = w.engine(&x).rotate_request_key().unwrap();
+    let resolver = w.resolver.clone();
+    let update = w.engine(&x).rotate_request_key(&resolver).unwrap();
     let resolver = w.resolver.clone();
     let now = w.clock.ms();
     assert!(update.statement.verify(BOB, &resolver, now).is_err());
@@ -87,7 +90,8 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     let b1 = w.add_device(BOB, "b1");
     let personal = w.create_group(&b1, GroupKind::Personal, None, None);
     w.engine(&b1).vault_create().unwrap();
-    let first = w.engine(&b1).rotate_request_key().unwrap();
+    let resolver = w.resolver.clone();
+    let first = w.engine(&b1).rotate_request_key(&resolver).unwrap();
     // A new device joins the personal group and gets the key with device_sync.
     let b2 = w.add_device(BOB, "b2");
     w.external_join(&b2, &personal, CommitKind::ExternalJoin);
@@ -112,7 +116,8 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     // Rotation (a device was removed): the remaining device gets the new key and keeps the old
     // private key for requests already in the inbox.
     w.clock.advance(5);
-    let second = w.engine(&b2).rotate_request_key().unwrap();
+    let resolver = w.resolver.clone();
+    let second = w.engine(&b2).rotate_request_key(&resolver).unwrap();
     assert_ne!(second.pair.key_id, first.pair.key_id);
     assert_eq!(second.messages.len(), 1);
     for m in &second.messages {
@@ -132,7 +137,8 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     // Only the last few keys are kept.
     for _ in 0..6 {
         w.clock.advance(5);
-        w.engine(&b2).rotate_request_key().unwrap();
+        let resolver = w.resolver.clone();
+        w.engine(&b2).rotate_request_key(&resolver).unwrap();
     }
     assert!(
         w.engine(&b2)

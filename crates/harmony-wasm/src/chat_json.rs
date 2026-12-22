@@ -181,6 +181,15 @@ pub fn chat_event_json(event: &Event) -> Value {
         }),
         Event::KeysUpdated => json!({"type": "keysUpdated"}),
         Event::ApprovalNeeded => json!({"type": "approvalNeeded"}),
+        Event::DeviceRefused {
+            host,
+            group_id,
+            fid,
+            session_id,
+        } => json!({
+            "type": "deviceRefused", "host": host, "group_id": group_id, "fid": fid,
+            "session_id": session_id,
+        }),
         Event::DeviceApproved { session_id } => {
             json!({"type": "deviceApproved", "session_id": session_id})
         }

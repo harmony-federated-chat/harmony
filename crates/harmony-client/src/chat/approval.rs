@@ -107,7 +107,7 @@ pub(crate) async fn settle<S: ClientStorage>(
 ) -> ChatResult<ApprovalStatus> {
     let fid = engine.device().fid;
     let mut current = statements(api, &fid).await?;
-    if engine.own_approval(&current) == ApprovalStatus::NoRoot {
+    if engine.own_approval(&current).map_err(e2ee)? == ApprovalStatus::NoRoot {
         let mut attempt = 0;
         let migration = loop {
             match engine.migration_statements(resolver) {
@@ -124,7 +124,7 @@ pub(crate) async fn settle<S: ClientStorage>(
         }
         current = statements(api, &fid).await?;
     }
-    let status = engine.own_approval(&current);
+    let status = engine.own_approval(&current).map_err(e2ee)?;
     if status == ApprovalStatus::Approved {
         register_vault(api, engine, &current).await;
     }
@@ -361,7 +361,12 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the provider cannot be reached.
     pub async fn approval_status(&self) -> ChatResult<ApprovalStatus> {
         let current = statements(self.api(), &self.inner.me.fid).await?;
-        let status = self.engine().lock().await.own_approval(&current);
+        let status = self
+            .engine()
+            .lock()
+            .await
+            .own_approval(&current)
+            .map_err(e2ee)?;
         self.inner.set_waiting(status != ApprovalStatus::Approved);
         Ok(status)
     }

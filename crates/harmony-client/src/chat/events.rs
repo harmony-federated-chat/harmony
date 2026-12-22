@@ -230,6 +230,19 @@ pub enum Event {
     /// New keys arrived (a welcome, a history share or a device sync): messages shown as
     /// pending may be readable now, so list them again.
     KeysUpdated,
+    /// A device that its user did not approve is in an encrypted group, or a commit wants to add
+    /// it (spec §4.2.7). Nothing is sent in that group until the device is approved or gone,
+    /// which the client notices by itself. A sign of a server that lets a device in on its own.
+    DeviceRefused {
+        /// The host of the group.
+        host: String,
+        /// The group.
+        group_id: String,
+        /// The device's user.
+        fid: String,
+        /// The device.
+        session_id: String,
+    },
     /// This device was removed from an encrypted group (kicked, banned, left).
     GroupLeft {
         /// The group (b64u).

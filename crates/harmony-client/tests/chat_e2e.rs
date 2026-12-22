@@ -1325,6 +1325,63 @@ async fn a_session_nobody_approved_gets_no_keys_until_a_device_approves_it() {
     minted.expect_text(&general, "after").await;
 }
 
+/// The host lets in a session that alice never approved and distributes its join. Members refuse
+/// it, do not join the group again with it inside, send nothing it could read and say so. They
+/// go on by themselves once the host removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_the_host_slips_in_reads_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+
+    let minted = w.unapproved_device(&alice_fid).await;
+    sqlx::query("UPDATE chat_devices SET approved = TRUE WHERE fid = $1 AND session_id = $2")
+        .bind(&alice_fid)
+        .bind(&minted.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let group: String = sqlx::query_scalar("SELECT group_id FROM chat_channels WHERE id = $1")
+        .bind(&general)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    minted.c().rejoin_group_for_tests(&group).await.unwrap();
+    let session = minted.session.clone();
+    for dev in [&mut alice, &mut bob] {
+        dev.expect(|e| {
+            matches!(e, Event::DeviceRefused { fid, session_id, .. }
+                if *fid == alice_fid && *session_id == session)
+            .then_some(())
+        })
+        .await;
+    }
+    let sent = bob.c().send_text(&general, "secret").await;
+    assert!(
+        matches!(&sent, Err(ChatError::Crypto(m)) if m.contains("not approved")),
+        "{sent:?}"
+    );
+    assert!(reads_nothing(&minted, &general).await, "no message keys");
+
+    // The host evaluates alice's statements again and takes the session out.
+    alice.c().vault_create_recovery_code().await.unwrap();
+    let mut tries = 0;
+    while let Err(err) = bob.c().send_text(&general, "after").await {
+        tries += 1;
+        assert!(tries < 20, "bob cannot send again: {err}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    alice.expect_text(&general, "after").await;
+    assert!(reads_nothing(&minted, &general).await, "no message keys");
+}
+
 /// Both devices show the comparison code for `new` (§4.2.7); the test is the user who checks
 /// that they match.
 async fn compare_codes(approver: &ChatClient<FileStore>, new: &mut Dev) -> String {

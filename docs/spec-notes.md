@@ -838,6 +838,21 @@ vault key and history. Harmony adds approval statements on top of core rather th
 - **Bots.** Bot sessions follow the same rules: a bot's first session is its root, a second
   session needs approval by the first (or the bot's vault).
 
+- **Refused and held.** Two states, because one rule for both would lock people out. A *commit*
+  that adds an unapproved device is refused and the group stays before it. A *tree* that already
+  holds one is joined, and nothing is sent in it: somebody who started fresh is often alone with
+  their old devices in the personal group or a DM, and must be a member to remove them. Joining
+  gives the unapproved device nothing. If all members refused a commit, the host's lease to
+  remove the device is what lets one of them join, held, to do it.
+- **Members from before approvals.** The exemption is a list, written once: the leaves in the
+  local groups at the first start of a version with these checks, and the leaves of an actor
+  without a root whom the device has never met (trust on first use, no weaker than for a first
+  root, which a server can forge as well). A new root of the actor empties it. It never applies
+  to a device sync. A device added wrongly before the update stays on the list.
+- **What is left of the migration.** A device that was approved before the update by a server
+  that then answers "no approvals", and had never seen another device of its own, migrates once
+  more; it approves only the leaves it already had.
+
 ## §12 Migrations
 
 The pinned spec fixes the behaviour but names no routes (the API documentation does, and is not

@@ -107,7 +107,9 @@ impl<S: ClientStorage> Inner<S> {
         }
         let (statement, saved) = {
             let mut engine = self.engine.lock().await;
-            let update = engine.rotate_request_key().map_err(ChatError::crypto)?;
+            let update = engine
+                .rotate_request_key(&*self.resolver)
+                .map_err(ChatError::crypto)?;
             (update.statement, Self::save_for_good(&engine))
         };
         saved.await?;
@@ -153,23 +155,32 @@ impl<S: ClientStorage> Inner<S> {
         for _ in 0..CERT_TRIES {
             let messages = {
                 let mut engine = self.engine.lock().await;
-                let messages = engine.request_key_share().map_err(ChatError::crypto)?;
+                let messages = engine
+                    .request_key_share(&*self.resolver)
+                    .map_err(ChatError::crypto)?;
                 Self::save(&engine);
                 messages
             };
-            let Some(m) = messages.first() else {
+            // None: nobody to send it to, or the group is not free of devices without approval
+            // yet and gets it then.
+            let mut stale = None;
+            for m in &messages {
+                match self.post_app(m).await {
+                    Err(ChatError::Api {
+                        code: ChatErrorCode::StaleEpoch,
+                        ..
+                    }) => {
+                        stale = Some(&m.group_id);
+                        break;
+                    }
+                    other => other?,
+                }
+            }
+            let Some(gid) = stale else {
                 return Ok(());
             };
-            match self.post_app(m).await {
-                Err(ChatError::Api {
-                    code: ChatErrorCode::StaleEpoch,
-                    ..
-                }) => {
-                    self.catch_up(&m.group_id).await?;
-                    crate::rt::sleep(Duration::from_millis(150)).await;
-                }
-                other => return other,
-            }
+            self.catch_up(gid).await?;
+            crate::rt::sleep(Duration::from_millis(150)).await;
         }
         Err(ChatError::Timeout(
             "the request key could not be shared in the current epoch".into(),

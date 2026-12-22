@@ -18,6 +18,10 @@
 //! - All state lives behind the [`Storage`] trait; [`MemoryStore`] is an
 //!   in-memory implementation that can be exported and imported as bytes.
 
+// The attack tests inside the crate share the simulated world of the integration tests.
+#[cfg(test)]
+extern crate self as harmony_e2ee;
+
 pub mod app_message;
 pub mod approval;
 pub mod attachment;

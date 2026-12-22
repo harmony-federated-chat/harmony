@@ -192,6 +192,8 @@ fn migration_approves_the_devices_of_the_personal_group() {
     w.pump();
     // Devices from before approvals existed: the provider has no statements.
     w.resolver.1.write().unwrap().clear();
+    w.before_approvals(&a1);
+    w.before_approvals(&a2);
     assert_eq!(w.status(&a2), ApprovalStatus::NoRoot);
     let resolver = w.resolver.clone();
     let statements = w.engine(&a1).migration_statements(&resolver).unwrap();
