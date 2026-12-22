@@ -137,6 +137,11 @@ pub struct Channel {
     /// Slow mode in seconds (0 = off, §2.13); missing on hosts that predate v0.2.
     #[serde(default)]
     pub slowmode_seconds: u32,
+    /// Hidden from `@everyone`. The client works it out from the same permissions as the
+    /// channel's encryption group and never takes it from the host; set in what
+    /// [`crate::chat::ChatClient`] returns and in `Ready` and channel events.
+    #[serde(default, skip_deserializing)]
+    pub private: bool,
 }
 
 /// A member (§2.6).

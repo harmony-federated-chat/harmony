@@ -1382,6 +1382,143 @@ async fn a_device_the_host_slips_in_reads_nothing() {
     assert!(reads_nothing(&minted, &general).await, "no message keys");
 }
 
+/// H3: a call in a group with a device that nobody approved. The media sends nothing, the
+/// application is told at once, and the call goes on when the device is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_silent_while_its_group_is_held() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    eventually("the room has a group", || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT group_id FROM chat_channels WHERE id = $1")
+            .bind(&room)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut bob, &room, &media).await;
+    let before = keys_at(&media, 0).await;
+    assert!(before.own_leaf.is_some());
+
+    let minted = w.unapproved_device(&alice_fid).await;
+    sqlx::query("UPDATE chat_devices SET approved = TRUE WHERE fid = $1 AND session_id = $2")
+        .bind(&alice_fid)
+        .bind(&minted.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let group = channel_group_of(&w, &room).await;
+    minted.c().rejoin_group_for_tests(&group).await.unwrap();
+    let (session, called) = (minted.session.clone(), room.clone());
+    bob.expect(|e| {
+        matches!(e, Event::DeviceRefused { session_id, call: Some(call), .. }
+            if *session_id == session && *call == called)
+        .then_some(())
+    })
+    .await;
+    assert_eq!(media.keys().last().unwrap().own_leaf, None);
+
+    alice.c().vault_create_recovery_code().await.unwrap();
+    eventually("the call goes on", || {
+        let sends = media.keys().last().is_some_and(|k| k.own_leaf.is_some());
+        async move { sends }
+    })
+    .await;
+    assert!(media.keys().last().unwrap().epoch > before.epoch);
+}
+
+/// H1: the host puts mallory, who has an approved device, into the group of alice's and bob's
+/// DM. They do not take it, nothing is sent, and the old keys stay with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_person_in_a_dm_reads_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, _bob, mut mallory, dm, group, _) = dm_beside_a_community(&mut w).await;
+    sqlx::query("INSERT INTO chat_dm_recipients (channel_id, fid) VALUES ($1, $2)")
+        .bind(&dm)
+        .bind(&mallory.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    mallory.c().rejoin_group_for_tests(&group).await.unwrap();
+    let third = mallory.fid.clone();
+    alice
+        .expect(|e| {
+            matches!(e, Event::DeviceRefused { fid, reason: harmony_e2ee::HoldReason::NotInDm, .. }
+                if *fid == third)
+            .then_some(())
+        })
+        .await;
+    assert!(alice.c().send_text(&dm, "secret").await.is_err());
+    mallory.stop();
+    mallory.boot(&w).await;
+    for _ in 0..8 {
+        assert!(reads_nothing(&mallory, &dm).await, "the DM's keys went out");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// H1: somebody comes to a group DM and leaves it. The others keep writing, and their devices
+/// note the change for the chat by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_group_dm_is_noted_for_the_chat() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fids = [w.actor(), w.actor(), w.actor(), w.actor()];
+    let alice = w.device(&fids[0]).await;
+    let mut bob = w.device(&fids[1]).await;
+    let mut carol = w.device(&fids[2]).await;
+    let mut dave = w.device(&fids[3]).await;
+    let people: [&str; 2] = [&fids[1], &fids[2]];
+    let dm = alice.c().create_dm(&people, Some("trip")).await.unwrap().id;
+    for dev in [&mut bob, &mut carol] {
+        accept_request(dev).await;
+    }
+    alice.c().send_text(&dm, "three").await.unwrap();
+    bob.expect_text(&dm, "three").await;
+    let changes = bob.c().participant_changes(&dm).await.unwrap();
+    assert_eq!(changes, [], "nothing changed since bob came");
+
+    alice.c().add_dm_recipient(&dm, &fids[3]).await.unwrap();
+    bob.expect(|e| {
+        matches!(e, Event::ParticipantsChanged { channel_id } if *channel_id == dm).then_some(())
+    })
+    .await;
+    accept_request(&mut dave).await;
+    alice.c().send_text(&dm, "four").await.unwrap();
+    bob.expect_text(&dm, "four").await;
+    dave.expect_text(&dm, "four").await;
+    alice.c().remove_dm_recipient(&dm, &fids[3]).await.unwrap();
+    alice.c().send_text(&dm, "three again").await.unwrap();
+    bob.expect_text(&dm, "three again").await;
+    let changes = bob.c().participant_changes(&dm).await.unwrap();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert!(changes[0].added.contains(&fids[3]) && changes[0].removed.is_empty());
+    assert!(changes[1].removed.contains(&fids[3]) && changes[1].added.is_empty());
+}
+
+/// Accepts the next message request.
+async fn accept_request(dev: &mut Dev) {
+    let request = dev
+        .expect(|e| match e {
+            Event::DmRequest(r) => Some(r.id.clone()),
+            _ => None,
+        })
+        .await;
+    dev.c().accept_dm_request(&request).await.unwrap();
+}
+
 /// A DM of alice and bob, who share a community with mallory; the DM's and the community's group.
 async fn dm_beside_a_community(w: &mut World) -> (Dev, Dev, Dev, String, String, String) {
     let (alice_fid, bob_fid, mallory_fid) = (w.actor(), w.actor(), w.actor());

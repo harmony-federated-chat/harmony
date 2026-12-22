@@ -83,6 +83,29 @@ impl TokenSource for FsatSource {
     }
 }
 
+/// Where a community, channel or thread lives.
+struct Route {
+    host: String,
+    /// Known by what the user did, not only because the host named it.
+    own: bool,
+}
+
+fn claim(routes: &mut HashMap<String, Route>, id: &str, host: &str, own: bool) -> bool {
+    let route = routes.entry(id.to_owned()).or_insert_with(|| Route {
+        host: host.to_owned(),
+        own,
+    });
+    if route.host.eq_ignore_ascii_case(host) {
+        route.own |= own;
+    } else if own && !route.own {
+        host.clone_into(&mut route.host);
+        route.own = true;
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Whether a server may say `name` at all: these are about the account, which only its home
 /// server has (spec §6.3.4).
 fn home_only(name: &str) -> bool {
@@ -97,15 +120,32 @@ fn home_only(name: &str) -> bool {
         )
 }
 
-/// Whether `data` names, in any ID field at any depth, an object known to live on another
-/// server than `host` (`known` gives the server of an object).
+/// Fields that name parts of a community: roles, categories, emoji and so on. Each host has its
+/// own, and they are looked up in its own data only, so the same ID elsewhere is no clash.
+const BY_HOST: [&str; 12] = [
+    "emoji_id",
+    "emojis",
+    "overwrites",
+    "parent_id",
+    "role_id",
+    "role_ids",
+    "roles",
+    "sticker_id",
+    "sticker_ids",
+    "stickers",
+    "webhook_id",
+    "webhooks",
+];
+
+/// Whether `data` names, in any ID field at any depth, a community, channel or thread known to
+/// live on another server than `host` (`known` gives the server of an object).
 pub(super) fn names_elsewhere(
     data: &Value,
     host: &str,
     known: &impl Fn(&str) -> Option<String>,
 ) -> bool {
     fn is_id_field(key: &str) -> bool {
-        key == "id" || key == "roles" || key.ends_with("_id") || key.ends_with("_ids")
+        key == "id" || key.ends_with("_id") || key.ends_with("_ids")
     }
     let elsewhere = |v: &Value| {
         v.as_str()
@@ -113,14 +153,50 @@ pub(super) fn names_elsewhere(
             .is_some_and(|at| !at.eq_ignore_ascii_case(host))
     };
     match data {
-        Value::Object(fields) => fields.iter().any(|(key, v)| {
-            (is_id_field(key)
-                && (elsewhere(v) || v.as_array().is_some_and(|ids| ids.iter().any(elsewhere))))
-                || names_elsewhere(v, host, known)
-        }),
+        Value::Object(fields) => {
+            let category = data["type"] == "category";
+            let by_host = |key: &str| BY_HOST.contains(&key) || (category && key == "id");
+            fields.iter().any(|(key, v)| {
+                !by_host(key)
+                    && ((is_id_field(key)
+                        && (elsewhere(v)
+                            || v.as_array().is_some_and(|ids| ids.iter().any(elsewhere))))
+                        || names_elsewhere(v, host, known))
+            })
+        }
         Value::Array(items) => items.iter().any(|v| names_elsewhere(v, host, known)),
         _ => false,
     }
+}
+
+/// Leaves out of the lists in `data`, at any depth, the entries that name what lives on another
+/// server than `host`, each by itself: one clash does not take a community away. Whether any
+/// was left out.
+pub(super) fn keep_own(
+    data: &mut Value,
+    host: &str,
+    known: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    let mut found = false;
+    match data {
+        Value::Object(fields) => {
+            for (key, v) in fields {
+                if !BY_HOST.contains(&key.as_str()) && key != "spaces" {
+                    found |= keep_own(v, host, known);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                found |= keep_own(item, host, known);
+            }
+            let all = items.len();
+            items.retain(|item| !names_elsewhere(item, host, known));
+            found |= items.len() < all;
+        }
+        _ => {}
+    }
+    found
 }
 
 /// Whether an event of the server `host` is taken. No server, the home server included, may name
@@ -141,7 +217,17 @@ pub(super) fn event_allowed(
     if name == "ready" {
         return true;
     }
-    if names_elsewhere(data, host, &known) {
+    let part = ["role.", "emoji.", "sticker.", "webhook."];
+    let clash = if part.iter().any(|p| name.starts_with(p)) {
+        let mut data = data.clone();
+        if let Some(fields) = data.as_object_mut() {
+            fields.remove("id");
+        }
+        names_elsewhere(&data, host, &known)
+    } else {
+        names_elsewhere(data, host, &known)
+    };
+    if clash {
         return false;
     }
     let own = |id: &Value| {
@@ -184,7 +270,10 @@ pub(crate) struct Registry<S: ClientStorage> {
     http: reqwest::Client,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
-    routes: StdMutex<HashMap<String, String>>,
+    routes: StdMutex<HashMap<String, Route>>,
+    /// The host of a role or category, for calls that name only it. The first to name one is
+    /// asked; two hosts may have the same.
+    parts: StdMutex<HashMap<String, String>>,
     /// One lock per domain: a server that hangs while being connected holds up no other.
     connecting: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) inbox_lock: Mutex<()>,
@@ -233,6 +322,7 @@ impl<S: ClientStorage> Registry<S> {
             space: super::spaces::SpaceState::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),
+            parts: StdMutex::default(),
             connecting: StdMutex::default(),
             inbox_lock: Mutex::new(()),
             requests_seen: StdMutex::default(),
@@ -243,14 +333,30 @@ impl<S: ClientStorage> Registry<S> {
     /// Records that object `id` lives on `host`, and tells whether it does: the first server to
     /// name an ID keeps it. None can take over what is another's, not even the home server.
     pub(crate) fn route(&self, id: &str, host: &str) -> bool {
+        self.claim(id, host, false)
+    }
+
+    /// Like [`Self::route`] for what the user did (joined it there, wrote in it) or their space
+    /// list says: this wins over a server that merely named the ID first.
+    pub(crate) fn route_own(&self, id: &str, host: &str) -> bool {
+        self.claim(id, host, true)
+    }
+
+    fn claim(&self, id: &str, host: &str, own: bool) -> bool {
         let mut routes = self
             .routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        routes
+        claim(&mut routes, id, host, own)
+    }
+
+    /// Records that a role or category lives on `host`.
+    pub(crate) fn note_part(&self, id: &str, host: &str) {
+        self.parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(id.to_owned())
-            .or_insert_with(|| host.to_owned())
-            .eq_ignore_ascii_case(host)
+            .or_insert_with(|| host.to_owned());
     }
 
     /// The home server's space list says where the communities and DMs of other servers are,
@@ -258,23 +364,30 @@ impl<S: ClientStorage> Registry<S> {
     pub(crate) fn route_spaces(&self, spaces: &[super::model::Space]) {
         for s in spaces {
             if s.kind != "folder" {
-                self.route(&s.id, &s.host);
+                self.route_own(&s.id, &s.host);
             }
         }
     }
 
-    /// The server object `id` is known to live on.
+    /// The server the community, channel or thread `id` is known to live on.
     pub(crate) fn host_of(&self, id: &str) -> Option<String> {
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
-            .cloned()
+            .map(|route| route.host.clone())
     }
 
     /// The connection of the host that holds object `id`, if it is known.
     pub(crate) fn for_id(&self, id: &str) -> Option<Arc<Inner<S>>> {
-        self.connected(&self.host_of(id)?)
+        let part = || {
+            self.parts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .cloned()
+        };
+        self.connected(&self.host_of(id).or_else(part)?)
     }
 
     pub(crate) fn connected(&self, domain: &str) -> Option<Arc<Inner<S>>> {
@@ -609,16 +722,12 @@ mod tests {
             ),
             // Not only in the first fields: K5 of the review.
             (
-                "community.create",
-                json!({ "community": { "id": "new" }, "channels": [{ "id": "home-channel" }] }),
+                "channel.update",
+                json!({ "id": "home-channel", "community_id": "theirs", "type": "text" }),
             ),
             (
-                "channel.update",
-                json!({ "id": "their-channel", "community_id": "theirs", "parent_id": "home-channel" }),
-            ),
-            (
-                "channel.update",
-                json!({ "id": "their-channel", "overwrites": [{ "type": "role", "id": "home-role" }] }),
+                "role.update",
+                json!({ "id": "new", "community_id": "home-community" }),
             ),
             (
                 "thread.delete",
@@ -626,7 +735,7 @@ mod tests {
             ),
             (
                 "member.update",
-                json!({ "community_id": "theirs", "roles": ["home-role"] }),
+                json!({ "community_id": "home-community", "roles": ["new"] }),
             ),
         ] {
             assert!(!allowed(name, data.clone()), "{name} {data}");
@@ -635,6 +744,66 @@ mod tests {
             "channel.create",
             json!({ "id": "new", "community_id": "theirs" })
         ));
+    }
+
+    /// H6: another server named IDs of this one's parts first. Roles and categories are each
+    /// host's own, and of a snapshot only the entry that clashes is left out.
+    #[test]
+    fn a_clash_leaves_out_only_the_entry() {
+        let taken = |id: &str| {
+            ["role", "cat", "c-channel"]
+                .contains(&id)
+                .then(|| "evil.test".to_owned())
+        };
+        let allowed =
+            |name: &str, data: &Value| super::event_allowed(name, data, "c.test", false, taken);
+        for (name, data) in [
+            ("role.create", json!({ "id": "role", "community_id": "c" })),
+            (
+                "channel.update",
+                json!({ "id": "cat", "type": "category", "community_id": "c" }),
+            ),
+            (
+                "channel.update",
+                json!({ "id": "x", "type": "text", "community_id": "c", "parent_id": "cat",
+                    "overwrites": [{ "type": "role", "id": "role" }] }),
+            ),
+            (
+                "member.update",
+                json!({ "community_id": "c", "roles": ["role"] }),
+            ),
+        ] {
+            assert!(allowed(name, &data), "{name} {data}");
+        }
+        let mut ready = json!({ "communities": [{
+            "community": { "id": "c" },
+            "roles": [{ "id": "role" }],
+            "channels": [
+                { "id": "cat", "type": "category" },
+                { "id": "c-channel", "type": "text" },
+                { "id": "x", "type": "text", "overwrites": [{ "type": "role", "id": "role" }] },
+            ],
+        }] });
+        assert!(super::keep_own(&mut ready, "c.test", &taken));
+        let view = &ready["communities"][0];
+        assert_eq!(view["roles"].as_array().unwrap().len(), 1);
+        let ids: Vec<_> = view["channels"].as_array().unwrap().iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!((&ids[0]["id"], &ids[1]["id"]), (&json!("cat"), &json!("x")));
+        assert_eq!(ids[1]["overwrites"].as_array().unwrap().len(), 1);
+    }
+
+    /// H6: what the user did wins over a server that named the ID first, and nothing over that.
+    #[test]
+    fn what_the_user_did_says_where_a_community_lives() {
+        let mut routes = std::collections::HashMap::new();
+        let mut claim = |host: &str, own| super::claim(&mut routes, "c", host, own);
+        assert!(claim("evil.test", false));
+        assert!(!claim("c.test", false), "the first to name it keeps it");
+        assert!(claim("c.test", true), "joined there");
+        assert!(!claim("evil.test", false));
+        assert!(!claim("evil.test", true), "not even by joining elsewhere");
+        assert!(claim("c.test", false));
     }
 
     #[test]

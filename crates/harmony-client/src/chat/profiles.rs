@@ -100,7 +100,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "persona": cert })),
             )
             .await?;
-        let view: CommunityView = host
+        let mut view: CommunityView = host
             .api
             .typed(
                 Method::GET,
@@ -109,7 +109,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
-        host.remember_view(&view)?;
+        host.route_own(&view.community.id);
+        host.remember_view(&mut view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &joined.community.id, true)

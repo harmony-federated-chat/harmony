@@ -3,6 +3,8 @@
 
 //! The `harmony_group` group context extension (`0xF4A1`, §4.2.3).
 
+use std::collections::BTreeSet;
+
 use harmony_core::canonical_json;
 use openmls::prelude::{Extension, Extensions, GroupContext, UnknownExtension};
 use serde::{Deserialize, Serialize};
@@ -81,16 +83,27 @@ pub struct ChannelGroup {
     pub channel_id: String,
     /// The community and [`scope_id`] of a community's channel; `None` for a DM.
     pub scope: Option<(String, B64)>,
+    /// The people in a DM; empty for a community's channel.
+    pub participants: BTreeSet<String>,
+    /// Whether that is a one-to-one DM, whose people never change.
+    pub fixed: bool,
 }
 
 impl ChannelGroup {
-    /// The group of a DM.
+    /// The group of a DM between `participants`; `fixed` for a one-to-one DM.
     #[must_use]
-    pub fn dm(host: &str, channel_id: &str) -> Self {
+    pub fn dm(
+        host: &str,
+        channel_id: &str,
+        participants: impl IntoIterator<Item = String>,
+        fixed: bool,
+    ) -> Self {
         Self {
             host: host.to_owned(),
             channel_id: channel_id.to_owned(),
             scope: None,
+            participants: participants.into_iter().collect(),
+            fixed,
         }
     }
 
@@ -101,6 +114,8 @@ impl ChannelGroup {
             host: host.to_owned(),
             channel_id: channel_id.to_owned(),
             scope: Some((community_id.to_owned(), scope_id)),
+            participants: BTreeSet::new(),
+            fixed: false,
         }
     }
 

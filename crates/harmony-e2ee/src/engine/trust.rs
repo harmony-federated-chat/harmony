@@ -10,49 +10,95 @@
 //!   it may take this device to commit the removal (a user who started fresh is alone in the
 //!   personal group with the old devices).
 //! - A personal group is only ever the own one, on the own home server.
+//! - A DM's group holds only devices of the DM's participants ([`super::channel`]).
+//!
+//! A device without approval is accepted in a tree only as long as no root of its actor was
+//! ever seen. The first root ends that, also for the groups joined before ([`E2eeEngine::recheck`]).
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 
 use openmls::prelude::{
-    Credential, LeafNode, LeafNodeLifetimePolicy, MlsGroup, MlsMessageBodyIn, ProposalStore,
-    PublicGroup,
+    Credential, LeafNode, LeafNodeIndex, LeafNodeLifetimePolicy, Member, MlsGroup,
+    MlsMessageBodyIn, ProposalStore, PublicGroup,
 };
 use openmls_memory_storage::MemoryStorage;
 use serde::{Deserialize, Serialize};
 
-use super::{ApprovalSet, E2eeEngine, GroupRecord, PIN_PREFIX, device_ref, parse_mls};
+use super::{E2eeEngine, GroupRecord, OWN_ROOT_SEEN, PIN_PREFIX, device_ref, parse_mls};
 use crate::app_message::{AppBody, RequestKeyShare};
-use crate::approval::encode_key;
 use crate::credential::{DeviceId, HarmonyCredential};
 use crate::group_ext::GroupExt;
-use crate::resolver::{CertResolver, Lookup};
+use crate::resolver::CertResolver;
 use crate::storage::Storage;
 use crate::wire::{AppMessageRequest, DeviceRef, Group, GroupInfoResponse, GroupKind};
 use crate::{B64, E2eeError};
 
-/// Set once the devices from before the approval rules were noted.
+/// Set once the own devices from before the approval rules were noted.
 pub(super) const KNOWN_NOTED: &str = "approval-known";
 const KNOWN_PREFIX: &str = "approval-known/";
+/// The actors whose first root was seen and whose leaves are still to be looked at again.
+const RECHECK: &str = "approval-recheck";
+/// The version of the rules here that [`GroupRecord::rules`] names. An older version of the
+/// engine drops that field, and with it what it knew about held groups.
+pub(super) const RULES: u32 = 1;
 
-/// A member without approval in a group this device joined.
+/// A member that holds a group this device joined. Its place in the tree and the device say
+/// which one it is: its MLS key changes with every update path.
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct HeldLeaf {
-    signature_key: B64,
-    pub(super) device: DeviceRef,
+    index: u32,
+    pub(super) held: Held,
 }
 
-/// A device accepted without an approval: it was a member before the approval rules, or its
-/// actor had no root when this device first met them.
+/// Why nothing is sent in a group: the member, or the device a commit adds, and what is wrong
+/// with it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The device.
+    pub device: DeviceRef,
+    /// What is wrong with it.
+    pub reason: HoldReason,
+}
+
+/// See [`Held`].
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HoldReason {
+    /// Its user did not approve it.
+    Unapproved,
+    /// Its user is not in the DM.
+    NotInDm,
+}
+
+/// What the messages made last for the personal group carry: it is owed until they are sent.
+pub(super) struct Offered {
+    synced: Vec<DeviceRef>,
+    request_key: Option<String>,
+}
+
+/// An own device that was a member before the approval rules.
 #[derive(Serialize, Deserialize, Clone)]
 struct Known {
     session_id: String,
     mls_key: B64,
-    /// The session's identity key, if it was looked up.
-    #[serde(default)]
-    identity: Option<B64>,
 }
 
-type Leaf = (Credential, Vec<u8>);
+pub(super) struct Leaf {
+    index: u32,
+    credential: Credential,
+    key: Vec<u8>,
+}
+
+impl From<Member> for Leaf {
+    fn from(m: Member) -> Self {
+        Self {
+            index: m.index.u32(),
+            credential: m.credential,
+            key: m.signature_key,
+        }
+    }
+}
 
 fn known_key(fid: &str) -> String {
     format!("{KNOWN_PREFIX}{fid}")
@@ -74,8 +120,12 @@ impl<S: Storage> E2eeEngine<S> {
     /// Why nothing is sent in the group, if so: the device without approval that a commit
     /// adds (the group stays at the epoch before it) or that is in the group already.
     #[must_use]
-    pub fn held_by(&self, gid: &B64) -> Option<DeviceRef> {
-        self.record(gid).ok().and_then(|r| r.held_by())
+    pub fn held_by(&self, gid: &B64) -> Option<Held> {
+        let record = self.record(gid).ok()?;
+        record.held_by().or_else(|| {
+            let group = self.active_group(gid).ok()?;
+            self.stranger(&record.ext, &group).ok().flatten()
+        })
     }
 
     /// Whether the group is held because a commit was refused.
@@ -101,7 +151,11 @@ impl<S: Storage> E2eeEngine<S> {
         let Ok(mut record) = self.record(gid) else {
             return Ok(false);
         };
-        if !record.refused.as_ref().is_some_and(|d| leaving.contains(d)) {
+        if !record
+            .refused
+            .as_ref()
+            .is_some_and(|h| leaving.contains(&h.device))
+        {
             return Ok(false);
         }
         record.refused_leaves = true;
@@ -109,9 +163,141 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(true)
     }
 
-    /// Fails if nothing may be sent in the group.
-    pub(super) fn check_not_held(record: &GroupRecord) -> Result<(), E2eeError> {
-        record.held_by().map_or(Ok(()), |d| Err(not_approved(&d)))
+    /// Fails if nothing may be sent in the group: it is held, somebody is in it who is not in
+    /// the DM, or a member is still to be looked at again.
+    pub(super) fn check_not_held(
+        &self,
+        record: &GroupRecord,
+        group: &MlsGroup,
+    ) -> Result<(), E2eeError> {
+        if let Some(d) = record.held_by() {
+            return Err(not_approved(&d.device));
+        }
+        if !self.checks() {
+            return Ok(());
+        }
+        if let Some(d) = self.stranger(&record.ext, group)? {
+            return Err(not_approved(&d.device));
+        }
+        let marked = self.marked()?;
+        if !marked.is_empty()
+            && group
+                .members()
+                .filter(|m| m.index != group.own_leaf_index())
+                .any(|m| fid_of(&m.credential).is_none_or(|fid| marked.contains(&fid)))
+        {
+            return Err(E2eeError::CertPending);
+        }
+        Ok(())
+    }
+
+    /// Whether the group's members were not all looked at since an older version of the engine
+    /// used it. That does not keep anything from being sent; [`Self::settle_group`] tries again.
+    #[must_use]
+    pub fn unchecked(&self, gid: &B64) -> bool {
+        self.record(gid).is_ok_and(|r| r.rules != RULES)
+    }
+
+    /// The groups that turned out to be held although nothing happened in them, since the last
+    /// call: settle them ([`Self::settle_group`]).
+    pub fn take_newly_held(&mut self) -> Vec<B64> {
+        std::mem::take(&mut self.newly_held)
+    }
+
+    fn marked(&self) -> Result<BTreeSet<String>, E2eeError> {
+        Ok(match self.storage.get(RECHECK)? {
+            Some(raw) => serde_json::from_slice(&raw)?,
+            None => BTreeSet::new(),
+        })
+    }
+
+    /// The first root of the actor was seen: whoever was accepted without an approval has to
+    /// have one now.
+    pub(super) fn first_root_seen(&self, fid: &str) -> Result<(), E2eeError> {
+        self.storage.delete(&known_key(fid))?;
+        let mut marked = self.marked()?;
+        marked.insert(fid.to_owned());
+        self.storage.put(RECHECK, &serde_json::to_vec(&marked)?)?;
+        Ok(())
+    }
+
+    /// Looks again at members that were accepted earlier: in all groups those of an actor whose
+    /// first root was seen, and in `gid` all of them after an older version used the group.
+    /// Those without an approval hold the group from now on. What cannot be told yet stays due.
+    pub(super) fn recheck(
+        &mut self,
+        gid: Option<&B64>,
+        resolver: &dyn CertResolver,
+    ) -> Result<(), E2eeError> {
+        let marked = self.marked()?;
+        if !self.checks() || (marked.is_empty() && !gid.is_some_and(|g| self.unchecked(g))) {
+            return Ok(());
+        }
+        let mut pending = BTreeSet::new();
+        for (_, raw) in self.storage.scan("group/")? {
+            let Ok(mut record) = serde_json::from_slice::<GroupRecord>(&raw) else {
+                continue;
+            };
+            let all = record.rules != RULES && gid == Some(&record.group_id);
+            // A group that does not load is dealt with where it is used.
+            let Ok(group) = self.active_group(&record.group_id) else {
+                continue;
+            };
+            let was_held = record.held_by().is_some();
+            let mut open = false;
+            let mut found = false;
+            for leaf in group.members().map(Leaf::from) {
+                let Ok(device) =
+                    HarmonyCredential::from_mls(&leaf.credential).and_then(|c| c.device())
+                else {
+                    continue;
+                };
+                let fid = device.fid.to_string();
+                if !all && !marked.contains(&fid) {
+                    continue;
+                }
+                match self.approved_leaf(&leaf, true, resolver) {
+                    Ok(_) => {}
+                    Err(E2eeError::CertPending) => {
+                        open = true;
+                        pending.insert(fid);
+                    }
+                    // Of an actor without a root nothing better is known.
+                    Err(E2eeError::InvalidCredential(_)) if !self.root_seen(&fid)? => {}
+                    Err(E2eeError::NotApproved(_) | E2eeError::InvalidCredential(_)) => {
+                        found |= record.hold(HeldLeaf {
+                            index: leaf.index,
+                            held: Held {
+                                device: device_ref(&device),
+                                reason: HoldReason::Unapproved,
+                            },
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if all && !open {
+                record.rules = RULES;
+            }
+            if found || (all && !open) {
+                self.save_record(&record)?;
+            }
+            if found && !was_held {
+                self.newly_held.push(record.group_id);
+            }
+        }
+        // Whoever was marked by this pass was judged by the new root already.
+        let marked: BTreeSet<_> = self
+            .marked()?
+            .into_iter()
+            .filter(|fid| pending.contains(fid))
+            .collect();
+        if marked.is_empty() {
+            self.storage.delete(RECHECK)?;
+        } else {
+            self.storage.put(RECHECK, &serde_json::to_vec(&marked)?)?;
+        }
+        Ok(())
     }
 
     /// Looks again whether the devices that hold the group are approved now, and makes the
@@ -126,6 +312,7 @@ impl<S: Storage> E2eeEngine<S> {
         gid: &B64,
         resolver: &dyn CertResolver,
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
+        self.recheck(Some(gid), resolver)?;
         let Ok(group) = self.active_group(gid) else {
             return Ok(Vec::new());
         };
@@ -134,13 +321,10 @@ impl<S: Storage> E2eeEngine<S> {
             let mut still = Vec::new();
             let mut pending = false;
             for held in &record.unapproved {
-                let Some(m) = group
-                    .members()
-                    .find(|m| m.signature_key == held.signature_key.as_slice())
-                else {
+                let Some(leaf) = held.leaf(&group) else {
                     continue;
                 };
-                match self.approved_leaf(&m.credential, &m.signature_key, true, resolver) {
+                match self.approved_leaf(&leaf, true, resolver) {
                     Ok(_) => {}
                     Err(E2eeError::CertPending) => {
                         pending = true;
@@ -155,7 +339,7 @@ impl<S: Storage> E2eeEngine<S> {
                 return Err(E2eeError::CertPending);
             }
         }
-        Self::check_not_held(&record)?;
+        self.check_not_held(&record, &group)?;
         self.owed_messages(gid, resolver)
     }
 
@@ -163,11 +347,7 @@ impl<S: Storage> E2eeEngine<S> {
     pub(super) fn forget_gone(record: &mut GroupRecord, group: &MlsGroup) {
         record.refused = None;
         record.refused_leaves = false;
-        record.unapproved.retain(|h| {
-            group
-                .members()
-                .any(|m| m.signature_key == h.signature_key.as_slice())
-        });
+        record.unapproved.retain(|h| h.leaf(group).is_some());
     }
 
     /// Checks a leaf that a commit gives the group: its credential, its approval, and in a
@@ -186,46 +366,102 @@ impl<S: Storage> E2eeEngine<S> {
             .check_owner(ext, &device)
             .and_then(|()| self.validate_new_leaf(leaf, resolver));
         if matches!(r, Err(E2eeError::NotApproved(_))) {
-            self.refused_leaf = Some(device_ref(&device));
+            self.refused_leaf = Some(self.refusal(ext, &device)?);
         }
         r.map(|d| device_ref(&d))
     }
 
-    /// Checks the new leaf of a device that is a member already.
+    /// Checks the new leaf of the member at `index`: it is the same device with the same
+    /// identity key, only its MLS key and credential are new. Whether the device is approved
+    /// was decided when it came.
     pub(super) fn kept_leaf(
         &mut self,
         ext: &GroupExt,
+        group: &MlsGroup,
+        index: LeafNodeIndex,
         leaf: &LeafNode,
         resolver: &dyn CertResolver,
     ) -> Result<(), E2eeError> {
-        let device = self.validate_leaf(leaf, resolver)?;
-        let r = self.check_owner(ext, &device);
+        let validate = |credential: &Credential, key: &[u8], allow_revoked| {
+            HarmonyCredential::from_mls(credential)?.validate_key(
+                key,
+                resolver,
+                self.now_ms(),
+                allow_revoked,
+            )
+        };
+        let (device, key) = validate(leaf.credential(), leaf.signature_key().as_slice(), false)?;
+        let old = group
+            .member_at(index)
+            .ok_or_else(|| E2eeError::Profile("an update of an empty leaf".into()))?;
+        let same = !self.checks()
+            || validate(&old.credential, &old.signature_key, true)? == (device.clone(), key);
+        let r = if same {
+            self.check_owner(ext, &device)
+        } else {
+            Err(not_approved(&device_ref(&device)))
+        };
         if r.is_err() {
-            self.refused_leaf = Some(device_ref(&device));
+            self.refused_leaf = Some(self.refusal(ext, &device)?);
         }
         r
     }
 
     /// Marks the group as held at its epoch if the last commit was refused for a leaf.
     pub(super) fn note_refused(&mut self, gid: &B64) -> Result<(), E2eeError> {
-        if let Some(device) = self.refused_leaf.take() {
+        if let Some(refused) = self.refused_leaf.take() {
             let mut record = self.record(gid)?;
             // Another device than before: the removal was not about this one.
-            record.refused_leaves &= record.refused.as_ref() == Some(&device);
-            record.refused = Some(device);
+            record.refused_leaves &= record.refused.as_ref() == Some(&refused);
+            record.refused = Some(refused);
             self.save_record(&record)?;
         }
         Ok(())
     }
 
-    fn check_owner(&self, ext: &GroupExt, device: &DeviceId) -> Result<(), E2eeError> {
-        if ext.kind == GroupKind::Personal
-            && device.fid.to_string() != self.device.fid
-            && self.checks()
-        {
-            return Err(not_approved(&device_ref(device)));
+    /// Whether the devices of `fid` belong into the group at all, approved or not, and if not,
+    /// why: the owner of a personal group, the participants of a DM. Every new leaf, every tree
+    /// and every use of a group is asked this ([`Self::check_owner`], [`Self::stranger`]).
+    fn misplaced(&self, ext: &GroupExt, fid: &str) -> Result<Option<HoldReason>, E2eeError> {
+        if fid == self.device.fid || !self.checks() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(match ext.kind {
+            GroupKind::Personal => Some(HoldReason::Unapproved),
+            GroupKind::Dm if !self.may_be_in(ext, fid)? => Some(HoldReason::NotInDm),
+            GroupKind::Dm | GroupKind::Scope => None,
+        })
+    }
+
+    fn check_owner(&self, ext: &GroupExt, device: &DeviceId) -> Result<(), E2eeError> {
+        match self.misplaced(ext, &device.fid.to_string())? {
+            None => Ok(()),
+            Some(_) => Err(not_approved(&device_ref(device))),
+        }
+    }
+
+    fn refusal(&self, ext: &GroupExt, device: &DeviceId) -> Result<Held, E2eeError> {
+        Ok(Held {
+            device: device_ref(device),
+            reason: self
+                .misplaced(ext, &device.fid.to_string())?
+                .unwrap_or(HoldReason::Unapproved),
+        })
+    }
+
+    /// A member that does not belong into the group. Looked up at every use and not noted, as
+    /// who belongs into it may change without a commit.
+    fn stranger(&self, ext: &GroupExt, group: &MlsGroup) -> Result<Option<Held>, E2eeError> {
+        for m in group.members() {
+            let device = HarmonyCredential::from_mls(&m.credential)?.device()?;
+            if let Some(reason) = self.misplaced(ext, &device.fid.to_string())? {
+                return Ok(Some(Held {
+                    device: device_ref(&device),
+                    reason,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// A personal group is the own one on the own home server (§4.3.7).
@@ -271,10 +507,7 @@ impl<S: Storage> E2eeEngine<S> {
         if !ext.matches(host, expected) {
             return Err(E2eeError::GroupMismatch);
         }
-        let leaves = group
-            .members()
-            .map(|m| (m.credential, m.signature_key))
-            .collect();
+        let leaves = group.members().map(Leaf::from).collect();
         self.check_tree(host, &ext, leaves, false, resolver)
     }
 
@@ -292,62 +525,42 @@ impl<S: Storage> E2eeEngine<S> {
         self.check_personal(host, ext)?;
         let mut pending = false;
         let mut held = Vec::new();
-        let mut first_seen: HashMap<String, Vec<Known>> = HashMap::new();
         // All are asked about before a missing certificate ends the check, so that the
         // resolver fetches them together.
-        for (credential, key) in leaves {
-            let device = HarmonyCredential::from_mls(&credential)?.device()?;
-            match self.approved_leaf(&credential, &key, allow_revoked, resolver) {
-                Ok(_) => self.check_owner(ext, &device)?,
+        for leaf in leaves {
+            let device = HarmonyCredential::from_mls(&leaf.credential)?.device()?;
+            if ext.kind == GroupKind::Personal {
+                self.check_owner(ext, &device)?;
+            }
+            let belongs = self.check_owner(ext, &device).is_ok();
+            match self.approved_leaf(&leaf, allow_revoked, resolver) {
+                Ok(_) if belongs => {}
+                // Somebody who is not in the DM holds the group like a device without
+                // approval: it may take this device to remove it.
+                Ok(_) | Err(E2eeError::NotApproved(_)) => held.push(HeldLeaf {
+                    index: leaf.index,
+                    held: self.refusal(ext, &device)?,
+                }),
                 Err(E2eeError::CertPending) => pending = true,
-                Err(E2eeError::NotApproved(_)) => {
-                    self.check_owner(ext, &device)?;
-                    if !self.never_seen(&device, resolver)? {
-                        held.push(HeldLeaf {
-                            signature_key: B64(key),
-                            device: device_ref(&device),
-                        });
-                        continue;
-                    }
-                    let (_, identity) = HarmonyCredential::from_mls(&credential)?.validate_key(
-                        &key,
-                        resolver,
-                        self.now_ms(),
-                        allow_revoked,
-                    )?;
-                    first_seen
-                        .entry(device.fid.to_string())
-                        .or_default()
-                        .push(Known {
-                            session_id: device.session_id.to_string(),
-                            mls_key: B64(key),
-                            identity: Some(encode_key(&identity)),
-                        });
-                }
                 Err(err) => return Err(err),
             }
         }
         if pending {
             return Err(E2eeError::CertPending);
         }
-        for (fid, known) in first_seen {
-            self.storage
-                .put(&known_key(&fid), &serde_json::to_vec(&known)?)?;
-        }
         Ok(held)
     }
 
     /// Checks a member's credential and that its device is approved, is this device, or is
-    /// known from before the approval rules.
+    /// exempt ([`Self::exempt`]).
     fn approved_leaf(
         &self,
-        credential: &Credential,
-        key: &[u8],
+        leaf: &Leaf,
         allow_revoked: bool,
         resolver: &dyn CertResolver,
     ) -> Result<DeviceId, E2eeError> {
-        let (device, identity) = HarmonyCredential::from_mls(credential)?.validate_key(
-            key,
+        let (device, identity) = HarmonyCredential::from_mls(&leaf.credential)?.validate_key(
+            &leaf.key,
             resolver,
             self.now_ms(),
             allow_revoked,
@@ -356,63 +569,38 @@ impl<S: Storage> E2eeEngine<S> {
             return Ok(device);
         }
         match self.check_approved(&device, &identity, resolver) {
-            Err(E2eeError::NotApproved(_))
-                if self
-                    .known(&device.fid.to_string())?
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|k| {
-                        k.session_id == device.session_id.as_ref()
-                            && (k.mls_key.as_slice() == key
-                                || k.identity.as_ref() == Some(&encode_key(&identity)))
-                    }) =>
-            {
-                Ok(device)
-            }
+            Err(E2eeError::NotApproved(_)) if self.exempt(&device, &leaf.key)? => Ok(device),
             other => other.map(|()| device),
         }
     }
 
-    fn known(&self, fid: &str) -> Result<Option<Vec<Known>>, E2eeError> {
-        Ok(match self.storage.get(&known_key(fid))? {
-            Some(raw) => Some(serde_json::from_slice(&raw)?),
-            None => None,
-        })
+    /// Whether a root of the actor was ever seen.
+    fn root_seen(&self, fid: &str) -> Result<bool, E2eeError> {
+        Ok(self.storage.get(&format!("{PIN_PREFIX}{fid}"))?.is_some()
+            || (fid == self.device.fid && self.storage.get(OWN_ROOT_SEEN)?.is_some()))
     }
 
-    /// An actor without a root whom this device never met before, with a root or without: their
-    /// devices are taken as they are, once, as a first root would be.
-    fn never_seen(
-        &self,
-        device: &DeviceId,
-        resolver: &dyn CertResolver,
-    ) -> Result<bool, E2eeError> {
+    /// Whether a member needs no approval: as long as no root of its actor was ever seen. Their
+    /// home server could publish a root for any device then, so refusing gains nothing, and an
+    /// actor who has not updated yet would silence every new group. Of the own devices only
+    /// those that were members before the approval rules.
+    fn exempt(&self, device: &DeviceId, key: &[u8]) -> Result<bool, E2eeError> {
         let fid = device.fid.to_string();
-        if fid == self.device.fid
-            || self.storage.get(&format!("{PIN_PREFIX}{fid}"))?.is_some()
-            || self.storage.get(&known_key(&fid))?.is_some()
-        {
-            return Ok(false);
-        }
-        Ok(match resolver.approvals(&device.fid, &device.session_id) {
-            Lookup::Found(s) => ApprovalSet::evaluate(&fid, &s).is_none(),
-            Lookup::NotFound => true,
-            Lookup::Pending => return Err(E2eeError::CertPending),
-        })
+        Ok(!self.root_seen(&fid)?
+            && (fid != self.device.fid || self.was_member_before(device, key)?))
     }
 
-    /// Notes the members of all groups the first time this version runs with an older store:
-    /// they were accepted before approvals were checked everywhere. Only these are exempt.
+    /// Notes the own devices in all groups the first time this version runs with an older
+    /// store: they were accepted before approvals were checked, and a migration approves them.
     pub(super) fn note_known_once(&self) -> Result<(), E2eeError> {
         if self.storage.get(KNOWN_NOTED)?.is_some() {
             return Ok(());
         }
-        let mut known: HashMap<String, Vec<Known>> = HashMap::new();
+        let mut known: Vec<Known> = Vec::new();
         for (_, raw) in self.storage.scan("group/")? {
             let Ok(r) = serde_json::from_slice::<GroupRecord>(&raw) else {
                 continue;
             };
-            // A group that does not load is dealt with where it is used.
             let Ok(group) = self.active_group(&r.group_id) else {
                 continue;
             };
@@ -421,44 +609,33 @@ impl<S: Storage> E2eeEngine<S> {
                 else {
                     continue;
                 };
-                let list = known.entry(d.fid.to_string()).or_default();
-                if !list.iter().any(|k| {
-                    k.session_id == d.session_id.as_ref() && k.mls_key.as_slice() == m.signature_key
-                }) {
-                    list.push(Known {
+                if d.fid.to_string() == self.device.fid {
+                    known.push(Known {
                         session_id: d.session_id.to_string(),
                         mls_key: B64(m.signature_key),
-                        identity: None,
                     });
                 }
             }
         }
-        for (fid, list) in known {
-            self.storage
-                .put(&known_key(&fid), &serde_json::to_vec(&list)?)?;
-        }
+        self.storage
+            .put(&known_key(&self.device.fid), &serde_json::to_vec(&known)?)?;
         self.storage.put(KNOWN_NOTED, b"1")?;
         Ok(())
     }
 
-    /// Whether the member was noted by [`Self::note_known_once`].
+    /// Whether the own device was noted by [`Self::note_known_once`].
     pub(super) fn was_member_before(
         &self,
         device: &DeviceId,
         key: &[u8],
     ) -> Result<bool, E2eeError> {
-        Ok(self
-            .known(&device.fid.to_string())?
-            .unwrap_or_default()
+        let known: Vec<Known> = match self.storage.get(&known_key(&device.fid.to_string()))? {
+            Some(raw) => serde_json::from_slice(&raw)?,
+            None => Vec::new(),
+        };
+        Ok(known
             .iter()
             .any(|k| k.session_id == device.session_id.as_ref() && k.mls_key.as_slice() == key))
-    }
-
-    /// The actor started fresh: none of their earlier devices is exempt any more.
-    pub(super) fn forget_known(&self, fid: &str) -> Result<(), E2eeError> {
-        // An empty list, not a missing one: the actor is no stranger.
-        self.storage.put(&known_key(fid), b"[]")?;
-        Ok(())
     }
 
     /// The device syncs and the DM request key that the personal group's members have not been
@@ -477,30 +654,98 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let mut group = self.active_group(gid)?;
         let others = self.own_leaves(&group, resolver)?;
-        let to: Vec<DeviceRef> = std::mem::take(&mut record.owed_sync)
-            .into_iter()
-            .filter(|d| others.contains(d))
-            .collect();
-        let request_key = std::mem::take(&mut record.owed_request_key);
+        // Nothing is owed to devices that left.
+        record.owed_sync.retain(|d| others.contains(d));
+        let to = record.owed_sync.clone();
+        let pair = self.request_key()?.filter(|_| !others.is_empty());
+        record.owed_request_key &= pair.is_some();
+        let pair = pair.filter(|_| record.owed_request_key);
         self.save_record(&record)?;
+        let mut offered = Offered {
+            synced: Vec::new(),
+            request_key: None,
+        };
         let mut out = Vec::new();
-        if !to.is_empty() {
-            out = self.device_sync_messages(&mut group, &to)?;
+        let make = || {
+            if !to.is_empty() {
+                out = self.device_sync_messages(&mut group, &to)?;
+                offered.synced = to;
+            }
+            if let Some(pair) = pair {
+                let body = AppBody::RequestKey {
+                    request_key: RequestKeyShare {
+                        key_id: pair.key_id.clone(),
+                        public: pair.public.clone(),
+                        private: B64(pair.private_bytes().to_vec()),
+                    },
+                };
+                out.push(self.app_message(&mut group, &body, others, None, None)?);
+                offered.request_key = Some(pair.key_id);
+            }
+            Ok(())
+        };
+        match make() {
+            // The rest goes out in the next epoch.
+            Ok(()) | Err(E2eeError::Limit(_)) => {}
+            Err(err) => return Err(err),
         }
-        if request_key
-            && !others.is_empty()
-            && let Some(pair) = self.request_key()?
-        {
-            let body = AppBody::RequestKey {
-                request_key: RequestKeyShare {
-                    key_id: pair.key_id.clone(),
-                    public: pair.public.clone(),
-                    private: B64(pair.private_bytes().to_vec()),
-                },
-            };
-            out.push(self.app_message(&mut group, &body, others, None, None)?);
-        }
+        self.offered = Some(offered);
         Ok(out)
+    }
+
+    /// The host took all messages that [`Self::settle_group`], a commit or
+    /// [`Self::request_key_share`] made last for the personal group `gid`: they are owed no
+    /// more. Without this call they are made again.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn owed_sent(&mut self, gid: &B64) -> Result<(), E2eeError> {
+        let Some(offered) = self.offered.take() else {
+            return Ok(());
+        };
+        let Ok(mut record) = self.record(gid) else {
+            return Ok(());
+        };
+        record.owed_sync.retain(|d| !offered.synced.contains(d));
+        // A key made meanwhile is still owed.
+        if offered.request_key.is_some()
+            && offered.request_key == self.request_key()?.map(|k| k.key_id.clone())
+        {
+            record.owed_request_key = false;
+        }
+        self.save_record(&record)
+    }
+
+    /// Fails unless `sender` is an approved, unrevoked own device in the personal group. No
+    /// exemption counts.
+    pub(super) fn check_own_sender(
+        &self,
+        group: &MlsGroup,
+        sender: &DeviceRef,
+        resolver: &dyn CertResolver,
+    ) -> Result<(), E2eeError> {
+        let mut found = false;
+        for m in group.members() {
+            let credential = HarmonyCredential::from_mls(&m.credential)?;
+            if device_ref(&credential.device()?) != *sender {
+                continue;
+            }
+            found = true;
+            let (device, identity) =
+                credential.validate_key(&m.signature_key, resolver, self.now_ms(), false)?;
+            if sender.fid != self.device.fid {
+                return Err(not_approved(sender));
+            }
+            if identity != self.identity_key() {
+                self.check_approved(&device, &identity, resolver)?;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(E2eeError::Verification("the sender is no member".into()))
+        }
     }
 
     /// The other devices in the personal group, if every leaf is an approved, unrevoked device
@@ -523,6 +768,11 @@ impl<S: Storage> E2eeEngine<S> {
                 Err(E2eeError::CertPending) => {
                     pending = true;
                     continue;
+                }
+                // A session that ended, until the host has it removed.
+                Err(E2eeError::InvalidCredential(_)) => {
+                    let device = HarmonyCredential::from_mls(&m.credential)?.device()?;
+                    return Err(not_approved(&device_ref(&device)));
                 }
                 Err(err) => return Err(err),
             };
@@ -547,4 +797,32 @@ impl<S: Storage> E2eeEngine<S> {
 
 pub(super) fn not_approved(d: &DeviceRef) -> E2eeError {
     E2eeError::NotApproved(format!("{}/{}", d.fid, d.session_id))
+}
+
+fn fid_of(credential: &Credential) -> Option<String> {
+    let device = HarmonyCredential::from_mls(credential).and_then(|c| c.device());
+    device.ok().map(|d| d.fid.to_string())
+}
+
+impl HeldLeaf {
+    /// The device's leaf, if it is still in the group.
+    fn leaf(&self, group: &MlsGroup) -> Option<Leaf> {
+        let leaf = Leaf::from(group.member_at(LeafNodeIndex::new(self.index))?);
+        let device = HarmonyCredential::from_mls(&leaf.credential).and_then(|c| c.device());
+        (device.ok().map(|d| device_ref(&d)) == Some(self.held.device.clone())).then_some(leaf)
+    }
+}
+
+impl GroupRecord {
+    /// Notes a member that holds the group; whether it is new.
+    fn hold(&mut self, leaf: HeldLeaf) -> bool {
+        let new = !self
+            .unapproved
+            .iter()
+            .any(|h| h.index == leaf.index && h.held.device == leaf.held.device);
+        if new {
+            self.unapproved.push(leaf);
+        }
+        new
+    }
 }

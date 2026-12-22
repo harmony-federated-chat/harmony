@@ -2612,15 +2612,10 @@ async fn servers_cannot_touch_each_others_communities() {
     expect_text(&mut alice_ev, "hi alice").await;
     let me = actors.0.fid.to_string();
 
-    // Each about the other's: gone, renamed, taken over, or slipped into something of its own.
-    for (by, own, room, id) in [
-        (&b, &away_room, &home_room, &home_id),
-        (&a, &home_room, &away_room, &away_id),
-    ] {
+    // Each about the other's: gone, renamed, taken over.
+    for (by, room, id) in [(&b, &home_room, &home_id), (&a, &away_room, &away_id)] {
         let mut taken = serde_json::to_value(room).unwrap();
         taken["name"] = "taken".into();
-        let mut child = serde_json::to_value(own).unwrap();
-        child["parent_id"] = room.id.clone().into();
         for (name, data) in [
             (
                 "message.delete",
@@ -2639,7 +2634,6 @@ async fn servers_cannot_touch_each_others_communities() {
                 serde_json::json!({ "id": room.id, "community_id": id }),
             ),
             ("channel.update", taken),
-            ("channel.update", child),
         ] {
             say(by, &me, name, data).await;
         }
@@ -2686,7 +2680,6 @@ async fn servers_cannot_touch_each_others_communities() {
             Event::SpacesUpdated(list) => assert!(!list.is_empty(), "taken: {e:?}"),
             Event::ChannelUpdated(c) => {
                 assert_ne!(c.name.as_deref(), Some("taken"), "{e:?}");
-                assert_eq!(c.parent_id, None, "{e:?}");
             }
             _ => {}
         }

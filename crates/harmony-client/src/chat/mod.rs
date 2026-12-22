@@ -37,6 +37,7 @@ mod moderation;
 mod profiles;
 mod push;
 mod renew;
+mod scope;
 mod spaces;
 mod status;
 mod storage;

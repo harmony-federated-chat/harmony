@@ -24,6 +24,11 @@ fn is_refused<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
     matches!(r, Err(E2eeError::NotApproved(_)))
 }
 
+/// The device that holds the group.
+fn held(w: &mut World, d: &DeviceRef, gid: &B64) -> Option<DeviceRef> {
+    w.engine(d).held_by(gid).map(|h| h.device)
+}
+
 fn info(w: &World, gid: &B64) -> (Group, GroupInfoResponse) {
     let hg = w.host.group(gid);
     (
@@ -195,7 +200,7 @@ fn a_device_sync_waits_until_all_leaves_are_approved() {
     // Alone in there with the old device, the new one has to join to be able to remove it.
     w.external_join(&new, &gid, CommitKind::ExternalJoin);
     w.dev(&new).inbox.clear();
-    assert!(w.engine(&new).held_by(&gid).is_some());
+    assert!(held(&mut w, &new, &gid).is_some());
     let third = w.add_unapproved_device(ALICE, "a3");
     approve(&mut w, &new, &third);
     w.reconcile(&gid, &new, std::slice::from_ref(&third), &[], false)
@@ -204,7 +209,7 @@ fn a_device_sync_waits_until_all_leaves_are_approved() {
     assert!(!synced(&mut w), "the old device could read it");
     w.reconcile(&gid, &new, &[], std::slice::from_ref(&old), false)
         .unwrap();
-    assert_eq!(w.engine(&new).held_by(&gid), None);
+    assert_eq!(held(&mut w, &new, &gid), None);
     assert!(synced(&mut w), "it goes out once the old device is gone");
 }
 
@@ -224,11 +229,11 @@ fn a_refused_device_is_not_let_in_by_a_resync() {
     let joined = join(&mut w, &b, &gid, common::HOST, CommitKind::Resync);
     assert!(is_refused(&joined), "{joined:?}");
     assert_eq!(w.engine(&b).group_epoch(&gid), Some(epoch), "it stays");
-    assert_eq!(w.engine(&b).held_by(&gid), Some(x.clone()));
+    assert_eq!(held(&mut w, &b, &gid), Some(x.clone()));
     // Alice approves the device after all.
     approve(&mut w, &dref(ALICE, "a1"), &x);
     process(&mut w, &b, &c).unwrap();
-    assert_eq!(w.engine(&b).held_by(&gid), None);
+    assert_eq!(held(&mut w, &b, &gid), None);
     say(&mut w, &b, &gid).unwrap();
 }
 
@@ -252,7 +257,7 @@ fn a_group_recovers_when_the_refused_device_is_removed() {
     w.engine(&b)
         .external_join_accepted(&gid, &req.commit)
         .unwrap();
-    assert_eq!(w.engine(&b).held_by(&gid), None);
+    assert_eq!(held(&mut w, &b, &gid), None);
     say(&mut w, &b, &gid).unwrap();
 }
 
@@ -277,7 +282,7 @@ fn nothing_is_sent_in_a_group_that_came_with_an_unapproved_device() {
             w.external_join(&b, &gid, CommitKind::ExternalJoin);
         }
         w.pump();
-        assert_eq!(w.engine(&b).held_by(&gid), Some(x.clone()));
+        assert_eq!(held(&mut w, &b, &gid), Some(x.clone()));
         let sent = say(&mut w, &b, &gid);
         assert!(is_refused(&sent), "welcome {welcome}: {sent:?}");
         w.reconcile(&gid, &a, &[], std::slice::from_ref(&x), false)
@@ -337,12 +342,12 @@ fn members_from_before_approvals_stay_accepted() {
     w.before_approvals(&b);
     // Bob loses his state and joins again: he knows alice's device.
     w.external_join(&b, &gid, CommitKind::Resync);
-    assert_eq!(w.engine(&b).held_by(&gid), None);
+    assert_eq!(held(&mut w, &b, &gid), None);
     say(&mut w, &b, &gid).unwrap();
     // Carol has never seen alice: trust on first use, as for a root.
     let c = w.add_device("carol@c.example", "c1");
     w.external_join(&c, &gid, CommitKind::ExternalJoin);
-    assert_eq!(w.engine(&c).held_by(&gid), None);
+    assert_eq!(held(&mut w, &c, &gid), None);
     say(&mut w, &c, &gid).unwrap();
     // Another device of alice that turns up later is not covered.
     let x = w.add_unapproved_device(ALICE, "ax");
@@ -352,7 +357,7 @@ fn members_from_before_approvals_stay_accepted() {
         let r = process(&mut w, &c, &e);
         assert!(r.is_ok() || is_refused(&r), "{r:?}");
     }
-    assert_eq!(w.engine(&c).held_by(&gid), Some(x));
+    assert_eq!(held(&mut w, &c, &gid), Some(x));
     assert_eq!(host_of(GroupKind::Scope, None), common::HOST);
     let _ = a;
 }
@@ -370,7 +375,7 @@ fn an_empty_approvals_answer_after_a_root_is_a_rollback() {
     let x = w.add_unapproved_device("carol@c.example", "cx");
     let other = w.create_group(&x, GroupKind::Scope, Some(COMMUNITY), None);
     w.external_join(&b, &other, CommitKind::ExternalJoin);
-    assert_eq!(w.engine(&b).held_by(&other), Some(x));
+    assert_eq!(held(&mut w, &b, &other), Some(x));
 }
 
 fn is_mismatch<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
@@ -428,7 +433,7 @@ fn nothing_is_encrypted_for_a_channel_in_a_group_that_is_not_its() {
         ChannelGroup::scope(&general.host, GENERAL, &scope.0, B64(vec![1; 32])),
         ChannelGroup::scope(&general.host, GENERAL, "01OTHER", scope.1.clone()),
         ChannelGroup::scope("evil.example", GENERAL, &scope.0, scope.1.clone()),
-        ChannelGroup::dm(&general.host, GENERAL),
+        ChannelGroup::dm(&general.host, GENERAL, [], false),
     ] {
         let r = say_in(&mut w, &a, &community, GENERAL, &wrong);
         assert!(is_mismatch(&r), "{wrong:?}: {r:?}");
@@ -551,4 +556,527 @@ fn keys_of_a_channels_older_groups_are_still_shared() {
         .home
         .clone();
     assert_eq!(home.unwrap().community_id.as_deref(), Some(COMMUNITY));
+}
+
+/// `b` joins a group whose tree holds alice's unapproved `ax`: it is held.
+fn joined_held(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64) {
+    let a = w.add_device(ALICE, "a1");
+    let b = w.add_device(BOB, "b1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.engine(&a).lax = true;
+    let x = w.add_unapproved_device(ALICE, "ax");
+    w.external_join(&x, &gid, CommitKind::ExternalJoin);
+    w.pump();
+    w.external_join(&b, &gid, CommitKind::ExternalJoin);
+    w.pump();
+    assert_eq!(held(w, &b, &gid), Some(x.clone()));
+    (a, b, x, gid)
+}
+
+/// A commit whose update path gives the device's leaf a new MLS key, with a credential it
+/// signed itself.
+fn rekey(w: &mut World, d: &DeviceRef, gid: &B64) -> CommitRequest {
+    let e = w.engine(d);
+    let mut group = e.active_group(gid).unwrap();
+    let mut record = e.record(gid).unwrap();
+    let old = e.signer(&record.mls_key).unwrap();
+    e.rotate_mls_key().unwrap();
+    let new = e.signer(&e.device.mls_key).unwrap();
+    let bundle = group
+        .commit_builder()
+        .force_self_update(true)
+        .load_psks(e.storage.mls())
+        .unwrap()
+        .create_group_info(true)
+        .use_ratchet_tree_extension(true)
+        .build_with_new_signer(
+            &e.crypto,
+            &e.crypto,
+            &old,
+            openmls::credentials::NewSignerBundle {
+                signer: &new,
+                credential_with_key: e.credential_with_key().unwrap(),
+            },
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&e.provider())
+        .unwrap();
+    let commit = mls_out_bytes(bundle.commit()).unwrap();
+    let info = bundle.group_info().cloned().unwrap();
+    record.pending_commit = Some(commit.clone());
+    e.save_record(&record).unwrap();
+    CommitRequest {
+        group_id: gid.clone(),
+        epoch: group.epoch().as_u64(),
+        kind: CommitKind::Update,
+        lease_id: None,
+        commit,
+        group_info: mls_out_bytes(&MlsMessageOut::from(info)).unwrap(),
+        welcome: None,
+    }
+}
+
+/// H2: an update path with a new MLS key does not release the group.
+#[test]
+fn a_held_device_with_a_new_key_still_holds_the_group() {
+    let mut w = World::new();
+    let (a, b, x, gid) = joined_held(&mut w);
+    let req = rekey(&mut w, &x, &gid);
+    w.post_and_deliver(&req, &x, &[], &[], &[]).unwrap();
+    w.pump();
+    let epoch = w.host.group(&gid).group.epoch;
+    assert_eq!(w.engine(&b).group_epoch(&gid), Some(epoch));
+    assert_eq!(held(&mut w, &b, &gid), Some(x.clone()));
+    let sent = say(&mut w, &b, &gid);
+    assert!(is_refused(&sent), "{sent:?}");
+    // The honest one may do the same, and the removal frees the group.
+    let req = rekey(&mut w, &a, &gid);
+    w.post_and_deliver(&req, &a, &[], &[], &[]).unwrap();
+    w.pump();
+    w.reconcile(&gid, &a, &[], &[x], false).unwrap();
+    w.pump();
+    say(&mut w, &b, &gid).unwrap();
+}
+
+/// H2: an update path that names another device of the same user.
+#[test]
+fn a_leaf_does_not_become_another_device() {
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let a2 = w.add_device(ALICE, "a2");
+    let (identity, cert) = w.identities[&a2].clone();
+    let e = w.engine(&a);
+    e.identity = identity;
+    e.cert = cert;
+    let req = rekey(&mut w, &a, &gid);
+    w.host.post_commit(&req, &a).unwrap();
+    let c = w.host.group(&gid).commits.last().unwrap().clone();
+    let r = process(&mut w, &b, &c);
+    assert!(is_refused(&r), "{r:?}");
+}
+
+/// H2: what a device without approval sends to the personal group is not taken.
+#[test]
+fn a_device_without_approval_syncs_nothing() {
+    let mut w = World::new();
+    let a1 = w.add_device(ALICE, "a1");
+    let gid = w.create_group(&a1, GroupKind::Personal, None, None);
+    w.engine(&a1).lax = true;
+    let x = w.add_unapproved_device(ALICE, "ax");
+    w.external_join(&x, &gid, CommitKind::ExternalJoin);
+    w.pump();
+    let a2 = w.add_device(ALICE, "a2");
+    w.external_join(&a2, &gid, CommitKind::ExternalJoin);
+    let c = next_commit(&mut w, &x);
+    process(&mut w, &x, &c).unwrap();
+    let req = rekey(&mut w, &x, &gid);
+    w.host.post_commit(&req, &x).unwrap();
+    let resolver = w.resolver.clone();
+    w.engine(&x).commit_accepted(&gid, &resolver).unwrap();
+    let c = w.host.group(&gid).commits.last().unwrap().clone();
+    process(&mut w, &a2, &c).unwrap();
+    w.engine(&x).lax = true;
+    w.engine(&x).vault_create().unwrap();
+    let e = w.engine(&x);
+    let mut group = e.active_group(&gid).unwrap();
+    let to = std::slice::from_ref(&a2);
+    let sync = e.device_sync_messages(&mut group, to).unwrap();
+    w.route_app(&x, &sync[0]);
+    let Some(Ev::App(msg)) = w.dev(&a2).inbox.pop_back() else {
+        panic!("no message")
+    };
+    let r = w.engine(&a2).process_app_message(&msg, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    assert_eq!(w.engine(&a2).vault_id().unwrap(), None);
+}
+
+/// H3: a call takes no keys from a group with a device without approval.
+#[test]
+fn a_held_group_gives_no_call_keys() {
+    let mut w = World::new();
+    let (a, b, x, gid) = joined_held(&mut w);
+    let expected = w.expected(GENERAL, &gid);
+    let r = w.engine(&b).media_secret(&gid, &expected);
+    assert!(is_refused(&r), "{r:?}");
+    w.reconcile(&gid, &a, &[], &[x], false).unwrap();
+    w.pump();
+    w.engine(&b).media_secret(&gid, &expected).unwrap();
+}
+
+/// H3: nor while the device is let in to be removed.
+#[test]
+fn a_group_joined_to_remove_a_device_gives_no_call_keys() {
+    let mut w = World::new();
+    let (_, b, gid) = community(&mut w);
+    let expected = w.expected(GENERAL, &gid);
+    w.engine(&b).media_secret(&gid, &expected).unwrap();
+    let x = w.add_unapproved_device(ALICE, "ax");
+    w.external_join(&x, &gid, CommitKind::ExternalJoin);
+    let c = next_commit(&mut w, &b);
+    assert!(is_refused(&process(&mut w, &b, &c)));
+    let r = w.engine(&b).media_secret(&gid, &expected);
+    assert!(is_refused(&r), "{r:?}");
+    let leaving = std::slice::from_ref(&x);
+    assert!(w.engine(&b).join_to_remove(&gid, leaving).unwrap());
+    w.external_join(&b, &gid, CommitKind::Resync);
+    let r = w.engine(&b).media_secret(&gid, &expected);
+    assert!(is_refused(&r), "{r:?}");
+}
+
+/// Carol joins two groups with alice while alice's home server shows no root. The second one
+/// holds the slipped in `ax`. Then the server shows the root.
+fn without_a_root(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
+    let a = w.add_device(ALICE, "a1");
+    let shown = w.resolver.1.write().unwrap().remove(ALICE).unwrap();
+    let c = w.add_device("carol@c.example", "c1");
+    let clean = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    let other = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    let x = w.add_unapproved_device(ALICE, "ax");
+    w.engine(&a).lax = true;
+    w.external_join(&x, &other, CommitKind::ExternalJoin);
+    w.pump();
+    for gid in [&clean, &other] {
+        w.external_join(&c, gid, CommitKind::ExternalJoin);
+        assert_eq!(held(w, &c, gid), None);
+        say(w, &c, gid).unwrap();
+    }
+    w.pump();
+    w.engine(&a).lax = false;
+    w.resolver.1.write().unwrap().insert(ALICE.into(), shown);
+    (a, c, x, clean, other)
+}
+
+/// H4: when the root shows up, whoever it does not name holds the groups they are in already.
+#[test]
+fn the_first_root_ends_what_was_accepted_without_one() {
+    let mut w = World::new();
+    let (a, c, x, clean, other) = without_a_root(&mut w);
+    // Seen in another group than the one with the slipped in device.
+    let a2 = w.add_device(ALICE, "a2");
+    w.reconcile(&clean, &a, &[a2], &[], false).unwrap();
+    w.pump();
+    assert_eq!(held(&mut w, &c, &clean), None);
+    say(&mut w, &c, &clean).unwrap();
+    assert_eq!(held(&mut w, &c, &other), Some(x));
+    let sent = say(&mut w, &c, &other);
+    assert!(is_refused(&sent), "{sent:?}");
+    assert_eq!(w.engine(&c).take_newly_held(), [other]);
+}
+
+/// A resolver that is still asking for the certificates of one device.
+struct Slow {
+    inner: common::TestResolver,
+    slow: DeviceRef,
+}
+
+impl CertResolver for Slow {
+    fn session_certs(
+        &self,
+        fid: &harmony_core::fid::Fid,
+        session_id: &harmony_core::session_id::SessionId,
+    ) -> Lookup<crate::SessionCerts> {
+        if self.slow.session_id == session_id.as_ref() {
+            return Lookup::Pending;
+        }
+        self.inner.session_certs(fid, session_id)
+    }
+
+    fn approvals(
+        &self,
+        fid: &harmony_core::fid::Fid,
+        session_id: &harmony_core::session_id::SessionId,
+    ) -> Lookup<Vec<ApprovalStatement>> {
+        self.inner.approvals(fid, session_id)
+    }
+}
+
+/// H4: a certificate that is not there at that moment: nothing goes out until it is.
+#[test]
+fn a_member_that_cannot_be_checked_yet_is_not_forgotten() {
+    let mut w = World::new();
+    let (a, c, x, clean, other) = without_a_root(&mut w);
+    let a2 = w.add_device(ALICE, "a2");
+    w.reconcile(&clean, &a, &[a2], &[], false).unwrap();
+    let e = next_commit(&mut w, &c);
+    let slow = Slow {
+        inner: w.resolver.clone(),
+        slow: x.clone(),
+    };
+    w.engine(&c).process_commit(&e, &slow).unwrap();
+    let sent = say(&mut w, &c, &other);
+    assert!(matches!(sent, Err(E2eeError::CertPending)), "{sent:?}");
+    let r = w.engine(&c).settle_group(&other, &slow);
+    assert!(matches!(r, Err(E2eeError::CertPending)), "{r:?}");
+    let resolver = w.resolver.clone();
+    let r = w.engine(&c).settle_group(&other, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    assert_eq!(held(&mut w, &c, &other), Some(x));
+}
+
+/// H4: a device that got in before the update, of an actor whose root is there.
+#[test]
+fn the_update_does_not_excuse_a_device_the_root_does_not_name() {
+    let mut w = World::new();
+    let (_, b, gid) = community(&mut w);
+    let x = w.add_unapproved_device(ALICE, "ax");
+    w.engine(&b).lax = true;
+    w.external_join(&x, &gid, CommitKind::ExternalJoin);
+    let c = next_commit(&mut w, &b);
+    process(&mut w, &b, &c).unwrap();
+    w.before_approvals(&b);
+    let resolver = w.resolver.clone();
+    let r = w.engine(&b).settle_group(&gid, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    assert_eq!(held(&mut w, &b, &gid), Some(x));
+}
+
+/// H11: an older version of the engine used the store in between and forgot that the group is
+/// held.
+#[test]
+fn a_downgrade_does_not_release_a_held_group() {
+    let mut w = World::new();
+    let (_, b, x, gid) = joined_held(&mut w);
+    let raw = w.engine(&b).storage().get(&group_key(&gid)).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+    for new in ["refused", "refused_leaves", "unapproved", "rules"] {
+        record.as_object_mut().unwrap().remove(new);
+    }
+    let raw = serde_json::to_vec(&record).unwrap();
+    w.engine(&b).storage().put(&group_key(&gid), &raw).unwrap();
+    let resolver = w.resolver.clone();
+    let r = w.engine(&b).settle_group(&gid, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    assert_eq!(held(&mut w, &b, &gid), Some(x));
+}
+
+/// H7: somebody who has not updated yet, whose device has another MLS key in the next group,
+/// and who has a second device there.
+#[test]
+fn an_actor_without_a_root_silences_no_new_group() {
+    let mut w = World::new();
+    let (a, b, _) = community(&mut w);
+    let b2 = w.add_device(BOB, "b2");
+    w.resolver.1.write().unwrap().remove(BOB);
+    w.before_approvals(&a);
+    let next = w.create_group(&b, GroupKind::Scope, Some(COMMUNITY), None);
+    w.engine(&b).lax = true;
+    w.engine(&b2).lax = true;
+    w.external_join(&b2, &next, CommitKind::ExternalJoin);
+    w.pump();
+    w.external_join(&b, &next, CommitKind::Resync);
+    w.pump();
+    w.external_join(&a, &next, CommitKind::ExternalJoin);
+    assert_eq!(held(&mut w, &a, &next), None);
+    say(&mut w, &a, &next).unwrap();
+}
+
+fn nothing_leaves(w: &mut World, d: &DeviceRef, dm: &B64, as_dm: &ChannelGroup, m: &DeviceRef) {
+    let r = say_in(w, d, dm, DM, as_dm);
+    assert!(is_refused(&r), "{r:?}");
+    let r = w.engine(d).media_secret(dm, as_dm);
+    assert!(is_refused(&r), "{r:?}");
+    let ev = wants(w, dm, DM, dm, m);
+    let r = w.engine(d).answer_history_request(&ev, as_dm);
+    assert!(!matches!(&r, Ok(sent) if !sent.is_empty()), "{r:?}");
+}
+
+/// H1: an approved device of somebody who is not in the DM, by a commit.
+#[test]
+fn a_dm_takes_no_device_of_a_third_person() {
+    for fixed in [true, false] {
+        let mut w = World::new();
+        let people = vec![ALICE.into(), BOB.into()];
+        w.participants.insert(DM.into(), (people, fixed));
+        let (a, _, dm, _) = dm_and_community(&mut w);
+        let as_dm = w.expected(DM, &dm);
+        say_in(&mut w, &a, &dm, DM, &as_dm).unwrap();
+        let m = dref(MALLORY, "m1");
+        w.engine(&m).lax = true;
+        w.external_join(&m, &dm, CommitKind::ExternalJoin);
+        let c = next_commit(&mut w, &a);
+        let r = process(&mut w, &a, &c);
+        assert!(is_refused(&r), "{r:?}");
+        let why = w.engine(&a).held_by(&dm).unwrap();
+        assert_eq!((why.device, why.reason), (m.clone(), HoldReason::NotInDm));
+        nothing_leaves(&mut w, &a, &dm, &as_dm, &m);
+    }
+}
+
+/// H1: the same by a tree, and by a commit from before it was known who is in the DM.
+#[test]
+fn nothing_is_sent_in_a_dm_with_a_third_person() {
+    for known in [true, false] {
+        let mut w = World::new();
+        let people = vec![ALICE.into(), BOB.into()];
+        w.participants.insert(DM.into(), (people, true));
+        let (_, b, dm, _) = dm_and_community(&mut w);
+        let as_dm = w.expected(DM, &dm);
+        let m = dref(MALLORY, "m1");
+        w.external_join(&m, &dm, CommitKind::ExternalJoin);
+        w.pump();
+        let a2 = w.add_device(ALICE, "a2");
+        if known {
+            w.engine(&a2).note_participants(&as_dm).unwrap();
+        }
+        w.external_join(&a2, &dm, CommitKind::ExternalJoin);
+        w.pump();
+        for d in [&a2, &b] {
+            nothing_leaves(&mut w, d, &dm, &as_dm, &m);
+            let why = w.engine(d).held_by(&dm).unwrap();
+            assert_eq!((why.device, why.reason), (m.clone(), HoldReason::NotInDm));
+        }
+        w.reconcile(&dm, &b, &[], &[m], false).unwrap();
+        w.pump();
+        let resolver = w.resolver.clone();
+        for d in [&a2, &b] {
+            w.engine(d).settle_group(&dm, &resolver).unwrap();
+            say_in(&mut w, d, &dm, DM, &as_dm).unwrap();
+        }
+    }
+}
+
+/// H1: the host says later that somebody else is in the DM. A one-to-one DM keeps its people;
+/// in a group DM it is told.
+#[test]
+fn who_is_in_a_dm_does_not_change_silently() {
+    let mut w = World::new();
+    let people = |more: &[&str]| -> Vec<String> {
+        let all = [ALICE, BOB].into_iter().chain(more.iter().copied());
+        all.map(String::from).collect()
+    };
+    w.participants.insert(DM.into(), (people(&[]), true));
+    let (a, _, dm, _) = dm_and_community(&mut w);
+    let as_dm = w.expected(DM, &dm);
+    let host = as_dm.host.clone();
+    say_in(&mut w, &a, &dm, DM, &as_dm).unwrap();
+    for fixed in [true, false] {
+        let other = ChannelGroup::dm(&host, DM, people(&[MALLORY]), fixed);
+        let r = say_in(&mut w, &a, &dm, DM, &other);
+        assert!(is_mismatch(&r), "{r:?}");
+    }
+    // The other one deleted their account.
+    let alone = ChannelGroup::dm(&host, DM, [ALICE.to_owned()], true);
+    say_in(&mut w, &a, &dm, DM, &alone).unwrap();
+    assert_eq!(w.engine(&a).participant_changes(&host, DM).unwrap(), []);
+
+    let e = w.engine(&a);
+    let group = |more: &[&str]| ChannelGroup::dm(&host, "01GROUPDM", people(more), false);
+    assert!(!e.note_participants(&group(&["carol@c.example"])).unwrap());
+    assert!(e.note_participants(&group(&[MALLORY])).unwrap());
+    assert!(!e.note_participants(&group(&[MALLORY])).unwrap());
+    let told = e.participant_changes(&host, "01GROUPDM").unwrap();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].added, [MALLORY.to_owned()].into());
+    assert_eq!(told[0].removed, ["carol@c.example".to_owned()].into());
+    // Three people are no one-to-one DM.
+    let three = ChannelGroup::dm(&host, "01THREE", people(&[MALLORY]), true);
+    let r = e.note_participants(&three);
+    assert!(is_mismatch(&r), "{r:?}");
+}
+
+/// H8: what could not be sent is made again until the host took it.
+#[test]
+fn a_device_sync_stays_owed_until_it_is_sent() {
+    let mut w = World::new();
+    let a1 = w.add_device(ALICE, "a1");
+    let resolver = w.resolver.clone();
+    w.engine(&a1).rotate_request_key(&resolver).unwrap();
+    let gid = w.create_group(&a1, GroupKind::Personal, None, None);
+    let a2 = w.add_device(ALICE, "a2");
+    let req = join(&mut w, &a2, &gid, "a.example", CommitKind::ExternalJoin).unwrap();
+    w.host.post_commit(&req, &a2).unwrap();
+    let c = w.host.group(&gid).commits.last().unwrap().clone();
+    let CommitOutcome::Applied { outgoing, .. } = process(&mut w, &a1, &c).unwrap() else {
+        panic!("not applied")
+    };
+    assert_eq!(outgoing.len(), 1);
+    // The post failed, and the app was started again.
+    let store = crate::MemoryStore::import(&w.engine(&a1).storage().export().unwrap()).unwrap();
+    let clock = w.clock.clone();
+    w.dev(&a1).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
+    let e = w.engine(&a1);
+    assert_eq!(e.settle_group(&gid, &resolver).unwrap().len(), 1);
+    e.owed_sent(&gid).unwrap();
+    assert_eq!(e.settle_group(&gid, &resolver).unwrap(), []);
+    // The same for the request key.
+    assert_eq!(e.request_key_share(&resolver).unwrap().len(), 1);
+    assert_eq!(e.settle_group(&gid, &resolver).unwrap().len(), 1);
+    e.owed_sent(&gid).unwrap();
+    assert_eq!(e.settle_group(&gid, &resolver).unwrap(), []);
+}
+
+/// H9: an own device whose session ended keeps the sync back, and is no error of its own.
+#[test]
+fn a_revoked_own_device_keeps_the_sync_back() {
+    let mut w = World::new();
+    let a1 = w.add_device(ALICE, "a1");
+    let gid = w.create_group(&a1, GroupKind::Personal, None, None);
+    let a2 = w.add_device(ALICE, "a2");
+    w.reconcile(&gid, &a1, std::slice::from_ref(&a2), &[], false);
+    w.pump();
+    w.resolver.revoke(&a2, w.clock.ms());
+    let a3 = w.add_device(ALICE, "a3");
+    w.reconcile(&gid, &a1, &[a3], &[], false).unwrap();
+    let resolver = w.resolver.clone();
+    let r = w.engine(&a1).settle_group(&gid, &resolver);
+    assert!(is_refused(&r), "{r:?}");
+    w.reconcile(&gid, &a1, &[], &[a2], false).unwrap();
+    assert_eq!(w.engine(&a1).settle_group(&gid, &resolver).unwrap(), []);
+}
+
+/// H6: another server makes a group with the id of a group this device has not joined yet. The
+/// real one can still be joined, by a `GroupInfo` and by a Welcome.
+#[test]
+fn a_group_id_taken_by_another_server_gives_way() {
+    for welcome in [true, false] {
+        let mut w = World::new();
+        let a = w.add_device(ALICE, "a1");
+        let b = w.add_device(BOB, "b1");
+        let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+        w.bind_channel(GENERAL, &gid);
+        take_id(&mut w, &b, &gid);
+        assert_eq!(w.engine(&b).group_host(&gid), None);
+        assert_eq!(w.engine(&b).known_hosts().unwrap(), []);
+        if welcome {
+            w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false)
+                .unwrap();
+        } else {
+            w.external_join(&b, &gid, CommitKind::ExternalJoin);
+        }
+        w.pump();
+        say(&mut w, &b, &gid).unwrap();
+        assert_eq!(w.engine(&b).group_host(&gid).as_deref(), Some(common::HOST));
+        // Used now: it never gives way again.
+        let home = Home {
+            host: "evil.example".into(),
+            community_id: Some(COMMUNITY.into()),
+            channel_id: None,
+        };
+        let r = w.engine(&b).gives_way(&gid, &home);
+        assert!(is_mismatch(&r), "{r:?}");
+    }
+}
+
+/// `d` joined a group of evil.example with the id `gid`, as far as its store says.
+fn take_id(w: &mut World, d: &DeviceRef, gid: &B64) {
+    let lease = GroupNeeded {
+        lease_id: "l".into(),
+        kind: GroupKind::Scope,
+        community_id: Some(COMMUNITY.into()),
+        scope_id: Some(B64(vec![0xAB; 32])),
+        channel_id: None,
+        expires_at: u64::MAX,
+    };
+    let e = w.engine(d);
+    let evil = e.create_group("evil.example", &lease).unwrap().group_id;
+    let mut record = e.record(&evil).unwrap();
+    record.group_id = gid.clone();
+    e.note_group_home(gid, &Home::of(&record.ext)).unwrap();
+    e.save_record(&record).unwrap();
+    for (key, raw) in e.storage.scan(&format!("hk/{evil}/")).unwrap() {
+        let key = key.replacen(&evil.to_string(), &gid.to_string(), 1);
+        e.storage.put(&key, &raw).unwrap();
+    }
 }

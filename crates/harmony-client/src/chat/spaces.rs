@@ -361,8 +361,8 @@ impl<S: ClientStorage> Inner<S> {
     /// the space list.
     pub(crate) fn on_community(&self, name: &str, data: &Value) -> ChatResult<()> {
         if name == "community.create" {
-            if let Ok(view) = serde_json::from_value::<CommunityView>(data.clone()) {
-                self.remember_view(&view)?;
+            if let Ok(mut view) = serde_json::from_value::<CommunityView>(data.clone()) {
+                self.remember_view(&mut view)?;
             }
             return Ok(());
         }

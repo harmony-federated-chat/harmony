@@ -58,7 +58,9 @@ mod channel;
 mod hostile_tests;
 mod keys;
 mod trust;
+pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
+pub use trust::{Held, HoldReason};
 use trust::{HeldLeaf, KNOWN_NOTED};
 
 /// Maximum key package lifetime (§4.2.5).
@@ -319,11 +321,11 @@ struct GroupRecord {
     unconfirmed_epoch: Option<u64>,
     /// The device without approval that the next commit adds; the group stays before it.
     #[serde(default)]
-    refused: Option<DeviceRef>,
+    refused: Option<Held>,
     /// The host wants that device out, which takes a member at the group's epoch.
     #[serde(default)]
     refused_leaves: bool,
-    /// Members without approval that were in the group when this device joined.
+    /// Members that hold the group and were in it when this device joined, or were found later.
     #[serde(default)]
     unapproved: Vec<HeldLeaf>,
     /// New devices of this actor that still get a device sync (personal group).
@@ -332,13 +334,16 @@ struct GroupRecord {
     /// The other devices still get the DM request key (personal group).
     #[serde(default)]
     owed_request_key: bool,
+    /// The version of the membership rules the members were checked by ([`trust::RULES`]).
+    #[serde(default)]
+    rules: u32,
 }
 
 impl GroupRecord {
-    fn held_by(&self) -> Option<DeviceRef> {
+    fn held_by(&self) -> Option<Held> {
         self.refused
             .clone()
-            .or_else(|| self.unapproved.first().map(|h| h.device.clone()))
+            .or_else(|| self.unapproved.first().map(|h| h.held.clone()))
     }
 }
 
@@ -476,7 +481,11 @@ pub struct E2eeEngine<S: Storage> {
     /// Set when a message proves a key ([`Self::take_key_proven`]).
     key_newly_proven: bool,
     /// The leaf the commit being processed was refused for.
-    refused_leaf: Option<DeviceRef>,
+    refused_leaf: Option<Held>,
+    /// Groups that a later look at their members found to be held.
+    newly_held: Vec<B64>,
+    /// The messages for the personal group that wait for [`Self::owed_sent`].
+    offered: Option<trust::Offered>,
     /// The engine of an attacker, which skips its own checks of who is in a group.
     #[cfg(test)]
     lax: bool,
@@ -546,6 +555,8 @@ impl<S: Storage> E2eeEngine<S> {
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
             refused_leaf: None,
+            newly_held: Vec::new(),
+            offered: None,
             #[cfg(test)]
             lax: false,
         };
@@ -580,6 +591,8 @@ impl<S: Storage> E2eeEngine<S> {
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
             refused_leaf: None,
+            newly_held: Vec::new(),
+            offered: None,
             #[cfg(test)]
             lax: false,
         };
@@ -872,8 +885,9 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// # Errors
     ///
-    /// [`E2eeError::GroupMismatch`] if the group is not the one `expected` describes; or if it
-    /// is unknown or this device is not in it.
+    /// [`E2eeError::GroupMismatch`] if the group is not the one `expected` describes;
+    /// [`E2eeError::NotApproved`] while the group is held ([`Self::held_by`]); or if it is
+    /// unknown or this device is not in it.
     pub fn media_secret(
         &self,
         gid: &B64,
@@ -881,7 +895,8 @@ impl<S: Storage> E2eeEngine<S> {
     ) -> Result<MediaSecret, E2eeError> {
         let channel_id = &expected.channel_id;
         let group = self.active_group(gid)?;
-        self.channel_group(gid, channel_id, expected)?;
+        let record = self.channel_group(gid, channel_id, expected)?;
+        self.check_not_held(&record, &group)?;
         let exported = group
             .export_secret(
                 &self.crypto,
@@ -912,7 +927,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If storage fails.
-    pub fn forget_group(&mut self, gid: &B64) -> Result<(), E2eeError> {
+    pub fn forget_group(&self, gid: &B64) -> Result<(), E2eeError> {
         if let Some(mut g) = self.load_group(gid)? {
             g.delete(self.storage.mls()).map_err(E2eeError::mls)?;
         }
@@ -1022,6 +1037,7 @@ impl<S: Storage> E2eeEngine<S> {
             unapproved,
             owed_sync: Vec::new(),
             owed_request_key: false,
+            rules: trust::RULES,
         })?;
         if secret {
             self.clear_rejoin(&B64(group.group_id().as_slice().to_vec()))?;
@@ -1252,11 +1268,7 @@ impl<S: Storage> E2eeEngine<S> {
         resolver: &dyn CertResolver,
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
         match self.settle_group(gid, resolver) {
-            Err(
-                E2eeError::CertPending
-                | E2eeError::NotApproved(_)
-                | E2eeError::InvalidCredential(_),
-            ) => Ok(Vec::new()),
+            Err(E2eeError::CertPending | E2eeError::NotApproved(_)) => Ok(Vec::new()),
             other => other,
         }
     }
@@ -1310,6 +1322,19 @@ impl<S: Storage> E2eeEngine<S> {
         kind: CommitKind,
         resolver: &dyn CertResolver,
     ) -> Result<CommitRequest, E2eeError> {
+        let joined = self.join_external(host, group, info, kind, resolver);
+        self.recheck(None, resolver)?;
+        joined
+    }
+
+    fn join_external(
+        &mut self,
+        host: &str,
+        group: &Group,
+        info: &GroupInfoResponse,
+        kind: CommitKind,
+        resolver: &dyn CertResolver,
+    ) -> Result<CommitRequest, E2eeError> {
         if !matches!(kind, CommitKind::ExternalJoin | CommitKind::Resync) {
             return Err(E2eeError::Profile("external commits are joins".into()));
         }
@@ -1319,16 +1344,16 @@ impl<S: Storage> E2eeEngine<S> {
         if vgi.ciphersuite() != CIPHERSUITE {
             return Err(E2eeError::Profile("wrong ciphersuite".into()));
         }
-        let existing = self.load_group(&group.group_id)?;
-        if kind == CommitKind::ExternalJoin && existing.as_ref().is_some_and(MlsGroup::is_active) {
-            return Err(E2eeError::Profile("already a member".into()));
-        }
         let home = Home {
             host: host.to_owned(),
             community_id: group.community_id.clone(),
             channel_id: group.channel_id.clone(),
         };
-        self.check_group_home(&group.group_id, &home)?;
+        let gives_way = self.gives_way(&group.group_id, &home)?;
+        let existing = self.load_group(&group.group_id)?.filter(|_| !gives_way);
+        if kind == CommitKind::ExternalJoin && existing.as_ref().is_some_and(MlsGroup::is_active) {
+            return Err(E2eeError::Profile("already a member".into()));
+        }
         // Every leaf is checked before the old state goes. A device that refused a commit joins
         // only a group that is clean again (§4.2.7).
         let held = match self.check_group_info(host, group, info, resolver) {
@@ -1345,7 +1370,10 @@ impl<S: Storage> E2eeEngine<S> {
         if let Some(leaf) = held.first()
             && self.stays_out(&group.group_id)
         {
-            return Err(trust::not_approved(&leaf.device));
+            return Err(trust::not_approved(&leaf.held.device));
+        }
+        if gives_way {
+            self.give_way(&group.group_id)?;
         }
         // Noted before the old state goes, so that a join that does not get through (a
         // certificate on its way) is made again.
@@ -1552,8 +1580,14 @@ impl<S: Storage> E2eeEngine<S> {
         group: &Group,
         resolver: &dyn CertResolver,
     ) -> Result<Joined, E2eeError> {
+        let home = Home {
+            host: host.to_owned(),
+            community_id: group.community_id.clone(),
+            channel_id: group.channel_id.clone(),
+        };
+        let gives_way = self.gives_way(&item.group_id, &home)?;
         let old = self.load_group(&item.group_id)?;
-        if let Some(g) = &old {
+        if let Some(g) = old.as_ref().filter(|_| !gives_way) {
             let have = g.epoch().as_u64();
             // The Welcome belongs to the commit that made this epoch, so the join did not win.
             let lost_join = have == item.epoch && self.record(&item.group_id)?.unconfirmed_join;
@@ -1588,6 +1622,7 @@ impl<S: Storage> E2eeEngine<S> {
                     .map_err(E2eeError::mls)?;
             }
         }
+        self.recheck(None, resolver)?;
         joined
     }
 
@@ -1632,20 +1667,23 @@ impl<S: Storage> E2eeEngine<S> {
         {
             return Err(E2eeError::GroupMismatch);
         }
-        self.check_group_home(&item.group_id, &Home::of(&ext))?;
+        let gives_way = self.gives_way(&item.group_id, &Home::of(&ext))?;
         let own = staged.own_leaf_index();
         let leaves = staged
             .members()
             .filter(|m| m.index != own)
-            .map(|m| (m.credential, m.signature_key))
+            .map(trust::Leaf::from)
             .collect();
         let held = self.check_tree(host, &ext, leaves, true, resolver)?;
         if let Some(leaf) = held.first()
             && self.stays_out(&item.group_id)
         {
-            return Err(trust::not_approved(&leaf.device));
+            return Err(trust::not_approved(&leaf.held.device));
         }
         // Only now: everything about the Welcome is checked.
+        if gives_way {
+            self.give_way(&item.group_id)?;
+        }
         if let Some(mut old) = old {
             old.delete(self.storage.mls()).map_err(E2eeError::mls)?;
         }
@@ -1678,6 +1716,7 @@ impl<S: Storage> E2eeEngine<S> {
         if result.is_err() {
             self.note_refused(&ev.group_id)?;
         }
+        self.recheck(None, resolver)?;
         result
     }
 
@@ -1741,7 +1780,10 @@ impl<S: Storage> E2eeEngine<S> {
                     self.gained_leaf(&record.ext, a.key_package().leaf_node(), resolver)?;
                 }
                 if let openmls::prelude::Proposal::Update(u) = p.proposal() {
-                    self.kept_leaf(&record.ext, u.leaf_node(), resolver)?;
+                    let Sender::Member(index) = sender else {
+                        return Err(E2eeError::Profile("an update from outside".into()));
+                    };
+                    self.kept_leaf(&record.ext, &group, index, u.leaf_node(), resolver)?;
                 }
                 group
                     .store_pending_proposal(self.storage.mls(), *p)
@@ -1777,13 +1819,21 @@ impl<S: Storage> E2eeEngine<S> {
             return Err(E2eeError::CertPending);
         }
         for upd in staged.update_proposals() {
-            self.kept_leaf(&record.ext, upd.update_proposal().leaf_node(), resolver)?;
+            let Sender::Member(index) = upd.sender() else {
+                return Err(E2eeError::Profile("an update from outside".into()));
+            };
+            let leaf = upd.update_proposal().leaf_node();
+            self.kept_leaf(&record.ext, &group, *index, leaf, resolver)?;
         }
         if let Some(leaf) = staged.update_path_leaf_node() {
-            if sender == Sender::NewMemberCommit {
-                new_devices.push(self.gained_leaf(&record.ext, leaf, resolver)?);
-            } else {
-                self.kept_leaf(&record.ext, leaf, resolver)?;
+            match sender {
+                Sender::NewMemberCommit => {
+                    new_devices.push(self.gained_leaf(&record.ext, leaf, resolver)?);
+                }
+                Sender::Member(index) => {
+                    self.kept_leaf(&record.ext, &group, index, leaf, resolver)?;
+                }
+                _ => return Err(E2eeError::Profile("a commit from outside".into())),
             }
         }
         let removed = staged.self_removed();
@@ -1838,7 +1888,7 @@ impl<S: Storage> E2eeEngine<S> {
     ) -> Result<AppMessageRequest, E2eeError> {
         let gid = B64(group.group_id().as_slice().to_vec());
         let mut record = self.record(&gid)?;
-        Self::check_not_held(&record)?;
+        self.check_not_held(&record, group)?;
         let epoch = group.epoch().as_u64();
         if record.targeted_epoch != epoch {
             record.targeted_epoch = epoch;
@@ -1921,12 +1971,13 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// # Errors
     ///
-    /// If the sender is not allowed to send that type (§4.6.5).
+    /// If the sender is not allowed to send that type (§4.6.5). [`E2eeError::CertPending`] if
+    /// the message can be taken once a certificate or an approval is there.
     #[allow(clippy::too_many_lines)]
     pub fn process_app_message(
         &mut self,
         msg: &AppMessage,
-        _resolver: &dyn CertResolver,
+        resolver: &dyn CertResolver,
     ) -> Result<AppMessageOutcome, E2eeError> {
         let Some(mut group) = self.load_group(&msg.group_id)? else {
             return Ok(AppMessageOutcome::PendingEpoch);
@@ -1938,6 +1989,11 @@ impl<S: Storage> E2eeEngine<S> {
             return Ok(AppMessageOutcome::PendingEpoch);
         }
         let record = self.record(&msg.group_id)?;
+        // A device that is not approved has no say in this actor's keys. Asked before the
+        // message is opened, which works only once.
+        if record.ext.kind == GroupKind::Personal && self.checks() {
+            self.check_own_sender(&group, &msg.sender, resolver)?;
+        }
         let MlsMessageBodyIn::PrivateMessage(pm) = parse_mls(&msg.message)? else {
             return Err(E2eeError::Profile(
                 "application messages are PrivateMessages".into(),
@@ -1959,12 +2015,6 @@ impl<S: Storage> E2eeEngine<S> {
         let ProcessedMessageContent::ApplicationMessage(app) = processed.into_content() else {
             return Err(E2eeError::Profile("expected an application message".into()));
         };
-        // A device that is not approved has no say in this actor's keys.
-        if record.ext.kind == GroupKind::Personal
-            && record.unapproved.iter().any(|h| h.device == sender)
-        {
-            return Err(E2eeError::Profile("from a device without approval".into()));
-        }
         match AppBody::from_bytes(&app.into_bytes())? {
             AppBody::HistoryShare { request_id, keys } => {
                 let mut stored = 0;
@@ -2363,7 +2413,7 @@ impl<S: Storage> E2eeEngine<S> {
         if record.unconfirmed_join {
             return Err(E2eeError::KeyMissing);
         }
-        Self::check_not_held(&record)?;
+        self.check_not_held(&record, &group)?;
         let sk = group
             .export_secret(&self.crypto, EXPORTER_HISTORY, b"", 32)
             .map_err(E2eeError::mls)?;
@@ -3193,6 +3243,9 @@ impl<S: Storage> E2eeEngine<S> {
                 ApprovalStatus::NoRoot
             });
         };
+        if !seen {
+            self.first_root_seen(&self.device.fid)?;
+        }
         self.storage.put(OWN_ROOT_SEEN, b"1")?;
         let rolled_back =
             pin.is_some_and(|p| p.root.as_slice() != set.root && set.root_issued_at <= p.issued_at);
@@ -3290,7 +3343,8 @@ impl<S: Storage> E2eeEngine<S> {
             }
             self.storage
                 .put(&format!("{RESET_PREFIX}{fid}"), set.root.as_slice())?;
-            self.forget_known(fid)?;
+        } else {
+            self.first_root_seen(fid)?;
         }
         let pin = Pin {
             root: B64(set.root.to_vec()),

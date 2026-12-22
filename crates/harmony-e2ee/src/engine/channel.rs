@@ -10,14 +10,26 @@
 //! - the home of a *group*: host and community or DM, from its extension,
 //! - the home of a *channel*, set when a group of that home was used for it. A host can claim
 //!   later that the same id is something else; then nothing is encrypted for it.
+//!
+//! A third note says who is in a *DM*. The two people of a one-to-one DM never change; those of
+//! a group DM may, and the user is told ([`E2eeEngine::participant_changes`]).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
 
 use super::{E2eeEngine, GroupRecord, group_key};
-use crate::group_ext::{ChannelGroup, Home};
+use crate::group_ext::{ChannelGroup, GroupExt, Home};
 use crate::storage::Storage;
 use crate::{B64, E2eeError};
 
 fn group_home_key(gid: &B64) -> String {
     format!("home/group/{gid}")
+}
+
+/// Set once something was read or sent with a key of the group.
+fn group_used_key(gid: &B64) -> String {
+    format!("home/used/{gid}")
 }
 
 const CHANNEL_HOMES: &str = "home/channel/";
@@ -26,7 +38,131 @@ fn channel_home_key(channel: &str) -> String {
     format!("{CHANNEL_HOMES}{channel}")
 }
 
+const PARTICIPANTS: &str = "dm/people/";
+const CHANGES: &str = "dm/changed/";
+/// How many changes of a group DM are kept.
+const MAX_CHANGES: usize = 100;
+
+fn dm_key(prefix: &str, host: &str, channel: &str) -> String {
+    format!("{prefix}{host}/{channel}")
+}
+
+/// The people in a DM.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Participants {
+    fids: BTreeSet<String>,
+    /// A one-to-one DM: nobody is ever added.
+    fixed: bool,
+}
+
+/// Who came to a group DM and who left it, at one time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantChange {
+    /// When this device noticed (ms).
+    pub at: u64,
+    /// Who can read what is written from now on.
+    pub added: BTreeSet<String>,
+    /// Who no longer can.
+    pub removed: BTreeSet<String>,
+}
+
 impl<S: Storage> E2eeEngine<S> {
+    fn participants(&self, host: &str, channel: &str) -> Result<Option<Participants>, E2eeError> {
+        Ok(
+            match self.storage.get(&dm_key(PARTICIPANTS, host, channel))? {
+                Some(raw) => Some(serde_json::from_slice(&raw)?),
+                None => None,
+            },
+        )
+    }
+
+    /// Takes over who the host says is in the DM `expected` describes. The first answer counts
+    /// for good in a one-to-one DM; a change of a group DM is kept for
+    /// [`Self::participant_changes`], and the answer is `true`. Nothing for a community's
+    /// channel.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::GroupMismatch`] if the host puts somebody else into a one-to-one DM.
+    pub fn note_participants(&self, expected: &ChannelGroup) -> Result<bool, E2eeError> {
+        if expected.scope.is_some() {
+            return Ok(false);
+        }
+        let (host, channel) = (&expected.host, &expected.channel_id);
+        let mut fids = expected.participants.clone();
+        fids.insert(self.device.fid.clone());
+        let new = Participants {
+            fids,
+            fixed: expected.fixed,
+        };
+        let known = self.participants(host, channel)?;
+        match &known {
+            Some(known) if known.fixed => {
+                return if new.fids.is_subset(&known.fids) {
+                    Ok(false)
+                } else {
+                    Err(E2eeError::GroupMismatch)
+                };
+            }
+            Some(known) if *known == new => return Ok(false),
+            _ if new.fixed && new.fids.len() > 2 => return Err(E2eeError::GroupMismatch),
+            _ => {}
+        }
+        let change = known
+            .filter(|k| k.fids != new.fids)
+            .map(|known| ParticipantChange {
+                at: self.now_ms(),
+                added: new.fids.difference(&known.fids).cloned().collect(),
+                removed: known.fids.difference(&new.fids).cloned().collect(),
+            });
+        let changed = change.is_some();
+        if let Some(change) = change {
+            let mut all = self.participant_changes(host, channel)?;
+            all.push(change);
+            let from = all.len().saturating_sub(MAX_CHANGES);
+            let raw = serde_json::to_vec(&all[from..])?;
+            self.storage.put(&dm_key(CHANGES, host, channel), &raw)?;
+        }
+        self.storage.put(
+            &dm_key(PARTICIPANTS, host, channel),
+            &serde_json::to_vec(&new)?,
+        )?;
+        Ok(changed)
+    }
+
+    /// How the people of a group DM changed, as this device saw it, the oldest first. The host
+    /// alone decides who is in the DM and may not say so, so this is for the chat itself.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn participant_changes(
+        &self,
+        host: &str,
+        channel: &str,
+    ) -> Result<Vec<ParticipantChange>, E2eeError> {
+        Ok(match self.storage.get(&dm_key(CHANGES, host, channel))? {
+            Some(raw) => serde_json::from_slice(&raw)?,
+            None => Vec::new(),
+        })
+    }
+
+    /// The DM the group is for, if it is a DM's.
+    #[must_use]
+    pub fn dm_of(&self, gid: &B64) -> Option<String> {
+        self.record(gid).ok()?.ext.channel_id
+    }
+
+    /// Whether devices of `fid` belong into the DM's group. Anybody's while it is not known who
+    /// is in the DM: nothing is sent before it is.
+    pub(super) fn may_be_in(&self, ext: &GroupExt, fid: &str) -> Result<bool, E2eeError> {
+        let Some(channel) = &ext.channel_id else {
+            return Ok(true);
+        };
+        let known = self.participants(&ext.host, channel)?;
+        Ok(known.is_none_or(|p| p.fids.contains(fid)))
+    }
+
     fn home_at(&self, key: &str) -> Result<Option<Home>, E2eeError> {
         Ok(match self.storage.get(key)? {
             Some(raw) => Some(serde_json::from_slice(&raw)?),
@@ -47,13 +183,33 @@ impl<S: Storage> E2eeEngine<S> {
         })
     }
 
-    /// The host of a group this device was in or has keys of.
+    /// Whether the group keeps its home for good: something was read or sent with it, or it is
+    /// from before that was noted.
+    fn home_is_fixed(&self, gid: &B64) -> Result<bool, E2eeError> {
+        Ok(self.storage.get(&group_used_key(gid))?.is_some()
+            || (self.home_at(&group_home_key(gid))?.is_none() && self.group_home(gid)?.is_some()))
+    }
+
+    /// The host of a group that something was read or sent with. Another group's id may have
+    /// been taken by a host that is not its own.
     #[must_use]
     pub fn group_host(&self, gid: &B64) -> Option<String> {
+        if !self.home_is_fixed(gid).ok()? {
+            return None;
+        }
         self.group_home(gid).ok().flatten().map(|h| h.host)
     }
 
-    /// The communities, channels and DMs whose host is known from their encryption, with it.
+    /// Whether the group this device has under `gid` is another host's, so that `host` is still
+    /// to be asked for its own.
+    #[must_use]
+    pub fn is_of_another_host(&self, gid: &B64, host: &str) -> bool {
+        self.group_home(gid)
+            .is_ok_and(|home| home.is_some_and(|home| home.host != host))
+    }
+
+    /// The communities, channels and DMs whose host is known from their encryption, with it:
+    /// those that something was read or sent in.
     ///
     /// # Errors
     ///
@@ -66,12 +222,14 @@ impl<S: Storage> E2eeEngine<S> {
             }
         };
         for (_, raw) in self.storage.scan("group/")? {
-            if let Ok(r) = serde_json::from_slice::<GroupRecord>(&raw) {
+            if let Ok(r) = serde_json::from_slice::<GroupRecord>(&raw)
+                && self.home_is_fixed(&r.group_id)?
+            {
                 add(Home::of(&r.ext));
             }
         }
-        for (_, raw) in self.storage.scan("home/group/")? {
-            if let Ok(home) = serde_json::from_slice(&raw) {
+        for (k, _) in self.storage.scan("home/used/")? {
+            if let Some(home) = self.home_at(&k.replacen("used", "group", 1))? {
                 add(home);
             }
         }
@@ -86,12 +244,16 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(out)
     }
 
-    /// Notes where a group lives. A group id keeps its home for good: keys of its epochs may
-    /// be held, and they are not another host's.
+    /// Notes where a group lives. A group id that was used keeps its home for good: keys of its
+    /// epochs are held, and they are not another host's.
     pub(super) fn note_group_home(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
         match self.group_home(gid)? {
             Some(known) if known != *home => Err(E2eeError::GroupMismatch),
             _ => {
+                // Before the note is there: it says by its absence that the group is old.
+                if self.home_is_fixed(gid)? {
+                    self.storage.put(&group_used_key(gid), b"1")?;
+                }
                 let raw = serde_json::to_vec(home)?;
                 self.storage.put(&group_home_key(gid), &raw)?;
                 Ok(())
@@ -102,22 +264,47 @@ impl<S: Storage> E2eeEngine<S> {
     /// Takes the home of a group from the vault or another own device, unless one is known.
     pub(super) fn take_home(&self, gid: &B64, home: Option<&Home>) -> Result<(), E2eeError> {
         match home {
-            Some(home) if self.group_home(gid)?.is_none() => self.note_group_home(gid, home),
+            Some(home) if self.group_home(gid)?.is_none() => {
+                self.storage.put(&group_used_key(gid), b"1")?;
+                self.note_group_home(gid, home)
+            }
             _ => Ok(()),
         }
     }
 
-    /// Refuses a group whose id is known from elsewhere.
-    pub(super) fn check_group_home(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
+    /// Whether the id of the group is known from elsewhere, but was never used there: another
+    /// host may have named it first to keep this device out of the real group. Then
+    /// [`Self::give_way`] once the new group is checked. An id that was used is refused.
+    pub(super) fn gives_way(&self, gid: &B64, home: &Home) -> Result<bool, E2eeError> {
         match self.group_home(gid)? {
-            Some(known) if known != *home => Err(E2eeError::GroupMismatch),
-            _ => Ok(()),
+            Some(known) if known != *home => {
+                if self.home_is_fixed(gid)? {
+                    Err(E2eeError::GroupMismatch)
+                } else {
+                    Ok(true)
+                }
+            }
+            _ => Ok(false),
         }
+    }
+
+    /// Drops everything about the group: its state, its home, and its keys, which are not to be
+    /// taken for keys of the group that gets the id.
+    pub(super) fn give_way(&self, gid: &B64) -> Result<(), E2eeError> {
+        self.forget_group(gid)?;
+        self.storage.delete(&group_home_key(gid))?;
+        for (key, _) in self.storage.scan(&format!("hk/{gid}/"))? {
+            self.storage.delete(&key)?;
+        }
+        Ok(())
     }
 
     /// This device wrote in `channel` with a key of `gid`, or read something valid there: the
     /// author checked that the two belong together.
     pub(super) fn channel_used(&self, channel: &str, gid: &B64) -> Result<(), E2eeError> {
+        if self.storage.get(&group_used_key(gid))?.is_none() && self.group_home(gid)?.is_some() {
+            self.storage.put(&group_used_key(gid), b"1")?;
+        }
         let key = channel_home_key(channel);
         if self.storage.get(&key)?.is_none()
             && let Some(home) = self.group_home(gid)?
@@ -160,6 +347,7 @@ impl<S: Storage> E2eeEngine<S> {
         {
             return Err(E2eeError::GroupMismatch);
         }
+        self.note_participants(expected)?;
         Ok(record)
     }
 }

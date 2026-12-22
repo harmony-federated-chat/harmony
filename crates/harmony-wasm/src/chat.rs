@@ -384,6 +384,8 @@ export interface VaultWrapper {
   created_at: number;
 }
 /** What the callback of `ChatClient.start` receives. */
+/** Who came to a group DM and who left it, when this device noticed it. */
+export type ParticipantChange = { at: number; added: string[]; removed: string[] };
 export type ChatEvent =
   | { type: "connected"; host: string; home: boolean; resumed: boolean }
   | { type: "disconnected"; host: string; home: boolean; reason: string }
@@ -408,7 +410,8 @@ export type ChatEvent =
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
   /** A device its user did not approve is in an encrypted group: nothing is sent there. */
-  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string }
+  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm"; call: string | null }
+  | { type: "participantsChanged"; channel_id: string }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
   | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; fid: string; count: number }
@@ -969,6 +972,10 @@ chat_methods! {
         .map_err(js_error)?;
         Ok(bytes_js(&c.download_attachment(&channel, &attachment).await.map_err(chat_error)?))
     };
+
+    /// How the people of a group DM changed, as this device saw it, the oldest first.
+    "participantChanges" fn participant_changes(channel: String) -> "Promise<ParticipantChange[]>" =
+        |c| Ok(to_value(c.participant_changes(&channel).await.map_err(chat_error)?));
 
     /// The pinned messages of a channel or DM, newest pin first.
     "listPins" fn list_pins(channel: String) -> "Promise<Pin[]>" =

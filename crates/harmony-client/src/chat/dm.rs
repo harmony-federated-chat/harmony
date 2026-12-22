@@ -111,6 +111,7 @@ impl<S: ClientStorage> Registry<S> {
         let query: Vec<(&str, String)> = with.map(|w| ("with", w.to_owned())).into_iter().collect();
         let mut page: Paged<Channel> = host.api.typed(Method::GET, "/dms", &query, None).await?;
         host.remember_all(&mut page.items);
+        host.note_participants(&page.items).await;
         Ok(page.items)
     }
 

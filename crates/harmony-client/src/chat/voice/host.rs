@@ -889,7 +889,8 @@ impl<S: ClientStorage> Inner<S> {
     /// Hands the media of this host's voice session the room's keys of its media group's
     /// current epoch (§6.1, §6.2): the voice channel's scope group or the DM's group, whichever
     /// the cached channel names now (a scope change switches groups, §6.4). Nothing while this
-    /// device is not in the group yet (C-8).
+    /// device is not in the group yet (C-8). While the group is held (spec §4.2.7) the call sends
+    /// nothing, and the application is told.
     pub(crate) async fn voice_push_keys(&self) {
         let Some(session) = self.voice_session() else {
             return;
@@ -911,6 +912,20 @@ impl<S: ClientStorage> Inner<S> {
             Ok(secret) => secret,
             Err(E2eeError::GroupMismatch) => {
                 self.voice_group_misfit(&session.channel_id);
+                return;
+            }
+            // Somebody is in the group who does not belong there, and could listen.
+            Err(E2eeError::NotApproved(_)) => {
+                if session.hold_media(true)
+                    && let Some(held) = engine.held_by(&gid)
+                {
+                    self.emit_refused(&gid, held, Some(session.channel_id.clone()));
+                }
+                return;
+            }
+            // A member is still to be looked at again.
+            Err(E2eeError::CertPending) => {
+                session.hold_media(false);
                 return;
             }
             Err(_) => return,

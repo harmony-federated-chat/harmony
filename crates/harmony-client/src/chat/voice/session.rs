@@ -44,7 +44,10 @@ pub(crate) struct VoiceSession {
     tracks: StdMutex<Vec<TrackInfo>>,
     closed: AtomicBool,
     /// The media group and epoch of the keys the media has last been given.
-    keys: StdMutex<Option<(String, u64)>>,
+    /// What the media got last; without an own leaf while the call is held.
+    keys: StdMutex<Option<KeyUpdate>>,
+    /// The application knows why the call is held.
+    told_held: AtomicBool,
     retry_after: Duration,
     /// The shortest delay a `RATE_LIMITED` refusal can ask for.
     rate_limit_floor: Duration,
@@ -77,6 +80,7 @@ impl VoiceSession {
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
             keys: StdMutex::default(),
+            told_held: AtomicBool::new(false),
             retry_after: RETRY_AFTER,
             rate_limit_floor: Duration::from_secs(1),
             disconnect_grace: DISCONNECT_GRACE,
@@ -91,18 +95,45 @@ impl VoiceSession {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let id = (update.group_id.clone(), update.epoch);
+        self.told_held.store(false, Ordering::SeqCst);
         {
             let mut last = self
                 .keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if last.as_ref() == Some(&id) {
+            if last.as_ref().is_some_and(|l| {
+                (&l.group_id, l.epoch, l.own_leaf)
+                    == (&update.group_id, update.epoch, update.own_leaf)
+            }) {
                 return;
             }
-            *last = Some(id);
+            *last = Some(update.clone());
         }
         self.media.set_media_keys(update);
+    }
+
+    /// Nothing is sent any more until [`Self::set_media_keys`] is called again: the media group
+    /// is held (spec §4.2.7). What others send can still be heard. With `tell`, whether the
+    /// application is to be told: once per hold.
+    pub(crate) fn hold_media(&self, tell: bool) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let stop = {
+            let mut last = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            last.as_mut().filter(|l| l.own_leaf.is_some()).map(|l| {
+                // Without a leaf of its own the media sends nothing.
+                l.own_leaf = None;
+                l.clone()
+            })
+        };
+        if let Some(update) = stop {
+            self.media.set_media_keys(update);
+        }
+        tell && !self.told_held.swap(true, Ordering::SeqCst)
     }
 
     #[cfg(test)]

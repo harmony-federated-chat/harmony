@@ -177,6 +177,11 @@ impl<S: ClientStorage> Inner<S> {
                 }
             }
             let Some(gid) = stale else {
+                if let Some(m) = messages.first() {
+                    let mut engine = self.engine.lock().await;
+                    engine.owed_sent(&m.group_id).map_err(ChatError::crypto)?;
+                    Self::save(&engine);
+                }
                 return Ok(());
             };
             self.catch_up(gid).await?;

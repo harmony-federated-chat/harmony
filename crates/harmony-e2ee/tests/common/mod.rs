@@ -325,6 +325,9 @@ pub struct World {
     pub identities: HashMap<DeviceRef, (SigningKey, IdCert)>,
     /// Devices [`World::add_device`] approved, in order.
     pub approved_devices: Vec<DeviceRef>,
+    /// Who the host says is in a DM, and whether that is a one-to-one DM. Without an entry:
+    /// whoever is in its group.
+    pub participants: HashMap<String, (Vec<String>, bool)>,
 }
 
 pub fn dref(fid: &str, session: &str) -> DeviceRef {
@@ -342,6 +345,7 @@ impl World {
             devs: BTreeMap::new(),
             identities: HashMap::new(),
             approved_devices: Vec::new(),
+            participants: HashMap::new(),
         }
     }
 
@@ -401,6 +405,14 @@ impl World {
         let store = MemoryStore::import(&self.engine(d).storage().export().unwrap()).unwrap();
         for (key, _) in store.scan("approval-").unwrap() {
             store.delete(&key).unwrap();
+        }
+        for (key, raw) in store.scan("group/").unwrap() {
+            let mut record: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            for new in ["refused", "refused_leaves", "unapproved", "rules"] {
+                record.as_object_mut().unwrap().remove(new);
+            }
+            let raw = serde_json::to_vec(&record).unwrap();
+            store.put(&key, &raw).unwrap();
         }
         self.dev(d).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
     }
@@ -504,10 +516,15 @@ impl World {
     pub fn expected(&self, channel: &str, gid: &B64) -> harmony_e2ee::ChannelGroup {
         let g = &self.host.group(gid).group;
         let host = expected_ext(g).host;
-        match (&g.community_id, &g.scope_id) {
-            (Some(c), Some(s)) => harmony_e2ee::ChannelGroup::scope(&host, channel, c, s.clone()),
-            _ => harmony_e2ee::ChannelGroup::dm(&host, channel),
+        if let (Some(c), Some(s)) = (&g.community_id, &g.scope_id) {
+            return harmony_e2ee::ChannelGroup::scope(&host, channel, c, s.clone());
         }
+        let people = self.participants.get(channel).cloned();
+        let (fids, fixed) = people.unwrap_or_else(|| {
+            let roster = &self.host.group(gid).roster;
+            (roster.iter().map(|d| d.fid.clone()).collect(), false)
+        });
+        harmony_e2ee::ChannelGroup::dm(&host, channel, fids, fixed)
     }
 
     pub fn bind_channel(&mut self, channel: &str, gid: &B64) {
@@ -731,8 +748,11 @@ impl World {
 
     fn handle_commit_outcome(&mut self, d: &DeviceRef, out: CommitOutcome) {
         if let CommitOutcome::Applied { outgoing, .. } = out {
-            for m in outgoing {
-                self.route_app(d, &m);
+            for m in &outgoing {
+                self.route_app(d, m);
+            }
+            if let Some(m) = outgoing.first() {
+                self.engine(d).owed_sent(&m.group_id).unwrap();
             }
         }
     }

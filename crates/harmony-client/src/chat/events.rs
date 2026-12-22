@@ -230,9 +230,10 @@ pub enum Event {
     /// New keys arrived (a welcome, a history share or a device sync): messages shown as
     /// pending may be readable now, so list them again.
     KeysUpdated,
-    /// A device that its user did not approve is in an encrypted group, or a commit wants to add
-    /// it (spec §4.2.7). Nothing is sent in that group until the device is approved or gone,
-    /// which the client notices by itself. A sign of a server that lets a device in on its own.
+    /// A device that does not belong there is in an encrypted group, or a commit wants to add it
+    /// (spec §4.2.7): `reason` says whether its user did not approve it or is not in the DM.
+    /// Nothing is sent in that group until the device is approved or gone, which the client
+    /// notices by itself. A sign of a server that lets a device in on its own.
     DeviceRefused {
         /// The host of the group.
         host: String,
@@ -242,6 +243,16 @@ pub enum Event {
         fid: String,
         /// The device.
         session_id: String,
+        /// What is wrong with it.
+        reason: harmony_e2ee::HoldReason,
+        /// The room of the running call that sends nothing any more because of it.
+        call: Option<String>,
+    },
+    /// The people of a group DM changed: `ChatClient::participant_changes` has the change for
+    /// the chat. The library notices it itself, whatever the server says about it.
+    ParticipantsChanged {
+        /// The DM.
+        channel_id: String,
     },
     /// This device was removed from an encrypted group (kicked, banned, left).
     GroupLeft {

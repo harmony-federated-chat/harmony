@@ -5,6 +5,7 @@
 //! handling of every gateway event, including all of the MLS housekeeping.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use harmony_e2ee::wire::{
 };
 use harmony_e2ee::{
     AppMessageOutcome, B64, CertResolver, ChannelGroup, CommitOutcome, Decrypted, E2eeEngine,
-    E2eeError, scope_id,
+    E2eeError,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -97,6 +98,8 @@ const FIRST_TRY_WAIT: Duration = Duration::from_secs(2);
 /// How many groups (or welcomes) are worked on at a time.
 const GROUPS_AT_ONCE: usize = 8;
 /// The first pause before a group or a welcome is tried again.
+/// How long an application message waits at most before it is tried again.
+const READ_AGAIN: Duration = Duration::from_secs(3);
 const SETTLE_PAUSE: Duration = Duration::from_millis(200);
 
 pub(crate) struct Inner<S: ClientStorage> {
@@ -139,6 +142,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     group_slots: Semaphore,
     /// Something that was waited for, such as a certificate, may be there now.
     cert_arrived: Notify,
+    /// A read of the queued application messages is due ([`Inner::read_app_messages_later`]).
+    reading_later: AtomicBool,
     /// Edits that could not be applied yet, in the order they arrived.
     edits: StdMutex<Vec<QueuedEdit>>,
     /// One pass over the queued edits at a time.
@@ -284,6 +289,7 @@ impl<S: ClientStorage> Inner<S> {
             settling: StdMutex::default(),
             group_slots: Semaphore::new(GROUPS_AT_ONCE),
             cert_arrived: Notify::new(),
+            reading_later: AtomicBool::new(false),
             edits: StdMutex::default(),
             flushing: Mutex::new(()),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
@@ -415,7 +421,12 @@ impl<S: ClientStorage> Inner<S> {
     ///
     /// If it is known to be another server's: then this host does not get to serve it.
     pub(crate) fn remember(&self, channel: &Channel) -> ChatResult<()> {
-        self.claim_ids(channel.community_id.iter().chain([&channel.id]))?;
+        self.claim_ids(channel.community_id.iter())?;
+        if channel.kind == "category" {
+            self.note_part(&channel.id);
+        } else {
+            self.claim_ids([&channel.id])?;
+        }
         let mut channels = self
             .channels
             .lock()
@@ -464,21 +475,93 @@ impl<S: ClientStorage> Inner<S> {
             .is_none_or(|registry| registry.route(id, &self.host))
     }
 
-    /// Takes over what this host says about a community.
+    /// [`Self::route`] by the user's own act, which wins over a host that merely named the ID.
+    pub(crate) fn route_own(&self, id: &str) -> bool {
+        self.registry
+            .upgrade()
+            .is_none_or(|registry| registry.route_own(id, &self.host))
+    }
+
+    /// Records that a role or category lives on this host.
+    fn note_part(&self, id: &str) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.note_part(id, &self.host);
+        }
+    }
+
+    /// Takes over what this host says about a community, without the channels that are known to
+    /// be another server's, and works out which channels are private.
     ///
     /// # Errors
     ///
-    /// As [`Self::remember`], for the community or anything in it.
-    pub(crate) fn remember_view(&self, view: &CommunityView) -> ChatResult<()> {
-        self.claim_ids(
-            [&view.community.id]
-                .into_iter()
-                .chain(view.roles.iter().map(|r| &r.id)),
-        )?;
-        for c in &view.channels {
-            self.remember(c)?;
+    /// As [`Self::remember`], for the community itself.
+    pub(crate) fn remember_view(&self, view: &mut CommunityView) -> ChatResult<()> {
+        self.claim_ids([&view.community.id])?;
+        for r in &view.roles {
+            self.note_part(&r.id);
+        }
+        self.remember_all(&mut view.channels);
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for c in &mut view.channels {
+            c.private = super::scope::is_private(&channels, c);
         }
         Ok(())
+    }
+
+    /// The channel with [`Channel::private`] set.
+    pub(crate) fn with_lock(&self, mut channel: Channel) -> Channel {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        channel.private = super::scope::is_private(&channels, &channel);
+        channel
+    }
+
+    /// Tells the engine who is in these DMs, before anything is sent or anybody joins their
+    /// groups, and the application if that changed in a group DM.
+    pub(crate) async fn note_participants(self: &Arc<Self>, dms: &[Channel]) {
+        let mut held = Vec::new();
+        {
+            let engine = self.engine.lock().await;
+            for dm in dms {
+                self.note_dm_of(&engine, Some(&dm.id));
+                let gid = dm.group_id.as_deref().and_then(B64::decode).map(B64);
+                held.extend(gid.filter(|gid| engine.held_by(gid).is_some()));
+            }
+            Self::save(&engine);
+        }
+        // Whoever held the group may be in the DM now, or somebody left it.
+        for gid in held {
+            self.settle_soon(gid, None);
+            self.cert_arrived.notify_waiters();
+        }
+    }
+
+    fn note_dm(&self, engine: &E2eeEngine<S>, channel_id: &str) -> Result<bool, E2eeError> {
+        match self.expected_group(channel_id) {
+            Some(expected) => engine.note_participants(&expected),
+            None => Ok(false),
+        }
+    }
+
+    /// [`Self::note_dm`] for the DM a group is for, if it is known.
+    fn note_dm_of(&self, engine: &E2eeEngine<S>, channel_id: Option<&String>) {
+        let Some(id) = channel_id else {
+            return;
+        };
+        match self.note_dm(engine, id) {
+            Ok(true) => self.emit(Event::ParticipantsChanged {
+                channel_id: id.clone(),
+            }),
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, channel = %id, "the server puts somebody else into a DM");
+            }
+        }
     }
 
     fn forget(&self, channel_id: &str) {
@@ -496,13 +579,14 @@ impl<S: ClientStorage> Inner<S> {
             .cloned()
     }
 
+    /// Reads all channels again. What does not fit is left out, not the rest.
     pub(crate) async fn refresh_channels(&self) -> ChatResult<()> {
         let list: Paged<super::model::Community> = self
             .api
             .typed(Method::GET, "/communities", &[], None)
             .await?;
         for community in list.items {
-            let view: CommunityView = self
+            let mut view: CommunityView = self
                 .api
                 .typed(
                     Method::GET,
@@ -511,50 +595,29 @@ impl<S: ClientStorage> Inner<S> {
                     None,
                 )
                 .await?;
-            self.remember_view(&view)?;
+            if let Err(err) = self.remember_view(&mut view) {
+                tracing::warn!(%err, "leaving out a community");
+            }
         }
         let mut dms: Paged<Channel> = self.api.typed(Method::GET, "/dms", &[], None).await?;
         self.remember_all(&mut dms.items);
+        let engine = self.engine.lock().await;
+        for dm in &dms.items {
+            self.note_dm_of(&engine, Some(&dm.id));
+        }
+        Self::save(&engine);
         Ok(())
     }
 
     /// The group a channel has to have by what this client knows about the channel (§4.3.9):
     /// the scope comes from the overwrites that apply to it (§4.3.2), not from the host's
-    /// `group_id`. `None` for a channel that is not known.
+    /// `group_id`. `None` for a channel that is not known or whose permissions make no sense.
     pub(crate) fn expected_group(&self, channel_id: &str) -> Option<ChannelGroup> {
         let channels = self
             .channels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let channel = channels.get(channel_id)?;
-        let Some(community) = &channel.community_id else {
-            return Some(ChannelGroup::dm(&self.host, channel_id));
-        };
-        let bits = |b: &str| b.parse().unwrap_or(0);
-        let list = |o: &[super::model::Overwrite]| {
-            scope_id(
-                community,
-                o.iter().map(|o| {
-                    (
-                        o.kind.as_str(),
-                        o.id.as_str(),
-                        bits(&o.allow),
-                        bits(&o.deny),
-                    )
-                }),
-            )
-        };
-        let scope = match &channel.parent_id {
-            Some(parent) if channel.inherit_overwrites => match channels.get(parent) {
-                Some(parent) => list(&parent.overwrites),
-                // A category that is not there hides the channel from @everyone (§2.5.3).
-                None => scope_id(community, [("role", community.as_str(), 0, 1)]),
-            },
-            _ => list(&channel.overwrites),
-        };
-        Some(ChannelGroup::scope(
-            &self.host, channel_id, community, scope,
-        ))
+        super::scope::expected_group(&channels, &self.host, channel_id)
     }
 
     /// Reads a channel and what applies to it again: the overwrites or the group known here may
@@ -564,8 +627,8 @@ impl<S: ClientStorage> Inner<S> {
             return self.refresh_channels().await;
         };
         let path = api_path!("/communities/{}", community);
-        let view: CommunityView = self.api.typed(Method::GET, &path, &[], None).await?;
-        self.remember_view(&view)
+        let mut view: CommunityView = self.api.typed(Method::GET, &path, &[], None).await?;
+        self.remember_view(&mut view)
     }
 
     /// Waits a moment for news about channels and groups.
@@ -780,18 +843,10 @@ impl<S: ClientStorage> Inner<S> {
     /// A snapshot of this host without the entries that name what is another server's.
     pub(crate) fn own_part(&self, data: &Value) -> Value {
         let mut data = data.clone();
-        if let (Some(registry), Value::Object(fields)) = (self.registry.upgrade(), &mut data) {
-            for list in fields.values_mut().filter_map(Value::as_array_mut) {
-                let all = list.len();
-                list.retain(|item| {
-                    !super::hosts::names_elsewhere(item, &self.host, &|id: &str| {
-                        registry.host_of(id)
-                    })
-                });
-                if list.len() < all {
-                    tracing::warn!(host = %self.host, "ignoring another server's objects in a snapshot");
-                }
-            }
+        if let Some(registry) = self.registry.upgrade()
+            && super::hosts::keep_own(&mut data, &self.host, &|id: &str| registry.host_of(id))
+        {
+            tracing::warn!(host = %self.host, "ignoring another server's objects in a snapshot");
         }
         data
     }
@@ -799,8 +854,12 @@ impl<S: ClientStorage> Inner<S> {
     /// Records where the objects live that an event of this host brings.
     fn note_objects(&self, name: &str, data: &Value) {
         match name {
-            "role.create" | "role.update" | "thread.create" | "thread.update" | "emoji.create"
-            | "sticker.create" | "webhook.create" => {
+            "role.create" | "role.update" => {
+                if let Some(id) = data["id"].as_str() {
+                    self.note_part(id);
+                }
+            }
+            "thread.create" | "thread.update" => {
                 if let Some(id) = data["id"].as_str() {
                     self.route(id);
                 }
@@ -819,6 +878,13 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
+        let own;
+        let data = if name == "community.create" {
+            own = self.own_part(data);
+            &own
+        } else {
+            data
+        };
         if self.names_anothers_object(name, data) || self.names_anothers_group(name, data).await {
             tracing::warn!(event = %name, host = %self.host, "ignoring an event about another server's object");
             return Ok(());
@@ -898,12 +964,7 @@ impl<S: ClientStorage> Inner<S> {
                     "community.create" | "community.remove" => self.on_community(name, data)?,
                     _ => self.note_objects(name, data),
                 }
-                self.emit(
-                    translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
-                        name: name.to_owned(),
-                        data: data.clone(),
-                    }),
-                );
+                self.tell(name, data).await;
                 if name == "device.remove"
                     && self.home
                     && data["session_id"].as_str() != Some(self.me.session_id.as_str())
@@ -916,6 +977,27 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Passes an event on to the application, and what the client noticed with it.
+    async fn tell(self: &Arc<Self>, name: &str, data: &Value) {
+        let event = translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
+            name: name.to_owned(),
+            data: data.clone(),
+        });
+        self.emit(match event {
+            Event::ChannelCreated(c) => Event::ChannelCreated(self.with_lock(c)),
+            Event::ChannelUpdated(c) => Event::ChannelUpdated(self.with_lock(c)),
+            other => other,
+        });
+        if matches!(
+            name,
+            "dm.create" | "dm.update" | "channel.create" | "channel.update"
+        ) && let Ok(c) = serde_json::from_value::<Channel>(data.clone())
+            && c.community_id.is_none()
+        {
+            self.note_participants(&[c]).await;
         }
     }
 
@@ -1060,9 +1142,15 @@ impl<S: ClientStorage> Inner<S> {
         }
         ready.is_home = self.home;
         ready.host.clone_from(&self.host);
+        if self.home {
+            // The account's own communities, so that no other server can claim them.
+            for view in &ready.communities {
+                self.route_own(&view.community.id);
+            }
+        }
         ready
             .communities
-            .retain(|view| match self.remember_view(view) {
+            .retain_mut(|view| match self.remember_view(view) {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, "leaving out a community");
@@ -1070,6 +1158,8 @@ impl<S: ClientStorage> Inner<S> {
                 }
             });
         self.remember_all(&mut ready.dms);
+        // Before the groups are brought up to date: it says who may be in them.
+        self.note_participants(&ready.dms).await;
         let groups: Vec<B64> = data["groups"]
             .as_array()
             .into_iter()
@@ -1155,7 +1245,7 @@ impl<S: ClientStorage> Inner<S> {
             .filter(|gid| engine.group_host(gid).is_none_or(|at| at == self.host))
             .collect();
         for gid in members.iter().copied() {
-            if engine.group_epoch(gid).is_none()
+            if (engine.group_epoch(gid).is_none() || engine.is_of_another_host(gid, &self.host))
                 && !self.welcomed(gid)
                 && let Err(err) = engine.set_rejoin(&self.host, gid)
             {
@@ -1175,6 +1265,21 @@ impl<S: ClientStorage> Inner<S> {
             .chain(engine.rejoins(&self.host).unwrap_or_default())
             .filter(|g| !self.welcomed(g) && seen.insert(g.to_b64u()))
             .collect()
+    }
+
+    /// Reads the queue again once something arrived that a message in it waits for.
+    fn read_app_messages_later(self: &Arc<Self>) {
+        if self.reading_later.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            let _ = crate::rt::timeout(READ_AGAIN, this.cert_arrived.notified()).await;
+            this.reading_later.store(false, Ordering::SeqCst);
+            if let Err(err) = this.read_app_messages().await {
+                tracing::debug!(%err, "reading the queued messages failed");
+            }
+        });
     }
 
     /// Reads the application messages the host has queued for this device.
@@ -1225,7 +1330,7 @@ impl<S: ClientStorage> Inner<S> {
     /// Settles the group in the background, again and again with growing pauses until it
     /// worked or the host does not want this device in it. `first_try` is dropped when the
     /// first attempt is over.
-    fn settle_soon(self: &Arc<Self>, gid: B64, mut first_try: Option<mpsc::Sender<()>>) {
+    pub(crate) fn settle_soon(self: &Arc<Self>, gid: B64, mut first_try: Option<mpsc::Sender<()>>) {
         let key = gid.to_b64u();
         {
             let mut settling = self.settling();
@@ -1253,6 +1358,11 @@ impl<S: ClientStorage> Inner<S> {
                 drop(first_try.take());
                 match result {
                     Ok(()) => {
+                        if refusals > 0 {
+                            // A call that was silent goes on.
+                            this.voice_push_keys().await;
+                        }
+                        this.look_again_later(&gid);
                         // Messages announced while the group was busy can be read now.
                         if !this.parked().is_empty() {
                             this.keys_updated().await;
@@ -1276,6 +1386,7 @@ impl<S: ClientStorage> Inner<S> {
                             // Until the device is approved or gone. The first tries say
                             // nothing: approvals and removals take a moment to get through.
                             refusals += 1;
+                            this.voice_push_keys().await;
                             if refusals == 3 {
                                 this.tell_refused(&gid).await;
                             }
@@ -1346,31 +1457,102 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Tells the application which device keeps this one from sending in the group.
     async fn tell_refused(&self, gid: &B64) {
-        if let Some(device) = self.engine.lock().await.held_by(gid) {
-            self.emit(Event::DeviceRefused {
-                host: self.host.clone(),
-                group_id: gid.to_b64u(),
-                fid: device.fid,
-                session_id: device.session_id,
-            });
+        let held = self.engine.lock().await.held_by(gid);
+        if let Some(held) = held {
+            self.emit_refused(gid, held, None);
+        }
+    }
+
+    pub(crate) fn emit_refused(&self, gid: &B64, held: harmony_e2ee::Held, call: Option<String>) {
+        self.emit(Event::DeviceRefused {
+            host: self.host.clone(),
+            group_id: gid.to_b64u(),
+            fid: held.device.fid,
+            session_id: held.device.session_id,
+            reason: held.reason,
+            call,
+        });
+    }
+
+    /// After an update of the app the members of a group are looked at once more. If that could
+    /// not be finished (a server did not answer), it is tried again in the background, with
+    /// growing pauses; nothing waits for it.
+    fn look_again_later(self: &Arc<Self>, gid: &B64) {
+        let this = Arc::clone(self);
+        let gid = gid.clone();
+        super::life::spawn(&self.life, async move {
+            for n in 0..10 {
+                if !this.engine.lock().await.unchecked(&gid) {
+                    return;
+                }
+                crate::rt::sleep(Duration::from_secs(1 << n)).await;
+                if this.settle_held(&gid).await.is_err() {
+                    this.settle_soon(gid.clone(), None);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Groups that turned out to be held although nothing happened in them (the first root of
+    /// an actor does not name a member): settles them, on whatever host they are.
+    fn look_at_held(&self, groups: Vec<B64>) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        for gid in groups {
+            for host in registry.all() {
+                let gid = gid.clone();
+                super::life::spawn(&self.life, async move {
+                    let here = !host
+                        .engine
+                        .lock()
+                        .await
+                        .is_of_another_host(&gid, &host.host);
+                    if here {
+                        host.settle_soon(gid, None);
+                    }
+                });
+            }
         }
     }
 
     /// Looks whether the group is free of devices without approval, and sends what waited for
     /// that. Fails while it is not.
     async fn settle_held(&self, gid: &B64) -> ChatResult<()> {
-        let messages = {
+        let (messages, newly_held) = {
             let mut engine = self.engine.lock().await;
+            self.note_dm_of(&engine, engine.dm_of(gid).as_ref());
             let r = engine.settle_group(gid, &*self.resolver);
             Self::save(&engine);
-            r?
+            (r, engine.take_newly_held())
         };
-        for m in &messages {
+        self.look_at_held(newly_held);
+        if self.post_owed(gid, &messages?).await {
+            Ok(())
+        } else {
+            // Made again and posted soon, like what waits for a certificate.
+            Err(E2eeError::CertPending.into())
+        }
+    }
+
+    /// Posts what is owed to the personal group. It stays owed until the host took all of it.
+    pub(crate) async fn post_owed(&self, gid: &B64, messages: &[AppMessageRequest]) -> bool {
+        if messages.is_empty() {
+            return true;
+        }
+        for m in messages {
             if let Err(err) = self.post_app(m).await {
                 tracing::warn!(%err, "sending to the personal group failed");
+                return false;
             }
         }
-        Ok(())
+        let mut engine = self.engine.lock().await;
+        if let Err(err) = engine.owed_sent(gid) {
+            tracing::warn!(%err, "cannot note that the personal group got its keys");
+        }
+        Self::save(&engine);
+        true
     }
 
     /// Tries at once what waits in the background, and starts it for the groups that have to be
@@ -1408,7 +1590,7 @@ impl<S: ClientStorage> Inner<S> {
         };
         if let Err(err) = saved.await {
             // Never posted: nobody else knows of it.
-            let mut engine = self.engine.lock().await;
+            let engine = self.engine.lock().await;
             let _ = engine.forget_group(&req.group_id);
             Self::save(&engine);
             return Err(err);
@@ -1418,7 +1600,7 @@ impl<S: ClientStorage> Inner<S> {
                 // The host may have made the group: this device is its only member then.
                 return Err(err);
             }
-            let mut engine = self.engine.lock().await;
+            let engine = self.engine.lock().await;
             let _ = engine.forget_group(&req.group_id);
             Self::save(&engine);
             return Err(err);
@@ -1739,11 +1921,8 @@ impl<S: ClientStorage> Inner<S> {
             CommitOutcome::Applied {
                 removed, outgoing, ..
             } => {
-                for m in &outgoing {
-                    if let Err(err) = self.post_app(m).await {
-                        tracing::warn!(%err, "sending a device sync failed");
-                    }
-                }
+                // What fails is still owed: `settle_held` follows.
+                self.post_owed(gid, &outgoing).await;
                 if removed {
                     self.emit(Event::GroupLeft {
                         group_id: gid.to_b64u(),
@@ -1786,6 +1965,7 @@ impl<S: ClientStorage> Inner<S> {
         let _one = self.group_guard(&ev.group_id).await;
         let result = {
             let mut engine = self.engine.lock().await;
+            self.note_dm_of(&engine, engine.dm_of(&ev.group_id).as_ref());
             let r = engine.process_commit(ev, &*self.resolver);
             Self::save(&engine);
             r
@@ -1926,6 +2106,7 @@ impl<S: ClientStorage> Inner<S> {
                 };
                 let outcome = {
                     let mut engine = self.engine.lock().await;
+                    self.note_dm_of(&engine, engine.dm_of(gid).as_ref());
                     let r = engine.process_commit(&ev, &*self.resolver);
                     Self::save(&engine);
                     match r {
@@ -2021,6 +2202,7 @@ impl<S: ClientStorage> Inner<S> {
             )
             .await?;
         let mut engine = self.engine.lock().await;
+        self.note_dm_of(&engine, group.channel_id.as_ref());
         let req = engine.external_join(&self.host, &group, &info, kind, &*self.resolver)?;
         if let Err(err) = Self::save_for_good(&engine).await {
             engine.external_join_rejected(gid, &req.commit)?;
@@ -2170,6 +2352,7 @@ impl<S: ClientStorage> Inner<S> {
         let _one = self.group_guard(&item.group_id).await;
         let (joined, saved) = {
             let mut engine = self.engine.lock().await;
+            self.note_dm_of(&engine, group.channel_id.as_ref());
             let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
             (r, Self::save_for_good(&engine))
         };
@@ -2236,7 +2419,14 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn on_app_message(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let msg: AppMessage = parse(data, "mls.app_message")?;
-        let (mut outcome, mut saved) = self.process_app(&msg).await?;
+        let (mut outcome, mut saved) = match self.process_app(&msg).await {
+            // Whether the sender is approved is being asked. The host keeps the message.
+            Err(err) if is_cert_pending(&err) => {
+                self.read_app_messages_later();
+                return Ok(());
+            }
+            other => other?,
+        };
         if outcome == AppMessageOutcome::PendingEpoch {
             self.catch_up_now(&msg.group_id).await?;
             (outcome, saved) = self.process_app(&msg).await?;

@@ -47,8 +47,8 @@ pub mod wire;
 pub use b64::B64;
 pub use engine::{
     AppMessageOutcome, ApprovalStatus, CommitOutcome, Decrypted, DeviceIdentity, E2eeEngine,
-    EnvelopeDraft, GroupMember, Joined, MediaSecret, ReadyContent, ReconcileOutcome,
-    RequestKeyUpdate, VaultBatch, VaultImport, Verification,
+    EnvelopeDraft, GroupMember, Held, HoldReason, Joined, MediaSecret, ParticipantChange,
+    ReadyContent, ReconcileOutcome, RequestKeyUpdate, VaultBatch, VaultImport, Verification,
 };
 pub use error::E2eeError;
 pub use group_ext::{ChannelGroup, scope_id};

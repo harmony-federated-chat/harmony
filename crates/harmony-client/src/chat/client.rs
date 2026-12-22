@@ -260,7 +260,7 @@ impl<S: ClientStorage> ChatClient<S> {
             http,
         );
         for (id, host) in known {
-            registry.route(&id, &host);
+            registry.route_own(&id, &host);
         }
         let inner = registry.add_home(api, gateway, gateway_events);
         inner.set_waiting(approval != harmony_e2ee::ApprovalStatus::Approved);
@@ -448,7 +448,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let gid = harmony_e2ee::B64::decode(group_id)
             .map(harmony_e2ee::B64)
             .ok_or_else(|| ChatError::protocol("group id"))?;
-        let mut engine = self.inner.engine.lock().await;
+        let engine = self.inner.engine.lock().await;
         engine.forget_group(&gid)?;
         Inner::save(&engine);
         Ok(())
@@ -536,7 +536,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn create_community(&self, name: &str) -> ChatResult<CommunityView> {
-        let view: CommunityView = self
+        let mut view: CommunityView = self
             .inner
             .api
             .typed(
@@ -546,7 +546,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "name": name })),
             )
             .await?;
-        self.inner.remember_view(&view)?;
+        self.inner.route_own(&view.community.id);
+        self.inner.remember_view(&mut view)?;
         Ok(view)
     }
 
@@ -590,7 +591,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 });
             }
         }
-        let view: CommunityView = host
+        let mut view: CommunityView = host
             .api
             .typed(
                 Method::POST,
@@ -599,7 +600,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "name": name })),
             )
             .await?;
-        host.remember_view(&view)?;
+        host.route_own(&view.community.id);
+        host.remember_view(&mut view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &view.community.id, true)
@@ -626,7 +628,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let mut all = page.items;
         // So that no other server can claim them.
-        all.retain(|c| self.inner.route(&c.id));
+        all.retain(|c| self.inner.route_own(&c.id));
         let spaces = self.list_spaces().await?;
         self.registry.route_spaces(&spaces);
         let mut domains: std::collections::BTreeSet<String> = spaces
@@ -671,11 +673,11 @@ impl<S: ClientStorage> ChatClient<S> {
     /// On any API error.
     pub async fn get_community(&self, id: &str) -> ChatResult<CommunityView> {
         let host = self.on(id);
-        let view: CommunityView = host
+        let mut view: CommunityView = host
             .api
             .typed(Method::GET, &api_path!("/communities/{}", id), &[], None)
             .await?;
-        host.remember_view(&view)?;
+        host.remember_view(&mut view)?;
         Ok(view)
     }
 
@@ -979,7 +981,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember(&c)?;
-        Ok(c)
+        Ok(host.with_lock(c))
     }
 
     /// Changes a channel; `patch` holds any of `name`, `topic`, `parent_id`, `overwrites`,
@@ -1000,7 +1002,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember(&c)?;
-        Ok(c)
+        Ok(host.with_lock(c))
     }
 
     /// Sets the positions of some channels and categories, and the category of the channels
@@ -1031,7 +1033,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         host.remember_all(&mut page.items);
-        Ok(page.items)
+        Ok(page.items.into_iter().map(|c| host.with_lock(c)).collect())
     }
 
     /// Deletes a channel.
@@ -1251,7 +1253,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({})),
             )
             .await?;
-        let view: CommunityView = host
+        let mut view: CommunityView = host
             .api
             .typed(
                 Method::GET,
@@ -1260,7 +1262,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
-        host.remember_view(&view)?;
+        host.route_own(&view.community.id);
+        host.remember_view(&mut view)?;
         if !host.home {
             self.registry
                 .list_community(&host.host, &joined.community.id, true)
@@ -1435,6 +1438,24 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         Ok(())
+    }
+
+    /// How the people of a group DM changed, as this device saw it, the oldest first. The client
+    /// notices this itself, so it is there also when the server says nothing about it: show it
+    /// in the chat ([`Event::ParticipantsChanged`] says when there is something new).
+    ///
+    /// # Errors
+    ///
+    /// If the local store fails.
+    pub async fn participant_changes(
+        &self,
+        channel_id: &str,
+    ) -> ChatResult<Vec<harmony_e2ee::ParticipantChange>> {
+        let host = self.on(channel_id);
+        let engine = host.engine.lock().await;
+        engine
+            .participant_changes(&host.host, channel_id)
+            .map_err(ChatError::crypto)
     }
 
     /// The actors this actor blocked (provider).
@@ -1630,8 +1651,12 @@ impl<S: ClientStorage> ChatClient<S> {
                     ));
                 }
                 // A device without approval is in the group. Usually it is on its way out (its
-                // user started fresh), so this waits a few seconds before it gives up.
-                Err(E2eeError::NotApproved(_)) if held < 25 => {
+                // user started fresh), so this waits a few seconds before it gives up. The same
+                // for a member that is still to be looked at again.
+                Err(E2eeError::NotApproved(_) | E2eeError::CertPending) if held < 25 => {
+                    if held == 0 {
+                        host.settle_soon(gid.clone(), None);
+                    }
                     held += 1;
                     tries -= 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
