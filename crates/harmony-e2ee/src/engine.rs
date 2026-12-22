@@ -1273,9 +1273,9 @@ impl<S: Storage> E2eeEngine<S> {
         resolver: &dyn CertResolver,
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
         match self.settle_group(gid, resolver) {
-            Err(
-                E2eeError::CertPending | E2eeError::MembersUnknown | E2eeError::NotApproved(_),
-            ) => Ok(Vec::new()),
+            Err(E2eeError::CertPending | E2eeError::MembersUnknown | E2eeError::NotApproved(_)) => {
+                Ok(Vec::new())
+            }
             other => other,
         }
     }

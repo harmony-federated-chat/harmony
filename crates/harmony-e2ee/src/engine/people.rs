@@ -153,9 +153,11 @@ impl<S: Storage> E2eeEngine<S> {
         let (Ok(record), Ok(group)) = (self.record(gid), self.active_group(gid)) else {
             return Ok(BTreeSet::new());
         };
-        let Some(community) = record.ext.community_id.filter(|_| {
-            record.ext.kind == GroupKind::Scope && self.checks()
-        }) else {
+        let Some(community) = record
+            .ext
+            .community_id
+            .filter(|_| record.ext.kind == GroupKind::Scope && self.checks())
+        else {
             return Ok(BTreeSet::new());
         };
         let key = people_key(&record.ext.host, &community);
@@ -170,6 +172,15 @@ impl<S: Storage> E2eeEngine<S> {
                     .is_none_or(|o| again && now.saturating_sub(o.asked) >= ASK_AGAIN_MS)
         });
         Ok(people)
+    }
+
+    /// The other people with a leaf in the group.
+    #[must_use]
+    pub fn people_in(&self, gid: &B64) -> BTreeSet<String> {
+        match self.active_group(gid) {
+            Ok(group) => self.people_of(&group),
+            Err(_) => BTreeSet::new(),
+        }
     }
 
     /// Everybody else who can read something in the community, as far as this device can tell:

@@ -754,22 +754,22 @@ impl<S: ClientStorage> ChatClient<S> {
         after: Option<&str>,
         limit: Option<u32>,
     ) -> ChatResult<Paged<Member>> {
+        let limit = limit.and_then(|l| usize::try_from(l).ok());
         let host = self.on(community_id);
-        let mut query = Vec::new();
-        if let Some(a) = after {
-            query.push(("after", a.to_owned()));
-        }
-        if let Some(l) = limit {
-            query.push(("limit", l.to_string()));
-        }
-        host.api
-            .typed(
-                Method::GET,
-                &api_path!("/communities/{}/members", community_id),
-                &query,
-                None,
-            )
-            .await
+        let page = host.member_page(community_id, after, limit).await?;
+        host.tell_new(community_id, &page.items);
+        Ok(page)
+    }
+
+    /// The members to show: the server's list (up to about 1000), and everybody else who can
+    /// read the community's encrypted chats, whether the server names them or not. When that
+    /// changes, one of the member events comes.
+    ///
+    /// # Errors
+    ///
+    /// On any API error of the list.
+    pub async fn all_members(&self, community_id: &str) -> ChatResult<Vec<Member>> {
+        self.on(community_id).all_members(community_id).await
     }
 
     /// One member.
@@ -779,14 +779,9 @@ impl<S: ClientStorage> ChatClient<S> {
     /// On any API error.
     pub async fn get_member(&self, community_id: &str, fid: &str) -> ChatResult<Member> {
         let host = self.on(community_id);
-        host.api
-            .typed(
-                Method::GET,
-                &api_path!("/communities/{}/members/{}", community_id, fid),
-                &[],
-                None,
-            )
-            .await
+        let member = host.member(community_id, fid).await?;
+        host.tell_new(community_id, std::slice::from_ref(&member));
+        Ok(member)
     }
 
     /// Changes a member's roles and/or nickname (`Some(None)` clears the nickname).
@@ -1653,13 +1648,29 @@ impl<S: ClientStorage> ChatClient<S> {
                 // A device without approval is in the group. Usually it is on its way out (its
                 // user started fresh), so this waits a few seconds before it gives up. The same
                 // for a member that is still to be looked at again.
-                Err(E2eeError::NotApproved(_) | E2eeError::CertPending) if held < 25 => {
+                // Whoever left the community gets a little longer: then the user is told.
+                Err(err @ (E2eeError::NotApproved(_) | E2eeError::CertPending)) => {
+                    if held >= 25 && host.quiet_for(&gid).await.is_none() {
+                        return Err(err.into());
+                    }
                     if held == 0 {
                         host.settle_soon(gid.clone(), None);
+                    }
+                    // The server may see it differently by now (asked every few seconds at
+                    // most, however many messages wait).
+                    if held % 5 == 0
+                        && let Err(err) = host.look_up_members(&gid, true).await
+                    {
+                        tracing::debug!(%err, "cannot ask again who is in the community");
                     }
                     held += 1;
                     tries -= 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                // Somebody is in the group the server has not named as a member yet.
+                Err(E2eeError::MembersUnknown) => {
+                    host.look_up_members(&gid, false).await?;
                     continue;
                 }
                 Err(e) => return Err(e.into()),

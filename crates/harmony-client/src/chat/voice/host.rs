@@ -916,7 +916,8 @@ impl<S: ClientStorage> Inner<S> {
             }
             // Somebody is in the group who does not belong there, and could listen.
             Err(E2eeError::NotApproved(_)) => {
-                if session.hold_media(true)
+                // Unless they left a moment ago and are about to be removed: nothing is said.
+                if session.hold_media(engine.quiet_for(&gid).is_none())
                     && let Some(held) = engine.held_by(&gid)
                 {
                     self.emit_refused(&gid, held, Some(session.channel_id.clone()));
@@ -926,6 +927,13 @@ impl<S: ClientStorage> Inner<S> {
             // A member is still to be looked at again.
             Err(E2eeError::CertPending) => {
                 session.hold_media(false);
+                return;
+            }
+            // The host is asked about somebody in it; then the call goes on.
+            Err(E2eeError::MembersUnknown) => {
+                session.hold_media(false);
+                drop(engine);
+                self.look_at_held(vec![gid]);
                 return;
             }
             Err(_) => return,

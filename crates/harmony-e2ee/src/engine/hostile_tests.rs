@@ -1127,7 +1127,9 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
         // The commit is taken: whoever joined may be a member the news of which is on its way.
         let epoch = w.host.group(&gid).group.epoch;
         assert_eq!(w.engine(&d).group_epoch(&gid), Some(epoch));
-        nothing_goes_out(&mut w, &d, &gid, &m, |e| matches!(e, E2eeError::MembersUnknown));
+        nothing_goes_out(&mut w, &d, &gid, &m, |e| {
+            matches!(e, E2eeError::MembersUnknown)
+        });
         assert_eq!(w.engine(&d).held_by(&gid), None);
         let ask = w.engine(&d).members_to_ask(&gid, false).unwrap();
         assert_eq!(ask, [MALLORY.to_owned()].into());
@@ -1140,7 +1142,9 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
         // Shown all the same.
         let people = e.people_in_groups(common::HOST, COMMUNITY).unwrap();
         assert!(people.contains(MALLORY), "{people:?}");
-        nothing_goes_out(&mut w, &d, &gid, &m, |e| matches!(e, E2eeError::NotApproved(_)));
+        nothing_goes_out(&mut w, &d, &gid, &m, |e| {
+            matches!(e, E2eeError::NotApproved(_))
+        });
 
         // Removed by this device or by another one.
         let by = if by_tree { &b } else { &d };
@@ -1184,7 +1188,10 @@ fn members_come_and_go_in_any_order() {
     assert!(e.quiet_for(&gid).is_some());
     assert_eq!(e.members_to_ask(&gid, true).unwrap(), [].into());
     clock.advance(5_000);
-    assert_eq!(e.members_to_ask(&gid, true).unwrap(), [BOB.to_owned()].into());
+    assert_eq!(
+        e.members_to_ask(&gid, true).unwrap(),
+        [BOB.to_owned()].into()
+    );
     assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
     clock.advance(5_000);
     assert_eq!(e.quiet_for(&gid), None);

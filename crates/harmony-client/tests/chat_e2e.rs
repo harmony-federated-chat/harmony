@@ -232,6 +232,56 @@ struct World {
     voice: harmony_server::voice::VoiceHandle,
     /// The next device reaches the server's HTTP API through this fault proxy.
     via: Option<String>,
+    /// What the server says about the members of its communities.
+    lies: Arc<RwLock<Lies>>,
+}
+
+/// What the server does not say when it is asked who is in a community.
+#[derive(Default)]
+struct Lies {
+    /// Left out of the list.
+    unlisted: HashSet<String>,
+    /// Also no member when asked about by name.
+    denied: HashSet<String>,
+    /// Asked by name the server fails.
+    unanswered: HashSet<String>,
+    /// How often it was asked for a list or a member.
+    asked: usize,
+}
+
+async fn lying(
+    axum::extract::State(lies): axum::extract::State<Arc<RwLock<Lies>>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let path = req.uri().path().replace("%40", "@");
+    let Some((_, who)) = path
+        .split_once("/members")
+        .filter(|_| req.method() == "GET" && path.contains("/communities/"))
+    else {
+        return next.run(req).await;
+    };
+    lies.write().unwrap().asked += 1;
+    let who = who.trim_start_matches('/');
+    if lies.read().unwrap().unanswered.contains(who) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if lies.read().unwrap().denied.contains(who) {
+        let body = serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "no" } });
+        return (axum::http::StatusCode::NOT_FOUND, axum::Json(body)).into_response();
+    }
+    let answer = next.run(req).await;
+    if !who.is_empty() {
+        return answer;
+    }
+    let raw = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let mut list: serde_json::Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+    if let Some(items) = list["items"].as_array_mut() {
+        let lies = lies.read().unwrap();
+        items.retain(|m| !lies.unlisted.contains(m["fid"].as_str().unwrap()));
+    }
+    axum::Json(list).into_response()
 }
 
 fn hex(n: usize) -> String {
@@ -289,7 +339,9 @@ impl World {
             harmony_server::voice::VoiceServices::new(&state).with_sfu(sfu.clone()),
         );
         voice_handle.install(&state.gateway);
-        let app = harmony_server::router_with(state, vec![extension, voice_extension]);
+        let lies = Arc::new(RwLock::new(Lies::default()));
+        let app = harmony_server::router_with(state, vec![extension, voice_extension])
+            .layer(axum::middleware::from_fn_with_state(lies.clone(), lying));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -310,6 +362,7 @@ impl World {
             sfu,
             voice: voice_handle,
             via: None,
+            lies,
         })
     }
 
@@ -6510,4 +6563,334 @@ async fn an_application_message_is_given_back_only_once_it_is_stored() {
     assert!(listed.items.iter().any(|m| m.text() == Some("first")));
     carol.close();
     alice.stop();
+}
+
+// ---- nobody hidden in a community (§4.3.10) -----------------------------------------------
+
+async fn shown(dev: &Dev, community: &str) -> Vec<String> {
+    let members = dev.c().all_members(community).await.unwrap();
+    members.into_iter().map(|m| m.fid).collect()
+}
+
+/// Who a held group was reported for among the events until now.
+async fn refusals(dev: &mut Dev) -> Vec<String> {
+    let mut out = Vec::new();
+    let events = dev.events.as_mut().unwrap();
+    while let Ok(Some(e)) =
+        tokio::time::timeout(Duration::from_millis(20), events.next_event()).await
+    {
+        if let Event::DeviceRefused { fid, .. } = e {
+            out.push(fid);
+        }
+    }
+    out
+}
+
+/// `f`, and no group is reported as held meanwhile.
+fn calm<T>(f: impl Fn(&Event) -> Option<T>) -> impl Fn(&Event) -> Option<T> {
+    move |e| {
+        assert!(!matches!(e, Event::DeviceRefused { .. }), "{e:?}");
+        f(e)
+    }
+}
+
+/// While others join, leave and are kicked, two members go on writing: every message goes out
+/// within a moment, and nobody is told anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_come_and_go_while_others_write() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    bob.c().send_text(&general, "here").await.unwrap();
+    assert_eq!(shown(&alice, &community_id).await.len(), 2);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (stop, bob, general) = (stop.clone(), bob.c().clone(), general.clone());
+        tokio::spawn(async move {
+            let mut slowest = Duration::ZERO;
+            let mut sent = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let t = std::time::Instant::now();
+                bob.send_text(&general, "still here").await.unwrap();
+                slowest = slowest.max(t.elapsed());
+                sent += 1;
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+            (sent, slowest)
+        })
+    };
+    for how in ["leave", "kick", "leave"] {
+        join(&alice, &community_id, &carol).await;
+        let t = std::time::Instant::now();
+        carol.c().send_text(&general, "hi").await.unwrap();
+        eprintln!("{how}: joined and wrote after {:?}", t.elapsed());
+        alice
+            .expect(calm(|e| match e {
+                Event::MessageCreated(m) if m.text() == Some("hi") => Some(()),
+                Event::MessageDecrypted(m) if m.text() == Some("hi") => Some(()),
+                _ => None,
+            }))
+            .await;
+        assert!(shown(&alice, &community_id).await.contains(&carol_fid));
+        let t = std::time::Instant::now();
+        if how == "kick" {
+            alice
+                .c()
+                .kick_member(&community_id, &carol_fid)
+                .await
+                .unwrap();
+        } else {
+            carol.c().leave_community(&community_id).await.unwrap();
+        }
+        alice.c().send_text(&general, "bye").await.unwrap();
+        eprintln!("{how}: alice wrote after {:?}", t.elapsed());
+        alice
+            .expect(calm(|e| {
+                matches!(e, Event::MemberRemoved { fid, .. } if *fid == carol_fid).then_some(())
+            }))
+            .await;
+        eprintln!("{how}: out of the groups after {:?}", t.elapsed());
+        assert!(!shown(&alice, &community_id).await.contains(&carol_fid));
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (sent, slowest) = writer.await.unwrap();
+    eprintln!("bob sent {sent} messages, the slowest took {slowest:?}");
+    assert!(slowest < Duration::from_secs(8), "{slowest:?}");
+    assert_eq!(refusals(&mut alice).await, [""; 0]);
+    assert_eq!(refusals(&mut bob).await, [""; 0]);
+}
+
+/// The server says that bob, who is in the group, is no member. A device that comes in sends
+/// nothing and names him after a while; when the server names him it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_written_with_a_hidden_member() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, dave_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let bob = w.device(&bob_fid).await;
+    let mut dave = w.device(&dave_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    bob.c().send_text(&general, "hello").await.unwrap();
+    // Alice saw him join, and shows him although the list does not.
+    w.lies.write().unwrap().unlisted.insert(bob_fid.clone());
+    assert!(shown(&alice, &community_id).await.contains(&bob_fid));
+
+    // No answer is an ordinary error and accuses nobody.
+    w.lies.write().unwrap().unanswered.insert(bob_fid.clone());
+    join(&alice, &community_id, &dave).await;
+    let err = dave.c().send_text(&general, "secret").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ChatError::Api { status: 503, .. } | ChatError::Timeout(_)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(refusals(&mut dave).await, [""; 0]);
+
+    w.lies.write().unwrap().denied.insert(bob_fid.clone());
+    w.lies.write().unwrap().unanswered.clear();
+    let before = messages_in(&w, &general).await;
+    let t = std::time::Instant::now();
+    let err = dave.c().send_text(&general, "secret").await.unwrap_err();
+    eprintln!("refused after {:?}: {err}", t.elapsed());
+    assert!(err.to_string().contains(&bob_fid), "{err}");
+    dave.expect(|e| {
+        matches!(e, Event::DeviceRefused { fid, reason: harmony_e2ee::HoldReason::NotMember, .. }
+            if *fid == bob_fid)
+        .then_some(())
+    })
+    .await;
+    assert_eq!(messages_in(&w, &general).await, before);
+    assert!(shown(&dave, &community_id).await.contains(&bob_fid));
+
+    w.lies.write().unwrap().denied.clear();
+    eventually("dave can write again", || async {
+        dave.c().send_text(&general, "open").await.is_ok()
+    })
+    .await;
+    // Known from now on, also after a restart: nobody is asked about again.
+    dave.stop();
+    dave.boot(&w).await;
+    let asked = w.lies.read().unwrap().asked;
+    dave.c().send_text(&general, "again").await.unwrap();
+    dave.c().send_text(&general, "and again").await.unwrap();
+    assert_eq!(w.lies.read().unwrap().asked, asked);
+}
+
+/// Carol leaves while nobody else is there: the first who comes back removes her device from
+/// the group and writes, and shows her until then only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_left_while_all_were_away_is_removed_first() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    carol.c().send_text(&general, "hello").await.unwrap();
+    alice.c().send_text(&general, "hello").await.unwrap();
+    alice.stop();
+    carol.c().leave_community(&community_id).await.unwrap();
+    alice.boot(&w).await;
+    let t = std::time::Instant::now();
+    shown(&alice, &community_id).await;
+    alice.c().send_text(&general, "alone").await.unwrap();
+    eprintln!("wrote after {:?}", t.elapsed());
+    eventually("carol is gone", || async {
+        !shown(&alice, &community_id).await.contains(&carol_fid)
+    })
+    .await;
+    assert_eq!(refusals(&mut alice).await, [""; 0]);
+}
+
+/// Somebody new in a community of many reads the list instead of asking about everybody, and
+/// asks nothing at all the next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_members_are_not_asked_about_one_by_one() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (community_id, general) = community(&alice).await;
+    let mut others = Vec::new();
+    for _ in 0..7 {
+        let fid = w.actor();
+        let dev = w.device(&fid).await;
+        join(&alice, &community_id, &dev).await;
+        dev.c().send_text(&general, "in").await.unwrap();
+        others.push(dev);
+    }
+    let fid = w.actor();
+    let mut last = w.device(&fid).await;
+    drop(others);
+    let before = w.lies.read().unwrap().asked;
+    join(&alice, &community_id, &last).await;
+    last.c().send_text(&general, "last").await.unwrap();
+    let asked = w.lies.read().unwrap().asked - before;
+    assert!(asked <= 3, "{asked} requests");
+    last.stop();
+    last.boot(&w).await;
+    let before = w.lies.read().unwrap().asked;
+    last.c().send_text(&general, "again").await.unwrap();
+    assert_eq!(w.lies.read().unwrap().asked, before);
+}
+
+/// A call goes on after somebody was kicked, without a word; with a hidden member it is silent
+/// and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_waits_for_a_removal_and_stops_for_a_hidden_member() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid, dave_fid) = (w.actor(), w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let mut dave = w.device(&dave_fid).await;
+    let (community_id, general) = community(&alice).await;
+    let room = voice_channel(&alice, &community_id, "lounge").await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &carol).await;
+    carol.c().send_text(&general, "in").await.unwrap();
+    bob.c().send_text(&general, "in").await.unwrap();
+    let media = ScriptedMedia::new();
+    joined_in(&mut bob, &room, &media).await;
+    let before = keys_at(&media, 0).await;
+    alice
+        .c()
+        .kick_member(&community_id, &carol_fid)
+        .await
+        .unwrap();
+    let t = std::time::Instant::now();
+    eventually("the call goes on", || {
+        let last = media.keys().last().cloned();
+        let on = last.is_some_and(|k| k.own_leaf.is_some() && k.epoch > before.epoch);
+        async move { on }
+    })
+    .await;
+    eprintln!("the call went on after {:?}", t.elapsed());
+    assert_eq!(refusals(&mut bob).await, [""; 0]);
+
+    w.lies.write().unwrap().unlisted.insert(alice_fid.clone());
+    w.lies.write().unwrap().denied.insert(alice_fid.clone());
+    join(&alice, &community_id, &dave).await;
+    eventually("dave sees the room", || async {
+        dave.c().get_community(&community_id).await.is_ok()
+    })
+    .await;
+    let media = ScriptedMedia::new();
+    joined_in(&mut dave, &room, &media).await;
+    dave.expect(|e| {
+        matches!(e, Event::DeviceRefused { fid, call: Some(call), .. }
+            if *fid == alice_fid && *call == room)
+        .then_some(())
+    })
+    .await;
+    assert!(media.keys().last().is_none_or(|k| k.own_leaf.is_none()));
+    // The server names her: the call sends.
+    w.lies.write().unwrap().denied.clear();
+    eventually("dave can write", || async {
+        dave.c().send_text(&general, "hi").await.is_ok()
+    })
+    .await;
+    eventually("the call sends", || {
+        let sends = media.keys().last().is_some_and(|k| k.own_leaf.is_some());
+        async move { sends }
+    })
+    .await;
+}
+
+/// Somebody who was a member once comes back into the group without a word from the server,
+/// which leaves them out of its list too: they show in the list that is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn somebody_who_comes_in_silently_is_shown() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    alice.stop();
+    carol.c().leave_community(&community_id).await.unwrap();
+    alice.boot(&w).await;
+    eventually("carol is gone", || async {
+        !shown(&alice, &community_id).await.contains(&carol_fid)
+    })
+    .await;
+
+    w.lies.write().unwrap().unlisted.insert(carol_fid.clone());
+    sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, $3)")
+        .bind(&community_id)
+        .bind(&carol_fid)
+        .bind(now_ms())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let group = channel_group_of(&w, &general).await;
+    eventually("carol is in", || async {
+        carol.c().rejoin_group_for_tests(&group).await.is_ok()
+    })
+    .await;
+    let who = carol_fid.clone();
+    alice
+        .expect(|e| matches!(e, Event::MemberUpdated(m) if m.fid == who).then_some(()))
+        .await;
+    assert!(shown(&alice, &community_id).await.contains(&carol_fid));
 }

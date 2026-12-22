@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard, Semaphore, mpsc, o
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::{Event, HostEvent, translate_plain};
 use super::http::Api;
+use super::members::is_members_unknown;
 use super::message::{Message, MessageContent, Pending, Reaction, body_from, content_from};
 use super::model::{Channel, CommunityView, Paged, Ready};
 use super::storage::Persist;
@@ -148,6 +149,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     edits: StdMutex<Vec<QueuedEdit>>,
     /// One pass over the queued edits at a time.
     flushing: Mutex<()>,
+    /// Who is in the communities, as far as the application and the host were asked.
+    pub(super) lists: super::members::Lists,
     /// A task that retries the catch-up of pending messages and the queued edits.
     pending_retry: std::sync::atomic::AtomicBool,
 }
@@ -292,6 +295,7 @@ impl<S: ClientStorage> Inner<S> {
             reading_later: AtomicBool::new(false),
             edits: StdMutex::default(),
             flushing: Mutex::new(()),
+            lists: super::members::Lists::default(),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -964,7 +968,9 @@ impl<S: ClientStorage> Inner<S> {
                     "community.create" | "community.remove" => self.on_community(name, data)?,
                     _ => self.note_objects(name, data),
                 }
-                self.tell(name, data).await;
+                if !self.on_member(name, data).await {
+                    self.tell(name, data).await;
+                }
                 if name == "device.remove"
                     && self.home
                     && data["session_id"].as_str() != Some(self.me.session_id.as_str())
@@ -1345,20 +1351,21 @@ impl<S: ClientStorage> Inner<S> {
             let mut pause = SETTLE_PAUSE;
             let mut failures: u32 = 0;
             let mut late = false;
+            // Something kept a call from sending since the last success.
+            let mut silent = false;
             let mut refusals: u32 = 0;
             let mut asked_again: u32 = 0;
+            let mut told = false;
             loop {
                 let mut arrived = std::pin::pin!(this.cert_arrived.notified());
                 arrived.as_mut().enable();
-                let result = {
-                    let _slot = this.group_slots.acquire().await;
-                    let _one = this.group_guard(&gid).await;
-                    this.settle_group(&gid).await
-                };
-                drop(first_try.take());
+                let (result, asked) = this
+                    .settle_and_ask(&gid, refusals > 0, &mut first_try)
+                    .await;
+                late |= asked;
                 match result {
                     Ok(()) => {
-                        if refusals > 0 {
+                        if refusals > 0 || asked || silent {
                             // A call that was silent goes on.
                             this.voice_push_keys().await;
                         }
@@ -1376,22 +1383,30 @@ impl<S: ClientStorage> Inner<S> {
                             settling.insert(key.clone(), false);
                         }
                         late = true;
+                        silent = false;
+                        told = false;
                         refusals = 0;
                         pause = SETTLE_PAUSE;
                     }
                     Err(err) => {
                         late = true;
+                        silent |= asked;
                         tracing::warn!(%err, group = %gid, "the group is not up to date yet");
                         if is_not_approved(&err) {
                             // Until the device is approved or gone. The first tries say
                             // nothing: approvals and removals take a moment to get through.
                             refusals += 1;
                             this.voice_push_keys().await;
-                            if refusals == 3 {
+                            pause = Duration::from_secs(1 << refusals.min(6));
+                            // Somebody who left is mostly out in a moment.
+                            let quiet = this.quiet_for(&gid).await;
+                            if let Some(quiet) = quiet {
+                                pause = pause.min(quiet + Duration::from_millis(10));
+                            } else if refusals >= 3 && !told {
+                                told = true;
                                 this.tell_refused(&gid).await;
                             }
-                            pause = Duration::from_secs(1 << refusals.min(6));
-                        } else if is_cert_pending(&err) {
+                        } else if is_cert_pending(&err) || is_members_unknown(&err) {
                             // The resolver asks again for approvals that did not name the
                             // device, and its answer is fresh for a few seconds only.
                             if asked_again != refusals {
@@ -1419,6 +1434,36 @@ impl<S: ClientStorage> Inner<S> {
                 tracing::debug!(%err, "reading the queued messages failed");
             }
         });
+    }
+
+    /// [`Self::settle_group`], and if that is due, asks the host who is in the community: with
+    /// nothing locked, as it may take its time. `again`: also about those it said are no
+    /// members. Whether it had to ask before the group could be used.
+    async fn settle_and_ask(
+        self: &Arc<Self>,
+        gid: &B64,
+        again: bool,
+        first_try: &mut Option<mpsc::Sender<()>>,
+    ) -> (ChatResult<()>, bool) {
+        if again && let Err(err) = self.look_up_members(gid, true).await {
+            tracing::debug!(%err, "cannot ask again who is in the community");
+        }
+        let mut asked = false;
+        loop {
+            let result = {
+                let _slot = self.group_slots.acquire().await;
+                let _one = self.group_guard(gid).await;
+                self.settle_group(gid).await
+            };
+            drop(first_try.take());
+            if asked || !result.as_ref().is_err_and(is_members_unknown) {
+                return (result, asked);
+            }
+            asked = true;
+            if let Err(err) = self.look_up_members(gid, false).await {
+                return (Err(err), asked);
+            }
+        }
     }
 
     /// Does what is due for one group, under its guard: settles an unanswered join, joins it
@@ -1496,7 +1541,7 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Groups that turned out to be held although nothing happened in them (the first root of
     /// an actor does not name a member): settles them, on whatever host they are.
-    fn look_at_held(&self, groups: Vec<B64>) {
+    pub(crate) fn look_at_held(&self, groups: Vec<B64>) {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
@@ -1520,6 +1565,7 @@ impl<S: ClientStorage> Inner<S> {
     /// Looks whether the group is free of devices without approval, and sends what waited for
     /// that. Fails while it is not.
     async fn settle_held(&self, gid: &B64) -> ChatResult<()> {
+        self.tell_people(gid).await;
         let (messages, newly_held) = {
             let mut engine = self.engine.lock().await;
             self.note_dm_of(&engine, engine.dm_of(gid).as_ref());
@@ -1553,6 +1599,11 @@ impl<S: ClientStorage> Inner<S> {
         }
         Self::save(&engine);
         true
+    }
+
+    /// The tasks that wait for something about a group try again.
+    pub(crate) fn wake_groups(&self) {
+        self.cert_arrived.notify_waiters();
     }
 
     /// Tries at once what waits in the background, and starts it for the groups that have to be
@@ -1923,6 +1974,7 @@ impl<S: ClientStorage> Inner<S> {
             } => {
                 // What fails is still owed: `settle_held` follows.
                 self.post_owed(gid, &outgoing).await;
+                self.tell_people(gid).await;
                 if removed {
                     self.emit(Event::GroupLeft {
                         group_id: gid.to_b64u(),
@@ -1994,7 +2046,9 @@ impl<S: ClientStorage> Inner<S> {
         match result {
             // The group is kept; the commit is taken again once the certificate or the approval
             // is there.
-            Err(err) if is_cert_pending(&err) || is_not_approved(&err) => {
+            Err(err)
+                if is_cert_pending(&err) || is_members_unknown(&err) || is_not_approved(&err) =>
+            {
                 self.settle_soon(ev.group_id.clone(), None);
                 Ok(())
             }
@@ -2021,6 +2075,11 @@ impl<S: ClientStorage> Inner<S> {
                 Err(err) if is_not_approved(&err) => {
                     self.settle_soon(gid.clone(), None);
                     return Err(err);
+                }
+                // The commits are taken; who is in the group is asked beside this.
+                Err(err) if is_members_unknown(&err) => {
+                    self.settle_soon(gid.clone(), None);
+                    return Ok(());
                 }
                 // The state is lost (§4.4.7). The task at work on the group may have joined it
                 // again by now.
@@ -2059,6 +2118,10 @@ impl<S: ClientStorage> Inner<S> {
         }
         let _one = self.group_guard(gid).await;
         let result = self.catch_up_pass(gid).await;
+        if result.as_ref().is_err_and(is_members_unknown) {
+            self.settle_soon(gid.clone(), None);
+            return Ok(());
+        }
         if result
             .as_ref()
             .is_err_and(|e| is_cert_pending(e) || is_not_approved(e))
@@ -2481,6 +2544,9 @@ impl<S: ClientStorage> Inner<S> {
                     let _ = this.refresh_channel(&ev.channel_id).await;
                     let _ = this.catch_up(&ev.group_id).await;
                 }
+                if let Err(err) = this.look_up_members(&ev.group_id, false).await {
+                    tracing::debug!(%err, "cannot ask who is in the community");
+                }
                 this.group_news().await;
                 match this.answer_history(&ev).await {
                     Ok(false) => {}
@@ -2496,8 +2562,8 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    /// Whether the request is settled; not if the group does not fit the channel or the
-    /// requester is not in it (yet).
+    /// Whether the request is settled; not if the group does not fit the channel, the
+    /// requester is not in it (yet), or it is still to be told who is in the community.
     async fn answer_history(&self, ev: &HistoryRequestEvent) -> ChatResult<bool> {
         let Some(expected) = self.expected_group(&ev.channel_id) else {
             return Ok(false);
@@ -2515,7 +2581,12 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 Ok(true)
             }
-            Err(E2eeError::GroupMismatch | E2eeError::NotMember) => Ok(false),
+            Err(E2eeError::GroupMismatch | E2eeError::NotMember | E2eeError::MembersUnknown) => {
+                Ok(false)
+            }
+            Err(E2eeError::NotApproved(_)) if self.quiet_for(&ev.group_id).await.is_some() => {
+                Ok(false)
+            }
             Err(err) => {
                 tracing::debug!(%err, "cannot answer the history request");
                 Ok(true)

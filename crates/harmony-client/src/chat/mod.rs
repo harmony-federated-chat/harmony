@@ -31,6 +31,7 @@ mod http;
 mod inner;
 mod integrations;
 mod life;
+mod members;
 mod message;
 mod model;
 mod moderation;
