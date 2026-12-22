@@ -2149,7 +2149,10 @@ async fn a_leave_whose_client_goes_away_still_tells_the_room() {
         |e| e["connection_id"] == conn,
     )
     .await;
-    assert!(removed.is_some(), "the room is told although the client left");
+    assert!(
+        removed.is_some(),
+        "the room is told although the client left"
+    );
 }
 
 /// V1t4a 5 (CC5): a server mute whose client goes away is live, not only stored.
@@ -2171,10 +2174,16 @@ async fn a_server_mute_whose_client_goes_away_is_live() {
     let start = Instant::now();
     loop {
         let live = participants(&w, &owner, &room.lounge).await;
-        if live.iter().any(|p| p["connection_id"] == conn && p["server_mute"] == true) {
+        if live
+            .iter()
+            .any(|p| p["connection_id"] == conn && p["server_mute"] == true)
+        {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(3), "stored but never live");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stored but never live"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

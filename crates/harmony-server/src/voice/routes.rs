@@ -120,7 +120,8 @@ async fn moderate(
     Path((cid, fid)): Path<(String, String)>,
     ChatJson(body): ChatJson<ModerateBody>,
 ) -> Result<Response, ChatError> {
-    let moderated = detached(async move { voice.moderate(&caller, &cid, &fid, body).await }).await?;
+    let moderated =
+        detached(async move { voice.moderate(&caller, &cid, &fid, body).await }).await?;
     Ok(match moderated {
         Some(state) => Json(state).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
