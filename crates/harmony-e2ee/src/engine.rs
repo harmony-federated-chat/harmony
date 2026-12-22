@@ -1187,6 +1187,14 @@ impl<S: Storage> E2eeEngine<S> {
         })
     }
 
+    /// Whether an own commit waits for the host's answer. After a restart, or when the answer was
+    /// lost, the host's commits tell whether it was taken: [`Self::process_commit`] merges it if
+    /// it comes back and discards it if another one won.
+    #[must_use]
+    pub fn has_pending_commit(&self, gid: &B64) -> bool {
+        self.record(gid).is_ok_and(|r| r.pending_commit.is_some())
+    }
+
     /// The host rejected the pending commit (`COMMIT_CONFLICT`): discard it
     /// (§4.4.3 step 5). Process the winning commit next.
     ///
@@ -1444,6 +1452,10 @@ impl<S: Storage> E2eeEngine<S> {
     /// Joins by Welcome (`mls.welcome`, §4.4.4). `group` is the host's
     /// group record (`GET /mls/groups/{gid}`).
     ///
+    /// A device that was removed and let in again still has the old group. That is replaced once
+    /// the Welcome passed every check and is for a later epoch, not before: a bad Welcome
+    /// changes nothing. History keys stay.
+    ///
     /// # Errors
     ///
     /// If the Welcome does not match a key package of this device, has
@@ -1456,22 +1468,23 @@ impl<S: Storage> E2eeEngine<S> {
         group: &Group,
         resolver: &dyn CertResolver,
     ) -> Result<Joined, E2eeError> {
-        if let Some(g) = self.load_group(&item.group_id)?
-            && g.epoch().as_u64() == item.epoch
-            && self.record(&item.group_id)?.unconfirmed_join
-        {
+        let old = self.load_group(&item.group_id)?;
+        if let Some(g) = &old {
+            let have = g.epoch().as_u64();
             // The Welcome belongs to the commit that made this epoch, so the join did not win.
-            self.forget_group(&item.group_id)?;
-        }
-        if let Some(g) = self.load_group(&item.group_id)?
-            && g.is_active()
-            && g.epoch().as_u64() >= item.epoch
-        {
-            return Ok(Joined {
-                group_id: item.group_id.clone(),
-                epoch: g.epoch().as_u64(),
-                already_member: true,
-            });
+            let lost_join = have == item.epoch && self.record(&item.group_id)?.unconfirmed_join;
+            if have >= item.epoch && !lost_join {
+                if g.is_active() {
+                    return Ok(Joined {
+                        group_id: item.group_id.clone(),
+                        epoch: have,
+                        already_member: true,
+                    });
+                }
+                return Err(E2eeError::Profile(
+                    "the welcome is older than the group".into(),
+                ));
+            }
         }
         let MlsMessageBodyIn::Welcome(welcome) = parse_mls(&item.welcome)? else {
             return Err(E2eeError::malformed("not a welcome"));
@@ -1483,7 +1496,7 @@ impl<S: Storage> E2eeEngine<S> {
         // welcome that fails afterwards (a member's certificate is still being fetched) can be
         // processed again.
         let kept = self.welcome_key_packages(&welcome)?;
-        let joined = self.join_welcome(host, item, group, resolver, welcome);
+        let joined = self.join_welcome(host, item, group, resolver, welcome, old);
         if joined.is_err() {
             let mls = self.storage.mls();
             for (hash_ref, bundle) in &kept {
@@ -1520,13 +1533,18 @@ impl<S: Storage> E2eeEngine<S> {
         group: &Group,
         resolver: &dyn CertResolver,
         welcome: Welcome,
+        old: Option<MlsGroup>,
     ) -> Result<Joined, E2eeError> {
         let provider = self.provider();
-        let staged = StagedWelcome::new_from_welcome(&provider, &join_config(), welcome, None)
+        let staged = StagedWelcome::build_from_welcome(&provider, &join_config(), welcome)
+            .map_err(E2eeError::mls)?
+            .replace_old_group()
+            .build()
             .map_err(E2eeError::mls)?;
         let ext = GroupExt::from_extensions(staged.group_context().extensions())?;
         if !ext.matches(host, group)
             || B64(staged.group_context().group_id().as_slice().to_vec()) != item.group_id
+            || staged.group_context().epoch().as_u64() != item.epoch
         {
             return Err(E2eeError::GroupMismatch);
         }
@@ -1538,6 +1556,10 @@ impl<S: Storage> E2eeEngine<S> {
                 self.now_ms(),
                 true,
             )?;
+        }
+        // Only now: everything about the Welcome is checked.
+        if let Some(mut old) = old {
+            old.delete(self.storage.mls()).map_err(E2eeError::mls)?;
         }
         let joined = staged.into_group(&provider).map_err(E2eeError::mls)?;
         self.after_join(&joined, ext, true)?;

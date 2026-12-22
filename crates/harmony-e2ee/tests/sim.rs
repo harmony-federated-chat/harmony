@@ -809,6 +809,74 @@ fn a_welcome_can_be_retried_after_certificates_were_pending() {
     assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["after the retry"]);
 }
 
+/// X6: a removed device that is let in again joins by Welcome although it still has the old
+/// group, and a Welcome that fails a check leaves that group, its keys and the key package alone.
+#[test]
+fn a_welcome_replaces_the_old_group_only_once_it_is_proven_good() {
+    // `told`: whether the device learned of its removal.
+    for told in [true, false] {
+        let mut w = World::new();
+        let a = w.add_device("alice@a.example", "a1");
+        let b = w.add_device("bob@b.example", "b1");
+        let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+        w.bind_channel(GENERAL, &gid);
+        w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+        w.pump();
+        w.send(&a, GENERAL, "before");
+        assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["before"]);
+        w.reconcile(&gid, &a, &[], std::slice::from_ref(&b), false);
+        if told {
+            w.pump();
+        } else {
+            w.dev(&b).inbox.clear();
+        }
+        let had = w.engine(&b).group_epoch(&gid);
+        assert_eq!(had, (!told).then_some(1));
+        w.reconcile(&gid, &a, std::slice::from_ref(&b), &[], false);
+        let item = w
+            .dev(&b)
+            .inbox
+            .drain(..)
+            .find_map(|e| match e {
+                Ev::Welcome(item) => Some(item),
+                _ => None,
+            })
+            .expect("a welcome");
+        let group = w.host.group(&gid).group.clone();
+        let resolver = w.resolver.clone();
+        let mut later = item.clone();
+        later.epoch += 1;
+        for (host, item) in [("evil.example", &item), (HOST, &later)] {
+            assert!(
+                w.engine(&b)
+                    .process_welcome(host, item, &group, &resolver)
+                    .is_err()
+            );
+            assert_eq!(w.engine(&b).group_epoch(&gid), had, "nothing was dropped");
+        }
+        assert!(matches!(
+            w.engine(&b)
+                .process_welcome(HOST, &item, &group, &PendingResolver),
+            Err(harmony_e2ee::E2eeError::CertPending)
+        ));
+        assert_eq!(w.engine(&b).group_epoch(&gid), had);
+        let joined = w
+            .engine(&b)
+            .process_welcome(HOST, &item, &group, &resolver)
+            .expect("the good one joins");
+        assert!(!joined.already_member);
+        w.send(&a, GENERAL, "after");
+        assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["before", "after"]);
+        // The same Welcome again changes nothing.
+        assert!(
+            w.engine(&b)
+                .process_welcome(HOST, &item, &group, &resolver)
+                .unwrap()
+                .already_member
+        );
+    }
+}
+
 #[test]
 fn commit_conflict_is_resolved() {
     let mut w = World::new();
