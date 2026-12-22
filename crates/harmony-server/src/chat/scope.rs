@@ -385,6 +385,10 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         .map(|(f, s)| json!({ "fid": f, "session_id": s }))
         .collect();
     for (fid, session) in candidates(state, &[], None, Some(group_id)).await? {
+        // A device cannot commit its own removal; the lease would be wasted until it expires.
+        if removes.iter().any(|d| d.0 == fid && d.1 == session) {
+            continue;
+        }
         let id = lease_id();
         let expires_at = now + LEASE_MS;
         sqlx::query(
