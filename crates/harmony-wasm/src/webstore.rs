@@ -28,6 +28,18 @@ function done(request) {
   });
 }
 
+// A write is stored once its transaction is committed: it can still be aborted (a full disk)
+// after its request succeeded.
+function committed(transaction) {
+  return new Promise((resolve, reject) => {
+    const failed = (event) =>
+      reject(transaction.error ?? event.target.error ?? new Error("the write was aborted"));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = failed;
+    transaction.onabort = failed;
+  });
+}
+
 export function open_db(name) {
   const idb = globalThis.indexedDB;
   if (!idb) {
@@ -56,7 +68,9 @@ export async function local_key(db) {
   ]);
   try {
     // `add` fails if another tab made the key in the meantime; then that one is used.
-    await done(store(db, KEYS, "readwrite").add(key, "local"));
+    const adding = store(db, KEYS, "readwrite");
+    adding.add(key, "local");
+    await committed(adding.transaction);
     return key;
   } catch (_) {
     return await done(store(db, KEYS, "readonly").get("local"));
@@ -69,11 +83,15 @@ export async function get(db, key) {
 }
 
 export async function put(db, key, value) {
-  await done(store(db, RECORDS, "readwrite").put(value, key));
+  const records = store(db, RECORDS, "readwrite");
+  records.put(value, key);
+  await committed(records.transaction);
 }
 
 export async function remove(db, key) {
-  await done(store(db, RECORDS, "readwrite").delete(key));
+  const records = store(db, RECORDS, "readwrite");
+  records.delete(key);
+  await committed(records.transaction);
 }
 
 export async function seal(key, aad, plain) {

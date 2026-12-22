@@ -112,5 +112,6 @@ echo "ok: the users have identity provider sessions"
 
 in_dev -e HARMONY_SERVER="$base" -e IDP_COOKIE_JAR=/work/idp.cookies -e BOB_COOKIE_JAR=/work/bob.cookies \
     -e WASM_PKG=$pkg -e SMOKE_LOG="${SMOKE_LOG:-warn}" "$IMAGE" sh -ec "cd crates/harmony-wasm/tests && npm ci --no-audit --no-fund --silent
+    node idb.mjs
     node smoke.mjs"
 echo "wasm smoke test passed"
