@@ -658,8 +658,14 @@ async fn an_attachment_of_a_channel_on_another_server_opens() {
         .unwrap();
     expect_text(&mut bob_ev, "a file").await;
     // Both the author (home a.test) and the reader (home b.test) open it from b.test.
-    assert_eq!(alice_c.download_attachment(&general, &att).await.unwrap(), file);
-    assert_eq!(bob_c.download_attachment(&general, &att).await.unwrap(), file);
+    assert_eq!(
+        alice_c.download_attachment(&general, &att).await.unwrap(),
+        file
+    );
+    assert_eq!(
+        bob_c.download_attachment(&general, &att).await.unwrap(),
+        file
+    );
     alice_c.close();
     bob_c.close();
 }

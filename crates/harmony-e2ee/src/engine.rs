@@ -307,6 +307,7 @@ struct GroupRecord {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct StoredKey {
     entry: HistoryKeyEntry,
     /// Derived keys are confirmed; shared keys after one successful decrypt.
@@ -1735,8 +1736,8 @@ impl<S: Storage> E2eeEngine<S> {
                         self.save_vault(&VaultState {
                             vault_id: v.vault_id,
                             key: v.key,
-                resent: false,
-})?;
+                            resent: false,
+                        })?;
                         true
                     }
                     _ => false,
@@ -2040,7 +2041,9 @@ impl<S: Storage> E2eeEngine<S> {
         gid: &B64,
         epoch: u64,
     ) -> Result<Option<(StoredKey, bool)>, E2eeError> {
-        let own = self.stored(gid, epoch, Some(channel))?.filter(|s| s.entry.key32().is_some());
+        let own = self
+            .stored(gid, epoch, Some(channel))?
+            .filter(|s| s.entry.key32().is_some());
         if let Some(sk) = self.stored(gid, epoch, None)?
             && sk.entry.key32().is_some()
         {
@@ -2109,7 +2112,8 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// The stored key opened a message: forget doubts about it and a candidate for it.
     fn key_verified(&self, env: &Envelope) -> Result<(), E2eeError> {
-        if let Some((mut rec, is_sk)) = self.key_record(&env.channel_id, &env.group_id, env.epoch)?
+        if let Some((mut rec, is_sk)) =
+            self.key_record(&env.channel_id, &env.group_id, env.epoch)?
             && (rec.suspect || rec.repairs > 0 || rec.candidate.is_some())
         {
             rec.suspect = false;
@@ -2134,10 +2138,7 @@ impl<S: Storage> E2eeEngine<S> {
         epoch: u64,
     ) -> Result<Option<(Key32, bool)>, E2eeError> {
         Ok(match self.key_record(channel, gid, epoch)? {
-            Some((rec, true)) => rec
-                .entry
-                .key32()
-                .map(|k| (channel_key(&k, channel), true)),
+            Some((rec, true)) => rec.entry.key32().map(|k| (channel_key(&k, channel), true)),
             Some((rec, false)) => rec.entry.key32().map(|k| (k, rec.confirmed)),
             None => None,
         })
@@ -2524,8 +2525,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: vault_id.clone(),
             key: B64(key.to_vec()),
-                resent: true,
-})?;
+            resent: true,
+        })?;
         Ok(VaultInfo {
             vault_id,
             wrappers: Vec::new(),
@@ -2585,8 +2586,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: info.vault_id.clone(),
             key: B64(vk.to_vec()),
-                resent: false,
-})
+            resent: false,
+        })
     }
 
     /// A recovery-code wrapper (§4.9.2; deferred in v0.1, §9.2). Returns the
@@ -2633,8 +2634,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.save_vault(&VaultState {
             vault_id: info.vault_id.clone(),
             key: B64(vk.to_vec()),
-                resent: false,
-})
+            resent: false,
+        })
     }
 
     /// Records with every key not yet in the vault, for

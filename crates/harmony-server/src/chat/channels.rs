@@ -233,7 +233,10 @@ async fn update(
     let overwrites = match &body.overwrites {
         Some(raw) => {
             access.require(perms::MANAGE_ROLES)?;
-            Some(sqlx::types::Json(util::overwrites(raw, &role_ids(community))?))
+            Some(sqlx::types::Json(util::overwrites(
+                raw,
+                &role_ids(community),
+            )?))
         }
         None => None,
     };

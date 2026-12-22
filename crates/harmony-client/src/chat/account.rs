@@ -19,8 +19,6 @@ use super::model::{Community, Paged, Profile, Report, VaultStatus};
 /// The reasons a report can give (§5.9.7).
 pub const REPORT_REASONS: [&str; 5] = ["spam", "harassment", "illegal", "self_harm", "other"];
 
-/// Records per upload request; the server accepts at most this many.
-
 fn e2ee(err: E2eeError) -> ChatError {
     ChatError::from(err)
 }

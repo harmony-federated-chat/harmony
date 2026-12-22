@@ -974,7 +974,10 @@ async fn new_keys_are_uploaded_to_the_vault_by_the_client() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
-    assert!(seen > before, "the new key was uploaded without a call ({seen})");
+    assert!(
+        seen > before,
+        "the new key was uploaded without a call ({seen})"
+    );
     one.stop();
     two.stop();
 }

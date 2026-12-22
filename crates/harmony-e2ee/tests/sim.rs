@@ -204,12 +204,20 @@ fn new_device_recovers_history_from_vault_with_prf() {
     assert_ne!(records.len(), 0);
     // Nothing is marked before the server answered: a failed upload is made again.
     assert_eq!(
-        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        w.engine(&a1)
+            .vault_records_to_upload()
+            .unwrap()
+            .records
+            .len(),
         records.len()
     );
     w.engine(&a1).vault_mark_uploaded(&batch).unwrap();
     assert_eq!(
-        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        w.engine(&a1)
+            .vault_records_to_upload()
+            .unwrap()
+            .records
+            .len(),
         0
     );
     // Keys marked by an old version before the answer are uploaded once more.
@@ -224,7 +232,11 @@ fn new_device_recovers_history_from_vault_with_prf() {
     assert_ne!(again.records.len(), 0);
     w.engine(&a1).vault_mark_uploaded(&again).unwrap();
     assert_eq!(
-        w.engine(&a1).vault_records_to_upload().unwrap().records.len(),
+        w.engine(&a1)
+            .vault_records_to_upload()
+            .unwrap()
+            .records
+            .len(),
         0
     );
     // New device of alice: external join, then unlock with the passkey.
@@ -913,14 +925,8 @@ fn a_lost_external_join_leaves_no_wrong_key() {
     w.pump();
     w.send(&b, GENERAL, "to alice");
     w.send(&a3, GENERAL, "from a3");
-    assert_eq!(
-        ready_texts(&w.texts(&a3, GENERAL)),
-        ["to alice", "from a3"]
-    );
-    assert_eq!(
-        ready_texts(&w.texts(&b, GENERAL)),
-        ["to alice", "from a3"]
-    );
+    assert_eq!(ready_texts(&w.texts(&a3, GENERAL)), ["to alice", "from a3"]);
+    assert_eq!(ready_texts(&w.texts(&b, GENERAL)), ["to alice", "from a3"]);
 }
 
 /// E5: a join whose answer never came (a crash) is found again and redone.
@@ -944,9 +950,12 @@ fn an_unanswered_external_join_stores_no_key_and_is_listed() {
         .unwrap();
     let epoch = req.epoch + 1;
     assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_none());
-    assert_eq!(w.engine(&a3).unconfirmed_external_joins().unwrap(), [gid.clone()]);
+    assert_eq!(
+        w.engine(&a3).unconfirmed_external_joins().unwrap(),
+        std::slice::from_ref(&gid)
+    );
     w.engine(&a3).external_join_accepted(&gid).unwrap();
-    assert!(w.engine(&a3).unconfirmed_external_joins().unwrap().is_empty());
+    assert_eq!(w.engine(&a3).unconfirmed_external_joins().unwrap().len(), 0);
     w.bind_channel(GENERAL, &gid);
     assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_some());
 }

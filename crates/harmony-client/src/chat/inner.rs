@@ -623,16 +623,7 @@ impl<S: ClientStorage> Inner<S> {
     /// there is a vault and this device holds its key. Keys that arrive while the interval runs
     /// are uploaded when it is over; a failed upload is repeated with growing pauses.
     pub(crate) async fn vault_upload_soon(self: &Arc<Self>) {
-        if !self.home
-            || self
-                .engine
-                .lock()
-                .await
-                .vault_id()
-                .ok()
-                .flatten()
-                .is_none()
-        {
+        if !self.home || self.engine.lock().await.vault_id().ok().flatten().is_none() {
             return;
         }
         {
@@ -653,8 +644,7 @@ impl<S: ClientStorage> Inner<S> {
     async fn vault_upload_loop(self: Arc<Self>) {
         let mut failures: u32 = 0;
         loop {
-            let interval =
-                VAULT_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed);
+            let interval = VAULT_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed);
             let wait = match self.upload_vault_records().await {
                 Ok(_) => {
                     failures = 0;

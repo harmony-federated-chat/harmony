@@ -591,7 +591,11 @@ async fn concurrent_edits_of_a_channel_and_of_a_role_both_hold() {
     let hide = json!([{ "type": "role", "id": id, "allow": "0", "deny": "1" }]);
     for round in 0..12 {
         // Alternate: hide the channel while the topic changes, then show it again.
-        let overwrites = if round % 2 == 0 { hide.clone() } else { json!([]) };
+        let overwrites = if round % 2 == 0 {
+            hide.clone()
+        } else {
+            json!([])
+        };
         let topic = format!("topic {round}");
         let path = format!("/channels/{cid}");
         let (a, b) = tokio::join!(
@@ -633,7 +637,11 @@ async fn concurrent_edits_of_a_channel_and_of_a_role_both_hold() {
             .unwrap()
             .clone();
         assert_eq!(found["color"], json!(round), "round {round}");
-        assert_eq!(found["permissions"], json!(bits), "round {round}: permissions undone");
+        assert_eq!(
+            found["permissions"],
+            json!(bits),
+            "round {round}: permissions undone"
+        );
     }
 }
 
