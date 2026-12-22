@@ -1134,13 +1134,14 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
         let ask = w.engine(&d).members_to_ask(&gid, false).unwrap();
         assert_eq!(ask, [MALLORY.to_owned()].into());
 
+        let used = [gid.clone()].into();
         let e = w.engine(&d);
-        assert!(e.note_no_member(common::HOST, COMMUNITY, MALLORY).unwrap());
+        assert!(e.note_no_member(common::HOST, COMMUNITY, MALLORY, &used).unwrap());
         assert_eq!(e.members_to_ask(&gid, false).unwrap(), [].into());
         let why = e.held_by(&gid).unwrap();
         assert_eq!((why.device, why.reason), (m.clone(), HoldReason::NotMember));
         // Shown all the same.
-        let people = e.people_in_groups(common::HOST, COMMUNITY).unwrap();
+        let people = e.people_in_groups(common::HOST, COMMUNITY, &used).unwrap();
         assert!(people.contains(MALLORY), "{people:?}");
         nothing_goes_out(&mut w, &d, &gid, &m, |e| {
             matches!(e, E2eeError::NotApproved(_))
@@ -1153,8 +1154,8 @@ fn nothing_is_sent_with_somebody_who_is_no_member() {
         w.pump();
         let e = w.engine(&d);
         assert_eq!(e.held_by(&gid), None);
-        assert_eq!(e.take_gone(common::HOST, COMMUNITY).unwrap(), [MALLORY]);
-        assert_eq!(e.take_gone(common::HOST, COMMUNITY).unwrap(), [""; 0]);
+        assert_eq!(e.take_gone(common::HOST, COMMUNITY, &used).unwrap(), [MALLORY]);
+        assert_eq!(e.take_gone(common::HOST, COMMUNITY, &used).unwrap(), [""; 0]);
         say(&mut w, &d, &gid).unwrap();
     }
 }
@@ -1179,8 +1180,9 @@ fn members_come_and_go_in_any_order() {
     let clock = w.clock.clone();
     let asked = clock.ms();
     clock.advance(10);
+    let used = [gid.clone()].into();
     let e = w.engine(&a);
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
     e.note_members(common::HOST, COMMUNITY, [BOB.to_owned()], Some(asked))
         .unwrap();
     assert_eq!(e.held_by(&gid).unwrap().reason, HoldReason::NotMember);
@@ -1192,7 +1194,7 @@ fn members_come_and_go_in_any_order() {
         e.members_to_ask(&gid, true).unwrap(),
         [BOB.to_owned()].into()
     );
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
     clock.advance(5_000);
     assert_eq!(e.quiet_for(&gid), None);
     let r = say(&mut w, &a, &gid);
@@ -1211,7 +1213,7 @@ fn members_come_and_go_in_any_order() {
     reload(&mut w);
     say(&mut w, &a, &gid).unwrap();
     let e = w.engine(&a);
-    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    assert!(e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
     reload(&mut w);
     let r = say(&mut w, &a, &gid);
     assert!(is_unknown(&r), "{r:?}");
@@ -1220,7 +1222,7 @@ fn members_come_and_go_in_any_order() {
         let e = w.engine(&a);
         e.note_members(host, community, [BOB.to_owned()], None)
             .unwrap();
-        assert!(!e.note_no_member(host, community, BOB).unwrap());
+        assert!(!e.note_no_member(host, community, BOB, &used).unwrap());
         let r = say(&mut w, &a, &gid);
         assert!(is_unknown(&r), "{r:?}");
     }
@@ -1228,6 +1230,63 @@ fn members_come_and_go_in_any_order() {
     w.reconcile(&gid, &a, &[], &[b], false).unwrap();
     w.pump();
     let e = w.engine(&a);
-    assert!(!e.note_no_member(common::HOST, COMMUNITY, BOB).unwrap());
+    assert!(!e.note_no_member(common::HOST, COMMUNITY, BOB, &used).unwrap());
     say(&mut w, &a, &gid).unwrap();
+}
+
+/// J1: a group no channel names any more keeps whoever was in it. That is not to be said about
+/// anybody, but nothing is sent there either.
+#[test]
+fn an_old_group_accuses_nobody_and_is_still_not_used() {
+    let mut w = World::new();
+    let (a, _, gid) = community(&mut w);
+    say(&mut w, &a, &gid).unwrap();
+    w.hidden.insert(BOB.into());
+    let used = [gid.clone()].into();
+    let (host, none) = (common::HOST, std::collections::BTreeSet::new());
+    let e = w.engine(&a);
+    assert!(e.note_no_member(host, COMMUNITY, BOB, &used).unwrap());
+    // The channel got another group while he was being removed: he is gone, and that is said once.
+    assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [BOB]);
+    assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [""; 0]);
+    assert_eq!(e.people_in_groups(host, COMMUNITY, &none).unwrap(), [].into());
+    assert_eq!(e.groups_with_outsiders(host, COMMUNITY, &none).unwrap(), []);
+    assert!(!e.note_no_member(host, COMMUNITY, BOB, &none).unwrap());
+    let r = say(&mut w, &a, &gid);
+    assert!(is_refused(&r), "{r:?}");
+    // A channel names it again: he is there.
+    let e = w.engine(&a);
+    assert_eq!(e.groups_with_outsiders(host, COMMUNITY, &used).unwrap(), [gid]);
+    assert_eq!(e.take_gone(host, COMMUNITY, &used).unwrap(), [""; 0]);
+    assert_eq!(e.take_gone(host, COMMUNITY, &none).unwrap(), [BOB]);
+}
+
+/// J4: whoever left a group DM is not worth a word for ten seconds; somebody the host never
+/// named is, and so is anybody else in a one-to-one DM.
+#[test]
+fn leaving_a_group_dm_is_quiet_for_a_moment() {
+    for (fixed, named) in [(false, true), (false, false), (true, false)] {
+        let mut w = World::new();
+        let people = |more: &[&str]| -> Vec<String> {
+            let all = [ALICE, BOB].into_iter().chain(more.iter().copied());
+            all.map(String::from).collect()
+        };
+        let a = w.add_device(ALICE, "a1");
+        let m = w.add_device(MALLORY, "m1");
+        let gid = w.create_group(&a, GroupKind::Dm, None, Some(DM));
+        w.bind_channel(DM, &gid);
+        w.external_join(&m, &gid, CommitKind::ExternalJoin);
+        w.pump();
+        let dm = |more: &[&str]| ChannelGroup::dm(common::HOST, DM, people(more), fixed);
+        let clock = w.clock.clone();
+        let e = w.engine(&a);
+        if named {
+            e.note_participants(&dm(&[MALLORY])).unwrap();
+        }
+        assert_eq!(e.note_participants(&dm(&[])).unwrap(), named);
+        assert_eq!(e.held_by(&gid).unwrap().reason, HoldReason::NotInDm);
+        assert_eq!(e.quiet_for(&gid).is_some(), named, "{fixed} {named}");
+        clock.advance(10_000);
+        assert_eq!(e.quiet_for(&gid), None);
+    }
 }

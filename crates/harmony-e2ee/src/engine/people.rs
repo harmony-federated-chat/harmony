@@ -11,6 +11,10 @@
 //!   the group ([`HoldReason::NotMember`]). Mostly they just left and are about to be removed.
 //! - anybody else was not asked about yet: [`E2eeError::MembersUnknown`]. The caller asks the
 //!   host and says what it answered.
+//!
+//! A channel gets another group when who may see it changes. The old one stays as it is, with
+//! everybody who was in it, and nobody is ever removed from it. So who can read the community,
+//! and whom to say something about, comes only from the groups its channels name now (`used`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +44,8 @@ pub(super) struct Outsider {
     since: u64,
     /// When the host said so last (ms).
     asked: u64,
+    /// Out of every group in use, and that was said ([`E2eeEngine::take_gone`]).
+    told: bool,
 }
 
 /// By community ([`people_key`]) and FID. Not stored: after a restart the host is asked.
@@ -92,7 +98,8 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// The host said that `fid` is not, or no longer, a member of the community. Whether
-    /// somebody of that name can still read it: then the groups they are in are held.
+    /// somebody of that name can still read it, being in one of the groups `used`. Every group
+    /// they are in is held.
     ///
     /// # Errors
     ///
@@ -102,15 +109,19 @@ impl<S: Storage> E2eeEngine<S> {
         host: &str,
         community: &str,
         fid: &str,
+        used: &BTreeSet<B64>,
     ) -> Result<bool, E2eeError> {
         let key = people_key(host, community);
         let mut known = self.confirmed(&key)?;
         if known.remove(fid) {
             self.put_confirmed(&key, &known)?;
         }
-        if !self.people_in_groups(host, community)?.contains(fid) {
+        let groups = self.community_groups(host, community)?;
+        let has = |(_, people): &&(B64, BTreeSet<String>)| people.contains(fid);
+        if !groups.iter().any(|g| has(&g)) {
             return Ok(false);
         }
+        let reads = groups.iter().filter(has).any(|(gid, _)| used.contains(gid));
         let now = self.now_ms();
         self.outsiders
             .entry(key)
@@ -119,9 +130,10 @@ impl<S: Storage> E2eeEngine<S> {
             .or_insert(Outsider {
                 since: now,
                 asked: now,
+                told: !reads,
             })
             .asked = now;
-        Ok(true)
+        Ok(reads)
     }
 
     /// Forgets who is in the community: this user is no longer in it.
@@ -184,8 +196,8 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Everybody else who can read something in the community, as far as this device can tell:
-    /// they have a leaf in one of its groups. An application shows them as members, whatever
-    /// the host's list says.
+    /// they have a leaf in one of its groups `used`. An application shows them as members,
+    /// whatever the host's list says.
     ///
     /// # Errors
     ///
@@ -194,15 +206,18 @@ impl<S: Storage> E2eeEngine<S> {
         &self,
         host: &str,
         community: &str,
+        used: &BTreeSet<B64>,
     ) -> Result<BTreeSet<String>, E2eeError> {
         let mut people = BTreeSet::new();
-        for (_, here) in self.community_groups(host, community)? {
-            people.extend(here);
+        for (gid, here) in self.community_groups(host, community)? {
+            if used.contains(&gid) {
+                people.extend(here);
+            }
         }
         Ok(people)
     }
 
-    /// The groups of the community in which somebody has a leaf who is no member.
+    /// Those of the groups `used` in which somebody has a leaf who is no member.
     ///
     /// # Errors
     ///
@@ -211,6 +226,7 @@ impl<S: Storage> E2eeEngine<S> {
         &self,
         host: &str,
         community: &str,
+        used: &BTreeSet<B64>,
     ) -> Result<Vec<B64>, E2eeError> {
         let Some(outsiders) = self.outsiders.get(&people_key(host, community)) else {
             return Ok(Vec::new());
@@ -218,7 +234,9 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(self
             .community_groups(host, community)?
             .into_iter()
-            .filter(|(_, people)| people.iter().any(|fid| outsiders.contains_key(fid)))
+            .filter(|(gid, people)| {
+                used.contains(gid) && people.iter().any(|fid| outsiders.contains_key(fid))
+            })
             .map(|(gid, _)| gid)
             .collect())
     }
@@ -246,42 +264,56 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(out)
     }
 
-    /// The outsiders of the host's community that no longer have a leaf, since the last call:
-    /// they are gone for good.
+    /// The outsiders of the host's community that no longer have a leaf in the groups `used`,
+    /// since the last call: they are gone.
     ///
     /// # Errors
     ///
     /// If storage fails.
-    pub fn take_gone(&mut self, host: &str, community: &str) -> Result<Vec<String>, E2eeError> {
+    pub fn take_gone(
+        &mut self,
+        host: &str,
+        community: &str,
+        used: &BTreeSet<B64>,
+    ) -> Result<Vec<String>, E2eeError> {
         let key = people_key(host, community);
         if self.outsiders.get(&key).is_none_or(BTreeMap::is_empty) {
             return Ok(Vec::new());
         }
-        let here = self.people_in_groups(host, community)?;
+        let groups = self.community_groups(host, community)?;
         let mut gone = Vec::new();
         if let Some(outsiders) = self.outsiders.get_mut(&key) {
-            outsiders.retain(|fid, _| {
-                let stays = here.contains(fid);
-                if !stays {
+            outsiders.retain(|fid, o| {
+                let has = |(_, people): &&(B64, BTreeSet<String>)| people.contains(fid);
+                let reads = groups.iter().filter(has).any(|(gid, _)| used.contains(gid));
+                if !reads && !o.told {
                     gone.push(fid.clone());
                 }
-                stays
+                o.told = !reads;
+                // An old group with them is still not to be used.
+                groups.iter().any(|g| has(&g))
             });
         }
         Ok(gone)
     }
 
     /// How long (ms) the hold of the group is still nothing to tell the user: it is only
-    /// because of somebody who left the community a moment ago and is about to be removed.
+    /// because of somebody who left the community or the group DM a moment ago and is about to
+    /// be removed.
     #[must_use]
     pub fn quiet_for(&self, gid: &B64) -> Option<u64> {
         let held = self.held_by(gid)?;
-        if held.reason != HoldReason::NotMember {
-            return None;
-        }
         let ext = self.record(gid).ok()?.ext;
-        let key = people_key(&ext.host, ext.community_id.as_deref()?);
-        let since = self.outsiders.get(&key)?.get(&held.device.fid)?.since;
+        let since = match held.reason {
+            HoldReason::NotMember => {
+                let key = people_key(&ext.host, ext.community_id.as_deref()?);
+                self.outsiders.get(&key)?.get(&held.device.fid)?.since
+            }
+            HoldReason::NotInDm => {
+                self.dropped_at(&ext.host, ext.channel_id.as_deref()?, &held.device.fid)?
+            }
+            HoldReason::Unapproved => return None,
+        };
         let left = (since + QUIET_MS).saturating_sub(self.now_ms());
         (left > 0).then_some(left)
     }

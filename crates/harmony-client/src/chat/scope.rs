@@ -5,9 +5,9 @@
 //! group the channel has to have (§4.3.9) and the lock the applications show, so that a host
 //! cannot open a channel to more people while the lock stays.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use harmony_e2ee::{ChannelGroup, scope_id};
+use harmony_e2ee::{B64, ChannelGroup, scope_id};
 
 use super::model::{Channel, Overwrite};
 
@@ -62,6 +62,17 @@ pub(super) fn expected_group(
     };
     let scope = scope_id(community, in_force(channels, channel, community)?);
     Some(ChannelGroup::scope(host, id, community, scope))
+}
+
+/// The group the host names for the channel.
+pub(super) fn group_of(channel: &Channel) -> Option<B64> {
+    channel.group_id.as_deref().and_then(B64::decode).map(B64)
+}
+
+/// The groups the channels have now. A community has older ones too, from before the
+/// permissions of a channel changed; the host removes nobody from those.
+pub(super) fn groups_in_use(channels: &HashMap<String, Channel>) -> BTreeSet<B64> {
+    channels.values().filter_map(group_of).collect()
 }
 
 /// Whether the channel is hidden from `@everyone`: what the lock says. No lock for one whose

@@ -6894,3 +6894,55 @@ async fn somebody_who_comes_in_silently_is_shown() {
         .await;
     assert!(shown(&alice, &community_id).await.contains(&carol_fid));
 }
+
+// ---- the second review: old groups, silent calls, channels that open ---------------------------
+
+fn for_all_but(community: &str, fid: &str) -> serde_json::Value {
+    serde_json::json!([
+        { "type": "role", "id": community, "allow": "0", "deny": "1" },
+        { "type": "member", "id": fid, "allow": "1", "deny": "0" },
+    ])
+}
+
+/// J1: a channel had permissions of its own once, and carol is still in the group of that time.
+/// When she leaves, she is gone, and nobody is accused, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_leaves_is_gone_although_an_old_group_has_them() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &carol).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    let named = for_all_but(&community_id, &carol_fid);
+    for overwrites in [named, serde_json::json!([])] {
+        let patch = serde_json::json!({ "inherit_overwrites": false, "overwrites": overwrites });
+        alice.c().update_channel(&general, &patch).await.unwrap();
+        for dev in [&alice, &carol] {
+            eventually("both can write", || async {
+                dev.c().send_text(&general, "here").await.is_ok()
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(shown(&alice, &community_id).await.contains(&carol_fid));
+
+    carol.c().leave_community(&community_id).await.unwrap();
+    alice
+        .expect(calm(|e| {
+            matches!(e, Event::MemberRemoved { fid, .. } if *fid == carol_fid).then_some(())
+        }))
+        .await;
+    for _ in 0..2 {
+        assert_eq!(shown(&alice, &community_id).await, [alice_fid.clone()]);
+        alice.c().send_text(&general, "alone").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        assert_eq!(refusals(&mut alice).await, [""; 0]);
+        alice.stop();
+        alice.boot(&w).await;
+    }
+}

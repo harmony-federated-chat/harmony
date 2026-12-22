@@ -4,7 +4,7 @@
 //! The shared core of a chat client: the engine, the HTTP API, the channel cache and the
 //! handling of every gateway event, including all of the MLS housekeeping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -425,38 +425,115 @@ impl<S: ClientStorage> Inner<S> {
     ///
     /// If it is known to be another server's: then this host does not get to serve it.
     pub(crate) fn remember(&self, channel: &Channel) -> ChatResult<()> {
+        self.claim_channel(channel)?;
+        self.take_over(std::slice::from_ref(channel), None);
+        Ok(())
+    }
+
+    fn claim_channel(&self, channel: &Channel) -> ChatResult<()> {
         self.claim_ids(channel.community_id.iter())?;
         if channel.kind == "category" {
             self.note_part(&channel.id);
         } else {
             self.claim_ids([&channel.id])?;
         }
-        let mut channels = self
-            .channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut channel = channel.clone();
-        // An HTTP answer can overtake the `channel.update` that announced the group.
-        if channel.group_id.is_none()
-            && let Some(known) = channels.get(&channel.id)
-        {
-            channel.group_id.clone_from(&known.group_id);
-        }
-        channels.insert(channel.id.clone(), channel);
-        drop(channels);
-        self.group_changed.notify_waiters();
         Ok(())
     }
 
     /// Like [`Self::remember`] for each of a list; the ones of another server are left out.
     pub(crate) fn remember_all(&self, channels: &mut Vec<Channel>) {
-        channels.retain(|c| match self.remember(c) {
+        self.claim_all(channels);
+        self.take_over(channels, None);
+    }
+
+    /// Leaves out the channels of another server.
+    fn claim_all(&self, channels: &mut Vec<Channel>) {
+        channels.retain(|c| match self.claim_channel(c) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(%err, "leaving out a channel");
                 false
             }
         });
+    }
+
+    /// Takes over what the host says about channels. With `whole` these are all the channels of
+    /// that community: others are not there any more, and no longer say which groups are in use.
+    fn take_over(&self, new: &[Channel], whole: Option<&str>) {
+        let mut channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let used = super::scope::groups_in_use(&channels);
+        let known: HashSet<String> = channels
+            .values()
+            .filter_map(|c| c.community_id.clone())
+            .collect();
+        if let Some(community) = whole {
+            let there: HashSet<&str> = new.iter().map(|c| c.id.as_str()).collect();
+            channels.retain(|id, c| {
+                c.community_id.as_deref() != Some(community) || there.contains(id.as_str())
+            });
+        }
+        for channel in new {
+            let mut channel = channel.clone();
+            // An HTTP answer can overtake the `channel.update` that announced the group.
+            if channel.group_id.is_none()
+                && let Some(known) = channels.get(&channel.id)
+            {
+                channel.group_id.clone_from(&known.group_id);
+            }
+            channels.insert(channel.id.clone(), channel);
+        }
+        // What is new altogether is looked at when this device comes into its groups.
+        let now_used: Vec<B64> = new
+            .iter()
+            .filter(|c| c.community_id.as_ref().is_some_and(|c| known.contains(c)))
+            .filter_map(|c| super::scope::group_of(channels.get(&c.id)?))
+            .filter(|gid| !used.contains(gid))
+            .collect();
+        drop(channels);
+        self.group_changed.notify_waiters();
+        self.look_at_used(now_used);
+    }
+
+    /// The host names these groups for channels now, and did not before: who is in them counts
+    /// from now on.
+    fn look_at_used(&self, groups: Vec<B64>) {
+        if groups.is_empty() {
+            return;
+        }
+        let Some(this) = self
+            .registry
+            .upgrade()
+            .and_then(|r| r.connected(&self.host))
+        else {
+            return;
+        };
+        super::life::spawn(&self.life, async move {
+            for gid in groups {
+                // One this device is not in yet is looked at when it comes in.
+                if this.engine.lock().await.group_epoch(&gid).is_some() {
+                    this.settle_soon(gid, None);
+                }
+            }
+        });
+    }
+
+    /// The groups the channels of this host have now.
+    pub(crate) fn groups_in_use(&self) -> BTreeSet<B64> {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::scope::groups_in_use(&channels)
+    }
+
+    /// Whether the group is a community's and no channel has it any more: the permissions of
+    /// its channels changed. The host removes nobody from it, so nothing is said about who is
+    /// in it, and nothing waits for them to be gone.
+    async fn is_left_over(&self, gid: &B64) -> bool {
+        self.engine.lock().await.community_of(gid).is_some() && !self.groups_in_use().contains(gid)
     }
 
     /// Records that these objects live on this host.
@@ -504,7 +581,8 @@ impl<S: ClientStorage> Inner<S> {
         for r in &view.roles {
             self.note_part(&r.id);
         }
-        self.remember_all(&mut view.channels);
+        self.claim_all(&mut view.channels);
+        self.take_over(&view.channels, Some(&view.community.id));
         let channels = self
             .channels
             .lock()
@@ -566,6 +644,14 @@ impl<S: ClientStorage> Inner<S> {
                 tracing::warn!(%err, channel = %id, "the server puts somebody else into a DM");
             }
         }
+    }
+
+    /// This user left the community: its channels name no groups any more.
+    fn forget_channels_of(&self, community: &str) {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, c| c.community_id.as_deref() != Some(community));
     }
 
     fn forget(&self, channel_id: &str) {
@@ -698,15 +784,10 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     pub(crate) fn set_group(&self, channel_id: &str, group_id: &str) {
-        if let Some(c) = self
-            .channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(channel_id)
-        {
+        if let Some(mut c) = self.cached(channel_id) {
             c.group_id = Some(group_id.to_owned());
+            self.take_over(&[c], None);
         }
-        self.group_changed.notify_waiters();
     }
 
     // ---- gateway ------------------------------------------------------------
@@ -965,7 +1046,14 @@ impl<S: ClientStorage> Inner<S> {
                             self.forget(id);
                         }
                     }
-                    "community.create" | "community.remove" => self.on_community(name, data)?,
+                    "community.create" | "community.remove" => {
+                        if name == "community.remove"
+                            && let Some(id) = data["community_id"].as_str()
+                        {
+                            self.forget_channels_of(id);
+                        }
+                        self.on_community(name, data)?;
+                    }
                     _ => self.note_objects(name, data),
                 }
                 if !self.on_member(name, data).await {
@@ -1392,7 +1480,20 @@ impl<S: ClientStorage> Inner<S> {
                         late = true;
                         silent |= asked;
                         tracing::warn!(%err, group = %gid, "the group is not up to date yet");
-                        if is_not_approved(&err) {
+                        if is_not_approved(&err)
+                            && refusals >= 3
+                            && this.is_left_over(&gid).await
+                        {
+                            // Nobody is ever removed from it. If a channel gets it again, this
+                            // starts again.
+                            let mut settling = this.settling();
+                            if settling.get(&key) != Some(&true) {
+                                settling.remove(&key);
+                                break;
+                            }
+                            settling.insert(key.clone(), false);
+                            refusals = 0;
+                        } else if is_not_approved(&err) {
                             // Until the device is approved or gone. The first tries say
                             // nothing: approvals and removals take a moment to get through.
                             refusals += 1;
@@ -1456,6 +1557,10 @@ impl<S: ClientStorage> Inner<S> {
                 self.settle_group(gid).await
             };
             drop(first_try.take());
+            if result.as_ref().is_err_and(is_members_unknown) && self.is_left_over(gid).await {
+                // Asked about when somebody wants to use it.
+                return (Ok(()), asked);
+            }
             if asked || !result.as_ref().is_err_and(is_members_unknown) {
                 return (result, asked);
             }
@@ -1554,7 +1659,7 @@ impl<S: ClientStorage> Inner<S> {
                         .lock()
                         .await
                         .is_of_another_host(&gid, &host.host);
-                    if here {
+                    if here && !host.is_left_over(&gid).await {
                         host.settle_soon(gid, None);
                     }
                 });

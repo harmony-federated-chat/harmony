@@ -4,7 +4,7 @@
 //! Nobody reads a community's encrypted chats without being shown as a member (§4.3.10). The
 //! engine compares the people in a group with those the host named as members, and this asks the
 //! host about the others. What the application shows is the host's list and everybody who is in
-//! one of the community's groups, whatever the host says about them.
+//! a group one of the community's channels has now, whatever the host says about them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -88,7 +88,7 @@ impl<S: ClientStorage> Inner<S> {
                 r.map(|()| false)
             }
             "member.remove" => {
-                let stays = engine.note_no_member(&self.host, community, fid);
+                let stays = engine.note_no_member(&self.host, community, fid, &self.groups_in_use());
                 if !matches!(stays, Ok(true))
                     && let Some(shown) = lock(&self.lists.shown).get_mut(community)
                 {
@@ -124,7 +124,7 @@ impl<S: ClientStorage> Inner<S> {
             .engine
             .lock()
             .await
-            .groups_with_outsiders(&self.host, community)
+            .groups_with_outsiders(&self.host, community, &self.groups_in_use())
             .unwrap_or_default();
         for gid in groups {
             self.settle_soon(gid, None);
@@ -271,7 +271,7 @@ impl<S: ClientStorage> Inner<S> {
                 ..
             }) => {
                 let mut engine = self.engine.lock().await;
-                let stays = engine.note_no_member(&self.host, community, fid)?;
+                let stays = engine.note_no_member(&self.host, community, fid, &self.groups_in_use())?;
                 Self::save(&engine);
                 drop(engine);
                 if !stays {
@@ -305,7 +305,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// The members as an application shows them: the host's list (the first [`SHOWN`]), and
-    /// everybody in one of the community's groups who is missing there.
+    /// everybody in a group of one of its channels who is missing there.
     pub(crate) async fn all_members(self: &Arc<Self>, community: &str) -> ChatResult<Vec<Member>> {
         let mut members = BTreeMap::new();
         let mut after = None;
@@ -323,7 +323,7 @@ impl<S: ClientStorage> Inner<S> {
             .engine
             .lock()
             .await
-            .people_in_groups(&self.host, community)?;
+            .people_in_groups(&self.host, community, &self.groups_in_use())?;
         missing.retain(|fid| !members.contains_key(fid));
         for fid in &missing {
             members.insert(fid.clone(), only_named(community, fid));
@@ -355,11 +355,12 @@ impl<S: ClientStorage> Inner<S> {
             let Some(community) = engine.community_of(gid) else {
                 return;
             };
-            let gone = engine.take_gone(&self.host, &community);
+            let used = self.groups_in_use();
+            let gone = engine.take_gone(&self.host, &community, &used);
             // Those it never named are asked about before anything is sent.
             let unknown = engine.members_to_ask(gid, true).unwrap_or_default();
             let mut here = engine.people_in(gid);
-            here.retain(|fid| !unknown.contains(fid));
+            here.retain(|fid| used.contains(gid) && !unknown.contains(fid));
             (community, gone.unwrap_or_default(), here)
         };
         let unseen: Vec<String> = match lock(&self.lists.shown).get(&community) {

@@ -147,6 +147,17 @@ impl<S: Storage> E2eeEngine<S> {
         })
     }
 
+    /// When the host last said that `fid` left the group DM (ms). `None` for somebody it never
+    /// named, and in a one-to-one DM, which nobody leaves.
+    pub(super) fn dropped_at(&self, host: &str, channel: &str, fid: &str) -> Option<u64> {
+        if self.participants(host, channel).ok()??.fixed {
+            return None;
+        }
+        let changes = self.participant_changes(host, channel).ok()?;
+        let left = changes.iter().rev().find(|c| c.removed.contains(fid))?;
+        Some(left.at)
+    }
+
     /// The DM the group is for, if it is a DM's.
     #[must_use]
     pub fn dm_of(&self, gid: &B64) -> Option<String> {
