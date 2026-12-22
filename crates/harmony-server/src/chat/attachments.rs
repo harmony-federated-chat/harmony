@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Encrypted attachment blobs (spec §5.11). The server stores opaque bytes in files below the
-//! configured storage directory; sizes and the SHA-256 of the ciphertext are checked.
+//! configured storage directory; sizes and the SHA-256 of the ciphertext are checked. An upload
+//! is written to `attachments/tmp/` as it arrives and renamed into place when it is complete.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, State},
+    body::Body,
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
     routing::{get, post},
@@ -17,6 +21,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tower_http::services::ServeFile;
 
 use super::{
     access,
@@ -26,6 +32,7 @@ use super::{
     perms,
     state::ChatState,
 };
+use crate::http::{BodyError, next_chunk};
 
 /// How long an upload slot is valid (spec §7).
 const SLOT_MS: i64 = 3_600_000;
@@ -35,14 +42,25 @@ const UNATTACHED_MS: i64 = 24 * 3_600_000;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/channels/{cid}/attachments", post(create))
-        .route(
-            "/attachments/{id}/content",
-            get(download).put(upload).layer(DefaultBodyLimit::disable()),
-        )
+        .route("/attachments/{id}/content", get(download).put(upload))
 }
 
 fn file_path(state: &ChatState, id: &str) -> PathBuf {
     state.settings().storage_dir.join("attachments").join(id)
+}
+
+fn temporary_dir(state: &ChatState) -> PathBuf {
+    file_path(state, "tmp")
+}
+
+/// An unfinished upload, removed when dropped: after any failure, and when the client goes away.
+/// Once renamed into place there is nothing left to remove.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,7 +144,7 @@ async fn upload(
     State(state): State<ChatState>,
     caller: Caller,
     Path(id): Path<String>,
-    body: Bytes,
+    body: Body,
 ) -> ChatResult<StatusCode> {
     let row = find(&state, &id).await?;
     if row.uploader != caller.fid || now_ms() > row.created_at + SLOT_MS {
@@ -138,28 +156,53 @@ async fn upload(
             "the content was already uploaded",
         ));
     }
-    if i64::try_from(body.len()).unwrap_or(-1) != row.size {
-        return Err(ChatError::validation(
-            "size",
-            "the body size differs from the announced size",
-        ));
+    let temporary = receive(&state, body, &row).await?;
+    let path = file_path(&state, &id);
+    tokio::fs::rename(&temporary.0, &path).await?;
+    let marked = sqlx::query("UPDATE chat_attachments SET uploaded = true WHERE id = $1")
+        .bind(&id)
+        .execute(state.pool())
+        .await?;
+    // The slot went away while the content arrived.
+    if marked.rows_affected() == 0 {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(ChatError::not_found());
     }
-    if b64u(&Sha256::digest(&body)) != row.sha256 {
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Streams the content of a slot to a temporary file and checks its size and hash.
+async fn receive(state: &ChatState, mut body: Body, row: &AttachmentRow) -> ChatResult<Temporary> {
+    let wrong_size = || {
+        ChatError::validation("size", "the body size differs from the announced size")
+    };
+    let size = u64::try_from(row.size).unwrap_or(0);
+    let dir = temporary_dir(state);
+    tokio::fs::create_dir_all(&dir).await?;
+    let temporary = Temporary(dir.join(ulid()));
+    let mut file = tokio::fs::File::create(&temporary.0).await?;
+    let (mut hash, mut read) = (Sha256::new(), 0);
+    while let Some(chunk) = next_chunk(&mut body, &mut read, size)
+        .await
+        .map_err(|e| match e {
+            BodyError::TooLarge => wrong_size(),
+            BodyError::Broken => ChatError::validation("body", "the body could not be read"),
+        })?
+    {
+        hash.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    if read != size {
+        return Err(wrong_size());
+    }
+    if b64u(&hash.finalize()) != row.sha256 {
         return Err(ChatError::validation(
             "sha256",
             "the body does not match the announced hash",
         ));
     }
-    let path = file_path(&state, &id);
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    tokio::fs::write(&path, &body).await?;
-    sqlx::query("UPDATE chat_attachments SET uploaded = true WHERE id = $1")
-        .bind(&id)
-        .execute(state.pool())
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+    file.sync_all().await?;
+    Ok(temporary)
 }
 
 /// Parses `bytes=a-b`, `bytes=a-` and `bytes=-n` for a blob of `size` bytes.
@@ -209,33 +252,36 @@ async fn download(
         }
     }
     let size = u64::try_from(row.size).unwrap_or(0);
-    let path = file_path(&state, &id);
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|_| ChatError::not_found())?;
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| parse_range(v, size));
+    // `ServeFile` seeks and streams; it gets the range as understood here.
+    let mut file_request = axum::http::Request::new(Body::empty());
+    if let Some((start, end)) = range
+        && let Ok(value) = HeaderValue::from_str(&format!("bytes={start}-{end}"))
+    {
+        file_request.headers_mut().insert(header::RANGE, value);
+    }
+    let file = ServeFile::new(file_path(&state, &id))
+        .try_call(file_request)
+        .await?;
+    if !file.status().is_success() {
+        return Err(ChatError::not_found());
+    }
     let mut response = Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT_RANGES, "bytes");
-    let body = match range {
-        Some((start, end)) => {
-            response = response
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
-            let (s, e) = (
-                usize::try_from(start).unwrap_or(0),
-                usize::try_from(end).unwrap_or(0),
-            );
-            data.get(s..=e).unwrap_or_default().to_vec()
-        }
-        None => data,
-    };
+    if let Some(length) = file.headers().get(header::CONTENT_LENGTH) {
+        response = response.header(header::CONTENT_LENGTH, length);
+    }
+    if let Some((start, end)) = range {
+        response = response
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+    }
     response
-        .header(header::CONTENT_LENGTH, HeaderValue::from(body.len()))
-        .body(Body::from(body))
+        .body(Body::new(file.into_body()))
         .map_err(|_| ChatError::new(ChatCode::Internal, "response error"))
 }
 
@@ -271,8 +317,24 @@ where
     Ok(())
 }
 
+/// Removes the temporary files of uploads that stopped without cleaning up (a crash). One that
+/// is still arriving keeps being written to.
+async fn sweep_temporary(state: &ChatState) {
+    let Ok(mut entries) = tokio::fs::read_dir(temporary_dir(state)).await else {
+        return;
+    };
+    let stale = SystemTime::now() - Duration::from_millis(SLOT_MS.unsigned_abs());
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let modified = entry.metadata().await.and_then(|m| m.modified());
+        if modified.is_ok_and(|t| t < stale) {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 /// Deletes uploads that were never attached to a message (spec §5.11).
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<u64> {
+    sweep_temporary(state).await;
     let cutoff = now_ms() - UNATTACHED_MS;
     let ids: Vec<String> = sqlx::query_scalar(
         "DELETE FROM chat_attachments WHERE message_id IS NULL AND created_at < $1 RETURNING id",

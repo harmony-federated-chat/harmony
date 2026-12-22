@@ -9,9 +9,10 @@
 )]
 
 mod chat_support;
+mod open_request;
 
 use axum::http::StatusCode;
-use chat_support::{User, World, code};
+use chat_support::{BASE, User, World, code};
 use harmony_server::chat::{b64u, envelope::MentionHints, perms};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -708,4 +709,86 @@ async fn large_attachments_pass_the_global_body_limit() {
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the default limit is 1 MiB");
+}
+
+/// An upload slot of `size` bytes: the request path of its content.
+async fn slot(w: &World, user: &User, channel: &str, size: usize, hash: &str) -> String {
+    let (status, body) = w
+        .post(
+            user,
+            &format!("/channels/{channel}/attachments"),
+            json!({ "size": size, "sha256": hash }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    format!("{BASE}/attachments/{}/content", body["id"].as_str().unwrap())
+}
+
+/// The names of the unfinished uploads.
+fn temporary_files(w: &World) -> Vec<String> {
+    std::fs::read_dir(w.dir.path().join("attachments/tmp"))
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_for_files(w: &World, count: usize) {
+    for _ in 0..100 {
+        if temporary_files(w).len() == count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("expected {count} unfinished uploads: {:?}", temporary_files(w));
+}
+
+#[tokio::test]
+async fn an_upload_is_checked_before_it_is_read_and_streams_to_a_temporary_file() {
+    let w = world!();
+    let alice = w.user();
+    let (_, general, _) = setup(&w, &alice).await;
+    let auth = format!("Bearer {}", alice.token);
+    let headers = [("authorization", auth.as_str())];
+    let unknown = format!("{BASE}/attachments/nothing/content");
+    let mut request = open_request::open(&w.app, "PUT", &unknown, &headers).await;
+    assert_eq!(request.status().await, 404);
+    let mut request = open_request::open(&w.app, "PUT", &unknown, &[]).await;
+    assert_eq!(request.status().await, 401);
+
+    let hash = b64u(&Sha256::digest([1u8; 100]));
+    let url = slot(&w, &alice, &general, 100, &hash).await;
+    let mut request = open_request::open(&w.app, "PUT", &url, &headers).await;
+    request.chunk(&[1; 101]).await;
+    assert_eq!(request.status().await, 400, "more than the announced size");
+    wait_for_files(&w, 0).await;
+
+    // A client that goes away leaves nothing behind.
+    let mut request = open_request::open(&w.app, "PUT", &url, &headers).await;
+    request.chunk(&[1; 50]).await;
+    wait_for_files(&w, 1).await;
+    drop(request);
+    wait_for_files(&w, 0).await;
+
+    // The slot is still usable, and the content arrives in pieces.
+    let mut request = open_request::open(&w.app, "PUT", &url, &headers).await;
+    request.chunk(&[1; 60]).await;
+    request.chunk(&[1; 40]).await;
+    request.chunk(&[]).await;
+    assert_eq!(request.status().await, 204);
+    assert!(temporary_files(&w).is_empty());
+}
+
+#[tokio::test]
+async fn the_sweep_removes_temporary_files_a_crash_left() {
+    let w = world!();
+    let dir = w.dir.path().join("attachments/tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = std::fs::File::create(dir.join("old")).unwrap();
+    old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600))
+        .unwrap();
+    std::fs::File::create(dir.join("new")).unwrap();
+    w.handle.sweep().await.unwrap();
+    assert_eq!(temporary_files(&w), ["new"]);
 }
