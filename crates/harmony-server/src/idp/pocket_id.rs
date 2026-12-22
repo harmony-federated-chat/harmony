@@ -27,6 +27,7 @@ use std::{
 use rand::{Rng, distributions::Alphanumeric};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
 use sqlx::PgPool;
 
 use super::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, SCIM_BASE_PATH};
@@ -102,10 +103,18 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// Whether two addresses are one to Pocket ID, which stores them in Unicode NFC and compares
+/// without case.
+pub(crate) fn same_email(a: &str, b: &str) -> bool {
+    let nfc = |email: &str| email.nfc().collect::<String>();
+    nfc(a).eq_ignore_ascii_case(&nfc(b))
+}
+
 /// The administrator appointed through `ADMIN_EMAIL`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerAdmin {
     /// The identity provider's user ID. This, never the address, makes the user administrator.
+    /// Empty when the address was handled and nobody was appointed for it.
     pub user_id: String,
     /// The `ADMIN_EMAIL` the user was appointed for.
     pub email: String,
@@ -121,6 +130,8 @@ pub trait Store {
     fn load_admin(&self) -> impl Future<Output = Result<Option<ServerAdmin>, String>> + Send;
     /// Stores the appointed administrator, replacing an earlier one.
     fn save_admin(&self, admin: &ServerAdmin) -> impl Future<Output = Result<(), String>> + Send;
+    /// Whether Harmony would refuse a new account called `name`.
+    fn name_is_reserved(&self, name: &str) -> impl Future<Output = Result<bool, String>> + Send;
 }
 
 /// [`Store`] backed by the `idp_config` table.
@@ -167,6 +178,13 @@ impl Store for PgStore {
         .map_err(|err| err.to_string())
     }
 
+    async fn name_is_reserved(&self, name: &str) -> Result<bool, String> {
+        crate::repo::ActorRepo::new(self.0.clone())
+            .localpart_is_reserved(name, None)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     async fn save(&self, credentials: &Credentials) -> Result<(), String> {
         sqlx::query(
             "INSERT INTO idp_config (id, client_id, client_secret, scim_token, admin_setup_done) \
@@ -210,6 +228,10 @@ impl Store for MemoryStore {
         *self.1.lock().unwrap() = Some(admin.clone());
         std::future::ready(Ok(()))
     }
+
+    fn name_is_reserved(&self, _: &str) -> impl Future<Output = Result<bool, String>> + Send {
+        std::future::ready(Ok(false))
+    }
 }
 
 /// Outcome of one [`bootstrap`] run.
@@ -217,8 +239,10 @@ impl Store for MemoryStore {
 pub struct Report {
     /// Whether anything was created or changed.
     pub changed: bool,
-    /// One-time setup link for the new administrator, on the first run only.
+    /// One-time setup link for an administrator who was just created.
     pub admin_link: Option<String>,
+    /// What the operator has to look at; also logged.
+    pub warnings: Vec<String>,
 }
 
 /// Why a bootstrap run failed.
@@ -472,7 +496,7 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
     // A server set up before the administrator was stored by ID, or whose ADMIN_EMAIL was
     // changed. First, so that a later step that fails does not leave it without one.
     if let (true, Some(email)) = (creds.admin_setup_done, admin_email) {
-        adopt_admin(&api, store, email).await?;
+        handle_admin_email(&api, config, store, email, &mut report).await?;
     }
 
     report.changed |= ensure_settings(&api).await?;
@@ -496,7 +520,7 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
     // Without an ADMIN_EMAIL this stays open, so that setting it later still
     // creates the administrator.
     if let (false, Some(email)) = (creds.admin_setup_done, admin_email) {
-        let (user_id, link) = ensure_admin(&api, config, email).await?;
+        let (user_id, link) = ensure_admin(&api, config, store, email).await?;
         report.admin_link = Some(link);
         store
             .save_admin(&ServerAdmin {
@@ -683,51 +707,96 @@ async fn ensure_scim(api: &Api, config: &Config, token: &str) -> Result<bool, Er
     Ok(true)
 }
 
-/// Appoints the user with `ADMIN_EMAIL` as administrator, if none was appointed for that
-/// address yet and exactly one user has it. The address is used this once only.
-async fn adopt_admin(api: &Api, store: &impl Store, email: &str) -> Result<(), Error> {
+/// What a start does with `ADMIN_EMAIL` on a server that is set up. Each address is handled
+/// once, also when nobody gets the role for it: otherwise whoever signs up with a free address
+/// later would be appointed at the next start.
+async fn handle_admin_email<S: Store>(
+    api: &Api,
+    config: &Config,
+    store: &S,
+    email: &str,
+    report: &mut Report,
+) -> Result<(), Error> {
     let stored = store.load_admin().await.map_err(Error::Store)?;
-    if stored.is_some_and(|a| a.email.eq_ignore_ascii_case(email)) {
+    if let Some(admin) = &stored
+        && same_email(&admin.email, email)
+    {
+        if !admin.user_id.is_empty()
+            && api
+                .call(Method::GET, &format!("/api/users/{}", admin.user_id), None)
+                .await?
+                .is_none()
+        {
+            warn(
+                report,
+                "the administrator appointed for ADMIN_EMAIL no longer exists. Give an account \
+                 the administrator role in Pocket ID, or set ADMIN_EMAIL to another address and \
+                 restart"
+                    .to_owned(),
+            );
+        }
         return Ok(());
     }
     let users = users_with_email(api, email).await?;
-    if let [user] = users.as_slice() {
-        let user_id = string_field(user, "id", "/api/users")?;
-        tracing::info!("the user with ADMIN_EMAIL is now stored as administrator ({user_id})");
-        store
-            .save_admin(&ServerAdmin {
-                user_id,
-                email: email.to_owned(),
-            })
-            .await
-            .map_err(Error::Store)?;
-    } else {
-        tracing::warn!(
-            "{} users have the ADMIN_EMAIL address, so none is appointed administrator by it",
-            users.len()
-        );
-    }
-    Ok(())
+    let user_id = match users.as_slice() {
+        [user] => {
+            let user_id = string_field(user, "id", "/api/users")?;
+            tracing::info!("the user with ADMIN_EMAIL is now stored as administrator ({user_id})");
+            user_id
+        }
+        // The address was changed: make that administrator, as the first setup does.
+        [] if stored.is_some() => match ensure_admin(api, config, store, email).await {
+            Ok((user_id, link)) => {
+                report.admin_link = Some(link);
+                report.changed = true;
+                if let Err(err) = api.sync_scim().await {
+                    tracing::warn!("SCIM sync not accepted yet ({err}); Pocket ID will retry");
+                }
+                user_id
+            }
+            Err(err @ (Error::Unavailable(_) | Error::Store(_))) => return Err(err),
+            Err(err) => {
+                warn(
+                    report,
+                    format!("cannot create the administrator for ADMIN_EMAIL: {err}"),
+                );
+                String::new()
+            }
+        },
+        _ => {
+            warn(
+                report,
+                format!(
+                    "{} users have the ADMIN_EMAIL address, so none is appointed administrator \
+                     by it, also not later. Give an account the administrator role in Pocket ID, \
+                     or set ADMIN_EMAIL to another address and restart",
+                    users.len()
+                ),
+            );
+            String::new()
+        }
+    };
+    store
+        .save_admin(&ServerAdmin {
+            user_id,
+            email: email.to_owned(),
+        })
+        .await
+        .map_err(Error::Store)
 }
 
-async fn users_with_email(api: &Api, email: &str) -> Result<Vec<Value>, Error> {
+fn warn(report: &mut Report, text: String) {
+    tracing::warn!("{text}");
+    report.warnings.push(text);
+}
+
+async fn all_users(api: &Api) -> Result<Vec<Value>, Error> {
     let mut found = Vec::new();
     let mut page = 1;
     loop {
         let path = format!("/api/users?pagination%5Bpage%5D={page}&pagination%5Blimit%5D=100");
         let list = api.need(Method::GET, &path, None).await?;
-        found.extend(
-            list["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|u| {
-                    u["email"]
-                        .as_str()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(email))
-                })
-                .cloned(),
-        );
+        found.extend(list["data"].as_array().into_iter().flatten().cloned());
         if page >= list["pagination"]["totalPages"].as_u64().unwrap_or(1) {
             return Ok(found);
         }
@@ -735,28 +804,59 @@ async fn users_with_email(api: &Api, email: &str) -> Result<Vec<Value>, Error> {
     }
 }
 
+async fn users_with_email(api: &Api, email: &str) -> Result<Vec<Value>, Error> {
+    let mut users = all_users(api).await?;
+    users.retain(|u| u["email"].as_str().is_some_and(|e| same_email(e, email)));
+    Ok(users)
+}
+
+/// A username for a new administrator with `email`: its local part, numbered if that is taken.
+async fn free_username<S: Store>(api: &Api, store: &S, email: &str) -> Result<String, Error> {
+    let base: String = email
+        .split('@')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(40)
+        .collect();
+    let base = if base.is_empty() {
+        "admin".to_owned()
+    } else {
+        base
+    };
+    let users = all_users(api).await?;
+    let mut name = base.clone();
+    let mut number = 1_u32;
+    loop {
+        let used = users.iter().any(|u| {
+            u["username"]
+                .as_str()
+                .is_some_and(|have| have.eq_ignore_ascii_case(&name))
+        });
+        if !used && !store.name_is_reserved(&name).await.map_err(Error::Store)? {
+            return Ok(name);
+        }
+        number += 1;
+        name = format!("{base}{number}");
+    }
+}
+
 /// Creates the administrator unless that email already has an account, and
 /// returns the user's ID and a one-time sign-in link for registering a passkey.
-async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<(String, String), Error> {
+async fn ensure_admin<S: Store>(
+    api: &Api,
+    config: &Config,
+    store: &S,
+    email: &str,
+) -> Result<(String, String), Error> {
     let users = users_with_email(api, email).await?;
     let existing = users.first();
     let id = if let Some(user) = existing {
         string_field(user, "id", "/api/users")?
     } else {
-        let username: String = email
-            .split('@')
-            .next()
-            .unwrap_or("admin")
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
-        let username = if username.is_empty() {
-            "admin".to_owned()
-        } else {
-            username
-        };
         let body = json!({
-            "username": username,
+            "username": free_username(api, store, email).await?,
             "email": email,
             "firstName": "Admin",
             "lastName": "",

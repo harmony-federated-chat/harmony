@@ -683,6 +683,23 @@ async fn a_free_admin_email_gives_nobody_the_role() {
 }
 
 #[tokio::test]
+async fn nobody_is_created_with_a_free_admin_email() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    set_email(&env, "boss", "boss.new@example.org");
+    for is_admin in [false, true] {
+        let body = json!({
+            "username": "mallory", "email": "Boss@example.org",
+            "display_name": "Mallory", "is_admin": is_admin,
+        });
+        let (status, body) = env
+            .approved("POST", "/admin/users", &boss, "boss", Some(body))
+            .await;
+        assert_eq!(status, 409, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn users_are_listed_searched_and_show_their_last_sign_in() {
     let Some(env) = env().await else { return };
     let (boss, _) = env.session("boss").await;

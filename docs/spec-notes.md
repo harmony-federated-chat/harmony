@@ -872,7 +872,8 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
   (§9.7.2). The person's user at the bundled Pocket ID is deleted first, through the admin API
   (a failure there, other than "no such user", answers 503 and erases nothing, so the request can
   be repeated); otherwise they could sign in again and would get a fresh account. Chat communities
-  the account owned go to their oldest admin, else oldest member (harmony-chat §3.5).
+  the account owned go to their oldest admin, else oldest member (harmony-chat §3.5). The last
+  server administrator is refused (409), before anything is erased.
 - **RawR (§12.6).** The id is `hex(SHA-256(nonce || SHA-256(content)))` with a 32-byte random
   nonce, so equal content gets different ids. Private resources are readable by the uploader and
   the allow list; the deny list wins, and anonymous readers match neither list. An unreadable

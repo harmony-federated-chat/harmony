@@ -1333,17 +1333,29 @@ async fn the_307_location_of_a_foreign_target_comes_from_its_discovered_api() {
     );
 }
 
-/// A fake Pocket ID that records `DELETE /api/users/{id}`; `status` is what it answers.
-async fn fake_pocket(status: u16) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-    use axum::{Router, extract::State, routing::delete};
+/// A fake Pocket ID that records `DELETE /api/users/{id}`; `status` is what it answers. Its
+/// users are `admins`, all administrators; anybody else it is asked about is an ordinary user.
+async fn fake_pocket(
+    status: u16,
+    admins: &'static [&'static str],
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::{Json, Router, extract::Path, extract::State, routing::get};
     type Log = Arc<std::sync::Mutex<Vec<String>>>;
     let log: Log = Arc::default();
+    let user = move |id: &str| {
+        json!({ "id": id, "username": id, "isAdmin": admins.contains(&id), "disabled": false })
+    };
     let app = Router::new()
         .route(
+            "/api/users",
+            get(move || async move {
+                Json(json!({ "data": admins.iter().map(|id| user(id)).collect::<Vec<_>>() }))
+            }),
+        )
+        .route(
             "/api/users/{id}",
-            delete(
-                move |State(log): State<Log>,
-                      axum::extract::Path(id): axum::extract::Path<String>| async move {
+            get(move |Path(id): Path<String>| async move { Json(user(&id)) }).delete(
+                move |State(log): State<Log>, Path(id): Path<String>| async move {
                     log.lock().unwrap().push(id);
                     StatusCode::from_u16(status).unwrap()
                 },
@@ -1357,8 +1369,35 @@ async fn fake_pocket(status: u16) -> (String, Arc<std::sync::Mutex<Vec<String>>>
 }
 
 #[tokio::test]
+async fn the_last_administrator_cannot_delete_their_account() {
+    let (url, log) = fake_pocket(204, &["alice-id"]).await;
+    let Some((a, _b)) = pair(&[
+        ("HARMONY_POCKET_ID_URL", &url),
+        ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
+        ("HARMONY_POCKET_ID_API_KEY", "key"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    scim_row(&a, "alice").await;
+    let (s, ..) = a
+        .raw(
+            "DELETE",
+            &format!("{BASE}/account"),
+            Some(&old.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn deleting_an_account_deletes_the_pocket_id_user_too() {
-    let (url, log) = fake_pocket(204).await;
+    let (url, log) = fake_pocket(204, &[]).await;
     let Some((a, _b)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
         ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
@@ -1432,7 +1471,7 @@ async fn delete_account(host: &Node, actor: &Actor) -> StatusCode {
 
 #[tokio::test]
 async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user_does_not_matter() {
-    let (url, log) = fake_pocket(503).await;
+    let (url, log) = fake_pocket(503, &[]).await;
     let Some((a, _b)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
         ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),
@@ -1458,7 +1497,7 @@ async fn a_pocket_id_that_is_down_keeps_the_account_and_one_that_forgot_the_user
         .unwrap();
     assert_eq!(n, 1);
     // A Pocket ID that does not know the user (404) is fine.
-    let (url, log) = fake_pocket(404).await;
+    let (url, log) = fake_pocket(404, &[]).await;
     let Some((c, _d)) = pair(&[
         ("HARMONY_POCKET_ID_URL", &url),
         ("HARMONY_POCKET_ID_PUBLIC_URL", "https://idp.test"),

@@ -153,12 +153,22 @@ async fn handle(
         }
         ("GET", "/api/users") => json(StatusCode::OK, json!({"data": fake.users})),
         ("POST", "/api/users") => {
+            if fake.users.iter().any(|u| u["username"] == body["username"]) {
+                return json(StatusCode::BAD_REQUEST, json!({"error": "name in use"}));
+            }
             let mut body = body;
-            body["id"] = json!("user-1");
+            body["id"] = json!(format!("user-{}", fake.users.len() + 1));
             fake.users.push(body.clone());
             json(StatusCode::CREATED, body)
         }
-        ("POST", "/api/users/user-1/one-time-access-token") => {
+        ("GET", path) if path.starts_with("/api/users/") => {
+            let id = path.trim_start_matches("/api/users/");
+            match fake.users.iter().find(|u| u["id"] == id) {
+                Some(user) => json(StatusCode::OK, user.clone()),
+                None => json(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+            }
+        }
+        ("POST", path) if path.ends_with("/one-time-access-token") => {
             json(StatusCode::CREATED, json!({"token": "onetimetoken"}))
         }
         ("POST", "/api/signup-tokens") => {
@@ -462,21 +472,20 @@ async fn an_upgraded_server_adopts_the_admin_email_user_once_per_address() {
     );
 
     // The address passes to somebody else: the stored administrator stays.
-    state.lock().unwrap().users = vec![json!({"id": "other", "email": "admin@example.org"})];
-    bootstrap(&config(&url), &upgraded).await.unwrap();
+    state.lock().unwrap().users = vec![
+        json!({"id": "user-1", "email": "old@example.org"}),
+        json!({"id": "other", "email": "admin@example.org"}),
+    ];
+    let report = bootstrap(&config(&url), &upgraded).await.unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert_eq!(
         upgraded.load_admin().await.unwrap().unwrap().user_id,
         "user-1"
     );
 
-    // A new ADMIN_EMAIL appoints again, once exactly one user has it.
+    // A new ADMIN_EMAIL that one user has appoints that user.
     let mut cfg = config(&url);
     cfg.admin_email = Some("New@example.org".into());
-    bootstrap(&cfg, &upgraded).await.unwrap();
-    assert_eq!(
-        upgraded.load_admin().await.unwrap().unwrap().user_id,
-        "user-1"
-    );
     state.lock().unwrap().users = vec![json!({"id": "second", "email": "new@example.org"})];
     bootstrap(&cfg, &upgraded).await.unwrap();
     assert_eq!(
@@ -486,6 +495,87 @@ async fn an_upgraded_server_adopts_the_admin_email_user_once_per_address() {
             email: "New@example.org".into()
         })
     );
+}
+
+/// A server that is set up, with `admin` as its stored administrator.
+async fn set_up(url: &str, admin: Option<ServerAdmin>) -> MemoryStore {
+    let first = MemoryStore::default();
+    bootstrap(&config(url), &first).await.unwrap();
+    let store = MemoryStore::default();
+    store
+        .save(&first.load().await.unwrap().unwrap())
+        .await
+        .unwrap();
+    if let Some(admin) = admin {
+        store.save_admin(&admin).await.unwrap();
+    }
+    store
+}
+
+#[tokio::test]
+async fn a_changed_admin_email_nobody_has_creates_that_user() {
+    let (state, url) = setup().await;
+    let store = set_up(
+        &url,
+        Some(ServerAdmin {
+            user_id: "user-1".into(),
+            email: "admin@example.org".into(),
+        }),
+    )
+    .await;
+    let mut cfg = config(&url);
+    cfg.admin_email = Some("admin@new.example.org".into());
+    let report = bootstrap(&cfg, &store).await.unwrap();
+    assert!(report.admin_link.is_some());
+    let created = state.lock().unwrap().users.last().unwrap().clone();
+    assert_eq!(created["email"], "admin@new.example.org");
+    assert_eq!(created["isAdmin"], true);
+    // The first administrator holds the name "admin".
+    assert_eq!(created["username"], "admin2");
+    assert_eq!(
+        store.load_admin().await.unwrap().unwrap().user_id,
+        created["id"].as_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_address_nobody_had_at_the_upgrade_never_appoints() {
+    let (state, url) = setup().await;
+    let store = set_up(&url, None).await;
+    state.lock().unwrap().users.clear();
+    let report = bootstrap(&config(&url), &store).await.unwrap();
+    assert!(!report.warnings.is_empty());
+    assert_eq!(state.lock().unwrap().users.len(), 0);
+    // Somebody signs up with it.
+    state.lock().unwrap().users = vec![json!({"id": "late", "email": "admin@example.org"})];
+    bootstrap(&config(&url), &store).await.unwrap();
+    assert_eq!(store.load_admin().await.unwrap().unwrap().user_id, "");
+}
+
+#[tokio::test]
+async fn a_stored_administrator_who_is_gone_is_warned_about_and_not_replaced() {
+    let (state, url) = setup().await;
+    let admin = ServerAdmin {
+        user_id: "gone".into(),
+        email: "admin@example.org".into(),
+    };
+    let store = set_up(&url, Some(admin.clone())).await;
+    state.lock().unwrap().users = vec![json!({"id": "late", "email": "admin@example.org"})];
+    let report = bootstrap(&config(&url), &store).await.unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains("no longer exists")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(store.load_admin().await.unwrap(), Some(admin));
+}
+
+#[test]
+fn addresses_are_compared_as_pocket_id_stores_them() {
+    // The Kelvin sign becomes a K under NFC.
+    assert!(same_email("\u{212a}im@example.org", "kim@example.org"));
+    assert!(same_email("Kim@Example.org", "kim@example.org"));
+    assert!(!same_email("jim@example.org", "kim@example.org"));
 }
 
 #[tokio::test]

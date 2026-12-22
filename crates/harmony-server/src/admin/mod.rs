@@ -51,7 +51,7 @@ use crate::{
     error::{ApiError, ApiJson, ErrorCode, FieldError},
     idp::{
         pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
-        pocket_id::{PgStore, Store as _},
+        pocket_id::{PgStore, Store as _, same_email},
     },
     repo::sessions::{AuthenticatedSession, SessionRepo},
 };
@@ -207,13 +207,66 @@ async fn appointed_admin(pool: &sqlx::PgPool) -> Result<Option<String>, ApiError
         tracing::error!("could not load the appointed administrator: {err}");
         ApiError::new(ErrorCode::Internal)
     })?;
-    Ok(stored.map(|a| a.user_id))
+    Ok(stored.map(|a| a.user_id).filter(|id| !id.is_empty()))
 }
 
 /// Administrators are the appointed one and those with Pocket ID's flag. An e-mail address,
 /// which users choose, never counts.
 fn is_admin_user(appointed: Option<&str>, user: &PocketUser) -> bool {
     user.is_admin || appointed == Some(user.id.as_str())
+}
+
+fn is_admin_email(state: &AppState, email: &str) -> bool {
+    state
+        .config
+        .pocket_id
+        .as_ref()
+        .and_then(|p| p.admin_email.as_deref())
+        .is_some_and(|want| same_email(want, email))
+}
+
+/// Whether an enabled user other than `id` is an administrator.
+async fn has_other_admin(
+    pocket: &PocketAdmin,
+    appointed: Option<&str>,
+    id: &str,
+) -> Result<bool, ApiError> {
+    let mut page = 1;
+    loop {
+        let users = pocket.list_users(None, page, 100).await?;
+        if users
+            .users
+            .iter()
+            .any(|u| u.id != id && !u.disabled && is_admin_user(appointed, u))
+        {
+            return Ok(true);
+        }
+        if page >= users.pages {
+            return Ok(false);
+        }
+        page += 1;
+    }
+}
+
+/// Refuses to delete the account of the user `id` if it is the last administrator's: nobody
+/// could manage the server then.
+pub(crate) async fn keep_an_admin(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let Some(config) = state.config.pocket_id.as_ref() else {
+        return Ok(());
+    };
+    let pocket = PocketAdmin::new(config);
+    let user = match pocket.user(id).await {
+        Ok(user) => user,
+        Err(AdminError::NotFound) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let appointed = appointed_admin(&state.pool).await?;
+    let appointed = appointed.as_deref();
+    if is_admin_user(appointed, &user) && !has_other_admin(&pocket, appointed, id).await? {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("the last server administrator cannot delete their account"));
+    }
+    Ok(())
 }
 
 /// What it takes to change the address of the user `id`, if `email` is a new one: the step-up
@@ -230,19 +283,10 @@ async fn check_email_change(
         return Ok(());
     };
     let user = pocket.user(id).await?;
-    if user
-        .email
-        .is_some_and(|have| have.eq_ignore_ascii_case(email))
-    {
+    if user.email.is_some_and(|have| same_email(&have, email)) {
         return Ok(());
     }
-    let configured = state
-        .config
-        .pocket_id
-        .as_ref()
-        .and_then(|p| p.admin_email.as_deref());
-    if configured.is_some_and(|want| want.eq_ignore_ascii_case(email))
-        && appointed_admin(&state.pool).await?.as_deref() != Some(id)
+    if is_admin_email(state, email) && appointed_admin(&state.pool).await?.as_deref() != Some(id)
     {
         return Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"));
     }
@@ -620,6 +664,10 @@ async fn create_user(
     let pocket = admin(&state, &session).await?;
     check_username(&body.username)?;
     check_email(&body.email)?;
+    // Only the setup at a start gives anybody this address.
+    if is_admin_email(&state, &body.email) {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"));
+    }
     check_name("display_name", &body.display_name)?;
     // The identity provider would take the name, and Harmony would then refuse the account.
     if state
@@ -740,19 +788,7 @@ async fn set_user_admin(
     let appointed = appointed_admin(&state.pool).await?;
     let appointed = appointed.as_deref();
     if !body.admin && is_admin_user(appointed, &target) {
-        let mut page = 1;
-        let mut other = false;
-        loop {
-            let users = pocket.list_users(None, page, 100).await?;
-            other |= users
-                .users
-                .iter()
-                .any(|u| u.id != id && is_admin_user(appointed, u));
-            if other || page >= users.pages {
-                break;
-            }
-            page += 1;
-        }
+        let other = has_other_admin(&pocket, appointed, &id).await?;
         // Dropping the flag of the appointed administrator changes nothing, so it is always allowed.
         let by_config = is_admin_user(
             appointed,

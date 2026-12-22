@@ -40,6 +40,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 jsonwebtoken = "9"
 url = "2"
+# Addresses are compared as Pocket ID stores them (already in the tree, through sqlx).
+unicode-normalization = "0.1"
 # Public images are decoded and re-encoded (metadata stripped, size limited): PNG, JPEG, WebP and (emoji, stickers) GIF.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # The voice SFU (harmony-voice §4): sans-IO WebRTC, DTLS and SRTP with aws-lc-rs like rustls.

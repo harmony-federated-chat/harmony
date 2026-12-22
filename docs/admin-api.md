@@ -19,10 +19,12 @@ so clients never see that key or Pocket ID's admin API.
 
 A server administrator is any user Pocket ID marks as an administrator (for example through an
 admin group), or the one appointed through `ADMIN_EMAIL`: the server creates that user on the first
-run and stores their user ID. On a server set up before this, or after `ADMIN_EMAIL` was changed,
-the start-up stores the one user who has the address, once per address. The address itself gives
-no rights, and `PATCH /me` and `PATCH /admin/users/{id}` answer 409 `conflict` when somebody else
-would take it. The check is made against Pocket ID on
+run and stores their user ID. Each address is handled once, at a start: on a server set up before
+this the one user who has it is stored (nobody, if none has it), and after `ADMIN_EMAIL` was
+changed the user who has the new address, who is created if there is none (the sign-in link is in
+the log, as on the first run). The address itself gives no rights; `POST /admin/users`,
+`PATCH /me` and `PATCH /admin/users/{id}` answer 409 `conflict` when somebody else would take it.
+`DELETE /account` answers 409 `conflict` to the last administrator. The check is made against Pocket ID on
 every request, so a change of rights applies at once. Everybody else gets 403 on `/admin/...`
 and on nothing else.
 
