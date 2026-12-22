@@ -309,6 +309,9 @@ struct GroupRecord {
     /// The commit of that join, to find out whether the host took it.
     #[serde(default)]
     unconfirmed_commit: Option<B64>,
+    /// The epoch that commit was made in.
+    #[serde(default)]
+    unconfirmed_epoch: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -442,6 +445,8 @@ pub struct E2eeEngine<S: Storage> {
     approval_cache: std::sync::Mutex<HashMap<String, CachedApprovals>>,
     /// Messages that no key opened, by channel, group and epoch (§4.6.4).
     failed_keys: FailedKeys,
+    /// Set when a message proves a key ([`Self::take_key_proven`]).
+    key_newly_proven: bool,
 }
 
 impl<S: Storage> std::fmt::Debug for E2eeEngine<S> {
@@ -506,6 +511,7 @@ impl<S: Storage> E2eeEngine<S> {
             cert: identity.cert,
             approval_cache: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
+            key_newly_proven: false,
         };
         engine.rotate_mls_key()?;
         Ok(engine)
@@ -534,6 +540,7 @@ impl<S: Storage> E2eeEngine<S> {
             cert,
             approval_cache: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
+            key_newly_proven: false,
         };
         engine.store_live_keys_once()?;
         Ok(engine)
@@ -962,6 +969,7 @@ impl<S: Storage> E2eeEngine<S> {
             targeted_count: 0,
             unconfirmed_join: !secret,
             unconfirmed_commit: None,
+            unconfirmed_epoch: None,
         })?;
         if secret {
             self.clear_rejoin(&B64(group.group_id().as_slice().to_vec()))?;
@@ -972,18 +980,27 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Derives and stores `SK(g, e)` for the group's current epoch (§4.6.1).
     fn store_epoch_secret(&self, group: &MlsGroup) -> Result<(), E2eeError> {
+        self.store_group_key(group, true)
+    }
+
+    /// `own_live` is false for a group whose join may not have got through: see
+    /// [`Self::ensure_live_key`].
+    fn store_group_key(&self, group: &MlsGroup, own_live: bool) -> Result<(), E2eeError> {
         let sk = group
             .export_secret(&self.crypto, EXPORTER_HISTORY, b"", 32)
             .map_err(E2eeError::mls)?;
         let gid = B64(group.group_id().as_slice().to_vec());
-        self.store_live_key(&HistoryKeyEntry {
-            group_id: gid,
-            epoch: group.epoch().as_u64(),
-            channel_id: None,
-            key: B64(sk.as_slice().to_vec()),
-            source: KeySource::Derived,
-            added_at: self.now_ms(),
-        })
+        self.store_live_key(
+            &HistoryKeyEntry {
+                group_id: gid,
+                epoch: group.epoch().as_u64(),
+                channel_id: None,
+                key: B64(sk.as_slice().to_vec()),
+                source: KeySource::Derived,
+                added_at: self.now_ms(),
+            },
+            own_live,
+        )
     }
 
     /// Commits the changes a lease asks for (§4.4.3). `key_packages` are the
@@ -1214,10 +1231,14 @@ impl<S: Storage> E2eeEngine<S> {
         if vgi.ciphersuite() != CIPHERSUITE {
             return Err(E2eeError::Profile("wrong ciphersuite".into()));
         }
-        if let Some(existing) = self.load_group(&group.group_id)? {
-            if existing.is_active() && kind == CommitKind::ExternalJoin {
-                return Err(E2eeError::Profile("already a member".into()));
-            }
+        let existing = self.load_group(&group.group_id)?;
+        if kind == CommitKind::ExternalJoin && existing.as_ref().is_some_and(MlsGroup::is_active) {
+            return Err(E2eeError::Profile("already a member".into()));
+        }
+        // Noted before the old state goes, so that a join that does not get through (a
+        // certificate on its way) is made again.
+        self.set_rejoin(host, &group.group_id)?;
+        if existing.is_some() {
             self.forget_group(&group.group_id)?;
         }
         if kind == CommitKind::Resync {
@@ -1253,10 +1274,10 @@ impl<S: Storage> E2eeEngine<S> {
             .group_info()
             .cloned()
             .ok_or_else(|| E2eeError::mls("no group info"))?;
-        self.set_rejoin(host, &group.group_id)?;
         self.after_join(&joined, ext, false)?;
         let mut record = self.record(&group.group_id)?;
         record.unconfirmed_commit = Some(commit.clone());
+        record.unconfirmed_epoch = Some(info.epoch);
         self.save_record(&record)?;
         Ok(CommitRequest {
             group_id: group.group_id.clone(),
@@ -1282,10 +1303,26 @@ impl<S: Storage> E2eeEngine<S> {
             return Err(E2eeError::GroupMismatch);
         }
         let own = group.own_leaf_index();
+        // Every member is asked about before a missing certificate ends the check, so that the
+        // resolver fetches them together.
+        let mut pending = false;
         for m in group.members().filter(|m| m.index != own) {
-            self.validate_member(&m.credential, &m.signature_key, resolver)?;
+            match self.validate_member(&m.credential, &m.signature_key, resolver) {
+                Ok(_) => {}
+                Err(E2eeError::CertPending) => pending = true,
+                Err(err) => return Err(err),
+            }
+        }
+        if pending {
+            return Err(E2eeError::CertPending);
         }
         Ok(ext)
+    }
+
+    /// Whether a message has proven a key since the last call: a proven key is one the vault
+    /// may take.
+    pub fn take_key_proven(&mut self) -> bool {
+        std::mem::take(&mut self.key_newly_proven)
     }
 
     /// The host accepted the external join of [`Self::external_join`]: the epoch secret of the
@@ -1294,12 +1331,16 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If the group is unknown or storage fails.
-    pub fn external_join_accepted(&mut self, gid: &B64) -> Result<(), E2eeError> {
+    pub fn external_join_accepted(&mut self, gid: &B64, commit: &B64) -> Result<(), E2eeError> {
+        if !self.join_is_open(gid, commit)? {
+            return Ok(());
+        }
         let mut record = self.record(gid)?;
         let group = self.active_group(gid)?;
         self.store_epoch_secret(&group)?;
         record.unconfirmed_join = false;
         record.unconfirmed_commit = None;
+        record.unconfirmed_epoch = None;
         self.save_record(&record)?;
         self.clear_rejoin(gid)
     }
@@ -1369,10 +1410,14 @@ impl<S: Storage> E2eeEngine<S> {
     /// If storage fails.
     pub fn unconfirmed_join_commit(&self, gid: &B64) -> Result<Option<(u64, B64)>, E2eeError> {
         let record = self.record(gid)?;
-        let (Some(commit), Some(epoch)) = (record.unconfirmed_commit, self.group_epoch(gid)) else {
+        let Some(commit) = record.unconfirmed_commit else {
             return Ok(None);
         };
-        Ok(Some((epoch.saturating_sub(1), commit)))
+        // Records from before the epoch was noted: the group is still in the joined one.
+        let base = record
+            .unconfirmed_epoch
+            .or_else(|| self.group_epoch(gid).map(|e| e.saturating_sub(1)));
+        Ok(base.map(|base| (base, commit)))
     }
 
     /// The host rejected an external join: drop the group state.
@@ -1380,8 +1425,20 @@ impl<S: Storage> E2eeEngine<S> {
     /// # Errors
     ///
     /// If storage fails.
-    pub fn external_join_rejected(&mut self, gid: &B64) -> Result<(), E2eeError> {
+    pub fn external_join_rejected(&mut self, gid: &B64, commit: &B64) -> Result<(), E2eeError> {
+        if !self.join_is_open(gid, commit)? {
+            return Ok(());
+        }
         self.forget_group(gid)
+    }
+
+    /// Whether the join made with `commit` is still the unanswered one of the group.
+    fn join_is_open(&self, gid: &B64, commit: &B64) -> Result<bool, E2eeError> {
+        match self.record(gid) {
+            Ok(r) => Ok(r.unconfirmed_join && r.unconfirmed_commit.as_ref() == Some(commit)),
+            Err(E2eeError::UnknownGroup) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Joins by Welcome (`mls.welcome`, §4.4.4). `group` is the host's
@@ -1513,6 +1570,15 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let mut record = self.record(&ev.group_id)?;
         let have = group.epoch().as_u64();
+        // The commit of an unanswered join comes back: the host took it.
+        if record.unconfirmed_join && record.unconfirmed_commit.as_ref() == Some(&ev.commit) {
+            self.external_join_accepted(&ev.group_id, &ev.commit)?;
+            return Ok(CommitOutcome::Applied {
+                epoch: have,
+                removed: false,
+                outgoing: Vec::new(),
+            });
+        }
         if ev.epoch <= have {
             return Ok(CommitOutcome::Duplicate);
         }
@@ -1569,10 +1635,17 @@ impl<S: Storage> E2eeEngine<S> {
         let mut new_devices = Vec::new();
         // Leaves the group gains must be approved devices (§4.2.7); leaves of members that
         // update themselves were checked when they joined.
+        let mut pending = false;
         for add in staged.add_proposals() {
-            let d =
-                self.validate_new_leaf(add.add_proposal().key_package().leaf_node(), resolver)?;
-            new_devices.push(device_ref(&d));
+            match self.validate_new_leaf(add.add_proposal().key_package().leaf_node(), resolver) {
+                Ok(d) => new_devices.push(device_ref(&d)),
+                // The others are asked about too, so that they are fetched together.
+                Err(E2eeError::CertPending) => pending = true,
+                Err(err) => return Err(err),
+            }
+        }
+        if pending {
+            return Err(E2eeError::CertPending);
         }
         for upd in staged.update_proposals() {
             self.validate_leaf(upd.update_proposal().leaf_node(), resolver)?;
@@ -1586,6 +1659,16 @@ impl<S: Storage> E2eeEngine<S> {
             }
         }
         let removed = staged.self_removed();
+        // A commit that builds on an unanswered join proves that the host took it. The key of
+        // the joined epoch is stored before the group moves on.
+        if let Some(commit) = record
+            .unconfirmed_commit
+            .clone()
+            .filter(|_| record.unconfirmed_join)
+        {
+            self.external_join_accepted(&ev.group_id, &commit)?;
+            record = self.record(&ev.group_id)?;
+        }
         group
             .merge_staged_commit(&self.provider(), *staged)
             .map_err(E2eeError::mls)?;

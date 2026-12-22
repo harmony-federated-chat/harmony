@@ -385,10 +385,79 @@ fn a_damaged_message_does_not_ask_again_and_again() {
             asked += 1;
             s.share(&a, &b, &good);
         }
-        s.w.clock.advance(3_600_000);
+        s.w.clock.advance(60_000);
     }
-    assert_eq!(asked, 2);
+    // One a minute would be 50; the pause doubles up to an hour.
+    assert!((2..=8).contains(&asked), "{asked}");
     assert!(s.reads(&b, &sent));
+}
+
+/// Q3: a member whose wrong key arrives twice ends nothing: the right one is still asked for.
+#[test]
+fn a_repeated_wrong_candidate_ends_no_requests() {
+    let mut s = setup();
+    let (a, b, m) = (s.a.clone(), s.b.clone(), s.m.clone());
+    let sent = s.w.send(&a, GENERAL, "hello");
+    let good = channel_key(&s.scope_key(&a), GENERAL);
+    s.next_epoch();
+    for (k, _) in s.records(&b) {
+        s.w.engine(&b).storage().delete(&k).unwrap();
+    }
+    s.restart(&b);
+    assert!(matches!(s.decrypt(&b, &sent), Decrypted::PendingKey));
+    assert!(s.asks(&b));
+    s.share(&m, &b, &[7; 32]);
+    assert!(matches!(s.decrypt(&b, &sent), Decrypted::PendingKey));
+    s.share(&m, &b, &[7; 32]);
+    s.w.clock.advance(3_600_000);
+    assert!(
+        s.asks(&b),
+        "a second copy of a wrong key ended the requests"
+    );
+    s.share(&a, &b, &good);
+    assert!(s.reads(&b, &sent));
+}
+
+/// Q7: the engine says once that a message has proven a key, so that it can be backed up.
+#[test]
+fn a_key_proven_by_reading_is_reported_once() {
+    let mut s = setup();
+    let (a, b) = (s.a.clone(), s.b.clone());
+    let sent = s.w.send(&a, GENERAL, "hello");
+    let good = channel_key(&s.scope_key(&a), GENERAL);
+    s.next_epoch();
+    for (k, _) in s.records(&b) {
+        s.w.engine(&b).storage().delete(&k).unwrap();
+    }
+    s.restart(&b);
+    assert!(s.asks(&b));
+    s.share(&a, &b, &good);
+    assert!(!s.w.engine(&b).take_key_proven());
+    assert!(s.reads(&b, &sent));
+    assert!(s.w.engine(&b).take_key_proven());
+    assert!(s.reads(&b, &sent));
+    assert!(!s.w.engine(&b).take_key_proven());
+}
+
+/// Q8: what an update takes over from the live groups may come from a join the host never
+/// took, so it can still be doubted: others are asked when a message fails with it.
+#[test]
+fn a_key_taken_over_at_an_update_can_still_be_doubted() {
+    let mut s = setup();
+    let (a, b) = (s.a.clone(), s.b.clone());
+    let sent = s.w.send(&a, GENERAL, "hello");
+    // The state of the released version: the live group, no record of its key and no mark.
+    for (k, _) in s.records(&b) {
+        s.w.engine(&b).storage().delete(&k).unwrap();
+    }
+    s.w.engine(&b).storage().delete("live-keys-stored").unwrap();
+    s.restart(&b);
+    assert!(s.reads(&b, &sent));
+    assert!(matches!(
+        s.decrypt(&b, &garbled(&sent)),
+        Decrypted::PendingKey
+    ));
+    assert!(s.asks(&b));
 }
 
 /// Other members cannot fill the store, nor keep an honest answer out.

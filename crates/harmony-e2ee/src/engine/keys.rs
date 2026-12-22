@@ -203,7 +203,11 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Stores `SK(g, e)` exported from the own live group. Other keys of the epoch stay (this
     /// device may have sent with one), but are in doubt unless proven.
-    pub(super) fn store_live_key(&self, entry: &HistoryKeyEntry) -> Result<(), E2eeError> {
+    pub(super) fn store_live_key(
+        &self,
+        entry: &HistoryKeyEntry,
+        own_live: bool,
+    ) -> Result<(), E2eeError> {
         let scope = self.slot(&entry.group_id, entry.epoch, None)?;
         if scope.iter().any(|(_, s)| s.own_live) {
             return Ok(());
@@ -214,10 +218,10 @@ impl<S: Storage> E2eeEngine<S> {
             let mut s: StoredKey = serde_json::from_slice(&raw)?;
             if s.entry.channel_id.is_none() && s.entry.key == entry.key {
                 known = true;
-                s.own_live = true;
+                s.own_live = own_live;
                 s.confirmed = true;
                 s.suspect = false;
-            } else if !s.is_proven() {
+            } else if own_live && !s.is_proven() {
                 s.suspect = true;
             } else {
                 continue;
@@ -230,7 +234,7 @@ impl<S: Storage> E2eeEngine<S> {
                 confirmed: true,
                 in_vault: false,
                 from: None,
-                own_live: true,
+                own_live,
                 proven: false,
                 suspect: false,
             })?;
@@ -242,8 +246,12 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(())
     }
 
-    /// Stores the key of the epoch a group is in as the own live group's, if this device is a
-    /// member whose join is not in doubt. Whether it did.
+    /// Stores the key of the epoch a group is in, taken from the live group, if this device is
+    /// a member whose join is not in doubt. Whether that added a key.
+    ///
+    /// This is for groups from before an update: the released version saved a join before it
+    /// posted it, without a mark, so the group may be one the host never took. The key is
+    /// trusted, but not as the own live group's, so that others can still correct it.
     pub(super) fn ensure_live_key(&self, gid: &B64, epoch: u64) -> Result<bool, E2eeError> {
         if self.storage.get(&super::group_key(gid))?.is_none() || self.record(gid)?.unconfirmed_join
         {
@@ -251,8 +259,9 @@ impl<S: Storage> E2eeEngine<S> {
         }
         match self.load_group(gid)? {
             Some(g) if g.is_active() && g.epoch().as_u64() == epoch => {
-                self.store_epoch_secret(&g)?;
-                Ok(true)
+                let held = self.slot(gid, epoch, None)?.len();
+                self.store_group_key(&g, false)?;
+                Ok(self.slot(gid, epoch, None)?.len() > held)
             }
             _ => Ok(false),
         }
@@ -329,18 +338,21 @@ impl<S: Storage> E2eeEngine<S> {
             .iter()
             .find(|(_, s)| s.channel_key(&channel).is_some_and(|c| *c == *key))
         {
-            // Another device has the same key, so what failed with it is not worth asking for.
-            if s.confirmed && s.suspect {
-                let mut s = s.clone();
-                s.suspect = false;
-                self.put_key(k, &s)?;
-            }
-            if let Some(f) =
-                self.failed_keys
-                    .get_mut(&failed_key(&channel, &entry.group_id, entry.epoch))
-            {
-                let open = std::mem::take(&mut f.open);
-                f.settled.extend(open);
+            // A confirmed key again: what failed with it is not worth asking for. A candidate
+            // again tells nothing, so the requests go on with their pauses.
+            if s.confirmed {
+                if s.suspect {
+                    let mut s = s.clone();
+                    s.suspect = false;
+                    self.put_key(k, &s)?;
+                }
+                if let Some(f) =
+                    self.failed_keys
+                        .get_mut(&failed_key(&channel, &entry.group_id, entry.epoch))
+                {
+                    let open = std::mem::take(&mut f.open);
+                    f.settled.extend(open);
+                }
             }
             return Ok(true);
         }
@@ -401,6 +413,7 @@ impl<S: Storage> E2eeEngine<S> {
             s.confirmed = true;
             s.suspect = false;
             self.put_key(k, &s)?;
+            self.key_newly_proven = true;
             self.storage
                 .delete(&asked_key(&env.group_id, env.epoch, &env.channel_id))?;
         }

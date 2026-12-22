@@ -11,6 +11,7 @@ mod common;
 use common::{Ev, HOST, World, dref};
 use harmony_e2ee::attachment::{AttachmentRef, decrypt_file};
 use harmony_e2ee::content::{Emoji, EnvelopeKind, verify_evidence};
+use harmony_e2ee::wire::DeviceRef;
 use harmony_e2ee::wire::{CommitKind, GroupKind};
 use harmony_e2ee::{
     AppMessageOutcome, B64, CommitOutcome, Decrypted, E2eeEngine, EnvelopeDraft, MemoryStore,
@@ -922,11 +923,14 @@ fn a_lost_external_join_leaves_no_wrong_key() {
     };
     let group = hg.group.clone();
     let resolver = w.resolver.clone();
-    w.engine(&a3)
+    let req = w
+        .engine(&a3)
         .external_join(HOST, &group, &info, CommitKind::ExternalJoin, &resolver)
         .unwrap();
     w.reconcile(&gid, &a, std::slice::from_ref(&a3), &[], false);
-    w.engine(&a3).external_join_rejected(&gid).unwrap();
+    w.engine(&a3)
+        .external_join_rejected(&gid, &req.commit)
+        .unwrap();
     w.pump();
     w.send(&b, GENERAL, "to alice");
     w.send(&a3, GENERAL, "from a3");
@@ -968,16 +972,21 @@ fn an_unanswered_external_join_stores_no_key_and_is_listed() {
             .len(),
         0
     );
-    w.engine(&a3).external_join_rejected(&gid).unwrap();
+    w.engine(&a3)
+        .external_join_rejected(&gid, &req.commit)
+        .unwrap();
     assert_eq!(
         w.engine(&a3).rejoins(HOST).unwrap(),
         std::slice::from_ref(&gid)
     );
     assert_eq!(w.engine(&a3).rejoins(other).unwrap().len(), 0);
-    w.engine(&a3)
+    let again = w
+        .engine(&a3)
         .external_join(HOST, &group, &info, CommitKind::ExternalJoin, &resolver)
         .unwrap();
-    w.engine(&a3).external_join_accepted(&gid).unwrap();
+    w.engine(&a3)
+        .external_join_accepted(&gid, &again.commit)
+        .unwrap();
     assert_eq!(w.engine(&a3).rejoins(HOST).unwrap().len(), 0);
     assert_eq!(
         w.engine(&a3)
@@ -988,4 +997,143 @@ fn an_unanswered_external_join_stores_no_key_and_is_listed() {
     );
     w.bind_channel(GENERAL, &gid);
     assert!(w.engine(&a3).history_key(GENERAL, &gid, epoch).is_some());
+}
+
+/// Answers "pending" for every certificate and notes which were asked for.
+#[derive(Default)]
+struct Cold(std::sync::Mutex<std::collections::BTreeSet<(String, String)>>);
+
+impl harmony_e2ee::CertResolver for Cold {
+    fn approvals(
+        &self,
+        _fid: &harmony_core::fid::Fid,
+        _session_id: &harmony_core::session_id::SessionId,
+    ) -> harmony_e2ee::Lookup<Vec<harmony_e2ee::approval::ApprovalStatement>> {
+        harmony_e2ee::Lookup::Pending
+    }
+
+    fn session_certs(
+        &self,
+        fid: &harmony_core::fid::Fid,
+        session_id: &harmony_core::session_id::SessionId,
+    ) -> harmony_e2ee::Lookup<harmony_e2ee::SessionCerts> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((fid.to_string(), session_id.to_string()));
+        harmony_e2ee::Lookup::Pending
+    }
+}
+
+/// A group of three devices of Alice, and a fourth that is not in it.
+fn three_and_one() -> (World, B64, Vec<DeviceRef>, DeviceRef) {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    let b = w.add_device("bob@b.example", "b1");
+    let c = w.add_device("carol@c.example", "c1");
+    w.reconcile(&gid, &a, &[b.clone(), c.clone()], &[], false);
+    w.pump();
+    let d = w.add_device("alice@a.example", "a3");
+    (w, gid, vec![a, b, c], d)
+}
+
+/// The join of `d` as made against the host's current state.
+fn make_join(
+    w: &mut World,
+    d: &DeviceRef,
+    gid: &B64,
+    kind: CommitKind,
+    resolver: &dyn harmony_e2ee::CertResolver,
+) -> Result<harmony_e2ee::wire::CommitRequest, harmony_e2ee::E2eeError> {
+    let hg = w.host.group(gid);
+    let info = harmony_e2ee::wire::GroupInfoResponse {
+        epoch: hg.group.epoch,
+        group_info: hg.group_info.clone(),
+    };
+    let group = hg.group.clone();
+    w.engine(d)
+        .external_join(HOST, &group, &info, kind, resolver)
+}
+
+/// Q2: one attempt to join asks for the certificates of all members, so that they are
+/// fetched together.
+#[test]
+fn one_join_attempt_asks_for_every_certificate() {
+    let (mut w, gid, members, d) = three_and_one();
+    let cold = Cold::default();
+    let result = make_join(&mut w, &d, &gid, CommitKind::ExternalJoin, &cold);
+    assert!(
+        matches!(result, Err(harmony_e2ee::E2eeError::CertPending)),
+        "{result:?}"
+    );
+    assert_eq!(cold.0.lock().unwrap().len(), members.len());
+}
+
+/// Q6: a resync that waits for a certificate is noted, so that it is not lost with the group
+/// state it replaces.
+#[test]
+fn a_resync_that_waits_for_a_certificate_stays_marked() {
+    let (mut w, gid, members, _) = three_and_one();
+    let cold = Cold::default();
+    let b = members[1].clone();
+    assert!(make_join(&mut w, &b, &gid, CommitKind::Resync, &cold).is_err());
+    assert_eq!(
+        w.engine(&b).rejoins(HOST).unwrap(),
+        std::slice::from_ref(&gid)
+    );
+}
+
+/// Q4: an answer about another join than the one that is open changes nothing.
+#[test]
+fn an_answer_about_an_earlier_join_is_ignored() {
+    let (mut w, gid, _, d) = three_and_one();
+    let resolver = w.resolver.clone();
+    let req = make_join(&mut w, &d, &gid, CommitKind::ExternalJoin, &resolver).unwrap();
+    let other = B64(vec![1, 2, 3]);
+    w.engine(&d).external_join_rejected(&gid, &other).unwrap();
+    assert!(w.engine(&d).group_epoch(&gid).is_some());
+    w.engine(&d).external_join_accepted(&gid, &other).unwrap();
+    assert_eq!(
+        w.engine(&d).unconfirmed_external_joins(HOST).unwrap(),
+        std::slice::from_ref(&gid)
+    );
+    w.engine(&d)
+        .external_join_accepted(&gid, &req.commit)
+        .unwrap();
+    w.engine(&d)
+        .external_join_rejected(&gid, &req.commit)
+        .unwrap();
+    assert!(w.engine(&d).group_epoch(&gid).is_some());
+}
+
+/// Q5: a commit that builds on an unanswered join proves it, and so does the join's own
+/// commit coming back.
+#[test]
+fn a_commit_on_top_of_an_unanswered_join_confirms_it() {
+    for own_first in [false, true] {
+        let (mut w, gid, members, d) = three_and_one();
+        let resolver = w.resolver.clone();
+        let req = make_join(&mut w, &d, &gid, CommitKind::ExternalJoin, &resolver).unwrap();
+        let joined_at = w.host.post_commit(&req, &d).unwrap();
+        let own = w.host.group(&gid).commits.last().unwrap().clone();
+        if own_first {
+            w.engine(&d).process_commit(&own, &resolver).unwrap();
+        } else {
+            let other = w.add_device("alice@a.example", "a4");
+            w.external_join(&other, &gid, CommitKind::ExternalJoin);
+            let next = w.host.group(&gid).commits.last().unwrap().clone();
+            w.engine(&d).process_commit(&next, &resolver).unwrap();
+        }
+        let _ = members;
+        assert!(
+            w.engine(&d)
+                .unconfirmed_external_joins(HOST)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(w.engine(&d).rejoins(HOST).unwrap().is_empty());
+        assert!(w.engine(&d).history_key(GENERAL, &gid, joined_at).is_some());
+    }
 }

@@ -625,7 +625,9 @@ impl World {
             .host
             .post_commit(&req, d)
             .expect("external join accepted");
-        self.engine(d).external_join_accepted(gid).unwrap();
+        self.engine(d)
+            .external_join_accepted(gid, &req.commit)
+            .unwrap();
         let ev = self.host.group(gid).commits.last().unwrap().clone();
         let roster = self.host.group(gid).roster.clone();
         for r in &roster {
