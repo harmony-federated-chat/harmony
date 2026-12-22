@@ -481,3 +481,44 @@ async fn a_channel_that_denies_managing_is_not_reordered() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn webhooks_of_hidden_channels_are_out_of_reach() {
+    let Some(o) = office().await else { return };
+    let (status, body) =
+        o.w.patch(
+            &o.owner,
+            &format!("/roles/{}", o.helpers),
+            json!({ "permissions": perms::MANAGE_WEBHOOKS.to_string() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let base = format!("/communities/{}/webhooks", o.id);
+    let new = |channel: &str| json!({ "channel_id": channel, "name": "hook" });
+    let unknown =
+        o.w.post(&o.helper, &base, new("01ARZ3NDEKTSV4RRFFQ69G5FAV"))
+            .await;
+    let hidden = o.w.post(&o.helper, &base, new(&o.board_chat)).await;
+    assert_eq!(unknown.0, StatusCode::BAD_REQUEST, "{}", unknown.1);
+    assert_eq!(hidden.0, unknown.0, "{}", hidden.1);
+    assert_eq!(hidden.1["details"], unknown.1["details"]);
+
+    o.w.events.clear();
+    let (status, hook) = o.w.post(&o.owner, &base, new(&o.board_chat)).await;
+    assert_eq!(status, StatusCode::CREATED, "{hook}");
+    let wid = hook["id"].as_str().unwrap();
+    let path = format!("{base}/{wid}");
+    let (_, list) = o.w.get(&o.helper, &base).await;
+    assert_eq!(list["items"], json!([]));
+    let (status, body) = o.w.patch(&o.helper, &path, json!({ "name": "mine" })).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
+    let (status, body) = o.w.delete(&o.helper, &path).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "NOT_FOUND"));
+    assert!(
+        o.w.events
+            .for_actor(&o.helper.fid, "webhook.create")
+            .is_empty()
+    );
+    let (_, list) = o.w.get(&o.owner, &base).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+}

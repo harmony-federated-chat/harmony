@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use std::collections::BTreeSet;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -114,6 +116,32 @@ async fn fetch_hook(state: &ChatState, community_id: &str, wid: &str) -> ChatRes
     .ok_or_else(ChatError::not_found)
 }
 
+/// The channels the caller can see: hooks of others are as unknown to them.
+async fn visible_ids(
+    state: &ChatState,
+    access: &access::CommunityAccess,
+) -> ChatResult<BTreeSet<String>> {
+    Ok(util::visible_channels(state, access)
+        .await?
+        .into_iter()
+        .map(|c| c.id)
+        .collect())
+}
+
+/// The hook, if the caller can see its channel.
+async fn visible_hook(
+    state: &ChatState,
+    access: &access::CommunityAccess,
+    wid: &str,
+) -> ChatResult<Hook> {
+    let hook = fetch_hook(state, &access.community.id, wid).await?;
+    if visible_ids(state, access).await?.contains(&hook.channel_id) {
+        Ok(hook)
+    } else {
+        Err(ChatError::not_found())
+    }
+}
+
 async fn list_hooks(
     State(state): State<ChatState>,
     caller: Caller,
@@ -127,9 +155,13 @@ async fn list_hooks(
     .bind(&id)
     .fetch_all(state.pool())
     .await?;
-    Ok(Json(
-        json!({ "items": rows.iter().map(Hook::json).collect::<Vec<_>>() }),
-    ))
+    let visible = visible_ids(&state, &access).await?;
+    let items: Vec<Value> = rows
+        .iter()
+        .filter(|h| visible.contains(&h.channel_id))
+        .map(Hook::json)
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Deserialize)]
@@ -140,8 +172,18 @@ struct NewHook {
     avatar_url: Option<String>,
 }
 
-async fn announce(state: &ChatState, community_id: &str, event: &str, data: Value) {
-    if let Ok(managers) = audit::members_with(state, community_id, perms::MANAGE_WEBHOOKS).await {
+/// Tells the managers who can see the hook's channel.
+async fn announce(state: &ChatState, channel_id: &str, event: &str, data: Value) {
+    let Ok(Some(channel)) = access::channel(state.pool(), channel_id).await else {
+        return;
+    };
+    let Some(community_id) = &channel.community_id else {
+        return;
+    };
+    let managers = audit::members_with(state, community_id, perms::MANAGE_WEBHOOKS).await;
+    let viewers = access::channel_viewers(state, &channel).await;
+    if let (Ok(mut managers), Ok(viewers)) = (managers, viewers) {
+        managers.retain(|m| viewers.contains(m));
         state.publish(&managers, event, data).await;
     }
 }
@@ -156,10 +198,12 @@ async fn create_hook(
     access.require(perms::MANAGE_WEBHOOKS)?;
     let name = util::text("name", &new.name, 1, MAX_NAME)?;
     let avatar_url = new.avatar_url.as_deref().map(avatar).transpose()?;
+    let visible = visible_ids(&state, &access).await?;
     let channel = access::channel(state.pool(), &new.channel_id)
         .await?
         .filter(|c| {
-            c.community_id.as_deref() == Some(id.as_str())
+            visible.contains(&c.id)
+                && c.community_id.as_deref() == Some(id.as_str())
                 && matches!(c.kind.as_str(), "text" | "announcement")
         })
         .ok_or_else(|| {
@@ -200,7 +244,7 @@ async fn create_hook(
     .await?;
     tx.commit().await?;
     let hook = fetch_hook(&state, &id, &wid).await?;
-    announce(&state, &id, "webhook.create", hook.json()).await;
+    announce(&state, &channel.id, "webhook.create", hook.json()).await;
     audit::record(
         &state,
         &id,
@@ -237,7 +281,7 @@ async fn update_hook(
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_WEBHOOKS)?;
-    let old = fetch_hook(&state, &id, &wid).await?;
+    let old = visible_hook(&state, &access, &wid).await?;
     let name = match &patch.name {
         Some(n) => util::text("name", n, 1, MAX_NAME)?,
         None => old.name.clone(),
@@ -254,7 +298,7 @@ async fn update_hook(
         .execute(state.pool())
         .await?;
     let hook = fetch_hook(&state, &id, &wid).await?;
-    announce(&state, &id, "webhook.update", hook.json()).await;
+    announce(&state, &hook.channel_id, "webhook.update", hook.json()).await;
     Ok(Json(hook.json()))
 }
 
@@ -265,14 +309,14 @@ async fn delete_hook(
 ) -> ChatResult<StatusCode> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_WEBHOOKS)?;
-    let hook = fetch_hook(&state, &id, &wid).await?;
+    let hook = visible_hook(&state, &access, &wid).await?;
     sqlx::query("DELETE FROM chat_webhooks WHERE id = $1")
         .bind(&wid)
         .execute(state.pool())
         .await?;
     announce(
         &state,
-        &id,
+        &hook.channel_id,
         "webhook.delete",
         json!({ "community_id": id, "id": wid }),
     )
