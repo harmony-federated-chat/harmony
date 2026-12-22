@@ -914,15 +914,17 @@ chat_methods! {
     ) -> "Promise<AttachmentRef>" =
         |c| json(&c.upload_attachment(&channel, &name, &mime, &data).await.map_err(chat_error)?);
 
-    /// Downloads and decrypts an attachment of a message body.
+    /// Downloads and decrypts an attachment of a message body, from the server that hosts
+    /// `channel`.
     "downloadAttachment" fn download_attachment(
+        channel: String,
         #[wasm_bindgen(unchecked_param_type = "AttachmentRef")] attachment: JsValue
     ) -> "Promise<Uint8Array>" = |c| {
         let attachment: AttachmentRef = serde_json::from_str(&String::from(
             js_sys::JSON::stringify(&attachment).map_err(|_| js_error("not JSON"))?,
         ))
         .map_err(js_error)?;
-        Ok(bytes_js(&c.download_attachment(&attachment).await.map_err(chat_error)?))
+        Ok(bytes_js(&c.download_attachment(&channel, &attachment).await.map_err(chat_error)?))
     };
 
     /// The pinned messages of a channel or DM, newest pin first.

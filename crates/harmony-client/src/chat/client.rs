@@ -1725,14 +1725,19 @@ impl<S: ClientStorage> ChatClient<S> {
         })
     }
 
-    /// Downloads and decrypts an attachment of a message.
+    /// Downloads and decrypts an attachment of a message in `channel_id`, from the server that
+    /// hosts the channel (where [`Self::upload_attachment`] put it).
     ///
     /// # Errors
     ///
     /// On API errors, or if the blob does not match its digest.
-    pub async fn download_attachment(&self, attachment: &AttachmentRef) -> ChatResult<Vec<u8>> {
+    pub async fn download_attachment(
+        &self,
+        channel_id: &str,
+        attachment: &AttachmentRef,
+    ) -> ChatResult<Vec<u8>> {
         let blob = self
-            .inner
+            .on(channel_id)
             .api
             .get_bytes(&format!("/attachments/{}/content", attachment.id))
             .await?;

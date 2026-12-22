@@ -611,6 +611,59 @@ async fn an_actor_of_another_server_joins_and_chats() {
     bob_c.close();
 }
 
+/// K1: attachments of a channel on another server are downloaded from that server.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_of_a_channel_on_another_server_opens() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = bob_c.create_community("Files").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    bob_c.send_text(&general, "welcome").await.unwrap();
+    expect_text(&mut alice_ev, "welcome").await;
+    let file: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
+    let att = alice_c
+        .upload_attachment(&general, "pic.bin", "application/octet-stream", &file)
+        .await
+        .unwrap();
+    alice_c
+        .send_message(
+            &general,
+            &harmony_client::chat::MessageDraft {
+                text: "a file".into(),
+                attachments: vec![att.clone()],
+                ..harmony_client::chat::MessageDraft::default()
+            },
+        )
+        .await
+        .unwrap();
+    expect_text(&mut bob_ev, "a file").await;
+    // Both the author (home a.test) and the reader (home b.test) open it from b.test.
+    assert_eq!(alice_c.download_attachment(&general, &att).await.unwrap(), file);
+    assert_eq!(bob_c.download_attachment(&general, &att).await.unwrap(), file);
+    alice_c.close();
+    bob_c.close();
+}
+
 /// A member whose home is another server sets a status: the host of the community shows it
 /// to its other members (spec §2.19.3).
 #[tokio::test(flavor = "multi_thread")]

@@ -892,7 +892,7 @@ async fn attachments_are_encrypted_and_round_trip() {
     assert_eq!(body.attachments[0].name, "data.bin");
     assert_eq!(
         bob.c()
-            .download_attachment(&body.attachments[0])
+            .download_attachment(&general, &body.attachments[0])
             .await
             .unwrap(),
         file
