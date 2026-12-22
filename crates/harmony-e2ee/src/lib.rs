@@ -99,6 +99,8 @@ pub mod labels {
     pub const CTX_VAULT_RECORD: &str = "harmony-chat.v0.vault-record";
     /// `context` of a device approval statement (§4.2.7).
     pub const CTX_APPROVAL: &str = "harmony-chat.v0.device-approval";
+    /// Revocations of device and vault approver keys (§4.2.7).
+    pub const CTX_REVOCATION: &str = "harmony-chat.v0.device-revocation";
     /// `context` of a DM request key statement (§4.3.8).
     pub const CTX_DM_REQUEST_KEY: &str = "harmony-chat.v0.dm-request-key";
     /// `context` of a DM request payload (§4.3.8).

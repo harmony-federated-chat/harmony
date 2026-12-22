@@ -3243,7 +3243,8 @@ impl<S: Storage> E2eeEngine<S> {
             None => None,
         };
         let seen = pin.is_some() || self.storage.get(OWN_ROOT_SEEN)?.is_some();
-        let Some(set) = ApprovalSet::evaluate(&self.device.fid, statements) else {
+        let Some(set) = ApprovalSet::evaluate(&self.device.fid, &statements.to_vec().into(), &[])
+        else {
             return Ok(if seen {
                 ApprovalStatus::Waiting
             } else {
@@ -3329,7 +3330,7 @@ impl<S: Storage> E2eeEngine<S> {
         {
             return set.clone();
         }
-        let set = ApprovalSet::evaluate(fid, statements);
+        let set = ApprovalSet::evaluate(fid, &statements.to_vec().into(), &[]);
         cache.insert(fid.to_owned(), (digest, set.clone()));
         set
     }

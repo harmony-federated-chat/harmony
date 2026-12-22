@@ -305,7 +305,7 @@ impl RequestKeyStatement {
                 return Err(E2eeError::InvalidCredential("no approvals".into()));
             }
         };
-        let set = ApprovalSet::evaluate(fid, &statements)
+        let set = ApprovalSet::evaluate(fid, &statements.into(), &[])
             .ok_or_else(|| E2eeError::InvalidCredential("actor has no approved device".into()))?;
         if !set.is_device_approved(&self.session_id, &key) {
             return Err(E2eeError::InvalidCredential(
