@@ -824,6 +824,25 @@ async fn a_name_somebody_ever_had_is_never_given_to_another() {
     assert_eq!(localpart_of(&h.pool, &user).await, first);
 }
 
+#[tokio::test]
+async fn a_refused_rename_still_deactivates_the_user() {
+    let Some(h) = harness().await else { return };
+    let (name, other, ext) = (unique("dora"), unique("dorb"), unique("ext-"));
+    h.create_user(&other, &unique("ext-")).await;
+    let user = h.create_user(&name, &ext).await;
+    let path = format!("/Users/{}", user["id"].as_str().unwrap());
+    let session = session_of(&h.pool, &format!("{name}@example.org"), &ext).await;
+    let mut body = user_body(&other, &ext);
+    body["active"] = json!(false);
+    let (status, answer) = h.call(Method::PUT, &path, Some(body)).await;
+    taken(status, &answer);
+    let (_, got) = h.call(Method::GET, &path, None).await;
+    assert_eq!(got["active"], false, "{got}");
+    assert_eq!(got["userName"], name.as_str());
+    assert_eq!(localpart_of(&h.pool, &user).await, name);
+    assert!(revoked(&h.pool, session).await);
+}
+
 /// Gives the sessions `stale` and `own` of `alice` each a device with a certificate.
 async fn give_devices(pool: &sqlx::PgPool, stale: uuid::Uuid, own: uuid::Uuid) {
     for (serial, session, device) in [(2_i64, stale, "stale"), (3, own, "own")] {

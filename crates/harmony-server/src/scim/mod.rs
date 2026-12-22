@@ -214,13 +214,17 @@ fn write_error(err: sqlx::Error) -> ScimError {
 
 /// [`write_error`] for a user, saying in the log why the identity provider was refused.
 fn user_write_error(err: sqlx::Error, user_name: &str) -> ScimError {
-    if matches!(
-        unique_violation(&err),
-        Some("actors_localpart_key" | "actors_user_name_key")
-    ) {
+    if name_is_taken(&err) {
         warn_taken(user_name);
     }
     write_error(err)
+}
+
+fn name_is_taken(err: &sqlx::Error) -> bool {
+    matches!(
+        unique_violation(err),
+        Some("actors_localpart_key" | "actors_user_name_key")
+    )
 }
 
 fn warn_taken(user_name: &str) {
@@ -451,25 +455,39 @@ async fn save_user(
         .ok_or_else(|| ScimError::not_found("user"))?;
     check_if_match(headers, current.version)?;
     // A new name must be free even when the localpart stays (after the first ID-Cert).
-    if !data.user_name.eq_ignore_ascii_case(&current.user_name)
+    let mut taken = !data.user_name.eq_ignore_ascii_case(&current.user_name)
         && data.localpart != current.localpart
         && repo
             .localpart_is_reserved(&data.localpart, Some(id))
-            .await?
-    {
-        warn_taken(&data.user_name);
-        return Err(ScimError::uniqueness("userName is already in use"));
-    }
+            .await?;
     // HOOK(localpart-migration): a localpart change should start the
     // localpart-only migration of core section 12.
-    let actor = repo
-        .replace(id, data)
-        .await
-        .map_err(|err| user_write_error(err, &data.user_name))?
-        .ok_or_else(|| ScimError::not_found("user"))?;
+    let mut written = None;
+    if !taken {
+        match repo.replace(id, data).await {
+            Ok(actor) => written = Some(actor),
+            Err(err) if name_is_taken(&err) => taken = true,
+            Err(err) => return Err(write_error(err)),
+        }
+    }
+    // Only the name is refused. The rest, a deactivation above all, is stored.
+    let written = match written {
+        Some(actor) => actor,
+        None => {
+            warn_taken(&data.user_name);
+            let mut kept = data.clone();
+            kept.user_name.clone_from(&current.user_name);
+            kept.localpart.clone_from(&current.localpart);
+            repo.replace(id, &kept).await.map_err(write_error)?
+        }
+    };
+    let actor = written.ok_or_else(|| ScimError::not_found("user"))?;
     // The old FID is nobody's now.
     if actor.localpart != current.localpart || (current.active && !actor.active) {
         end_sessions(state, &current.localpart).await;
+    }
+    if taken {
+        return Err(ScimError::uniqueness("userName is already in use"));
     }
     Ok(respond(
         StatusCode::OK,

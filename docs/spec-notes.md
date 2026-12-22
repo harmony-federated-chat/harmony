@@ -409,7 +409,8 @@ signature in hex), flattened into the same object:
 - **Names are never reused.** A localpart that ever belonged to an actor (also one
   left by a rename before the first ID-Cert, or by a deleted account or bot) is
   never given to another actor: SCIM create, PUT, PATCH, bot creation and the admin
-  API answer `409`. The table `reserved_localparts` holds them. A rename before the
+  API answer `409`. A refused PUT or PATCH still stores the other attributes under the
+  old name, so that a deactivation in the same request arrives. The table `reserved_localparts` holds them. A rename before the
   first ID-Cert ends the sessions of the old FID. Harmony sets Pocket ID's
   `allowOwnAccountEdit` to `false`. A name chosen at Pocket ID's own sign-up page is
   only checked when SCIM delivers it: such a user gets no Harmony account, and the
