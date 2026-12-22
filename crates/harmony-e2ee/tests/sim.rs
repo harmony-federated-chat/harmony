@@ -1127,13 +1127,11 @@ fn a_commit_on_top_of_an_unanswered_join_confirms_it() {
             w.engine(&d).process_commit(&next, &resolver).unwrap();
         }
         let _ = members;
-        assert!(
-            w.engine(&d)
-                .unconfirmed_external_joins(HOST)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            w.engine(&d).unconfirmed_external_joins(HOST).unwrap().len(),
+            0
         );
-        assert!(w.engine(&d).rejoins(HOST).unwrap().is_empty());
+        assert_eq!(w.engine(&d).rejoins(HOST).unwrap().len(), 0);
         assert!(w.engine(&d).history_key(GENERAL, &gid, joined_at).is_some());
     }
 }
