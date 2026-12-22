@@ -229,9 +229,7 @@ fn is_private(ip: IpAddr) -> bool {
     match ip {
         // 100.64.0.0/10 is shared space: VPNs such as Tailscale, and provider NAT.
         IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || matches!(v4.octets(), [100, 64..=127, ..])
+            v4.is_loopback() || v4.is_private() || matches!(v4.octets(), [100, 64..=127, ..])
         }
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
@@ -346,11 +344,11 @@ pub(super) fn limit_starts(
         .start_limits
         .check(&key, max, START_WINDOW)
         .and_then(|()| match &client.site {
-            Some(site) => state.start_limits.check(
-                &format!("{what}:{site}"),
-                SITE_FACTOR * max,
-                START_WINDOW,
-            ),
+            Some(site) => {
+                state
+                    .start_limits
+                    .check(&format!("{what}:{site}"), SITE_FACTOR * max, START_WINDOW)
+            }
             None => Ok(()),
         })
         .map_err(|_| {
@@ -469,7 +467,12 @@ mod tests {
             extensions.insert(ConnectInfo(peer));
             client(1, &headers, &extensions).key
         };
-        for peer in ["100.64.0.1", "100.127.255.254", "::ffff:100.100.1.1", "fe80::1"] {
+        for peer in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "::ffff:100.100.1.1",
+            "fe80::1",
+        ] {
             assert_eq!(from(peer), "203.0.113.7", "{peer}");
         }
         for peer in ["100.63.255.255", "100.128.0.1"] {

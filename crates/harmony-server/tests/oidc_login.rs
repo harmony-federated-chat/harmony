@@ -509,7 +509,9 @@ async fn a_flood_from_one_ipv6_network_does_not_stop_a_sign_in_under_way() {
         });
     }
     let started: u32 = flood.join_all().await.into_iter().sum();
-    harmony_server::repo::sweep_expired(&env.pool).await.unwrap();
+    harmony_server::repo::sweep_expired(&env.pool)
+        .await
+        .unwrap();
 
     for _ in 0..2 {
         let next = location.headers()[header::LOCATION]
