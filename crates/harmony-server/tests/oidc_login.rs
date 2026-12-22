@@ -473,6 +473,62 @@ async fn a_sign_up_with_a_reserved_name_is_told_why_it_cannot_sign_in() {
     );
 }
 
+#[tokio::test]
+async fn a_flood_from_one_ipv6_network_does_not_stop_a_sign_in_under_way() {
+    let Some(env) = env().await else { return };
+    let flooding = format!("flood{}", uuid::Uuid::new_v4().simple());
+    env.set_user("alice");
+    let url = format!(
+        "{}/.p2/core/v1/auth/authorize?response_type=code&state=xyz\
+         &redirect_uri=http://127.0.0.1:59999/callback&code_challenge={}\
+         &code_challenge_method=S256",
+        env.url,
+        pkce::challenge_s256(&pkce::verifier_from_random(&[3; 32]))
+    );
+    harmony_server::tls::install_crypto_provider();
+    let no_follow = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut location = no_follow.get(&url).send().await.unwrap();
+    assert_eq!(location.status(), 303);
+
+    // 200 networks of size /64 in one /48, each using up its own limit.
+    let mut flood = tokio::task::JoinSet::new();
+    for net in 0..200 {
+        let (http, url, flooding) = (no_follow.clone(), url.clone(), flooding.clone());
+        flood.spawn(async move {
+            let url = url.replace("state=xyz", &format!("state={flooding}"));
+            let address = format!("2001:db8:77:{net:x}::1");
+            let mut started = 0;
+            for _ in 0..60 {
+                let request = http.get(&url).header("x-forwarded-for", &address);
+                started += u32::from(request.send().await.unwrap().status() == 303);
+            }
+            started
+        });
+    }
+    let started: u32 = flood.join_all().await.into_iter().sum();
+    harmony_server::repo::sweep_expired(&env.pool).await.unwrap();
+
+    for _ in 0..2 {
+        let next = location.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        location = no_follow.get(&next).send().await.unwrap();
+    }
+    sqlx::query("DELETE FROM login_attempts WHERE client_state = $1")
+        .bind(&flooding)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(location.status(), 303, "the sign-in completes");
+    let back = url::Url::parse(location.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert!(back.query_pairs().any(|(k, _)| k == "code"), "{back}");
+    assert!(started <= 600, "{started} of the flood were let in");
+}
+
 /// Starts a login by hand and returns the HS code and the client's secrets.
 async fn manual_code(env: &Env) -> (String, String, String) {
     let verifier = pkce::verifier_from_random(&[9; 32]);

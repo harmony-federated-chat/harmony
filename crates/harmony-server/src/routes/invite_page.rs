@@ -218,6 +218,8 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
 struct Client {
     /// An IPv4 address, or the /64 of an IPv6 one: a whole network is one customer's.
     key: String,
+    /// The /48 of an IPv6 address: one site's, which may hold many such networks.
+    site: Option<String>,
     /// Loopback or private: it may stand for everyone behind a proxy or a gateway.
     private: bool,
 }
@@ -263,6 +265,7 @@ fn client(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> Client {
             None => {
                 return Client {
                     key: entry.to_owned(),
+                    site: None,
                     private: false,
                 };
             }
@@ -277,8 +280,16 @@ fn client(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> Client {
         Some(ip) => ip.to_string(),
         None => "unknown".to_owned(),
     };
+    let site = match ip {
+        Some(IpAddr::V6(v6)) => {
+            let [a, b, c, ..] = v6.segments();
+            Some(format!("{}/48", Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0)))
+        }
+        _ => None,
+    };
     Client {
         key,
+        site,
         private: ip.is_some_and(is_private),
     }
 }
@@ -293,6 +304,8 @@ pub(super) fn client_ip(state: &AppState, headers: &HeaderMap, extensions: &Exte
 const MAX_STARTS: usize = 60;
 /// The same for a private address, which may stand for every user of the server.
 const MAX_PRIVATE_STARTS: usize = 20 * MAX_STARTS;
+/// The networks of one site together may start this many times what one of them may.
+const SITE_FACTOR: usize = 10;
 const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Counts a start of `what` against the caller's address.
@@ -322,9 +335,18 @@ pub(super) fn limit_starts(
     } else {
         MAX_STARTS
     };
+    // The network first: what it is refused must not count against its neighbours in the site.
     state
         .start_limits
         .check(&key, max, START_WINDOW)
+        .and_then(|()| match &client.site {
+            Some(site) => state.start_limits.check(
+                &format!("{what}:{site}"),
+                SITE_FACTOR * max,
+                START_WINDOW,
+            ),
+            None => Ok(()),
+        })
         .map_err(|_| {
             ApiError::new(ErrorCode::RateLimited)
                 .detail(format!("too many {what}; wait a few minutes"))

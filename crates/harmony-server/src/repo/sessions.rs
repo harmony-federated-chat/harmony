@@ -172,15 +172,6 @@ impl SessionRepo {
         attempt: &LoginAttempt,
         ttl_secs: i64,
     ) -> Result<(), sqlx::Error> {
-        // Anyone may start one: when too many are open, the oldest make room, so that a flood
-        // does not stop people from signing in.
-        sqlx::query(
-            "DELETE FROM login_attempts WHERE state_hash IN (SELECT state_hash \
-             FROM login_attempts ORDER BY expires_at DESC OFFSET $1)",
-        )
-        .bind(MAX_OPEN_STARTS - 1)
-        .execute(&self.pool)
-        .await?;
         sqlx::query(
             "INSERT INTO login_attempts (state_hash, nonce, idp_code_verifier, redirect_uri, \
              client_state, code_challenge, client_hint, expires_at) \

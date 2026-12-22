@@ -266,7 +266,9 @@ async fn the_addresses_of_one_ipv6_network_share_the_limit() {
     );
 }
 
-/// The most sign-ins, and the most key trials, that may be open on the server at once.
+/// The most sign-ins that may be open on the server at once.
+const MAX_OPEN_SIGN_INS: i64 = 500_000;
+/// The same for key trials.
 const MAX_OPEN: i64 = 10_000;
 
 async fn count(pool: &PgPool, sql: &str, tag: &str) -> i64 {
@@ -275,6 +277,22 @@ async fn count(pool: &PgPool, sql: &str, tag: &str) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn the_networks_of_one_ipv6_site_share_a_wider_limit() {
+    let app = common::with_config(&[]);
+    for net in 0..10 {
+        use_up(&app, &format!("2001:db8:5:{net}::1")).await;
+    }
+    assert_eq!(
+        ask(&app, "2001:db8:5:ff::1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_ne!(
+        ask(&app, "2001:db8:6::1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 #[tokio::test]
@@ -291,7 +309,7 @@ async fn a_flood_of_sign_ins_pushes_the_oldest_ones_out() {
          FROM generate_series(1, $2) n",
     )
     .bind(&tag)
-    .bind(MAX_OPEN)
+    .bind(MAX_OPEN_SIGN_INS)
     .execute(&pool)
     .await
     .unwrap();
@@ -307,13 +325,16 @@ async fn a_flood_of_sign_ins_pushes_the_oldest_ones_out() {
     repo.create_login_attempt(format!("hash-{tag}").as_bytes(), &attempt, 600)
         .await
         .unwrap();
+    harmony_server::repo::sweep_expired(&pool).await.unwrap();
     let flood = count(
         &pool,
         "SELECT count(*) FROM login_attempts WHERE nonce = $1",
         &tag,
     )
     .await;
-    assert!(flood < MAX_OPEN, "{flood} of the flood are left");
+    // Other tests share the table, so not exactly all but one.
+    let kept = MAX_OPEN_SIGN_INS - 1000..MAX_OPEN_SIGN_INS;
+    assert!(kept.contains(&flood), "{flood} of the flood are left");
     assert!(exists(&pool, "login_attempts", "nonce", &attempt.nonce).await);
     sqlx::query("DELETE FROM login_attempts WHERE nonce = $1 OR nonce = $2")
         .bind(&tag)

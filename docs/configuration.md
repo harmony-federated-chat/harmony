@@ -94,7 +94,9 @@ request, and never the query string, headers or bodies.
 
 Requests that anyone may send (starting a sign-in or a key trial, answering one,
 invalidation notices, device authorizations, invite signups, wrong bot keys) are
-limited per client address; an IPv6 client counts by its /64.
+limited per client address; an IPv6 client counts by its /64. For starting
+sign-ins and key trials, answering them and invalidation notices, the /64
+networks of one /48 also share a limit, 10 times that of one of them.
 
 The address is that of the connection. When that is a loopback or private
 address, it is taken from `X-Forwarded-For` instead: the entry that the

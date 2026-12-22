@@ -903,11 +903,12 @@ harmony-chat §8.4 (requires the confirmed redirect). Not built yet: re-signing 
 - **Limits on starting.** `GET /auth/authorize` and `GET /session/auth` store a row for anyone,
   and `POST /session/auth` and `POST /idcert/invalidate` make this server ask another one for
   anyone, so each takes 60 requests per client address in 5 minutes, 1200 for a private address
-  (`docs/configuration.md`, "Client addresses"). Expired rows are swept every minute. At most
-  10,000 sign-ins and 10,000 unused challenges are open on the server: a new one pushes the oldest
-  out rather than being refused, so a flood stops a real sign-in only if it replaces all 10,000
-  while that person is still signing in. A forgotten challenge or state only makes that one
-  attempt fail.
+  (`docs/configuration.md`, "Client addresses"); the /64 networks of one IPv6 /48 together take 10
+  times that. Expired rows are swept every minute. At most 500,000 sign-ins and 10,000 unused
+  challenges are open on the server: rather than new ones being refused, the oldest are forgotten
+  (sign-ins by the sweep, challenges at once), so a flood stops a real sign-in only if it replaces
+  all 500,000 while that person is still signing in. A forgotten challenge or state only makes
+  that one attempt fail.
 - **Places for fetches.** At most 4 fetches run at once to one domain (all its ports together) and
   64 to all servers. 16 of those are kept for servers this server has held a session or saved a
   certificate of, so that made-up names cannot take them all. A fetch that gets no place in 10
