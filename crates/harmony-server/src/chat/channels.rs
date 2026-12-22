@@ -53,8 +53,6 @@ struct CreateBody {
     slowmode_seconds: Option<i64>,
 }
 
-/// Checks that `parent` is a category of the community, and locks it until the transaction
-/// ends, so that it cannot be deleted while a channel is put into it.
 /// Whether two overwrite lists let the same people do the same things.
 fn same_overwrites(a: &[Overwrite], b: &[Overwrite]) -> bool {
     let set = |list: &[Overwrite]| {
@@ -95,6 +93,8 @@ fn not_a_category() -> ChatError {
     ChatError::validation("parent_id", "must be a category of this community")
 }
 
+/// Checks that `parent` is a category of the community, and locks it until the transaction
+/// ends, so that it cannot be deleted while a channel is put into it.
 async fn check_parent(
     tx: &mut sqlx::PgConnection,
     community_id: &str,
