@@ -53,7 +53,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the image does not exist.
     pub async fn download_image(&self, id: &str) -> ChatResult<Vec<u8>> {
-        self.api().get_bytes(&format!("/images/{id}")).await
+        self.api().get_bytes(&api_path!("/images/{}", id)).await
     }
 
     /// The bytes of a public image kept by the server that serves `scope` (a community, channel
@@ -65,7 +65,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn download_image_for(&self, scope: &str, id: &str) -> ChatResult<Vec<u8>> {
         self.on_id(scope)
             .api
-            .get_bytes(&format!("/images/{id}"))
+            .get_bytes(&api_path!("/images/{}", id))
             .await
     }
 
@@ -99,7 +99,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}"),
+                &api_path!("/communities/{}", community_id),
                 &[],
                 Some(&json!({ "icon": image })),
             )
@@ -140,7 +140,11 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on_id(channel_id);
         let raw = host
             .api
-            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .get(&api_path!(
+                "/channels/{}/messages/{}",
+                channel_id,
+                message_id
+            ))
             .await?;
         let envelope = serde_json::from_value(raw.clone())
             .map_err(|e| ChatError::protocol(format!("envelope: {e}")))?;
@@ -186,7 +190,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/reports"),
+                &api_path!("/communities/{}/reports", community_id),
                 &query,
                 None,
             )
@@ -211,7 +215,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.api()
             .typed(
                 Method::PATCH,
-                &format!("/reports/{report_id}"),
+                &api_path!("/reports/{}", report_id),
                 &[],
                 Some(&body),
             )
@@ -324,7 +328,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.api()
             .call(
                 Method::PUT,
-                &format!("/vault/wrappers/{}", wrapper.id),
+                &api_path!("/vault/wrappers/{}", wrapper.id),
                 &[],
                 Some(
                     &serde_json::to_value(&wrapper)
@@ -358,7 +362,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.api()
             .call(
                 Method::PUT,
-                &format!("/vault/wrappers/{}", wrapper.id),
+                &api_path!("/vault/wrappers/{}", wrapper.id),
                 &[],
                 Some(
                     &serde_json::to_value(&wrapper)
@@ -492,7 +496,12 @@ impl<S: ClientStorage> ChatClient<S> {
     /// On any API error.
     pub async fn vault_remove_wrapper(&self, id: &str) -> ChatResult<()> {
         self.api()
-            .call(Method::DELETE, &format!("/vault/wrappers/{id}"), &[], None)
+            .call(
+                Method::DELETE,
+                &api_path!("/vault/wrappers/{}", id),
+                &[],
+                None,
+            )
             .await?;
         Ok(())
     }

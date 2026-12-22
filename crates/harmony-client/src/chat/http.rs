@@ -89,6 +89,9 @@ impl Api {
         query: &[(&str, String)],
         body: Body<'_>,
     ) -> ChatResult<reqwest::Response> {
+        if !crate::path::unchanged(&self.base, path) {
+            return Err(ChatError::protocol(format!("not a request path: {path}")));
+        }
         let token = self.tokens.token().await?;
         let mut request = self
             .http

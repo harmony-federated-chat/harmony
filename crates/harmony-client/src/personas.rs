@@ -98,7 +98,11 @@ pub async fn fetch(
 ) -> Result<Persona, LoginError> {
     let base = crate::login::base(server_url)?;
     let response = http
-        .get(format!("{base}{CORE}/personas/{actor}/{pid}"))
+        .get(format!(
+            "{base}{CORE}/personas/{}/{}",
+            crate::path::seg(&actor),
+            crate::path::seg(&pid)
+        ))
         .header("x-persona-secret", secret.expose())
         .send()
         .await?;
@@ -290,7 +294,7 @@ mod native {
         /// 404 for an unknown persona.
         pub async fn update(&self, pid: &str, fields: &Value) -> Result<Persona, LoginError> {
             let (status, bytes) = self
-                .call(Method::PATCH, &format!("/{pid}"), Some(fields))
+                .call(Method::PATCH, &api_path!("/{}", pid), Some(fields))
                 .await?;
             ensure(status, &bytes)?;
             parse(&bytes)
@@ -302,7 +306,9 @@ mod native {
         ///
         /// 404 for an unknown persona.
         pub async fn delete(&self, pid: &str) -> Result<(), LoginError> {
-            let (status, bytes) = self.call(Method::DELETE, &format!("/{pid}"), None).await?;
+            let (status, bytes) = self
+                .call(Method::DELETE, &api_path!("/{}", pid), None)
+                .await?;
             ensure(status, &bytes)
         }
 
@@ -314,7 +320,7 @@ mod native {
         /// 404 for an unknown persona.
         pub async fn rotate_secret(&self, pid: &str) -> Result<String, LoginError> {
             let (status, bytes) = self
-                .call(Method::POST, &format!("/{pid}/secret"), None)
+                .call(Method::POST, &api_path!("/{}/secret", pid), None)
                 .await?;
             ensure(status, &bytes)?;
             parse::<Persona>(&bytes)?

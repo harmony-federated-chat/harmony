@@ -747,7 +747,7 @@ impl<S: ClientStorage> Inner<S> {
             "self_mute": options.self_mute, "self_deaf": options.self_deaf, "ring": options.ring,
         });
         let api = self.voice_api();
-        let path = format!("/channels/{channel_id}/voice");
+        let path = api_path!("/channels/{}/voice", channel_id);
         let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
         // Superseded during the request: nothing is made or cached for it, only the host's
         // connection is given back.
@@ -959,7 +959,7 @@ impl<S: ClientStorage> Inner<S> {
             .voice_api()
             .call(
                 Method::DELETE,
-                &format!("/channels/{channel_id}/voice"),
+                &api_path!("/channels/{}/voice", channel_id),
                 &[],
                 None,
             )
@@ -1110,7 +1110,7 @@ impl<S: ClientStorage> Inner<S> {
             .voice_api()
             .typed(
                 Method::PATCH,
-                &format!("/channels/{channel_id}/voice/me"),
+                &api_path!("/channels/{}/voice/me", channel_id),
                 &[],
                 Some(&body),
             )
@@ -1140,7 +1140,7 @@ impl<S: ClientStorage> Inner<S> {
             .voice_api()
             .call(
                 Method::PATCH,
-                &format!("/channels/{channel_id}/voice/{fid}"),
+                &api_path!("/channels/{}/voice/{}", channel_id, fid),
                 &[],
                 Some(&body),
             )
@@ -1161,7 +1161,7 @@ impl<S: ClientStorage> Inner<S> {
             .voice_api()
             .call(
                 Method::PATCH,
-                &format!("/communities/{community_id}/members/{fid}/voice"),
+                &api_path!("/communities/{}/members/{}/voice", community_id, fid),
                 &[],
                 Some(&body),
             )
@@ -1178,7 +1178,7 @@ impl<S: ClientStorage> Inner<S> {
             .voice_api()
             .call(
                 Method::GET,
-                &format!("/channels/{channel_id}/voice"),
+                &api_path!("/channels/{}/voice", channel_id),
                 &[],
                 None,
             )
@@ -1192,7 +1192,7 @@ impl<S: ClientStorage> Inner<S> {
         self.voice_api()
             .call(
                 Method::GET,
-                &format!("/channels/{channel_id}/call"),
+                &api_path!("/channels/{}/call", channel_id),
                 &[],
                 None,
             )
@@ -1208,7 +1208,7 @@ impl<S: ClientStorage> Inner<S> {
         self.voice_api()
             .call(
                 Method::POST,
-                &format!("/channels/{channel_id}/call/ring"),
+                &api_path!("/channels/{}/call/ring", channel_id),
                 &[],
                 Some(&body),
             )
@@ -1219,7 +1219,7 @@ impl<S: ClientStorage> Inner<S> {
         self.voice_api()
             .call(
                 Method::POST,
-                &format!("/channels/{channel_id}/call/decline"),
+                &api_path!("/channels/{}/call/decline", channel_id),
                 &[],
                 None,
             )
@@ -1243,7 +1243,7 @@ impl<S: ClientStorage> Inner<S> {
         self.voice_api()
             .typed(
                 Method::GET,
-                &format!("/channels/{channel_id}/calls"),
+                &api_path!("/channels/{}/calls", channel_id),
                 &query,
                 None,
             )

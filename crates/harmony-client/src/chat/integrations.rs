@@ -199,7 +199,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/webhooks"),
+                &api_path!("/communities/{}/webhooks", community_id),
                 &[],
                 None,
             )
@@ -225,7 +225,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/communities/{community_id}/webhooks"),
+                &api_path!("/communities/{}/webhooks", community_id),
                 &[],
                 Some(&json!({ "channel_id": channel_id, "name": name, "avatar_url": avatar_url })),
             )
@@ -255,7 +255,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}/webhooks/{webhook_id}"),
+                &api_path!("/communities/{}/webhooks/{}", community_id, webhook_id),
                 &[],
                 Some(&Value::Object(body)),
             )
@@ -272,7 +272,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/webhooks/{webhook_id}"),
+                &api_path!("/communities/{}/webhooks/{}", community_id, webhook_id),
                 &[],
                 None,
             )
@@ -295,7 +295,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/commands"),
+                &api_path!("/communities/{}/commands", community_id),
                 &[],
                 Some(&json!({ "commands": commands })),
             )
@@ -314,7 +314,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/commands"),
+                &api_path!("/communities/{}/commands", community_id),
                 &[],
                 None,
             )

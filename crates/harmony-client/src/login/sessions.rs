@@ -56,7 +56,7 @@ impl SessionsClient {
     ///
     /// Fails if the session is not the actor's or the server is unreachable.
     pub async fn revoke(&self, id: &str) -> Result<(), LoginError> {
-        let url = format!("{}{SESSIONS_PATH}/{}", self.base, id);
+        let url = format!("{}{SESSIONS_PATH}/{}", self.base, crate::path::seg(&id));
         check(self.auth(self.http.delete(url)).send().await?).await?;
         Ok(())
     }

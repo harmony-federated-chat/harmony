@@ -186,7 +186,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/audit-log"),
+                &api_path!("/communities/{}/audit-log", community_id),
                 &q,
                 None,
             )
@@ -233,7 +233,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::PUT,
-                &format!("/communities/{community_id}/members/{fid}/timeout"),
+                &api_path!("/communities/{}/members/{}/timeout", community_id, fid),
                 &[],
                 Some(&body),
             )
@@ -251,7 +251,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/members/{fid}/timeout"),
+                &api_path!("/communities/{}/members/{}/timeout", community_id, fid),
                 &[],
                 None,
             )
@@ -270,7 +270,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/timeouts"),
+                &api_path!("/communities/{}/timeouts", community_id),
                 &[],
                 None,
             )
@@ -290,7 +290,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let v = self
             .on_id(community_id)
             .api
-            .get(&format!("/communities/{community_id}/automod"))
+            .get(&api_path!("/communities/{}/automod", community_id))
             .await?;
         serde_json::from_value(v["host_rules"].clone())
             .map_err(|e| ChatError::protocol(format!("host_rules: {e}")))
@@ -316,7 +316,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::PUT,
-                &format!("/communities/{community_id}/automod"),
+                &api_path!("/communities/{}/automod", community_id),
                 &[],
                 Some(&body),
             )
@@ -338,7 +338,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on_id(channel_id);
         let v = host
             .api
-            .get(&format!("/channels/{channel_id}/automod-rules"))
+            .get(&api_path!("/channels/{}/automod-rules", channel_id))
             .await?;
         let Some(raw) = v.get("envelope").filter(|e| !e.is_null()) else {
             return Ok(None);
@@ -367,7 +367,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ) -> ChatResult<()> {
         rules.validate().map_err(ChatError::protocol)?;
         for channel_id in channel_ids {
-            let path = format!("/channels/{channel_id}/automod-rules");
+            let path = api_path!("/channels/{}/automod-rules", channel_id);
             if rules.rules.is_empty() {
                 self.on_id(channel_id)
                     .api

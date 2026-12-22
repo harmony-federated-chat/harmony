@@ -71,6 +71,10 @@ impl<S: ClientStorage> Registry<S> {
     /// Puts community `id` of `host` into the space list (`add`) or takes it out. A write that
     /// fails is tried again for as long as the client lives; it never fails the caller.
     pub(crate) async fn list_community(self: &Arc<Self>, host: &str, id: &str, add: bool) {
+        if !crate::path::plain_id(id) {
+            tracing::warn!(%host, "a server names a community by something that is not an ID");
+            return;
+        }
         lock(&self.space.unwritten).insert(
             format!("{host}/{id}"),
             (host.to_owned(), id.to_owned(), add),
@@ -132,21 +136,24 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     async fn put(self: &Arc<Self>, space: &Space) -> ChatResult<()> {
-        let key = space.key.replace('/', "%2F");
         let body = serde_json::to_value(space).unwrap_or(Value::Null);
         self.home_inner()?
             .api
-            .call(Method::PUT, &format!("/me/spaces/{key}"), &[], Some(&body))
+            .call(
+                Method::PUT,
+                &api_path!("/me/spaces/{}", space.key),
+                &[],
+                Some(&body),
+            )
             .await
             .map(|_| ())
     }
 
     async fn remove_space(self: &Arc<Self>, key: &str) -> ChatResult<()> {
-        let key = key.replace('/', "%2F");
         let removed = self
             .home_inner()?
             .api
-            .call(Method::DELETE, &format!("/me/spaces/{key}"), &[], None)
+            .call(Method::DELETE, &api_path!("/me/spaces/{}", key), &[], None)
             .await;
         match removed {
             Err(ChatError::Api { status: 404, .. }) => Ok(()),
@@ -241,7 +248,7 @@ impl<S: ClientStorage> Registry<S> {
         for id in named_on(spaces, domain).filter(|id| found.iter().all(|c| c.id != *id)) {
             let asked = host
                 .api
-                .call(Method::GET, &format!("/communities/{id}"), &[], None)
+                .call(Method::GET, &api_path!("/communities/{}", id), &[], None)
                 .await;
             if let Err(ChatError::Api {
                 status: 403 | 404, ..

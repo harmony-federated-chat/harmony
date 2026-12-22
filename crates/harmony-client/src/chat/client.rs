@@ -348,7 +348,7 @@ impl<S: ClientStorage> ChatClient<S> {
             engine.set_keeper(keeper)?;
             engine.storage().persist()?;
         }
-        let path = format!("/me/devices/{}", self.inner.me.session_id);
+        let path = api_path!("/me/devices/{}", self.inner.me.session_id);
         self.inner
             .api
             .call(
@@ -605,6 +605,10 @@ impl<S: ClientStorage> ChatClient<S> {
             .typed(Method::GET, "/communities", &[], None)
             .await?;
         let mut all = page.items;
+        // So that no other server can claim them.
+        for c in &all {
+            self.inner.route(&c.id);
+        }
         let spaces = self.list_spaces().await.unwrap_or_default();
         let mut domains: std::collections::BTreeSet<String> = spaces
             .iter()
@@ -644,7 +648,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on(id);
         let view: CommunityView = host
             .api
-            .typed(Method::GET, &format!("/communities/{id}"), &[], None)
+            .typed(Method::GET, &api_path!("/communities/{}", id), &[], None)
             .await?;
         host.remember_view(&view);
         Ok(view)
@@ -672,7 +676,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{id}"),
+                &api_path!("/communities/{}", id),
                 &[],
                 Some(&body),
             )
@@ -687,7 +691,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn delete_community(&self, id: &str) -> ChatResult<()> {
         let host = self.on(id);
         host.api
-            .call(Method::DELETE, &format!("/communities/{id}"), &[], None)
+            .call(Method::DELETE, &api_path!("/communities/{}", id), &[], None)
             .await?;
         self.registry.list_community(&host.host, id, false).await;
         Ok(())
@@ -703,7 +707,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::POST,
-                &format!("/communities/{id}/owner"),
+                &api_path!("/communities/{}/owner", id),
                 &[],
                 Some(&json!({ "fid": fid })),
             )
@@ -734,7 +738,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/members"),
+                &api_path!("/communities/{}/members", community_id),
                 &query,
                 None,
             )
@@ -751,7 +755,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/members/{fid}"),
+                &api_path!("/communities/{}/members/{}", community_id, fid),
                 &[],
                 None,
             )
@@ -781,7 +785,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}/members/{fid}"),
+                &api_path!("/communities/{}/members/{}", community_id, fid),
                 &[],
                 Some(&body),
             )
@@ -805,7 +809,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/members/@me/persona"),
+                &api_path!("/communities/{}/members/@me/persona", community_id),
                 &[],
                 Some(&body),
             )
@@ -822,7 +826,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::DELETE,
-                &format!("/communities/{community_id}/members/@me/persona"),
+                &api_path!("/communities/{}/members/@me/persona", community_id),
                 &[],
                 None,
             )
@@ -839,7 +843,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/members/{fid}"),
+                &api_path!("/communities/{}/members/{}", community_id, fid),
                 &[],
                 None,
             )
@@ -857,7 +861,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/members/@me"),
+                &api_path!("/communities/{}/members/@me", community_id),
                 &[],
                 None,
             )
@@ -879,7 +883,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/bans"),
+                &api_path!("/communities/{}/bans", community_id),
                 &[],
                 None,
             )
@@ -902,7 +906,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/bans/{fid}"),
+                &api_path!("/communities/{}/bans/{}", community_id, fid),
                 &[],
                 Some(&json!({ "reason": reason })),
             )
@@ -919,7 +923,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/bans/{fid}"),
+                &api_path!("/communities/{}/bans/{}", community_id, fid),
                 &[],
                 None,
             )
@@ -944,7 +948,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/communities/{community_id}/channels"),
+                &api_path!("/communities/{}/channels", community_id),
                 &[],
                 Some(&json_of(channel)?),
             )
@@ -965,7 +969,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/channels/{channel_id}"),
+                &api_path!("/channels/{}", channel_id),
                 &[],
                 Some(patch),
             )
@@ -996,7 +1000,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/channels/positions"),
+                &api_path!("/communities/{}/channels/positions", community_id),
                 &[],
                 Some(&Value::Array(body)),
             )
@@ -1017,7 +1021,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/channels/{channel_id}"),
+                &api_path!("/channels/{}", channel_id),
                 &[],
                 None,
             )
@@ -1036,7 +1040,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/roles"),
+                &api_path!("/communities/{}/roles", community_id),
                 &[],
                 None,
             )
@@ -1054,7 +1058,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::POST,
-                &format!("/communities/{community_id}/roles"),
+                &api_path!("/communities/{}/roles", community_id),
                 &[],
                 Some(&json_of(role)?),
             )
@@ -1071,7 +1075,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PATCH,
-                &format!("/roles/{role_id}"),
+                &api_path!("/roles/{}", role_id),
                 &[],
                 Some(patch),
             )
@@ -1098,7 +1102,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/roles/positions"),
+                &api_path!("/communities/{}/roles/positions", community_id),
                 &[],
                 Some(&Value::Array(body)),
             )
@@ -1114,7 +1118,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn delete_role(&self, role_id: &str) -> ChatResult<()> {
         let host = self.on(role_id);
         host.api
-            .call(Method::DELETE, &format!("/roles/{role_id}"), &[], None)
+            .call(Method::DELETE, &api_path!("/roles/{}", role_id), &[], None)
             .await?;
         Ok(())
     }
@@ -1135,7 +1139,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::POST,
-                &format!("/communities/{community_id}/invites"),
+                &api_path!("/communities/{}/invites", community_id),
                 &[],
                 Some(&json_of(invite)?),
             )
@@ -1153,7 +1157,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/invites"),
+                &api_path!("/communities/{}/invites", community_id),
                 &[],
                 None,
             )
@@ -1169,7 +1173,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn preview_invite(&self, code: &str) -> ChatResult<InvitePreview> {
         self.inner
             .api
-            .typed(Method::GET, &format!("/invites/{code}"), &[], None)
+            .typed(Method::GET, &api_path!("/invites/{}", code), &[], None)
             .await
     }
 
@@ -1185,7 +1189,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/invites/{code}/accept"),
+                &api_path!("/invites/{}/accept", code),
                 &[],
                 Some(&json!({})),
             )
@@ -1202,7 +1206,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the host cannot be reached, `INVITE_INVALID` or `NOT_FOUND`.
     pub async fn preview_invite_on(&self, domain: &str, code: &str) -> ChatResult<InvitePreview> {
         self.registry
-            .anonymous_get(domain, &format!("/invites/{code}"))
+            .anonymous_get(domain, &api_path!("/invites/{}", code))
             .await
     }
 
@@ -1219,7 +1223,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/invites/{code}/accept"),
+                &api_path!("/invites/{}/accept", code),
                 &[],
                 Some(&json!({})),
             )
@@ -1228,7 +1232,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{}", joined.community.id),
+                &api_path!("/communities/{}", joined.community.id),
                 &[],
                 None,
             )
@@ -1285,7 +1289,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/invites/{code}/accept"),
+                &api_path!("/invites/{}/accept", code),
                 &[],
                 Some(&json!({})),
             )
@@ -1305,7 +1309,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn revoke_invite(&self, code: &str) -> ChatResult<()> {
         self.inner
             .api
-            .call(Method::DELETE, &format!("/invites/{code}"), &[], None)
+            .call(Method::DELETE, &api_path!("/invites/{}", code), &[], None)
             .await?;
         Ok(())
     }
@@ -1378,7 +1382,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/dms/{channel_id}/recipients/{fid}"),
+                &api_path!("/dms/{}/recipients/{}", channel_id, fid),
                 &[],
                 None,
             )
@@ -1402,7 +1406,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/dms/{channel_id}/recipients/{fid}"),
+                &api_path!("/dms/{}/recipients/{}", channel_id, fid),
                 &[],
                 None,
             )
@@ -1437,7 +1441,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn block(&self, fid: &str) -> ChatResult<()> {
         self.inner
             .api
-            .call(Method::PUT, &format!("/me/blocks/{fid}"), &[], None)
+            .call(Method::PUT, &api_path!("/me/blocks/{}", fid), &[], None)
             .await?;
         Ok(())
     }
@@ -1450,7 +1454,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn unblock(&self, fid: &str) -> ChatResult<()> {
         self.inner
             .api
-            .call(Method::DELETE, &format!("/me/blocks/{fid}"), &[], None)
+            .call(Method::DELETE, &api_path!("/me/blocks/{}", fid), &[], None)
             .await?;
         Ok(())
     }
@@ -1488,7 +1492,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::GET,
-                &format!("/channels/{channel_id}/messages"),
+                &api_path!("/channels/{}/messages", channel_id),
                 &q,
                 None,
             )
@@ -1514,7 +1518,11 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on(channel_id);
         let raw = host
             .api
-            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .get(&api_path!(
+                "/channels/{}/messages/{}",
+                channel_id,
+                message_id
+            ))
             .await?;
         host.readable_message(&raw).await
     }
@@ -1622,16 +1630,16 @@ impl<S: ClientStorage> ChatClient<S> {
     ) -> ChatResult<(Message, Value)> {
         let host = self.on(channel_id);
         let (path, extra) = match target {
-            SendTarget::Channel => (format!("/channels/{channel_id}/messages"), None),
+            SendTarget::Channel => (api_path!("/channels/{}/messages", channel_id), None),
             SendTarget::Thread(t) => (
-                format!("/channels/{channel_id}/messages?thread_id={t}"),
+                api_path!("/channels/{}/messages?thread_id={}", channel_id, t),
                 None,
             ),
             SendTarget::Post {
                 name,
                 auto_archive_minutes,
             } => (
-                format!("/channels/{channel_id}/threads"),
+                api_path!("/channels/{}/threads", channel_id),
                 Some(json!({ "name": name, "auto_archive_minutes": auto_archive_minutes })),
             ),
         };
@@ -1698,7 +1706,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.post_signed(
             channel_id,
             Method::POST,
-            &format!("/channels/{channel_id}/messages/{message_id}/edits"),
+            &api_path!("/channels/{}/messages/{}/edits", channel_id, message_id),
             |engine, gid, cref| {
                 engine.encrypt(EnvelopeDraft {
                     channel_id: channel_id.to_owned(),
@@ -1727,7 +1735,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!("/channels/{channel_id}/messages/{message_id}"),
+                &api_path!("/channels/{}/messages/{}", channel_id, message_id),
                 &[],
                 None,
             )
@@ -1749,14 +1757,18 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on(channel_id);
         let raw = host
             .api
-            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .get(&api_path!(
+                "/channels/{}/messages/{}",
+                channel_id,
+                message_id
+            ))
             .await?;
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
         self.post_signed(
             channel_id,
             Method::PUT,
-            &format!("/channels/{channel_id}/messages/{message_id}/reactions"),
+            &api_path!("/channels/{}/messages/{}/reactions", channel_id, message_id),
             |engine, gid, _| engine.react(gid, &target, emoji),
         )
         .await?;
@@ -1776,7 +1788,12 @@ impl<S: ClientStorage> ChatClient<S> {
         tag: &str,
     ) -> ChatResult<Vec<String>> {
         let host = self.on(channel_id);
-        let path = format!("/channels/{channel_id}/messages/{message_id}/reactions/{tag}");
+        let path = api_path!(
+            "/channels/{}/messages/{}/reactions/{}",
+            channel_id,
+            message_id,
+            tag
+        );
         let mut out: Vec<String> = Vec::new();
         let mut after: Option<String> = None;
         while out.len() < 1000 {
@@ -1815,7 +1832,11 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on(channel_id);
         let raw = host
             .api
-            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .get(&api_path!(
+                "/channels/{}/messages/{}",
+                channel_id,
+                message_id
+            ))
             .await?;
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
@@ -1827,8 +1848,10 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::DELETE,
-                &format!(
-                    "/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                &api_path!(
+                    "/channels/{}/messages/{}/reactions/{}/@me",
+                    channel_id,
+                    message_id,
                     B64::encode(&tag)
                 ),
                 &[],
@@ -1857,7 +1880,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let slot = host
             .api
             .post(
-                &format!("/channels/{channel_id}/attachments"),
+                &api_path!("/channels/{}/attachments", channel_id),
                 &json!({ "size": blob.len(), "sha256": file.sha256 }),
             )
             .await?;
@@ -1866,7 +1889,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .ok_or_else(|| ChatError::protocol("attachment id"))?
             .to_owned();
         host.api
-            .put_bytes(&format!("/attachments/{id}/content"), blob)
+            .put_bytes(&api_path!("/attachments/{}/content", id), blob)
             .await?;
         Ok(AttachmentRef {
             id,
@@ -1896,7 +1919,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let blob = self
             .on(channel_id)
             .api
-            .get_bytes(&format!("/attachments/{}/content", attachment.id))
+            .get_bytes(&api_path!("/attachments/{}/content", attachment.id))
             .await?;
         let mut dec = FileDecryptor::new(&attachment.file)?;
         let mut out = dec.update(&blob)?;
@@ -1916,7 +1939,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .call(
                 Method::POST,
-                &format!("/channels/{channel_id}/typing"),
+                &api_path!("/channels/{}/typing", channel_id),
                 &[],
                 None,
             )
@@ -1997,7 +2020,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .typed(
                 Method::PUT,
-                &format!("/channels/{channel_id}/read"),
+                &api_path!("/channels/{}/read", channel_id),
                 &[],
                 Some(&json!({ "message_id": message_id })),
             )
@@ -2028,7 +2051,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 .api
                 .typed(
                     Method::GET,
-                    &format!("/channels/{channel_id}/read-positions"),
+                    &api_path!("/channels/{}/read-positions", channel_id),
                     &query,
                     None,
                 )
@@ -2093,7 +2116,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/dms/{dm_id}/read-receipts"),
+                &api_path!("/dms/{}/read-receipts", dm_id),
                 &[],
                 Some(&json!({ "send": send })),
             )
@@ -2110,7 +2133,12 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn get_profile(&self, fid: &str) -> ChatResult<Profile> {
         self.provider_api(fid)
             .await?
-            .typed(Method::GET, &format!("/actors/{fid}/profile"), &[], None)
+            .typed(
+                Method::GET,
+                &api_path!("/actors/{}/profile", fid),
+                &[],
+                None,
+            )
             .await
     }
 
@@ -2161,10 +2189,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn delete_space(&self, key: &str) -> ChatResult<()> {
-        let key = key.replace('/', "%2F");
         self.inner
             .api
-            .call(Method::DELETE, &format!("/me/spaces/{key}"), &[], None)
+            .call(Method::DELETE, &api_path!("/me/spaces/{}", key), &[], None)
             .await
             .map(|_| ())
     }
@@ -2175,12 +2202,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn put_space(&self, space: &Space) -> ChatResult<Space> {
-        let key = space.key.replace('/', "%2F");
         self.inner
             .api
             .typed(
                 Method::PUT,
-                &format!("/me/spaces/{key}"),
+                &api_path!("/me/spaces/{}", space.key),
                 &[],
                 Some(&json_of(space)?),
             )
@@ -2197,7 +2223,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::POST,
-                &format!("/me/devices/{session_id}/retire"),
+                &api_path!("/me/devices/{}/retire", session_id),
                 &[],
                 None,
             )

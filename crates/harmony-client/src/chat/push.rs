@@ -227,8 +227,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 .call(Method::GET, "/me/push-subscriptions", &[], None)
                 .await
                 .and_then(|v| {
-                    serde_json::from_value::<Vec<PushSubscription>>(v["items"].clone())
-                        .map_err(|e| ChatError::protocol(format!("/me/push-subscriptions: {e}")))
+                    serde_json::from_value::<Vec<PushSubscription>>(v["items"].clone()).map_err(
+                        |e| ChatError::protocol(api_path!("/me/push-subscriptions: {}", e)),
+                    )
                 });
             match listed {
                 Ok(items) => all.extend(items),
@@ -254,7 +255,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 .api
                 .call(
                     Method::DELETE,
-                    &format!("/me/push-subscriptions/{id}"),
+                    &api_path!("/me/push-subscriptions/{}", id),
                     &[],
                     None,
                 )
@@ -306,7 +307,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/communities/{community_id}/notification-settings"),
+                &api_path!("/communities/{}/notification-settings", community_id),
                 &[],
                 Some(&serde_json::to_value(update).unwrap_or_default()),
             )
@@ -327,7 +328,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/channels/{channel_id}/notification-settings"),
+                &api_path!("/channels/{}/notification-settings", channel_id),
                 &[],
                 Some(&serde_json::to_value(update).unwrap_or_default()),
             )

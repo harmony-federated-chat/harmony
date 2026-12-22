@@ -330,7 +330,7 @@ mod native {
         /// 404 if there is none.
         pub async fn abort_resigning(&self, new: &Fid) -> Result<(), LoginError> {
             let (status, bytes) = self
-                .call(Method::DELETE, &format!("/resign/grants/{new}"), None)
+                .call(Method::DELETE, &api_path!("/resign/grants/{}", new), None)
                 .await?;
             ensure(status, &bytes)
         }
@@ -342,7 +342,11 @@ mod native {
         /// 403 without an active permission.
         pub async fn next_to_resign(&self, old: &Fid, limit: usize) -> Result<Page, LoginError> {
             let (status, bytes) = self
-                .call_raw_headers(Method::GET, &format!("/resign/{old}?limit={limit}"), None)
+                .call_raw_headers(
+                    Method::GET,
+                    &api_path!("/resign/{}?limit={}", old, limit),
+                    None,
+                )
                 .await?;
             let limit_header = status.1;
             ensure(status.0, &bytes)?;
@@ -399,7 +403,7 @@ mod native {
         ) -> Result<Option<Duration>, LoginError> {
             let response = self
                 .http
-                .post(self.core(&format!("/resign/{old}")))
+                .post(self.core(&api_path!("/resign/{}", old)))
                 .bearer_auth(self.token.expose())
                 .json(&json!({ "batches": batches }))
                 .send()
@@ -594,7 +598,7 @@ mod native {
         pub async fn download(&self, id: &str) -> Result<Vec<u8>, LoginError> {
             let response = self
                 .http
-                .get(self.rawr(&format!("/{id}")))
+                .get(self.rawr(&api_path!("/{}", id)))
                 .bearer_auth(self.token.expose())
                 .send()
                 .await?;
@@ -616,7 +620,7 @@ mod native {
         ) -> Result<(), LoginError> {
             let response = self
                 .http
-                .put(self.rawr(&format!("/{id}/access")))
+                .put(self.rawr(&api_path!("/{}/access", id)))
                 .bearer_auth(self.token.expose())
                 .json(access)
                 .send()

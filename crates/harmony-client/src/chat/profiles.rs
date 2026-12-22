@@ -95,7 +95,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/invites/{code}/accept"),
+                &api_path!("/invites/{}/accept", code),
                 &[],
                 Some(&json!({ "persona": cert })),
             )
@@ -104,7 +104,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{}", joined.community.id),
+                &api_path!("/communities/{}", joined.community.id),
                 &[],
                 None,
             )
@@ -169,7 +169,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn download_actor_image(&self, fid: &str, id: &str) -> ChatResult<Vec<u8>> {
         self.provider_api(fid)
             .await?
-            .get_bytes(&format!("/images/{id}"))
+            .get_bytes(&api_path!("/images/{}", id))
             .await
     }
 
@@ -219,7 +219,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}"),
+                &api_path!("/communities/{}", community_id),
                 &[],
                 Some(&json!({ "banner": image })),
             )
@@ -243,7 +243,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/dms/{channel_id}/recipients/@me/persona"),
+                &api_path!("/dms/{}/recipients/@me/persona", channel_id),
                 &[],
                 Some(&body),
             )
@@ -260,7 +260,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::DELETE,
-                &format!("/dms/{channel_id}/recipients/@me/persona"),
+                &api_path!("/dms/{}/recipients/@me/persona", channel_id),
                 &[],
                 None,
             )

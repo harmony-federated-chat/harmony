@@ -118,7 +118,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/emoji"),
+                &api_path!("/communities/{}/emoji", community_id),
                 &[],
                 None,
             )
@@ -144,7 +144,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .on_id(community_id)
             .api
             .post_bytes(
-                &format!("/communities/{community_id}/emoji"),
+                &api_path!("/communities/{}/emoji", community_id),
                 &[("name", name.to_owned())],
                 image.to_vec(),
                 content_type,
@@ -168,7 +168,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}/emoji/{emoji_id}"),
+                &api_path!("/communities/{}/emoji/{}", community_id, emoji_id),
                 &[],
                 Some(&json!({ "name": name })),
             )
@@ -185,7 +185,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/emoji/{emoji_id}"),
+                &api_path!("/communities/{}/emoji/{}", community_id, emoji_id),
                 &[],
                 None,
             )
@@ -206,7 +206,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/communities/{community_id}/stickers"),
+                &api_path!("/communities/{}/stickers", community_id),
                 &[],
                 None,
             )
@@ -235,7 +235,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .on_id(community_id)
             .api
             .post_bytes(
-                &format!("/communities/{community_id}/stickers"),
+                &api_path!("/communities/{}/stickers", community_id),
                 &query,
                 image.to_vec(),
                 content_type,
@@ -268,7 +268,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/communities/{community_id}/stickers/{sticker_id}"),
+                &api_path!("/communities/{}/stickers/{}", community_id, sticker_id),
                 &[],
                 Some(&Value::Object(body)),
             )
@@ -285,7 +285,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/communities/{community_id}/stickers/{sticker_id}"),
+                &api_path!("/communities/{}/stickers/{}", community_id, sticker_id),
                 &[],
                 None,
             )
@@ -304,7 +304,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let host = self.on_id(channel_id);
         let v = host
             .api
-            .get(&format!("/channels/{channel_id}/pins"))
+            .get(&api_path!("/channels/{}/pins", channel_id))
             .await?;
         let mut out = Vec::new();
         for item in v["items"].as_array().into_iter().flatten() {
@@ -328,7 +328,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/channels/{channel_id}/pins/{message_id}"),
+                &api_path!("/channels/{}/pins/{}", channel_id, message_id),
                 &[],
                 Some(&json!({})),
             )
@@ -345,7 +345,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/channels/{channel_id}/pins/{message_id}"),
+                &api_path!("/channels/{}/pins/{}", channel_id, message_id),
                 &[],
                 None,
             )

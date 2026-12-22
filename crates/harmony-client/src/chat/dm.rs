@@ -142,6 +142,9 @@ impl<S: ClientStorage> Registry<S> {
         let Ok(home) = self.home_inner() else {
             return;
         };
+        if !crate::path::plain_id(&channel.id) {
+            return;
+        }
         let space = Space {
             key: format!("{}/{}", host.host, channel.id),
             host: host.host.clone(),
@@ -149,11 +152,15 @@ impl<S: ClientStorage> Registry<S> {
             id: channel.id.clone(),
             ..Space::default()
         };
-        let key = space.key.replace('/', "%2F");
         let body = serde_json::to_value(&space).unwrap_or(Value::Null);
         let _ = home
             .api
-            .call(Method::PUT, &format!("/me/spaces/{key}"), &[], Some(&body))
+            .call(
+                Method::PUT,
+                &api_path!("/me/spaces/{}", space.key),
+                &[],
+                Some(&body),
+            )
             .await;
     }
 
@@ -189,7 +196,7 @@ impl<S: ClientStorage> Registry<S> {
                 if let Some(mut channel) = dms.into_iter().find(|c| c.id == item.channel_id) {
                     // The provider let this sender skip the request: accept it for the actor.
                     if channel.request {
-                        let path = format!("/dms/{}/accept", channel.id);
+                        let path = api_path!("/dms/{}/accept", channel.id);
                         let Ok(accepted) = host.api.typed(Method::POST, &path, &[], None).await
                         else {
                             continue;
@@ -203,7 +210,7 @@ impl<S: ClientStorage> Registry<S> {
             }
             let _ = home
                 .api
-                .call(Method::DELETE, &format!("/inbox/{}", item.id), &[], None)
+                .call(Method::DELETE, &api_path!("/inbox/{}", item.id), &[], None)
                 .await;
         }
         Ok(added)
@@ -262,7 +269,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::POST,
-                &format!("/inbox/{recipient}"),
+                &api_path!("/inbox/{}", recipient),
                 &[],
                 Some(&body),
             )
@@ -331,7 +338,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn delete_inbox(&self, id: &str) -> ChatResult<()> {
         self.inner
             .api
-            .call(Method::DELETE, &format!("/inbox/{id}"), &[], None)
+            .call(Method::DELETE, &api_path!("/inbox/{}", id), &[], None)
             .await?;
         Ok(())
     }
@@ -393,7 +400,7 @@ impl<S: ClientStorage> ChatClient<S> {
             {
                 // They asked first: starting a DM with them is accepting it.
                 if found.request {
-                    let path = format!("/dms/{}/accept", found.id);
+                    let path = api_path!("/dms/{}/accept", found.id);
                     found = host.api.typed(Method::POST, &path, &[], None).await?;
                 }
                 self.registry.adopt(host, &found).await;

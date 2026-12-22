@@ -408,7 +408,7 @@ impl<S: ClientStorage> Inner<S> {
                 .api
                 .typed(
                     Method::GET,
-                    &format!("/communities/{}", community.id),
+                    &api_path!("/communities/{}", community.id),
                     &[],
                     None,
                 )
@@ -606,6 +606,15 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
+        if !self.home
+            && let Some(registry) = self.registry.upgrade()
+            && !super::hosts::foreign_event_allowed(name, data, &self.host, |id| {
+                registry.host_of(id)
+            })
+        {
+            tracing::warn!(event = %name, host = %self.host, "ignoring an event about another server's object");
+            return Ok(());
+        }
         match name {
             "ready" => {
                 let done = self.on_ready(data).await;
@@ -953,7 +962,7 @@ impl<S: ClientStorage> Inner<S> {
             let query = if after.is_empty() {
                 String::new()
             } else {
-                format!("?after={after}")
+                format!("?after={}", crate::path::seg(&after))
             };
             let page = self.api.get(&format!("/mls/messages{query}")).await?;
             for item in page["items"].as_array().into_iter().flatten() {
@@ -1321,7 +1330,7 @@ impl<S: ClientStorage> Inner<S> {
         body["added"] = serde_json::to_value(added).map_err(ChatError::crypto)?;
         body["removed"] = serde_json::to_value(removed).map_err(ChatError::crypto)?;
         self.api
-            .post(&format!("/mls/groups/{}/commits", req.group_id), &body)
+            .post(&api_path!("/mls/groups/{}/commits", req.group_id), &body)
             .await?;
         Ok(())
     }
@@ -1329,7 +1338,7 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn post_app(&self, m: &AppMessageRequest) -> ChatResult<()> {
         self.api
             .post(
-                &format!("/mls/groups/{}/messages", m.group_id),
+                &api_path!("/mls/groups/{}/messages", m.group_id),
                 &serde_json::to_value(m).map_err(ChatError::crypto)?,
             )
             .await?;
@@ -1462,8 +1471,10 @@ impl<S: ClientStorage> Inner<S> {
             };
             let page = match self
                 .api
-                .get(&format!(
-                    "/mls/groups/{gid}/commits?after_epoch={have}&limit=100"
+                .get(&api_path!(
+                    "/mls/groups/{}/commits?after_epoch={}&limit=100",
+                    gid,
+                    have
                 ))
                 .await
             {
@@ -1557,13 +1568,13 @@ impl<S: ClientStorage> Inner<S> {
     async fn external_join_once(self: &Arc<Self>, gid: &B64, kind: CommitKind) -> ChatResult<bool> {
         let group: Group = self
             .api
-            .typed(Method::GET, &format!("/mls/groups/{gid}"), &[], None)
+            .typed(Method::GET, &api_path!("/mls/groups/{}", gid), &[], None)
             .await?;
         let info: GroupInfoResponse = self
             .api
             .typed(
                 Method::GET,
-                &format!("/mls/groups/{gid}/group-info"),
+                &api_path!("/mls/groups/{}/group-info", gid),
                 &[],
                 None,
             )
@@ -1615,8 +1626,10 @@ impl<S: ClientStorage> Inner<S> {
         };
         let page = match self
             .api
-            .get(&format!(
-                "/mls/groups/{gid}/commits?after_epoch={base}&limit=1"
+            .get(&api_path!(
+                "/mls/groups/{}/commits?after_epoch={}&limit=1",
+                gid,
+                base
             ))
             .await
         {
@@ -1704,7 +1717,7 @@ impl<S: ClientStorage> Inner<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/mls/groups/{}", item.group_id),
+                &api_path!("/mls/groups/{}", item.group_id),
                 &[],
                 None,
             )
@@ -1725,7 +1738,7 @@ impl<S: ClientStorage> Inner<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/mls/welcomes/{}", item.id),
+                &api_path!("/mls/welcomes/{}", item.id),
                 &[],
                 None,
             )
@@ -1771,7 +1784,7 @@ impl<S: ClientStorage> Inner<S> {
             .api
             .call(
                 Method::DELETE,
-                &format!("/mls/messages/{}", msg.id),
+                &api_path!("/mls/messages/{}", msg.id),
                 &[],
                 None,
             )
@@ -1832,7 +1845,7 @@ impl<S: ClientStorage> Inner<S> {
                 .api
                 .call(
                     Method::GET,
-                    &format!("/channels/{channel_id}/key-epochs"),
+                    &api_path!("/channels/{}/key-epochs", channel_id),
                     &query,
                     None,
                 )
@@ -2177,7 +2190,11 @@ impl<S: ClientStorage> Inner<S> {
         // An edit counts only if its author wrote the message (§2.9.3).
         let original = self
             .api
-            .get(&format!("/channels/{channel_id}/messages/{message_id}"))
+            .get(&api_path!(
+                "/channels/{}/messages/{}",
+                channel_id,
+                message_id
+            ))
             .await?;
         let mut decrypted = self.decrypt(&env).await;
         if matches!(decrypted, Decrypted::PendingEpoch) {

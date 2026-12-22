@@ -25,6 +25,7 @@ use crate::federation::FederationClient;
 use crate::gateway::transport::BoxFuture;
 use crate::gateway::{GatewayClient, GatewayClientConfig};
 use reqwest::Method;
+use serde_json::Value;
 
 /// The credentials for a host that is not the home server: an FSAT, renewed by a new key
 /// trial shortly before it expires.
@@ -85,6 +86,34 @@ impl TokenSource for FsatSource {
 /// A server's address as FIDs and community hosts write it: its certificate names the domain
 /// only, so an explicit port of an `https://` URL is added (`https://a.localhost:8443` is
 /// `a.localhost:8443`). Plain HTTP URLs are development setups whose port is not part of the name.
+/// Whether an event of another server than the home server is taken. It may not name what is
+/// known to live elsewhere (`known` gives the server of an object), and it takes away only a
+/// community that is known to live on `host`.
+pub(super) fn foreign_event_allowed(
+    name: &str,
+    data: &Value,
+    host: &str,
+    known: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let elsewhere = [
+        &data["community_id"],
+        &data["channel_id"],
+        &data["id"],
+        &data["community"]["id"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .any(|id| known(id).is_some_and(|at| at != host));
+    if elsewhere {
+        return false;
+    }
+    name != "community.remove"
+        || data["community_id"]
+            .as_str()
+            .and_then(known)
+            .is_some_and(|at| at == host)
+}
+
 pub(crate) fn with_url_port(domain: String, url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(u) if u.scheme() == "https" => match u.port() {
@@ -164,22 +193,34 @@ impl<S: ClientStorage> Registry<S> {
         })
     }
 
+    /// Records that object `id` lives on `host`. The first server to name an ID keeps it,
+    /// unless the home server names it: another server cannot take over what is not its own.
     pub(crate) fn route(&self, id: &str, host: &str) {
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if host == self.home_domain {
+            routes.insert(id.to_owned(), host.to_owned());
+        } else {
+            routes
+                .entry(id.to_owned())
+                .or_insert_with(|| host.to_owned());
+        }
+    }
+
+    /// The server object `id` is known to live on.
+    pub(crate) fn host_of(&self, id: &str) -> Option<String> {
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.to_owned(), host.to_owned());
+            .get(id)
+            .cloned()
     }
 
     /// The connection of the host that holds object `id`, if it is known.
     pub(crate) fn for_id(&self, id: &str) -> Option<Arc<Inner<S>>> {
-        let host = self
-            .routes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .cloned()?;
-        self.connected(&host)
+        self.connected(&self.host_of(id)?)
     }
 
     pub(crate) fn connected(&self, domain: &str) -> Option<Arc<Inner<S>>> {
@@ -475,7 +516,38 @@ impl<S: ClientStorage> Registry<S> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::with_url_port;
+
+    #[test]
+    fn another_server_changes_only_what_is_its_own() {
+        let known = |id: &str| match id {
+            "home-community" | "home-channel" => Some("home.test".to_owned()),
+            "theirs" => Some("evil.test".to_owned()),
+            _ => None,
+        };
+        let allowed =
+            |name: &str, data: Value| super::foreign_event_allowed(name, &data, "evil.test", known);
+        let remove = |id: &str| allowed("community.remove", json!({ "community_id": id }));
+        assert!(remove("theirs"));
+        assert!(!remove("home-community"));
+        assert!(!remove("never-seen"));
+        assert!(!remove(r"\..\..\communities\home-community"));
+        assert!(!allowed("channel.delete", json!({ "id": "home-channel" })));
+        assert!(!allowed(
+            "message.create",
+            json!({ "channel_id": "home-channel" })
+        ));
+        assert!(!allowed(
+            "community.create",
+            json!({ "community": { "id": "home-community" } })
+        ));
+        assert!(allowed(
+            "channel.create",
+            json!({ "id": "new", "community_id": "theirs" })
+        ));
+    }
 
     #[test]
     fn https_port_becomes_part_of_the_host() {

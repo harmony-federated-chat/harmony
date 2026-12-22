@@ -54,8 +54,19 @@ pub async fn discover(
 ) -> Result<Vec<Service>, LoginError> {
     let base = crate::login::base(server_url)?;
     let path = service.map_or_else(
-        || format!("{base}{CORE}/services/discover/{actor}"),
-        |s| format!("{base}{CORE}/services/discover/{actor}/{s}"),
+        || {
+            format!(
+                "{base}{CORE}/services/discover/{}",
+                crate::path::seg(&actor)
+            )
+        },
+        |s| {
+            format!(
+                "{base}{CORE}/services/discover/{}/{}",
+                crate::path::seg(&actor),
+                crate::path::seg(&s)
+            )
+        },
     );
     let response = http.get(path).send().await?;
     let status = response.status().as_u16();

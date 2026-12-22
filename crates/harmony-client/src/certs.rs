@@ -237,7 +237,11 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
             .cloned()
             .unwrap_or_else(|| format!("https://{host}"))
     };
-    let found = get_json(&shared, &format!("{base}{CHAT}/approvals/{fid}")).await;
+    let found = get_json(
+        &shared,
+        &format!("{base}{CHAT}/approvals/{}", crate::path::seg(&fid)),
+    )
+    .await;
     let mut state = lock(&shared.state);
     state.approvals_inflight.remove(&fid.to_string());
     match found {
@@ -477,8 +481,12 @@ async fn actor_bundles(
     at: Option<u64>,
 ) -> Result<Vec<Bundle>, String> {
     let url = match at {
-        Some(at) => format!("{base}{CORE}/idcert/actor/{fid}?timestamp={at}"),
-        None => format!("{base}{CORE}/idcert/actor/{fid}"),
+        Some(at) => format!(
+            "{base}{CORE}/idcert/actor/{}?timestamp={}",
+            crate::path::seg(&fid),
+            crate::path::seg(&at)
+        ),
+        None => format!("{base}{CORE}/idcert/actor/{}", crate::path::seg(&fid)),
     };
     let Some(value) = get_json(shared, &url).await? else {
         return Ok(Vec::new());

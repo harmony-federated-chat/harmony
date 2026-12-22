@@ -156,7 +156,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::GET,
-                &format!("/channels/{channel_id}/threads"),
+                &api_path!("/channels/{}/threads", channel_id),
                 &query,
                 None,
             )
@@ -173,7 +173,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn get_thread(&self, channel_id: &str, thread_id: &str) -> ChatResult<Thread> {
         self.on_id(channel_id)
             .api
-            .typed(Method::GET, &format!("/threads/{thread_id}"), &[], None)
+            .typed(Method::GET, &api_path!("/threads/{}", thread_id), &[], None)
             .await
     }
 
@@ -195,7 +195,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::POST,
-                &format!("/channels/{channel_id}/threads"),
+                &api_path!("/channels/{}/threads", channel_id),
                 &[],
                 Some(&json!({
                     "name": name, "message_id": message_id,
@@ -297,7 +297,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PATCH,
-                &format!("/threads/{thread_id}"),
+                &api_path!("/threads/{}", thread_id),
                 &[],
                 Some(&Value::Object(body)),
             )
@@ -312,7 +312,12 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn delete_thread(&self, channel_id: &str, thread_id: &str) -> ChatResult<()> {
         self.on_id(channel_id)
             .api
-            .call(Method::DELETE, &format!("/threads/{thread_id}"), &[], None)
+            .call(
+                Method::DELETE,
+                &api_path!("/threads/{}", thread_id),
+                &[],
+                None,
+            )
             .await?;
         Ok(())
     }
@@ -332,7 +337,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/threads/{thread_id}/read"),
+                &api_path!("/threads/{}/read", thread_id),
                 &[],
                 Some(&json!({ "message_id": message_id })),
             )
@@ -355,7 +360,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::GET,
-                &format!("/threads/{thread_id}/read-positions"),
+                &api_path!("/threads/{}/read-positions", thread_id),
                 &[],
                 None,
             )

@@ -127,7 +127,7 @@ impl<S: ClientStorage> Inner<S> {
     async fn published_request_key(&self) -> ChatResult<Option<RequestKeyStatement>> {
         match self
             .api
-            .get(&format!("/actors/{}/request-key", self.me.fid))
+            .get(&api_path!("/actors/{}/request-key", self.me.fid))
             .await
         {
             Ok(v) => Ok(serde_json::from_value(v["statement"].clone()).ok()),
@@ -225,7 +225,7 @@ impl<S: ClientStorage> Registry<S> {
     ) -> Option<RequestKeyStatement> {
         let v = provider
             .api
-            .get(&format!("/actors/{peer}/request-key"))
+            .get(&api_path!("/actors/{}/request-key", peer))
             .await
             .ok()?;
         let statement: RequestKeyStatement = serde_json::from_value(v["statement"].clone()).ok()?;
@@ -264,7 +264,7 @@ impl<S: ClientStorage> Registry<S> {
                 .api
                 .typed::<Value>(
                     Method::GET,
-                    &format!("/actors/{}/profile", self.me.fid),
+                    &api_path!("/actors/{}/profile", self.me.fid),
                     &[],
                     None,
                 )
@@ -399,7 +399,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::POST,
-                &format!("/dms/{}/accept", item.channel_id),
+                &api_path!("/dms/{}/accept", item.channel_id),
                 &[],
                 None,
             )
@@ -409,7 +409,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::POST,
-                &format!("/inbox/{request_id}/accept"),
+                &api_path!("/inbox/{}/accept", request_id),
                 &[],
                 None,
             )
@@ -429,7 +429,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(
                 Method::PATCH,
-                &format!("/inbox/{request_id}"),
+                &api_path!("/inbox/{}", request_id),
                 &[],
                 Some(&json!({ "ignored": ignored })),
             )
@@ -450,7 +450,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 .api
                 .call(
                     Method::POST,
-                    &format!("/inbox/{request_id}/report"),
+                    &api_path!("/inbox/{}/report", request_id),
                     &[],
                     Some(&json!({ "note": note })),
                 )
@@ -503,7 +503,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(
                 Method::PUT,
-                &format!("/me/dm-settings/communities/{community_id}"),
+                &api_path!("/me/dm-settings/communities/{}", community_id),
                 &[],
                 Some(&json!({ "allow": allow })),
             )

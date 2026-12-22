@@ -77,7 +77,7 @@ fn e2ee(err: E2eeError) -> ChatError {
 
 /// The approval statements of `fid` at its provider.
 pub(crate) async fn statements(api: &Api, fid: &str) -> ChatResult<Vec<ApprovalStatement>> {
-    let answer = api.get(&format!("/approvals/{fid}")).await?;
+    let answer = api.get(&api_path!("/approvals/{}", fid)).await?;
     Ok(answer["items"].as_array().map_or_else(Vec::new, |a| {
         a.iter()
             .filter_map(|v| serde_json::from_value(v.clone()).ok())
@@ -374,7 +374,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn devices_waiting(&self) -> ChatResult<Vec<SignIn>> {
         let list = self
             .api()
-            .get(&format!("/mls/devices/{}", self.inner.me.fid))
+            .get(&api_path!("/mls/devices/{}", self.inner.me.fid))
             .await?;
         let mut out: Vec<SignIn> = list["items"]
             .as_array()
@@ -391,7 +391,7 @@ impl<S: ClientStorage> ChatClient<S> {
     async fn waiting_device(&self, session_id: &str) -> ChatResult<Value> {
         let list = self
             .api()
-            .get(&format!("/mls/devices/{}", self.inner.me.fid))
+            .get(&api_path!("/mls/devices/{}", self.inner.me.fid))
             .await?;
         list["items"]
             .as_array()

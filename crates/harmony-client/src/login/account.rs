@@ -5,8 +5,6 @@
 //! extension of the home server (`docs/admin-api.md`). Destructive calls are sensitive
 //! actions (core §6.6): the user confirms at the identity provider through a [`StepUpPrompt`].
 
-use std::fmt::Display;
-
 use reqwest::Method;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -289,13 +287,9 @@ impl AccountClient {
     ///
     /// Fails if the server refuses (rate limit) or is unreachable.
     pub async fn cancel_login_link(&self, token: &str) -> Result<(), LoginError> {
-        self.plain::<Value>(
-            Method::DELETE,
-            &format!("/me/login-link/{}", enc(token)),
-            None,
-        )
-        .await
-        .map(drop)
+        self.plain::<Value>(Method::DELETE, &api_path!("/me/login-link/{}", token), None)
+            .await
+            .map(drop)
     }
 
     /// The own passkeys.
@@ -314,7 +308,7 @@ impl AccountClient {
     ///
     /// Fails if the user does not confirm or the server refuses.
     pub async fn remove_passkey(&self, prompt: &StepUpPrompt, id: &str) -> Result<(), LoginError> {
-        self.sensitive::<Value>(prompt, Method::DELETE, &format!("/me/passkeys/{}", enc(id)))
+        self.sensitive::<Value>(prompt, Method::DELETE, &api_path!("/me/passkeys/{}", id))
             .await
             .map(drop)
     }
@@ -327,7 +321,7 @@ impl AccountClient {
     ///
     /// Fails (403) unless the caller is a server administrator.
     pub async fn users(&self, search: &str, page: u64) -> Result<UserList, LoginError> {
-        let path = format!("/admin/users?search={}&page={page}", enc(search));
+        let path = api_path!("/admin/users?search={}&page={}", search, page);
         self.plain(Method::GET, &path, None).await
     }
 
@@ -337,7 +331,7 @@ impl AccountClient {
     ///
     /// Fails if there is no such user or the caller is no administrator.
     pub async fn user(&self, id: &str) -> Result<UserDetail, LoginError> {
-        self.plain(Method::GET, &format!("/admin/users/{}", enc(id)), None)
+        self.plain(Method::GET, &api_path!("/admin/users/{}", id), None)
             .await
     }
 
@@ -373,7 +367,7 @@ impl AccountClient {
     ) -> Result<AccountUser, LoginError> {
         self.plain(
             Method::PATCH,
-            &format!("/admin/users/{}", enc(id)),
+            &api_path!("/admin/users/{}", id),
             Some(json!({ "display_name": display_name, "email": email })),
         )
         .await
@@ -392,7 +386,7 @@ impl AccountClient {
         self.sensitive(
             prompt,
             Method::POST,
-            &format!("/admin/users/{}/disable", enc(id)),
+            &api_path!("/admin/users/{}/disable", id),
         )
         .await
     }
@@ -403,12 +397,8 @@ impl AccountClient {
     ///
     /// Fails if the server refuses.
     pub async fn enable_user(&self, id: &str) -> Result<AccountUser, LoginError> {
-        self.plain(
-            Method::POST,
-            &format!("/admin/users/{}/enable", enc(id)),
-            None,
-        )
-        .await
+        self.plain(Method::POST, &api_path!("/admin/users/{}/enable", id), None)
+            .await
     }
 
     /// Makes a user a server administrator, or removes that (`PUT /admin/users/{id}/admin`).
@@ -420,7 +410,7 @@ impl AccountClient {
     pub async fn set_user_admin(&self, id: &str, admin: bool) -> Result<AccountUser, LoginError> {
         self.plain(
             Method::PUT,
-            &format!("/admin/users/{}/admin", enc(id)),
+            &api_path!("/admin/users/{}/admin", id),
             Some(json!({ "admin": admin })),
         )
         .await
@@ -432,7 +422,7 @@ impl AccountClient {
     ///
     /// Fails if the user does not confirm or the server refuses.
     pub async fn delete_user(&self, prompt: &StepUpPrompt, id: &str) -> Result<(), LoginError> {
-        self.sensitive::<Value>(prompt, Method::DELETE, &format!("/admin/users/{}", enc(id)))
+        self.sensitive::<Value>(prompt, Method::DELETE, &api_path!("/admin/users/{}", id))
             .await
             .map(drop)
     }
@@ -449,7 +439,7 @@ impl AccountClient {
     ) -> Result<AccessLink, LoginError> {
         self.plain(
             Method::POST,
-            &format!("/admin/users/{}/login-link", enc(id)),
+            &api_path!("/admin/users/{}/login-link", id),
             Some(json!({ "minutes": minutes })),
         )
         .await
@@ -469,7 +459,7 @@ impl AccountClient {
         self.sensitive::<Value>(
             prompt,
             Method::DELETE,
-            &format!("/admin/users/{}/passkeys/{}", enc(id), enc(passkey)),
+            &api_path!("/admin/users/{}/passkeys/{}", id, passkey),
         )
         .await
         .map(drop)
@@ -489,7 +479,7 @@ impl AccountClient {
         self.sensitive::<Value>(
             prompt,
             Method::DELETE,
-            &format!("/admin/users/{}/sessions/{}", enc(id), enc(session)),
+            &api_path!("/admin/users/{}/sessions/{}", id, session),
         )
         .await
         .map(drop)
@@ -509,7 +499,7 @@ impl AccountClient {
             .sensitive(
                 prompt,
                 Method::DELETE,
-                &format!("/admin/users/{}/sessions", enc(id)),
+                &api_path!("/admin/users/{}/sessions", id),
             )
             .await?;
         Ok(revoked.revoked)
@@ -551,7 +541,7 @@ impl AccountClient {
     pub async fn delete_signup_link(&self, id: &str) -> Result<(), LoginError> {
         self.plain::<Value>(
             Method::DELETE,
-            &format!("/admin/signup-links/{}", enc(id)),
+            &api_path!("/admin/signup-links/{}", id),
             None,
         )
         .await
@@ -588,30 +578,5 @@ impl AccountClient {
             })),
         )
         .await
-    }
-}
-
-/// Percent-encodes a path or query value.
-fn enc(value: impl Display) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for byte in value.to_string().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::enc;
-
-    #[test]
-    fn values_are_percent_encoded() {
-        assert_eq!(enc("a b/c?d"), "a%20b%2Fc%3Fd");
-        assert_eq!(enc("Ab-1_.~"), "Ab-1_.~");
     }
 }

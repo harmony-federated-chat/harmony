@@ -78,10 +78,6 @@ struct BotList {
     bots: Vec<Bot>,
 }
 
-fn enc(part: &str) -> String {
-    url::form_urlencoded::byte_serialize(part.as_bytes()).collect()
-}
-
 impl AccountClient {
     /// The own automated actors.
     ///
@@ -123,7 +119,7 @@ impl AccountClient {
         self.sensitive_with::<serde_json::Value>(
             prompt,
             Method::DELETE,
-            &format!("/me/bots/{}", enc(id)),
+            &api_path!("/me/bots/{}", id),
             None,
         )
         .await
@@ -144,7 +140,7 @@ impl AccountClient {
         self.sensitive_with(
             prompt,
             Method::POST,
-            &format!("/me/bots/{}/keys", enc(id)),
+            &api_path!("/me/bots/{}/keys", id),
             Some(&json!({ "name": name })),
         )
         .await
@@ -164,7 +160,7 @@ impl AccountClient {
         self.sensitive_with::<serde_json::Value>(
             prompt,
             Method::DELETE,
-            &format!("/me/bots/{}/keys/{}", enc(id), enc(key)),
+            &api_path!("/me/bots/{}/keys/{}", id, key),
             None,
         )
         .await
