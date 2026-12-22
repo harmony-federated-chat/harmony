@@ -268,6 +268,8 @@ impl<S: ClientStorage> ChatClient<S> {
     /// on the first device. Fails if the provider has a vault this device cannot open (restore
     /// it with a recovery code or a passkey first).
     async fn ensure_vault(&self) -> ChatResult<()> {
+        // No upload may meet a backup that this device has the key of and the provider not yet.
+        let _one = self.inner.vault_gate.lock().await;
         let mut held = self.engine().lock().await.vault_id().map_err(e2ee)?;
         let remote = self.vault_info().await?;
         // A key of a vault that was deleted or replaced opens nothing.
@@ -451,6 +453,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Opens the vault with `secret` and keeps its key on this device. Nothing is kept if it
     /// does not open.
     pub(crate) async fn vault_unlock(&self, secret: VaultSecret<'_>) -> ChatResult<()> {
+        let _one = self.inner.vault_gate.lock().await;
         let info = self.vault_info().await?.ok_or(ChatError::NoVault)?;
         let mut engine = self.engine().lock().await;
         match secret {
@@ -502,6 +505,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the user does not confirm or the server refuses.
     pub async fn delete_vault(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
+        let _one = self.inner.vault_gate.lock().await;
         self.api()
             .sensitive(Method::DELETE, "/vault", prompt)
             .await?;

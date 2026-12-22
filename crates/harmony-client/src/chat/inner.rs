@@ -4,12 +4,13 @@
 //! The shared core of a chat client: the engine, the HTTP API, the channel cache and the
 //! handling of every gateway event, including all of the MLS housekeeping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use crate::rt::Instant;
 
+use futures_util::StreamExt as _;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace, ServerPayload};
 use harmony_core::namespace::Namespace;
 use harmony_e2ee::content::{Emoji, Envelope};
@@ -23,7 +24,7 @@ use harmony_e2ee::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
 
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::{Event, translate_plain};
@@ -76,6 +77,15 @@ const KEY_PACKAGE_TARGET: usize = 30;
 const KEY_PACKAGE_LOW: usize = 20;
 /// How long a channel without a group is waited for.
 const GROUP_WAIT: Duration = Duration::from_secs(20);
+/// How long `Ready` waits for the groups that can be brought up to date at once; the others are
+/// finished afterwards.
+const READY_BUDGET: Duration = Duration::from_secs(3);
+/// How long the queued application messages wait for the first try of every group.
+const FIRST_TRY_WAIT: Duration = Duration::from_secs(2);
+/// How many groups (or welcomes) are worked on at a time.
+const GROUPS_AT_ONCE: usize = 8;
+/// The first pause before a group or a welcome is tried again.
+const SETTLE_PAUSE: Duration = Duration::from_millis(200);
 
 pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) api: Api,
@@ -106,6 +116,15 @@ pub(crate) struct Inner<S: ClientStorage> {
     /// harmony-voice: the host's voice state and this device's connection.
     pub(crate) voice: super::voice::VoiceHost,
     vault_upload: StdMutex<VaultSchedule>,
+    /// One at a time: uploading keys, and making, replacing or deleting the backup.
+    pub(crate) vault_gate: Mutex<()>,
+    /// One per group: held by whoever catches it up, joins it or settles its join.
+    group_guards: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The groups a background task is working on; `true`: there is more to do for it.
+    settling: StdMutex<HashMap<String, bool>>,
+    group_slots: Semaphore,
+    /// Something that was waited for, such as a certificate, may be there now.
+    cert_arrived: Notify,
     /// Edits that could not be applied yet, in the order they arrived.
     edits: StdMutex<Vec<QueuedEdit>>,
     /// One pass over the queued edits at a time.
@@ -146,6 +165,11 @@ fn is_shut_out(err: &ChatError) -> bool {
                 ..
             }
         )
+}
+
+/// Certificates are still being fetched: try again shortly.
+fn is_cert_pending(err: &ChatError) -> bool {
+    matches!(err, ChatError::Crypto(m) if *m == E2eeError::CertPending.to_string())
 }
 
 fn b64_of(value: &Value) -> ChatResult<B64> {
@@ -223,6 +247,11 @@ impl<S: ClientStorage> Inner<S> {
             continuity: StdMutex::new(harmony_core::continuity::ContinuityState::Normal),
             voice: super::voice::VoiceHost::default(),
             vault_upload: StdMutex::default(),
+            vault_gate: Mutex::new(()),
+            group_guards: StdMutex::default(),
+            settling: StdMutex::default(),
+            group_slots: Semaphore::new(GROUPS_AT_ONCE),
+            cert_arrived: Notify::new(),
             edits: StdMutex::default(),
             flushing: Mutex::new(()),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
@@ -285,13 +314,8 @@ impl<S: ClientStorage> Inner<S> {
                 tracing::debug!(%err, "history request failed");
             }
         }
-        // Last, because reading the waiting messages is what proves a shared key. The vault
-        // belongs to the home server; the engine and its keys are shared by all hosts.
-        if let Some(registry) = self.registry.upgrade()
-            && let Some(home) = registry.all().into_iter().find(|h| h.home)
-        {
-            home.vault_upload_soon().await;
-        }
+        // Last, because reading the waiting messages is what proves a shared key.
+        self.upload_to_home_soon().await;
     }
 
     fn parked(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
@@ -590,14 +614,11 @@ impl<S: ClientStorage> Inner<S> {
             }
             "reaction.add" => self.on_reaction_add(data).await,
             "mls.group_needed" => self.on_group_needed(data).await,
-            "mls.reconcile" => self.on_reconcile(data).await,
+            "mls.reconcile" => self.take_lease(data).await,
             "mls.commit" => self.on_commit(data).await,
             "mls.welcome" => self.on_welcome(data).await,
             "mls.app_message" => self.on_app_message(data).await,
-            "mls.join_needed" => {
-                let gid = b64_of(&data["group_id"])?;
-                self.external_join(&gid, CommitKind::ExternalJoin).await
-            }
+            "mls.join_needed" => self.join_soon(b64_of(&data["group_id"])?).await,
             "mls.key_packages_low" if self.home => self.ensure_key_packages().await,
             "history.request" => self.on_history_request(data).await,
             "device.add" if self.home => {
@@ -684,6 +705,7 @@ impl<S: ClientStorage> Inner<S> {
     /// server answered with success. Returns the number of records; without a vault key
     /// nothing is uploaded.
     pub(crate) async fn upload_vault_records(&self) -> ChatResult<usize> {
+        let _one = self.vault_gate.lock().await;
         let batch = {
             let engine = self.engine.lock().await;
             if engine
@@ -822,22 +844,17 @@ impl<S: ClientStorage> Inner<S> {
         if !self.queued_edits().is_empty() || !self.parked().is_empty() {
             self.retry_pending_soon();
         }
-        // A join that was posted but never answered (a crash, a lost answer) has no key: find
-        // out whether the host took it, and rejoin if it did not.
-        let unanswered = self
-            .engine
-            .lock()
-            .await
-            .unconfirmed_external_joins(&self.host)
-            .unwrap_or_default();
-        for gid in unanswered {
-            tracing::warn!(group = %gid, "an external join was never answered; asking the host");
-            self.settle_or_retry(&gid).await;
-        }
-        if let Err(err) = self.sync_mls(&groups).await {
-            tracing::warn!(%err, "resynchronising the encryption state failed");
-        }
-        self.rejoin_lost_groups(&groups).await;
+        // Ready waits a moment for the groups and no longer: what is not up to date by then (a
+        // certificate on its way, a server that does not answer) is finished afterwards.
+        let (done, synced) = oneshot::channel::<()>();
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            if let Err(err) = this.sync_mls(&groups).await {
+                tracing::warn!(%err, "resynchronising the encryption state failed");
+            }
+            drop(done);
+        });
+        let _ = crate::rt::timeout(READY_BUDGET, synced).await;
         // Publish the DM request key before saying ready: a request sent right after `Ready`
         // must find a key, or it arrives without its sealed first message (spec §4.3.8).
         if let Err(err) = self.ensure_request_key().await {
@@ -854,63 +871,70 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    /// Joins again the groups of this host that a join was begun for and never made, and those
-    /// the host counts this device in (`members`) while the engine has no state for them. What
-    /// fails is tried again at the next `ready`.
-    async fn rejoin_lost_groups(self: &Arc<Self>, members: &[B64]) {
-        let lost: Vec<B64> = {
-            let mut engine = self.engine.lock().await;
-            let unanswered = engine
-                .unconfirmed_external_joins(&self.host)
-                .unwrap_or_default();
-            // A Welcome that waits for a certificate brings the group later.
-            let welcomed: Vec<Value> = self
-                .welcomes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(|w| w["group_id"].clone())
-                .collect();
-            for gid in members {
-                if engine.group_epoch(gid).is_none()
-                    && !welcomed.iter().any(|w| w.as_str() == Some(&gid.to_b64u()))
-                    && let Err(err) = engine.set_rejoin(&self.host, gid)
-                {
-                    tracing::warn!(%err, "cannot note that a group has to be joined again");
-                }
-            }
-            Self::save(&engine);
-            engine
-                .rejoins(&self.host)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|g| !unanswered.contains(g))
-                .collect()
-        };
-        for gid in lost {
-            tracing::warn!(group = %gid, "this device lacks a group it belongs to; joining again");
-            if let Err(err) = self.external_join(&gid, CommitKind::Resync).await {
-                tracing::warn!(%err, "rejoining failed");
-            }
+    /// Brings every group of this host up to date: takes the waiting welcomes, settles joins
+    /// that were never answered, joins the groups this device lacks (`members`: those the host
+    /// counts it in) and catches up the others, each group by itself; then reads the queued
+    /// application messages.
+    async fn sync_mls(self: &Arc<Self>, members: &[B64]) -> ChatResult<()> {
+        // Neither of these two failing keeps the groups from being settled.
+        if self.home
+            && let Err(err) = self.ensure_key_packages().await
+        {
+            tracing::warn!(%err, "topping up the key packages failed");
         }
+        let welcomes = match self.api.get("/mls/welcomes").await {
+            Ok(list) => list["items"].as_array().cloned().unwrap_or_default(),
+            Err(err) => {
+                tracing::warn!(%err, "reading the welcomes failed");
+                Vec::new()
+            }
+        };
+        futures_util::stream::iter(&welcomes)
+            .for_each_concurrent(GROUPS_AT_ONCE, |item| async move {
+                if let Err(err) = self.on_welcome(item).await {
+                    tracing::warn!(%err, "welcome failed");
+                }
+            })
+            .await;
+        let (first_tries, mut tried) = mpsc::channel::<()>(1);
+        for gid in self.groups_to_settle(members).await {
+            self.settle_soon(gid, Some(first_tries.clone()));
+        }
+        drop(first_tries);
+        let _ = crate::rt::timeout(FIRST_TRY_WAIT, tried.recv()).await;
+        self.read_app_messages().await
     }
 
-    async fn sync_mls(&self, groups: &[B64]) -> ChatResult<()> {
-        if self.home {
-            self.ensure_key_packages().await?;
-        }
-        let welcomes: Value = self.api.get("/mls/welcomes").await?;
-        for item in welcomes["items"].as_array().into_iter().flatten() {
-            if let Err(err) = self.on_welcome(item).await {
-                tracing::warn!(%err, "welcome failed");
+    /// The groups of `members` and those with a join to settle or to make, but for those a
+    /// welcome will bring. Notes the ones this device lacks, so that the need to join them
+    /// outlasts a restart.
+    async fn groups_to_settle(&self, members: &[B64]) -> Vec<B64> {
+        let mut engine = self.engine.lock().await;
+        for gid in members {
+            if engine.group_epoch(gid).is_none()
+                && !self.welcomed(gid)
+                && let Err(err) = engine.set_rejoin(&self.host, gid)
+            {
+                tracing::warn!(%err, "cannot note that a group has to be joined again");
             }
         }
-        for gid in groups {
-            // One group that cannot catch up must not hold up the others.
-            if let Err(err) = self.catch_up(gid).await {
-                tracing::warn!(%err, group = %gid, "catching up failed");
-            }
-        }
+        Self::save(&engine);
+        let mut seen = HashSet::new();
+        members
+            .iter()
+            .cloned()
+            .chain(
+                engine
+                    .unconfirmed_external_joins(&self.host)
+                    .unwrap_or_default(),
+            )
+            .chain(engine.rejoins(&self.host).unwrap_or_default())
+            .filter(|g| !self.welcomed(g) && seen.insert(g.to_b64u()))
+            .collect()
+    }
+
+    /// Reads the application messages the host has queued for this device.
+    async fn read_app_messages(self: &Arc<Self>) -> ChatResult<()> {
         let mut after = String::new();
         loop {
             let query = if after.is_empty() {
@@ -926,10 +950,141 @@ impl<S: ClientStorage> Inner<S> {
             }
             match page["next"].as_str() {
                 Some(next) => after = next.to_owned(),
-                None => break,
+                None => return Ok(()),
             }
         }
-        Ok(())
+    }
+
+    // ---- one task per group at a time --------------------------------------
+
+    async fn group_guard(&self, gid: &B64) -> OwnedMutexGuard<()> {
+        let guard = Arc::clone(
+            self.group_guards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(gid.to_b64u())
+                .or_default(),
+        );
+        guard.lock_owned().await
+    }
+
+    fn settling(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.settling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_settling(&self, gid: &B64) -> bool {
+        self.settling().contains_key(&gid.to_b64u())
+    }
+
+    /// Settles the group in the background, again and again with growing pauses until it
+    /// worked or the host does not want this device in it. `first_try` is dropped when the
+    /// first attempt is over.
+    fn settle_soon(self: &Arc<Self>, gid: B64, mut first_try: Option<mpsc::Sender<()>>) {
+        let key = gid.to_b64u();
+        {
+            let mut settling = self.settling();
+            if let Some(again) = settling.get_mut(&key) {
+                *again = true;
+                return;
+            }
+            settling.insert(key.clone(), false);
+        }
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            let mut pause = SETTLE_PAUSE;
+            let mut failures: u32 = 0;
+            let mut late = false;
+            loop {
+                let mut arrived = std::pin::pin!(this.cert_arrived.notified());
+                arrived.as_mut().enable();
+                let result = {
+                    let _slot = this.group_slots.acquire().await;
+                    let _one = this.group_guard(&gid).await;
+                    this.settle_group(&gid).await
+                };
+                drop(first_try.take());
+                match result {
+                    Ok(()) => {
+                        // Messages announced while the group was busy can be read now.
+                        if !this.parked().is_empty() {
+                            this.keys_updated().await;
+                        }
+                        {
+                            let mut settling = this.settling();
+                            if settling.get(&key) != Some(&true) {
+                                settling.remove(&key);
+                                break;
+                            }
+                            settling.insert(key.clone(), false);
+                        }
+                        late = true;
+                        pause = SETTLE_PAUSE;
+                    }
+                    Err(err) => {
+                        late = true;
+                        tracing::warn!(%err, group = %gid, "the group is not up to date yet");
+                        if !is_cert_pending(&err) {
+                            failures += 1;
+                            // What keeps failing for no passing reason is left to the next
+                            // `ready`.
+                            let passing = matches!(err, ChatError::Transport(_));
+                            if is_shut_out(&err) || (!passing && failures >= 20) {
+                                this.settling().remove(&key);
+                                break;
+                            }
+                            pause = pause.max(Duration::from_secs(1));
+                        }
+                        let _ = crate::rt::timeout(pause, arrived).await;
+                        pause = (pause * 2).min(Duration::from_secs(60));
+                    }
+                }
+            }
+            // Application messages of an epoch the group had not reached stayed queued.
+            if late && let Err(err) = this.read_app_messages().await {
+                tracing::debug!(%err, "reading the queued messages failed");
+            }
+        });
+    }
+
+    /// Does what is due for one group, under its guard: settles an unanswered join, joins it
+    /// (again), and catches up.
+    async fn settle_group(self: &Arc<Self>, gid: &B64) -> ChatResult<()> {
+        let (unanswered, rejoin) = {
+            let engine = self.engine.lock().await;
+            let lists = |l: Result<Vec<B64>, E2eeError>| l.is_ok_and(|l| l.contains(gid));
+            (
+                lists(engine.unconfirmed_external_joins(&self.host)),
+                lists(engine.rejoins(&self.host)),
+            )
+        };
+        if unanswered {
+            if !self.settle_unanswered_join(gid).await? {
+                self.join_group(gid, CommitKind::ExternalJoin).await?;
+            }
+        } else if rejoin && !self.welcomed(gid) {
+            tracing::warn!(group = %gid, "this device has to join a group again");
+            self.join_group(gid, CommitKind::Resync).await?;
+        }
+        self.catch_up_pass(gid).await
+    }
+
+    /// Tries at once what waits in the background, and starts it for the groups that have to be
+    /// joined again.
+    pub(crate) async fn retry_groups(self: &Arc<Self>) {
+        let rejoins = self
+            .engine
+            .lock()
+            .await
+            .rejoins(&self.host)
+            .unwrap_or_default();
+        for gid in rejoins {
+            if !self.welcomed(&gid) && !self.is_settling(&gid) {
+                self.settle_soon(gid, None);
+            }
+        }
+        self.cert_arrived.notify_waiters();
     }
 
     // ---- key packages (§4.2.5) ----------------------------------------------
@@ -1043,6 +1198,20 @@ impl<S: ClientStorage> Inner<S> {
             }
             crate::rt::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// A lease for a group that a background task is at work on is not waited for here.
+    async fn take_lease(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        if !self.is_settling(&b64_of(&data["group_id"])?) {
+            return self.on_reconcile(data).await;
+        }
+        let (this, data) = (Arc::clone(self), data.clone());
+        super::life::spawn(&self.life, async move {
+            if let Err(err) = this.on_reconcile(&data).await {
+                tracing::warn!(%err, "committing for a lease failed");
+            }
+        });
+        Ok(())
     }
 
     /// Commits what a lease asks for (§4.4.3).
@@ -1184,37 +1353,96 @@ impl<S: ClientStorage> Inner<S> {
         self.apply_commit(&ev).await
     }
 
+    /// Notes that the group is to be joined, and joins it in the background.
+    async fn join_soon(self: &Arc<Self>, gid: B64) -> ChatResult<()> {
+        {
+            let mut engine = self.engine.lock().await;
+            engine.set_rejoin(&self.host, &gid)?;
+            Self::save(&engine);
+        }
+        self.settle_soon(gid, None);
+        Ok(())
+    }
+
     async fn apply_commit(self: &Arc<Self>, ev: &CommitEvent) -> ChatResult<()> {
+        // The task at work on the group fetches this commit too.
+        if self.is_settling(&ev.group_id) {
+            self.settle_soon(ev.group_id.clone(), None);
+            return Ok(());
+        }
+        let _one = self.group_guard(&ev.group_id).await;
+        let result = {
+            let mut engine = self.engine.lock().await;
+            let r = engine.process_commit(ev, &*self.resolver);
+            Self::save(&engine);
+            r
+        };
+        let result = match result {
+            Ok(outcome) => {
+                if self.after_commit(&ev.group_id, outcome).await {
+                    self.catch_up_pass(&ev.group_id).await
+                } else {
+                    Ok(())
+                }
+            }
+            Err(E2eeError::CertPending) => Err(E2eeError::CertPending.into()),
+            Err(err) => {
+                // Lost or corrupted state: rejoin with a fresh key (§4.4.7).
+                tracing::warn!(%err, "invalid commit; resyncing the group");
+                {
+                    let mut engine = self.engine.lock().await;
+                    engine.set_rejoin(&self.host, &ev.group_id)?;
+                    Self::save(&engine);
+                }
+                self.join_group(&ev.group_id, CommitKind::Resync).await
+            }
+        };
+        match result {
+            // The group is kept; the commit is taken again once the certificate is there.
+            Err(err) if is_cert_pending(&err) => {
+                self.settle_soon(ev.group_id.clone(), None);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// Fetches commits the device missed (§4.4.1), waiting a while for certificates that are on
+    /// their way (a resolver that fetches over the network answers "pending" first).
+    pub(crate) async fn catch_up(&self, gid: &B64) -> ChatResult<()> {
         let mut attempt = 0;
         loop {
             let result = {
-                let mut engine = self.engine.lock().await;
-                let r = engine.process_commit(ev, &*self.resolver);
-                Self::save(&engine);
-                r
+                let _one = self.group_guard(gid).await;
+                self.catch_up_pass(gid).await
             };
             match result {
-                Ok(outcome) => {
-                    if self.after_commit(&ev.group_id, outcome).await {
-                        self.catch_up(&ev.group_id).await?;
-                    }
-                    return Ok(());
-                }
-                Err(E2eeError::CertPending) if attempt < 10 => {
+                Err(err) if is_cert_pending(&err) && attempt < 40 => {
                     attempt += 1;
                     crate::rt::sleep(Duration::from_millis(200)).await;
                 }
-                Err(err) => {
-                    // Lost or corrupted state: rejoin with a fresh key (§4.4.7).
-                    tracing::warn!(%err, "invalid commit; resyncing the group");
-                    return self.external_join(&ev.group_id, CommitKind::Resync).await;
-                }
+                other => return other,
             }
         }
     }
 
-    /// Fetches commits the device missed (§4.4.1).
-    pub(crate) async fn catch_up(&self, gid: &B64) -> ChatResult<()> {
+    /// [`Self::catch_up`] for the handling of events, which waits for no certificate and for no
+    /// task at work on the group: the rest happens in the background.
+    async fn catch_up_now(self: &Arc<Self>, gid: &B64) -> ChatResult<()> {
+        if self.is_settling(gid) {
+            self.settle_soon(gid.clone(), None);
+            return Err(E2eeError::CertPending.into());
+        }
+        let _one = self.group_guard(gid).await;
+        let result = self.catch_up_pass(gid).await;
+        if result.as_ref().is_err_and(is_cert_pending) {
+            self.settle_soon(gid.clone(), None);
+        }
+        result
+    }
+
+    /// One pass over the missed commits, under the group's guard.
+    async fn catch_up_pass(&self, gid: &B64) -> ChatResult<()> {
         loop {
             let Some(have) = self.engine.lock().await.group_epoch(gid) else {
                 return Ok(());
@@ -1242,30 +1470,19 @@ impl<S: ClientStorage> Inner<S> {
                     sender: serde_json::from_value(item["sender"].clone()).ok(),
                     kind: None,
                 };
-                // A member the commit adds may have certificates still on their way (a
-                // resolver that fetches over the network answers "pending" first).
-                let mut attempt = 0;
-                let outcome = loop {
-                    let r = {
-                        let mut engine = self.engine.lock().await;
-                        let r = engine.process_commit(&ev, &*self.resolver);
-                        Self::save(&engine);
-                        r
-                    };
+                let outcome = {
+                    let mut engine = self.engine.lock().await;
+                    let r = engine.process_commit(&ev, &*self.resolver);
+                    Self::save(&engine);
                     match r {
-                        Err(E2eeError::CertPending) if attempt < 40 => {
-                            attempt += 1;
-                            crate::rt::sleep(Duration::from_millis(200)).await;
-                        }
                         Err(err) if !matches!(err, E2eeError::CertPending) => {
                             // Lost or corrupted state (§4.4.7), for example an own commit that
-                            // was not saved: `rejoin_lost_groups` joins again.
-                            let mut engine = self.engine.lock().await;
+                            // was not saved: the group is joined again.
                             engine.set_rejoin(&self.host, gid)?;
                             Self::save(&engine);
                             return Err(err.into());
                         }
-                        other => break other?,
+                        other => other?,
                     }
                 };
                 if self.after_commit(gid, outcome).await {
@@ -1283,12 +1500,25 @@ impl<S: ClientStorage> Inner<S> {
     /// Only an answer that refuses the commit counts as a rejection. When the answer is lost
     /// (the network, a timeout, a 5xx) the host may have taken the commit: the join stays
     /// unconfirmed until the host's commits tell, so a key is never stored for a join that
-    /// failed and never lost for one that worked.
+    /// failed and never lost for one that worked. While certificates are on their way, the
+    /// group stays marked and is joined in the background.
     pub(crate) async fn external_join(
         self: &Arc<Self>,
         gid: &B64,
         kind: CommitKind,
     ) -> ChatResult<()> {
+        let result = {
+            let _one = self.group_guard(gid).await;
+            self.join_group(gid, kind).await
+        };
+        if result.as_ref().is_err_and(is_cert_pending) {
+            self.settle_soon(gid.clone(), None);
+        }
+        result
+    }
+
+    /// [`Self::external_join`] under the group's guard.
+    async fn join_group(self: &Arc<Self>, gid: &B64, kind: CommitKind) -> ChatResult<()> {
         for _ in 0..3 {
             match self.external_join_once(gid, kind).await {
                 Ok(true) => return Ok(()),
@@ -1331,14 +1561,14 @@ impl<S: ClientStorage> Inner<S> {
         match self.post_commit(&req, &[&self.me], &[]).await {
             Ok(()) => {
                 // Only now is the epoch secret stored: a rejected join leaves no key behind.
-                engine.external_join_accepted(gid)?;
+                engine.external_join_accepted(gid, &req.commit)?;
                 Self::save(&engine);
                 drop(engine);
                 self.keys_updated().await;
                 Ok(true)
             }
             Err(err) if is_refusal(&err) => {
-                engine.external_join_rejected(gid)?;
+                engine.external_join_rejected(gid, &req.commit)?;
                 Self::save(&engine);
                 Err(err)
             }
@@ -1349,7 +1579,7 @@ impl<S: ClientStorage> Inner<S> {
                     Ok(joined) => Ok(joined),
                     Err(again) => {
                         tracing::warn!(%again, "cannot tell yet whether the join worked");
-                        self.settle_later(gid.clone());
+                        self.settle_soon(gid.clone(), None);
                         Err(err)
                     }
                 }
@@ -1387,13 +1617,13 @@ impl<S: ClientStorage> Inner<S> {
             .and_then(|i| i.first())
             .is_some_and(|item| {
                 item["epoch"].as_u64() == Some(base + 1)
-                    && b64_of(&item["commit"]).ok() == Some(commit)
+                    && b64_of(&item["commit"]).ok().as_ref() == Some(&commit)
             });
         let mut engine = self.engine.lock().await;
         if won {
-            engine.external_join_accepted(gid)?;
+            engine.external_join_accepted(gid, &commit)?;
         } else {
-            engine.external_join_rejected(gid)?;
+            engine.external_join_rejected(gid, &commit)?;
         }
         Self::save(&engine);
         drop(engine);
@@ -1403,44 +1633,59 @@ impl<S: ClientStorage> Inner<S> {
         Ok(won)
     }
 
-    /// Settles an unconfirmed join now; when that cannot be told yet, again later.
-    async fn settle_or_retry(self: &Arc<Self>, gid: &B64) {
-        match self.settle_unanswered_join(gid).await {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(err) = self.external_join(gid, CommitKind::ExternalJoin).await {
-                    tracing::warn!(%err, "rejoining failed");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(%err, "cannot tell yet whether the join worked");
-                self.settle_later(gid.clone());
-            }
-        }
-    }
-
-    fn settle_later(self: &Arc<Self>, gid: B64) {
-        let this = Arc::clone(self);
-        super::life::spawn(&self.life, async move {
-            let mut delay = Duration::from_secs(1);
-            for _ in 0..8 {
-                crate::rt::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(60));
-                match this.settle_unanswered_join(&gid).await {
-                    Ok(true) => return,
-                    Ok(false) => {
-                        if let Err(err) = this.external_join(&gid, CommitKind::ExternalJoin).await {
-                            tracing::warn!(%err, "rejoining failed");
-                        }
-                        return;
+    /// Takes a welcome. One that waits for a certificate is tried again in the background.
+    async fn on_welcome(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        let gid = b64_of(&data["group_id"])?;
+        let result = if self.is_settling(&gid) {
+            // The group is busy: not to be waited for here.
+            Err(E2eeError::CertPending.into())
+        } else {
+            self.take_welcome(data).await
+        };
+        if result.as_ref().is_err_and(is_cert_pending) && self.keep_welcome(data) {
+            let this = Arc::clone(self);
+            let id = data["id"].clone();
+            super::life::spawn(&self.life, async move {
+                for _ in 0..40 {
+                    crate::rt::sleep(SETTLE_PAUSE).await;
+                    let Some(data) = this.welcomes().iter().find(|w| w["id"] == id).cloned() else {
+                        break;
+                    };
+                    match this.take_welcome(&data).await {
+                        Err(err) if is_cert_pending(&err) => {}
+                        _ => break,
                     }
-                    Err(err) => tracing::debug!(%err, "still cannot tell whether the join worked"),
                 }
-            }
-        });
+            });
+        }
+        result
     }
 
-    async fn on_welcome(&self, data: &Value) -> ChatResult<()> {
+    fn welcomes(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+        self.welcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a welcome that waits will bring the group.
+    fn welcomed(&self, gid: &B64) -> bool {
+        let gid = gid.to_b64u();
+        self.welcomes()
+            .iter()
+            .any(|w| w["group_id"].as_str() == Some(&gid))
+    }
+
+    /// Whether the welcome is new to the list of those that wait.
+    fn keep_welcome(&self, data: &Value) -> bool {
+        let mut welcomes = self.welcomes();
+        let new = !welcomes.iter().any(|w| w["id"] == data["id"]);
+        if new {
+            welcomes.push(data.clone());
+        }
+        new
+    }
+
+    async fn take_welcome(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let item: WelcomeItem = parse(data, "welcome")?;
         let group: Group = self
             .api
@@ -1451,35 +1696,18 @@ impl<S: ClientStorage> Inner<S> {
                 None,
             )
             .await?;
-        // The inviter's certificate may still be on its way (a resolver that fetches over the
-        // network answers "pending" first): try again for a while before giving up.
-        let mut attempt = 0;
-        let joined = loop {
-            let r = {
-                let mut engine = self.engine.lock().await;
-                let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
-                Self::save(&engine);
-                r
-            };
-            match r {
-                Err(E2eeError::CertPending) if attempt < 40 => {
-                    attempt += 1;
-                    crate::rt::sleep(Duration::from_millis(200)).await;
-                }
-                Err(E2eeError::CertPending) => {
-                    // The key package was kept: take the welcome when a certificate arrives.
-                    let mut welcomes = self
-                        .welcomes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !welcomes.iter().any(|w| w["id"] == data["id"]) {
-                        welcomes.push(data.clone());
-                    }
-                    return Err(E2eeError::CertPending.into());
-                }
-                other => break other?,
-            }
+        let _one = self.group_guard(&item.group_id).await;
+        let joined = {
+            let mut engine = self.engine.lock().await;
+            let r = engine.process_welcome(&self.host, &item, &group, &*self.resolver);
+            Self::save(&engine);
+            r
         };
+        // The key package is kept while a certificate is on its way, so the welcome can wait.
+        if !matches!(joined, Err(E2eeError::CertPending)) {
+            self.welcomes().retain(|w| w["id"] != data["id"]);
+        }
+        let joined = joined?;
         let _ = self
             .api
             .call(
@@ -1490,32 +1718,33 @@ impl<S: ClientStorage> Inner<S> {
             )
             .await;
         if !joined.already_member {
-            self.catch_up(&item.group_id).await?;
+            if let Err(err) = self.catch_up_pass(&item.group_id).await {
+                tracing::debug!(%err, "catching up after a welcome failed");
+                self.settle_soon(item.group_id.clone(), None);
+            }
             self.keys_updated().await;
         }
         Ok(())
     }
 
-    /// Tries again the welcomes that waited in vain for a certificate.
-    pub(crate) async fn retry_welcomes(&self) {
-        let waiting = std::mem::take(
-            &mut *self
-                .welcomes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+    /// Tries again the welcomes that wait for a certificate.
+    pub(crate) async fn retry_welcomes(self: &Arc<Self>) {
+        let waiting = self.welcomes().clone();
         for item in waiting {
-            if let Err(err) = self.on_welcome(&item).await {
+            if b64_of(&item["group_id"]).is_ok_and(|g| self.is_settling(&g)) {
+                continue;
+            }
+            if let Err(err) = self.take_welcome(&item).await {
                 tracing::debug!(%err, "welcome failed again");
             }
         }
     }
 
-    async fn on_app_message(&self, data: &Value) -> ChatResult<()> {
+    async fn on_app_message(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let msg: AppMessage = parse(data, "mls.app_message")?;
         let mut outcome = self.process_app(&msg).await?;
         if outcome == AppMessageOutcome::PendingEpoch {
-            self.catch_up(&msg.group_id).await?;
+            self.catch_up_now(&msg.group_id).await?;
             outcome = self.process_app(&msg).await?;
         }
         match outcome {
@@ -1631,10 +1860,26 @@ impl<S: ClientStorage> Inner<S> {
     // ---- messages ------------------------------------------------------------
 
     pub(crate) async fn decrypt(&self, env: &Envelope) -> Decrypted {
-        let mut engine = self.engine.lock().await;
-        let d = engine.decrypt(env, &*self.resolver);
-        Self::save(&engine);
-        d
+        let (decrypted, proven) = {
+            let mut engine = self.engine.lock().await;
+            let d = engine.decrypt(env, &*self.resolver);
+            Self::save(&engine);
+            (d, engine.take_key_proven())
+        };
+        // A key that a message has proven may go to the vault now.
+        if proven {
+            self.upload_to_home_soon().await;
+        }
+        decrypted
+    }
+
+    /// The vault belongs to the home server; the engine and its keys are shared by all hosts.
+    async fn upload_to_home_soon(&self) {
+        if let Some(registry) = self.registry.upgrade()
+            && let Some(home) = registry.all().into_iter().find(|h| h.home)
+        {
+            home.vault_upload_soon().await;
+        }
     }
 
     /// Builds a [`Message`] from a stored envelope with `latest_edit` and `reactions`.
@@ -1712,7 +1957,7 @@ impl<S: ClientStorage> Inner<S> {
                 self.park(raw);
             } else {
                 tried.push(message.envelope.group_id.clone());
-                match self.catch_up(&message.envelope.group_id).await {
+                match self.catch_up_now(&message.envelope.group_id).await {
                     Ok(()) => message = self.message_from(raw).await?,
                     Err(err) => {
                         tracing::debug!(%err, "catching up failed; the message stays pending");
@@ -1799,11 +2044,11 @@ impl<S: ClientStorage> Inner<S> {
                     }
                 }
                 for gid in &groups {
-                    if let Err(err) = this.catch_up(gid).await {
+                    if let Err(err) = this.catch_up_now(gid).await {
                         tracing::debug!(%err, "catching up again failed");
                     }
                 }
-                this.rejoin_lost_groups(&[]).await;
+                this.retry_groups().await;
                 this.flush_edits().await;
                 if !groups.is_empty() {
                     this.keys_updated().await;
@@ -1826,7 +2071,7 @@ impl<S: ClientStorage> Inner<S> {
     /// Applies the queued edits, those of one message in their order; a message whose edit
     /// cannot be applied yet does not hold up the others. An edit that keeps failing is given
     /// up: the message is then reported as changed, without the edit.
-    async fn flush_edits(&self) {
+    async fn flush_edits(self: &Arc<Self>) {
         let _one = self.flushing.lock().await;
         let mut waiting: Vec<Value> = Vec::new();
         loop {
@@ -1912,7 +2157,7 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    async fn apply_edit(&self, data: &Value) -> ChatResult<()> {
+    async fn apply_edit(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let channel_id = data["channel_id"].as_str().unwrap_or_default().to_owned();
         let message_id = data["message_id"].as_str().unwrap_or_default().to_owned();
         let env: Envelope = parse(&data["edit"], "edit")?;
@@ -1925,7 +2170,7 @@ impl<S: ClientStorage> Inner<S> {
         if matches!(decrypted, Decrypted::PendingEpoch) {
             // The edit is from an epoch this device has not reached: catch up first. A failure
             // keeps the edit queued instead of dropping it.
-            self.catch_up(&env.group_id).await?;
+            self.catch_up_now(&env.group_id).await?;
             decrypted = self.decrypt(&env).await;
         }
         let edit = match decrypted {

@@ -60,9 +60,29 @@ struct Directory(
     Arc<std::sync::OnceLock<HttpCertResolver>>,
     Arc<RwLock<HashSet<String>>>,
     Arc<Notify>,
+    /// Set for a resolver that has fetched nothing yet: each session is "pending" the first
+    /// time it is asked about.
+    Arc<RwLock<Option<AskedSessions>>>,
 );
 
+type AskedSessions = HashSet<(String, String)>;
+
 impl Directory {
+    /// The same certificates, with a cache of its own: what one device can resolve.
+    fn own(&self) -> Self {
+        Self(
+            self.0.clone(),
+            self.1.clone(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    fn make_cold(&self) {
+        *self.4.write().unwrap() = Some(HashSet::new());
+    }
+
     fn hold(&self, fid: &str) {
         self.2.write().unwrap().insert(fid.to_owned());
     }
@@ -82,6 +102,12 @@ impl CertResolver for Directory {
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         if self.2.read().unwrap().contains(&fid.to_string()) {
+            return Lookup::Pending;
+        }
+        if let Some(asked) = self.4.write().unwrap().as_mut()
+            && asked.insert((fid.to_string(), session_id.to_string()))
+        {
+            self.3.notify_one();
             return Lookup::Pending;
         }
         match self
@@ -406,6 +432,7 @@ impl World {
             events: None,
             dir: self.data.path().to_path_buf(),
             via: self.via.clone(),
+            directory: None,
         };
         dev.boot(self).await;
         dev
@@ -421,6 +448,8 @@ struct Dev {
     dir: PathBuf,
     /// A fault proxy in front of the HTTP API (the gateway connects directly).
     via: Option<String>,
+    /// A certificate resolver of its own, instead of the world's.
+    directory: Option<Directory>,
 }
 
 impl Dev {
@@ -437,7 +466,7 @@ impl Dev {
             config,
             self.source.clone(),
             store,
-            Arc::new(world.directory.clone()),
+            Arc::new(self.directory.as_ref().unwrap_or(&world.directory).clone()),
         )
         .await
         .unwrap();
@@ -4246,6 +4275,8 @@ struct Fault {
     contains: String,
     left: usize,
     after: bool,
+    /// Instead of failing, the request is only held back this long.
+    delay: Option<Duration>,
 }
 
 #[derive(Clone, Default)]
@@ -4258,21 +4289,42 @@ impl Faults {
             contains: contains.to_owned(),
             left: n,
             after,
+            delay: None,
         });
+    }
+
+    fn delay_next(&self, method: &str, contains: &str, n: usize, delay: Duration) {
+        self.0.lock().unwrap().push(Fault {
+            method: method.to_owned(),
+            contains: contains.to_owned(),
+            left: n,
+            after: false,
+            delay: Some(delay),
+        });
+    }
+
+    /// How often a fault has applied, out of the `usize::MAX` times each was added with.
+    fn used(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| usize::MAX - f.left)
+            .sum()
     }
 
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
 
-    /// The fault that applies to this request, if any (`Some(after)`).
-    fn take(&self, method: &str, uri: &str) -> Option<bool> {
+    /// The fault that applies to this request, if any (`Some((after, delay))`).
+    fn take(&self, method: &str, uri: &str) -> Option<(bool, Option<Duration>)> {
         let mut faults = self.0.lock().unwrap();
         let f = faults
             .iter_mut()
             .find(|f| f.left > 0 && f.method == method && uri.contains(&f.contains))?;
         f.left -= 1;
-        Some(f.after)
+        Some((f.after, f.delay))
     }
 }
 
@@ -4306,7 +4358,13 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
                     .path_and_query()
                     .map_or_else(String::new, |p| p.as_str().to_owned());
                 let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-                let fault = faults.take(parts.method.as_str(), &uri);
+                let fault = match faults.take(parts.method.as_str(), &uri) {
+                    Some((_, Some(delay))) => {
+                        tokio::time::sleep(delay).await;
+                        None
+                    }
+                    other => other.map(|(after, _)| after),
+                };
                 if fault == Some(false) {
                     return bad();
                 }
@@ -4574,6 +4632,22 @@ async fn a_lost_group_is_joined_again_until_it_works() {
     alice.expect_text(&general, "back").await;
     alice.c().send_text(&general, "welcome back").await.unwrap();
     bob.expect_text(&general, "welcome back").await;
+    // The mark itself: a group that is there but has to be joined again (a commit did not
+    // fit) stays marked while the joining fails, over a restart.
+    bob.c().mark_rejoin_for_tests(&gid).await.unwrap();
+    bob.stop();
+    faults.fail_next("GET", "/group-info", usize::MAX, false);
+    bob.boot(&w).await;
+    bob.stop();
+    faults.clear();
+    faults.delay_next("POST", "/commits", usize::MAX, Duration::ZERO);
+    bob.boot(&w).await;
+    eventually("the marked group joined again", || async {
+        faults.used() >= 1
+    })
+    .await;
+    bob.c().send_text(&general, "joined again").await.unwrap();
+    alice.expect_text(&general, "joined again").await;
     alice.stop();
     bob.stop();
 }
@@ -4745,6 +4819,12 @@ async fn a_renewal_during_the_start_is_applied_and_reported_once() {
     let (url, calls) = renewal_stub(Some(renewed.clone())).await;
     let (client, _events, tokens, renewals) = start_renewing(&w, &one, &url, saved).await.unwrap();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Already the new one, before anything has passed the renewal on.
+    let first = client.send_text(&general, "at once").await.unwrap();
+    assert_eq!(
+        first.envelope.cert_serial,
+        serial_to_uint64s(renewed.serial()).unwrap()
+    );
     let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
     client.keep_session(tokens, renewals, move |e| {
         let _ = tx.send(e);
@@ -5009,8 +5089,41 @@ async fn a_replaced_vault_can_be_restored() {
     two.stop();
 }
 
-/// R15: a key another member shared reaches the backup without being asked to. (The order
-/// inside `keys_updated` that R15 is about is not observable here: this passes either way.)
+/// R15, Q7: a shared key that is first proven by opening history reaches the backup, though
+/// nothing else happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_proven_by_reading_history_reaches_the_vault() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let _alone = UPLOAD_INTERVAL.lock().await;
+    harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "before carol").await.unwrap();
+    carol.c().vault_create_recovery_code().await.unwrap();
+    carol.c().vault_upload().await.unwrap();
+    join(&alice, &community_id, &carol).await;
+    // Asks for the key; nothing reads the history while the answer and the uploads it starts
+    // come and go.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    carol
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(carol.texts(&general).await, ["before carol"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = carol.c().vault_upload().await.unwrap();
+    harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
+    assert_eq!(left, 0, "keys left out");
+    alice.c().close();
+    carol.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_key_is_in_the_next_vault_upload() {
     let Some(mut w) = World::new().await else {
@@ -5035,4 +5148,173 @@ async fn a_shared_key_is_in_the_next_vault_upload() {
     assert_eq!(left, 0, "keys left out");
     alice.c().close();
     carol.stop();
+}
+
+/// Q1: certificates that do not come hold up neither `Ready` nor the sign-in, and the groups
+/// are joined by themselves once they do.
+#[tokio::test(flavor = "multi_thread")]
+async fn ready_does_not_wait_for_certificates() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    bob.stop();
+    let own = w.directory.own();
+    bob.directory = Some(own.clone());
+    bob.boot(&w).await;
+    own.hold(&alice_fid);
+    let mut channels = Vec::new();
+    for _ in 0..4 {
+        let (community_id, general) = community(&alice).await;
+        join(&alice, &community_id, &bob).await;
+        channels.push(general);
+    }
+    eventually("Bob's welcomes", || welcomes(&w, &bob, 4)).await;
+    bob.stop();
+    let began = std::time::Instant::now();
+    bob.boot(&w).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "ready took {took:?}");
+    bob.c().retry_pending_when(Arc::clone(&own.3));
+    own.release(&alice_fid);
+    eventually("the welcomes taken", || welcomes(&w, &bob, 0)).await;
+    for general in &channels {
+        alice.c().send_text(general, "hello").await.unwrap();
+        bob.expect_text(general, "hello").await;
+    }
+    alice.c().close();
+    bob.stop();
+}
+
+/// Q1: a request that is never answered holds up `Ready` and the other groups no more than
+/// that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_that_gets_no_answer_holds_up_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (first, silent) = community(&alice).await;
+    join(&alice, &first, &bob).await;
+    let (second, general) = community(&alice).await;
+    join(&alice, &second, &bob).await;
+    let sent = alice.c().send_text(&silent, "one").await.unwrap();
+    bob.expect_text(&silent, "one").await;
+    bob.stop();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.delay_next(
+        "GET",
+        &format!("/mls/groups/{}/commits", sent.envelope.group_id),
+        usize::MAX,
+        Duration::from_secs(3600),
+    );
+    bob.via = Some(url);
+    let began = std::time::Instant::now();
+    bob.boot(&w).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "ready took {took:?}");
+    alice.c().send_text(&general, "two").await.unwrap();
+    bob.expect_text(&general, "two").await;
+    bob.c().send_text(&general, "three").await.unwrap();
+    alice.c().close();
+    bob.stop();
+}
+
+/// Q2: joining a lost group again with a resolver that has fetched nothing yet, as after a
+/// page load.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_group_is_joined_again_with_certificates_on_their_way() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &carol).await;
+    let sent = alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    let gid = sent.envelope.group_id.to_b64u();
+    bob.c().forget_group_for_tests(&gid).await.unwrap();
+    bob.stop();
+    let own = w.directory.own();
+    own.make_cold();
+    bob.directory = Some(own.clone());
+    bob.boot(&w).await;
+    bob.c().retry_pending_when(Arc::clone(&own.3));
+    let client = bob.c().clone();
+    let channel = general.clone();
+    eventually("Bob sends again", || {
+        let (client, channel) = (client.clone(), channel.clone());
+        async move { client.send_text(&channel, "back").await.is_ok() }
+    })
+    .await;
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
+/// Q6: a commit whose certificate is late waits for it; the group is not thrown away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_certificate_does_not_drop_the_group() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    bob.stop();
+    let own = w.directory.own();
+    bob.directory = Some(own.clone());
+    bob.boot(&w).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &carol).await;
+    let sent = carol.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    bob.c().retry_pending_when(Arc::clone(&own.3));
+    own.hold(&carol_fid);
+    carol
+        .c()
+        .rejoin_group_for_tests(&sent.envelope.group_id.to_b64u())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    own.release(&carol_fid);
+    bob.c().send_text(&general, "still here").await.unwrap();
+    alice.expect_text(&general, "still here").await;
+    alice.stop();
+    carol.c().close();
+    bob.stop();
+}
+
+/// Q9: keys that are uploaded while the backup is being made do not cost it its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_during_the_making_of_a_backup_waits_for_it() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    let (_, general) = community(&one).await;
+    one.c().send_text(&general, "a key").await.unwrap();
+    one.stop();
+    let (url, faults) = fault_proxy(&w.url).await;
+    one.via = Some(url);
+    one.boot(&w).await;
+    faults.delay_next("POST", "/vault", 1, Duration::from_secs(3));
+    let client = one.c().clone();
+    let making = tokio::spawn(async move { client.vault_create_recovery_code().await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    one.c().vault_upload().await.unwrap();
+    making.await.unwrap().unwrap();
+    assert!(one.c().vault_status().await.unwrap().this_device_holds_key);
+    one.stop();
 }

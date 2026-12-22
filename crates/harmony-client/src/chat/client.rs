@@ -366,6 +366,7 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn retry_pending(&self) {
         for host in self.registry.all() {
             host.retry_welcomes().await;
+            host.retry_groups().await;
             host.keys_updated().await;
         }
     }
@@ -399,6 +400,22 @@ impl<S: ClientStorage> ChatClient<S> {
         self.inner
             .external_join(&gid, harmony_e2ee::wire::CommitKind::Resync)
             .await
+    }
+
+    /// Notes that a group has to be joined again, as a commit that did not fit does; for tests.
+    ///
+    /// # Errors
+    ///
+    /// If the id is malformed or storage fails.
+    #[doc(hidden)]
+    pub async fn mark_rejoin_for_tests(&self, group_id: &str) -> ChatResult<()> {
+        let gid = harmony_e2ee::B64::decode(group_id)
+            .map(harmony_e2ee::B64)
+            .ok_or_else(|| ChatError::protocol("group id"))?;
+        let mut engine = self.inner.engine.lock().await;
+        engine.set_rejoin(&self.inner.host, &gid)?;
+        super::inner::Inner::save(&engine);
+        Ok(())
     }
 
     /// Drops the encryption state of a group, as a crash in the middle of a join did; for tests.
