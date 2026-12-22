@@ -10,7 +10,8 @@
 
 use std::{
     fmt::Write as _,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::atomic::Ordering,
 };
 
 use axum::{
@@ -213,31 +214,85 @@ pub async fn page(State(state): State<AppState>, Path(code): Path<String>) -> Re
     html(StatusCode::OK, &subject.headline, &body)
 }
 
-/// The caller's address: the peer, or the forwarded one when the peer is a proxy next to us.
-pub(super) fn client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
-    let peer = extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip());
-    let proxied = peer.is_none_or(|ip| match ip {
+/// The address a request is counted under.
+struct Client {
+    /// An IPv4 address, or the /64 of an IPv6 one: a whole network is one customer's.
+    key: String,
+    /// Loopback or private: it may stand for everyone behind a proxy or a gateway.
+    private: bool,
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-    });
-    if proxied
-        && let Some(forwarded) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next_back())
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.len() < 64)
-    {
-        return forwarded.to_owned();
     }
-    peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
+}
+
+/// A forwarded entry as an address; some proxies add a port or brackets.
+fn parse_address(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| entry.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
+}
+
+/// The caller's address: the peer, or, when the peer is private (a proxy), the entry of
+/// `X-Forwarded-For` that the outermost of the `hops` trusted proxies appended.
+fn client(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> Client {
+    let peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
+    let forwarded = (hops > 0 && peer.is_none_or(is_private))
+        .then(|| {
+            headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .rev()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(',').rev())
+                .nth(hops - 1)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() < 64)
+        })
+        .flatten();
+    let ip = match forwarded {
+        Some(entry) => match parse_address(entry) {
+            Some(ip) => Some(ip.to_canonical()),
+            None => {
+                return Client {
+                    key: entry.to_owned(),
+                    private: false,
+                };
+            }
+        },
+        None => peer,
+    };
+    let key = match ip {
+        Some(IpAddr::V6(v6)) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        Some(ip) => ip.to_string(),
+        None => "unknown".to_owned(),
+    };
+    Client {
+        key,
+        private: ip.is_some_and(is_private),
+    }
+}
+
+/// The key to limit a caller's address by.
+pub(super) fn client_ip(state: &AppState, headers: &HeaderMap, extensions: &Extensions) -> String {
+    client(state.config.trusted_proxy_hops, headers, extensions).key
 }
 
 /// Sign-ins and key trials one address may start in [`START_WINDOW`]. Each stores a row, and
 /// anyone may ask.
 const MAX_STARTS: usize = 60;
+/// The same for a private address, which may stand for every user of the server.
+const MAX_PRIVATE_STARTS: usize = 20 * MAX_STARTS;
 const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Counts a start of `what` against the caller's address.
@@ -247,10 +302,29 @@ pub(super) fn limit_starts(
     headers: &HeaderMap,
     extensions: &Extensions,
 ) -> Result<(), ApiError> {
-    let key = format!("{what}:{}", client_ip(headers, extensions));
+    let client = client(state.config.trusted_proxy_hops, headers, extensions);
+    let key = format!("{what}:{}", client.key);
+    let max = if client.private {
+        // More than one address would send: say once that they are not told apart.
+        if state
+            .start_limits
+            .check(&format!("shared:{key}"), MAX_STARTS, START_WINDOW)
+            .is_err()
+            && !state.warned_shared_address.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                address = %client.key,
+                "many {what} come from one private address; if it is a proxy's or a \
+                 gateway's, set HARMONY_TRUSTED_PROXY_HOPS or have it send X-Forwarded-For"
+            );
+        }
+        MAX_PRIVATE_STARTS
+    } else {
+        MAX_STARTS
+    };
     state
         .start_limits
-        .check(&key, MAX_STARTS, START_WINDOW)
+        .check(&key, max, START_WINDOW)
         .map_err(|_| {
             ApiError::new(ErrorCode::RateLimited)
                 .detail(format!("too many {what}; wait a few minutes"))
@@ -308,7 +382,7 @@ pub async fn signup(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("3600"));
         response
     };
-    let ip = client_ip(request.headers(), request.extensions());
+    let ip = client_ip(&state, request.headers(), request.extensions());
     if state
         .signup_limits
         .check(&format!("signup-ip:{ip}"), PER_IP_PER_HOUR, HOUR)

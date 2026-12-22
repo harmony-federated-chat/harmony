@@ -22,6 +22,7 @@ use super::{
     resolver::{CertResolver, CertStatus},
 };
 use crate::{
+    repo::sessions::MAX_OPEN_STARTS,
     auth::{hash_secret, random_string},
     gateway::{AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey},
     identity::now_secs,
@@ -150,12 +151,20 @@ impl FsatRepo {
         Self { pool }
     }
 
-    /// Stores a challenge nonce until `expires_at`.
+    /// Stores a challenge nonce until `expires_at`. Beyond [`MAX_OPEN_STARTS`] unused ones the
+    /// oldest are forgotten, which can only make their key trial fail.
     ///
     /// # Errors
     ///
     /// The database error.
     pub async fn create_challenge(&self, nonce: &str, expires_at: u64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "DELETE FROM key_trial_challenges WHERE nonce IN (SELECT nonce \
+             FROM key_trial_challenges WHERE used_at IS NULL ORDER BY expires_at DESC OFFSET $1)",
+        )
+        .bind(MAX_OPEN_STARTS - 1)
+        .execute(&self.pool)
+        .await?;
         sqlx::query("INSERT INTO key_trial_challenges (nonce, expires_at) VALUES ($1, $2)")
             .bind(nonce)
             .bind(secs(expires_at))

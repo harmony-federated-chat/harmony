@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Server: the address limits take a `HARMONY_TRUSTED_PROXY_HOPS` setting (default 1) for chains of proxies, or 0 to ignore `X-Forwarded-For`; a private address, which may stand for all users, may start 1200 sign-ins or key trials in 5 minutes instead of 60, with one warning in the log. IPv6 clients count by their /64. At most 10,000 sign-ins and 10,000 key trials are open on the server, the oldest making room, and each rate limiter holds at most 50,000 keys.
 - Server: blocking a server in a community now stops its members who are already in: they get no more events or notifications, are not shown as present, leave voice rooms, and their devices are removed from the encryption groups. They stay members, so lifting the block brings them back. `ready` and `GET /me/read-states` leave such a community out instead of failing.
 - Server: moving a channel to another category needs `MANAGE_ROLES` as well when that changes its effective overwrites. `PUT .../channels/positions` treats channels the caller cannot see as unknown and needs `MANAGE_CHANNELS` in every channel it moves.
 - Server: creating a webhook needs to view its channel; webhooks of hidden channels are left out of the list and events, and changing or deleting them answers `404`.

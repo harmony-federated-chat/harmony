@@ -45,6 +45,8 @@ pub struct AppState {
     pub signup_limits: Arc<crate::chat::RateLimiter>,
     /// Rate limits of the requests that store a row for anyone who asks.
     pub(crate) start_limits: Arc<crate::chat::RateLimiter>,
+    /// Whether the log already said that one private address stands for many clients.
+    pub(crate) warned_shared_address: Arc<std::sync::atomic::AtomicBool>,
     /// The extensions that store messages, for migrations (core §12).
     pub migration: Arc<crate::migration::Migration>,
     /// The voice media server, when one is running (started by the binary from
@@ -122,6 +124,7 @@ impl AppState {
             signup,
             signup_limits: Arc::new(crate::chat::RateLimiter::default()),
             start_limits: Arc::new(crate::chat::RateLimiter::default()),
+            warned_shared_address: Arc::default(),
             voice_sfu: None,
             migration,
         }

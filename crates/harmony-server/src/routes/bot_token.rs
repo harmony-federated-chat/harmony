@@ -61,7 +61,7 @@ async fn token(
     Extension(failures): Extension<Arc<Failures>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(request.headers(), request.extensions());
+    let ip = client_ip(&state, request.headers(), request.extensions());
     let key = extract_bearer(request.headers()).map(str::to_owned);
     let bytes: Bytes = axum::body::to_bytes(request.into_body(), 4096)
         .await

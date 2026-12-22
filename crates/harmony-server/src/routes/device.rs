@@ -143,7 +143,7 @@ async fn authorize(
     Extension(limits): Extension<Arc<Limits>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(request.headers(), request.extensions());
+    let ip = client_ip(&state, request.headers(), request.extensions());
     let bytes = axum::body::to_bytes(request.into_body(), 4096)
         .await
         .map_err(|_| ApiError::new(ErrorCode::PayloadTooLarge))?;

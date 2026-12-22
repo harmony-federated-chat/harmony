@@ -185,3 +185,173 @@ async fn starting_a_sign_in_or_a_key_trial_is_limited_per_address() {
         assert_ne!(ask("203.0.113.8").await, StatusCode::TOO_MANY_REQUESTS);
     }
 }
+
+const AUTHORIZE: &str = "/.p2/core/v1/auth/authorize";
+
+/// Asks for a sign-in as the proxy would pass it on; the request is refused for its missing
+/// parameters, after the address limit counted it.
+async fn ask(app: &axum::Router, forwarded: &str) -> StatusCode {
+    let headers = [("x-forwarded-for", forwarded)];
+    common::send(app, "GET", AUTHORIZE, None, &headers, None)
+        .await
+        .status()
+}
+
+/// Uses up the limit of the address `forwarded` names.
+async fn use_up(app: &axum::Router, forwarded: &str) {
+    for _ in 0..60 {
+        assert_ne!(ask(app, forwarded).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(ask(app, forwarded).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn behind_two_proxies_the_clients_are_counted_apart() {
+    let app = common::with_config(&[("HARMONY_TRUSTED_PROXY_HOPS", "2")]);
+    use_up(&app, "203.0.113.7, 198.51.100.1").await;
+    assert_ne!(
+        ask(&app, "203.0.113.8, 198.51.100.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // What the client itself put in front changes nothing.
+    assert_eq!(
+        ask(&app, "192.0.2.1, 203.0.113.7, 198.51.100.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn without_a_proxy_the_header_of_the_client_is_not_believed() {
+    let app = common::with_config(&[("HARMONY_TRUSTED_PROXY_HOPS", "0")]);
+    for i in 0..60 {
+        ask(&app, &format!("203.0.113.{i}")).await;
+    }
+    assert_eq!(
+        ask(&app, "203.0.113.200").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn a_private_address_stands_for_many_and_gets_a_much_higher_limit() {
+    let app = common::with_config(&[]);
+    for address in ["10.89.0.1", "::ffff:192.168.1.1", "fd00::1"] {
+        for _ in 0..200 {
+            assert_ne!(
+                ask(&app, address).await,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{address}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_addresses_of_one_ipv6_network_share_the_limit() {
+    let app = common::with_config(&[]);
+    use_up(&app, "2001:db8:1:2::1").await;
+    assert_eq!(
+        ask(&app, "2001:db8:1:2:ffff::9").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_ne!(
+        ask(&app, "2001:db8:1:3::1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // IPv4 written as IPv6 is not one network.
+    use_up(&app, "::ffff:203.0.113.7").await;
+    assert_ne!(
+        ask(&app, "::ffff:203.0.113.8").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// The most sign-ins, and the most key trials, that may be open on the server at once.
+const MAX_OPEN: i64 = 10_000;
+
+async fn count(pool: &PgPool, sql: &str, tag: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(tag)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_flood_of_sign_ins_pushes_the_oldest_ones_out() {
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let tag = Uuid::new_v4().simple().to_string();
+    // A flood, older than the sign-in that follows.
+    sqlx::query(
+        "INSERT INTO login_attempts (state_hash, nonce, idp_code_verifier, redirect_uri, \
+         code_challenge, expires_at) SELECT convert_to($1 || n, 'UTF8'), $1, 'v', 'r', 'c', \
+         now() + interval '1 minute' + n * interval '1 microsecond' \
+         FROM generate_series(1, $2) n",
+    )
+    .bind(&tag)
+    .bind(MAX_OPEN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let attempt = harmony_server::repo::sessions::LoginAttempt {
+        nonce: format!("real-{tag}"),
+        idp_code_verifier: "v".into(),
+        redirect_uri: "r".into(),
+        client_state: None,
+        code_challenge: "c".into(),
+        client_hint: None,
+    };
+    let repo = harmony_server::repo::sessions::SessionRepo::new(pool.clone());
+    repo.create_login_attempt(format!("hash-{tag}").as_bytes(), &attempt, 600)
+        .await
+        .unwrap();
+    let flood = count(
+        &pool,
+        "SELECT count(*) FROM login_attempts WHERE nonce = $1",
+        &tag,
+    )
+    .await;
+    assert!(flood < MAX_OPEN, "{flood} of the flood are left");
+    assert!(exists(&pool, "login_attempts", "nonce", &attempt.nonce).await);
+    sqlx::query("DELETE FROM login_attempts WHERE nonce = $1 OR nonce = $2")
+        .bind(&tag)
+        .bind(&attempt.nonce)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_flood_of_key_trials_pushes_the_oldest_challenges_out() {
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let tag = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO key_trial_challenges (nonce, expires_at) \
+         SELECT $1 || '-' || n, extract(epoch FROM now())::bigint + 60 \
+         FROM generate_series(1, $2) n",
+    )
+    .bind(&tag)
+    .bind(MAX_OPEN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = harmony_server::router(common::state(common::config(&[]), pool.clone()));
+    let response = common::get(&app, "/.p2/core/v1/session/auth").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let flood = count(
+        &pool,
+        "SELECT count(*) FROM key_trial_challenges WHERE starts_with(nonce, $1)",
+        &tag,
+    )
+    .await;
+    assert!(flood < MAX_OPEN, "{flood} of the flood are left");
+    sqlx::query("DELETE FROM key_trial_challenges WHERE starts_with(nonce, $1)")
+        .bind(&tag)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

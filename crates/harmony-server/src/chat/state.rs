@@ -111,10 +111,20 @@ impl ChatServices {
     }
 }
 
+/// The most keys a [`RateLimiter`] counts at once.
+const MAX_KEYS: usize = 50_000;
+
+#[derive(Debug, Default)]
+struct Hits {
+    by_key: HashMap<String, VecDeque<Instant>>,
+    /// The keys, oldest first: a full table forgets that one, without looking at the others.
+    order: VecDeque<String>,
+}
+
 /// A sliding-window rate limiter keyed by string (spec §7).
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    hits: Mutex<Hits>,
 }
 
 impl RateLimiter {
@@ -129,10 +139,16 @@ impl RateLimiter {
             .hits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() > 50_000 {
-            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
+        let Hits { by_key, order } = &mut *map;
+        if !by_key.contains_key(key) {
+            if by_key.len() >= MAX_KEYS
+                && let Some(oldest) = order.pop_front()
+            {
+                by_key.remove(&oldest);
+            }
+            order.push_back(key.to_owned());
         }
-        let queue = map.entry(key.to_owned()).or_default();
+        let queue = by_key.entry(key.to_owned()).or_default();
         while queue
             .front()
             .is_some_and(|t| now.duration_since(*t) >= window)
@@ -337,5 +353,23 @@ impl ChatState {
             super::approvals::check_foreign(self, &caller.fid).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::*;
+
+    #[test]
+    fn the_table_of_a_limiter_does_not_grow_without_end() {
+        let limiter = RateLimiter::default();
+        let window = Duration::from_secs(600);
+        for i in 0..50_100 {
+            limiter.check(&i.to_string(), 2, window).unwrap();
+        }
+        assert!(limiter.hits.lock().unwrap().by_key.len() <= 50_000);
+        // The newest keys are still counted.
+        limiter.check("50099", 2, window).unwrap();
+        assert!(limiter.check("50099", 2, window).is_err());
     }
 }

@@ -91,6 +91,9 @@ pub struct Config {
     pub oidc_discovery_url: Option<String>,
     /// Pocket ID setup; `None` skips it.
     pub pocket_id: Option<PocketIdConfig>,
+    /// Proxies in front of the server whose `X-Forwarded-For` entry is believed, when the
+    /// connection comes from a private address. `0` never reads the header.
+    pub trusted_proxy_hops: usize,
     /// Largest accepted request body, after decompression.
     pub max_body_bytes: usize,
     /// Time a request may take before it is answered with 408.
@@ -422,6 +425,7 @@ struct FileConfig {
     pocket_id_api_key: Option<String>,
     internal_url: Option<String>,
     admin_email: Option<String>,
+    trusted_proxy_hops: Option<u64>,
     max_body_bytes: Option<u64>,
     request_timeout_secs: Option<u64>,
     database_connect_timeout_secs: Option<u64>,
@@ -476,22 +480,24 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 
     /// A positive integer setting.
     fn number(&mut self, env: &str, file: Option<u64>, default: u64) -> u64 {
-        let value = match (self.lookup)(env).filter(|v| !v.is_empty()) {
-            Some(raw) => {
-                let Ok(n) = raw.parse::<u64>() else {
-                    self.problems
-                        .push(format!("{env} must be a whole number, got {raw:?}"));
-                    return default;
-                };
-                n
-            }
-            None => file.unwrap_or(default),
-        };
+        let value = self.whole_number(env, file, default);
         if value == 0 {
             self.problems.push(format!("{env} must be greater than 0"));
             return default;
         }
         value
+    }
+
+    /// An integer setting where 0 means something.
+    fn whole_number(&mut self, env: &str, file: Option<u64>, default: u64) -> u64 {
+        match (self.lookup)(env).filter(|v| !v.is_empty()) {
+            Some(raw) => raw.parse::<u64>().unwrap_or_else(|_| {
+                self.problems
+                    .push(format!("{env} must be a whole number, got {raw:?}"));
+                default
+            }),
+            None => file.unwrap_or(default),
+        }
     }
 }
 
@@ -645,6 +651,11 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 
         let pocket_id = self.pocket_id();
 
+        let trusted_proxy_hops = self.whole_number(
+            "HARMONY_TRUSTED_PROXY_HOPS",
+            self.file.trusted_proxy_hops,
+            1,
+        );
         let max_body_bytes = self.number(
             "HARMONY_MAX_BODY_BYTES",
             self.file.max_body_bytes,
@@ -706,6 +717,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             log_level,
             oidc_discovery_url,
             pocket_id,
+            trusted_proxy_hops: usize::try_from(trusted_proxy_hops).unwrap_or(usize::MAX),
             max_body_bytes: usize::try_from(max_body_bytes).unwrap_or(usize::MAX),
             request_timeout: Duration::from_secs(request_timeout_secs),
             database_connect_timeout: Duration::from_secs(connect_timeout_secs),

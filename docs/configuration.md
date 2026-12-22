@@ -50,6 +50,7 @@ password are never printed.
 | `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW` | `community_creation_foreign_allow` | empty | Comma-separated server domains (an array in the TOML file) that `allowlist` admits. |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
+| `HARMONY_TRUSTED_PROXY_HOPS` | `trusted_proxy_hops` | `1` | Proxies in front of the server, for the limits per client address: see "Client addresses" below. `0` never reads `X-Forwarded-For`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
 | `HARMONY_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` | `30` | Time a request may take before it gets 408. |
 | `HARMONY_DATABASE_CONNECT_TIMEOUT_SECS` | `database_connect_timeout_secs` | `60` | How long startup waits for the database, retrying with backoff. |
@@ -88,6 +89,27 @@ the `X-Request-Id` response header. A client may send its own `X-Request-Id`
 (up to 64 characters of `A-Z a-z 0-9 - _`); anything else is replaced by a
 generated UUID. Logs contain the method, path, status and latency of a
 request, and never the query string, headers or bodies.
+
+## Client addresses
+
+Requests that anyone may send (starting a sign-in or a key trial, answering one,
+invalidation notices, device authorizations, invite signups, wrong bot keys) are
+limited per client address; an IPv6 client counts by its /64.
+
+The address is that of the connection. When that is a loopback or private
+address, it is taken from `X-Forwarded-For` instead: the entry that the
+outermost of `HARMONY_TRUSTED_PROXY_HOPS` proxies appended.
+
+- One reverse proxy: the default, `1`. The proxy must set or append the header.
+- A CDN or second proxy in front of yours: `2`, and both must append to it.
+- No proxy, but connections arriving from a private address (a published port
+  of a rootless Podman container): `0`, or clients could forge their address.
+
+A private address may stand for every user (a proxy that sends no header, or a
+container network that hides the clients), so starting sign-ins and key trials
+allows it 1200 requests in 5 minutes instead of 60, and the log warns once. With
+a shared address the limit protects much less and one client can still use it up
+for all: pass the real addresses on where you can.
 
 ## HTTP behaviour
 
