@@ -486,8 +486,25 @@ async fn vault_records_wrappers_and_limits() {
     let (_, list) = w.get(&alice, "/vault/records?limit=2").await;
     assert_eq!(list["items"].as_array().unwrap().len(), 2);
     assert!(list["next"].is_string());
+    // R7: records sealed for another vault are refused; the vault named in the request counts.
+    let more = |vault: &str| json!({ "vault_id": vault, "records": [{ "id": harmony_server::chat::ulid(), "nonce": b64u(&[3u8; 24]), "ciphertext": b64u(&[4u8; 100]) }] });
+    let (status, body) = w
+        .post(
+            &alice,
+            "/vault/records",
+            more(&harmony_server::chat::ulid()),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "VAULT_REPLACED")
+    );
     let (_, vault) = w.get(&alice, "/vault").await;
-    assert_eq!(vault["record_count"], 3);
+    assert_eq!(vault["record_count"], 3, "nothing was stored");
+    let (status, _) = w.post(&alice, "/vault/records", more(&vid)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, vault) = w.get(&alice, "/vault").await;
+    assert_eq!(vault["record_count"], 4);
     let (status, _) = w.get(&bob, "/vault/records").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "vaults are per actor");
     let (status, _) = w

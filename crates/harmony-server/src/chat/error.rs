@@ -29,6 +29,8 @@ pub enum ChatCode {
     CommitConflict,
     NotEntitled,
     AlreadyExists,
+    /// The key backup named by the request was deleted or replaced.
+    VaultReplaced,
     InviteInvalid,
     PayloadTooLarge,
     CertUnverifiable,
@@ -65,6 +67,7 @@ impl ChatCode {
             Self::CommitConflict => "COMMIT_CONFLICT",
             Self::NotEntitled => "NOT_ENTITLED",
             Self::AlreadyExists => "ALREADY_EXISTS",
+            Self::VaultReplaced => "VAULT_REPLACED",
             Self::InviteInvalid => "INVITE_INVALID",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             Self::CertUnverifiable => "CERT_UNVERIFIABLE",
@@ -103,6 +106,7 @@ impl ChatCode {
             | Self::CommitConflict
             | Self::NotEntitled
             | Self::AlreadyExists
+            | Self::VaultReplaced
             | Self::DmRequestPending
             | Self::GatewayRequired => StatusCode::CONFLICT,
             Self::InviteInvalid => StatusCode::GONE,

@@ -263,6 +263,9 @@ struct Record {
 
 #[derive(Deserialize)]
 struct AppendBody {
+    /// The vault the records are sealed for; older clients do not say.
+    #[serde(default)]
+    vault_id: Option<String>,
     records: Vec<Record>,
 }
 
@@ -304,6 +307,19 @@ async fn append(
     }
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
+    // Locked, so that the vault is not replaced before the records are in.
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT vault_id FROM chat_vaults WHERE fid = $1 FOR SHARE")
+            .bind(&caller.fid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let current = current.ok_or_else(ChatError::not_found)?;
+    if body.vault_id.is_some_and(|id| id != current) {
+        return Err(ChatError::new(
+            ChatCode::VaultReplaced,
+            "the key backup was replaced",
+        ));
+    }
     for r in &body.records {
         sqlx::query(
             "INSERT INTO chat_vault_records (fid, id, nonce, ciphertext, created_at) \
