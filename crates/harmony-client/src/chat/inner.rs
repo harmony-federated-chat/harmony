@@ -1895,10 +1895,10 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn on_app_message(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let msg: AppMessage = parse(data, "mls.app_message")?;
-        let mut outcome = self.process_app(&msg).await?;
+        let (mut outcome, mut saved) = self.process_app(&msg).await?;
         if outcome == AppMessageOutcome::PendingEpoch {
             self.catch_up_now(&msg.group_id).await?;
-            outcome = self.process_app(&msg).await?;
+            (outcome, saved) = self.process_app(&msg).await?;
         }
         match outcome {
             AppMessageOutcome::PendingEpoch => return Ok(()), // stays queued on the host
@@ -1907,6 +1907,9 @@ impl<S: ClientStorage> Inner<S> {
             }
             AppMessageOutcome::RequestKey { .. } | AppMessageOutcome::Ignored => {}
         }
+        // The host keeps the message until what it carried is stored. An ignored one waits
+        // too: it may have come again after a write that failed.
+        saved.await?;
         let _ = self
             .api
             .call(
@@ -1919,11 +1922,18 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    async fn process_app(&self, msg: &AppMessage) -> ChatResult<AppMessageOutcome> {
+    /// The outcome, and a wait for the write of the state after it.
+    async fn process_app(
+        &self,
+        msg: &AppMessage,
+    ) -> ChatResult<(
+        AppMessageOutcome,
+        impl Future<Output = ChatResult<()>> + Send + use<S>,
+    )> {
         let mut engine = self.engine.lock().await;
         let r = engine.process_app_message(msg, &*self.resolver);
-        Self::save(&engine);
-        Ok(r?)
+        let saved = Self::save_for_good(&engine);
+        Ok((r?, saved))
     }
 
     async fn on_history_request(&self, data: &Value) -> ChatResult<()> {

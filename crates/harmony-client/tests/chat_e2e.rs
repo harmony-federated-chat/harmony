@@ -6062,3 +6062,64 @@ async fn a_welcome_that_cannot_be_stored_is_read_and_stays_at_the_host() {
     bob.close();
     alice.stop();
 }
+
+/// Keys that came in an application message are given back to the host only once they are
+/// stored, and the message does no harm when it comes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_application_message_is_given_back_only_once_it_is_stored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, _, faults, community_id, general) = inviter(&mut w).await;
+    let carol_fid = w.actor();
+    let dev = w.unbooted_device_as(&carol_fid, format!("s{}", hex(6)));
+    let inner = Arc::new(harmony_e2ee::MemoryStore::new());
+    let (carol, _events, writes) = start_flaky(&w, &dev, &inner).await;
+    let invite = alice
+        .c()
+        .create_invite(&community_id, &NewInvite::default())
+        .await
+        .unwrap();
+    carol.accept_invite(&invite.code).await.unwrap();
+    let gid = group_of(&w, &community_id).await;
+    let count = async |sql: &str| -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(&carol_fid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let queued = "SELECT count(*) FROM chat_app_messages WHERE rcpt_fid = $1 AND NOT acked";
+    eventually("carol is added", || async {
+        commit_kinds(&w, &gid).await.len() == 1
+            && count("SELECT count(*) FROM chat_welcomes WHERE fid = $1").await == 0
+    })
+    .await;
+    // Alice's answer is slow, so that carol's writes can fail by the time it arrives.
+    faults.delay_next("POST", "/mls/groups/", 1, Duration::from_secs(3));
+    carol
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    writes.store(FAILS, Ordering::SeqCst);
+    eventually("the keys are sent", || async {
+        faults.0.lock().unwrap()[0].left == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        count(queued).await > 0,
+        "given back before the keys were stored"
+    );
+    // The app starts again with the state written after all: the message comes once more.
+    carol.close();
+    let (carol, _events, _writes) = start_flaky(&w, &dev, &inner).await;
+    eventually("given back", || async { count(queued).await == 0 }).await;
+    let listed = carol
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(listed.items.iter().any(|m| m.text() == Some("first")));
+    carol.close();
+    alice.stop();
+}
