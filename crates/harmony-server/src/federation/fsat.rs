@@ -22,10 +22,10 @@ use super::{
     resolver::{CertResolver, CertStatus},
 };
 use crate::{
-    repo::sessions::MAX_OPEN_STARTS,
     auth::{hash_secret, random_string},
     gateway::{AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey},
     identity::now_secs,
+    repo::sessions::MAX_OPEN_STARTS,
 };
 
 /// Prefix of foreign server access tokens.

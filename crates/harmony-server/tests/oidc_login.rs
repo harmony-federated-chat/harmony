@@ -142,9 +142,11 @@ async fn start_idp() -> Idp {
         // The part of the bundled Pocket ID's API the server asks about a new user.
         .route(
             "/api/users/{id}",
-            get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-                Json(json!({ "id": id, "username": id }))
-            }),
+            get(
+                |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    Json(json!({ "id": id, "username": id }))
+                },
+            ),
         )
         .with_state(idp.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

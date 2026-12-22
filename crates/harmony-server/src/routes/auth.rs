@@ -390,7 +390,10 @@ async fn callback(
     let Some(fid) = found else {
         tracing::info!("login of an identity without an actor");
         if bundled && has_reserved_name(&state, sub).await {
-            let mut pairs = vec![("error", "access_denied"), ("error_description", NAME_TAKEN)];
+            let mut pairs = vec![
+                ("error", "access_denied"),
+                ("error_description", NAME_TAKEN),
+            ];
             pairs.extend(client_state.map(|s| ("state", s)));
             return Ok(to_client(&attempt.redirect_uri, &pairs));
         }

@@ -471,15 +471,14 @@ async fn save_user(
         }
     }
     // Only the name is refused. The rest, a deactivation above all, is stored.
-    let written = match written {
-        Some(actor) => actor,
-        None => {
-            warn_taken(&data.user_name);
-            let mut kept = data.clone();
-            kept.user_name.clone_from(&current.user_name);
-            kept.localpart.clone_from(&current.localpart);
-            repo.replace(id, &kept).await.map_err(write_error)?
-        }
+    let written = if let Some(actor) = written {
+        actor
+    } else {
+        warn_taken(&data.user_name);
+        let mut kept = data.clone();
+        kept.user_name.clone_from(&current.user_name);
+        kept.localpart.clone_from(&current.localpart);
+        repo.replace(id, &kept).await.map_err(write_error)?
     };
     let actor = written.ok_or_else(|| ScimError::not_found("user"))?;
     // The old FID is nobody's now.

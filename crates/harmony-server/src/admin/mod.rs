@@ -38,9 +38,9 @@ use uuid::Uuid;
 
 use self::{
     dto::{
-        AdminBody, AdminProfileBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto, PasskeyList,
-        ProfileBody, RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody, SignupLinkDto,
-        SignupLinkList, UserDetailDto, UserDto, UserListDto,
+        AdminBody, AdminProfileBody, LinkBody, LinkDto, ListQuery, MeDto, NewUserBody, PasskeyDto,
+        PasskeyList, ProfileBody, RevokedDto, SettingsDto, SettingsPatch, SignupLinkBody,
+        SignupLinkDto, SignupLinkList, UserDetailDto, UserDto, UserListDto,
     },
     limit::Limiter,
 };
@@ -769,8 +769,7 @@ async fn update_user(
         }
         _ => profile.into_fields()?,
     };
-    let mut sensitive =
-        check_email_change(&state, &pocket, &id, fields.email.as_deref()).await?;
+    let mut sensitive = check_email_change(&state, &pocket, &id, fields.email.as_deref()).await?;
     if let Some(username) = body.username {
         sensitive |= check_rename(&state, &pocket, &id, &username).await?;
         fields.username = Some(username);

@@ -1351,7 +1351,11 @@ async fn fake_pocket(
             get(move |State(log): State<Log>| async move {
                 let left: Vec<_> = {
                     let gone = log.lock().unwrap();
-                    admins.iter().filter(|id| !gone.iter().any(|g| g == *id)).map(|id| user(id)).collect()
+                    admins
+                        .iter()
+                        .filter(|id| !gone.iter().any(|g| g == *id))
+                        .map(|id| user(id))
+                        .collect()
                 };
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 Json(json!({ "data": left }))
