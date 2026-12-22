@@ -487,13 +487,15 @@ pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeS
     Ok(rows.into_iter().collect())
 }
 
-/// Devices that existed before approvals and are not approved yet: they keep the leaves they
-/// have while their actor belongs in the group, but are added nowhere new (spec §4.2.7,
-/// migration).
+/// Devices that existed before approvals, of actors without an approved device: they keep the
+/// leaves they have while their actor belongs in the group, but are added nowhere new (spec
+/// §4.2.7, migration). Once the actor has a root, the others wait for approval like new ones:
+/// members send nothing in a group with an unapproved device.
 async fn legacy_devices(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired \
-         AND legacy AND NOT approved",
+        "SELECT fid, session_id FROM chat_devices d WHERE fid = ANY($1) AND NOT retired \
+         AND legacy AND NOT approved AND NOT EXISTS \
+         (SELECT 1 FROM chat_devices o WHERE o.fid = d.fid AND o.approved)",
     )
     .bind(fids)
     .fetch_all(state.pool())

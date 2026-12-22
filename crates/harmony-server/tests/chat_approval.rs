@@ -297,3 +297,55 @@ async fn starting_fresh_is_a_sensitive_reset_that_unapproves_the_old_devices() {
         .collect();
     assert_eq!(approved, [&json!(fresh.session)]);
 }
+
+/// A device from before approvals keeps its leaf only until its actor has an approved device:
+/// members send nothing in a group that a device without approval is in (spec §4.2.7).
+#[tokio::test]
+async fn a_device_from_before_approvals_leaves_the_groups_once_its_actor_has_a_root() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, old) = (w.user(), w.user());
+    for u in [&alice, &old] {
+        w.get(u, "/mls/key-packages/count").await;
+    }
+    publish(&w, &alice, json!([root(&alice)])).await;
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &old).await;
+    w.join_roster(&gid, &old, 0).await;
+    sqlx::query("UPDATE chat_devices SET legacy = true WHERE fid = $1")
+        .bind(&old.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    // Somebody new gives the host a reason to compare the group with its members.
+    let lease = async || {
+        sqlx::query("DELETE FROM chat_leases WHERE group_id = $1")
+            .bind(&gid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w.events.clear();
+        let carol = w.user();
+        w.get(&carol, "/mls/key-packages/count").await;
+        publish(&w, &carol, json!([root(&carol)])).await;
+        w.join(&alice, id, &carol).await;
+        reconcile_lease(&w, &alice).expect("a lease")
+    };
+    let removes_old = |lease: &Value| {
+        let list = lease["remove"].as_array().unwrap();
+        list.iter().any(|d| d["session_id"] == old.session.as_str())
+    };
+    assert!(!removes_old(&lease().await), "no root yet: it stays");
+    let new = w.device_of(&old);
+    w.get(&new, "/mls/key-packages/count").await;
+    let (status, body) = publish(&w, &new, json!([root(&new)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(removes_old(&lease().await), "it waits like a new device");
+}
