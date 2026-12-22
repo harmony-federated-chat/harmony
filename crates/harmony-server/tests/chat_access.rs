@@ -77,12 +77,7 @@ async fn a_kicked_members_device_from_before_approvals_leaves_the_groups() {
         .subscribe(&alice.fid, &alice.session)
         .await
         .unwrap();
-    // The join left a lease pending, which would hold the next one back until it expires.
-    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
-        .bind(&gid)
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    // The join left a lease pending; it must not hold the removal back.
     w.events.clear();
     w.delete(&alice, &format!("/communities/{id}/members/{}", bob.fid))
         .await;
