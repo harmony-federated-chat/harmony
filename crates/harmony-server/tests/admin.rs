@@ -27,7 +27,7 @@ use harmony_server::{
     ApiError, AppState, Config,
     auth::{ActorLookup, IdpSettings, hash_secret, new_hsat, unix_now},
     gateway::BoxFuture,
-    idp::pocket_id::OidcEndpoints,
+    idp::pocket_id::{OidcEndpoints, PgStore, ServerAdmin, Store as _},
     repo::sessions::{NewCode, NewSession, SessionRepo},
 };
 use serde_json::{Value, json};
@@ -434,6 +434,14 @@ async fn env() -> Option<Env> {
         _ => None,
     })
     .unwrap();
+    // Start-up stored the ADMIN_EMAIL user as the first administrator.
+    PgStore(pool.clone())
+        .save_admin(&ServerAdmin {
+            user_id: "boss".into(),
+            email: "boss@example.org".into(),
+        })
+        .await
+        .unwrap();
     let state = AppState::new(config, pool.clone());
     state.auth.set_actor_lookup(Arc::new(AllActors));
     assert!(state.auth.set_idp(IdpSettings {
@@ -617,6 +625,41 @@ async fn admin_is_the_admin_email_or_a_pocket_id_administrator() {
         let (status, _) = env.get("/admin/users", &hsat).await;
         assert_eq!(status, if expected { 200 } else { 403 }, "{sub}");
     }
+}
+
+fn set_email(env: &Env, id: &str, email: &str) {
+    let mut pocket = env.pocket.lock().unwrap();
+    let user = pocket.users.iter_mut().find(|u| u["id"] == id).unwrap();
+    user["email"] = json!(email);
+}
+
+#[tokio::test]
+async fn a_free_admin_email_gives_nobody_the_role() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let (alice, _) = env.session("alice").await;
+    set_email(&env, "boss", "boss.new@example.org");
+    let steal = json!({ "email": "Boss@example.org" });
+    let (status, body) = env
+        .call("PATCH", "/me", Some(&alice), None, Some(steal.clone()))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = env
+        .call(
+            "PATCH",
+            "/admin/users/bob",
+            Some(&boss),
+            None,
+            Some(steal.clone()),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    // Even with the address (changed at the identity provider), the role stays where it is.
+    set_email(&env, "alice", "boss@example.org");
+    let (status, _) = env.get("/admin/users", &alice).await;
+    assert_eq!(status, 403);
+    let (status, me) = env.get("/me", &boss).await;
+    assert_eq!((status, &me["is_admin"]), (200, &json!(true)));
 }
 
 #[tokio::test]

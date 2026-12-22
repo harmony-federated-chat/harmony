@@ -102,12 +102,25 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// Persistence of [`Credentials`].
+/// The administrator appointed through `ADMIN_EMAIL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAdmin {
+    /// The identity provider's user ID. This, never the address, makes the user administrator.
+    pub user_id: String,
+    /// The `ADMIN_EMAIL` the user was appointed for.
+    pub email: String,
+}
+
+/// Persistence of [`Credentials`] and the [`ServerAdmin`].
 pub trait Store {
     /// Returns the stored credentials, if any.
     fn load(&self) -> impl Future<Output = Result<Option<Credentials>, String>> + Send;
     /// Stores the credentials, replacing earlier ones.
     fn save(&self, credentials: &Credentials) -> impl Future<Output = Result<(), String>> + Send;
+    /// Returns the appointed administrator, if any.
+    fn load_admin(&self) -> impl Future<Output = Result<Option<ServerAdmin>, String>> + Send;
+    /// Stores the appointed administrator, replacing an earlier one.
+    fn save_admin(&self, admin: &ServerAdmin) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// [`Store`] backed by the `idp_config` table.
@@ -132,6 +145,28 @@ impl Store for PgStore {
         ))
     }
 
+    async fn load_admin(&self) -> Result<Option<ServerAdmin>, String> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT user_id, email FROM server_admin WHERE id = 1")
+                .fetch_optional(&self.0)
+                .await
+                .map_err(|err| err.to_string())?;
+        Ok(row.map(|(user_id, email)| ServerAdmin { user_id, email }))
+    }
+
+    async fn save_admin(&self, admin: &ServerAdmin) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO server_admin (id, user_id, email) VALUES (1, $1, $2) \
+             ON CONFLICT (id) DO UPDATE SET user_id = $1, email = $2",
+        )
+        .bind(&admin.user_id)
+        .bind(&admin.email)
+        .execute(&self.0)
+        .await
+        .map(drop)
+        .map_err(|err| err.to_string())
+    }
+
     async fn save(&self, credentials: &Credentials) -> Result<(), String> {
         sqlx::query(
             "INSERT INTO idp_config (id, client_id, client_secret, scim_token, admin_setup_done) \
@@ -152,7 +187,10 @@ impl Store for PgStore {
 
 /// In-memory [`Store`], for tests.
 #[derive(Default)]
-pub struct MemoryStore(std::sync::Mutex<Option<Credentials>>);
+pub struct MemoryStore(
+    std::sync::Mutex<Option<Credentials>>,
+    std::sync::Mutex<Option<ServerAdmin>>,
+);
 
 impl Store for MemoryStore {
     fn load(&self) -> impl Future<Output = Result<Option<Credentials>, String>> + Send {
@@ -161,6 +199,15 @@ impl Store for MemoryStore {
 
     fn save(&self, credentials: &Credentials) -> impl Future<Output = Result<(), String>> + Send {
         *self.0.lock().unwrap() = Some(credentials.clone());
+        std::future::ready(Ok(()))
+    }
+
+    fn load_admin(&self) -> impl Future<Output = Result<Option<ServerAdmin>, String>> + Send {
+        std::future::ready(Ok(self.1.lock().unwrap().clone()))
+    }
+
+    fn save_admin(&self, admin: &ServerAdmin) -> impl Future<Output = Result<(), String>> + Send {
+        *self.1.lock().unwrap() = Some(admin.clone());
         std::future::ready(Ok(()))
     }
 }
@@ -421,6 +468,13 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
         .map_err(Error::Store)?
         .unwrap_or_default();
 
+    let admin_email = config.admin_email.as_deref().filter(|e| !e.is_empty());
+    // A server set up before the administrator was stored by ID, or whose ADMIN_EMAIL was
+    // changed. First, so that a later step that fails does not leave it without one.
+    if let (true, Some(email)) = (creds.admin_setup_done, admin_email) {
+        adopt_admin(&api, store, email).await?;
+    }
+
     report.changed |= ensure_settings(&api).await?;
 
     let outcome = ensure_client(&api, config, &creds.client_secret).await?;
@@ -441,11 +495,16 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
 
     // Without an ADMIN_EMAIL this stays open, so that setting it later still
     // creates the administrator.
-    if let (false, Some(email)) = (
-        creds.admin_setup_done,
-        config.admin_email.as_deref().filter(|e| !e.is_empty()),
-    ) {
-        report.admin_link = Some(ensure_admin(&api, config, email).await?);
+    if let (false, Some(email)) = (creds.admin_setup_done, admin_email) {
+        let (user_id, link) = ensure_admin(&api, config, email).await?;
+        report.admin_link = Some(link);
+        store
+            .save_admin(&ServerAdmin {
+                user_id,
+                email: email.to_owned(),
+            })
+            .await
+            .map_err(Error::Store)?;
         // The sync of `ensure_scim` ran before the administrator existed, and
         // Pocket ID would only push the new user on its own schedule.
         if let Err(err) = api.sync_scim().await {
@@ -624,18 +683,63 @@ async fn ensure_scim(api: &Api, config: &Config, token: &str) -> Result<bool, Er
     Ok(true)
 }
 
+/// Appoints the user with `ADMIN_EMAIL` as administrator, if none was appointed for that
+/// address yet and exactly one user has it. The address is used this once only.
+async fn adopt_admin(api: &Api, store: &impl Store, email: &str) -> Result<(), Error> {
+    let stored = store.load_admin().await.map_err(Error::Store)?;
+    if stored.is_some_and(|a| a.email.eq_ignore_ascii_case(email)) {
+        return Ok(());
+    }
+    let users = users_with_email(api, email).await?;
+    if let [user] = users.as_slice() {
+        let user_id = string_field(user, "id", "/api/users")?;
+        tracing::info!("the user with ADMIN_EMAIL is now stored as administrator ({user_id})");
+        store
+            .save_admin(&ServerAdmin {
+                user_id,
+                email: email.to_owned(),
+            })
+            .await
+            .map_err(Error::Store)?;
+    } else {
+        tracing::warn!(
+            "{} users have the ADMIN_EMAIL address, so none is appointed administrator by it",
+            users.len()
+        );
+    }
+    Ok(())
+}
+
+async fn users_with_email(api: &Api, email: &str) -> Result<Vec<Value>, Error> {
+    let mut found = Vec::new();
+    let mut page = 1;
+    loop {
+        let path = format!("/api/users?pagination%5Bpage%5D={page}&pagination%5Blimit%5D=100");
+        let list = api.need(Method::GET, &path, None).await?;
+        found.extend(
+            list["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|u| {
+                    u["email"]
+                        .as_str()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(email))
+                })
+                .cloned(),
+        );
+        if page >= list["pagination"]["totalPages"].as_u64().unwrap_or(1) {
+            return Ok(found);
+        }
+        page += 1;
+    }
+}
+
 /// Creates the administrator unless that email already has an account, and
-/// returns a one-time sign-in link for registering a passkey.
-async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<String, Error> {
-    let users = api
-        .need(Method::GET, "/api/users", None)
-        .await
-        .map(|list| list["data"].as_array().cloned().unwrap_or_default())?;
-    let existing = users.iter().find(|u| {
-        u["email"]
-            .as_str()
-            .is_some_and(|e| e.eq_ignore_ascii_case(email))
-    });
+/// returns the user's ID and a one-time sign-in link for registering a passkey.
+async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<(String, String), Error> {
+    let users = users_with_email(api, email).await?;
+    let existing = users.first();
     let id = if let Some(user) = existing {
         string_field(user, "id", "/api/users")?
     } else {
@@ -669,10 +773,11 @@ async fn ensure_admin(api: &Api, config: &Config, email: &str) -> Result<String,
         )
         .await?;
     let token = string_field(&token, "token", "one-time-access-token")?;
-    Ok(format!(
+    let link = format!(
         "{}/lc/{token}",
         config.public_url.trim_end_matches('/')
-    ))
+    );
+    Ok((id, link))
 }
 
 /// Makes single-use signup tokens at the bundled Pocket ID (`POST /api/signup-tokens`, admin API

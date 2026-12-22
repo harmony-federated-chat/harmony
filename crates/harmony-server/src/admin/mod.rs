@@ -49,7 +49,10 @@ use crate::{
     auth::{AuthSession, end_actor_sessions, sensitive_session, terminate_gateway_sessions},
     capabilities::{Endpoint, Extension},
     error::{ApiError, ApiJson, ErrorCode, FieldError},
-    idp::pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
+    idp::{
+        pocket_admin::{AdminError, PocketAdmin, PocketUser, UserFields},
+        pocket_id::{PgStore, Store as _},
+    },
     repo::sessions::{AuthenticatedSession, SessionRepo},
 };
 
@@ -194,23 +197,55 @@ async fn caller(
     session: &AuthenticatedSession,
 ) -> Result<(PocketUser, bool), ApiError> {
     let user = pocket.user(&session.oidc_sub).await?;
-    let admin_email = state
-        .config
-        .pocket_id
-        .as_ref()
-        .and_then(|p| p.admin_email.as_deref())
-        .filter(|e| !e.is_empty());
-    let is_admin = is_admin_user(admin_email, &user);
+    let is_admin = is_admin_user(appointed_admin(&state.pool).await?.as_deref(), &user);
     Ok((user, is_admin))
 }
 
-fn is_admin_user(admin_email: Option<&str>, user: &PocketUser) -> bool {
-    user.is_admin
-        || matches!((&user.email, admin_email), (Some(have), Some(want)) if have.eq_ignore_ascii_case(want))
+/// The user ID of the administrator appointed through `ADMIN_EMAIL` (stored at start-up).
+async fn appointed_admin(pool: &sqlx::PgPool) -> Result<Option<String>, ApiError> {
+    let stored = PgStore(pool.clone()).load_admin().await.map_err(|err| {
+        tracing::error!("could not load the appointed administrator: {err}");
+        ApiError::new(ErrorCode::Internal)
+    })?;
+    Ok(stored.map(|a| a.user_id))
+}
+
+/// Administrators are the appointed one and those with Pocket ID's flag. An e-mail address,
+/// which users choose, never counts.
+fn is_admin_user(appointed: Option<&str>, user: &PocketUser) -> bool {
+    user.is_admin || appointed == Some(user.id.as_str())
+}
+
+/// Refuses to give `ADMIN_EMAIL` to anyone but the appointed administrator: a later start
+/// would take the address as theirs.
+async fn check_not_admin_email(
+    state: &AppState,
+    pocket: &PocketAdmin,
+    id: &str,
+    email: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(email) = email else {
+        return Ok(());
+    };
+    let configured = state
+        .config
+        .pocket_id
+        .as_ref()
+        .and_then(|p| p.admin_email.as_deref());
+    if !configured.is_some_and(|want| want.eq_ignore_ascii_case(email))
+        || appointed_admin(&state.pool).await?.as_deref() == Some(id)
+    {
+        return Ok(());
+    }
+    let user = pocket.user(id).await?;
+    if user.email.is_some_and(|have| have.eq_ignore_ascii_case(email)) {
+        return Ok(());
+    }
+    Err(ApiError::new(ErrorCode::Conflict).detail("that email address is reserved"))
 }
 
 /// Tells chat which local actors are server administrators: the actor's identity provider
-/// user is an administrator (or has the `ADMIN_EMAIL` address).
+/// user is an administrator (or the one appointed through `ADMIN_EMAIL`).
 pub struct PocketAdmins {
     pool: sqlx::PgPool,
     config: Arc<crate::Config>,
@@ -240,17 +275,12 @@ impl crate::chat::ServerAdmins for PocketAdmins {
             else {
                 return false;
             };
+            let appointed = appointed_admin(&self.pool).await.unwrap_or_default();
             match PocketAdmin::new(pocket_config)
                 .user(&actor.external_id)
                 .await
             {
-                Ok(user) => is_admin_user(
-                    pocket_config
-                        .admin_email
-                        .as_deref()
-                        .filter(|e| !e.is_empty()),
-                    &user,
-                ),
+                Ok(user) => is_admin_user(appointed.as_deref(), &user),
                 Err(err) => {
                     tracing::warn!("could not tell whether {fid} is an administrator: {err}");
                     false
@@ -365,17 +395,8 @@ async fn user_dto(state: &AppState, iss: &str, user: &PocketUser) -> Result<User
     let seen = SessionRepo::new(state.pool.clone())
         .last_seen_by_sub(iss, std::slice::from_ref(&user.id))
         .await?;
-    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)).with_config(config_admin_email(state)))
-}
-
-/// The configured `ADMIN_EMAIL`, if any.
-fn config_admin_email(state: &AppState) -> Option<&str> {
-    state
-        .config
-        .pocket_id
-        .as_ref()
-        .and_then(|p| p.admin_email.as_deref())
-        .filter(|e| !e.is_empty())
+    let appointed = appointed_admin(&state.pool).await?;
+    Ok(UserDto::new(user, seen.first().map(|(_, at)| *at)).with_config(appointed.as_deref()))
 }
 
 // ---------------------------------------------------------------- own account
@@ -401,6 +422,7 @@ async fn update_me(
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = pocket(&state)?;
     let fields = body.into_fields()?;
+    check_not_admin_email(&state, &pocket, &session.oidc_sub, fields.email.as_deref()).await?;
     let user = pocket.update_user(&session.oidc_sub, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(UserDto::new(&user, None)))
@@ -556,12 +578,13 @@ async fn list_users(
     let seen = SessionRepo::new(state.pool.clone())
         .last_seen_by_sub(&session.oidc_iss, &subs)
         .await?;
+    let appointed = appointed_admin(&state.pool).await?;
     let users = page
         .users
         .iter()
         .map(|u| {
             UserDto::new(u, seen.iter().find(|(s, _)| *s == u.id).map(|(_, at)| *at))
-                .with_config(config_admin_email(&state))
+                .with_config(appointed.as_deref())
         })
         .collect();
     Ok(Json(UserListDto {
@@ -629,6 +652,7 @@ async fn update_user(
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
     let fields = body.into_fields()?;
+    check_not_admin_email(&state, &pocket, &id, fields.email.as_deref()).await?;
     let user = pocket.update_user(&id, &fields).await?;
     pocket.sync_scim().await;
     Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
@@ -677,7 +701,7 @@ async fn enable_user(
     Ok(Json(user_dto(&state, &session.oidc_iss, &user).await?))
 }
 
-/// Grants or removes the Pocket ID administrator flag. The `ADMIN_EMAIL` user stays an
+/// Grants or removes the Pocket ID administrator flag. The appointed administrator stays an
 /// administrator whatever the flag; the last administrator cannot be removed. Chat asks
 /// Pocket ID on every check ([`PocketAdmins`]), so the change is effective at once.
 async fn set_user_admin(
@@ -688,8 +712,9 @@ async fn set_user_admin(
 ) -> Result<Json<UserDto>, ApiError> {
     let pocket = admin(&state, &session).await?;
     let target = pocket.user(&id).await?;
-    let admin_email = config_admin_email(&state);
-    if !body.admin && is_admin_user(admin_email, &target) {
+    let appointed = appointed_admin(&state.pool).await?;
+    let appointed = appointed.as_deref();
+    if !body.admin && is_admin_user(appointed, &target) {
         let mut page = 1;
         let mut other = false;
         loop {
@@ -697,15 +722,15 @@ async fn set_user_admin(
             other |= users
                 .users
                 .iter()
-                .any(|u| u.id != id && is_admin_user(admin_email, u));
+                .any(|u| u.id != id && is_admin_user(appointed, u));
             if other || page >= users.pages {
                 break;
             }
             page += 1;
         }
-        // Dropping the flag of the ADMIN_EMAIL user changes nothing, so it is always allowed.
+        // Dropping the flag of the appointed administrator changes nothing, so it is always allowed.
         let by_config = is_admin_user(
-            admin_email,
+            appointed,
             &PocketUser {
                 is_admin: false,
                 ..target.clone()

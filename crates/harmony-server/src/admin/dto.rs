@@ -22,7 +22,7 @@ pub struct UserDto {
     pub email: Option<String>,
     /// A server administrator: the Pocket ID flag or the `ADMIN_EMAIL` address.
     pub is_admin: bool,
-    /// The administrator comes from the server's `ADMIN_EMAIL`, so the flag cannot remove it.
+    /// Appointed through the server's `ADMIN_EMAIL`, so the flag cannot remove the role.
     pub admin_by_config: bool,
     pub disabled: bool,
     /// The last time one of their sessions was used (UNIX seconds), if any.
@@ -45,12 +45,10 @@ impl UserDto {
         }
     }
 
-    /// Marks the user whose email is the configured `ADMIN_EMAIL` (always an administrator).
+    /// Marks the administrator appointed through `ADMIN_EMAIL` (always an administrator).
     #[must_use]
-    pub fn with_config(mut self, admin_email: Option<&str>) -> Self {
-        if let (Some(have), Some(want)) = (&self.email, admin_email)
-            && have.eq_ignore_ascii_case(want)
-        {
+    pub fn with_config(mut self, appointed: Option<&str>) -> Self {
+        if appointed == Some(self.id.as_str()) {
             self.is_admin = true;
             self.admin_by_config = true;
         }

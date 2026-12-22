@@ -17,8 +17,12 @@ so clients never see that key or Pocket ID's admin API.
 
 ## Who is an administrator
 
-A server administrator is the user with the `ADMIN_EMAIL` address, or any user Pocket ID marks
-as an administrator (for example through an admin group). The check is made against Pocket ID on
+A server administrator is any user Pocket ID marks as an administrator (for example through an
+admin group), or the one appointed through `ADMIN_EMAIL`: the server creates that user on the first
+run and stores their user ID. On a server set up before this, or after `ADMIN_EMAIL` was changed,
+the start-up stores the one user who has the address, once per address. The address itself gives
+no rights, and `PATCH /me` and `PATCH /admin/users/{id}` answer 409 `conflict` when somebody else
+would take it. The check is made against Pocket ID on
 every request, so a change of rights applies at once. Everybody else gets 403 on `/admin/...`
 and on nothing else.
 
@@ -67,7 +71,7 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | `DELETE /admin/users/{id}` | Step-up. Deletes the user at Pocket ID and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/disable` | Step-up. Disables the account and ends their sessions. Not yourself. |
 | `POST /admin/users/{id}/enable` | Enables it again. |
-| `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The user with `ADMIN_EMAIL` stays an administrator whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. |
+| `PUT /admin/users/{id}/admin` | `{ admin: bool }` Grants or removes the server administrator flag at Pocket ID; returns the user. 409 `conflict` when it would remove the last administrator. The administrator appointed through `ADMIN_EMAIL` stays one whatever the flag (`admin_by_config: true`). Effective at once: chat asks Pocket ID on every check, nothing is cached. |
 | `POST /admin/users/{id}/login-link` | `{ minutes? }` A one-time login link for the user, for example after they lost their passkey. Rate limited. |
 | `DELETE /admin/users/{id}/passkeys/{passkey}` | Step-up. |
 | `DELETE /admin/users/{id}/sessions` | Step-up. Ends every Harmony session of the user: `{ revoked }`. |

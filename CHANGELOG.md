@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 - Server: a renamed user's old name can no longer be taken by somebody else. A federation ID is fixed from the first ID-Cert on (a later rename at the identity provider only changes the SCIM `userName`), and no localpart that ever belonged to an account is given to another (`409`). Deleting an account deletes only that account's Pocket ID user. Pocket ID's "users may edit their own account" is turned off. On upgrade, names found in old sessions and certificates are reserved, and leftover sessions under a name another account holds are revoked.
+- Server: having the `ADMIN_EMAIL` address no longer makes a user administrator. The address appoints the first administrator once, whose Pocket ID user ID is stored (existing servers: at the first start, from the one user with the address); after that only the ID or Pocket ID's administrator flag counts. Nobody else can take the address through `PATCH /me` or the admin API.
 
 ### Added
 - Client library and wasm: joining or creating a community on another server writes it into the account's space list (and leaving takes it out), retried until it works. A server that does not answer is reported with its communities (`hostUnavailable`, `hostAvailable`, `unavailable_hosts`) and tried again. `connected`, `disconnected` and `ready` name their server.

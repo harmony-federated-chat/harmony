@@ -431,6 +431,64 @@ async fn lost_secret_is_replaced() {
 }
 
 #[tokio::test]
+async fn the_first_administrator_is_remembered_by_user_id() {
+    let (_state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    assert_eq!(
+        store.load_admin().await.unwrap(),
+        Some(ServerAdmin {
+            user_id: "user-1".into(),
+            email: "admin@example.org".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_upgraded_server_adopts_the_admin_email_user_once_per_address() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&config(&url), &store).await.unwrap();
+    // As after the upgrade: set up, but no administrator stored.
+    let upgraded = MemoryStore::default();
+    upgraded
+        .save(&store.load().await.unwrap().unwrap())
+        .await
+        .unwrap();
+    bootstrap(&config(&url), &upgraded).await.unwrap();
+    assert_eq!(
+        upgraded.load_admin().await.unwrap().unwrap().user_id,
+        "user-1"
+    );
+
+    // The address passes to somebody else: the stored administrator stays.
+    state.lock().unwrap().users = vec![json!({"id": "other", "email": "admin@example.org"})];
+    bootstrap(&config(&url), &upgraded).await.unwrap();
+    assert_eq!(
+        upgraded.load_admin().await.unwrap().unwrap().user_id,
+        "user-1"
+    );
+
+    // A new ADMIN_EMAIL appoints again, once exactly one user has it.
+    let mut cfg = config(&url);
+    cfg.admin_email = Some("New@example.org".into());
+    bootstrap(&cfg, &upgraded).await.unwrap();
+    assert_eq!(
+        upgraded.load_admin().await.unwrap().unwrap().user_id,
+        "user-1"
+    );
+    state.lock().unwrap().users = vec![json!({"id": "second", "email": "new@example.org"})];
+    bootstrap(&cfg, &upgraded).await.unwrap();
+    assert_eq!(
+        upgraded.load_admin().await.unwrap(),
+        Some(ServerAdmin {
+            user_id: "second".into(),
+            email: "New@example.org".into()
+        })
+    );
+}
+
+#[tokio::test]
 async fn no_admin_email_means_no_admin() {
     let (state, url) = setup().await;
     let mut cfg = config(&url);

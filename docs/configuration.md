@@ -23,7 +23,7 @@ password are never printed.
 | `HARMONY_POCKET_ID_API_KEY` | `pocket_id_api_key` | required with the URL | Pocket ID's `STATIC_API_KEY`. A secret, never logged. |
 | `HARMONY_POCKET_ID_PUBLIC_URL` | `pocket_id_public_url` | the Pocket ID URL | Pocket ID's `APP_URL`: the URL browsers use, and the OIDC issuer. |
 | `HARMONY_INTERNAL_URL` | `internal_url` | `http://harmony:8080` | This server as Pocket ID reaches it (SCIM endpoint, back-channel logout). |
-| `ADMIN_EMAIL` | `admin_email` | none | Email of the first administrator, created in Pocket ID on the first run. |
+| `ADMIN_EMAIL` | `admin_email` | none | Email of the first administrator, created in Pocket ID on the first run. It only appoints: the user ID is stored, and the address gives no rights afterwards. A new value appoints the one existing user with that address at the next start. |
 | `HARMONY_DATA_DIR` | `data_dir` | `/var/lib/harmony` | Directory for state that must survive restarts. Holds the home server identity key. In the container image it is a volume; compose mounts the named volume `harmony-data` there. |
 | `HARMONY_SERVER_KEY_FILE` | `server_key_file` | `<data dir>/server-key.pem` | File with the home server's Ed25519 identity key (PKCS #8 PEM). If it does not exist on the first start, a key is generated and written there with mode 0600. |
 | `HARMONY_SERVER_KEY` | `server_key` | none | The identity key as PKCS #8 PEM text, instead of a file (for example from a secret store). Wins over the file and is never written to disk. A secret, never logged. |
