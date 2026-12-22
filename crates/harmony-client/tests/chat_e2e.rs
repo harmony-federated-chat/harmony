@@ -1007,12 +1007,16 @@ async fn a_restarted_client_still_decrypts() {
     carol.c().close();
 }
 
+/// Held by the tests that change the time between vault uploads, which all tests share.
+static UPLOAD_INTERVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// E11: new keys reach the vault without the user doing anything (spec §4.9.1).
 #[tokio::test(flavor = "multi_thread")]
 async fn new_keys_are_uploaded_to_the_vault_by_the_client() {
     let Some(mut w) = World::new().await else {
         return;
     };
+    let _alone = UPLOAD_INTERVAL.lock().await;
     harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
     let fid = w.actor();
     let mut one = w.device(&fid).await;
@@ -4418,6 +4422,7 @@ async fn a_failed_vault_upload_is_repeated() {
     let Some(mut w) = World::new().await else {
         return;
     };
+    let _alone = UPLOAD_INTERVAL.lock().await;
     harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
     let (url, faults) = fault_proxy(&w.url).await;
     w.via = Some(url);
@@ -4614,6 +4619,7 @@ async fn a_closed_or_dropped_client_stops_uploading() {
     let Some(mut w) = World::new().await else {
         return;
     };
+    let _alone = UPLOAD_INTERVAL.lock().await;
     harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
     for drop_only in [false, true] {
         let (url, faults) = fault_proxy(&w.url).await;
@@ -4972,4 +4978,61 @@ async fn a_page_tries_to_catch_up_once() {
     alice.c().close();
     carol.c().close();
     drop(bob);
+}
+
+/// R7: a device whose backup was replaced restores the new one with its recovery code, and
+/// uploads to it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_vault_can_be_restored() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut one = w.device(&fid).await;
+    one.c().vault_create_recovery_code().await.unwrap();
+    let mut two = w.device(&fid).await;
+    two.c().delete_vault(&prompt()).await.unwrap();
+    let (_, general) = community(&two).await;
+    two.c().send_text(&general, "a key").await.unwrap();
+    let code = two.c().vault_create_recovery_code().await.unwrap();
+    two.c().vault_upload().await.unwrap();
+    assert!(!one.c().vault_status().await.unwrap().this_device_holds_key);
+    let restored = one
+        .c()
+        .vault_restore_with_recovery_code(&code)
+        .await
+        .unwrap();
+    assert!(restored.keys >= 1, "{restored:?}");
+    assert!(one.c().vault_status().await.unwrap().this_device_holds_key);
+    one.c().vault_upload().await.unwrap();
+    one.stop();
+    two.stop();
+}
+
+/// R15: a key another member shared reaches the backup without being asked to. (The order
+/// inside `keys_updated` that R15 is about is not observable here: this passes either way.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_key_is_in_the_next_vault_upload() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let _alone = UPLOAD_INTERVAL.lock().await;
+    harmony_client::chat::set_vault_upload_interval(Duration::from_millis(500));
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "before carol").await.unwrap();
+    carol.c().vault_create_recovery_code().await.unwrap();
+    carol.c().vault_upload().await.unwrap();
+    // No upload is running or waiting when the shared key arrives.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    join(&alice, &community_id, &carol).await;
+    assert_eq!(carol.texts(&general).await, ["before carol"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = carol.c().vault_upload().await.unwrap();
+    harmony_client::chat::set_vault_upload_interval(Duration::from_secs(300));
+    assert_eq!(left, 0, "keys left out");
+    alice.c().close();
+    carol.stop();
 }
