@@ -99,7 +99,7 @@ sign-ins and key trials, answering them and invalidation notices, the /64
 networks of one /48 also share a limit, 10 times that of one of them.
 
 The address is that of the connection. When that is a loopback or private
-address, it is taken from `X-Forwarded-For` instead: the entry that the
+address (100.64.0.0/10 and link-local IPv6 included), it is taken from `X-Forwarded-For` instead: the entry that the
 outermost of `HARMONY_TRUSTED_PROXY_HOPS` proxies appended.
 
 - One reverse proxy: the default, `1`. The proxy must set or append the header.

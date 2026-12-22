@@ -224,10 +224,16 @@ struct Client {
     private: bool,
 }
 
+/// An address no client on the Internet has: that of a proxy or a gateway near the server.
 fn is_private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        // 100.64.0.0/10 is shared space: VPNs such as Tailscale, and provider NAT.
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || matches!(v4.octets(), [100, 64..=127, ..])
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
 }
 
@@ -447,4 +453,27 @@ pub async fn signup(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_in_shared_or_link_local_space_is_believed() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let from = |peer: &str| {
+            let mut extensions = Extensions::new();
+            let peer = SocketAddr::new(peer.parse().unwrap(), 4000);
+            extensions.insert(ConnectInfo(peer));
+            client(1, &headers, &extensions).key
+        };
+        for peer in ["100.64.0.1", "100.127.255.254", "::ffff:100.100.1.1", "fe80::1"] {
+            assert_eq!(from(peer), "203.0.113.7", "{peer}");
+        }
+        for peer in ["100.63.255.255", "100.128.0.1"] {
+            assert_eq!(from(peer), peer);
+        }
+    }
 }
