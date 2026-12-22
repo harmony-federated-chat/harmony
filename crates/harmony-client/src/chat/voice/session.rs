@@ -16,7 +16,7 @@ use harmony_sframe::KeyUpdate;
 
 use super::media::{LocalOffer, MediaState, PeerMedia, SessionIo};
 use super::model::{IceServer, LayerChoice, TrackInfo};
-use super::negotiate::{Negotiator, Refusal};
+use super::negotiate::{Negotiator, Refusal, rate_limit_delay};
 use super::{VoiceEvent, sdp};
 
 /// How long to wait for the host's own offer after it refused ours as busy, before offering
@@ -46,6 +46,8 @@ pub(crate) struct VoiceSession {
     /// The media group and epoch of the keys the media has last been given.
     keys: StdMutex<Option<(String, u64)>>,
     retry_after: Duration,
+    /// The shortest delay a `RATE_LIMITED` refusal can ask for.
+    rate_limit_floor: Duration,
     disconnect_grace: Duration,
     offer_timeout: Duration,
     /// Our last offer sent, `seq` and the `rtc.offer` data: sent again unchanged while it is
@@ -76,6 +78,7 @@ impl VoiceSession {
             closed: AtomicBool::new(false),
             keys: StdMutex::default(),
             retry_after: RETRY_AFTER,
+            rate_limit_floor: Duration::from_secs(1),
             disconnect_grace: DISCONNECT_GRACE,
             offer_timeout: OFFER_TIMEOUT,
             sent_offer: StdMutex::default(),
@@ -106,6 +109,7 @@ impl VoiceSession {
     pub(crate) fn with_retry_after(self: Arc<Self>, d: Duration) -> Arc<Self> {
         let mut this = Arc::try_unwrap(self).unwrap_or_else(|_| unreachable!());
         this.retry_after = d;
+        this.rate_limit_floor = d;
         this.disconnect_grace = d;
         Arc::new(this)
     }
@@ -382,10 +386,7 @@ impl VoiceSession {
         }
         let refusal = {
             let _op = self.op.lock().await;
-            let retry_after = details["retry_after"]
-                .as_f64()
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .map(Duration::from_secs_f64);
+            let retry_after = rate_limit_delay(details, self.rate_limit_floor);
             let refusal = self
                 .neg()
                 .offer_refused(code, details["seq"].as_u64(), retry_after);

@@ -359,6 +359,24 @@ async fn a_rate_limited_offer_is_sent_again_after_the_delay_more_than_once() {
             "offered again, round {round}"
         );
     }
+    // A host that names a huge, zero, negative or odd delay neither panics nor stalls the
+    // client: 0 and the others count as the floor (40 ms here) or the default.
+    s.on_command_error("rtc.offer", "RATE_LIMITED", &json!({ "retry_after": 0 }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(io.sent("rtc.offer").len(), 5, "0 s is held to the floor");
+    s.on_command_error(
+        "rtc.offer",
+        "RATE_LIMITED",
+        &json!({ "retry_after": 1e300 }),
+    )
+    .await;
+    s.on_command_error(
+        "rtc.offer",
+        "RATE_LIMITED",
+        &json!({ "retry_after": "soon" }),
+    )
+    .await;
     assert!(
         !io.events()
             .iter()

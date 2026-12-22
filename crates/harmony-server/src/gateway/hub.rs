@@ -432,6 +432,8 @@ impl GatewayHub {
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
         core.attached = Some(Attachment { id: attachment, tx });
         core.last_attachment = attachment;
+        // The new connection's end is a disconnect again.
+        core.hooks_pending = true;
         core.detached_since = None;
         Ok(Attached {
             key: key.clone(),

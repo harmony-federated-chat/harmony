@@ -466,3 +466,22 @@ async fn the_hooks_of_one_session_run_in_order() {
     let pos = |l: &str| lines.iter().position(|x| x == l).unwrap();
     assert!(pos("disconnected a@example.org") < pos("resumed a@example.org"));
 }
+
+#[tokio::test]
+async fn every_drop_after_a_resume_is_a_disconnect() {
+    let (rec, url) = serve_one_session().await;
+    let first = identify(&url).await;
+    drop(first);
+    eventually(&rec, "disconnected a@example.org").await;
+    let mut second = resume(&url, 1).await;
+    second.recv().await.unwrap(); // Resumed
+    eventually(&rec, "resumed a@example.org").await;
+    drop(second);
+    for _ in 0..100 {
+        if count(&rec, "disconnected a@example.org") == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("the second drop gave no disconnect: {:?}", rec.lines());
+}

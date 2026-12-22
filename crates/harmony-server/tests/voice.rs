@@ -1844,3 +1844,66 @@ async fn concurrent_server_mute_and_deafen_do_not_lose_an_update() {
         );
     }
 }
+
+/// A refused signal for the rate limit says when the next one is welcome (`details.retry_after`,
+/// seconds): the client offers again then.
+#[tokio::test]
+async fn a_rate_limited_signal_names_the_retry_after() {
+    let w = world!();
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    for _ in 0..50 {
+        let _ = command(
+            &w,
+            &member,
+            "rtc.candidate",
+            json!({ "connection_id": conn, "candidate": null }),
+        )
+        .await;
+    }
+    let limited = offer_refusal(
+        &w,
+        &member,
+        json!({ "connection_id": conn, "sdp": offer(&conn, &["audio"]), "seq": 1 }),
+    )
+    .await;
+    assert_eq!(limited.code().as_str(), "RATE_LIMITED");
+    let after = limited.details().get("retry_after").and_then(Value::as_f64);
+    assert!(
+        after.is_some_and(|s| (0.1..=10.0).contains(&s)),
+        "{limited:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_drop_after_a_resume_ends_the_call_after_the_grace() {
+    let settings = VoiceSettings {
+        gateway_grace: Duration::from_millis(600),
+        ..World::voice_settings()
+    };
+    let Some(w) = World::voice_timed(settings).await else {
+        return;
+    };
+    let owner = w.user();
+    let member = w.user();
+    let room = setup(&w, &owner, &[&member]).await;
+    subscribe(&w, &owner).await;
+    let conn = enter(&w, &member, &room.lounge).await;
+    let voice = w.voice.as_ref().unwrap();
+    voice.gateway_closed(&member.fid, &member.session);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    voice.gateway_resumed(&member.fid, &member.session).await;
+    voice.gateway_closed(&member.fid, &member.session);
+    let removed = wait_for(
+        &w,
+        &owner,
+        "voice_state.remove",
+        Duration::from_secs(3),
+        |e| e["connection_id"] == conn,
+    )
+    .await
+    .expect("voice_state.remove after the second grace");
+    assert_eq!(removed["reason"], "timeout");
+}

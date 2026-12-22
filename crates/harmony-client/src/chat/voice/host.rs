@@ -65,6 +65,8 @@ pub type MediaFactory = Arc<dyn MediaMaker>;
 
 struct Active {
     session: Arc<VoiceSession>,
+    /// The value of `VoiceHost::gateway_sessions` when it was installed.
+    gateway_session: u64,
     options: JoinOptions,
     factory: MediaFactory,
 }
@@ -98,6 +100,45 @@ pub(crate) enum Target<'a> {
     Nowhere,
 }
 
+/// What a `voice.ready` snapshot says about the installed session.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnCheck {
+    /// The session was installed during the current gateway session: newer than the snapshot.
+    Newer,
+    /// The snapshot names the session's connection.
+    Present,
+    /// The host no longer has the connection.
+    Gone,
+}
+
+fn own_check(installed: u64, current: u64, own: Option<&str>, connection: &str) -> OwnCheck {
+    if installed == current {
+        OwnCheck::Newer
+    } else if own == Some(connection) {
+        OwnCheck::Present
+    } else {
+        OwnCheck::Gone
+    }
+}
+
+#[cfg(test)]
+mod own_check_tests {
+    use super::{OwnCheck, own_check};
+
+    #[test]
+    fn a_session_installed_during_this_gateway_session_is_left_alone() {
+        assert_eq!(own_check(3, 3, None, "c1"), OwnCheck::Newer);
+        assert_eq!(own_check(3, 3, Some("other"), "c1"), OwnCheck::Newer);
+    }
+
+    #[test]
+    fn an_older_session_is_kept_only_if_the_snapshot_has_it() {
+        assert_eq!(own_check(2, 3, Some("c1"), "c1"), OwnCheck::Present);
+        assert_eq!(own_check(2, 3, None, "c1"), OwnCheck::Gone);
+        assert_eq!(own_check(2, 3, Some("other"), "c1"), OwnCheck::Gone);
+    }
+}
+
 /// What a host connection keeps for voice.
 #[derive(Default)]
 pub(crate) struct VoiceHost {
@@ -115,6 +156,9 @@ pub(crate) struct VoiceHost {
     /// Counts the app's joins (bumped with `intents`): a join the app superseded by a newer join
     /// must not give its connection back, because the host ends the connection by room.
     joins: AtomicU64,
+    /// Counts the gateway sessions that opened fresh (not resumed) on this connection. A
+    /// session installed during the current one is newer than the `voice.ready` snapshot.
+    gateway_sessions: AtomicU64,
     /// Gives each call its id.
     call_ids: AtomicU64,
     /// The call, also while the client joins again (locked after `active`, never before it).
@@ -199,6 +243,7 @@ impl<S: ClientStorage> Inner<S> {
             // Before anything can join: the server marks the new session's subscription
             // attached before it builds `voice.ready`, so a join that took the old `ready`
             // would meet a snapshot without the device's own connection and be torn down.
+            self.voice.gateway_sessions.fetch_add(1, Ordering::SeqCst);
             lock(&self.voice.cache).new_gateway_session();
         }
         let this = Arc::clone(self);
@@ -280,10 +325,13 @@ impl<S: ClientStorage> Inner<S> {
     async fn voice_dispatch(self: &Arc<Self>, name: &str, data: &Value) {
         match name {
             "voice.ready" => {
-                let ready = lock(&self.voice.cache).ready(data);
+                // A session installed during this gateway session joined after the snapshot
+                // was taken (the host takes a join only once the subscription is attached).
+                let newer = self.voice_installed_now();
+                let ready = lock(&self.voice.cache).ready_keeping(data, newer.as_deref());
                 self.voice_emit(VoiceEvent::Ready);
                 self.voice.ready.notify_waiters();
-                self.voice_check_own(ready.own);
+                self.voice_check_own(ready.own.as_ref());
             }
             "voice_state.update" => {
                 let state = lock(&self.voice.cache).update(data);
@@ -344,12 +392,34 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// The connection of the installed session, if it was installed during the current
+    /// gateway session.
+    fn voice_installed_now(&self) -> Option<String> {
+        let active = lock(&self.voice.active);
+        let a = active.as_ref()?;
+        (a.gateway_session == self.voice.gateway_sessions.load(Ordering::SeqCst))
+            .then(|| a.session.connection_id.clone())
+    }
+
     /// `voice.ready` after a gateway reconnect that could not resume (§4.7): if the host no
     /// longer has our connection, the session is gone; join again.
-    fn voice_check_own(self: &Arc<Self>, own: Option<VoiceState>) {
+    fn voice_check_own(self: &Arc<Self>, own: Option<&VoiceState>) {
         let active = lock(&self.voice.active);
         let Some(a) = active.as_ref() else { return };
-        if own.is_some_and(|o| o.connection_id == a.session.connection_id) {
+        let current = self.voice.gateway_sessions.load(Ordering::SeqCst);
+        let check = own_check(
+            a.gateway_session,
+            current,
+            own.as_ref().map(|o| o.connection_id.as_str()),
+            &a.session.connection_id,
+        );
+        if check == OwnCheck::Newer {
+            // Installed during the current gateway session: newer than the snapshot, which
+            // may lack it. If the host did lose it, `voice.disconnect` or the media timeout
+            // ends it.
+            return;
+        }
+        if check == OwnCheck::Present {
             // Kept across a reconnect that could not resume: what was in flight on the old
             // gateway connection is gone, so an outstanding offer is sent again (V1r4).
             let session = Arc::clone(&a.session);
@@ -707,6 +777,7 @@ impl<S: ClientStorage> Inner<S> {
                     let resend = self.voice_install_call(channel_id, &info.state, sent);
                     let old = active.replace(Active {
                         session: Arc::clone(&session),
+                        gateway_session: self.voice.gateway_sessions.load(Ordering::SeqCst),
                         options,
                         factory,
                     });

@@ -35,7 +35,17 @@ fn id_of(call: &Call) -> &str {
 impl VoiceCache {
     /// `voice.ready`: everything the device can view, replacing what the cache held (a fresh
     /// session's state is complete).
+    #[cfg(test)]
     pub(crate) fn ready(&mut self, data: &Value) -> Readied {
+        self.ready_keeping(data, None)
+    }
+
+    /// [`Self::ready`], except that the device's own connection `keep` stays when the
+    /// snapshot lacks it: it joined after the snapshot was taken.
+    pub(crate) fn ready_keeping(&mut self, data: &Value, keep: Option<&str>) -> Readied {
+        let kept = keep
+            .filter(|k| self.own.as_deref() == Some(*k))
+            .and_then(|_| self.own());
         self.rooms.clear();
         self.speaking.clear();
         let states: Vec<VoiceState> =
@@ -49,6 +59,10 @@ impl VoiceCache {
             self.insert(own.clone());
         }
         self.own = own.as_ref().map(|s| s.connection_id.clone());
+        if let (None, Some(kept)) = (&own, kept) {
+            self.own = Some(kept.connection_id.clone());
+            self.insert(kept);
+        }
         self.ready = true;
         Readied { own }
     }
@@ -205,6 +219,24 @@ mod tests {
         );
         c.ready(&json!({ "voice_states": [], "calls": [] }));
         assert!(c.is_ready());
+    }
+
+    #[test]
+    fn a_ready_keeps_the_own_connection_that_joined_after_the_snapshot() {
+        let mut c = VoiceCache::default();
+        let own: VoiceState = serde_json::from_value(state("c1", "x1", "me@a", 5)).unwrap();
+        c.joined(&own, &[]);
+        c.ready_keeping(
+            &json!({ "voice_states": [], "calls": [], "self": null }),
+            Some("x1"),
+        );
+        assert_eq!(c.own().unwrap().connection_id, "x1");
+        assert_eq!(c.room("c1").len(), 1);
+        c.ready_keeping(
+            &json!({ "voice_states": [], "calls": [], "self": null }),
+            None,
+        );
+        assert!(c.own().is_none());
     }
 
     #[test]

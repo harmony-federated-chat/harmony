@@ -22,6 +22,21 @@ const UNAVAILABLE_LIMIT: u32 = 5;
 /// How long a `RATE_LIMITED` refusal without a `details.retry_after` holds the next offer.
 const RATE_LIMITED_RETRY: Duration = Duration::from_secs(10);
 
+/// The longest a host's `details.retry_after` may hold the next offer.
+const RATE_LIMITED_MAX: Duration = Duration::from_secs(60);
+
+/// The delay a `RATE_LIMITED` refusal asks for: `details.retry_after` seconds, held between
+/// `floor` (1 s in a client) and 60 s so a host can neither make the client loop nor stop it
+/// offering. `None` for a missing, negative or non-numeric value (the default delay applies).
+/// Never panics on host input.
+pub(crate) fn rate_limit_delay(details: &serde_json::Value, floor: Duration) -> Option<Duration> {
+    let seconds = details["retry_after"].as_f64().filter(|s| *s >= 0.0)?;
+    let clamped = seconds
+        .min(RATE_LIMITED_MAX.as_secs_f64())
+        .max(floor.as_secs_f64());
+    Some(Duration::from_secs_f64(clamped))
+}
+
 /// What to do after the host refused our offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -278,6 +293,21 @@ mod tests {
         let restart = n.take_offer().unwrap();
         n.offer_failed(restart);
         assert_eq!(n.take_offer(), Some(false));
+    }
+
+    #[test]
+    fn the_delay_of_a_host_is_held_between_the_bounds_and_never_panics() {
+        use serde_json::json;
+        let floor = Duration::from_secs(1);
+        let delay = |v: serde_json::Value| rate_limit_delay(&json!({ "retry_after": v }), floor);
+        assert_eq!(delay(json!(1e300)), Some(Duration::from_secs(60)));
+        assert_eq!(delay(json!(1e15)), Some(Duration::from_secs(60)));
+        assert_eq!(delay(json!(0)), Some(Duration::from_secs(1)));
+        assert_eq!(delay(json!(0.2)), Some(Duration::from_secs(1)));
+        assert_eq!(delay(json!(7)), Some(Duration::from_secs(7)));
+        assert_eq!(delay(json!(-3)), None);
+        assert_eq!(delay(json!("5")), None);
+        assert_eq!(rate_limit_delay(&json!({}), floor), None);
     }
 
     #[test]
