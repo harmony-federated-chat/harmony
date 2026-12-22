@@ -11,13 +11,14 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use harmony_core::{certs::IdCert, fid::Fid, message::CacheValidity};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{config::FederationConfig, gateway::BoxFuture};
 
@@ -27,6 +28,10 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest accepted answer.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Fetches running at once to one server, and to all of them together. Somebody's slow or
+/// hostile server then holds only its own few, not the fetches to the others.
+const MAX_PER_DOMAIN: usize = 4;
+const MAX_FETCHES: usize = 64;
 
 /// An ID-Cert with the cache validity information that came with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +128,46 @@ struct WellKnown {
 pub struct HttpPeers {
     client: reqwest::Client,
     discovered: Mutex<HashMap<String, (String, Instant)>>,
+    fetches: Fetches,
+}
+
+/// Permits for the fetches in progress.
+#[derive(Debug)]
+struct Fetches {
+    total: Arc<Semaphore>,
+    domains: Mutex<HashMap<String, Arc<Semaphore>>>,
+    per_domain: usize,
+}
+
+impl Fetches {
+    fn new(total: usize, per_domain: usize) -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(total)),
+            domains: Mutex::default(),
+            per_domain,
+        }
+    }
+
+    /// Waits for a place to fetch from `domain`. Its own permit comes first, so that a waiting
+    /// fetch takes none of the total.
+    async fn start(&self, domain: &str) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let own = {
+            let mut domains = self
+                .domains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if domains.len() > 1000 {
+                domains.retain(|_, permits| Arc::strong_count(permits) > 1);
+            }
+            domains
+                .entry(domain.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.per_domain)))
+                .clone()
+        };
+        let own = own.acquire_owned().await.ok()?;
+        let total = self.total.clone().acquire_owned().await.ok()?;
+        Some((own, total))
+    }
 }
 
 impl HttpPeers {
@@ -156,6 +201,7 @@ impl HttpPeers {
         Ok(Self {
             client,
             discovered: Mutex::new(HashMap::new()),
+            fetches: Fetches::new(MAX_FETCHES, MAX_PER_DOMAIN),
         })
     }
 
@@ -193,7 +239,20 @@ impl HttpPeers {
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, PeerError> {
-        let response = self
+        // The host and port, which is what can be slow.
+        let server = reqwest::Url::parse(url)
+            .map_err(|err| PeerError::Invalid(err.to_string()))?;
+        let server = format!(
+            "{}:{}",
+            server.host_str().unwrap_or_default(),
+            server.port_or_known_default().unwrap_or_default()
+        );
+        let _permits = tokio::time::timeout(REQUEST_TIMEOUT, self.fetches.start(&server))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| PeerError::Unreachable("too many fetches waiting".into()))?;
+        let mut response = self
             .client
             .get(url)
             .send()
@@ -212,12 +271,17 @@ impl HttpPeers {
         {
             return Err(PeerError::Invalid("answer too large".into()));
         }
-        let bytes = response
-            .bytes()
+        // Without a length the answer could go on for ever: stop at the limit while reading.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|err| PeerError::Unreachable(err.without_url().to_string()))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(PeerError::Invalid("answer too large".into()));
+            .map_err(|err| PeerError::Unreachable(err.without_url().to_string()))?
+        {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(PeerError::Invalid("answer too large".into()));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&bytes).map_err(|err| PeerError::Invalid(err.to_string()))
     }
@@ -302,5 +366,30 @@ impl Peers for HttpPeers {
                 Err(other) => Err(other),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::Fetches;
+
+    async fn starts(fetches: &Fetches, domain: &str) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), fetches.start(domain))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn fetches_are_capped_per_domain_and_in_total() {
+        let fetches = Fetches::new(2, 1);
+        let first = fetches.start("a").await;
+        assert!(!starts(&fetches, "a").await);
+        let second = fetches.start("b").await;
+        assert!(!starts(&fetches, "c").await, "the total is reached");
+        drop(first);
+        assert!(starts(&fetches, "c").await);
+        drop(second);
     }
 }
