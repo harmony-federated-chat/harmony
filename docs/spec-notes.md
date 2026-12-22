@@ -699,6 +699,13 @@ reasoning.
 - **After a restart** a pending commit is looked up in the host's log. If it is not there and a
   lease comes, a new commit is made with new key packages; the old one is not posted again. Should
   it still arrive first, the new one is refused and the group is joined again by resync.
+- **Unknown answers.** A 408 from the server's own time limit counts like a lost answer or a
+  5xx: the request goes on (`mls::detached`). A client that goes on without a restart posts the
+  same commit again (after 1, 3 and 9 s) while the lease is live and the host's log lacks it.
+  Not a new one: if the first request still arrives, either copy is merged from the log.
+- **A store that fails.** A write that fails, or takes over 10 s, means nothing is posted and
+  nothing deleted at the host. A Welcome's group is used from memory all the same. The only sign
+  for the user is the error log.
 - **Requests that change MLS state** run in a task of their own (`mls::detached`), as those of
   harmony-voice do: axum drops a handler when its client goes away, and the Welcome of a stored
   commit was then not sent until the added device reconnected.
