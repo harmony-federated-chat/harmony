@@ -596,6 +596,10 @@ impl<S: ClientStorage> Inner<S> {
             let (mut statements, supported) = served(&self.api, &self.me.fid).await?;
             if !supported {
                 taken.key = KeyRemoval::Unsupported;
+                // Whom a lost device let in is thrown out all the same.
+                if let Ok(Some((_, sessions))) = self.meant(target, &statements).await {
+                    taken.sessions = sessions;
+                }
                 if about_backup {
                     taken.backup = self.backup_key().await;
                 }

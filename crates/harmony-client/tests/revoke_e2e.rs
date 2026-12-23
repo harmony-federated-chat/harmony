@@ -811,6 +811,28 @@ async fn an_old_server_is_sent_no_revocation() {
     assert_eq!(w.home.1.lock().unwrap().brought, 0);
 }
 
+/// An old server takes no keys away, but whom the lost device let in goes with it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_an_old_server_a_loss_ends_what_the_user_does_not_know() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let phone = w.approved_by(&laptop).await;
+    let stranger = w.approved_by(&laptop).await;
+    w.home.1.lock().unwrap().old = true;
+    let report = (desktop.client)
+        .report_lost(&[laptop.id()], &[phone.id()], &unasked())
+        .await
+        .unwrap();
+    assert_eq!(report.key, KeyRemoval::Unsupported);
+    let gone: BTreeSet<_> = report.sessions.into_iter().collect();
+    assert_eq!(gone, ids(&[&laptop, &stranger]));
+    assert!(w.ended(&laptop).await && w.ended(&stranger).await);
+    assert!(!w.ended(&phone).await && !w.ended(&desktop).await);
+}
+
 /// A lost laptop had let in the phone and, in the wrong hands, another device: the user keeps
 /// the phone, which goes on working, and the other one goes with the laptop. The laptop can say
 /// who did it.
