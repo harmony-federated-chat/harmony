@@ -3076,15 +3076,20 @@ impl<S: Storage> E2eeEngine<S> {
     ) -> Result<ApprovalStatement, E2eeError> {
         let fid = &self.device.fid;
         let now = self.now_ms();
-        let pinned = (self.pin_of(fid)?)
-            .and_then(|p| Some((<[u8; 32]>::try_from(p.root.as_slice()).ok()?, p.issued_at)));
+        let own = self.identity_key().fingerprint();
+        let served = last_root(fid, known, now);
+        let pin = self.pin_of(fid)?;
+        // A provider that lost everything may get the same root again if nothing was revoked.
+        let goes_on = |p: &Pin| !p.revocations.is_empty() || !p.overfull.is_empty();
+        if served.is_some_and(|(root, _)| root == own)
+            || (pin.as_ref()).is_some_and(|p| p.root.as_slice() == own && goes_on(p))
+        {
+            return Err(E2eeError::NotApproved(
+                "the key of this device is the root already: sign in again".into(),
+            ));
+        }
         let mut at = now;
-        for (root, date) in last_root(fid, known, now).into_iter().chain(pinned) {
-            if root == self.identity_key().fingerprint() {
-                return Err(E2eeError::NotApproved(
-                    "the key of this device is the root already: sign in again".into(),
-                ));
-            }
+        for date in (served.map(|(_, at)| at).into_iter()).chain(pin.map(|p| p.issued_at)) {
             at = at.max(date.saturating_add(1));
         }
         ApprovalStatement::sign(
@@ -3367,13 +3372,13 @@ impl<S: Storage> E2eeEngine<S> {
         // A root from the future does not count, but whoever has one is not without devices.
         let ignored = (statements.approvals.iter())
             .any(|s| s.kind == ApprovalKind::Root && too_far_ahead(s.issued_at, now));
-        let seen = pin.is_some() || ignored || self.storage.get(OWN_ROOT_SEEN)?.is_some();
+        let seen = pin.is_some() || self.storage.get(OWN_ROOT_SEEN)?.is_some();
         let set = match weigh(fid, statements, pin.as_ref(), now, &[]) {
-            Judgement::NoRoot if !seen => return Ok(ApprovalStatus::NoRoot),
+            Judgement::NoRoot if !seen && !ignored => return Ok(ApprovalStatus::NoRoot),
             Judgement::NoRoot | Judgement::Older => return Ok(ApprovalStatus::Waiting),
             Judgement::Approvals(set) => set,
         };
-        if !seen || pin.is_none() {
+        if !seen {
             self.look_again(fid)?;
         }
         self.storage.put(OWN_ROOT_SEEN, b"1")?;

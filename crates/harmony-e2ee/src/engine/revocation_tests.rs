@@ -246,7 +246,7 @@ fn a_root_dated_years_ahead_does_not_prevent_a_fresh_start() {
     let honest = w.resolver.statements(ALICE);
     w.resolver.publish(made.clone());
     see_alice_with(&mut w, &b, &a1);
-    assert!(w.engine(&b).take_approval_resets().unwrap().is_empty());
+    assert_eq!(w.engine(&b).take_approval_resets().unwrap().len(), 0);
     assert_ne!(pin(&mut w, &b).issued_at, far);
 
     // An older version of the engine did take it.
@@ -298,10 +298,14 @@ fn a_fresh_start_is_dated_after_the_known_root() {
     assert_eq!(w.status(&z), ApprovalStatus::Approved);
     let known = w.resolver.statements(ALICE);
     w.engine(&b).judge(&fid, &known).unwrap();
-    assert!(w.engine(&b).pin_of(ALICE).unwrap().unwrap().root != hours.signer);
+    let now_pinned = w.engine(&b).pin_of(ALICE).unwrap().unwrap().root;
+    assert_ne!(now_pinned, hours.signer);
     // The key of the known root is no fresh start: what is known of it would go on.
     let again = w.engine(&z).approval_root("reset", &known);
     assert!(is_refused(&again), "{again:?}");
+    // Unless the server lost it, and nothing was revoked.
+    let again = (w.engine(&z)).approval_root("reset", &Statements::default());
+    assert!(again.unwrap().issued_at > now + MAX_AHEAD_MS + 1);
 }
 
 /// L2: only a root from the future is served: the actor has devices, so none makes a first root.
@@ -382,7 +386,7 @@ fn a_thief_alone_causes_a_pause_and_no_lockout() {
     // It is nothing to accept, whatever happens before the answer.
     restart(&mut w, &b);
     settle(&mut w, &b, &one, &server).unwrap_err();
-    assert!(pin(&mut w, &b).revocations.is_empty());
+    assert_eq!(pin(&mut w, &b).revocations, []);
     server.answer();
     for gid in [&one, &two] {
         settle(&mut w, &b, gid, &server).unwrap();
@@ -407,7 +411,7 @@ fn a_thief_alone_causes_a_pause_and_no_lockout() {
     }
     assert_eq!(server.asked(), 1);
     say(&mut w, &b, &one).unwrap();
-    assert!(pin(&mut w, &b).revocations.is_empty());
+    assert_eq!(pin(&mut w, &b).revocations, []);
 }
 
 /// L3 b: the message is ahead of the list the device has. The device concerned is held at once,
@@ -423,7 +427,7 @@ fn a_true_message_holds_at_once_and_is_pinned_when_it_is_served() {
     assert!(tell(&mut w, &a1, &b, &one, c.clone(), &server));
     settle(&mut w, &b, &one, &server).unwrap_err();
     assert_eq!(held(&mut w, &b, &one), Some(a2.clone()));
-    assert!(pin(&mut w, &b).revocations.is_empty());
+    assert_eq!(pin(&mut w, &b).revocations, []);
     server.answer();
     settle(&mut w, &b, &one, &server).unwrap_err();
     assert_eq!(held(&mut w, &b, &one), Some(a2));

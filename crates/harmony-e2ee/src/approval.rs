@@ -441,7 +441,9 @@ impl Statements {
             put(root.as_slice());
             for list in [revoked, keep] {
                 put(&(list.len() as u64).to_be_bytes());
-                list.iter().for_each(|k| put(k.as_slice()));
+                for k in list {
+                    put(k.as_slice());
+                }
             }
             put(reason.as_bytes());
             put(signer.as_slice());
@@ -920,7 +922,10 @@ fn candidate<'a>(
         && st.root.as_slice() == root
         && !too_far_ahead(st.issued_at, now)
         && st.well_formed();
-    Some((Hash::try_from(st.signer.as_slice()).ok()?, st)).filter(|_| usual)
+    if !usual {
+        return None;
+    }
+    Some((Hash::try_from(st.signer.as_slice()).ok()?, st))
 }
 
 /// The revocations of this root that can be in force: the pinned ones, which were checked when
@@ -1865,6 +1870,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::many_single_char_names)]
     fn a_claim_makes_doubtful_what_it_would_take_and_is_never_in_force() {
         let (a, b, c, mut st) = family();
         st.push(approve(&b, "s4", &key(4), 22));
@@ -1887,7 +1893,7 @@ mod tests {
         let set = with(&[], std::slice::from_ref(&by_a));
         assert!(set.is_disputed(&fp(&b)) && set.is_disputed(&fp(&key(4))));
         assert!(set.has_session("s1") && set.has_session("s3"));
-        assert!(set.in_force().is_empty());
+        assert_eq!(set.in_force(), []);
         // What is served goes before it: `b` was revoked, so it has no say.
         let by_b = claim(revoke(&b, &a, &[&a, &c], &[]), &st[..2]);
         let served = [by_a.revocation.clone()];

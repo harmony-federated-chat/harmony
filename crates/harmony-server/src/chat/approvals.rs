@@ -828,7 +828,7 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
         tracing::debug!(%fid, "an answer without device approvals");
         return Ok(());
     };
-    let mut statements = Statements::from_items(items);
+    let statements = Statements::from_items(items);
 
     let mut tx = state.pool().begin().await?;
     lock(&mut tx, fid).await?;

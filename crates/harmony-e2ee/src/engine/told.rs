@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::{E2eeEngine, Judgement, weigh};
-use crate::approval::{ApprovalSet, Claim, Statements};
+use crate::approval::{ApprovalSet, ApprovalStatement, Claim, Revocation, Statements};
 use crate::resolver::{CertResolver, Lookup};
 use crate::storage::Storage;
 use crate::{B64, E2eeError};
@@ -52,8 +52,8 @@ struct Waiting {
 }
 
 fn hashes(statements: &Statements) -> BTreeSet<[u8; 32]> {
-    (statements.approvals.iter().map(|s| s.hash()))
-        .chain(statements.revocations.iter().map(|s| s.hash()))
+    (statements.approvals.iter().map(ApprovalStatement::hash))
+        .chain(statements.revocations.iter().map(Revocation::hash))
         .filter_map(Result::ok)
         .collect()
 }
@@ -171,7 +171,7 @@ impl<S: Storage> E2eeEngine<S> {
         if claim.revocation.root != root || claim.verify(now).is_err() {
             return Ok(false);
         }
-        let list = match self.list_for(&claim, resolver) {
+        let list = match list_for(&claim, resolver) {
             Some(list) => {
                 // It may say so already.
                 self.judge(&fid, &list)?;
@@ -198,7 +198,7 @@ impl<S: Storage> E2eeEngine<S> {
         if told.full || known {
             return Ok(false);
         }
-        let served = list.as_ref().map(hashes).unwrap_or_default();
+        let served = list.as_ref().map_or_else(BTreeSet::new, hashes);
         let heard = if list.is_some() {
             // Nothing new if it is all there.
             unserved(&claim, &served).is_some_and(|signer| !told.caught.contains(&signer))
@@ -231,9 +231,10 @@ impl<S: Storage> E2eeEngine<S> {
         let signer = <[u8; 32]>::try_from(claim.revocation.signer.as_slice());
         if !complete && signer.is_ok_and(|k| plain.is_approver(&k)) {
             // Without the list only the devices approved last are known.
-            let last = pin.devices.iter().flatten().map(|(_, key)| key);
+            let devices = pin.devices.iter().flatten().map(|(_, key)| key);
             doubted.extend(
-                last.filter(|k| claim.revocation.revoked.contains(k))
+                devices
+                    .filter(|k| claim.revocation.revoked.contains(k))
                     .cloned(),
             );
         }
@@ -264,17 +265,17 @@ impl<S: Storage> E2eeEngine<S> {
         self.look_again(&fid)?;
         Ok(true)
     }
+}
 
-    /// The list of the actor as far as the resolver has it.
-    fn list_for(&self, claim: &Claim, resolver: &dyn CertResolver) -> Option<Statements> {
-        let fid = claim.revocation.fid.parse().ok()?;
-        let session = (claim.approvals.iter().rev())
-            .find_map(|s| s.session_id.as_deref())?
-            .parse()
-            .ok()?;
-        match resolver.approvals(&fid, &session) {
-            Lookup::Found(list) => Some(list),
-            Lookup::Pending | Lookup::NotFound => None,
-        }
+/// The list of the actor as far as the resolver has it.
+fn list_for(claim: &Claim, resolver: &dyn CertResolver) -> Option<Statements> {
+    let fid = claim.revocation.fid.parse().ok()?;
+    let session = (claim.approvals.iter().rev())
+        .find_map(|s| s.session_id.as_deref())?
+        .parse()
+        .ok()?;
+    match resolver.approvals(&fid, &session) {
+        Lookup::Found(list) => Some(list),
+        Lookup::Pending | Lookup::NotFound => None,
     }
 }

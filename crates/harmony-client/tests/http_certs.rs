@@ -352,3 +352,62 @@ async fn a_silent_server_leaves_places_for_the_others() {
     .await
     .expect("the healthy server is asked while the silent one hangs");
 }
+
+/// After [`CertResolver::forget_approvals`] neither the copy nor the answer to a question from
+/// before it is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgotten_approvals_are_asked_for_anew() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let key = SigningKey::from_test_seed([9; 32]);
+    let app = Router::new().route(
+        "/.p2/harmony-chat/v0/approvals/{fid}",
+        get(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let st = harmony_e2ee::approval::ApprovalStatement::sign(
+                &key,
+                "alice@example.org",
+                harmony_e2ee::approval::ApprovalKind::Root,
+                Some("s1"),
+                &key.verifying_key(),
+                "first_device",
+                n as u64,
+            )
+            .unwrap();
+            async move {
+                // The second answer is slow.
+                if n == 1 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                Json(json!({ "items": [st] }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let fid: Fid = "alice@example.org".parse().unwrap();
+    let session: SessionId = "s1".parse().unwrap();
+    let answer = async || {
+        for _ in 0..100 {
+            if let Lookup::Found(st) = resolver.approvals(&fid, &session) {
+                return st.approvals[0].issued_at;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no answer");
+    };
+    assert_eq!(answer().await, 0);
+    assert_eq!(answer().await, 0, "a copy");
+    resolver.forget_approvals(&fid);
+    assert_eq!(resolver.approvals(&fid, &session), Lookup::Pending);
+    while asked.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Forgotten again while the second question is under way: its answer comes too late.
+    resolver.forget_approvals(&fid);
+    assert_eq!(answer().await, 2);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(answer().await, 2);
+}
