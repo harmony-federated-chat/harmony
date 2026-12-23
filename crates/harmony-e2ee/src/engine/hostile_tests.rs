@@ -505,14 +505,7 @@ fn keys_stay_with_their_host() {
     let mut w = World::new();
     let (a, _, gid) = community(&mut w);
     w.send(&a, GENERAL, "secret");
-    let lease = GroupNeeded {
-        lease_id: "l".into(),
-        kind: GroupKind::Scope,
-        community_id: Some(COMMUNITY.into()),
-        scope_id: Some(B64(vec![0xAB; 32])),
-        channel_id: None,
-        expires_at: u64::MAX,
-    };
+    let lease = scope_lease();
     let evil = w.engine(&a).create_group("evil.example", &lease).unwrap();
     let there = ChannelGroup::scope("evil.example", GENERAL, COMMUNITY, B64(vec![0xAB; 32]));
     let ev = wants(&w, &evil.group_id, GENERAL, &gid, &a);
@@ -1288,14 +1281,7 @@ fn a_group_id_taken_by_another_server_gives_way() {
 
 /// `d` joined a group of evil.example with the id `gid`, as far as its store says.
 fn take_id(w: &mut World, d: &DeviceRef, gid: &B64) {
-    let lease = GroupNeeded {
-        lease_id: "l".into(),
-        kind: GroupKind::Scope,
-        community_id: Some(COMMUNITY.into()),
-        scope_id: Some(B64(vec![0xAB; 32])),
-        channel_id: None,
-        expires_at: u64::MAX,
-    };
+    let lease = scope_lease();
     let e = w.engine(d);
     let evil = e.create_group("evil.example", &lease).unwrap().group_id;
     let mut record = e.record(&evil).unwrap();
@@ -1790,28 +1776,117 @@ fn a_pin_from_before_revocations_still_counts() {
     assert_eq!(held(&mut w, &b, &one), Some(a2));
 }
 
-/// H10: a host cannot pile up notes of groups that nothing was ever read or written in.
+/// A host has as many groups that nothing was ever read or written in as are kept: `record` says
+/// whether the device is still in them.
+fn full_host(w: &mut World, d: &DeviceRef, record: bool) {
+    let e = w.engine(d);
+    for i in 0..10_000 {
+        let gid = numbered(i);
+        let mut home = serde_json::to_value(unused_home("evil.example")).unwrap();
+        home["at"] = (i + 1).into();
+        let home = serde_json::to_vec(&home).unwrap();
+        e.storage.put(&format!("home/group/{gid}"), &home).unwrap();
+        if record {
+            e.storage.put(&format!("group/{gid}"), b"{}").unwrap();
+        }
+    }
+}
+
+fn unused_home(host: &str) -> Home {
+    Home {
+        host: host.into(),
+        community_id: Some(COMMUNITY.into()),
+        channel_id: None,
+    }
+}
+
+fn numbered(i: usize) -> B64 {
+    B64(i.to_be_bytes().to_vec())
+}
+
+/// H10: a host cannot pile up groups that nothing was ever read or written in. Nothing is kept of
+/// one too many.
 #[test]
 fn a_host_can_note_only_so_many_unused_groups() {
     let mut w = World::new();
     let a = w.add_device("alice@a.example", "a1");
-    let home = |host: &str| Home {
-        host: host.into(),
-        community_id: Some(COMMUNITY.into()),
-        channel_id: None,
-    };
-    let gid = |i: usize| B64(i.to_be_bytes().to_vec());
+    full_host(&mut w, &a, true);
     let e = w.engine(&a);
-    let raw = serde_json::to_vec(&home("evil.example")).unwrap();
-    for i in 0..10_000 {
-        let key = format!("home/group/{}", gid(i));
-        e.storage.put(&key, &raw).unwrap();
-    }
-    let r = e.note_group_home(&gid(10_001), &home("evil.example"));
+    let r = e.note_group_home(&numbered(10_001), &unused_home("evil.example"));
     assert!(matches!(r, Err(E2eeError::Limit(_))), "{r:?}");
+    let before = e.storage.export().unwrap().len();
+    let r = e.create_group("evil.example", &scope_lease());
+    assert!(matches!(r, Err(E2eeError::Limit(_))), "{r:?}");
+    assert_eq!(e.storage.export().unwrap().len(), before, "a group is left");
     // Those it has already, and other hosts' groups, are not concerned.
-    e.note_group_home(&gid(1), &home("evil.example")).unwrap();
-    e.note_group_home(&gid(10_002), &home("c.example")).unwrap();
+    e.note_group_home(&numbered(1), &unused_home("evil.example"))
+        .unwrap();
+    e.note_group_home(&numbered(10_002), &unused_home("c.example"))
+        .unwrap();
+}
+
+/// Q5: notes of groups that are long gone make room, the oldest first.
+#[test]
+fn the_oldest_notes_of_groups_that_are_gone_make_room() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    full_host(&mut w, &a, false);
+    let e = w.engine(&a);
+    let noted = |e: &E2eeEngine<_>, i: usize| e.group_home(&numbered(i)).unwrap().is_some();
+    // Noted again later than the others.
+    e.note_group_home(&numbered(7), &unused_home("evil.example"))
+        .unwrap();
+    // One that was used, and one the device is still in.
+    let used = format!("home/used/{}", numbered(8));
+    e.storage.put(&used, b"1").unwrap();
+    let here = format!("group/{}", numbered(9));
+    e.storage.put(&here, b"{}").unwrap();
+    // The first takes the place of the used one.
+    for i in 10_000..10_010 {
+        e.note_group_home(&numbered(i), &unused_home("evil.example"))
+            .unwrap();
+        assert!(noted(e, i));
+    }
+    let gone: Vec<usize> = (0..10_000).filter(|i| !noted(e, *i)).collect();
+    assert_eq!(gone, [0, 1, 2, 3, 4, 5, 6, 10, 11]);
+    e.create_group("evil.example", &scope_lease()).unwrap();
+}
+
+/// Q4: a full host does not stop keys that come from the user's own devices or backup.
+#[test]
+fn an_import_with_a_group_of_a_full_host_goes_on() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    full_host(&mut w, &a, true);
+    let e = w.engine(&a);
+    e.vault_create().unwrap();
+    let entry = |i: usize, host: &str| HistoryKeyEntry {
+        group_id: numbered(i),
+        epoch: 1,
+        channel_id: Some(GENERAL.to_owned()),
+        key: B64(vec![7; 32]),
+        source: crate::history::KeySource::Derived,
+        added_at: 1,
+        home: Some(unused_home(host)),
+    };
+    let (key, id) = e.vault_key32().unwrap();
+    let entries = [entry(10_001, "evil.example"), entry(10_002, "c.example")];
+    let record = crate::vault::seal_record(&key, "r1", &id, [1; 24], &entries).unwrap();
+    assert_eq!(e.vault_import_records(&[record]).unwrap().keys, 2);
+    let host = |i| e.group_host(&numbered(i));
+    assert_eq!(host(10_001).as_deref(), Some("evil.example"));
+    assert_eq!(host(10_002).as_deref(), Some("c.example"));
+}
+
+fn scope_lease() -> GroupNeeded {
+    GroupNeeded {
+        lease_id: "l".into(),
+        kind: GroupKind::Scope,
+        community_id: Some(COMMUNITY.into()),
+        scope_id: Some(B64(vec![0xAB; 32])),
+        channel_id: None,
+        expires_at: u64::MAX,
+    }
 }
 
 /// J12: a group's id says which host's it is, so another host's claim does not get it, also
@@ -1820,14 +1895,7 @@ fn a_host_can_note_only_so_many_unused_groups() {
 fn another_host_cannot_take_an_unused_group() {
     let mut w = World::new();
     let a = w.add_device("alice@a.example", "a1");
-    let lease = GroupNeeded {
-        lease_id: "l".into(),
-        kind: GroupKind::Scope,
-        community_id: Some(COMMUNITY.into()),
-        scope_id: Some(B64(vec![0xAB; 32])),
-        channel_id: None,
-        expires_at: u64::MAX,
-    };
+    let lease = scope_lease();
     let home = |host: &str| Home {
         host: host.into(),
         community_id: Some(COMMUNITY.into()),

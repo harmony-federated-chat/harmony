@@ -41,8 +41,20 @@ fn names_host(gid: &B64, host: &str) -> bool {
         .is_some_and(|random| group_id(host, *random) == *gid)
 }
 
+const GROUP_HOMES: &str = "home/group/";
+
 fn group_home_key(gid: &B64) -> String {
-    format!("home/group/{gid}")
+    format!("{GROUP_HOMES}{gid}")
+}
+
+/// Where a group lives, as it is stored under [`group_home_key`].
+#[derive(Serialize, Deserialize)]
+struct Noted {
+    #[serde(flatten)]
+    home: Home,
+    /// When it was noted (ms); 0 in notes from before that was kept.
+    #[serde(default)]
+    at: u64,
 }
 
 /// Set once something was read or sent with a key of the group.
@@ -283,46 +295,74 @@ impl<S: Storage> E2eeEngine<S> {
     pub(super) fn note_group_home(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
         match self.group_home(gid)? {
             Some(known) if known != *home => Err(E2eeError::GroupMismatch),
-            known => {
-                if known.is_none() && self.unused_groups(&home.host)? >= MAX_UNUSED_GROUPS {
-                    return Err(E2eeError::Limit(format!(
-                        "{} has too many groups that were never used",
-                        home.host
-                    )));
-                }
-                // Before the note is there: it says by its absence that the group is old.
-                if self.home_is_fixed(gid)? {
-                    self.storage.put(&group_used_key(gid), b"1")?;
-                }
-                let raw = serde_json::to_vec(home)?;
-                self.storage.put(&group_home_key(gid), &raw)?;
-                Ok(())
+            _ => {
+                self.make_room(gid, home)?;
+                self.put_group_home(gid, home)
             }
         }
     }
 
-    /// How many groups of `host` are noted that nothing was read or written in.
-    fn unused_groups(&self, host: &str) -> Result<usize, E2eeError> {
+    fn put_group_home(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
+        // Before the note is there: it says by its absence that the group is old.
+        if self.home_is_fixed(gid)? {
+            self.storage.put(&group_used_key(gid), b"1")?;
+        }
+        let noted = Noted {
+            home: home.clone(),
+            at: self.now_ms(),
+        };
+        self.storage
+            .put(&group_home_key(gid), &serde_json::to_vec(&noted)?)?;
+        Ok(())
+    }
+
+    /// Makes sure that the group `gid` of `home` can be noted, before anything is kept of it: at
+    /// the limit the oldest notes of the host's groups that this device is not in any more go.
+    /// Nothing was read or written in those.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::Limit`] if the device is in all of them.
+    pub(super) fn make_room(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
+        if self.group_home(gid)?.is_some_and(|known| known == *home) {
+            return Ok(());
+        }
         let mut unused = 0;
-        for (key, raw) in self.storage.scan("home/group/")? {
-            if serde_json::from_slice::<Home>(&raw)?.host == host
-                && self
-                    .storage
-                    .get(&key.replacen("group", "used", 1))?
-                    .is_none()
+        let mut gone = Vec::new();
+        for (key, raw) in self.storage.scan(GROUP_HOMES)? {
+            let noted = serde_json::from_slice::<Noted>(&raw)?;
+            let id = &key[GROUP_HOMES.len()..];
+            if noted.home.host != home.host
+                || self.storage.get(&format!("home/used/{id}"))?.is_some()
             {
-                unused += 1;
+                continue;
+            }
+            unused += 1;
+            if self.storage.get(&format!("group/{id}"))?.is_none() {
+                gone.push((noted.at, key));
             }
         }
-        Ok(unused)
+        let over = (unused + 1_usize).saturating_sub(MAX_UNUSED_GROUPS);
+        if over > gone.len() {
+            return Err(E2eeError::Limit(format!(
+                "{} has too many groups that were never used",
+                home.host
+            )));
+        }
+        gone.sort_unstable();
+        for (_, key) in &gone[..over] {
+            self.storage.delete(key)?;
+        }
+        Ok(())
     }
 
     /// Takes the home of a group from the vault or another own device, unless one is known.
+    /// Without a limit: it comes from the user, and the group was used.
     pub(super) fn take_home(&self, gid: &B64, home: Option<&Home>) -> Result<(), E2eeError> {
         match home {
             Some(home) if self.group_home(gid)?.is_none() => {
                 self.storage.put(&group_used_key(gid), b"1")?;
-                self.note_group_home(gid, home)
+                self.put_group_home(gid, home)
             }
             _ => Ok(()),
         }

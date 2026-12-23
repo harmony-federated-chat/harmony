@@ -1061,6 +1061,7 @@ impl<S: Storage> E2eeEngine<S> {
         ext.check_shape()?;
         self.check_personal(host, &ext)?;
         let gid = channel::group_id(host, self.random()?);
+        self.make_room(&gid, &Home::of(&ext))?;
         let extensions = Extensions::from_vec(vec![
             ext.to_extension()?,
             Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
@@ -1455,6 +1456,7 @@ impl<S: Storage> E2eeEngine<S> {
             channel_id: group.channel_id.clone(),
         };
         let gives_way = self.gives_way(&group.group_id, &home)?;
+        self.make_room(&group.group_id, &home)?;
         let existing = self.load_group(&group.group_id)?.filter(|_| !gives_way);
         if kind == CommitKind::ExternalJoin && existing.as_ref().is_some_and(MlsGroup::is_active) {
             return Err(E2eeError::Profile("already a member".into()));
@@ -1691,6 +1693,7 @@ impl<S: Storage> E2eeEngine<S> {
             channel_id: group.channel_id.clone(),
         };
         let gives_way = self.gives_way(&item.group_id, &home)?;
+        self.make_room(&item.group_id, &home)?;
         let old = self.load_group(&item.group_id)?;
         if let Some(g) = old.as_ref().filter(|_| !gives_way) {
             let have = g.epoch().as_u64();
