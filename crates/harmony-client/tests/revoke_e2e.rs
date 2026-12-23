@@ -2617,7 +2617,13 @@ async fn every_device_is_told_that_the_backup_changed() {
         _ => None,
     };
     desktop.hears("the new way it needs", needs).await;
-    laptop.hears("the new way it needs", needs).await;
+    // The new key may come after the first word of it. Then the app is told once more.
+    laptop
+        .hears("the new way it needs, and its key", |e| match e {
+            Event::BackupChanged(s) => (s.needs_new_way && s.this_device_holds_key).then_some(()),
+            _ => None,
+        })
+        .await;
     laptop.client.vault_create_recovery_code().await.unwrap();
     laptop
         .hears("the new way", |e| match e {
