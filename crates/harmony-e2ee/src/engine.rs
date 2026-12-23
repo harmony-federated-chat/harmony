@@ -3201,35 +3201,6 @@ impl<S: Storage> E2eeEngine<S> {
         via: &str,
         known: &Statements,
     ) -> Result<ApprovalStatement, E2eeError> {
-        let own = self.identity_key().fingerprint();
-        if last_root(&self.device.fid, known, self.now_ms()).is_some_and(|(root, _)| root == own) {
-            return Err(E2eeError::RootAlready);
-        }
-        self.sign_root(via, known)
-    }
-
-    /// A new root statement for this device, also if its key is the root already: it takes away
-    /// every approval so far, that of a backup key too, at a provider that takes no revocations.
-    /// The provider then serves the statements from this one on. People who know the root go on
-    /// from its first date, so they are told of no reset; if the provider still served an approval
-    /// from before, they would take it.
-    ///
-    /// # Errors
-    ///
-    /// [`E2eeError::RootAlready`] if this device's key is the root and something was revoked under
-    /// it, as for [`Self::approval_root`].
-    pub fn approval_root_again(&self, known: &Statements) -> Result<ApprovalStatement, E2eeError> {
-        let own = self.identity_key().fingerprint();
-        let is_root =
-            last_root(&self.device.fid, known, self.now_ms()).is_some_and(|(root, _)| root == own);
-        if is_root && !known.revocations.is_empty() {
-            return Err(E2eeError::RootAlready);
-        }
-        self.sign_root("reset", known)
-    }
-
-    /// The root statement of this device, dated after the last root.
-    fn sign_root(&self, via: &str, known: &Statements) -> Result<ApprovalStatement, E2eeError> {
         let fid = &self.device.fid;
         let now = self.now_ms();
         let own = self.identity_key().fingerprint();
@@ -3237,7 +3208,9 @@ impl<S: Storage> E2eeEngine<S> {
         let pin = self.pin_of(fid)?;
         // A provider that lost everything may get the same root again if nothing was revoked.
         let goes_on = |p: &Pin| !p.revocations.is_empty() || !p.overfull.is_empty();
-        if (pin.as_ref()).is_some_and(|p| p.root.as_slice() == own && goes_on(p)) {
+        if served.is_some_and(|(root, _)| root == own)
+            || (pin.as_ref()).is_some_and(|p| p.root.as_slice() == own && goes_on(p))
+        {
             return Err(E2eeError::RootAlready);
         }
         let mut at = now;

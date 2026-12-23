@@ -23,8 +23,8 @@ use axum::response::IntoResponse as _;
 use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient, ChatClientConfig, ChatError, ChatEvents, Event, KeyRemoval, LostBackup, NewInvite,
-    SignedOutTrace, StaticTokenSource, set_request_key_wait, signed_out_by,
+    ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents, Event, KeyRemoval,
+    LostBackup, NewInvite, SignedOutTrace, StaticTokenSource, set_request_key_wait, signed_out_by,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::IdCsr;
@@ -35,6 +35,7 @@ use harmony_server::chat::{ChatServices, HeaderSensitive, extension_with_handle}
 use harmony_server::federation::FederatedCerts;
 use harmony_server::repo::ServiceRepo;
 use serde_json::Value;
+use sqlx::PgPool;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -43,8 +44,11 @@ const WAIT: Duration = Duration::from_secs(30);
 struct Knobs {
     /// Leaves revocations out of what it serves.
     withholds: bool,
-    /// Does not say that it takes revocations, as before they existed.
+    /// Does not say that it takes revocations and serves every statement ever stored, also from
+    /// before the newest root, as before revocations existed.
     old: bool,
+    /// Where the statements are stored.
+    pool: Option<PgPool>,
     /// Does not answer who asks for approvals.
     silent: bool,
     /// Fails to store revocations.
@@ -192,6 +196,22 @@ async fn turned(
     let answer = next.run(req).await;
     let raw = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
     let mut body: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+    let pool = {
+        let k = knobs.lock().unwrap();
+        k.old.then(|| k.pool.clone().unwrap())
+    };
+    if let Some(pool) = pool {
+        let fid = path.rsplit('/').next().unwrap().replace("%40", "@");
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT statement FROM chat_device_approvals WHERE fid = $1 ORDER BY id",
+        )
+        .bind(fid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let all = rows.iter().map(|r| serde_json::from_str(r).unwrap());
+        body["items"] = Value::Array(all.collect());
+    }
     let k = knobs.lock().unwrap();
     if k.withholds
         && let Some(items) = body["items"].as_array_mut()
@@ -212,6 +232,7 @@ async fn turned(
 /// Serves `node` at an address of its own.
 async fn serve(node: &Node) -> (String, SharedKnobs) {
     let knobs = SharedKnobs::default();
+    knobs.lock().unwrap().pool = Some(node.pool.clone());
     let app =
         (node.router.clone()).layer(axum::middleware::from_fn_with_state(knobs.clone(), turned));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1498,6 +1519,13 @@ impl World {
     }
 
     /// The fingerprints of the backup keys that count.
+    /// The statements as Alice's devices get them.
+    async fn statements(&self) -> Vec<Value> {
+        let url = format!("{}/.p2/harmony-chat/v0/approvals/alice@a.test", self.home.0);
+        let body: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        body["items"].as_array().unwrap().clone()
+    }
+
     async fn backup_keys(&self) -> BTreeSet<[u8; 32]> {
         let url = format!("{}/.p2/harmony-chat/v0/approvals/alice@a.test", self.home.0);
         let body: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
@@ -2096,50 +2124,44 @@ async fn an_old_server_keeps_the_backup_key() {
     assert!(has_old(&new).await);
 }
 
-/// The way out after a loss at an old server: a fresh start, then another backup. Neither the old
-/// code nor the lost device's copy of the key lets anybody in, also after a restart.
+/// At an old server there is no new backup: it could not take the old backup key away. Nothing is
+/// read, deleted or asked to be confirmed, also from the root after a fresh start.
 #[tokio::test(flavor = "multi_thread")]
-async fn at_an_old_server_a_fresh_start_and_a_new_backup_shut_out_the_old_code() {
-    let Some(w) = World::new(true).await else {
-        return;
-    };
-    let (mut all, code) = w.with_backup(2).await;
-    let first = all.remove(1);
-    assert!(first.client.takes_revocations().await.unwrap());
-    w.home.1.lock().unwrap().old = true;
-    assert!(!first.client.takes_revocations().await.unwrap());
-    first.client.start_fresh(&confirmed()).await.unwrap();
-    // Without the confirmation the backup stays.
-    let unconfirmed = first.client.remake_backup(&unasked()).await;
-    assert!(unconfirmed.is_err());
-    assert!(first.client.vault_status().await.unwrap().exists);
-    let new_code = first.client.remake_backup(&confirmed()).await.unwrap();
-    let first = w.restart(first).await;
-    let new = w.stranger().await;
-    assert!(new.client.approve_with_recovery_code(&code).await.is_err());
-    assert_eq!(w.approved().await, ids(&[&first]));
-    let other = w.stranger().await;
-    (other.client.approve_with_recovery_code(&new_code).await).unwrap();
-    assert!(has_old(&other).await);
-}
-
-/// Whether the server wants a confirmation. The nonce of the test server is none, so the client does
-/// not take it for a question.
-fn asks(err: &ChatError) -> bool {
-    matches!(err, ChatError::Api { status: 401, .. })
-}
-
-/// Makes a new backup like an app does: each confirmation is good for one request, so it may take
-/// two calls. Returns the code and how many it took.
-async fn remade(device: &Device) -> (String, usize) {
-    for calls in 1..=2 {
-        match device.client.remake_backup(&confirmed()).await {
-            Ok(code) => return (code, calls),
-            Err(err) if asks(&err) => {}
-            Err(err) => panic!("no new backup: {err:?}"),
+async fn at_an_old_server_there_is_no_new_backup() {
+    for fresh in [false, true] {
+        let Some(w) = World::new(true).await else {
+            return;
+        };
+        let (mut all, code) = w.with_backup(2).await;
+        let mut first = all.remove(1);
+        w.home.1.lock().unwrap().old = true;
+        if fresh {
+            first.client.start_fresh(&confirmed()).await.unwrap();
+            first = w.restart(first).await;
+            until("the key counts", async || w.backup_keys().await.len() == 1).await;
         }
+        let before = (
+            vault_of(&first).await,
+            w.backup_keys().await,
+            w.statements().await,
+            w.approved().await,
+        );
+        for prompt in [unasked(), confirmed()] {
+            let err = first.client.remake_backup(&prompt).await.unwrap_err();
+            assert_eq!(err.code(), Some(&ChatErrorCode::Unsupported), "{err:?}");
+        }
+        let after = (
+            vault_of(&first).await,
+            w.backup_keys().await,
+            w.statements().await,
+            w.approved().await,
+        );
+        assert_eq!(after, before);
+        let new = w.stranger().await;
+        new.client.approve_with_recovery_code(&code).await.unwrap();
+        assert!(has_old(&new).await);
+        w.close().await;
     }
-    panic!("a third confirmation");
 }
 
 /// How the key of the old backup came to count again after the fresh start, if it did.
@@ -2155,51 +2177,45 @@ enum Again {
 /// starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_backup_leaves_no_other_backup_key() {
-    for old in [false, true] {
-        for again in [Again::No, Again::Restart, Again::Waiting] {
-            println!("old server: {old}, {again:?}");
-            let Some(w) = World::new(true).await else {
-                return;
-            };
-            let (mut all, code) = w.with_backup(3).await;
-            let (other, mut first) = (all.remove(2), all.remove(1));
-            let known = w.backup_keys().await;
-            assert_eq!(known.len(), 1);
-            w.home.1.lock().unwrap().old = old;
-            if again == Again::Waiting {
-                other.client.start_fresh(&confirmed()).await.unwrap();
-                first = w.restart(first).await;
-                assert_eq!(w.approved().await, ids(&[&other]));
-            }
-            first.client.start_fresh(&confirmed()).await.unwrap();
-            if again == Again::Restart {
-                first = w.restart(first).await;
-            }
-            if again != Again::No {
-                until("the old key counts again", async || {
-                    w.backup_keys().await == known
-                })
-                .await;
-            }
-            let (new_code, calls) = remade(&first).await;
-            let now = w.backup_keys().await;
-            assert!(now.len() == 1 && now.is_disjoint(&known));
-            // Only an old server has to be asked for two things.
-            let twice = old && again != Again::No;
-            assert_eq!(calls, if twice { 2 } else { 1 });
-            for _ in 0..2 {
-                first = w.restart(first).await;
-                first.client.approval_status().await.unwrap();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                assert_eq!(w.backup_keys().await, now);
-            }
-            assert_eq!(w.approved().await, ids(&[&first]));
-            let new = w.stranger().await;
-            assert!(new.client.approve_with_recovery_code(&code).await.is_err());
-            (new.client.approve_with_recovery_code(&new_code).await).unwrap();
-            assert!(has_old(&new).await);
-            w.close().await;
+    for again in [Again::No, Again::Restart, Again::Waiting] {
+        println!("{again:?}");
+        let Some(w) = World::new(true).await else {
+            return;
+        };
+        let (mut all, code) = w.with_backup(3).await;
+        let (other, mut first) = (all.remove(2), all.remove(1));
+        let known = w.backup_keys().await;
+        assert_eq!(known.len(), 1);
+        if again == Again::Waiting {
+            other.client.start_fresh(&confirmed()).await.unwrap();
+            first = w.restart(first).await;
+            assert_eq!(w.approved().await, ids(&[&other]));
         }
+        first.client.start_fresh(&confirmed()).await.unwrap();
+        if again == Again::Restart {
+            first = w.restart(first).await;
+        }
+        if again != Again::No {
+            until("the old key counts again", async || {
+                w.backup_keys().await == known
+            })
+            .await;
+        }
+        let new_code = first.client.remake_backup(&confirmed()).await.unwrap();
+        let now = w.backup_keys().await;
+        assert!(now.len() == 1 && now.is_disjoint(&known));
+        for _ in 0..2 {
+            first = w.restart(first).await;
+            first.client.approval_status().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(w.backup_keys().await, now);
+        }
+        assert_eq!(w.approved().await, ids(&[&first]));
+        let new = w.stranger().await;
+        assert!(new.client.approve_with_recovery_code(&code).await.is_err());
+        (new.client.approve_with_recovery_code(&new_code).await).unwrap();
+        assert!(has_old(&new).await);
+        w.close().await;
     }
 }
 
@@ -2207,62 +2223,39 @@ async fn a_new_backup_leaves_no_other_backup_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_backup_that_was_interrupted_can_be_made_again() {
     let steps = [
-        (true, ("GET", "/vault/records", false)),
-        (true, ("DELETE", "/vault", true)),
-        (true, ("POST", "/me/approvals", false)),
-        (true, ("POST", "/me/approvals", true)),
-        (true, ("POST", "/vault", true)),
-        (true, ("PUT", "/vault/wrappers/", true)),
-        (false, ("POST", "/me/approvals", true)),
-        (false, ("PUT", "/vault/wrappers/", true)),
+        ("POST", "/me/approvals", true),
+        ("PUT", "/vault/wrappers/", true),
     ];
-    for some in steps.chunks(2) {
-        let runs = some.iter().map(|(old, step)| interrupted(*old, *step));
-        futures_util::future::join_all(runs).await;
-    }
+    futures_util::future::join_all(steps.map(interrupted)).await;
 }
 
-async fn interrupted(old: bool, step: (&'static str, &'static str, bool)) {
-    println!("old server: {old}, step {step:?}");
+async fn interrupted(step: (&'static str, &'static str, bool)) {
+    println!("step {step:?}");
     let Some(w) = World::new(true).await else {
         return;
     };
     let (mut all, _) = w.with_backup(2).await;
     let first = all.remove(1);
     let known = w.backup_keys().await;
-    w.home.1.lock().unwrap().old = old;
     first.client.start_fresh(&confirmed()).await.unwrap();
     let first = w.restart(first).await;
     until("the old key counts again", async || {
         w.backup_keys().await == known
     })
     .await;
-    let first_part = !old || step.1 != "/me/approvals";
-    w.home.1.lock().unwrap().fail = first_part.then_some(step);
-    let mut failed = false;
+    w.home.1.lock().unwrap().fail = Some(step);
     for _ in 0..2 {
-        match first.client.remake_backup(&confirmed()).await {
-            Ok(_) => break,
-            // The statement goes out with the next proof.
-            Err(err) if asks(&err) && !first_part => {
-                w.home.1.lock().unwrap().fail = Some(step);
-            }
-            Err(err) if asks(&err) => {}
-            Err(_) => {
-                failed = true;
-                break;
-            }
+        if first.client.remake_backup(&confirmed()).await.is_ok() {
+            break;
         }
     }
     assert!(
         w.home.1.lock().unwrap().fail.is_none(),
         "{step:?} never came"
     );
-    // At a server that takes revocations, some of it is made up for within the same call.
-    assert!(failed || !old, "{step:?}");
     let first = w.restart(first).await;
-    println!("again after {old}, {step:?}");
-    let (code, _) = remade(&first).await;
+    println!("again after {step:?}");
+    let code = first.client.remake_backup(&confirmed()).await.unwrap();
     let first = w.restart(first).await;
     let now = w.backup_keys().await;
     assert!(now.len() == 1 && now.is_disjoint(&known), "{step:?}");

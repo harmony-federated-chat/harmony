@@ -1467,7 +1467,8 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Whether the server takes revocations. If not, [`Self::replace_backup_key`] cannot help and
-    /// is not to be offered; a fresh start is the safe way after a loss.
+    /// is not to be offered, nor is [`Self::remake_backup`]; a fresh start is the safe way after a
+    /// loss.
     ///
     /// # Errors
     ///

@@ -1380,9 +1380,8 @@ chat_methods! {
     /// Makes a new backup with a new key; returns its new recovery code, to show once. For while
     /// the backup may be open to a lost device: afterwards no other backup key counts. What this
     /// device can open is kept. `BackupKeyMissing` if it cannot open the backup in use. A
-    /// sensitive action, as `approveDevice`. Without `takesRevocations` it deletes the old backup
-    /// and may need two confirmations: then it rejects with `StepUpRequired` also when called with
-    /// a `proof`, and is called again with another. The other devices are then to be approved anew.
+    /// sensitive action, as `approveDevice`. Without `takesRevocations` it rejects, before
+    /// anything is read, deleted or confirmed.
     "remakeBackup" fn remake_backup(proof: Option<String>) -> "Promise<string>" = |c| {
         let code = c.remake_backup(&StepUpPrompt::with_proof(proof)).await;
         Ok(JsValue::from_str(&code.map_err(chat_error)?))
