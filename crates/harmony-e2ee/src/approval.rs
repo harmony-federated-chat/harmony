@@ -843,6 +843,99 @@ impl ApprovalSet {
     }
 }
 
+impl ApprovalSet {
+    /// The approvals in `statements` that surely count.
+    fn counted<'a>(
+        &'a self,
+        statements: &'a Statements,
+    ) -> impl Iterator<Item = &'a ApprovalStatement> {
+        (statements.approvals.iter())
+            .filter(|s| s.kind != ApprovalKind::Root)
+            .filter(|s| {
+                s.hash()
+                    .is_ok_and(|h| self.counting.iter().any(|(_, c)| *c == h))
+            })
+    }
+
+    /// The keys of the approved vault approvers.
+    #[must_use]
+    pub fn vault_keys(&self, statements: &Statements) -> BTreeSet<[u8; 32]> {
+        (self.counted(statements))
+            .filter(|s| s.kind == ApprovalKind::Vault)
+            .filter_map(|s| Some(s.subject().ok()?.fingerprint()))
+            .filter(|k| self.is_approver(k))
+            .collect()
+    }
+
+    /// The counting approvals that `keys` signed, and those by whom they approved, and so on.
+    #[must_use]
+    pub fn approved_through<'a>(
+        &'a self,
+        statements: &'a Statements,
+        keys: &BTreeSet<[u8; 32]>,
+    ) -> Vec<&'a ApprovalStatement> {
+        let mut signers = keys.clone();
+        let mut pending: Vec<_> = self.counted(statements).collect();
+        let mut out = Vec::new();
+        loop {
+            let before = pending.len();
+            pending.retain(|st| {
+                if !signers.iter().any(|k| st.signer.as_slice() == k) {
+                    return true;
+                }
+                if let Ok(subject) = st.subject() {
+                    signers.insert(subject.fingerprint());
+                    out.push(*st);
+                }
+                false
+            });
+            if pending.len() == before {
+                return out;
+            }
+        }
+    }
+
+    /// The approvals that lead from the root to `key`, the root first: what a [`Claim`] of that
+    /// signer carries. `None` if there are none, or more than fit.
+    #[must_use]
+    pub fn chain_to(
+        &self,
+        statements: &Statements,
+        key: &[u8; 32],
+    ) -> Option<Vec<ApprovalStatement>> {
+        let root = (statements.approvals.iter())
+            .filter(|s| s.kind == ApprovalKind::Root && s.signer.as_slice() == self.root)
+            .find(|s| s.subject().is_ok_and(|k| s.verify_by(&k).is_ok()))?;
+        // The shortest way, from the root on: who approved whom first.
+        let mut by: BTreeMap<Hash, &ApprovalStatement> = BTreeMap::new();
+        let mut reached = vec![self.root];
+        let mut next = 0;
+        while let Some(signer) = reached.get(next).copied() {
+            next += 1;
+            for st in self
+                .counted(statements)
+                .filter(|s| s.signer.as_slice() == signer)
+            {
+                let subject = st.subject().ok()?.fingerprint();
+                if !reached.contains(&subject) {
+                    by.insert(subject, st);
+                    reached.push(subject);
+                }
+            }
+        }
+        let mut chain = Vec::new();
+        let mut at = *key;
+        while at != self.root {
+            let st = by.get(&at)?;
+            chain.push((*st).clone());
+            at = st.signer.as_slice().try_into().ok()?;
+        }
+        chain.push(root.clone());
+        chain.reverse();
+        (chain.len() <= MAX_CHAIN).then_some(chain)
+    }
+}
+
 /// The valid root with the greatest date, the larger fingerprint if two have the same; with its key
 /// and the date it counts from. The key of the known root cannot date itself anew: that would drop
 /// every approval made since, without anybody being told.

@@ -302,7 +302,7 @@ fn a_fresh_start_is_dated_after_the_known_root() {
     assert_ne!(now_pinned, hours.signer);
     // The key of the known root is no fresh start: what is known of it would go on.
     let again = w.engine(&z).approval_root("reset", &known);
-    assert!(is_refused(&again), "{again:?}");
+    assert!(matches!(again, Err(E2eeError::RootAlready)), "{again:?}");
     // Unless the server lost it, and nothing was revoked.
     let again = (w.engine(&z)).approval_root("reset", &Statements::default());
     assert!(again.unwrap().issued_at > now + MAX_AHEAD_MS + 1);

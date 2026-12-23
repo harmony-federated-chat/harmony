@@ -47,6 +47,10 @@ pub enum E2eeError {
     /// The device has no valid approval chain (§4.2.7).
     #[error("device not approved: {0}")]
     NotApproved(String),
+    /// This device's key is the root of its actor's devices already, so it cannot start fresh with
+    /// it: the user has to sign in again, which makes a new key (§4.2.7).
+    #[error("the key of this device is the root already: sign in again")]
+    RootAlready,
     /// The vault is missing or locked.
     #[error("vault unavailable")]
     VaultUnavailable,

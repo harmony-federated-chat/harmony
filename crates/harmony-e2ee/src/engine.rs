@@ -64,10 +64,14 @@ mod keys;
 mod people;
 #[cfg(test)]
 mod revocation_tests;
+mod revoke;
+#[cfg(test)]
+mod revoke_tests;
 mod told;
 mod trust;
 pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
+pub use revoke::{ApprovedDevice, OwedRevocation, Revoke, RevokedHere, VaultChange};
 pub use trust::{Held, HoldReason};
 use trust::{HeldLeaf, KNOWN_NOTED};
 
@@ -504,6 +508,8 @@ pub struct E2eeEngine<S: Storage> {
     newly_held: Vec<B64>,
     /// Who has a leaf in a community's group and is no member.
     outsiders: people::Outsiders,
+    /// Whose devices commits removed ([`Self::take_removed_people`]).
+    removed_people: BTreeSet<String>,
     /// The messages for the personal group that wait for [`Self::owed_sent`].
     offered: Option<trust::Offered>,
     /// The engine of an attacker, which skips its own checks of who is in a group.
@@ -578,6 +584,7 @@ impl<S: Storage> E2eeEngine<S> {
             refused_leaf: None,
             newly_held: Vec::new(),
             outsiders: people::Outsiders::new(),
+            removed_people: BTreeSet::new(),
             offered: None,
             #[cfg(test)]
             lax: false,
@@ -616,6 +623,7 @@ impl<S: Storage> E2eeEngine<S> {
             refused_leaf: None,
             newly_held: Vec::new(),
             outsiders: people::Outsiders::new(),
+            removed_people: BTreeSet::new(),
             offered: None,
             #[cfg(test)]
             lax: false,
@@ -1264,9 +1272,11 @@ impl<S: Storage> E2eeEngine<S> {
         if record.pending_commit.is_none() {
             return Ok(CommitOutcome::Duplicate);
         }
+        let leaving = (group.pending_commit()).map_or_else(Vec::new, |c| Self::leaving(&group, c));
         group
             .merge_pending_commit(&self.provider())
             .map_err(E2eeError::mls)?;
+        self.note_removed(&group, leaving);
         record.pending_commit = None;
         let own_adds = std::mem::take(&mut record.pending_own_adds);
         if record.ext.kind == GroupKind::Personal {
@@ -1875,9 +1885,11 @@ impl<S: Storage> E2eeEngine<S> {
         {
             self.external_join_accepted(&ev.group_id, &commit)?;
         }
+        let leaving = Self::leaving(&group, &staged);
         group
             .merge_staged_commit(&self.provider(), *staged)
             .map_err(E2eeError::mls)?;
+        self.note_removed(&group, leaving);
         if removed || !group.is_active() {
             return Ok(CommitOutcome::Applied {
                 epoch: ev.epoch,
@@ -1916,9 +1928,23 @@ impl<S: Storage> E2eeEngine<S> {
         request_id: Option<String>,
         fulfills: Option<Vec<FulfillEntry>>,
     ) -> Result<AppMessageRequest, E2eeError> {
+        let record = self.record(&B64(group.group_id().as_slice().to_vec()))?;
+        self.check_not_held(&record, group)?;
+        self.seal_app(group, body, recipients, request_id, fulfills)
+    }
+
+    /// [`Self::app_message`] without asking whether the group is held. Only for a revocation
+    /// ([`Self::revocation_message`]), which is public.
+    fn seal_app(
+        &self,
+        group: &mut MlsGroup,
+        body: &AppBody,
+        recipients: Vec<DeviceRef>,
+        request_id: Option<String>,
+        fulfills: Option<Vec<FulfillEntry>>,
+    ) -> Result<AppMessageRequest, E2eeError> {
         let gid = B64(group.group_id().as_slice().to_vec());
         let mut record = self.record(&gid)?;
-        self.check_not_held(&record, group)?;
         let epoch = group.epoch().as_u64();
         if record.targeted_epoch != epoch {
             record.targeted_epoch = epoch;
@@ -3067,7 +3093,7 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// # Errors
     ///
-    /// [`E2eeError::NotApproved`] if this device's key is the root already. What was revoked and
+    /// [`E2eeError::RootAlready`] if this device's key is the root already. What was revoked and
     /// disputed under it would go on: it needs another key, that of a new sign-in.
     pub fn approval_root(
         &self,
@@ -3084,9 +3110,7 @@ impl<S: Storage> E2eeEngine<S> {
         if served.is_some_and(|(root, _)| root == own)
             || (pin.as_ref()).is_some_and(|p| p.root.as_slice() == own && goes_on(p))
         {
-            return Err(E2eeError::NotApproved(
-                "the key of this device is the root already: sign in again".into(),
-            ));
+            return Err(E2eeError::RootAlready);
         }
         let mut at = now;
         for date in (served.map(|(_, at)| at).into_iter()).chain(pin.map(|p| p.issued_at)) {
