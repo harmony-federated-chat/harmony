@@ -5,7 +5,7 @@
 //! on a.test, her contact Bob on b.test, which hosts their community. Needs
 //! `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::struct_excessive_bools, clippy::too_many_lines)]
 
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;

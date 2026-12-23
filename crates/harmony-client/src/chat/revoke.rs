@@ -212,9 +212,8 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Whether this device holds the key of the backup the provider has.
     async fn backup_key(&self) -> LostBackup {
-        let held = match self.engine.lock().await.vault_id() {
-            Ok(held) => held,
-            Err(_) => return LostBackup::Unchecked,
+        let Ok(held) = self.engine.lock().await.vault_id() else {
+            return LostBackup::Unchecked;
         };
         match self.api.get("/vault").await {
             Ok(info) if held.is_some() && info["vault_id"].as_str() == held.as_deref() => {
@@ -267,6 +266,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Signs and stores what takes away the keys of `target`.
+    #[allow(clippy::too_many_lines)]
     async fn take_away(&self, target: &Target, prompt: &StepUpPrompt) -> ChatResult<Taken> {
         let own_only = !target.others
             && (target.sessions.iter()).all(|session| *session == self.me.session_id);
@@ -402,7 +402,7 @@ impl<S: ClientStorage> Inner<S> {
     /// Tells the other servers this client uses that `sessions` are gone, so that they take them
     /// out of their groups now and not when they next ask the provider (§5.10.6).
     async fn retire_elsewhere(&self, sessions: &BTreeSet<String>) {
-        let hosts = self.registry.upgrade().map(|r| r.all()).unwrap_or_default();
+        let hosts = self.registry.upgrade().map_or_else(Vec::new, |r| r.all());
         let calls = (hosts.iter().filter(|h| !h.home))
             .flat_map(|host| sessions.iter().map(move |session| (host, session)))
             .map(|(host, session)| async move {

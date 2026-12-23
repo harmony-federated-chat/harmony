@@ -194,6 +194,17 @@ fn what_a_lost_device_did_with_backup_keys_is_looked_at() {
         lost: Some(sessions(&[&phone])),
         ..Revoke::default()
     };
+    // Unless this device cannot tell whether it holds the current backup key.
+    let names_backup = |w: &mut World, what: &Revoke| {
+        let key = strange.subject().unwrap().fingerprint();
+        let signed = w.engine(&a1).revoke(&statements, what).unwrap();
+        (signed.iter().flat_map(|r| &r.revoked)).any(|k| k.as_slice() == key)
+    };
+    let careful = Revoke {
+        leave_backup: true,
+        ..lost.clone()
+    };
+    assert!(names_backup(&mut w, &lost) && !names_backup(&mut w, &careful));
     revoke(&mut w, &a1, &lost);
     assert_eq!(
         approved(&w, &[&a1, &a2, &phone, &thief]),
