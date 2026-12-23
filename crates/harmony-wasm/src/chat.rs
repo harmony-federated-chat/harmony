@@ -378,7 +378,7 @@ export type ChatErrorName =
 /** What became of the key of a device that was signed out: `revoked` (nobody believes it any
  * more), `no_key` (it had none), `pending` (it still counts; the client tries again at every
  * connection), `unsupported` (it still counts; the server is too old) or `not_approved` (it still
- * counts; this device may not take keys away). The session has ended in every case. */
+ * counts; the client takes it away once this device is approved). The session has ended in every case. */
 export type KeyRemoval = "revoked" | "no_key" | "pending" | "unsupported" | "not_approved";
 /** The backup key after a loss: `none` (there is no backup), `replaced` (nothing left to do),
  * `needs_new_way` (it has a new key, and the user needs a new recovery code or passkey; it can
@@ -1315,6 +1315,10 @@ chat_methods! {
     /// `unsupported`). `signOutsPending` events say when it changes.
     "pendingSignOuts" fn pending_sign_outs() -> "Promise<string[]>" =
         |c| json(&c.pending_sign_outs().await.map_err(chat_error)?);
+    /// Whether the server takes keys away. If not, `replaceBackupKey` does not help: do not offer
+    /// it.
+    "takesRevocations" fn takes_revocations() -> "Promise<boolean>" =
+        |c| json(&c.takes_revocations().await.map_err(chat_error)?);
     /// Who signed out this device; null if no statement says so. The `signedOut` event brings
     /// it by itself; the function `signedOutBy` asks without a client.
     "signedOutBy" fn signed_out_by() -> "Promise<SignedOutBy | null>" =
@@ -1372,6 +1376,14 @@ chat_methods! {
     "deleteVault" fn delete_vault(proof: Option<String>) -> "Promise<void>" = |c| {
         c.delete_vault(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
+    };
+    /// Deletes the backup and makes another with a new key; returns its new recovery code, to show
+    /// once. For after a fresh start while the backup may be open to a lost device. What this
+    /// device can open is kept. `BackupKeyMissing` if it cannot open the backup in use. A
+    /// sensitive action, as `approveDevice`.
+    "remakeBackup" fn remake_backup(proof: Option<String>) -> "Promise<string>" = |c| {
+        let code = c.remake_backup(&StepUpPrompt::with_proof(proof)).await;
+        Ok(JsValue::from_str(&code.map_err(chat_error)?))
     };
     /// Uploads the keys this device has that the backup does not; returns how many records.
     /// Nothing without the backup's key. The spec asks for at most every 5 minutes.

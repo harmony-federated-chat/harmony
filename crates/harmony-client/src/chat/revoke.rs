@@ -1445,6 +1445,16 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(self.inner.take_away_lost(&target, prompt).await?.backup)
     }
 
+    /// Whether the server takes revocations. If not, [`Self::replace_backup_key`] cannot help and
+    /// is not to be offered; a fresh start is the safe way after a loss.
+    ///
+    /// # Errors
+    ///
+    /// If the provider cannot be reached.
+    pub async fn takes_revocations(&self) -> ChatResult<bool> {
+        Ok(served(self.api(), &self.inner.me.fid).await?.1)
+    }
+
     /// The devices that this one signed out and whose keys still count, because the statement
     /// could not be stored ([`KeyRemoval::Pending`]), this device is not approved
     /// ([`KeyRemoval::NotApproved`]) or the server is too old for it

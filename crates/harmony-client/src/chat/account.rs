@@ -346,6 +346,30 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(wrapper)
     }
 
+    /// Deletes the key backup and makes another one with a new key and a new recovery code, which
+    /// it returns to show once. For after a fresh start while a lost device may know the backup
+    /// key: at a server that takes no revocations it would count again. This device first reads
+    /// the backup in use, so that nothing it can open is lost; the old backups whose key was
+    /// replaced go too. A sensitive action (core §6.6). It can be called again if it fails.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatError::BackupKeyMissing`] if this device cannot open the backup in use; nothing is
+    /// deleted then, nor if the backup cannot be read or the user does not confirm.
+    pub async fn remake_backup(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<String> {
+        let status = self.vault_status().await?;
+        if status.exists {
+            if !status.this_device_holds_key || status.waits_for_key || status.foreign {
+                return Err(ChatError::BackupKeyMissing);
+            }
+            self.vault_download().await?;
+        }
+        if status.exists || !status.old.is_empty() {
+            self.delete_vault(prompt).await?;
+        }
+        self.vault_create_recovery_code().await
+    }
+
     /// Uploads the keys this device has that the vault does not. Returns how many records
     /// were uploaded; nothing is uploaded without a vault key. The client also does this by
     /// itself (after new keys and at start, at most every five minutes), and

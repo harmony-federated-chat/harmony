@@ -2086,6 +2086,33 @@ async fn an_old_server_keeps_the_backup_key() {
     assert!(has_old(&new).await);
 }
 
+/// The way out after a loss at an old server: a fresh start, then another backup. Neither the old
+/// code nor the lost device's copy of the key lets anybody in, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_an_old_server_a_fresh_start_and_a_new_backup_shut_out_the_old_code() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, code) = w.with_backup(2).await;
+    let first = all.remove(1);
+    assert!(first.client.takes_revocations().await.unwrap());
+    w.home.1.lock().unwrap().old = true;
+    assert!(!first.client.takes_revocations().await.unwrap());
+    first.client.start_fresh(&confirmed()).await.unwrap();
+    // Without the confirmation the backup stays.
+    let unconfirmed = first.client.remake_backup(&unasked()).await;
+    assert!(unconfirmed.is_err());
+    assert!(first.client.vault_status().await.unwrap().exists);
+    let new_code = first.client.remake_backup(&confirmed()).await.unwrap();
+    let first = w.restart(first).await;
+    let new = w.stranger().await;
+    assert!(new.client.approve_with_recovery_code(&code).await.is_err());
+    assert_eq!(w.approved().await, ids(&[&first]));
+    let other = w.stranger().await;
+    (other.client.approve_with_recovery_code(&new_code).await).unwrap();
+    assert!(has_old(&other).await);
+}
+
 /// A record that does not open, or one the server leaves out: the old backup is never finished,
 /// while the new one gets the rest.
 #[tokio::test(flavor = "multi_thread")]
