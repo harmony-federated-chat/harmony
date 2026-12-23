@@ -356,8 +356,11 @@ export interface Paged<T> {
  * `StepUpRequired` (a sensitive action to confirm, with `nonce`), `NoVault` (the account has no
  * key backup), `VaultKeyWrong` (that recovery code or passkey does not open it; nothing was
  * kept), `VaultLocked` (this device does not hold the backup's key: restore first),
- * `NoPasskey` (the backup has no passkey wrapper for the provider's RP) and `PrfUnavailable`
- * (the PRF provider failed or was cancelled, `message` says how). Other errors are plain. */
+ * `NoPasskey` (the backup has no passkey wrapper for the provider's RP), `PrfUnavailable`
+ * (the PRF provider failed or was cancelled, `message` says how), `RootAlready` (this device
+ * cannot start fresh again: sign in again first), `BackupReplaced` (that code or passkey is from
+ * before a loss: it opens the old history and approves nothing) and `BackupKeyMissing` (the new
+ * backup key has not arrived here). Other errors are plain. */
 export type ChatErrorName =
   | "StepUpRequired"
   | "NoVault"
@@ -365,7 +368,59 @@ export type ChatErrorName =
   | "VaultKeyWrong"
   | "VaultLocked"
   | "NoPasskey"
-  | "PrfUnavailable";
+  | "PrfUnavailable"
+  | "ChannelOpened"
+  | "RootAlready"
+  | "BackupReplaced"
+  | "BackupKeyMissing";
+/** What became of the key of a device that was signed out: `revoked` (nobody believes it any
+ * more), `no_key` (it had none), `pending` (it still counts; the client tries again at every
+ * connection), `unsupported` (it still counts; the server is too old) or `not_approved` (it still
+ * counts; this device may not take keys away). The session has ended in every case. */
+export type KeyRemoval = "revoked" | "no_key" | "pending" | "unsupported" | "not_approved";
+/** The backup key after a loss: `none` (there is no backup), `replaced` (nothing left to do),
+ * `needs_new_way` (it has a new key, and the user needs a new recovery code or passkey; it can
+ * wait), `known` (the lost device knows the key and it still counts) or `unchecked` (it could not
+ * be told whether this device has the current key, so nothing was done about it). */
+export type LostBackup = "none" | "known" | "replaced" | "needs_new_way" | "unchecked";
+/** What came of `reportLost`; `sessions` are all that were signed out. */
+export interface LostReport {
+  key: KeyRemoval;
+  sessions: string[];
+  backup: LostBackup;
+}
+/** What came of `signOutOthers`: how many sessions ended, and what became of their keys. */
+export interface OthersSignedOut {
+  count: number;
+  key: KeyRemoval;
+}
+/** A device that was approved through a lost one ("Are these yours?"). `by_backup`: with the
+ * recovery code or a passkey; `current`: this device, which always stays. */
+export interface ApprovedDevice {
+  session_id: string;
+  approved_at: number;
+  by_backup: boolean;
+  current: boolean;
+}
+/** Who signed out this device. `name` is null if this device never saw it in the list. */
+export interface SignedOutBy {
+  session_id: string | null;
+  name: string | null;
+  at: number;
+  reason: "signed_out" | "lost";
+}
+/** A key backup whose key was replaced after a loss: still readable with what opened it before.
+ * `finished`: all of it is in the new backup, and it goes after 30 days. `read`: how much of it
+ * this device has; null without its key. */
+export interface OldBackup {
+  vault_id: string;
+  frozen_at: number;
+  record_count: number;
+  has_recovery_code: boolean;
+  has_passkey: boolean;
+  finished: boolean;
+  read: "unread" | "read" | "partly" | null;
+}
 /** The account's key backup (vault, harmony-chat §4.9). */
 export interface VaultStatus {
   exists: boolean;
@@ -373,6 +428,14 @@ export interface VaultStatus {
   has_recovery_code: boolean;
   has_passkey: boolean;
   record_count: number;
+  /** The key was replaced after a loss and nothing opens the new backup yet: the user needs a new
+   * recovery code or passkey. Until then new keys are on the devices only. */
+  needs_new_way: boolean;
+  /** The new key has not arrived here from the other devices: one of them makes the new way, or
+   * `replaceBackupKey`. */
+  waits_for_key: boolean;
+  /** The backups whose key was replaced. `exists` is only about the one in use. */
+  old: OldBackup[];
 }
 /** One way to open the key backup: a passkey (`prf`) or a recovery code. */
 export interface VaultWrapper {
@@ -412,6 +475,11 @@ export type ChatEvent =
   /** A device its user did not approve is in an encrypted group: nothing is sent there. */
   | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member" | "unchecked"; call: string | null }
   | { type: "participantsChanged"; channel_id: string }
+  /** After `closed`: another device signed this one out. */
+  | { type: "signedOut"; by: SignedOutBy }
+  /** The devices signed out whose keys still count changed; empty when all is done. */
+  | { type: "signOutsPending"; sessions: string[] }
+  | { type: "backupChanged"; status: VaultStatus }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
   | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; fid: string; count: number }
@@ -583,8 +651,8 @@ impl ChatClient {
         self.client.new_device_link_secret()
     }
 
-    /// Signs this session out on the server: its token stops working. Call `close` and forget
-    /// the saved session afterwards.
+    /// Ends this session on the server and leaves the device's key approved: `signOut` is what
+    /// the user's sign-out calls. Call `close` and forget the saved session afterwards.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
     pub fn logout(&self) -> js_sys::Promise {
         let (server_url, hsat) = (self.server_url.clone(), self.hsat.clone());
@@ -620,6 +688,22 @@ impl ChatClient {
             Ok(JsValue::UNDEFINED)
         })
     }
+}
+
+/// Who signed out the device of `session`, whose key state is still in `store`: for a page that
+/// loads after it happened, when `ChatClient.start` rejects. Ask before the keys are forgotten.
+/// Resolves to null if no statement says so (the session just ended).
+#[wasm_bindgen(js_name = signedOutBy, unchecked_return_type = "Promise<SignedOutBy | null>")]
+#[must_use]
+pub fn signed_out_by(store: &WebKeyStore, session: &Session) -> js_sys::Promise {
+    let (store, stored) = (store.inner(), session.stored().clone());
+    future_to_promise(async move {
+        let record = engine_record(&stored.fid, &stored.session_id);
+        // It only reads, so nothing has to write.
+        let (engine, _) = EngineStore::open(store, record).await.map_err(js_error)?;
+        let by = harmony_client::chat::signed_out_by(&stored.server_url, engine).await;
+        json(&by.map_err(chat_error)?)
+    })
 }
 
 /// The JavaScript method `$js` of [`ChatClient`] for the chat client's method of the same
@@ -661,6 +745,9 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
         ChatError::NoVault => named_error("NoVault", &err.to_string()),
         ChatError::ChannelOpened => named_error("ChannelOpened", &err.to_string()),
         ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
+        ChatError::RootAlready => named_error("RootAlready", &err.to_string()),
+        ChatError::BackupReplaced => named_error("BackupReplaced", &err.to_string()),
+        ChatError::BackupKeyMissing => named_error("BackupKeyMissing", &err.to_string()),
         _ => js_error(&err),
     }
 }
@@ -750,23 +837,40 @@ fn wrapper_json(wrapper: &Wrapper) -> Result<JsValue, JsValue> {
     Ok(to_js(&value))
 }
 
-/// Asks `provider` for the PRF output of a passkey that has a wrapper in the vault: the newest
-/// first, the next if the provider cannot evaluate it (it is not on this device).
+/// Vault wrappers as `VaultWrapper[]`.
+fn wrappers_json(wrappers: &[Wrapper]) -> Result<JsValue, JsValue> {
+    let items = js_sys::Array::new();
+    for w in wrappers {
+        items.push(&wrapper_json(w)?);
+    }
+    Ok(items.into())
+}
+
+/// Asks `provider` for the PRF output of a passkey that has a wrapper in the vault, or in one
+/// whose key was replaced: the newest first, the next if the provider cannot evaluate it (it is not on this device).
 async fn passkey_output(
     c: &Client<EngineStore>,
     provider: &JsValue,
 ) -> Result<(Vec<u8>, [u8; 32]), JsValue> {
     let rp = prf::rp_id(provider);
-    let mut candidates: Vec<(u64, Vec<u8>)> = c
-        .vault_wrappers()
-        .await
-        .map_err(chat_error)?
-        .into_iter()
-        .filter(|w| w.kind == WrapperKind::Prf && (rp.is_none() || w.rp_id == rp))
-        .filter_map(|w| Some((w.created_at, w.credential_id?.as_slice().to_vec())))
-        .collect();
+    let of = |wrappers: Vec<Wrapper>| {
+        let mut found: Vec<(u64, Vec<u8>)> = (wrappers.into_iter())
+            .filter(|w| w.kind == WrapperKind::Prf && (rp.is_none() || w.rp_id == rp))
+            .filter_map(|w| Some((w.created_at, w.credential_id?.as_slice().to_vec())))
+            .collect();
+        found.sort_by_key(|c| std::cmp::Reverse(c.0));
+        found
+    };
+    let mut candidates = of(c.vault_wrappers().await.map_err(chat_error)?);
+    // Those of a backup whose key was replaced open the old history.
+    for old in of(c.old_vault_wrappers().await.map_err(chat_error)?) {
+        if !candidates.iter().any(|(_, id)| *id == old.1) {
+            candidates.push(old);
+        }
+    }
     if candidates.is_empty() {
-        if !c.vault_status().await.map_err(chat_error)?.exists {
+        let status = c.vault_status().await.map_err(chat_error)?;
+        if !status.exists && status.old.is_empty() {
             return Err(chat_error(ChatError::NoVault));
         }
         return Err(named_error(
@@ -774,7 +878,6 @@ async fn passkey_output(
             "the key backup has no passkey for this site",
         ));
     }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     let mut last = JsValue::UNDEFINED;
     for (_, id) in candidates {
         match prf::evaluate(provider, &id).await {
@@ -1168,24 +1271,63 @@ chat_methods! {
     };
 
     /// With no approved device and no recovery code left: makes this device the account's new
-    /// root; other devices are no longer approved. A sensitive action, as `approveDevice`.
+    /// root; other devices are no longer approved. A sensitive action, as `approveDevice`. Rejects
+    /// with `RootAlready` if this device's key was the root before: the user signs in again first.
     "startFresh" fn start_fresh(proof: Option<String>) -> "Promise<void>" = |c| {
         c.start_fresh(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
+
+    /// Signs out this device: takes its key away and ends its session, within about 3 seconds.
+    /// What it approved stays. Then the app calls `close` and forgets the saved session and keys.
+    "signOut" fn sign_out() -> "Promise<KeyRemoval>" =
+        |c| json(&c.sign_out().await.map_err(chat_error)?);
+    /// Signs out the user's other device `session` (its `session_id`) and takes its key away.
+    /// What it approved stays. No confirmation. Not for a lost device: `reportLost`.
+    "signOutDevice" fn sign_out_device(session: String) -> "Promise<KeyRemoval>" =
+        |c| json(&c.sign_out_device(&session).await.map_err(chat_error)?);
+    /// Signs out every other device and takes their keys away. The server may ask for a
+    /// confirmation, as for `approveDevice`; Harmony's own does not.
+    "signOutOthers" fn sign_out_others(proof: Option<String>) -> "Promise<OthersSignedOut>" =
+        |c| json(&c.sign_out_others(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?);
+    /// The devices that were approved through `sessions` (`session_id`s), directly or not: ask
+    /// "Are these yours?" about them before `reportLost`.
+    "approvedThrough" fn approved_through(sessions: Vec<String>) -> "Promise<ApprovedDevice[]>" =
+        |c| json(&c.approved_through(&sessions).await.map_err(chat_error)?);
+    /// The devices `sessions` are lost, stolen or not the user's: signs them out, and every
+    /// device approved through them that is not in `keep`, takes their keys away and replaces the
+    /// backup key. A sensitive action, as `approveDevice`; nothing has changed until it succeeds.
+    "reportLost" fn report_lost(
+        sessions: Vec<String>, keep: Vec<String>, proof: Option<String>
+    ) -> "Promise<LostReport>" = |c| {
+        let prompt = StepUpPrompt::with_proof(proof);
+        json(&c.report_lost(&sessions, &keep, &prompt).await.map_err(chat_error)?)
+    };
+    /// The `session_id`s of devices signed out here whose keys still count (`pending` or
+    /// `unsupported`). `signOutsPending` events say when it changes.
+    "pendingSignOuts" fn pending_sign_outs() -> "Promise<string[]>" =
+        |c| json(&c.pending_sign_outs().await.map_err(chat_error)?);
+    /// Who signed out this device; null if no statement says so. The `signedOut` event brings
+    /// it by itself; the function `signedOutBy` asks without a client.
+    "signedOutBy" fn signed_out_by() -> "Promise<SignedOutBy | null>" =
+        |c| json(&c.signed_out_by().await.map_err(chat_error)?);
+    /// Replaces the backup key once more, when the new one never arrives here
+    /// (`VaultStatus.waits_for_key`, `BackupKeyMissing`). The backup so far stays readable. A
+    /// sensitive action, as `approveDevice`.
+    "replaceBackupKey" fn replace_backup_key(proof: Option<String>) -> "Promise<LostBackup>" =
+        |c| json(&c.replace_backup_key(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?);
+
     /// The account's key backup (vault, harmony-chat §4.9). On a fresh device it says whether
     /// there is one to restore and how (`has_passkey`, `has_recovery_code`).
     "vaultStatus" fn vault_status() -> "Promise<VaultStatus>" =
         |c| json(&c.vault_status().await.map_err(chat_error)?);
     /// The ways to open the key backup; empty without one.
-    "vaultWrappers" fn vault_wrappers() -> "Promise<VaultWrapper[]>" = |c| {
-        let wrappers = c.vault_wrappers().await.map_err(chat_error)?;
-        let items = js_sys::Array::new();
-        for w in &wrappers {
-            items.push(&wrapper_json(w)?);
-        }
-        Ok(items.into())
-    };
+    "vaultWrappers" fn vault_wrappers() -> "Promise<VaultWrapper[]>" =
+        |c| wrappers_json(&c.vault_wrappers().await.map_err(chat_error)?);
+    /// The ways to open the backups whose key was replaced (`VaultStatus.old`): they restore the
+    /// old history and approve nothing.
+    "oldVaultWrappers" fn old_vault_wrappers() -> "Promise<VaultWrapper[]>" =
+        |c| wrappers_json(&c.old_vault_wrappers().await.map_err(chat_error)?);
     /// Registers a passkey with `provider` (one prompt, two if the platform gives no PRF output
     /// at creation) and adds it as a way to open the key backup, making the backup first on the
     /// account's first device. Call `backUpKeys` afterwards.
@@ -1198,6 +1340,10 @@ chat_methods! {
                 "VaultLocked",
                 "this device does not hold the key backup's key; restore it first",
             ));
+        }
+        // Before the user is asked for the passkey in vain.
+        if status.waits_for_key {
+            return Err(chat_error(ChatError::BackupKeyMissing));
         }
         let (id, rp, output) = prf::register(&provider).await?;
         wrapper_json(&c.vault_add_passkey(&id, &rp, &output).await.map_err(chat_error)?)
@@ -1212,7 +1358,8 @@ chat_methods! {
         c.vault_remove_wrapper(&id).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
-    /// Deletes the account's key backup. A sensitive action, as `approveDevice`: without
+    /// Deletes the account's key backup and the old ones whose key was replaced: history that is
+    /// only in them is gone. A sensitive action, as `approveDevice`: without
     /// `proof` it may reject with `StepUpRequired`.
     "deleteVault" fn delete_vault(proof: Option<String>) -> "Promise<void>" = |c| {
         c.delete_vault(&StepUpPrompt::with_proof(proof)).await.map_err(chat_error)?;

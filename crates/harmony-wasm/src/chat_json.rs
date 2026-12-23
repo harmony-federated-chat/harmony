@@ -211,6 +211,13 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::DeviceApproved { session_id } => {
             json!({"type": "deviceApproved", "session_id": session_id})
         }
+        Event::SignedOut(by) => json!({"type": "signedOut", "by": to_value(by)}),
+        Event::SignOutsPending { sessions } => {
+            json!({"type": "signOutsPending", "sessions": sessions})
+        }
+        Event::BackupChanged(status) => {
+            json!({"type": "backupChanged", "status": to_value(status)})
+        }
         Event::NewSignIn(sign_in) => json!({"type": "newSignIn", "sign_in": to_value(sign_in)}),
         Event::VerificationCode { session_id, code } => {
             json!({"type": "verificationCode", "session_id": session_id, "code": code})
@@ -394,6 +401,48 @@ mod tests {
                 code: "123456".into()
             }),
             json!({"type": "verificationCode", "session_id": "s2", "code": "123456"})
+        );
+        assert_eq!(
+            chat_event_json(&Event::SignOutsPending {
+                sessions: vec!["s2".into()]
+            }),
+            json!({"type": "signOutsPending", "sessions": ["s2"]})
+        );
+        assert_eq!(
+            chat_event_json(&Event::SignedOut(harmony_client::chat::SignedOutBy {
+                session_id: Some("s1".into()),
+                name: None,
+                at: 7,
+                reason: "lost".into(),
+            })),
+            json!({"type": "signedOut", "by": {
+                "session_id": "s1", "name": null, "at": 7, "reason": "lost"
+            }})
+        );
+        let status = harmony_client::chat::VaultStatus {
+            needs_new_way: true,
+            old: vec![harmony_client::chat::OldBackup {
+                vault_id: "v1".into(),
+                frozen_at: 5,
+                record_count: 2,
+                has_recovery_code: true,
+                has_passkey: false,
+                finished: false,
+                read: Some(harmony_e2ee::OldVaultRead::Partly),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            chat_event_json(&Event::BackupChanged(status)),
+            json!({"type": "backupChanged", "status": {
+                "exists": false, "this_device_holds_key": false, "has_recovery_code": false,
+                "has_passkey": false, "record_count": 0, "needs_new_way": true,
+                "waits_for_key": false, "old": [{
+                    "vault_id": "v1", "frozen_at": 5, "record_count": 2,
+                    "has_recovery_code": true, "has_passkey": false, "finished": false,
+                    "read": "partly"
+                }]
+            }})
         );
         assert_eq!(
             chat_event_json(&Event::KeysUpdated),

@@ -16,7 +16,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Login, WebKeyStore, Gateway, ChatClient, setLogLevel, vaultPrfSalt } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+const { Login, WebKeyStore, Gateway, ChatClient, signedOutBy, setLogLevel, vaultPrfSalt } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
 // The library writes warnings (failed background work) to the console; SMOKE_LOG=debug shows more.
 setLogLevel(process.env.SMOKE_LOG ?? "warn");
 const server = process.env.HARMONY_SERVER;
@@ -369,10 +369,48 @@ for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", 
 }
 step("the stores hold only ciphertext and a non-extractable key");
 
-// Signing out ends the session on the server: its token stops working.
-await a4.chat.logout();
+// Signing out ends the session on the server and takes the key away: its token stops working.
+assert.equal(await a4.chat.signOut(), "revoked");
 await assert.rejects(a4.chat.listCommunities());
-step("signing out revokes the session on the server");
+step("signing out revokes the session on the server, and the device's key");
+
+// Another device signs one out: its app is told by whom, also when it starts later.
+assert.equal(await a1.chat.signOutDevice(alice2.sessionId), "revoked");
+assert.deepEqual(await a1.chat.pendingSignOuts(), []);
+const { by } = await until("who signed the phone out", () =>
+  a2.events.find((e) => e.type === "signedOut"),
+);
+assert.equal(by.session_id, alice.sessionId);
+assert.equal(by.reason, "signed_out");
+assert.deepEqual(await a2.chat.signedOutBy(), by);
+a2.chat.close();
+assert.equal((await signedOutBy(alice2Store, alice2)).session_id, alice.sessionId);
+assert.equal(await signedOutBy(aliceStore, alice), null);
+step("a device that another one signs out is told by whom");
+
+// A lost device: the names of the lists and errors. The proof needs a passkey, which this test
+// has not, so the loss itself is tested natively (revoke_e2e).
+assert.deepEqual(
+  (await a1.chat.approvedThrough([alice.sessionId])).filter((d) => d.session_id === alice2.sessionId),
+  [],
+);
+const sensitive = async (promise) => {
+  const error = await promise.then(() => assert.fail("no confirmation asked"), (e) => e);
+  assert.equal(error.name, "StepUpRequired", String(error));
+  assert.ok(error.nonce);
+};
+await sensitive(a1.chat.reportLost([a3.chat.sessionId], []));
+await sensitive(a1.chat.replaceBackupKey());
+assert.equal(await a3.chat.approvalStatus(), "approved");
+const backup = await a1.chat.vaultStatus();
+assert.deepEqual([backup.needs_new_way, backup.waits_for_key, backup.old], [false, false, []]);
+assert.deepEqual(await a1.chat.oldVaultWrappers(), []);
+assert.ok(a1.events.some((e) => e.type === "backupChanged" && e.status.exists));
+step("a loss and a new backup key ask for a confirmation, and change nothing without it");
+
+assert.deepEqual(await a1.chat.signOutOthers(), { count: 1, key: "revoked" });
+await until("who signed the tablet out", () => a3.events.find((e) => e.type === "signedOut"));
+step("all other devices are signed out at once");
 
 for (const client of [a1, a2, a3, a4, b2]) client.chat.close();
 clearTimeout(timeout);
