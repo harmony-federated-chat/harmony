@@ -1177,3 +1177,97 @@ async fn a_commit_is_delivered_also_when_its_sender_is_gone() {
     assert_eq!(count_to(&w, &bob, "mls.commit"), 1);
     assert_eq!(count_to(&w, &bob, "mls.welcome"), 1, "bob can read");
 }
+
+/// The id of the community's text channel.
+fn general(view: &Value) -> &str {
+    let mut all = view["channels"].as_array().unwrap().iter();
+    all.find(|c| c["type"] == "text").unwrap()["id"]
+        .as_str()
+        .unwrap()
+}
+
+/// `u` uploads a key package, which looks at the channels without a group, while `change` is
+/// made to `channel` by a transaction that ends half a second later.
+async fn joins_during(w: &World, u: &User, channel: &str, change: &[(&str, &str)]) {
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_channels WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(channel)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let uploading = w.post(
+        u,
+        "/mls/key-packages",
+        json!({ "key_packages": [blob("kp")] }),
+    );
+    let ((status, resp), ()) = tokio::join!(uploading, async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        for (sql, value) in change {
+            sqlx::query(sql)
+                .bind(channel)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(status, StatusCode::OK, "{resp}");
+}
+
+/// A group that is made while another device joins stays the channel's group. The channel had
+/// none any more, and nothing asked for one again before somebody connected.
+#[tokio::test]
+async fn a_group_made_while_a_device_joins_stays_with_its_channel() {
+    let w = world!();
+    let alice = w.user();
+    let view = w.community(&alice, "Club").await;
+    let channel = general(&view);
+    let gid = b64u(&rand::random::<[u8; 16]>());
+    joins_during(
+        &w,
+        &alice,
+        channel,
+        &[
+            (
+                "INSERT INTO chat_groups (group_id, kind, community_id, scope_id, group_info, \
+                 created_at, last_commit_at) SELECT $2, 'scope', community_id, scope_id, 'Z2k', 1, 1 \
+                 FROM chat_channels WHERE id = $1",
+                &gid,
+            ),
+            ("UPDATE chat_channels SET group_id = $2 WHERE id = $1", &gid),
+        ],
+    )
+    .await;
+    let now: Option<String> =
+        sqlx::query_scalar("SELECT group_id FROM chat_channels WHERE id = $1")
+            .bind(channel)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(now.as_deref(), Some(gid.as_str()));
+}
+
+/// The scope is that of the overwrites the channel has when the scope is written: a channel that
+/// is made private meanwhile does not get its open scope back.
+#[tokio::test]
+async fn a_channel_closed_while_a_device_joins_does_not_keep_the_open_scope() {
+    let w = world!();
+    let alice = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let channel = general(&view);
+    let hidden = json!([{ "type": "role", "id": id, "allow": "0", "deny": "1" }]).to_string();
+    let scope = || async {
+        sqlx::query_scalar::<_, String>("SELECT scope_id FROM chat_channels WHERE id = $1")
+            .bind(channel)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let open = scope().await;
+    let close = "UPDATE chat_channels SET inherit_overwrites = false, overwrites = $2::jsonb \
+                 WHERE id = $1";
+    joins_during(&w, &alice, channel, &[(close, &hidden)]).await;
+    assert_ne!(scope().await, open);
+}

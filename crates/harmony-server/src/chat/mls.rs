@@ -320,6 +320,9 @@ async fn create_group(
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
     if kind == "scope" {
+        if let Some(community) = &lease.community_id {
+            scope::lock_scopes(&mut tx, community).await?;
+        }
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM chat_groups WHERE kind = 'scope' AND community_id = $1 \
              AND scope_id = $2 AND NOT archived)",

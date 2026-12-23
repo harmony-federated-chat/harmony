@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 use super::{
     access,
@@ -47,6 +48,17 @@ pub fn scope_id(community_id: &str, overwrites: &[Overwrite]) -> String {
     .to_b64u()
 }
 
+/// One at a time for the scopes of a community and their groups, until the transaction ends:
+/// a group that is made meanwhile is seen, and its channels are found by whoever makes it.
+/// Taken before any lock on a channel's row.
+pub(crate) async fn lock_scopes(db: &mut PgConnection, community_id: &str) -> ChatResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("scopes:{community_id}"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Recomputes the scope of a text channel and points it at the active group of that scope, or
 /// asks a device to create one (spec §4.3.4, §4.3.6). `preferred` is the device that made the
 /// change.
@@ -68,8 +80,25 @@ pub async fn refresh_channel(
     ) {
         return Ok(());
     }
-    let overwrites = access::effective_overwrites(pool, &channel).await?;
-    let scope = scope_id(&community_id, &overwrites);
+    // Everything the scope and the group depend on is read under the locks, on the one
+    // connection: what was read before may be over.
+    let mut tx = pool.begin().await?;
+    lock_scopes(&mut tx, &community_id).await?;
+    sqlx::query("SELECT id FROM chat_channels WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+    let Some(channel) = access::channel(&mut *tx, channel_id).await? else {
+        return Ok(());
+    };
+    let parent = match &channel.parent_id {
+        Some(parent) if channel.inherit_overwrites => access::channel(&mut *tx, parent).await?,
+        _ => None,
+    };
+    let scope = scope_id(
+        &community_id,
+        &access::inherited_overwrites(&channel, parent.as_ref()),
+    );
     let group: Option<String> = sqlx::query_scalar(
         "SELECT group_id FROM chat_groups \
          WHERE kind = 'scope' AND community_id = $1 AND scope_id = $2 AND NOT archived \
@@ -77,14 +106,15 @@ pub async fn refresh_channel(
     )
     .bind(&community_id)
     .bind(&scope)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     sqlx::query("UPDATE chat_channels SET scope_id = $2, group_id = $3 WHERE id = $1")
         .bind(channel_id)
         .bind(&scope)
         .bind(&group)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     if group.is_none() {
         request_group(state, &community_id, &scope, Some(channel_id), preferred).await?;
     }
@@ -101,14 +131,17 @@ pub async fn refresh_community(state: &ChatState, community_id: &str) -> ChatRes
 
 /// Archives scope groups no channel uses any more (spec §4.3.6).
 async fn archive_unused(state: &ChatState, community_id: &str) -> ChatResult<()> {
+    let mut tx = state.pool().begin().await?;
+    lock_scopes(&mut tx, community_id).await?;
     sqlx::query(
         "UPDATE chat_groups g SET archived = true WHERE g.kind = 'scope' AND g.community_id = $1 \
          AND NOT g.archived AND NOT EXISTS \
            (SELECT 1 FROM chat_channels c WHERE c.community_id = $1 AND c.scope_id = g.scope_id)",
     )
     .bind(community_id)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
