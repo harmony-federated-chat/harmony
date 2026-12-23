@@ -1534,6 +1534,51 @@ async fn an_unreadable_edit_undoes_no_edit() {
     assert_eq!((shown.text(), shown.edited), (Some("two"), true));
 }
 
+/// K3: the host answers with a message, or with the content rules of another channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn content_rules_of_another_channel_are_not_taken() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (community_id, general) = community(&alice).await;
+    let new = harmony_client::chat::NewChannel {
+        kind: "text".into(),
+        name: "other".into(),
+        ..Default::default()
+    };
+    let other = (alice.c().create_channel(&community_id, &new).await)
+        .unwrap()
+        .id;
+    let rules = harmony_client::chat::ContentRules {
+        version: 1,
+        rules: vec![harmony_client::chat::ContentRule {
+            id: "r1".into(),
+            name: "words".into(),
+            kind: harmony_client::chat::RuleKind::Keyword,
+            patterns: vec!["spam".into()],
+            case_sensitive: false,
+            actions: vec![harmony_client::chat::RuleAction::Flag],
+            timeout_seconds: None,
+            exempt_roles: vec![],
+        }],
+    };
+    let both = [general.clone(), other.clone()];
+    alice.c().set_content_rules(&both, &rules).await.unwrap();
+    assert!(alice.c().content_rules(&general).await.unwrap().is_some());
+    let theirs: serde_json::Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('envelope', envelope) FROM chat_automod_rules \
+         WHERE channel_id = $1",
+    )
+    .bind(&other)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    lie(&w, format!("/channels/{general}/automod-rules"), theirs);
+    assert!(alice.c().content_rules(&general).await.unwrap().is_none());
+}
+
 /// E10: while the provider does not answer there is no mark, then the mild one, which goes with the
 /// answer. The provider is not flooded.
 #[tokio::test(flavor = "multi_thread")]

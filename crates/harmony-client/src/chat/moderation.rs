@@ -5,7 +5,10 @@
 //! timeouts (§2.14) and auto-moderation (§2.15): host rules, and content rules stored
 //! encrypted in each channel.
 
-use harmony_e2ee::{Decrypted, EnvelopeDraft, content::Envelope};
+use harmony_e2ee::{
+    Decrypted, EnvelopeDraft,
+    content::{Envelope, EnvelopeKind},
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -345,6 +348,14 @@ impl<S: ClientStorage> ChatClient<S> {
         };
         let envelope: Envelope = serde_json::from_value(raw.clone())
             .map_err(|e| ChatError::protocol(format!("envelope: {e}")))?;
+        // Those of another channel are not the rules of this one.
+        if envelope.kind != EnvelopeKind::Message || envelope.channel_id != channel_id {
+            tracing::warn!(
+                channel_id,
+                "the server presents something else as content rules"
+            );
+            return Ok(None);
+        }
         match host.decrypt(&envelope).await {
             Decrypted::Ready(r) => {
                 Ok(serde_json::from_value(r.payload.body["automod_rules"].clone()).ok())
