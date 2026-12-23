@@ -2437,6 +2437,7 @@ impl<S: Storage> E2eeEngine<S> {
             .filter_map(|(k, v)| serde_json::from_slice::<StoredKey>(&v).ok().map(|s| (k, s)))
             .filter(|(_, s)| s.is_trusted())
             .collect();
+        self.drop_early(&mut out)?;
         out.sort_by_key(|(_, s)| s.rank().0);
         Ok(out)
     }

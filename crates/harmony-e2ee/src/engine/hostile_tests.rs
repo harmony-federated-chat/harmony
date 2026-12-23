@@ -723,6 +723,164 @@ fn a_proposal_does_not_make_a_leaf_another_device() {
     assert!(is_refused(&r), "{r:?}");
 }
 
+/// Alice's a1 and a2 in her personal group and, with bob, in a community's group.
+fn two_devices(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
+    let (a1, b, gid) = community(w);
+    let personal = w.create_group(&a1, GroupKind::Personal, None, None);
+    let a2 = w.add_device(ALICE, "a2");
+    w.external_join(&a2, &personal, CommitKind::ExternalJoin);
+    w.external_join(&a2, &gid, CommitKind::ExternalJoin);
+    w.pump();
+    (a1, a2, b, personal, gid)
+}
+
+/// `from` sends `to` a device sync with these keys.
+fn plant(w: &mut World, from: &DeviceRef, to: &DeviceRef, personal: &B64, keys: Vec<SyncKey>) {
+    let e = w.engine(from);
+    let mut group = e.active_group(personal).unwrap();
+    let body = AppBody::DeviceSync {
+        part: 0,
+        last: true,
+        vault: None,
+        keys,
+        request_key: None,
+    };
+    let sync = e
+        .app_message(&mut group, &body, vec![to.clone()], None, None)
+        .unwrap();
+    w.route_app(from, &sync);
+    w.pump();
+}
+
+fn sync_key(gid: &B64, epoch: u64, key: [u8; 32]) -> SyncKey {
+    SyncKey {
+        group_id: gid.clone(),
+        epoch,
+        channel_id: None,
+        key: B64(key.to_vec()),
+        home: None,
+    }
+}
+
+/// A message of `d` as it would be at `epoch`, sealed with `key`.
+fn sealed_ahead(w: &mut World, d: &DeviceRef, gid: &B64, epoch: u64, key: [u8; 32]) -> Envelope {
+    let mut env = say(w, d, gid).unwrap();
+    let ck = w.engine(d).key_of(&env).unwrap();
+    let (_, content) = crate::content::open_content(&env, &ck).unwrap();
+    env.epoch = epoch;
+    let ck = channel_key(&key, GENERAL);
+    seal_content(&mut env, &content, &ck, [9; 24]).unwrap();
+    env.sign_outer(&w.identities[d].0).unwrap();
+    env
+}
+
+fn holds(w: &mut World, d: &DeviceRef, key: [u8; 32]) -> bool {
+    (w.engine(d).trusted_keys().unwrap().iter()).any(|(_, s)| s.entry.key.as_slice() == key)
+}
+
+/// E8: keys for epochs to come, from a device sync or the vault, are not used, neither before nor
+/// after the group gets there.
+#[test]
+fn a_synced_key_for_a_later_epoch_is_not_used() {
+    for from_vault in [false, true] {
+        let mut w = World::new();
+        let (a1, a2, b, personal, gid) = two_devices(&mut w);
+        let now = w.host.group(&gid).group.epoch;
+        let keys = (now..now + 4).map(|e| sync_key(&gid, e, [7; 32]));
+        if from_vault {
+            for k in keys {
+                let entry = HistoryKeyEntry {
+                    group_id: k.group_id,
+                    epoch: k.epoch,
+                    channel_id: None,
+                    key: k.key,
+                    source: KeySource::Vault,
+                    added_at: 1,
+                    home: None,
+                };
+                w.engine(&a2).store_own_key(entry, None).unwrap();
+            }
+        } else {
+            let keys = keys.collect();
+            plant(&mut w, &a1, &a2, &personal, keys);
+        }
+        let resolver = w.resolver.clone();
+        assert!(!holds(&mut w, &a2, [7; 32]), "a planted key is passed on");
+        assert_eq!(w.engine(&a2).history_key(GENERAL, &gid, now + 1), None);
+        let ahead = sealed_ahead(&mut w, &a1, &gid, now + 1, [7; 32]);
+        assert_eq!(
+            w.engine(&a2).decrypt(&ahead, &resolver),
+            Decrypted::PendingEpoch
+        );
+        // The group gets there: the derived key is the one that counts.
+        w.reconcile(&gid, &b, &[], &[], true).unwrap();
+        w.pump();
+        assert_eq!(w.engine(&a2).group_epoch(&gid), Some(now + 1));
+        let right = w.engine(&b).history_key(GENERAL, &gid, now + 1).unwrap();
+        assert_eq!(
+            w.engine(&a2).history_key(GENERAL, &gid, now + 1),
+            Some(right)
+        );
+        assert!(!holds(&mut w, &a2, [7; 32]), "a planted key is passed on");
+        let sent = say(&mut w, &a2, &gid).unwrap();
+        let read = w.engine(&b).decrypt(&sent, &resolver);
+        assert!(matches!(read, Decrypted::Ready(_)), "{read:?}");
+    }
+}
+
+/// E8: what the own group said is not put in doubt by what comes later.
+#[test]
+fn a_derived_key_wins_over_one_that_comes_later() {
+    let mut w = World::new();
+    let (a1, a2, b, personal, gid) = two_devices(&mut w);
+    let old = w.host.group(&gid).group.epoch;
+    let right = w.engine(&a2).history_key(GENERAL, &gid, old);
+    w.reconcile(&gid, &b, &[], &[], true).unwrap();
+    w.pump();
+    plant(
+        &mut w,
+        &a1,
+        &a2,
+        &personal,
+        vec![sync_key(&gid, old, [7; 32])],
+    );
+    assert_eq!(w.engine(&a2).history_key(GENERAL, &gid, old), right);
+    assert!(!holds(&mut w, &a2, [7; 32]), "the wrong key is passed on");
+}
+
+/// E8: an honest key that came early is there when the device skips the epoch, and one that
+/// comes before the group is joined works as before.
+#[test]
+fn a_synced_key_is_used_for_an_epoch_the_device_skipped() {
+    let mut w = World::new();
+    let (a1, a2, b, personal, gid) = two_devices(&mut w);
+    let now = w.host.group(&gid).group.epoch;
+    w.reconcile(&gid, &b, &[], &[], true).unwrap();
+    w.dev(&a2).inbox.clear();
+    w.pump();
+    let missed = say(&mut w, &b, &gid).unwrap();
+    let e = w.engine(&a1);
+    let key = (e.trusted_keys().unwrap().into_iter())
+        .find(|(_, s)| s.entry.group_id == gid && s.entry.epoch == now + 1)
+        .unwrap();
+    let key = key.1.entry.key.as_slice().try_into().unwrap();
+    plant(
+        &mut w,
+        &a1,
+        &a2,
+        &personal,
+        vec![sync_key(&gid, now + 1, key)],
+    );
+    let resolver = w.resolver.clone();
+    let read = w.engine(&a2).decrypt(&missed, &resolver);
+    assert_eq!(read, Decrypted::PendingEpoch);
+    w.engine(&a2).forget_group(&gid).unwrap();
+    w.external_join(&a2, &gid, CommitKind::Resync);
+    w.pump();
+    let read = w.engine(&a2).decrypt(&missed, &resolver);
+    assert!(matches!(read, Decrypted::Ready(_)), "{read:?}");
+}
+
 /// H2: what a device without approval sends to the personal group is not taken.
 #[test]
 fn a_device_without_approval_syncs_nothing() {

@@ -9,6 +9,9 @@
 //! - a *confirmed* key came from this actor (an old store, the vault, another device),
 //! - any other key is a *candidate* from another member.
 //!
+//! A key from the vault or another device counts only for epochs before the one the own group is
+//! in ([`E2eeEngine::is_early`]).
+//!
 //! Reading tries all of them. No key is removed because another one opened something; only
 //! candidates that failed a message make room for new ones.
 
@@ -41,6 +44,12 @@ const MAX_FAILED_MESSAGES: usize = 1024;
 /// Set once the keys of the epochs the groups are in were stored as [`StoredKey::own_live`].
 const LIVE_KEYS_STORED: &str = "live-keys-stored";
 
+/// The epoch of the newest own live key of a group: what is older is history, without loading
+/// the group.
+fn live_epoch_key(gid: &B64) -> String {
+    format!("live-epoch/{gid}")
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct StoredKey {
@@ -69,6 +78,24 @@ impl StoredKey {
     /// May be given to the actor's own devices and vault.
     pub(super) fn is_trusted(&self) -> bool {
         self.confirmed && !self.suspect
+    }
+
+    /// Whether this is a received key for an epoch that only the own group tells the key of, at
+    /// the group's epoch `current`. One that opened a message may stay at that epoch: an older
+    /// version sent with it.
+    fn is_ahead(&self, current: u64) -> bool {
+        self.is_received()
+            && (self.entry.epoch > current || (self.entry.epoch == current && !self.is_proven()))
+    }
+
+    /// Differs from the key the own live group told, and opened nothing.
+    pub(super) fn is_worthless(&self) -> bool {
+        self.is_received() && self.suspect && !self.is_proven()
+    }
+
+    /// From the vault or another device, and not what the own live group says.
+    fn is_received(&self) -> bool {
+        !self.own_live && matches!(self.entry.source, KeySource::Vault | KeySource::DeviceSync)
     }
 
     /// The order in which keys are tried and handed on.
@@ -169,15 +196,55 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(out)
     }
 
-    /// Every key held for a channel and epoch, the most trusted first.
+    /// Whether a received key is for the epoch the device's group is in, or a later one (§4.6.3).
+    /// Such a key is kept but not used: a stolen device could send keys for epochs to come. The
+    /// group tells the key when it gets there; if it goes past the epoch without that, as after a
+    /// resync, the received key is history like any other.
+    fn is_early(&self, s: &StoredKey) -> Result<bool, E2eeError> {
+        if !s.is_received() {
+            return Ok(false);
+        }
+        let gid = &s.entry.group_id;
+        if let Some(raw) = self.storage.get(&live_epoch_key(gid))?
+            && s.entry.epoch < serde_json::from_slice::<u64>(&raw)?
+        {
+            return Ok(false);
+        }
+        Ok(self.group_epoch(gid).is_some_and(|e| s.is_ahead(e)))
+    }
+
+    /// Takes the keys out that are not used yet ([`Self::is_early`]).
+    pub(super) fn drop_early(&self, keys: &mut Vec<(String, StoredKey)>) -> Result<(), E2eeError> {
+        let mut epochs: HashMap<B64, Option<u64>> = HashMap::new();
+        for (_, s) in keys.iter().filter(|(_, s)| s.is_received()) {
+            if !epochs.contains_key(&s.entry.group_id) {
+                epochs.insert(
+                    s.entry.group_id.clone(),
+                    self.group_epoch(&s.entry.group_id),
+                );
+            }
+        }
+        keys.retain(|(_, s)| {
+            !(epochs.get(&s.entry.group_id).copied().flatten()).is_some_and(|e| s.is_ahead(e))
+        });
+        Ok(())
+    }
+
+    /// Every key held for a channel and epoch that may be used, the most trusted first.
     pub(super) fn held_keys(
         &self,
         channel: &str,
         gid: &B64,
         epoch: u64,
     ) -> Result<Vec<(String, StoredKey)>, E2eeError> {
-        let mut out = self.slot(gid, epoch, None)?;
-        out.extend(self.slot(gid, epoch, Some(channel))?);
+        let mut out = Vec::new();
+        for scope in [None, Some(channel)] {
+            for (k, s) in self.slot(gid, epoch, scope)? {
+                if !self.is_early(&s)? {
+                    out.push((k, s));
+                }
+            }
+        }
         out.sort_by_key(|(_, s)| s.rank());
         Ok(out)
     }
@@ -208,6 +275,12 @@ impl<S: Storage> E2eeEngine<S> {
         entry: &HistoryKeyEntry,
         own_live: bool,
     ) -> Result<(), E2eeError> {
+        if own_live {
+            self.storage.put(
+                &live_epoch_key(&entry.group_id),
+                &serde_json::to_vec(&entry.epoch)?,
+            )?;
+        }
         let scope = self.slot(&entry.group_id, entry.epoch, None)?;
         if scope.iter().any(|(_, s)| s.own_live) {
             return Ok(());
@@ -219,6 +292,7 @@ impl<S: Storage> E2eeEngine<S> {
             if s.entry.channel_id.is_none() && s.entry.key == entry.key {
                 known = true;
                 s.own_live = own_live;
+                s.entry.source = KeySource::Derived;
                 s.confirmed = true;
                 s.suspect = false;
             } else if own_live && !s.is_proven() {
@@ -259,9 +333,13 @@ impl<S: Storage> E2eeEngine<S> {
         }
         match self.load_group(gid)? {
             Some(g) if g.is_active() && g.epoch().as_u64() == epoch => {
-                let held = self.slot(gid, epoch, None)?.len();
+                let usable = || -> Result<usize, E2eeError> {
+                    let held = self.slot(gid, epoch, None)?;
+                    Ok(held.iter().filter(|(_, s)| !s.is_ahead(epoch)).count())
+                };
+                let before = usable()?;
                 self.store_group_key(&g, false)?;
-                Ok(self.slot(gid, epoch, None)?.len() > held)
+                Ok(usable()? > before)
             }
             _ => Ok(false),
         }
@@ -286,7 +364,8 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Stores a key from this actor's vault or another device of theirs. One that differs from
-    /// what is held is kept too: messages decide. `false` if there is no room for it.
+    /// what is held is kept too: messages decide. But where the own live group told the key, that
+    /// one is right, and another is in doubt. `false` if there is no room for it.
     pub(super) fn store_own_key(
         &self,
         entry: HistoryKeyEntry,
@@ -305,6 +384,14 @@ impl<S: Storage> E2eeEngine<S> {
         if held.len() >= MAX_KEYS {
             return Ok(false);
         }
+        let scope = self.slot(&entry.group_id, entry.epoch, None)?;
+        let suspect = scope.iter().any(|(_, s)| {
+            let own = match &entry.channel_id {
+                Some(channel) => s.channel_key(channel),
+                None => s.entry.key32(),
+            };
+            s.own_live && own.is_some_and(|k| k.as_slice() != entry.key.as_slice())
+        });
         self.add_key(&StoredKey {
             entry,
             confirmed: true,
@@ -312,7 +399,7 @@ impl<S: Storage> E2eeEngine<S> {
             from,
             own_live: false,
             proven: false,
-            suspect: false,
+            suspect,
         })?;
         Ok(true)
     }

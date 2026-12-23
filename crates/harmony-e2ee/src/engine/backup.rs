@@ -7,7 +7,7 @@
 //! the one in use seals and wraps anything, is registered and given to other devices; none that
 //! was old is ever in use again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -346,16 +346,29 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Whether every key of this actor that is held here is in the vault in use: also one that is
-    /// in doubt and therefore not uploaded, which an old vault may have the only copy of.
+    /// in doubt and therefore not uploaded, which an old vault may have the only copy of. Not
+    /// asked of a received key where the own group told the key, or will tell it.
     ///
     /// # Errors
     ///
     /// If storage fails.
     pub fn vault_has_all(&self) -> Result<bool, E2eeError> {
-        let held = self.storage.scan("hk/")?;
-        // One that cannot be read is not known to be there.
-        Ok((held.iter()).all(|(_, raw)| {
-            serde_json::from_slice::<StoredKey>(raw).is_ok_and(|s| s.in_vault || !s.confirmed)
+        let mut held = Vec::new();
+        for (k, raw) in self.storage.scan("hk/")? {
+            // One that cannot be read is not known to be there.
+            let Ok(s) = serde_json::from_slice::<StoredKey>(&raw) else {
+                return Ok(false);
+            };
+            held.push((k, s));
+        }
+        self.drop_early(&mut held)?;
+        let told: HashSet<(B64, u64)> = (held.iter())
+            .filter(|(_, s)| s.own_live)
+            .map(|(_, s)| (s.entry.group_id.clone(), s.entry.epoch))
+            .collect();
+        Ok(held.iter().all(|(_, s)| {
+            let known = told.contains(&(s.entry.group_id.clone(), s.entry.epoch));
+            s.in_vault || !s.confirmed || (known && s.is_worthless())
         }))
     }
 
