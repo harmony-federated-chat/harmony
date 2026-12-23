@@ -627,8 +627,8 @@ async fn a_revocation_must_take_something_away_and_leave_the_caller_approved() {
     let answer = publish_stepped(&w, &tablet, json!([own_branch])).await;
     is(&answer, BAD, "SIGNATURE_INVALID");
     // The same with a signature that still counts afterwards.
-    let by_first = revocation(&alice, &alice, &phones, &[]);
-    let answer = publish_stepped(&w, &tablet, json!([by_first])).await;
+    let by_backup = revocation(&alice, &alice, &phones, &[]);
+    let answer = publish_stepped(&w, &tablet, json!([by_backup])).await;
     is(&answer, BAD, "VALIDATION_FAILED");
     // Two for the same key: the second takes nothing away.
     let olds = [print(&old.key)];
@@ -776,6 +776,16 @@ async fn neither_approvals_nor_revocations_can_push_the_others_out() {
     let revoke = revocation(&bob, &bob, &[print(&others[1].0.key)], &[]);
     let answer = publish_stepped(&w, &bob, json!([revoke])).await;
     is(&answer, BAD, "LIMIT_REACHED");
+    // The limit is the reason also if something else comes with it, which would not count now.
+    let vault = signed(
+        &bob.key,
+        &bob.fid,
+        None,
+        &vault_approver_key(&[1; 32]),
+        "vault",
+    );
+    let answer = publish_stepped(&w, &bob, json!([revoke, vault])).await;
+    is(&answer, BAD, "LIMIT_REACHED");
     let new = w.device_of(&bob);
     let st = approval(&bob, &new, "prompt");
     let (status, body) = publish_stepped(&w, &bob, json!([st])).await;
@@ -788,6 +798,53 @@ async fn neither_approvals_nor_revocations_can_push_the_others_out() {
     let (status, body) = publish_stepped(&w, phone, json!([real])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!alive(&w, &bob).await);
+}
+
+/// M1: a device that revoked as often as it may names the earlier keys again, and goes on. That
+/// needs the step-up no more than the new key alone.
+#[tokio::test]
+async fn naming_the_earlier_keys_again_makes_room_and_needs_no_step_up() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 4).await;
+    let key = |i: usize| print(&others[i].0.key);
+    // There was a backup key, and it let in another device.
+    let friend = w.device_of(&alice);
+    signed_in(&w, &friend, "browser", None).await;
+    w.get(&friend, "/mls/key-packages/count").await;
+    let backup = vault_approver_key(&[1; 32]);
+    let session = Some(&friend.session[..]);
+    let by_backup = signed(&backup, &alice.fid, session, &friend.key, "recovery");
+    let st = signed(&alice.key, &alice.fid, None, &backup, "vault");
+    let answer = publish_stepped(&w, &alice, json!([st, by_backup])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    let gone = [key(0), print(&backup)];
+    let first = revocation(&alice, &alice, &gone, &[&by_backup]);
+    let answer = publish_stepped(&w, &alice, json!([first])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    for n in 1..25 {
+        let st = revocation(&alice, &alice, &[[n; 32]], &[]);
+        seed(&w, &alice.fid, "revoke", &st, 1).await;
+    }
+    sign_out(&w, &others[1].0).await;
+    let alone = revocation(&alice, &alice, &[key(1)], &[]);
+    is(&publish(&w, &alice, json!([alone])).await, BAD, "LIMIT_REACHED");
+    let mut named = vec![key(1), key(0), print(&backup)];
+    named.extend((1..25).map(|n| [n; 32]));
+    // Keeping less than before takes something away, which nobody has confirmed.
+    let less = revocation(&alice, &alice, &named, &[]);
+    assert_eq!(publish(&w, &alice, json!([less])).await.0, NO);
+    assert!(approved(&w, &friend).await);
+    let all = revocation(&alice, &alice, &named, &[&by_backup]);
+    let answer = publish(&w, &alice, json!([all])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    assert!(!approved(&w, &others[1].0).await && approved(&w, &friend).await);
+    // There is room again, for others as well.
+    let one = revocation(&alice, &alice, &[key(2)], &[]);
+    let answer = publish_stepped(&w, &alice, json!([one])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    assert!(approved(&w, &alice).await && approved(&w, &others[3].0).await);
 }
 
 /// What needs no step-up names the key of the session's certificate: a script in the client could
@@ -1078,6 +1135,11 @@ async fn the_migration_keeps_the_statements_and_allows_revocations() {
 
 // ---- the backup key is replaced (§4.9.4) --------------------------------------------
 
+async fn delete_backup(w: &World, u: &User) -> StatusCode {
+    let proof = [("X-P2-Sensitive-Solution", "ok")];
+    (w.raw(Some(u), "DELETE", "/vault", None, Vec::new(), &proof).await).0
+}
+
 /// The body of `POST /vault` for the vault key `seed`.
 fn new_vault(id: &str, seed: Option<u8>) -> Value {
     let mut body = json!({ "vault_id": id, "wrappers": [] });
@@ -1292,6 +1354,86 @@ async fn a_vault_key_that_was_revoked_is_never_registered_again() {
     assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
     // A key next to that of the vault needs the step-up, though it is newer than the vault.
     assert_eq!(publish(&w, &new, vault(4)).await.0, NO);
+}
+
+/// M2: the user chose "Later": the new key counts and has no vault yet. No session can put one of
+/// its own in its place.
+#[tokio::test]
+async fn while_the_new_key_waits_nobody_plants_another_one() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 1).await;
+    let phone = &others[0].0;
+    backup(&w, &alice, IDS[0], 1, true, true).await;
+    replace_key(&w, &alice, None, 1, 2).await;
+    let plant = json!([signed(
+        &phone.key,
+        &phone.fid,
+        None,
+        &vault_approver_key(&[9; 32]),
+        "vault"
+    )]);
+    assert_eq!(publish(&w, phone, plant.clone()).await.0, NO);
+    for body in [new_vault(IDS[1], Some(9)), new_vault(IDS[1], None)] {
+        let made = w.post(phone, "/vault", body).await;
+        is(&made, StatusCode::CONFLICT, "VAULT_REPLACED");
+    }
+    assert_eq!(publish(&w, phone, plant.clone()).await.0, NO);
+    let made = w.post(phone, "/vault", new_vault(IDS[1], Some(2))).await;
+    assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+    assert_eq!(publish(&w, phone, plant.clone()).await.0, NO);
+
+    // Also if the server was made to take such a vault before it refused that.
+    sqlx::query("UPDATE chat_vaults SET approver = NULL WHERE fid = $1 AND vault_id = $2")
+        .bind(&alice.fid)
+        .bind(IDS[1])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(publish(&w, phone, plant).await.0, NO);
+
+    // After the backup was deleted, which was confirmed, a client makes the vault first.
+    let (bob, _) = devices(&w, 0).await;
+    backup(&w, &bob, IDS[0], 1, true, true).await;
+    let answer = delete_backup(&w, &bob).await;
+    assert_eq!(answer, StatusCode::NO_CONTENT);
+    let made = w.post(&bob, "/vault", new_vault(IDS[1], Some(2))).await;
+    assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+    let key = vault_approver_key(&[2; 32]);
+    let st = signed(&bob.key, &bob.fid, None, &key, "vault");
+    assert_eq!(publish(&w, &bob, json!([st])).await.0, StatusCode::OK);
+}
+
+/// S1: two devices report different losses, both with the same list in hand.
+#[tokio::test]
+async fn two_losses_at_once_leave_one_backup_key() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 3).await;
+    let (laptop, tablet, phone) = (&others[0].0, &others[1].0, &others[2].0);
+    backup(&w, &alice, IDS[0], 1, true, true).await;
+    let old = print(&vault_approver_key(&[1; 32]));
+    let loss = |by: &User, lost: &User, new: u8, more: &[[u8; 32]]| {
+        let key = vault_approver_key(&[new; 32]);
+        let mut gone = vec![old, print(&lost.key)];
+        gone.extend(more);
+        json!([
+            revocation(by, &alice, &gone, &[]),
+            signed(&by.key, &by.fid, None, &key, "vault"),
+        ])
+    };
+    let answer = publish_stepped(&w, &alice, loss(&alice, tablet, 2, &[])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    let second = publish_stepped(&w, laptop, loss(laptop, phone, 3, &[])).await;
+    is(&second, StatusCode::CONFLICT, "STALE_APPROVALS");
+    assert!(approved(&w, phone).await, "nothing of it is stored");
+    // With the list as it is now it takes that key away as well.
+    let quicker = print(&vault_approver_key(&[2; 32]));
+    let answer = publish_stepped(&w, laptop, loss(laptop, phone, 3, &[quicker])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    assert!(!approved(&w, phone).await);
 }
 
 #[tokio::test]

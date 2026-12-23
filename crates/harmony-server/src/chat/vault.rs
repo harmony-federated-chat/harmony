@@ -248,6 +248,7 @@ async fn create(
     {
         return Err(replaced());
     }
+    check_successor(&mut tx, &caller.fid, approver.as_ref()).await?;
     let inserted = sqlx::query(
         "INSERT INTO chat_vaults (fid, vault_id, created_at, approver) VALUES ($1, $2, $3, $4) \
          ON CONFLICT DO NOTHING",
@@ -278,6 +279,32 @@ async fn create(
             "vault_id": body.vault_id, "wrappers": stored, "record_count": 0,
         })),
     ))
+}
+
+/// While there is a frozen vault and none in use, the new one is that of the key that took the
+/// place of the revoked one: any session of the actor could otherwise put its own key there, and
+/// the devices with the right one could not make theirs.
+async fn check_successor(
+    db: &mut PgConnection,
+    fid: &str,
+    approver: Option<&[u8; 32]>,
+) -> ChatResult<()> {
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT count(*) > 0 AND count(*) = count(frozen_at) FROM chat_vaults WHERE fid = $1",
+    )
+    .bind(fid)
+    .fetch_one(&mut *db)
+    .await?;
+    if !waiting {
+        return Ok(());
+    }
+    let approver = approver.ok_or_else(replaced)?;
+    let counting = approvals::vault_keys(db, fid).await?;
+    if counting.is_empty() || counting.contains(approver) {
+        Ok(())
+    } else {
+        Err(replaced())
+    }
 }
 
 async fn save_wrapper(

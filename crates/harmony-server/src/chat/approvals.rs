@@ -108,6 +108,16 @@ pub(crate) async fn was_revoked(
         .any(|r| r.revokes(key)))
 }
 
+/// The approver keys of vaults that count now.
+pub(crate) async fn vault_keys(
+    db: &mut PgConnection,
+    fid: &str,
+) -> ChatResult<BTreeSet<[u8; 32]>> {
+    let statements = Statements::from_items(&load(db, fid).await?);
+    let set = ApprovalSet::evaluate(fid, &statements, &View::at(clock()));
+    Ok(set.map_or_else(BTreeSet::new, |s| s.vault_keys(&statements)))
+}
+
 /// Whether `issued_at` is further in the future than a clock that is a little off explains.
 fn too_far_ahead(issued_at: u64) -> bool {
     approval::too_far_ahead(issued_at, clock())
@@ -351,6 +361,10 @@ impl<'a> Change<'a> {
         all.revocations.extend(old.revocations.iter().cloned());
         let after = ApprovalSet::evaluate(fid, &all, &View::at(clock()).pinning(pinned))
             .ok_or_else(no_chain)?;
+        // First: beyond the limit nobody is approved, and that is not what is wrong.
+        if !after.overfull().is_empty() {
+            return Err(ChatError::limit("device revocations"));
+        }
         for st in &new.approvals {
             let subject = st.subject().map_err(|_| no_chain())?;
             let effective = match st.kind {
@@ -366,9 +380,6 @@ impl<'a> Change<'a> {
             if !effective {
                 return Err(no_chain());
             }
-        }
-        if !after.overfull().is_empty() {
-            return Err(ChatError::limit("device revocations"));
         }
         if new
             .revocations
@@ -403,6 +414,7 @@ impl<'a> Change<'a> {
             return Err(ChatError::limit("device approvals"));
         }
         change.check_revocations(&all)?;
+        change.check_vault_key()?;
         Ok(change)
     }
 
@@ -456,6 +468,38 @@ impl<'a> Change<'a> {
         }
     }
 
+    /// Two losses reported at the same moment must not leave two backup keys that count: whoever
+    /// replaces the key takes away every other one.
+    fn check_vault_key(&self) -> ChatResult<()> {
+        let registers = |s: &ApprovalStatement| s.kind == ApprovalKind::Vault;
+        if self.new.revocations.is_empty() || !self.new.approvals.iter().any(registers) {
+            return Ok(());
+        }
+        let counting: BTreeSet<_> = (self.old.approvals.iter().chain(&self.new.approvals))
+            .filter(|s| registers(s))
+            .filter_map(fingerprint)
+            .filter(|k| self.after.is_approver(k))
+            .collect();
+        if counting.len() > 1 {
+            return Err(ChatError::new(
+                ChatCode::StaleApprovals,
+                "another key of the backup still counts: fetch the statements again",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an earlier revocation took this key away and `r` keeps all that is left of what it
+    /// signed: then naming it again changes nothing. A device does that so that its earlier
+    /// revocations become superfluous.
+    fn says_again(&self, r: &Revocation, key: &[u8; 32]) -> bool {
+        self.before.as_ref().is_some_and(|b| {
+            b.revoked_by(key).is_some()
+                && (b.statements_by(&[*key]).iter())
+                    .all(|h| r.keep.iter().any(|k| k.as_slice() == h))
+        })
+    }
+
     /// The sessions the statements name for this key, whether they still count or not.
     fn sessions_of(&self, key: &[u8; 32]) -> BTreeSet<&str> {
         (self.old.approvals.iter().chain(&self.new.approvals))
@@ -481,9 +525,13 @@ impl<'a> Change<'a> {
             .collect()
     }
 
-    /// The sessions of the keys the request revokes.
+    /// The sessions of the keys the request revokes, without those revoked before.
     fn ended(&self) -> Vec<String> {
+        let before = |key: &[u8; 32]| {
+            (self.before.as_ref()).is_some_and(|b| b.revoked_by(key).is_some())
+        };
         (self.new.revocations.iter().flat_map(revoked_keys))
+            .filter(|key| !before(key))
             .flat_map(|key| self.sessions_of(&key))
             .filter(|s| !self.after.has_session(s))
             .collect::<BTreeSet<_>>()
@@ -535,7 +583,10 @@ impl<'a> Change<'a> {
                 return Ok(true);
             }
         }
-        for key in self.new.revocations.iter().flat_map(revoked_keys) {
+        let named = (self.new.revocations.iter())
+            .flat_map(|r| revoked_keys(r).map(move |key| (r, key)))
+            .filter(|(r, key)| !self.says_again(r, key));
+        for (_, key) in named {
             // A key without a session, such as the vault key, has none that ended.
             let mut sessions = self.sessions_of(&key);
             let known = !sessions.is_empty();
@@ -547,14 +598,27 @@ impl<'a> Change<'a> {
         Ok(false)
     }
 
-    /// Whether no approved vault key was registered since the actor's vault was made. Making one
-    /// needs none before it, and deleting that one was confirmed.
+    /// Whether no vault key is approved, or only ones from before the actor's vault was made:
+    /// deleting the vault they belonged to was confirmed. That says nothing once a vault is
+    /// frozen, as its successor is made without a deletion.
     async fn is_first_vault_key(
         &self,
         db: &mut PgConnection,
         before: &ApprovalSet,
     ) -> ChatResult<bool> {
         // One that takes the place of a revoked key is registered long before its vault is made.
+        if self.vault_keys().is_empty() {
+            return Ok(true);
+        }
+        let frozen: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_vaults WHERE fid = $1 AND frozen_at IS NOT NULL)",
+        )
+        .bind(&self.caller.fid)
+        .fetch_one(&mut *db)
+        .await?;
+        if frozen {
+            return Ok(false);
+        }
         let of_vault: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT approver FROM chat_vaults WHERE fid = $1 AND frozen_at IS NULL \
              AND approver IS NOT NULL",
