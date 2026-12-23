@@ -562,11 +562,12 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the user does not confirm or the server refuses.
     pub async fn start_fresh(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
+        let known = statements(self.api(), &self.inner.me.fid).await?;
         let st = self
             .engine()
             .lock()
             .await
-            .approval_root("reset")
+            .approval_root("reset", &known)
             .map_err(e2ee)?;
         self.api()
             .sensitive_with(

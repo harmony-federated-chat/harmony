@@ -75,7 +75,10 @@ struct State {
     inflight: HashSet<Key>,
     /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
     approvals: HashMap<String, (Statements, Instant)>,
-    approvals_inflight: HashSet<String>,
+    /// The questions for them under way, by number: the answer to one that is not here any more
+    /// is dropped.
+    approvals_inflight: HashMap<String, u64>,
+    approvals_asked: u64,
     /// Domains that did not answer a blocking lookup in time, with when: nothing waits for
     /// them for a while.
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +239,18 @@ pub(crate) fn names_session(statements: &Statements, session: &str) -> bool {
 }
 
 impl HttpCertResolver {
+    /// The number of a new question for an actor's statements; `None` if one is under way.
+    fn start_asking(&self, fid: &str) -> Option<u64> {
+        let mut state = lock(&self.shared.state);
+        if state.approvals_inflight.contains_key(fid) {
+            return None;
+        }
+        state.approvals_asked += 1;
+        let question = state.approvals_asked;
+        state.approvals_inflight.insert(fid.to_owned(), question);
+        Some(question)
+    }
+
     fn cached_approvals(&self, fid: &str, session: &str) -> Option<Statements> {
         let state = lock(&self.shared.state);
         let (statements, at) = state.approvals.get(fid)?;
@@ -246,7 +261,7 @@ impl HttpCertResolver {
 }
 
 /// Fetches an actor's approval statements from its provider and files them.
-async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
+async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
     // The provider is reached at the actor's host, `domain` or `domain:port` (core §3.1).
     let host = fid.host();
     let base = {
@@ -267,6 +282,9 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid) {
     )
     .await;
     let mut state = lock(&shared.state);
+    if state.approvals_inflight.get(&fid.to_string()) != Some(&question) {
+        return;
+    }
     state.approvals_inflight.remove(&fid.to_string());
     match found {
         Ok(value) => {
@@ -339,11 +357,8 @@ impl CertResolver for HttpCertResolver {
         if let Some(found) = self.cached_approvals(&key, &session) {
             return Lookup::Found(found);
         }
-        if lock(&self.shared.state)
-            .approvals_inflight
-            .insert(key.clone())
-        {
-            let task = resolve_approvals(Arc::clone(&self.shared), fid.clone());
+        if let Some(question) = self.start_asking(&key) {
+            let task = resolve_approvals(Arc::clone(&self.shared), fid.clone(), question);
             #[cfg(not(target_arch = "wasm32"))]
             if self.blocking {
                 // These fetches wait for no place.
@@ -356,6 +371,12 @@ impl CertResolver for HttpCertResolver {
             self.spawn(task);
         }
         Lookup::Pending
+    }
+
+    fn forget_approvals(&self, fid: &Fid) {
+        let mut state = lock(&self.shared.state);
+        state.approvals.remove(&fid.to_string());
+        state.approvals_inflight.remove(&fid.to_string());
     }
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {

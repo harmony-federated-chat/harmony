@@ -124,6 +124,8 @@ impl CertResolver for NoCerts {
     fn approvals(&self, _: &Fid, _: &SessionId) -> Lookup<harmony_e2ee::approval::Statements> {
         Lookup::NotFound
     }
+
+    fn forget_approvals(&self, _: &Fid) {}
 }
 
 async fn start(url: &str) -> ChatError {

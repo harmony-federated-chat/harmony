@@ -151,7 +151,8 @@ fn a_new_root_is_a_reset_and_a_rollback_is_refused() {
     w.clock.advance(1000);
     let z = w.add_unapproved_device(ALICE, "az");
     assert_eq!(w.status(&z), ApprovalStatus::Waiting);
-    let root = w.engine(&z).approval_root("reset").unwrap();
+    let known = w.resolver.statements(ALICE);
+    let root = w.engine(&z).approval_root("reset", &known).unwrap();
     w.resolver.publish(root);
     w.reconcile(&gid, &b, std::slice::from_ref(&z), &[], false)
         .expect("the new root is accepted");

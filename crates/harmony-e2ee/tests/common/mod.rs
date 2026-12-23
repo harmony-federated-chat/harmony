@@ -15,7 +15,9 @@ use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
 use harmony_core::fid::Fid;
 use harmony_core::keys::SigningKey;
 use harmony_core::session_id::SessionId;
-use harmony_e2ee::approval::{ApprovalSet, ApprovalStatement, Revocation, Statements};
+use harmony_e2ee::approval::{
+    ApprovalKind, ApprovalSet, ApprovalStatement, Revocation, Statements, View,
+};
 use harmony_e2ee::content::Envelope;
 use harmony_e2ee::host::HostValidator;
 use harmony_e2ee::wire::{
@@ -50,6 +52,10 @@ impl TestClock {
     pub fn advance(&self, ms: u64) {
         self.0.fetch_add(ms, Ordering::SeqCst);
     }
+
+    pub fn back(&self, ms: u64) {
+        self.0.fetch_sub(ms, Ordering::SeqCst);
+    }
 }
 
 impl Clock for TestClock {
@@ -75,6 +81,8 @@ impl CertResolver for TestResolver {
             None => Lookup::NotFound,
         }
     }
+
+    fn forget_approvals(&self, _: &Fid) {}
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
@@ -400,7 +408,10 @@ impl World {
             .find(|r| r.fid == fid && self.devs.contains_key(*r))
             .cloned();
         let st = match first {
-            None => self.engine(&d).approval_root("first_device").unwrap(),
+            None => self
+                .engine(&d)
+                .approval_root("first_device", &Statements::default())
+                .unwrap(),
             Some(approver) => {
                 let subject = self.engine(&d).identity_key();
                 self.engine(&approver)
@@ -415,8 +426,21 @@ impl World {
 
     /// A revocation of the devices `of` signed by `by`; it keeps all they signed so far.
     pub fn revocation(&mut self, by: &DeviceRef, of: &[&DeviceRef]) -> Revocation {
+        self.revocation_under(by, of, u64::MAX)
+    }
+
+    /// [`Self::revocation`] by a device that knows no root dated after `until`.
+    pub fn revocation_under(
+        &mut self,
+        by: &DeviceRef,
+        of: &[&DeviceRef],
+        until: u64,
+    ) -> Revocation {
         let key = |w: &Self, d: &DeviceRef| w.identities[d].0.verifying_key().fingerprint();
-        let set = ApprovalSet::evaluate(&by.fid, &self.resolver.statements(&by.fid), &[]).unwrap();
+        let view = View::at(self.clock.ms());
+        let mut known = self.resolver.statements(&by.fid);
+        (known.approvals).retain(|s| s.kind != ApprovalKind::Root || s.issued_at <= until);
+        let set = ApprovalSet::evaluate(&by.fid, &known, &view).unwrap();
         let revoked: Vec<_> = of.iter().map(|d| key(self, d)).collect();
         Revocation::sign(
             &self.identities[by].0,

@@ -27,13 +27,19 @@ use crate::{B64, E2eeError};
 
 /// Approvals per actor a verifier evaluates at most (§7).
 pub const MAX_STATEMENTS: usize = 500;
-/// Revocations per root a verifier evaluates at most (§7), counted apart from the approvals.
+/// Revocations per root that are kept at most (§7), not counting the first of each signer.
 pub const MAX_REVOCATIONS: usize = 50;
 /// Keys one revocation names at most.
 pub const MAX_REVOKED: usize = 32;
 /// Statements one revocation keeps at most.
 pub const MAX_KEEP: usize = 500;
-/// Revocations of any kind that are read from a server's answer at most.
+/// How far ahead of the reader's clock (ms) a statement may be dated.
+pub const MAX_AHEAD_MS: u64 = 24 * 3600 * 1000;
+/// Revocations by one signer that are kept at most, so that one stolen key does not use up all.
+pub const MAX_PER_SIGNER: usize = 25;
+/// Approvals that come with a revocation by message at most.
+pub const MAX_CHAIN: usize = 32;
+/// Served revocations whose signature a verifier checks at most.
 const MAX_READ: usize = 500;
 
 /// A key's fingerprint, or the hash that names a statement.
@@ -368,16 +374,15 @@ impl From<Vec<ApprovalStatement>> for Statements {
 }
 
 impl Statements {
-    /// Reads the served list (§5.10.7). What it does not know is left out, and so is everything
-    /// above the limits.
+    /// Reads the served list (§5.10.7). What it does not know is left out, and so are approvals
+    /// above the limit: who is named only there is not approved. Revocations are all kept, since
+    /// leaving one out would trust a revoked key ([`ApprovalSet::evaluate`]).
     #[must_use]
     pub fn from_items(items: &[serde_json::Value]) -> Self {
         let mut out = Self::default();
         for item in items {
             if item["context"] == CTX_REVOCATION {
-                if out.revocations.len() < MAX_READ
-                    && let Ok(st) = Revocation::deserialize(item)
-                {
+                if let Ok(st) = Revocation::deserialize(item) {
                     out.revocations.push(st);
                 }
             } else if out.approvals.len() < MAX_STATEMENTS
@@ -389,6 +394,62 @@ impl Statements {
         out
     }
 
+    /// Hashes them whole. A name or a signature alone does not say what a statement contains
+    /// before that was checked.
+    pub(crate) fn digest(&self, h: &mut Sha256) {
+        let mut put = |bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        };
+        put(&(self.approvals.len() as u64).to_be_bytes());
+        for st in &self.approvals {
+            let ApprovalStatement {
+                context,
+                fid,
+                kind,
+                session_id,
+                subject_key,
+                signer,
+                via,
+                issued_at,
+                signature,
+            } = st;
+            put(context.as_bytes());
+            put(fid.as_bytes());
+            put(&[*kind as u8, u8::from(session_id.is_some())]);
+            put(session_id.as_deref().unwrap_or_default().as_bytes());
+            put(subject_key.as_slice());
+            put(signer.as_slice());
+            put(via.as_bytes());
+            put(&issued_at.to_be_bytes());
+            put(signature.as_slice());
+        }
+        for st in &self.revocations {
+            let Revocation {
+                context,
+                fid,
+                root,
+                revoked,
+                keep,
+                reason,
+                signer,
+                issued_at,
+                signature,
+            } = st;
+            put(context.as_bytes());
+            put(fid.as_bytes());
+            put(root.as_slice());
+            for list in [revoked, keep] {
+                put(&(list.len() as u64).to_be_bytes());
+                list.iter().for_each(|k| put(k.as_slice()));
+            }
+            put(reason.as_bytes());
+            put(signer.as_slice());
+            put(&issued_at.to_be_bytes());
+            put(signature.as_slice());
+        }
+    }
+
     /// Whether there are none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -396,12 +457,96 @@ impl Statements {
     }
 }
 
+/// A revocation that came by message (§4.6.5), with the approvals that lead from the root to its
+/// signer, the root first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The revocation.
+    pub revocation: Revocation,
+    /// How its signer was approved.
+    pub approvals: Vec<ApprovalStatement>,
+}
+
+impl Claim {
+    /// Checks what can be told without the actor's list: every approval is by the key the one
+    /// before it names, from the root on, the last one names the signer, and all signatures hold.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::Verification`] if anything is wrong.
+    pub fn verify(&self, now: u64) -> Result<(), E2eeError> {
+        let bad = |why: &str| E2eeError::Verification(why.to_owned());
+        let usual = |fid: &str, at: u64| fid == self.revocation.fid && !too_far_ahead(at, now);
+        if self.approvals.len() > MAX_CHAIN {
+            return Err(bad("too many approvals"));
+        }
+        let mut signer: Option<VerifyingKey> = None;
+        for st in &self.approvals {
+            let subject = st.subject()?;
+            let is_root = st.kind == ApprovalKind::Root;
+            if !usual(&st.fid, st.issued_at) || is_root != signer.is_none() {
+                return Err(bad("no chain of approvals"));
+            }
+            st.verify_by(signer.as_ref().unwrap_or(&subject))?;
+            if is_root && subject.fingerprint() != self.revocation.root.as_slice() {
+                return Err(bad("another root"));
+            }
+            signer = Some(subject);
+        }
+        if !usual(&self.revocation.fid, self.revocation.issued_at) {
+            return Err(bad("wrong revocation"));
+        }
+        let signer = signer.ok_or_else(|| bad("no root"))?;
+        self.revocation.verify_by(&signer)
+    }
+}
+
+/// What whoever evaluates an actor's statements knows besides them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct View<'a> {
+    /// The time (ms). What is dated [too far ahead](too_far_ahead) of it is ignored.
+    pub now: u64,
+    /// The root accepted last: its fingerprint and date.
+    pub root: Option<([u8; 32], u64)>,
+    /// The revocations accepted earlier ([`ApprovalSet::in_force`]): they apply from the start,
+    /// also if they are not served any more.
+    pub pinned: &'a [Revocation],
+    /// The signers who revoked more than was kept ([`ApprovalSet::overfull`]).
+    pub overfull: &'a [B64],
+    /// Revocations that came only by message.
+    pub claims: &'a [Claim],
+}
+
+impl<'a> View<'a> {
+    /// Who has seen nothing of the actor before.
+    #[must_use]
+    pub fn at(now: u64) -> Self {
+        Self {
+            now,
+            ..Self::default()
+        }
+    }
+
+    /// The same with revocations accepted earlier.
+    #[must_use]
+    pub const fn pinning(self, pinned: &'a [Revocation]) -> Self {
+        Self { pinned, ..self }
+    }
+}
+
+/// Whether `issued_at` is further ahead of the time `now` than a clock that is a little off
+/// explains: more than 24 hours. A root dated years ahead would make every later one an older one.
+#[must_use]
+pub const fn too_far_ahead(issued_at: u64, now: u64) -> bool {
+    issued_at > now.saturating_add(MAX_AHEAD_MS)
+}
+
 /// The approved keys of one actor, evaluated from its statements (§4.2.7).
 #[derive(Debug, Clone)]
 pub struct ApprovalSet {
     /// Fingerprint of the root key.
     pub root: [u8; 32],
-    /// When the root was signed (ms).
+    /// The date (ms) the root counts from: that of [`View::root`] if it is the same key.
     pub root_issued_at: u64,
     /// The root's session.
     pub root_session: String,
@@ -409,7 +554,8 @@ pub struct ApprovalSet {
     devices: BTreeSet<(String, Hash)>,
     disputed: BTreeSet<Hash>,
     in_force: Vec<Revocation>,
-    /// The signer and the hash of every statement that surely counts.
+    overfull: BTreeSet<Hash>,
+    /// The signer and the hash of every statement that surely counts, and fits.
     counting: Vec<(Hash, Hash)>,
 }
 
@@ -422,6 +568,18 @@ struct Approval<'a> {
     hash: Hash,
     /// The revocations (by index) that make it void.
     void_by: Vec<usize>,
+    /// It came only with a revocation by message: it says who that one's signer is, no more.
+    told: bool,
+}
+
+/// Where a revocation comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Served,
+    /// This device accepted it earlier.
+    Pinned,
+    /// It came only by message.
+    Told,
 }
 
 /// A revocation of the same kind, or one this device pinned.
@@ -429,8 +587,28 @@ struct Revoking<'a> {
     st: &'a Revocation,
     signer: Hash,
     hash: Hash,
-    pinned: bool,
+    source: Source,
     void_by: Vec<usize>,
+}
+
+impl<'a> Revoking<'a> {
+    const fn new(st: &'a Revocation, signer: Hash, hash: Hash, source: Source) -> Self {
+        Self {
+            st,
+            signer,
+            hash,
+            source,
+            void_by: Vec::new(),
+        }
+    }
+}
+
+/// What did not fit.
+#[derive(Default)]
+struct Limits {
+    /// More was served than is checked.
+    unread: bool,
+    overfull: BTreeSet<Hash>,
 }
 
 /// What counts if a certain set of revocations applies.
@@ -442,12 +620,12 @@ struct Outcome {
 }
 
 impl ApprovalSet {
-    /// Evaluates the statements of `fid`. `pinned` are the revocations this device accepted
-    /// earlier ([`Self::in_force`]): they apply from the start, also if they are not served any
-    /// more. `None` if there is no valid root.
+    /// Evaluates the statements of `fid`, given what is known besides them. `None` if there is no
+    /// valid root.
     ///
-    /// The newest valid root is the start. An approval by an approved key approves its subject.
-    /// Invalid statements, those of another actor and approvals older than the root are ignored.
+    /// The newest valid root is the start; the root key that `view` names keeps its date. An
+    /// approval by an approved key approves its subject. Invalid statements, those of another
+    /// actor, approvals older than the root and what is dated too far ahead are ignored.
     ///
     /// A revocation *in force* takes a key's approval away and makes void what the key signed,
     /// other revocations included, except what it lists in `keep`. Dates play no part, as the
@@ -455,47 +633,100 @@ impl ApprovalSet {
     /// one, and [`settle`] works out what is sure and what is only possible. Approved is what is
     /// sure. A key that is only possibly approved is [disputed](Self::is_disputed), such as those
     /// of two devices that revoke each other.
+    ///
+    /// A revocation that came by message ([`View::claims`]) is never in force. It makes disputed
+    /// what it would take away, unless a served one takes the power of its signer.
+    ///
+    /// If more is in force than is kept ([`Self::overfull`]), or more is served than is checked,
+    /// everybody is disputed: what is left out may be the revocation that counts.
     #[must_use]
-    pub fn evaluate(fid: &str, statements: &Statements, pinned: &[Revocation]) -> Option<Self> {
-        let approvals = &statements.approvals[..statements.approvals.len().min(MAX_STATEMENTS)];
-        let (root_st, root_key) = newest_root(fid, approvals)?;
+    pub fn evaluate(fid: &str, statements: &Statements, view: &View<'_>) -> Option<Self> {
+        let usual =
+            |st: &&ApprovalStatement| st.fid == fid && !too_far_ahead(st.issued_at, view.now);
+        let approvals: Vec<_> = (statements.approvals.iter())
+            .filter(usual)
+            .take(MAX_STATEMENTS)
+            .collect();
+        let (root_st, root_key, since) = newest_root(&approvals, view.root)?;
         let root = root_key.fingerprint();
         // The signatures are checked here, once. Everything after it is about sets of hashes.
-        let (approvals, keys) = reachable(fid, root_st.issued_at, root_key, approvals);
-        let revocations = usable(fid, &root, &keys, &statements.revocations, pinned);
-        Some(Self::combine(root_st, root, approvals, revocations))
+        let mut keys = BTreeMap::from([(root, root_key)]);
+        let mut found = reachable(since, &mut keys, approvals);
+        let (mut revocations, unread) = usable(fid, &root, &keys, &statements.revocations, view);
+        for claim in view.claims {
+            let more = claim.approvals.iter().filter(usual).collect();
+            let more = reachable(since, &mut keys, more);
+            found.extend(more.into_iter().map(|a| Approval { told: true, ..a }));
+        }
+        let told = (view.claims.iter())
+            .filter_map(|c| candidate(fid, &root, &c.revocation, view.now))
+            .filter(|(signer, st)| keys.get(signer).is_some_and(|k| st.verify_by(k).is_ok()));
+        for (signer, st) in told {
+            let known = |r: &Revoking<'_>| r.st.hash().ok() == st.hash().ok();
+            if let Ok(hash) = st.hash()
+                && !revocations.iter().any(known)
+            {
+                revocations.push(Revoking::new(st, signer, hash, Source::Told));
+            }
+        }
+        let limits = Limits {
+            unread,
+            // Like the pinned ones they are of one root.
+            overfull: (view.overfull.iter())
+                .filter(|_| view.root.is_some_and(|(known, _)| known == root))
+                .filter_map(|k| k.as_slice().try_into().ok())
+                .collect(),
+        };
+        Some(Self::combine(
+            (root_st, root, since),
+            found,
+            revocations,
+            limits,
+        ))
     }
 
-    /// What follows from checked statements.
+    /// What follows from checked statements. The root comes with its key and the date it counts
+    /// from.
     fn combine(
-        root_st: &ApprovalStatement,
-        root: Hash,
+        (root_st, root, since): (&ApprovalStatement, Hash, u64),
         mut approvals: Vec<Approval<'_>>,
         mut revocations: Vec<Revoking<'_>>,
+        limits: Limits,
     ) -> Self {
         mark_void(&mut approvals, &mut revocations);
         let (sure, possible) = settle(root, &approvals, &revocations);
+        let revoked =
+            |by: &BTreeSet<usize>, key: &Hash| by.iter().any(|i| revocations[*i].st.revokes(key));
 
-        let revoked = |by: &Outcome, key: &Hash| {
-            by.revocations
-                .iter()
-                .any(|i| revocations[*i].st.revokes(key))
-        };
-        let approvers: BTreeSet<Hash> = sure
-            .named
-            .iter()
-            .filter(|key| !revoked(&possible, key))
-            .copied()
-            .collect();
-        let disputed = possible
-            .named
-            .iter()
-            .filter(|key| !revoked(&sure, key) && !approvers.contains(*key))
+        // What came by message counts if its signer has a chain and no sure revocation is
+        // against it, and then as if it were possible.
+        let mut against = possible.revocations.clone();
+        against.extend(
+            (outcome(root, &approvals, &revocations, &sure.revocations, true).revocations)
+                .into_iter()
+                .filter(|i| revocations[*i].source == Source::Told),
+        );
+        let left = outcome(root, &approvals, &revocations, &against, false);
+
+        let (in_force, excess) = kept(&revocations, &sure.revocations);
+        let mut overfull = limits.overfull;
+        overfull.retain(|k| !is_settled(k, &approvals, &revocations, &in_force, &possible));
+        overfull.extend(excess);
+
+        let mut approvers = BTreeSet::new();
+        if overfull.is_empty() && !limits.unread {
+            approvers = (left.named.iter())
+                .filter(|key| !revoked(&against, key))
+                .copied()
+                .collect();
+        }
+        let disputed = (possible.named.iter())
+            .filter(|key| !revoked(&sure.revocations, key) && !approvers.contains(*key))
             .copied()
             .collect();
         let root_session = root_st.session_id.clone().unwrap_or_default();
         let devices = std::iter::once((root_session.clone(), root))
-            .chain(sure.approvals.iter().filter_map(|i| {
+            .chain(left.approvals.iter().filter_map(|i| {
                 let a = &approvals[*i];
                 Some((a.session?.to_owned(), a.subject))
             }))
@@ -503,20 +734,19 @@ impl ApprovalSet {
             .collect();
         let counting = (sure.approvals.iter())
             .map(|i| (approvals[*i].signer, approvals[*i].hash))
-            .chain(
-                (sure.revocations.iter()).map(|i| (revocations[*i].signer, revocations[*i].hash)),
-            )
+            .chain((in_force.iter()).map(|i| (revocations[*i].signer, revocations[*i].hash)))
             .collect();
         Self {
             root,
-            root_issued_at: root_st.issued_at,
+            root_issued_at: since,
             root_session,
             approvers,
             devices,
             disputed,
-            in_force: (sure.revocations.iter())
+            in_force: (in_force.iter())
                 .map(|i| revocations[*i].st.clone())
                 .collect(),
+            overfull,
             counting,
         }
     }
@@ -565,16 +795,33 @@ impl ApprovalSet {
         self.disputed.contains(fingerprint)
     }
 
+    /// The keys the actor's devices contradict each other about.
+    #[must_use]
+    pub const fn disputed(&self) -> &BTreeSet<[u8; 32]> {
+        &self.disputed
+    }
+
     /// Whether the actor's devices contradict each other about any key.
     #[must_use]
     pub fn has_disputes(&self) -> bool {
         !self.disputed.is_empty()
     }
 
-    /// The revocations that are surely in force: what a device pins.
+    /// The revocations that are surely in force, as far as they are kept: at most
+    /// [`MAX_PER_SIGNER`] of a signer, and [`MAX_REVOCATIONS`] besides the first of each. This is
+    /// what a device pins.
     #[must_use]
     pub fn in_force(&self) -> &[Revocation] {
         &self.in_force
+    }
+
+    /// The signers of revocations that did not fit, now or earlier ([`View::overfull`]). While
+    /// there are any, every key is disputed: which one is left out must not be up to the server.
+    /// It ends with another root, or once the signer is revoked and nothing it signed is kept that
+    /// is not known here.
+    #[must_use]
+    pub const fn overfull(&self) -> &BTreeSet<[u8; 32]> {
+        &self.overfull
     }
 
     /// The revocation in force that names this key.
@@ -594,35 +841,46 @@ impl ApprovalSet {
     }
 }
 
-/// The valid root with the greatest date, the larger fingerprint if two have the same.
+/// The valid root with the greatest date, the larger fingerprint if two have the same; with its key
+/// and the date it counts from. The key of the known root cannot date itself anew: that would drop
+/// every approval made since, without anybody being told.
 fn newest_root<'a>(
-    fid: &str,
-    approvals: &'a [ApprovalStatement],
-) -> Option<(&'a ApprovalStatement, VerifyingKey)> {
+    approvals: &[&'a ApprovalStatement],
+    known: Option<(Hash, u64)>,
+) -> Option<(&'a ApprovalStatement, VerifyingKey, u64)> {
     (approvals.iter())
-        .filter(|s| s.kind == ApprovalKind::Root && s.fid == fid)
+        .filter(|s| s.kind == ApprovalKind::Root)
         .filter_map(|st| {
             let key = st.subject().ok()?;
             st.verify_by(&key).ok()?;
-            Some((st, key))
+            let since = known
+                .filter(|(root, _)| *root == key.fingerprint())
+                .map_or(st.issued_at, |(_, at)| at);
+            Some((*st, key, since))
         })
-        .max_by_key(|(st, key)| (st.issued_at, key.fingerprint(), &st.session_id))
+        .max_by_key(|(st, key, since)| {
+            let same = st.issued_at == *since;
+            (*since, key.fingerprint(), same, &st.session_id)
+        })
 }
 
-/// The approvals with a chain of valid signatures from the root, and the keys on it. This is what
-/// would count without revocations; with them it can only be less.
+/// The date and the key of the root that whoever sees these statements for the first time takes.
+#[must_use]
+pub fn last_root(fid: &str, statements: &Statements, now: u64) -> Option<([u8; 32], u64)> {
+    let set = ApprovalSet::evaluate(fid, statements, &View::at(now))?;
+    Some((set.root, set.root_issued_at))
+}
+
+/// The approvals with a chain of valid signatures from `keys`, which gains the keys on it. This is
+/// what would count without revocations; with them it can only be less.
 fn reachable<'a>(
-    fid: &str,
     since: u64,
-    root: VerifyingKey,
-    approvals: &'a [ApprovalStatement],
-) -> (Vec<Approval<'a>>, BTreeMap<Hash, VerifyingKey>) {
-    let mut keys = BTreeMap::from([(root.fingerprint(), root)]);
+    keys: &mut BTreeMap<Hash, VerifyingKey>,
+    approvals: Vec<&'a ApprovalStatement>,
+) -> Vec<Approval<'a>> {
     let mut found = Vec::new();
-    let mut pending: Vec<&ApprovalStatement> = approvals
-        .iter()
-        .filter(|s| s.kind != ApprovalKind::Root && s.fid == fid && s.issued_at >= since)
-        .collect();
+    let mut pending = approvals;
+    pending.retain(|s| s.kind != ApprovalKind::Root && s.issued_at >= since);
     loop {
         let before = pending.len();
         pending.retain(|st| {
@@ -639,55 +897,135 @@ fn reachable<'a>(
                     session: st.session_id.as_deref(),
                     hash,
                     void_by: Vec::new(),
+                    told: false,
                 });
                 keys.insert(subject.fingerprint(), subject);
             }
             false
         });
         if pending.len() == before {
-            return (found, keys);
+            return found;
         }
     }
 }
 
+/// A revocation of this root by its shape, with its signer.
+fn candidate<'a>(
+    fid: &str,
+    root: &Hash,
+    st: &'a Revocation,
+    now: u64,
+) -> Option<(Hash, &'a Revocation)> {
+    let usual = st.fid == fid
+        && st.root.as_slice() == root
+        && !too_far_ahead(st.issued_at, now)
+        && st.well_formed();
+    Some((Hash::try_from(st.signer.as_slice()).ok()?, st)).filter(|_| usual)
+}
+
 /// The revocations of this root that can be in force: the pinned ones, which were checked when
-/// they were pinned, and those with a valid signature by one of `keys`. Others do not use up the
-/// limit.
+/// they were pinned, and those with a valid signature by one of `keys`; and whether there were
+/// more than are checked. A signer's first one is checked before the second of another, so that
+/// nobody can push out those of others.
 fn usable<'a>(
     fid: &str,
     root: &Hash,
     keys: &BTreeMap<Hash, VerifyingKey>,
     served: &'a [Revocation],
-    pinned: &'a [Revocation],
-) -> Vec<Revoking<'a>> {
+    view: &View<'a>,
+) -> (Vec<Revoking<'a>>, bool) {
     let mut seen = BTreeSet::new();
-    let mut check = |st: &'a Revocation, pinned: bool| {
-        if st.fid != fid || st.root.as_slice() != root || !st.well_formed() {
-            return None;
-        }
-        let signer = Hash::try_from(st.signer.as_slice()).ok()?;
-        if !pinned {
-            st.verify_by(keys.get(&signer)?).ok()?;
-        }
-        let hash = st.hash().ok()?;
-        seen.insert(hash).then_some(Revoking {
-            st,
-            signer,
-            hash,
-            pinned,
-            void_by: Vec::new(),
-        })
-    };
-    let mut out: Vec<_> = (pinned.iter())
-        .filter_map(|st| check(st, true))
-        .take(MAX_REVOCATIONS)
+    let mut out: Vec<_> = (view.pinned.iter())
+        .filter_map(|st| candidate(fid, root, st, view.now))
+        .filter_map(|(signer, st)| Some(Revoking::new(st, signer, st.hash().ok()?, Source::Pinned)))
+        .filter(|r| seen.insert(r.hash))
         .collect();
-    out.extend(
-        (served.iter().take(MAX_READ))
-            .filter_map(|st| check(st, false))
-            .take(MAX_REVOCATIONS),
-    );
-    out
+    let mut by_signer: BTreeMap<Hash, usize> = BTreeMap::new();
+    let mut copies = BTreeSet::new();
+    let mut check: Vec<_> = (served.iter())
+        .filter_map(|st| candidate(fid, root, st, view.now))
+        .filter_map(|(signer, st)| {
+            let hash = st.hash().ok()?;
+            let new = keys.contains_key(&signer)
+                && !seen.contains(&hash)
+                && copies.insert((hash, st.signature.as_slice()));
+            if !new {
+                return None;
+            }
+            let nth = by_signer.entry(signer).or_default();
+            *nth += 1;
+            Some((*nth, signer, hash, st))
+        })
+        .collect();
+    check.sort_by_key(|(nth, ..)| *nth);
+    let unread = check.len() > MAX_READ;
+    for (_, signer, hash, st) in check.into_iter().take(MAX_READ) {
+        let valid = keys.get(&signer).is_some_and(|k| st.verify_by(k).is_ok());
+        if valid && seen.insert(hash) {
+            out.push(Revoking::new(st, signer, hash, Source::Served));
+        }
+    }
+    (out, unread)
+}
+
+/// Which of the revocations in force are kept, and the signers of the others. Those kept before
+/// stay. Of the new ones the first of each signer comes first: a stolen key that signs many, or
+/// approves others that do, cannot keep out the first one of another device.
+fn kept(revocations: &[Revoking<'_>], sure: &BTreeSet<usize>) -> (Vec<usize>, BTreeSet<Hash>) {
+    let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
+    let (mut kept, new): (Vec<usize>, Vec<usize>) =
+        (sure.iter()).partition(|i| revocations[**i].source == Source::Pinned);
+    for i in &kept {
+        *count.entry(revocations[*i].signer).or_default() += 1;
+    }
+    let (first, more): (Vec<usize>, Vec<usize>) = {
+        let mut signers: BTreeSet<Hash> = count.keys().copied().collect();
+        (new.into_iter()).partition(|i| signers.insert(revocations[*i].signer))
+    };
+    let mut further: usize = count.values().map(|n| n - 1).sum();
+    let mut excess = BTreeSet::new();
+    for i in first {
+        if count.len() > MAX_STATEMENTS {
+            excess.insert(revocations[i].signer);
+        } else {
+            count.insert(revocations[i].signer, 1);
+            kept.push(i);
+        }
+    }
+    for i in more {
+        let signer = revocations[i].signer;
+        match count.get_mut(&signer) {
+            Some(n) if *n < MAX_PER_SIGNER && further < MAX_REVOCATIONS => {
+                *n += 1;
+                further += 1;
+                kept.push(i);
+            }
+            _ => {
+                excess.insert(signer);
+            }
+        }
+    }
+    (kept, excess)
+}
+
+/// Whether what `signer` signed beyond the limit counts for nothing by now: a kept revocation takes
+/// its power and keeps nothing that is not known here, or its approval is served and void.
+fn is_settled(
+    signer: &Hash,
+    approvals: &[Approval<'_>],
+    revocations: &[Revoking<'_>],
+    kept: &[usize],
+    possible: &Outcome,
+) -> bool {
+    let known: BTreeSet<&[u8]> = (approvals.iter().filter(|a| !a.told))
+        .map(|a| &a.hash[..])
+        .chain((revocations.iter().filter(|r| r.source != Source::Told)).map(|r| &r.hash[..]))
+        .collect();
+    kept.iter().any(|i| {
+        let st = revocations[*i].st;
+        st.revokes(signer) && st.keep.iter().all(|h| known.contains(h.as_slice()))
+    }) || (!possible.named.contains(signer)
+        && approvals.iter().any(|a| !a.told && a.subject == *signer))
 }
 
 /// Notes for each statement which revocations make it void: those that revoke its signer and do
@@ -732,12 +1070,12 @@ fn settle(
     revocations: &[Revoking<'_>],
 ) -> (Outcome, Outcome) {
     let mut surely: BTreeSet<usize> = (revocations.iter().enumerate())
-        .filter(|(_, r)| r.pinned)
+        .filter(|(_, r)| r.source == Source::Pinned)
         .map(|(i, _)| i)
         .collect();
     loop {
-        let possible = outcome(root, approvals, revocations, &surely);
-        let sure = outcome(root, approvals, revocations, &possible.revocations);
+        let possible = outcome(root, approvals, revocations, &surely, false);
+        let sure = outcome(root, approvals, revocations, &possible.revocations, false);
         if sure.revocations == surely {
             return (sure, possible);
         }
@@ -746,12 +1084,14 @@ fn settle(
 }
 
 /// What counts if exactly the revocations in `applied` apply: every statement on a chain from the
-/// root that none of them makes void. A pinned revocation always counts.
+/// root that none of them makes void. A pinned revocation always counts, and what came only by
+/// message counts with `told`.
 fn outcome(
     root: Hash,
     approvals: &[Approval<'_>],
     revocations: &[Revoking<'_>],
     applied: &BTreeSet<usize>,
+    told: bool,
 ) -> Outcome {
     let stands = |void_by: &[usize]| !void_by.iter().any(|i| applied.contains(i));
     let mut named = BTreeSet::from([root]);
@@ -759,7 +1099,7 @@ fn outcome(
     let mut todo = vec![root];
     while let Some(signer) = todo.pop() {
         for (i, a) in approvals.iter().enumerate() {
-            if a.signer == signer && stands(&a.void_by) {
+            if a.signer == signer && (told || !a.told) && stands(&a.void_by) {
                 counting.insert(i);
                 if named.insert(a.subject) {
                     todo.push(a.subject);
@@ -768,7 +1108,11 @@ fn outcome(
         }
     }
     let revocations = (revocations.iter().enumerate())
-        .filter(|(_, r)| r.pinned || (named.contains(&r.signer) && stands(&r.void_by)))
+        .filter(|(_, r)| match r.source {
+            Source::Pinned => true,
+            Source::Told if !told => false,
+            Source::Served | Source::Told => named.contains(&r.signer) && stands(&r.void_by),
+        })
         .map(|(i, _)| i)
         .collect();
     Outcome {
@@ -783,6 +1127,7 @@ mod tests {
     use super::*;
 
     const FID: &str = "alice@example.org";
+    const NOW: u64 = 1000;
 
     fn key(n: u8) -> SigningKey {
         SigningKey::from_test_seed([n; 32])
@@ -815,7 +1160,7 @@ mod tests {
     }
 
     fn eval(approvals: &[ApprovalStatement]) -> Option<ApprovalSet> {
-        ApprovalSet::evaluate(FID, &approvals.to_vec().into(), &[])
+        ApprovalSet::evaluate(FID, &approvals.to_vec().into(), &View::at(NOW))
     }
 
     #[test]
@@ -961,7 +1306,7 @@ mod tests {
             approvals: approvals.to_vec(),
             revocations: revocations.to_vec(),
         };
-        ApprovalSet::evaluate(FID, &st, pinned).unwrap()
+        ApprovalSet::evaluate(FID, &st, &View::at(NOW).pinning(pinned)).unwrap()
     }
 
     /// Root `a` approved `b` and `c`.
@@ -1216,20 +1561,23 @@ mod tests {
                 session: s.session_id.as_deref(),
                 hash: s.hash().unwrap(),
                 void_by: Vec::new(),
+                told: false,
             })
             .collect();
         let revocations = served
             .iter()
             .enumerate()
-            .map(|(i, r)| Revoking {
-                st: r,
-                signer: hash(&r.signer),
-                hash: r.hash().unwrap(),
-                pinned: pin == Some(i),
-                void_by: Vec::new(),
+            .map(|(i, r)| {
+                let source = if pin == Some(i) {
+                    Source::Pinned
+                } else {
+                    Source::Served
+                };
+                Revoking::new(r, hash(&r.signer), r.hash().unwrap(), source)
             })
             .collect();
-        ApprovalSet::combine(&st[0], hash(&st[0].signer), approvals, revocations)
+        let root = (&st[0], hash(&st[0].signer), st[0].issued_at);
+        ApprovalSet::combine(root, approvals, revocations, Limits::default())
     }
 
     /// Small random families, always the same ones.
@@ -1362,5 +1710,388 @@ mod tests {
             disputes > 20 && contradictory > 10 && effective > 100,
             "{disputes} {contradictory} {effective}"
         );
+    }
+
+    // ----- limits, dates and claims -----
+
+    /// `n` revocations by `by`, each of another key that nobody knows.
+    fn worthless(by: &SigningKey, root: &SigningKey, n: u8) -> Vec<Revocation> {
+        (0..n)
+            .map(|i| Revocation::sign(by, FID, &fp(root), &[[i; 32]], &[], "lost", 40).unwrap())
+            .collect()
+    }
+
+    fn overfull(set: &ApprovalSet) -> Vec<B64> {
+        set.overfull().iter().map(|k| B64(k.to_vec())).collect()
+    }
+
+    /// What a device that accepted `before` makes of these statements.
+    fn eval_after(
+        before: &ApprovalSet,
+        approvals: &[ApprovalStatement],
+        revocations: &[Revocation],
+    ) -> ApprovalSet {
+        let st = Statements {
+            approvals: approvals.to_vec(),
+            revocations: revocations.to_vec(),
+        };
+        let view = View {
+            root: Some((before.root, before.root_issued_at)),
+            pinned: before.in_force(),
+            overfull: &overfull(before),
+            ..View::at(NOW)
+        };
+        ApprovalSet::evaluate(FID, &st, &view).unwrap()
+    }
+
+    #[test]
+    fn a_revocation_behind_many_by_the_revoked_key_applies() {
+        let (a, _, c, st) = family();
+        let real = revoke(&a, &a, &[&c], &[]);
+        let mut served = worthless(&c, &a, 60);
+        served.push(real.clone());
+        let set = eval_with(&st, &served, &[]);
+        assert_eq!(set.in_force(), [real]);
+        assert!(set.has_session("s1") && set.has_session("s2") && !set.has_session("s3"));
+        assert!(!set.has_disputes());
+    }
+
+    #[test]
+    fn more_than_fits_is_disputed_and_never_ignored() {
+        let (a, _, c, st) = family();
+        // The thief with `c`, before `a` notices.
+        let many = worthless(&c, &a, 60);
+        let full = eval_with(&st, &many, &[]);
+        assert!(full.sessions().is_empty() && full.is_disputed(&fp(&a)));
+        assert_eq!(full.in_force().len(), MAX_PER_SIGNER);
+        // It stays so when they are not served any more.
+        let still = eval_after(&full, &st, &[]);
+        assert!(still.sessions().is_empty() && still.has_disputes());
+        // The own revocation of `a` still fits, and settles it: the rest was void.
+        let real = revoke(&a, &a, &[&c], &[]);
+        let mut served = many.clone();
+        served.push(real.clone());
+        for served in [&served[..], std::slice::from_ref(&real)] {
+            let set = eval_after(&still, &st, served);
+            assert!(!set.has_disputes() && set.overfull().is_empty());
+            assert!(set.has_session("s1") && set.has_session("s2") && !set.has_session("s3"));
+            assert!(set.in_force().contains(&real));
+            // Also when the server drops it again.
+            let later = eval_after(&set, &st, &[]);
+            assert!(later.has_session("s1") && !later.has_session("s3"));
+        }
+        // One that may keep something this device did not get settles nothing.
+        let real = revoke(&a, &a, &[&c], &[[9; 32]]);
+        assert!(eval_after(&still, &st, &[real]).has_disputes());
+        // A fresh start does.
+        let n = key(5);
+        let mut fresh = st.clone();
+        fresh.push(root(&n, "s5", 100));
+        let set = eval_after(&still, &fresh, &many);
+        assert!(!set.has_disputes() && set.has_session("s5"));
+    }
+
+    #[test]
+    fn the_first_revocation_of_everybody_fits() {
+        let (a, _, c, mut st) = family();
+        // The thief approves many keys that revoke in turn.
+        let mut served = worthless(&c, &a, 25);
+        for n in 10..90 {
+            let k = key(n);
+            st.push(approve(&c, &format!("x{n}"), &k, 30));
+            served.extend(worthless(&k, &a, 3));
+        }
+        let full = eval_with(&st, &served, &[]);
+        assert!(full.sessions().is_empty() && full.has_disputes());
+        let real = revoke(&a, &a, &[&c], &[]);
+        served.push(real.clone());
+        for served in [&served[..], std::slice::from_ref(&real)] {
+            let set = eval_after(&full, &st, served);
+            assert!(set.in_force().contains(&real), "it is kept");
+            let left: Vec<_> = set.sessions().into_iter().collect();
+            assert_eq!(left, ["s1", "s2"]);
+            assert!(!set.has_disputes());
+        }
+    }
+
+    #[test]
+    fn more_than_can_be_checked_is_disputed_as_long_as_it_is_served() {
+        let (a, _, c, st) = family();
+        let mut junk = Vec::new();
+        for i in 0..MAX_READ + 5 {
+            let mut r = revoke(&a, &a, &[&c], &[]);
+            r.issued_at = 100 + i as u64;
+            junk.push(r);
+        }
+        let set = eval_with(&st, &junk, &[]);
+        assert!(set.sessions().is_empty() && set.has_disputes());
+        // It takes no key to write that, so nothing is left of it.
+        assert!(set.overfull().is_empty() && set.in_force().is_empty());
+        assert_eq!(eval_after(&set, &st, &[]).sessions().len(), 3);
+    }
+
+    #[test]
+    fn what_is_dated_far_ahead_is_ignored() {
+        let (a, b, c, mut st) = family();
+        let limit = NOW + MAX_AHEAD_MS;
+        let mut late = revoke(&a, &a, &[&b], &[]);
+        late = Revocation::sign(&a, FID, &fp(&a), &[fp(&b)], &[], &late.reason, limit + 1).unwrap();
+        st.push(root(&key(5), "s5", (1 << 53) - 1));
+        st.push(root(&key(6), "s6", limit + 1));
+        st.push(approve(&a, "s7", &key(7), limit + 1));
+        st.push(approve(&a, "s8", &key(8), limit));
+        let set = eval_with(&st, &[late], &[]);
+        assert_eq!(set.root, fp(&a));
+        assert!(set.has_session("s2") && set.has_session("s8") && !set.has_session("s7"));
+        assert!(set.is_device_approved("s3", &c.verifying_key()));
+        assert!(eval(&st[3..5]).is_none());
+        // A clock that is a little off is no reason.
+        st.push(root(&key(9), "s9", limit));
+        assert_eq!(eval(&st).unwrap().root, fp(&key(9)));
+    }
+
+    #[test]
+    fn the_root_key_does_not_date_itself_anew() {
+        let (a, _, _, mut st) = family();
+        let known = eval(&st).unwrap();
+        st.push(root(&a, "s1", 100));
+        let set = eval_after(&known, &st, &[]);
+        assert_eq!((set.root_issued_at, set.sessions().len()), (10, 3));
+        // Also if only the later one is served.
+        assert_eq!(eval_after(&known, &st[1..], &[]).sessions().len(), 3);
+        // Another key with a later date than the known one starts fresh all the same.
+        st.push(root(&key(5), "s5", 50));
+        assert_eq!(eval_after(&known, &st, &[]).root, fp(&key(5)));
+    }
+
+    #[test]
+    fn a_claim_makes_doubtful_what_it_would_take_and_is_never_in_force() {
+        let (a, b, c, mut st) = family();
+        st.push(approve(&b, "s4", &key(4), 22));
+        let with = |served: &[Revocation], claims: &[Claim]| {
+            let statements = Statements {
+                approvals: st.clone(),
+                revocations: served.to_vec(),
+            };
+            let view = View {
+                claims,
+                ..View::at(NOW)
+            };
+            ApprovalSet::evaluate(FID, &statements, &view).unwrap()
+        };
+        let claim = |revocation: Revocation, approvals: &[ApprovalStatement]| Claim {
+            revocation,
+            approvals: approvals.to_vec(),
+        };
+        let by_a = claim(revoke(&a, &a, &[&b], &[]), &st[..1]);
+        let set = with(&[], std::slice::from_ref(&by_a));
+        assert!(set.is_disputed(&fp(&b)) && set.is_disputed(&fp(&key(4))));
+        assert!(set.has_session("s1") && set.has_session("s3"));
+        assert!(set.in_force().is_empty());
+        // What is served goes before it: `b` was revoked, so it has no say.
+        let by_b = claim(revoke(&b, &a, &[&a, &c], &[]), &st[..2]);
+        let served = [by_a.revocation.clone()];
+        for claims in [&[by_b.clone(), by_a.clone()][..], &[by_a, by_b.clone()]] {
+            let set = with(&served, claims);
+            assert!(set.has_session("s1") && set.has_session("s3") && !set.has_disputes());
+            assert_eq!(set.in_force(), served);
+        }
+        // Its signer counts by the approvals that came with it, and those approve nobody.
+        let (x, y) = (key(7), key(8));
+        let vouched = [
+            st[0].clone(),
+            st[1].clone(),
+            approve(&b, "s7", &x, 23),
+            approve(&x, "s8", &y, 24),
+        ];
+        let by_y = claim(revoke(&y, &a, &[&c], &[]), &vouched);
+        let set = with(&[], std::slice::from_ref(&by_y));
+        assert!(set.is_disputed(&fp(&c)) && !set.has_session("s7") && !set.is_disputed(&fp(&x)));
+        // Without a chain it is nothing.
+        let alone = claim(by_y.revocation, &vouched[..2]);
+        assert!(!with(&[], &[alone]).has_disputes());
+        let stranger = claim(revoke(&x, &a, &[&c], &[]), &[root(&x, "s7", 5)]);
+        assert!(!with(&[], &[stranger]).has_disputes());
+    }
+
+    // ----- random families -----
+
+    /// The end of the two-sided computation of §4.2.7, by [`rule`] alone: what surely counts and
+    /// what possibly does.
+    type Counting = (BTreeSet<Fp>, BTreeSet<usize>);
+
+    fn both_sides(
+        root: Fp,
+        edges: &[(Fp, Fp, Fp)],
+        revocations: &[(Revocation, Fp)],
+    ) -> (Counting, Counting) {
+        let mut surely = BTreeSet::new();
+        loop {
+            let possible = rule(root, edges, revocations, &surely);
+            let sure = rule(root, edges, revocations, &possible.1);
+            if sure.1 == surely {
+                return (sure, possible);
+            }
+            surely = sure.1;
+        }
+    }
+
+    fn edge(s: &ApprovalStatement) -> (Fp, Fp, Fp) {
+        (
+            s.signer.as_slice().try_into().unwrap(),
+            Sha256::digest(s.subject_key.as_slice()).into(),
+            s.hash().unwrap(),
+        )
+    }
+
+    /// Approved and disputed are exactly what the rule says, not only within its bounds.
+    #[test]
+    fn random_families_come_to_exactly_what_the_rule_says() {
+        let keys: Vec<SigningKey> = (1..=6).map(key).collect();
+        let start = fp(&keys[0]);
+        let signed: Vec<Vec<ApprovalStatement>> = (keys.iter())
+            .map(|by| {
+                (keys.iter().enumerate())
+                    .map(|(of, k)| approve(by, &format!("s{of}"), k, 20))
+                    .collect()
+            })
+            .collect();
+        let mut dice = Dice(20_261_223);
+        let (mut partly, mut rounds) = (0, 0);
+        for round in 0..1500 {
+            let mut st = vec![root(&keys[0], "s0", 10)];
+            for _ in 0..4 + dice.roll(8) {
+                let most = dice.roll(6) + 1;
+                st.push(signed[dice.roll(most)][dice.roll(6)].clone());
+            }
+            let mut revocations: Vec<Revocation> = Vec::new();
+            for _ in 0..dice.roll(6) {
+                let mut known: Vec<Fp> = st.iter().map(|s| s.hash().unwrap()).collect();
+                known.extend(revocations.iter().map(|r| r.hash().unwrap()));
+                known.retain(|_| dice.roll(3) > 0);
+                let (by, of) = (dice.roll(6), dice.roll(6));
+                let r = quick_revoke(&keys[by], start, &[fp(&keys[of])], &known);
+                if !revocations.contains(&r) {
+                    revocations.push(r);
+                }
+            }
+            let edges: Vec<_> = st[1..].iter().map(edge).collect();
+            let hashed: Vec<_> = (revocations.iter())
+                .map(|r| (r.clone(), r.hash().unwrap()))
+                .collect();
+            let (sure, possible) = both_sides(start, &edges, &hashed);
+            let revoked = |by: &Counting, k: &Fp| by.1.iter().any(|i| revocations[*i].revokes(k));
+            let approved: BTreeSet<Fp> = (sure.0.iter())
+                .filter(|k| !revoked(&possible, k))
+                .copied()
+                .collect();
+            let disputed: BTreeSet<Fp> = (possible.0.iter())
+                .filter(|k| !revoked(&sure, k) && !approved.contains(*k))
+                .copied()
+                .collect();
+            let set = quick(&st, &revocations, None);
+            assert_eq!(set.approvers, approved, "round {round}");
+            assert_eq!(set.disputed, disputed, "round {round}");
+            let in_force: Vec<_> = sure.1.iter().map(|i| &revocations[*i]).collect();
+            assert_eq!(set.in_force.len(), in_force.len(), "round {round}");
+            assert!(in_force.iter().all(|r| set.in_force.contains(r)));
+            partly += usize::from(!disputed.is_empty() && approved.len() > 1);
+            rounds += usize::from(sure.1.len() > 1);
+        }
+        assert!(partly > 25 && rounds > 100, "{partly} {rounds}");
+    }
+
+    /// A pinned revocation holds against everything the revoked key and the keys it approved can
+    /// sign, and against a server that leaves out what it likes: nobody is approved who would not
+    /// be, and with all of the honest statements the result is exactly the honest one.
+    #[test]
+    fn a_pinned_revocation_holds_against_all_the_thief_can_sign() {
+        let honest: Vec<SigningKey> = (1..=4).map(key).collect();
+        let evil: Vec<SigningKey> = (11..=14).map(key).collect();
+        let start = fp(&honest[0]);
+        let mut dice = Dice(20_261_224);
+        let mut attacks = 0;
+        for round in 0..1500 {
+            // An honest family; one of its devices is stolen, any but the one that revokes it.
+            let mut st = vec![root(&honest[0], "s0", 10)];
+            for of in 1..4 {
+                st.push(quick_approve(
+                    &honest[dice.roll(of)],
+                    &format!("s{of}"),
+                    &honest[of],
+                ));
+            }
+            let stolen = dice.roll(4);
+            let by = (stolen + 1 + dice.roll(3)) % 4;
+            let all: Vec<Fp> = st[1..].iter().map(|s| s.hash().unwrap()).collect();
+            let pin = quick_revoke(&honest[by], start, &[fp(&honest[stolen])], &all);
+            let expected = quick(&st, std::slice::from_ref(&pin), Some(0));
+            assert_eq!(expected.devices.len(), 3);
+
+            // The attack: statements by the stolen key and its creatures.
+            let thieves: Vec<&SigningKey> = std::iter::once(&honest[stolen]).chain(&evil).collect();
+            let everybody: Vec<&SigningKey> = honest.iter().chain(&evil).collect();
+            let mut served = st.clone();
+            for _ in 0..dice.roll(6) {
+                let of = dice.roll(everybody.len());
+                let who = thieves[dice.roll(thieves.len())];
+                served.push(quick_approve(who, &format!("x{of}"), everybody[of]));
+            }
+            let mut revocations = vec![pin.clone()];
+            for _ in 0..dice.roll(6) {
+                let mut keep: Vec<Fp> = served[1..].iter().map(|s| s.hash().unwrap()).collect();
+                keep.extend(revocations.iter().map(|r| r.hash().unwrap()));
+                keep.retain(|_| dice.roll(2) > 0);
+                let of = fp(everybody[dice.roll(everybody.len())]);
+                let who = thieves[dice.roll(thieves.len())];
+                let r = quick_revoke(who, start, &[of], &keep);
+                if !revocations.contains(&r) {
+                    revocations.push(r);
+                }
+            }
+            attacks += usize::from(revocations.len() > 1 && served.len() > st.len());
+            let set = quick(&served, &revocations, Some(0));
+            assert_eq!(set.devices, expected.devices, "round {round}");
+            assert_eq!(set.approvers, expected.approvers, "round {round}");
+            assert_eq!(set.disputed, expected.disputed, "round {round}");
+            assert_eq!(set.in_force, expected.in_force, "round {round}");
+            // Some of the honest statements are withheld.
+            let mut less = vec![served[0].clone()];
+            less.extend(served[1..].iter().filter(|_| dice.roll(4) > 0).cloned());
+            let set = quick(&less, &revocations, Some(0));
+            assert!(set.devices.is_subset(&expected.devices), "round {round}");
+        }
+        assert!(attacks > 500, "{attacks}");
+    }
+
+    /// [`approve`] without a signature, for [`quick`].
+    fn quick_approve(by: &SigningKey, session: &str, subject: &SigningKey) -> ApprovalStatement {
+        ApprovalStatement {
+            context: CTX_APPROVAL.to_owned(),
+            fid: FID.to_owned(),
+            kind: ApprovalKind::Device,
+            session_id: Some(session.to_owned()),
+            subject_key: encode_key(&subject.verifying_key()),
+            signer: B64(fp(by).to_vec()),
+            via: "prompt".to_owned(),
+            issued_at: 20,
+            signature: B64::default(),
+        }
+    }
+
+    /// [`Revocation::sign`] without a signature, for [`quick`].
+    fn quick_revoke(by: &SigningKey, root: Fp, revoked: &[Fp], keep: &[Fp]) -> Revocation {
+        let list = |hashes: &[Fp]| hashes.iter().map(|h| B64(h.to_vec())).collect();
+        Revocation {
+            context: CTX_REVOCATION.to_owned(),
+            fid: FID.to_owned(),
+            root: B64(root.to_vec()),
+            revoked: list(revoked),
+            keep: list(keep),
+            reason: "lost".to_owned(),
+            signer: B64(fp(by).to_vec()),
+            issued_at: 50,
+            signature: B64::default(),
+        }
     }
 }

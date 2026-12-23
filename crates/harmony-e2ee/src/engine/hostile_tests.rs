@@ -7,25 +7,25 @@
 #![allow(clippy::many_single_char_names)]
 
 #[path = "../../tests/common/mod.rs"]
-mod common;
+pub(super) mod common;
 
 use super::*;
 use crate::{ApprovalStatus, ChannelGroup};
 use common::{Ev, World, dref, host_of};
 
-const COMMUNITY: &str = "01JE7R2V0000000000000000AA";
+pub(super) const COMMUNITY: &str = "01JE7R2V0000000000000000AA";
 const GENERAL: &str = "01JE7R5C0000000000000000GN";
 const DM: &str = "01JE7R5C0000000000000000DM";
-const ALICE: &str = "alice@a.example";
-const BOB: &str = "bob@b.example";
+pub(super) const ALICE: &str = "alice@a.example";
+pub(super) const BOB: &str = "bob@b.example";
 const MALLORY: &str = "mallory@evil.example";
 
-fn is_refused<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
+pub(super) fn is_refused<T: std::fmt::Debug>(r: &Result<T, E2eeError>) -> bool {
     matches!(r, Err(E2eeError::NotApproved(_)))
 }
 
 /// The device that holds the group.
-fn held(w: &mut World, d: &DeviceRef, gid: &B64) -> Option<DeviceRef> {
+pub(super) fn held(w: &mut World, d: &DeviceRef, gid: &B64) -> Option<DeviceRef> {
     w.engine(d).held_by(gid).map(|h| h.device)
 }
 
@@ -69,7 +69,7 @@ fn process(w: &mut World, d: &DeviceRef, c: &CommitEvent) -> Result<CommitOutcom
     w.engine(d).process_commit(c, &resolver)
 }
 
-fn say(w: &mut World, d: &DeviceRef, gid: &B64) -> Result<Envelope, E2eeError> {
+pub(super) fn say(w: &mut World, d: &DeviceRef, gid: &B64) -> Result<Envelope, E2eeError> {
     let expected = w.expected(GENERAL, gid);
     say_in(w, d, gid, GENERAL, &expected)
 }
@@ -93,7 +93,7 @@ fn say_in(
     )
 }
 
-fn approve(w: &mut World, by: &DeviceRef, d: &DeviceRef) {
+pub(super) fn approve(w: &mut World, by: &DeviceRef, d: &DeviceRef) {
     let subject = w.engine(d).identity_key();
     let st = w
         .engine(by)
@@ -194,7 +194,8 @@ fn a_device_sync_waits_until_all_leaves_are_approved() {
     let gid = w.create_group(&old, GroupKind::Personal, None, None);
     w.clock.advance(1000);
     let new = w.add_unapproved_device(ALICE, "a2");
-    let root = w.engine(&new).approval_root("reset").unwrap();
+    let known = w.resolver.statements(ALICE);
+    let root = w.engine(&new).approval_root("reset", &known).unwrap();
     w.resolver.publish(root);
     w.engine(&new).vault_create().unwrap();
     // Alone in there with the old device, the new one has to join to be able to remove it.
@@ -806,6 +807,10 @@ impl CertResolver for Slow {
     ) -> Lookup<Statements> {
         self.inner.approvals(fid, session_id)
     }
+
+    fn forget_approvals(&self, fid: &harmony_core::fid::Fid) {
+        self.inner.forget_approvals(fid);
+    }
 }
 
 /// J8: the certificate was seen when the device was accepted, so withholding it now changes
@@ -1335,10 +1340,10 @@ fn leaving_a_group_dm_is_quiet_for_a_moment() {
 
 // ----- revoked devices (§4.2.7) -----
 
-const PINS: &str = "approval-pin/alice@a.example";
+pub(super) const PINS: &str = "approval-pin/alice@a.example";
 
 /// Alice's a1 and a2 and bob's b1 in two groups of a community.
-fn two_groups(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
+pub(super) fn two_groups(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
     let a1 = w.add_device(ALICE, "a1");
     let a2 = w.add_device(ALICE, "a2");
     let b = w.add_device(BOB, "b1");
@@ -1353,21 +1358,21 @@ fn two_groups(w: &mut World) -> (DeviceRef, DeviceRef, DeviceRef, B64, B64) {
 }
 
 /// Lets `d` look at alice's statements, as when a device of hers joins somewhere.
-fn see_alice(w: &mut World, d: &DeviceRef) {
+pub(super) fn see_alice(w: &mut World, d: &DeviceRef) {
     let gid = w.create_group(d, GroupKind::Scope, Some(COMMUNITY), None);
     let new = w.add_device(ALICE, &format!("a{}", w.clock.ms()));
     w.reconcile(&gid, d, &[new], &[], false).unwrap();
     w.pump();
 }
 
-fn restart(w: &mut World, d: &DeviceRef) {
+pub(super) fn restart(w: &mut World, d: &DeviceRef) {
     let clock = w.clock.clone();
     let store =
         crate::storage::MemoryStore::import(&w.engine(d).storage().export().unwrap()).unwrap();
     w.dev(d).engine = E2eeEngine::load(store, Box::new(clock)).unwrap();
 }
 
-fn drop_revocations(w: &World) {
+pub(super) fn drop_revocations(w: &World) {
     let mut all = w.resolver.1.write().unwrap();
     all.get_mut(ALICE).unwrap().revocations.clear();
 }
@@ -1468,7 +1473,8 @@ fn a_replaced_root_looks_again_and_clears_the_revocations() {
     w.resolver.publish_revocation(r);
     see_alice(&mut w, &b);
     w.clock.advance(1000);
-    let root = w.engine(&a2).approval_root("reset").unwrap();
+    let known = w.resolver.statements(ALICE);
+    let root = w.engine(&a2).approval_root("reset", &known).unwrap();
     w.resolver.publish(root);
     see_alice_with(&mut w, &b, &a2);
     assert_eq!(w.engine(&b).take_approval_resets().unwrap(), [ALICE]);
@@ -1484,7 +1490,7 @@ fn a_replaced_root_looks_again_and_clears_the_revocations() {
 }
 
 /// [`see_alice`] with a device she has.
-fn see_alice_with(w: &mut World, d: &DeviceRef, a: &DeviceRef) {
+pub(super) fn see_alice_with(w: &mut World, d: &DeviceRef, a: &DeviceRef) {
     let gid = w.create_group(d, GroupKind::Scope, Some(COMMUNITY), None);
     w.reconcile(&gid, d, std::slice::from_ref(a), &[], false)
         .unwrap();

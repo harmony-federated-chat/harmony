@@ -2719,7 +2719,13 @@ impl<S: ClientStorage> Inner<S> {
             AppMessageOutcome::HistoryShare { .. } | AppMessageOutcome::DeviceSync { .. } => {
                 self.keys_updated().await;
             }
-            AppMessageOutcome::RequestKey { .. } | AppMessageOutcome::Ignored => {}
+            // The device it takes away holds its groups until the provider has answered.
+            AppMessageOutcome::Revocation { doubted: true, .. } => {
+                self.settle_soon(msg.group_id.clone(), None);
+            }
+            AppMessageOutcome::RequestKey { .. }
+            | AppMessageOutcome::Revocation { .. }
+            | AppMessageOutcome::Ignored => {}
         }
         // The host keeps the message until what it carried is stored. An ignored one waits
         // too: it may have come again after a write that failed.

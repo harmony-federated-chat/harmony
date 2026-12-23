@@ -99,7 +99,12 @@ impl Pki {
 impl Member {
     /// The device's root approval statement (§4.2.7): each test actor has one device.
     fn root(&self) -> harmony_e2ee::approval::ApprovalStatement {
-        self.engine.approval_root("first_device").unwrap()
+        self.engine
+            .approval_root(
+                "first_device",
+                &harmony_e2ee::approval::Statements::default(),
+            )
+            .unwrap()
     }
 
     async fn upload(&mut self, w: &World, count: usize) -> (StatusCode, Value) {
@@ -411,6 +416,8 @@ impl CertResolver for Directory {
             .cloned()
             .map_or(Lookup::NotFound, Lookup::Found)
     }
+
+    fn forget_approvals(&self, _: &Fid) {}
 
     fn session_certs(&self, fid: &Fid, session: &SessionId) -> Lookup<SessionCerts> {
         self.0

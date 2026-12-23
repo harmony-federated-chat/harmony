@@ -52,6 +52,11 @@ pub trait CertResolver {
     /// its copy does not name `session_id` and is more than a few seconds old, so that a
     /// device approved a moment ago is seen. The engine verifies the statements itself.
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<crate::approval::Statements>;
+
+    /// From now on [`Self::approvals`] answers for `fid` only with what the provider was asked
+    /// after this call: a copy, and the answer to a question under way, are dropped. Where no
+    /// copy is kept there is nothing to do.
+    fn forget_approvals(&self, fid: &Fid);
 }
 
 /// The current time, injected so the engine never reads a clock itself.

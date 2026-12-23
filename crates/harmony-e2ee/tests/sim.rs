@@ -792,6 +792,8 @@ impl harmony_e2ee::CertResolver for PendingResolver {
     ) -> harmony_e2ee::Lookup<harmony_e2ee::approval::Statements> {
         harmony_e2ee::Lookup::Pending
     }
+
+    fn forget_approvals(&self, _: &harmony_core::fid::Fid) {}
 }
 
 /// A welcome whose members' certificates are still being fetched can be processed again once
@@ -1097,6 +1099,8 @@ impl harmony_e2ee::CertResolver for Cold {
     ) -> harmony_e2ee::Lookup<harmony_e2ee::approval::Statements> {
         harmony_e2ee::Lookup::Pending
     }
+
+    fn forget_approvals(&self, _: &harmony_core::fid::Fid) {}
 
     fn session_certs(
         &self,

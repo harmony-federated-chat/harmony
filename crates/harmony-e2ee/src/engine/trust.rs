@@ -429,9 +429,17 @@ impl<S: Storage> E2eeEngine<S> {
             };
             let judged = match judged {
                 Some(approved) => Some(approved),
-                None => (self.pin_of(&fid)?.and_then(|p| p.devices)).map(|devices| {
-                    (noted.iter()).all(|k| devices.contains(&(session.to_owned(), (*k).clone())))
-                }),
+                None => match self.pin_of(&fid)?.and_then(|p| p.devices) {
+                    Some(devices) => {
+                        let mut approved = true;
+                        for k in &noted {
+                            approved &= devices.contains(&(session.to_owned(), (*k).clone()))
+                                && !self.is_doubted(&fid, k.as_slice())?;
+                        }
+                        Some(approved)
+                    }
+                    None => None,
+                },
             };
             match judged {
                 Some(true) => return Ok(()),

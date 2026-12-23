@@ -62,6 +62,12 @@ impl CertResolver for Directory {
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
     }
 
+    fn forget_approvals(&self, fid: &Fid) {
+        if let Some(r) = self.1.get() {
+            r.forget_approvals(fid);
+        }
+    }
+
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
         match self
             .0

@@ -6,6 +6,7 @@
 use harmony_core::canonical_json;
 use serde::{Deserialize, Serialize};
 
+use crate::approval::Claim;
 use crate::group_ext::Home;
 use crate::labels::CTX_APP;
 use crate::{B64, E2eeError};
@@ -95,6 +96,11 @@ pub enum AppBody {
         /// The key.
         request_key: RequestKeyShare,
     },
+    /// Keys of a member's actor, or another's, that were revoked (§4.2.7).
+    Revocation(Box<Claim>),
+    /// A type of a later version: it is ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,7 +128,7 @@ impl AppBody {
     ///
     /// # Errors
     ///
-    /// [`E2eeError::Malformed`] for unknown types, wrong context or
+    /// [`E2eeError::Malformed`] for a wrong context or
     /// non-canonical JSON.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, E2eeError> {
         canonical_json::verify(bytes)?;
@@ -133,7 +139,7 @@ impl AppBody {
         let n = match &w.body {
             Self::HistoryShare { keys, .. } => keys.len(),
             Self::DeviceSync { keys, .. } => keys.len(),
-            Self::RequestKey { .. } => 0,
+            Self::RequestKey { .. } | Self::Revocation(_) | Self::Unknown => 0,
         };
         if n > MAX_KEYS_PER_MESSAGE {
             return Err(E2eeError::Limit("too many keys".into()));

@@ -26,8 +26,8 @@ use axum::{
 };
 use harmony_core::fid::Fid;
 use harmony_e2ee::approval::{
-    ApprovalKind, ApprovalSet, ApprovalStatement, MAX_REVOCATIONS, MAX_STATEMENTS, Revocation,
-    Statements,
+    self, ApprovalKind, ApprovalSet, ApprovalStatement, MAX_REVOCATIONS, MAX_STATEMENTS,
+    Revocation, Statements, View,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,9 +52,6 @@ const FOREIGN_APPROVED_RECHECK_MS: i64 = 600_000;
 /// How long after a certificate was invalidated: a client ends the session first and publishes
 /// the revocation after it.
 const INVALIDATED_RECHECK: Duration = Duration::from_secs(3);
-/// How far ahead of this server's clock a statement may be dated. A root dated years ahead would
-/// make every later one an older one, for good.
-const MAX_AHEAD_MS: i64 = 24 * 3600 * 1000;
 /// Statements per request.
 const MAX_PER_REQUEST: usize = 50;
 
@@ -94,7 +91,12 @@ async fn lock(db: &mut PgConnection, fid: &str) -> ChatResult<()> {
 
 /// Whether `issued_at` is further in the future than a clock that is a little off explains.
 fn too_far_ahead(issued_at: u64) -> bool {
-    i64::try_from(issued_at).unwrap_or(i64::MAX) > now_ms() + MAX_AHEAD_MS
+    approval::too_far_ahead(issued_at, clock())
+}
+
+/// This server's time, as statements are dated.
+fn clock() -> u64 {
+    u64::try_from(now_ms()).unwrap_or_default()
 }
 
 fn is_local(state: &ChatState, fid: &str) -> bool {
@@ -299,7 +301,7 @@ impl<'a> Change<'a> {
         reset: bool,
     ) -> ChatResult<Self> {
         let fid = &caller.fid;
-        let before = ApprovalSet::evaluate(fid, &old, &[]);
+        let before = ApprovalSet::evaluate(fid, &old, &View::at(clock()));
         let has_root = new.approvals.iter().any(|s| s.kind == ApprovalKind::Root);
         if before.is_some() && !reset && has_root {
             return Err(ChatError::new(
@@ -314,7 +316,8 @@ impl<'a> Change<'a> {
         let mut all = new.clone();
         all.approvals.extend(old.approvals.iter().cloned());
         all.revocations.extend(old.revocations.iter().cloned());
-        let after = ApprovalSet::evaluate(fid, &all, pinned).ok_or_else(no_chain)?;
+        let after = ApprovalSet::evaluate(fid, &all, &View::at(clock()).pinning(pinned))
+            .ok_or_else(no_chain)?;
         for st in &new.approvals {
             let subject = st.subject().map_err(|_| no_chain())?;
             let effective = match st.kind {
@@ -387,7 +390,8 @@ impl<'a> Change<'a> {
             revocations: self.old.revocations.clone(),
         };
         let pinned = (self.before.as_ref()).map_or(&[][..], ApprovalSet::in_force);
-        let without = ApprovalSet::evaluate(fid, &without, pinned).ok_or_else(no_chain)?;
+        let without = ApprovalSet::evaluate(fid, &without, &View::at(clock()).pinning(pinned))
+            .ok_or_else(no_chain)?;
         let mut taken = BTreeSet::new();
         for r in new {
             let before = taken.len();
@@ -409,7 +413,7 @@ impl<'a> Change<'a> {
         // Somebody who sees the list for the first time has nothing pinned and must come to the
         // same result. Otherwise a revocation in force is void or doubtful for them, because the
         // new one does not keep it (its signer had an old list).
-        let newcomer = ApprovalSet::evaluate(fid, all, &[]).ok_or_else(no_chain)?;
+        let newcomer = ApprovalSet::evaluate(fid, all, &View::at(clock())).ok_or_else(no_chain)?;
         let same = newcomer.devices() == self.after.devices()
             && (self.after.in_force().iter()).all(|r| newcomer.in_force().contains(r))
             && (all.approvals.iter().filter_map(fingerprint))
@@ -682,7 +686,7 @@ pub(crate) async fn recompute(state: &ChatState, fid: &str) -> ChatResult<()> {
     let mut tx = state.pool().begin().await?;
     lock(&mut tx, fid).await?;
     let statements = Statements::from_items(&load(&mut *tx, fid).await?);
-    let set = ApprovalSet::evaluate(fid, &statements, &[]);
+    let set = ApprovalSet::evaluate(fid, &statements, &View::at(clock()));
     let changed = flag(&mut tx, fid, set.as_ref()).await?;
     tx.commit().await?;
     announce(state, fid, &changed, true).await
@@ -816,7 +820,7 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
     .await?;
     let pinned = known.as_ref().and_then(|(_, r)| r.as_array());
     let pinned = pinned.map_or_else(Vec::new, |r| Statements::from_items(r).revocations);
-    let mut set = ApprovalSet::evaluate(fid, &statements, &pinned);
+    let mut set = ApprovalSet::evaluate(fid, &statements, &View::at(clock()).pinning(&pinned));
     if let Some(s) = &set {
         let date = i64::try_from(s.root_issued_at).unwrap_or(i64::MAX);
         if known.as_ref().is_some_and(|(at, _)| date < *at) {
