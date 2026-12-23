@@ -556,6 +556,8 @@ pub struct ApprovalSet {
     devices: BTreeSet<(String, Hash)>,
     disputed: BTreeSet<Hash>,
     in_force: Vec<Revocation>,
+    /// The hashes of all revocations surely in force, also of those not in `in_force`.
+    applied: BTreeSet<Hash>,
     overfull: BTreeSet<Hash>,
     /// The signer and the hash of every statement that surely counts, and fits.
     counting: Vec<(Hash, Hash)>,
@@ -710,7 +712,8 @@ impl ApprovalSet {
         );
         let left = outcome(root, &approvals, &revocations, &against, false);
 
-        let (in_force, excess) = kept(&revocations, &sure.revocations);
+        let replaced = superseded(&approvals, &revocations, &sure.revocations);
+        let (in_force, excess) = kept(&revocations, &sure.revocations, &replaced);
         let mut overfull = limits.overfull;
         overfull.retain(|k| !is_settled(k, &approvals, &revocations, &in_force, &possible));
         overfull.extend(excess);
@@ -747,6 +750,9 @@ impl ApprovalSet {
             disputed,
             in_force: (in_force.iter())
                 .map(|i| revocations[*i].st.clone())
+                .collect(),
+            applied: (sure.revocations.iter())
+                .map(|i| revocations[*i].hash)
                 .collect(),
             overfull,
             counting,
@@ -809,9 +815,9 @@ impl ApprovalSet {
         !self.disputed.is_empty()
     }
 
-    /// The revocations that are surely in force, as far as they are kept: at most
-    /// [`MAX_PER_SIGNER`] of a signer, and [`MAX_REVOCATIONS`] besides the first of each. This is
-    /// what a device pins.
+    /// The revocations that are surely in force, without the [`superseded`] ones and as far as
+    /// they are kept: at most [`MAX_PER_SIGNER`] of a signer, and [`MAX_REVOCATIONS`] besides the
+    /// first of each. This is what a device pins.
     #[must_use]
     pub fn in_force(&self) -> &[Revocation] {
         &self.in_force
@@ -830,6 +836,13 @@ impl ApprovalSet {
     #[must_use]
     pub fn revoked_by(&self, fingerprint: &[u8; 32]) -> Option<&Revocation> {
         self.in_force.iter().find(|r| r.revokes(fingerprint))
+    }
+
+    /// Whether `r` is surely in force, also if a later one says the same and more, so that
+    /// [`Self::in_force`] does not have it any more.
+    #[must_use]
+    pub fn applies(&self, r: &Revocation) -> bool {
+        r.hash().is_ok_and(|h| self.applied.contains(&h))
     }
 
     /// The hashes of the counting statements that `keys` signed: what a revocation of these keys
@@ -1066,13 +1079,64 @@ fn usable<'a>(
     (out, unread)
 }
 
+/// The revocations in force that another one in force makes superfluous, each with that one, which
+/// is not superfluous itself. It is by the same signer, revokes at least the same keys, and keeps
+/// nothing that they signed and the earlier one does not keep. So as long as it applies, the
+/// earlier one changes nothing. A kept hash of an unknown statement may be one of those keys'.
+fn superseded(
+    approvals: &[Approval<'_>],
+    revocations: &[Revoking<'_>],
+    sure: &BTreeSet<usize>,
+) -> BTreeMap<usize, usize> {
+    let signers: BTreeMap<&[u8], &Hash> = (approvals.iter().map(|a| (&a.hash[..], &a.signer)))
+        .chain(revocations.iter().map(|r| (&r.hash[..], &r.signer)))
+        .collect();
+    let says_all = |later: usize, earlier: usize| {
+        let (later, earlier) = (&revocations[later], &revocations[earlier]);
+        later.signer == earlier.signer
+            && (earlier.st.revoked.iter()).all(|k| later.st.revoked.contains(k))
+            && (later.st.keep.iter()).all(|h| {
+                (signers.get(h.as_slice())).is_some_and(|by| !earlier.st.revokes(by))
+                    || earlier.st.keep.contains(h)
+            })
+    };
+    // Of two that say the same the known one stays.
+    let rank = |i: usize| (revocations[i].source == Source::Pinned, revocations[i].hash);
+    let better = |a: usize, b: usize| {
+        a != b && says_all(a, b) && (rank(a) > rank(b) || !says_all(b, a))
+    };
+    let mut by: BTreeMap<usize, usize> = BTreeMap::new();
+    for i in sure {
+        // Whatever is better than a better one is better, too: this ends at the best.
+        let mut best = *i;
+        while let Some(next) = sure.iter().find(|other| better(**other, best)) {
+            best = *next;
+        }
+        if best != *i {
+            by.insert(*i, best);
+        }
+    }
+    by
+}
+
 /// Which of the revocations in force are kept, and the signers of the others. Those kept before
-/// stay. Of the new ones the first of each signer comes first: a stolen key that signs many, or
-/// approves others that do, cannot keep out the first one of another device.
-fn kept(revocations: &[Revoking<'_>], sure: &BTreeSet<usize>) -> (Vec<usize>, BTreeSet<Hash>) {
+/// stay, or what `replaced` them takes their place. Of the new ones the first of each signer comes
+/// first: a stolen key that signs many, or approves others that do, cannot keep out the first one
+/// of another device.
+fn kept(
+    revocations: &[Revoking<'_>],
+    sure: &BTreeSet<usize>,
+    replaced: &BTreeMap<usize, usize>,
+) -> (Vec<usize>, BTreeSet<Hash>) {
+    let pinned = |i: &usize| revocations[*i].source == Source::Pinned;
+    let heirs: BTreeSet<usize> = (replaced.iter())
+        .filter(|(earlier, _)| pinned(earlier))
+        .map(|(_, later)| *later)
+        .collect();
     let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
-    let (mut kept, new): (Vec<usize>, Vec<usize>) =
-        (sure.iter()).partition(|i| revocations[**i].source == Source::Pinned);
+    let (mut kept, new): (Vec<usize>, Vec<usize>) = (sure.iter())
+        .filter(|i| !replaced.contains_key(i))
+        .partition(|i| pinned(i) || heirs.contains(i));
     for i in &kept {
         *count.entry(revocations[*i].signer).or_default() += 1;
     }
@@ -1649,6 +1713,15 @@ mod tests {
 
     /// [`eval_with`] without checking signatures, which takes most of the time.
     fn quick(st: &[ApprovalStatement], served: &[Revocation], pin: Option<usize>) -> ApprovalSet {
+        quick_pinning(st, served, pin.map_or(&[], |i| &served[i..=i]))
+    }
+
+    /// The same with any revocations pinned, served or not.
+    fn quick_pinning(
+        st: &[ApprovalStatement],
+        served: &[Revocation],
+        pinned: &[Revocation],
+    ) -> ApprovalSet {
         let hash = |b: &B64| -> Fp { b.as_slice().try_into().unwrap() };
         let approvals = st
             .iter()
@@ -1662,17 +1735,10 @@ mod tests {
                 told: false,
             })
             .collect();
-        let revocations = served
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let source = if pin == Some(i) {
-                    Source::Pinned
-                } else {
-                    Source::Served
-                };
-                Revoking::new(r, hash(&r.signer), r.hash().unwrap(), source)
-            })
+        let others = served.iter().filter(|r| !pinned.contains(r));
+        let revocations = (pinned.iter().map(|r| (r, Source::Pinned)))
+            .chain(others.map(|r| (r, Source::Served)))
+            .map(|(r, source)| Revoking::new(r, hash(&r.signer), r.hash().unwrap(), source))
             .collect();
         let root = (&st[0], hash(&st[0].signer), st[0].issued_at);
         ApprovalSet::combine(root, approvals, revocations, Limits::default())
@@ -1800,7 +1866,10 @@ mod tests {
                         "round {round}"
                     );
                 }
-                assert!(set.in_force().contains(pin));
+                let by = |r: &Revocation| {
+                    r.signer == pin.signer && pin.revoked.iter().all(|k| r.revoked.contains(k))
+                };
+                assert!(set.in_force().iter().any(by), "round {round}");
             }
         }
         // The dice made interesting families.
@@ -2013,6 +2082,130 @@ mod tests {
         assert!(!with(&[], &[stranger]).has_disputes());
     }
 
+    // ----- revocations that say what an earlier one said -----
+
+    fn revoke_at(
+        by: &SigningKey,
+        root: &SigningKey,
+        revoked: &[Fp],
+        keep: &[Fp],
+        at: u64,
+    ) -> Revocation {
+        Revocation::sign(by, FID, &fp(root), revoked, keep, "signed_out", at).unwrap()
+    }
+
+    #[test]
+    fn one_device_can_revoke_for_years_if_it_names_the_earlier_keys_again() {
+        let (a, _, _, mut st) = family();
+        let devices: Vec<SigningKey> = (10..45).map(key).collect();
+        let mut served = Vec::new();
+        let mut before = eval(&st).unwrap();
+        for (n, k) in devices.iter().enumerate() {
+            st.push(approve(&a, &format!("x{n}"), k, 30));
+            // Up to 32 fit; from there on it starts again.
+            let from = n / MAX_REVOKED * MAX_REVOKED;
+            let named: Vec<Fp> = devices[from..=n].iter().map(fp).collect();
+            served.push(revoke_at(&a, &a, &named, &[], 40 + n as u64));
+            before = eval_after(&before, &st, &served);
+            let first = eval_with(&st, &served, &[]);
+            for set in [&before, &first] {
+                assert!(!set.has_disputes(), "{n}");
+                assert_eq!(set.in_force().len(), 1 + n / MAX_REVOKED, "{n}");
+                assert_eq!(set.sessions().len(), 3, "{n}");
+            }
+        }
+        // It holds without being served, also what only the first ones said.
+        let set = eval_after(&before, &st, &[]);
+        assert_eq!(set.sessions().len(), 3);
+    }
+
+    #[test]
+    fn a_family_at_the_limit_recovers_with_the_next_revocation() {
+        let (a, _, _, mut st) = family();
+        let devices: Vec<SigningKey> = (10..=10 + MAX_PER_SIGNER as u8).map(key).collect();
+        for (n, k) in devices.iter().enumerate() {
+            st.push(approve(&a, &format!("x{n}"), k, 30));
+        }
+        let mut served: Vec<_> = (devices[..MAX_PER_SIGNER].iter())
+            .map(|k| revoke(&a, &a, &[k], &[]))
+            .collect();
+        let full = eval_with(&st, &served, &[]);
+        assert_eq!(full.in_force().len(), MAX_PER_SIGNER);
+        // As it was: one more by itself is one too many.
+        let last = &devices[MAX_PER_SIGNER];
+        served.push(revoke(&a, &a, &[last], &[]));
+        assert!(eval_after(&full, &st, &served).has_disputes());
+        let named: Vec<Fp> = devices.iter().map(fp).collect();
+        served[MAX_PER_SIGNER] = revoke_at(&a, &a, &named, &[], 60);
+        for set in [eval_after(&full, &st, &served), eval_with(&st, &served, &[])] {
+            assert_eq!(set.in_force(), &served[MAX_PER_SIGNER..]);
+            assert!(!set.has_disputes() && set.sessions().len() == 3);
+        }
+    }
+
+    #[test]
+    fn only_what_says_at_least_as_much_takes_the_place_of_another() {
+        let (a, b, c, mut st) = family();
+        st.push(approve(&c, "s4", &key(4), 30));
+        st.push(approve(&b, "s5", &key(5), 30));
+        let (by_c, by_b) = (st[3].hash().unwrap(), st[4].hash().unwrap());
+        let both = [fp(&b), fp(&c)];
+        let earlier = revoke_at(&a, &a, &[fp(&c)], &[], 40);
+        let kept_after = |later: &Revocation| {
+            let served = [earlier.clone(), later.clone()];
+            let known = eval_with(&st, &served[..1], &[]);
+            let set = eval_after(&known, &st, &served);
+            assert!(!set.is_approver(&fp(&c)) && !set.has_session("s4"));
+            assert!(set.in_force().contains(later));
+            set.in_force().contains(&earlier)
+        };
+        assert!(!kept_after(&revoke_at(&a, &a, &both, &[], 50)));
+        // What the other keys signed may be kept: the earlier one says nothing about it.
+        assert!(!kept_after(&revoke_at(&a, &a, &both, &[by_b], 50)));
+        // It keeps something the earlier one does not, or that nobody can say who signed it.
+        assert!(kept_after(&revoke_at(&a, &a, &both, &[by_c], 50)));
+        assert!(kept_after(&revoke_at(&a, &a, &both, &[[9; 32]], 50)));
+        // It leaves out a key.
+        assert!(kept_after(&revoke_at(&a, &a, &[fp(&b)], &[], 50)));
+        // Another device says it: that one's word can be taken away later.
+        let other = revoke_at(&b, &a, &[fp(&c), fp(&key(4))], &[], 50);
+        assert!(kept_after(&other));
+        // The same said twice: one is kept, and it is the one that is known.
+        assert!(kept_after(&earlier));
+        let again = revoke_at(&a, &a, &[fp(&c)], &[], 50);
+        for (first, second) in [(&earlier, &again), (&again, &earlier)] {
+            let known = eval_with(&st, std::slice::from_ref(first), &[]);
+            let set = eval_after(&known, &st, &[first.clone(), second.clone()]);
+            assert_eq!(set.in_force(), std::slice::from_ref(first));
+        }
+    }
+
+    /// One that takes the place of a pinned one takes its room as well: nobody can get in between
+    /// and leave neither.
+    #[test]
+    fn a_pinned_revocation_is_never_lost_to_the_limit() {
+        let (a, b, c, mut st) = family();
+        // Everything there is room for, by several.
+        let mut served = worthless(&a, &a, 24);
+        served.push(revoke(&a, &a, &[&c], &[]));
+        served.extend(worthless(&b, &a, 25));
+        for n in 10..13 {
+            st.push(approve(&b, &format!("x{n}"), &key(n), 30));
+        }
+        served.extend(worthless(&key(10), &a, 3));
+        let known = eval_with(&st, &served, &[]);
+        assert!(!known.has_disputes());
+        assert_eq!(known.in_force().len(), MAX_REVOCATIONS + 3);
+        let later = revoke_at(&a, &a, &[fp(&c), fp(&key(12))], &[], 60);
+        // Others of the same request want the room, and come first.
+        let mut after = worthless(&key(11), &a, 3);
+        after.extend(served);
+        after.push(later.clone());
+        let set = eval_after(&known, &st, &after);
+        assert!(set.has_disputes() && set.in_force().contains(&later));
+        assert!(!overfull(&set).contains(&B64(fp(&a).to_vec())));
+    }
+
     // ----- random families -----
 
     /// The end of the two-sided computation of §4.2.7, by [`rule`] alone: what surely counts and
@@ -2023,11 +2216,17 @@ mod tests {
         root: Fp,
         edges: &[(Fp, Fp, Fp)],
         revocations: &[(Revocation, Fp)],
+        pinned: &BTreeSet<usize>,
     ) -> (Counting, Counting) {
-        let mut surely = BTreeSet::new();
+        let mut surely = pinned.clone();
+        let rule = |applied: &BTreeSet<usize>| {
+            let (named, mut in_force) = rule(root, edges, revocations, applied);
+            in_force.extend(pinned);
+            (named, in_force)
+        };
         loop {
-            let possible = rule(root, edges, revocations, &surely);
-            let sure = rule(root, edges, revocations, &possible.1);
+            let possible = rule(&surely);
+            let sure = rule(&possible.1);
             if sure.1 == surely {
                 return (sure, possible);
             }
@@ -2041,6 +2240,94 @@ mod tests {
             Sha256::digest(s.subject_key.as_slice()).into(),
             s.hash().unwrap(),
         )
+    }
+
+    /// Whether `later` says all that `earlier` says, word for word as in §4.2.7.
+    fn says_all(later: &Revocation, earlier: &Revocation, signers: &BTreeMap<Fp, B64>) -> bool {
+        let has = |list: &[B64], x: &B64| list.contains(x);
+        later.signer == earlier.signer
+            && (earlier.revoked.iter()).all(|k| has(&later.revoked, k))
+            && (later.keep.iter().filter(|h| !has(&earlier.keep, h))).all(|h| {
+                (signers.get(h.as_slice())).is_some_and(|by| !has(&earlier.revoked, by))
+            })
+    }
+
+    /// Who pins only what is left ([`superseded`]) comes to the same as who pins everything that
+    /// was ever in force, whatever is served in each round: one of several signers, with lists to
+    /// keep that differ, a server that leaves things out, and a thief among them.
+    #[test]
+    fn leaving_out_what_is_said_again_changes_nothing() {
+        let keys: Vec<SigningKey> = (1..=6).map(key).collect();
+        let start = fp(&keys[0]);
+        let mut dice = Dice(20_261_225);
+        let (mut left_out, mut lasting) = (0, 0);
+        for round in 0..600 {
+            let mut st = vec![root(&keys[0], "s0", 10)];
+            let mut revocations: Vec<Revocation> = Vec::new();
+            // Everything that was ever in force, and what the new rule leaves of it.
+            let (mut all, mut few) = (BTreeSet::new(), Vec::new());
+            for step in 0..6 {
+                for _ in 0..=dice.roll(4) {
+                    let most = dice.roll(6) + 1;
+                    let (by, of) = (dice.roll(most), dice.roll(6));
+                    st.push(quick_approve(&keys[by], &format!("s{of}"), &keys[of]));
+                }
+                for _ in 0..dice.roll(3) {
+                    let by = &keys[dice.roll(3)];
+                    let mut keep: Vec<Fp> = st.iter().map(|s| s.hash().unwrap()).collect();
+                    keep.extend(revocations.iter().map(|r| r.hash().unwrap()));
+                    let most = dice.roll(3);
+                    keep.retain(|_| dice.roll(3) < most);
+                    let mut named = vec![fp(&keys[dice.roll(6)])];
+                    // Mostly it names again what the same key revoked before.
+                    if dice.roll(4) > 0 {
+                        for r in revocations.iter().filter(|r| r.signer.as_slice() == fp(by)) {
+                            named.extend(r.revoked.iter().map(|k| Fp::try_from(&k.0[..]).unwrap()));
+                        }
+                    }
+                    named.sort_unstable();
+                    named.dedup();
+                    let mut r = quick_revoke(by, start, &named, &keep);
+                    r.issued_at = dice.roll(100) as u64;
+                    if !revocations.contains(&r) {
+                        revocations.push(r);
+                    }
+                }
+                // The server leaves out what it likes.
+                let mut served = vec![st[0].clone()];
+                served.extend(st[1..].iter().filter(|_| dice.roll(5) > 0).cloned());
+                let shown: BTreeSet<usize> = (0..revocations.len())
+                    .filter(|_| dice.roll(5) > 0)
+                    .collect();
+                let there: Vec<usize> = shown.union(&all).copied().collect();
+                let hashed: Vec<_> = (there.iter())
+                    .map(|i| (revocations[*i].clone(), revocations[*i].hash().unwrap()))
+                    .collect();
+                let pinned = (0..there.len()).filter(|i| all.contains(&there[*i]));
+                let edges: Vec<_> = served[1..].iter().map(edge).collect();
+                let (sure, possible) = both_sides(start, &edges, &hashed, &pinned.collect());
+                let revoked = |by: &Counting, k: &Fp| by.1.iter().any(|i| hashed[*i].0.revokes(k));
+                let approved: BTreeSet<Fp> = (sure.0.iter())
+                    .filter(|k| !revoked(&possible, k))
+                    .copied()
+                    .collect();
+                let disputed: BTreeSet<Fp> = (possible.0.iter())
+                    .filter(|k| !revoked(&sure, k) && !approved.contains(*k))
+                    .copied()
+                    .collect();
+                let shown: Vec<_> = shown.iter().map(|i| revocations[*i].clone()).collect();
+                let set = quick_pinning(&served, &shown, &few);
+                assert_eq!(set.approvers, approved, "round {round}, {step}");
+                assert_eq!(set.disputed, disputed, "round {round}, {step}");
+                all = sure.1.iter().map(|i| there[*i]).collect();
+                lasting += usize::from(!few.is_empty() && !approved.is_empty());
+                few = set.in_force().to_vec();
+                // What is left is among it, and says the rest.
+                assert!(few.iter().all(|r| all.iter().any(|i| revocations[*i] == *r)));
+                left_out += usize::from(few.len() < all.len());
+            }
+        }
+        assert!(left_out > 500 && lasting > 1000, "{left_out} {lasting}");
     }
 
     /// Approved and disputed are exactly what the rule says, not only within its bounds.
@@ -2078,7 +2365,7 @@ mod tests {
             let hashed: Vec<_> = (revocations.iter())
                 .map(|r| (r.clone(), r.hash().unwrap()))
                 .collect();
-            let (sure, possible) = both_sides(start, &edges, &hashed);
+            let (sure, possible) = both_sides(start, &edges, &hashed, &BTreeSet::new());
             let revoked = |by: &Counting, k: &Fp| by.1.iter().any(|i| revocations[*i].revokes(k));
             let approved: BTreeSet<Fp> = (sure.0.iter())
                 .filter(|k| !revoked(&possible, k))
@@ -2092,8 +2379,23 @@ mod tests {
             assert_eq!(set.approvers, approved, "round {round}");
             assert_eq!(set.disputed, disputed, "round {round}");
             let in_force: Vec<_> = sure.1.iter().map(|i| &revocations[*i]).collect();
-            assert_eq!(set.in_force.len(), in_force.len(), "round {round}");
-            assert!(in_force.iter().all(|r| set.in_force.contains(r)));
+            assert!(set.in_force.iter().all(|r| in_force.contains(&r)));
+            let signers: BTreeMap<Fp, B64> = (st[1..].iter())
+                .map(|s| (s.hash().unwrap(), s.signer.clone()))
+                .chain((revocations.iter()).map(|r| (r.hash().unwrap(), r.signer.clone())))
+                .collect();
+            for (n, r) in in_force.iter().enumerate() {
+                let others = || in_force.iter().enumerate().filter(|(i, _)| *i != n);
+                if set.in_force.contains(r) {
+                    let more = |o: &&Revocation| {
+                        says_all(o, r, &signers) && !says_all(r, o, &signers)
+                    };
+                    assert!(!others().any(|(_, o)| more(o)), "round {round}");
+                } else {
+                    let by = |o: &Revocation| set.in_force.contains(o) && says_all(o, r, &signers);
+                    assert!(others().any(|(_, o)| by(o)), "round {round}");
+                }
+            }
             partly += usize::from(!disputed.is_empty() && approved.len() > 1);
             rounds += usize::from(sure.1.len() > 1);
         }
@@ -2141,9 +2443,14 @@ mod tests {
                 let mut keep: Vec<Fp> = served[1..].iter().map(|s| s.hash().unwrap()).collect();
                 keep.extend(revocations.iter().map(|r| r.hash().unwrap()));
                 keep.retain(|_| dice.roll(2) > 0);
-                let of = fp(everybody[dice.roll(everybody.len())]);
+                let mut of = vec![fp(everybody[dice.roll(everybody.len())])];
+                // Also one that says what the pinned one or an earlier one of theirs says.
+                if dice.roll(2) == 0 {
+                    let earlier = &revocations[dice.roll(revocations.len())];
+                    of.extend(earlier.revoked.iter().map(|k| Fp::try_from(&k.0[..]).unwrap()));
+                }
                 let who = thieves[dice.roll(thieves.len())];
-                let r = quick_revoke(who, start, &[of], &keep);
+                let r = quick_revoke(who, start, &of, &keep);
                 if !revocations.contains(&r) {
                     revocations.push(r);
                 }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{E2eeEngine, GroupRecord, Judgement, Pin, weigh};
 use crate::app_message::AppBody;
 use crate::approval::{
-    ApprovalKind, ApprovalSet, ApprovalStatement, Claim, MAX_REVOKED, Revocation, Statements,
+    ApprovalKind, ApprovalSet, ApprovalStatement, Claim, MAX_KEEP, MAX_REVOKED, Revocation, Statements,
 };
 use crate::credential::HarmonyCredential;
 use crate::storage::Storage;
@@ -112,7 +112,8 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Signs what takes away the keys of `what`, given the actor's statements as served: one
-    /// statement, or more if there are more keys than fit. Everything the revoked keys signed so
+    /// statement, or more if there are more keys than fit. It names the keys this device revoked
+    /// before again, as far as they fit. Everything the revoked keys signed so
     /// far is kept, including earlier revocations; whom nobody wants is revoked by name. Empty if
     /// none of the sessions has an approved key.
     ///
@@ -181,7 +182,11 @@ impl<S: Storage> E2eeEngine<S> {
         } else {
             "signed_out"
         };
-        (keys.chunks(MAX_REVOKED))
+        let mut lists: Vec<_> = keys.chunks(MAX_REVOKED).map(<[_]>::to_vec).collect();
+        if let Some(last) = lists.last_mut() {
+            Self::name_again(&set, &own, last);
+        }
+        (lists.iter())
             .map(|keys| {
                 Revocation::sign(
                     &self.identity,
@@ -194,6 +199,29 @@ impl<S: Storage> E2eeEngine<S> {
                 )
             })
             .collect()
+    }
+
+    /// Adds the keys of this device's earlier revocations to those of a new one, which makes the
+    /// earlier ones superfluous, so that one device can revoke for years without reaching
+    /// [`MAX_PER_SIGNER`](crate::approval::MAX_PER_SIGNER). Those with the fewest keys first; the
+    /// others stay as they are.
+    fn name_again(set: &ApprovalSet, own: &[u8; 32], keys: &mut Vec<[u8; 32]>) {
+        let mut earlier: Vec<BTreeSet<[u8; 32]>> = (set.in_force().iter())
+            .filter(|r| r.signer.as_slice() == own)
+            .map(|r| {
+                (r.revoked.iter())
+                    .filter_map(|k| k.as_slice().try_into().ok())
+                    .collect()
+            })
+            .collect();
+        earlier.sort_by_key(BTreeSet::len);
+        for named in earlier {
+            let mut all = keys.clone();
+            all.extend(named.into_iter().filter(|k| !keys.contains(k)));
+            if all.len() <= MAX_REVOKED && set.statements_by(&all).len() <= MAX_KEEP {
+                *keys = all;
+            }
+        }
     }
 
     /// The keys a lost device can approve with: its own, also if it was signed out before, and
@@ -275,7 +303,10 @@ impl<S: Storage> E2eeEngine<S> {
     /// [`E2eeError::NotApproved`] if the statements have no valid root.
     pub fn revoked_here(&self, statements: &Statements) -> Result<Option<RevokedHere>, E2eeError> {
         let set = self.own_set(statements)?;
-        let Some(r) = set.revoked_by(&self.identity_key().fingerprint()) else {
+        // The first one that says so: the same device names the key again when it signs out others.
+        let own = self.identity_key().fingerprint();
+        let first = (statements.revocations.iter()).find(|r| r.revokes(&own) && set.applies(r));
+        let Some(r) = first.or_else(|| set.revoked_by(&own)) else {
             return Ok(None);
         };
         let by = (statements.approvals.iter())

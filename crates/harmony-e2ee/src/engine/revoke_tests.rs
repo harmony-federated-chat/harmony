@@ -37,6 +37,10 @@ fn sign_out(of: &[&DeviceRef]) -> Revoke {
     }
 }
 
+fn fingerprint(w: &mut World, d: &DeviceRef) -> [u8; 32] {
+    w.engine(d).identity_key().fingerprint()
+}
+
 /// Which of them are approved for somebody who sees the list for the first time.
 fn approved(w: &World, of: &[&DeviceRef]) -> Vec<bool> {
     let set = ApprovalSet::evaluate(ALICE, &known(w), &View::at(w.clock.ms())).unwrap();
@@ -280,6 +284,38 @@ fn more_devices_than_fit_take_several_statements() {
     assert_eq!(r.len(), 2);
     assert!(approved(&w, &others).iter().all(|a| !a));
     assert_eq!(approved(&w, &[&a1]), [true]);
+}
+
+/// M1: a device signs out another again and again, and every statement still fits.
+#[test]
+fn a_device_names_the_keys_it_revoked_before_again() {
+    let mut w = World::new();
+    let [a1, a2, a3, _] = row(&mut w);
+    let set = |w: &World| ApprovalSet::evaluate(ALICE, &known(w), &View::at(w.clock.ms())).unwrap();
+    // What another one revoked is no business of a1.
+    let x = w.add_device(ALICE, "ax");
+    revoke(&mut w, &a2, &sign_out(&[&x]));
+    // a3 is signed out, and whom it approved stays, however often a1 says it.
+    revoke(&mut w, &a1, &sign_out(&[&a3]));
+    for n in 0..MAX_REVOKED {
+        let d = w.add_device(ALICE, &format!("d{n}"));
+        w.clock.advance(1000);
+        let r = revoke(&mut w, &a1, &sign_out(&[&d]));
+        assert_eq!(r.len(), 1);
+        let more = n + 2 > MAX_REVOKED;
+        assert_eq!(r[0].revoked.len(), if more { 1 } else { n + 2 });
+        assert_eq!(set(&w).in_force().len(), 2 + usize::from(more), "{n}");
+        assert_eq!(set(&w).sessions(), BTreeSet::from(["a1", "a2", "a4"].map(str::to_owned)));
+    }
+    // Who was signed out long ago still sees when and why.
+    let statements = known(&w);
+    let first = (statements.revocations.iter()).find(|r| r.revokes(&fingerprint(&mut w, &a3)));
+    let here = w.engine(&a3).revoked_here(&statements).unwrap().unwrap();
+    assert_eq!(here.at, first.unwrap().issued_at);
+    // A device that signs itself out does the same.
+    revoke(&mut w, &a1, &sign_out(&[&a1]));
+    assert_eq!(set(&w).in_force().len(), 3);
+    assert_eq!(set(&w).sessions(), BTreeSet::from(["a2", "a4"].map(str::to_owned)));
 }
 
 #[test]
