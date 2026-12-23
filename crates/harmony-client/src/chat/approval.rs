@@ -140,6 +140,15 @@ pub(crate) async fn register_vault<S: ClientStorage>(
     if !matches!(engine.vault_key_unregistered(current), Ok(true)) {
         return;
     }
+    match super::backup::holds_vault_in_use(api, engine).await {
+        Ok(true) => {}
+        // Nothing may count that opens a frozen or deleted vault.
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!(%err, "cannot tell whether the vault approver may be registered");
+            return;
+        }
+    }
     let result = match engine.approve_vault_key() {
         Ok(st) => publish(api, &[st], false).await.map(drop),
         Err(err) => Err(e2ee(err)),
@@ -508,7 +517,10 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if the code does
     /// not open it (nothing is kept then), or if the actor never registered the vault for
-    /// approvals.
+    /// approvals. [`ChatError::BackupReplaced`] if the code opens only a backup whose key was
+    /// replaced after a loss (nothing is kept either): then only a fresh start is left
+    /// ([`Self::start_fresh`]), after which it still opens the old history
+    /// ([`Self::vault_restore_with_recovery_code`]).
     pub async fn approve_with_recovery_code(&self, code: &str) -> ChatResult<()> {
         self.approve_with_vault(VaultSecret::Recovery(code), "recovery")
             .await
@@ -539,7 +551,7 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     async fn approve_with_vault(&self, secret: VaultSecret<'_>, via: &str) -> ChatResult<()> {
-        self.vault_unlock(secret).await?;
+        self.vault_unlock(&secret, true).await?;
         let st = self
             .engine()
             .lock()
@@ -551,6 +563,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Err(err) = self.vault_download().await {
             tracing::warn!(%err, "restoring the key backup failed");
         }
+        self.inner.settle_backup_soon();
         Ok(())
     }
 

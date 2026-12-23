@@ -566,6 +566,34 @@ pub struct VaultStatus {
     pub has_passkey: bool,
     /// Number of backup records on the provider.
     pub record_count: u64,
+    /// The backup key was replaced after a loss, and nothing the user has opens the new backup:
+    /// they need a new recovery code or passkey. Until then new keys are on the devices only.
+    pub needs_new_way: bool,
+    /// This device has not received the new backup key from the user's other devices. One of
+    /// them has to make the new way, or the key is replaced once more
+    /// (`ChatClient::replace_backup_key`).
+    pub waits_for_key: bool,
+    /// The backups whose key was replaced: readable still, with what opened them before.
+    pub old: Vec<OldBackup>,
+}
+
+/// A key backup whose key was replaced after a device was lost.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OldBackup {
+    /// Its ID.
+    pub vault_id: String,
+    /// When its key was replaced (ms).
+    pub frozen_at: u64,
+    /// Number of its records.
+    pub record_count: u64,
+    /// A recovery code opens it.
+    pub has_recovery_code: bool,
+    /// A passkey opens it.
+    pub has_passkey: bool,
+    /// Everything in it is in the new backup. It is removed 30 days after that.
+    pub finished: bool,
+    /// How much of it this device has read; `None` without its key.
+    pub read: Option<harmony_e2ee::OldVaultRead>,
 }
 
 /// Who may create communities on a host, as `GET /server` advertises it (chat spec §3.1).

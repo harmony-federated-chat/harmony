@@ -97,7 +97,10 @@ fn key_of(st: &ApprovalStatement) -> Option<[u8; 32]> {
 
 impl<S: Storage> E2eeEngine<S> {
     /// What this actor's statements come to.
-    pub(super) fn own_set(&self, statements: &Statements) -> Result<std::sync::Arc<ApprovalSet>, E2eeError> {
+    pub(super) fn own_set(
+        &self,
+        statements: &Statements,
+    ) -> Result<std::sync::Arc<ApprovalSet>, E2eeError> {
         let fid = &self.device.fid;
         let pin = self.pin_of(fid)?;
         match weigh(fid, statements, pin.as_ref(), self.now_ms(), &[]) {

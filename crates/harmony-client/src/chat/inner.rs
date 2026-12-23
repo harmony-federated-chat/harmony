@@ -1232,17 +1232,37 @@ impl<S: ClientStorage> Inner<S> {
     /// Uploads the keys the vault lacks, as records, and marks them as uploaded only after the
     /// server answered with success. Returns the number of records; without a vault key
     /// nothing is uploaded.
-    pub(crate) async fn upload_vault_records(&self) -> ChatResult<usize> {
+    pub(crate) async fn upload_vault_records(self: &Arc<Self>) -> ChatResult<usize> {
         let _one = self.vault_gate.lock().await;
-        let batch = {
+        let made = {
             let engine = self.engine.lock().await;
-            if engine
-                .vault_id()
-                .map_err(|e| ChatError::protocol(e.to_string()))?
-                .is_none()
-            {
+            match engine.vault_id()? {
+                None => return Ok(0),
+                Some(_) => engine.vault_made()?,
+            }
+        };
+        if !made {
+            // The key may have no vault yet: it waits for a new way to open it.
+            let vaults = self.vaults().await?;
+            self.align(vaults.as_ref()).await?;
+            let engine = self.engine.lock().await;
+            if engine.vault_id()?.is_none() || !engine.vault_made()? {
                 return Ok(0);
             }
+        }
+        let sent = self.upload_records().await;
+        if let Err(err) = &sent
+            && err.code() == Some(&ChatErrorCode::VaultReplaced)
+        {
+            self.settle_backup_soon();
+        }
+        sent
+    }
+
+    /// Uploads what the vault in use lacks; the caller holds `vault_gate`.
+    pub(crate) async fn upload_records(&self) -> ChatResult<usize> {
+        let batch = {
+            let engine = self.engine.lock().await;
             engine
                 .vault_records_to_upload()
                 .map_err(|e| ChatError::protocol(e.to_string()))?
@@ -1250,12 +1270,14 @@ impl<S: ClientStorage> Inner<S> {
         for chunk in batch.records.chunks(50) {
             let body = json!({ "vault_id": batch.vault_id, "records": chunk });
             if let Err(err) = self.api.post("/vault/records", &body).await {
-                // The backup was deleted or replaced: this device's key opens nothing.
+                // The backup was deleted or replaced: nothing is sealed with this key any more.
                 if matches!(
                     err.code(),
                     Some(ChatErrorCode::NotFound | ChatErrorCode::VaultReplaced)
                 ) {
-                    self.forget_vault(Some(&batch.vault_id)).await?;
+                    let mut engine = self.engine.lock().await;
+                    engine.vault_retire(&batch.vault_id)?;
+                    Self::save(&engine);
                 }
                 return Err(err);
             }
@@ -1266,21 +1288,6 @@ impl<S: ClientStorage> Inner<S> {
             .map_err(|e| ChatError::protocol(e.to_string()))?;
         Self::save(&engine);
         Ok(batch.records.len())
-    }
-
-    /// Forgets the key of the vault `id`, unless the device has another one by now.
-    pub(crate) async fn forget_vault(&self, id: Option<&str>) -> ChatResult<()> {
-        let mut engine = self.engine.lock().await;
-        let held = engine
-            .vault_id()
-            .map_err(|e| ChatError::protocol(e.to_string()))?;
-        if held.as_deref() == id {
-            engine
-                .vault_forget()
-                .map_err(|e| ChatError::protocol(e.to_string()))?;
-            Self::save(&engine);
-        }
-        Ok(())
     }
 
     /// Starts uploading new keys to the vault (spec §4.9.1: at most every five minutes), when
@@ -1390,7 +1397,18 @@ impl<S: ClientStorage> Inner<S> {
             .filter(|g| g["member"].as_bool() == Some(true))
             .filter_map(|g| b64_of(&g["group"]["group_id"]).ok())
             .collect();
-        self.vault_upload_soon().await;
+        if self.home {
+            // First whether the backup key is still the right one: nothing more is sealed with one
+            // that was replaced while this device was away.
+            let this = Arc::clone(self);
+            super::life::spawn(&self.life, async move {
+                if let Err(err) = this.settle_backup().await {
+                    tracing::debug!(%err, "the key backup is not settled yet");
+                    this.settle_backup_soon();
+                }
+                this.vault_upload_soon().await;
+            });
+        }
         // Edits that waited when the retries ran out are tried again.
         if !self.queued_edits().is_empty() || !self.parked().is_empty() {
             self.retry_pending_soon();
@@ -2736,12 +2754,18 @@ impl<S: ClientStorage> Inner<S> {
                 self.keys_updated().await;
             }
             // The device it takes away holds its groups until the provider has answered.
-            AppMessageOutcome::Revocation { doubted: true, .. } => {
-                self.settle_soon(msg.group_id.clone(), None);
+            AppMessageOutcome::Revocation { doubted, fid, .. } => {
+                if doubted {
+                    self.settle_soon(msg.group_id.clone(), None);
+                }
+                // One of this actor's: the backup key may have been replaced with it.
+                if fid == self.me.fid {
+                    self.settle_backup_soon();
+                }
             }
+            AppMessageOutcome::VaultKey { new: true } => self.settle_backup_soon(),
             AppMessageOutcome::RequestKey { .. }
             | AppMessageOutcome::VaultKey { .. }
-            | AppMessageOutcome::Revocation { .. }
             | AppMessageOutcome::Ignored => {}
         }
         // The host keeps the message until what it carried is stored. An ignored one waits

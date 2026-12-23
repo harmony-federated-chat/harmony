@@ -74,6 +74,12 @@ pub enum LostBackup {
     None,
     /// The lost device knows the current backup key; it still counts.
     Known,
+    /// It has a new key, which the lost device does not know. Nothing is left to do.
+    Replaced,
+    /// It has a new key, but the user had a recovery code or a passkey for the old one: they need
+    /// a new one ([`ChatClient::vault_create_recovery_code`], [`ChatClient::vault_add_passkey`]).
+    /// That can wait; [`super::VaultStatus::needs_new_way`] says so until it is done.
+    NeedsNewWay,
     /// Whether this device holds the current backup key could not be told, so no backup key was
     /// touched.
     Unchecked,
@@ -121,6 +127,20 @@ struct Target {
     others: bool,
     /// Lost: the devices approved through them that stay.
     lost: Option<BTreeSet<String>>,
+    /// Only the backup key is replaced, whoever knows it.
+    backup: bool,
+}
+
+/// What a request does about the backup key.
+struct BackupPlan {
+    /// Revoke every backup key that counts.
+    revoke: bool,
+    /// Register a new one with it.
+    replace: bool,
+    /// The vault that is frozen.
+    freeze: Option<String>,
+    /// What it comes to when the request is stored.
+    after: LostBackup,
 }
 
 struct Taken {
@@ -210,18 +230,96 @@ impl<S: ClientStorage> Inner<S> {
         )?)
     }
 
-    /// Whether this device holds the key of the backup the provider has.
+    /// Where the backup key stands if nothing is done about it.
     async fn backup_key(&self) -> LostBackup {
         let Ok(held) = self.engine.lock().await.vault_id() else {
             return LostBackup::Unchecked;
         };
-        match self.api.get("/vault").await {
-            Ok(info) if held.is_some() && info["vault_id"].as_str() == held.as_deref() => {
+        match self.vaults().await {
+            Ok(None) => LostBackup::None,
+            Ok(Some(v))
+                if v.in_use().is_none() || held == v.in_use().map(|v| v.vault_id.clone()) =>
+            {
                 LostBackup::Known
             }
-            Err(err) if err.code() == Some(&ChatErrorCode::NotFound) => LostBackup::None,
             _ => LostBackup::Unchecked,
         }
+    }
+
+    /// What to do about the backup key, which the devices `lost` may know. Also puts the keys held
+    /// here in their places by `current`, so that a new one can be prepared.
+    async fn plan_backup(
+        &self,
+        current: &mut Statements,
+        lost: &BTreeSet<String>,
+        whoever: bool,
+    ) -> ChatResult<BackupPlan> {
+        let nothing = |after| BackupPlan {
+            revoke: false,
+            replace: false,
+            freeze: None,
+            after,
+        };
+        // The lost device must go, also if the backup cannot be looked at.
+        let mut tries = 0;
+        let vaults = loop {
+            tries += 1;
+            match self.look_at_backup(current).await {
+                Ok(vaults) => break vaults,
+                Err(err) if tries < TRIES => {
+                    tracing::debug!(%err, "looking at the key backup again");
+                    crate::rt::sleep(Duration::from_millis(300)).await;
+                }
+                Err(err) if whoever => return Err(err),
+                Err(err) => {
+                    tracing::warn!(%err, "cannot look at the key backup");
+                    return Ok(nothing(LostBackup::Unchecked));
+                }
+            }
+        };
+        let Some(vaults) = vaults else {
+            // Keys of vaults that were deleted: nothing needs them, and the lost device has them.
+            return Ok(BackupPlan {
+                revoke: true,
+                ..nothing(LostBackup::None)
+            });
+        };
+        let after = |needs: bool| {
+            if needs {
+                LostBackup::NeedsNewWay
+            } else {
+                LostBackup::Replaced
+            }
+        };
+        if !whoever && !(self.engine.lock().await).may_know_backup(current, lost)? {
+            // Another device was quicker. Its key arrives here by itself.
+            return Ok(nothing(after(vaults.needs_new_way())));
+        }
+        let in_use = vaults.in_use().map(|v| v.vault_id.clone());
+        if in_use.is_some() {
+            let engine = self.engine.lock().await;
+            if engine.vault_id()? != in_use {
+                return if whoever {
+                    Err(ChatError::BackupKeyMissing)
+                } else {
+                    Ok(nothing(LostBackup::Unchecked))
+                };
+            }
+            // Only a key that counts can be revoked.
+            if engine.vault_key_unregistered(current)? {
+                super::approval::register_vault(&self.api, &engine, current).await;
+                *current = served(&self.api, &self.me.fid).await?.0;
+                if engine.vault_key_unregistered(current)? {
+                    return Ok(nothing(LostBackup::Known));
+                }
+            }
+        }
+        Ok(BackupPlan {
+            revoke: true,
+            replace: true,
+            freeze: in_use,
+            after: after(vaults.has_ways()),
+        })
     }
 
     /// The approved sessions that ended for good: the server gave up their certificates and
@@ -276,30 +374,57 @@ impl<S: ClientStorage> Inner<S> {
             sessions: target.sessions.clone(),
             backup: LostBackup::None,
         };
-        if target.lost.is_some() {
-            taken.backup = self.backup_key().await;
-        }
+        let about_backup = target.lost.is_some() || target.backup;
         let mut with_ended = !own_only;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let (statements, supported) = served(&self.api, &self.me.fid).await?;
+            let (mut statements, supported) = served(&self.api, &self.me.fid).await?;
             if !supported {
                 taken.key = KeyRemoval::Unsupported;
+                if about_backup {
+                    taken.backup = self.backup_key().await;
+                }
                 return Ok(taken);
             }
             let approved = match self.engine.lock().await.approved_sessions(&statements) {
                 Ok(approved) => approved,
                 Err(E2eeError::NotApproved(_)) => {
                     taken.key = KeyRemoval::NotApproved;
+                    if about_backup {
+                        taken.backup = self.backup_key().await;
+                    }
                     return Ok(taken);
                 }
                 Err(err) => return Err(err.into()),
             };
+            if let Some(stay) = &target.lost {
+                let through = (self.engine.lock().await)
+                    .approved_through(&statements, &target.sessions)?
+                    .into_iter()
+                    .filter(|d| !d.current && !stay.contains(&d.session_id));
+                taken.sessions = target.sessions.clone();
+                taken.sessions.extend(through.map(|d| d.session_id));
+            }
+            let mut plan = None;
+            if about_backup {
+                let made =
+                    (self.plan_backup(&mut statements, &taken.sessions, target.backup)).await?;
+                taken.backup = made.after;
+                plan = Some(made);
+            }
+            let revoke = plan.as_ref().is_some_and(|p| p.revoke);
+            let replace = plan.as_ref().is_some_and(|p| p.replace);
             let mut what = Revoke {
                 sessions: target.sessions.clone(),
-                lost: target.lost.clone(),
-                leave_backup: taken.backup != LostBackup::Known,
+                // Without a loss, everybody else stays.
+                lost: if target.backup {
+                    Some(approved.clone())
+                } else {
+                    target.lost.clone()
+                },
+                leave_backup: !revoke,
+                replace_backup: revoke,
                 ..Revoke::default()
             };
             if target.others {
@@ -309,46 +434,53 @@ impl<S: ClientStorage> Inner<S> {
             if with_ended {
                 what.ended = self.ended(&approved, &statements).await;
             }
-            let signed = {
-                let engine = self.engine.lock().await;
-                if let Some(stay) = &target.lost {
-                    let through = engine.approved_through(&statements, &target.sessions);
-                    // An unapproved device cannot revoke; that is said below.
-                    let gone = through
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|d| !d.current && !stay.contains(&d.session_id));
-                    taken.sessions = target.sessions.clone();
-                    taken.sessions.extend(gone.map(|d| d.session_id));
-                } else {
-                    taken.sessions.clone_from(&what.sessions);
-                }
-                engine.revoke(&statements, &what)
-            };
-            let signed = match signed {
-                Ok(signed) => signed,
-                Err(E2eeError::NotApproved(_)) => {
-                    taken.key = KeyRemoval::NotApproved;
-                    return Ok(taken);
-                }
-                Err(err) => return Err(err.into()),
-            };
-            if signed.is_empty() {
-                // Also if another device was quicker.
-                taken.key = KeyRemoval::NoKey;
-                return Ok(taken);
+            if !about_backup {
+                taken.sessions.clone_from(&what.sessions);
             }
             // Noted before it goes out: whatever fails from here on, the groups are told once the
-            // list has it. A device that signs itself out cannot tell them any more.
-            if !own_only {
-                let noted = {
-                    let engine = self.engine.lock().await;
-                    engine.note_signed(&signed)?;
-                    Self::save_for_good(&engine)
+            // list has it, and a new backup key comes into use. A device that signs itself out
+            // cannot tell them any more. All under one lock, or the new key could be dropped in
+            // between as one that was never sent.
+            let (signed, new_key, noted) = {
+                let engine = self.engine.lock().await;
+                let new_key = replace.then(|| engine.prepare_vault()).transpose()?;
+                let signed = engine.revoke(&statements, &what);
+                if replace && !matches!(&signed, Ok(s) if !s.is_empty()) && !engine.has_signed()? {
+                    engine.drop_prepared_vault()?;
+                }
+                let signed = match signed {
+                    Ok(signed) => signed,
+                    Err(E2eeError::NotApproved(_)) => {
+                        taken.key = KeyRemoval::NotApproved;
+                        return Ok(taken);
+                    }
+                    Err(err) => return Err(err.into()),
                 };
+                if signed.is_empty() {
+                    // Also if another device was quicker.
+                    taken.key = KeyRemoval::NoKey;
+                    return Ok(taken);
+                }
+                if !own_only {
+                    engine.note_signed(&signed)?;
+                }
+                let noted = (!own_only).then(|| Self::save_for_good(&engine));
+                (signed, new_key, noted)
+            };
+            if let Some(noted) = noted {
                 noted.await?;
             }
-            let body = json!({ "statements": signed });
+            let mut statements: Vec<Value> = Vec::new();
+            for r in &signed {
+                statements.push(serde_json::to_value(r).map_err(ChatError::crypto)?);
+            }
+            if let Some(st) = &new_key {
+                statements.push(serde_json::to_value(st).map_err(ChatError::crypto)?);
+            }
+            let mut body = json!({ "statements": statements });
+            if let Some(id) = plan.and_then(|p| p.freeze) {
+                body["freeze"] = json!(id);
+            }
             let stored = self
                 .api
                 .sensitive_with(Method::POST, "/me/approvals", Some(&body), prompt)
@@ -359,11 +491,19 @@ impl<S: ClientStorage> Inner<S> {
             {
                 let engine = self.engine.lock().await;
                 engine.forget_signed(&signed)?;
+                // An earlier request with the same key may have arrived.
+                if replace && !engine.has_signed()? {
+                    engine.drop_prepared_vault()?;
+                }
                 Self::save(&engine);
             }
             match stored {
                 Ok(_) => {
-                    taken.key = KeyRemoval::Revoked;
+                    let gone = |s: &String| approved.contains(s);
+                    // Of a lost device without a key, only the backup key was taken away.
+                    if !about_backup || taken.sessions.iter().any(gone) {
+                        taken.key = KeyRemoval::Revoked;
+                    }
                     taken.statements = signed;
                     return Ok(taken);
                 }
@@ -380,6 +520,7 @@ impl<S: ClientStorage> Inner<S> {
                             err.code(),
                             Some(
                                 ChatErrorCode::StaleApprovals
+                                    | ChatErrorCode::VaultReplaced
                                     | ChatErrorCode::ValidationFailed
                                     | ChatErrorCode::SignatureInvalid
                             )
@@ -395,25 +536,12 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Reads what the provider stored: this device keeps to it whatever is served later, and
     /// every group is told of the revocations that this device signed.
-    async fn settle_signed(self: &Arc<Self>) -> ChatResult<()> {
+    async fn settle_signed(&self) -> ChatResult<()> {
         if !self.engine.lock().await.has_signed()? {
             return Ok(());
         }
         let (statements, _) = served(&self.api, &self.me.fid).await?;
-        self.resolver
-            .forget_approvals(&self.me.fid.parse().map_err(ChatError::crypto)?);
-        {
-            let mut engine = self.engine.lock().await;
-            engine.own_approval(&statements)?;
-            engine.settle_signed(&statements)?;
-            Self::save(&engine);
-        }
-        if let Some(registry) = self.registry.upgrade() {
-            for host in registry.all() {
-                host.tell_revocations_soon();
-            }
-        }
-        Ok(())
+        self.settle_own(&statements).await
     }
 
     /// [`Self::settle_signed`] again, with a growing pause, before it waits for the next
@@ -462,6 +590,32 @@ impl<S: ClientStorage> Inner<S> {
         {
             tracing::warn!(%err, "cannot tell the groups of a revocation yet");
             self.settle_signed_soon();
+        }
+        // The rest of a new backup key: without a way to open the old one, all of it.
+        if taken.backup != LostBackup::None
+            && let Err(err) = self.settle_backup().await
+        {
+            tracing::warn!(%err, "the new key backup is not complete yet");
+            self.settle_backup_soon();
+        }
+    }
+
+    /// [`Self::take_away`] for a loss, and what follows from it.
+    async fn take_away_lost(
+        self: &Arc<Self>,
+        target: &Target,
+        prompt: &StepUpPrompt,
+    ) -> ChatResult<Taken> {
+        match self.take_away(target, prompt).await {
+            Ok(taken) => {
+                self.settle_taken(&taken).await;
+                Ok(taken)
+            }
+            Err(err) => {
+                // The server may have stored it all the same.
+                self.settle_signed_soon();
+                Err(err)
+            }
         }
     }
 
@@ -762,7 +916,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let target = Target {
             sessions,
             others: true,
-            lost: None,
+            ..Target::default()
         };
         let key = inner.after_sign_out(&target).await?;
         Ok(OthersSignedOut { count, key })
@@ -784,11 +938,13 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Takes away the keys of devices that are lost, stolen or not the user's, and of every
     /// device approved through them that is not in `keep` ([`Self::approved_through`]); this
     /// device always stays. Their sessions end with it. A sensitive action (core §6.6): the user
-    /// confirms once.
+    /// confirms once. The backup key, which a lost device knows, is replaced with it
+    /// ([`LostReport::backup`]); the backup so far stays readable.
     ///
     /// # Errors
     ///
-    /// If the user does not confirm, or the server cannot be reached; nothing has changed then.
+    /// If the user does not confirm, or the server cannot be reached; nothing has changed then,
+    /// unless only the answer was lost.
     pub async fn report_lost(
         &self,
         sessions: &[String],
@@ -802,9 +958,9 @@ impl<S: ClientStorage> ChatClient<S> {
             sessions: sessions.iter().cloned().collect(),
             others: false,
             lost: Some(keep.iter().cloned().collect()),
+            backup: false,
         };
-        let taken = self.inner.take_away(&target, prompt).await?;
-        self.inner.settle_taken(&taken).await;
+        let taken = self.inner.take_away_lost(&target, prompt).await?;
         self.inner.retire_elsewhere_soon(taken.sessions.clone());
         // Those without an approved key, and all of them at an old server.
         if let Err(err) = self.end_sessions(&taken.sessions).await {
@@ -819,6 +975,21 @@ impl<S: ClientStorage> ChatClient<S> {
             sessions: taken.sessions.into_iter().collect(),
             backup: taken.backup,
         })
+    }
+
+    /// Replaces the backup key, which this device holds or is waiting for in vain
+    /// ([`super::VaultStatus::waits_for_key`]). The backup so far stays readable. A sensitive
+    /// action (core §6.6).
+    ///
+    /// # Errors
+    ///
+    /// If the user does not confirm, or the server cannot be reached.
+    pub async fn replace_backup_key(&self, prompt: &StepUpPrompt) -> ChatResult<LostBackup> {
+        let target = Target {
+            backup: true,
+            ..Target::default()
+        };
+        Ok(self.inner.take_away_lost(&target, prompt).await?.backup)
     }
 
     /// Who signed out this device, if a statement says so ([`signed_out_by`] for an application

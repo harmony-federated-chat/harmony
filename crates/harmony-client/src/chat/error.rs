@@ -159,6 +159,15 @@ pub enum ChatError {
     /// kept.
     #[error("that recovery code or passkey is not right")]
     VaultKeyWrong,
+    /// That recovery code or passkey opens only a backup whose key was replaced after a device was
+    /// lost. It cannot approve a device any more, and nothing was kept: start fresh, then open the
+    /// old history with it.
+    #[error("that opens only the old key backup; start fresh, then restore the history with it")]
+    BackupReplaced,
+    /// The key backup has a new key that this device has not received from the user's other
+    /// devices yet, so it cannot add a way to open it.
+    #[error("the new backup key has not arrived from your other devices yet")]
+    BackupKeyMissing,
     /// A sensitive action (core §6.6) the user must confirm at the identity provider, and no
     /// proof was given (`StepUpPrompt::with_proof`): do a `StepUpRedirect` with `nonce` and
     /// call again with its proof.

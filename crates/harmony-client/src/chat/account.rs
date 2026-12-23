@@ -12,7 +12,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::client::ChatClient;
-use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::error::{ChatError, ChatResult};
 use super::inner::ClientStorage;
 use super::model::{Community, Paged, Profile, Report, VaultStatus};
 
@@ -224,48 +224,13 @@ impl<S: ClientStorage> ChatClient<S> {
 
     // ---- vault -------------------------------------------------------------------
 
-    pub(crate) async fn vault_info(&self) -> ChatResult<Option<VaultInfo>> {
-        match self
-            .api()
-            .typed::<VaultInfo>(Method::GET, "/vault", &[], None)
-            .await
-        {
-            Ok(info) => Ok(Some(info)),
-            Err(ChatError::Api {
-                code: ChatErrorCode::NotFound,
-                ..
-            }) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// The state of this actor's key backup.
     ///
     /// # Errors
     ///
     /// On any API error.
     pub async fn vault_status(&self) -> ChatResult<VaultStatus> {
-        let held = self.engine().lock().await.vault_id().map_err(e2ee)?;
-        let Some(info) = self.vault_info().await? else {
-            return Ok(VaultStatus {
-                this_device_holds_key: held.is_some(),
-                ..VaultStatus::default()
-            });
-        };
-        let holds = held.is_some_and(|id| id == info.vault_id);
-        Ok(VaultStatus {
-            exists: true,
-            this_device_holds_key: holds,
-            has_recovery_code: info
-                .wrappers
-                .iter()
-                .any(|w| w.kind == harmony_e2ee::vault::WrapperKind::Recovery),
-            has_passkey: info
-                .wrappers
-                .iter()
-                .any(|w| w.kind == harmony_e2ee::vault::WrapperKind::Prf),
-            record_count: info.record_count,
-        })
+        self.inner.backup_status().await
     }
 
     /// Puts this device's keys into the backup at once, so that a new way to open it opens
@@ -275,48 +240,58 @@ impl<S: ClientStorage> ChatClient<S> {
             tracing::warn!(%err, "filling the new key backup failed; trying again");
             self.inner.vault_upload_soon().await;
         }
+        // A new way in was all that was missing to finish an old backup.
+        self.inner.settle_backup_soon();
     }
 
     /// Makes sure this device holds the vault key and the provider has the vault: creates both
-    /// on the first device. Fails if the provider has a vault this device cannot open (restore
-    /// it with a recovery code or a passkey first).
+    /// on the first device, and the vault alone for a key that took the place of a revoked one.
+    /// Fails if the provider has a vault this device cannot open (restore it with a recovery code
+    /// or a passkey first), or if the new key has not arrived here. Old vaults that this device
+    /// cannot open are no reason to fail. The caller holds `vault_gate`: no upload may meet a
+    /// backup that this device has the key of and the provider not yet.
     async fn ensure_vault(&self) -> ChatResult<()> {
-        // No upload may meet a backup that this device has the key of and the provider not yet.
-        let _one = self.inner.vault_gate.lock().await;
-        let mut held = self.engine().lock().await.vault_id().map_err(e2ee)?;
-        let remote = self.vault_info().await?;
-        // A key of a vault that was deleted or replaced opens nothing.
-        if let Some(id) = &held
-            && remote.as_ref().is_none_or(|r| r.vault_id != *id)
-        {
-            self.inner.forget_vault(Some(id)).await?;
-            held = None;
-        }
-        match (held, remote) {
-            (Some(_), Some(_)) => Ok(()),
-            (None, Some(_)) => Err(ChatError::protocol(
-                "a key backup exists but this device cannot open it; restore it with the recovery code",
-            )),
-            (_, None) => {
-                let info = {
-                    let mut engine = self.engine().lock().await;
-                    let info = engine.vault_create().map_err(e2ee)?;
-                    super::inner::Inner::save(&engine);
-                    info
-                };
-                self.api()
-                    .post(
-                        "/vault",
-                        &json!({ "vault_id": info.vault_id, "wrappers": [] }),
-                    )
-                    .await?;
-                // The vault key can approve devices from now on (§4.2.7).
-                let current = super::approval::statements(self.api(), &self.inner.me.fid).await?;
-                let engine = self.engine().lock().await;
-                super::approval::register_vault(self.api(), &engine, &current).await;
+        let inner = &self.inner;
+        let current = super::approval::statements(self.api(), &inner.me.fid).await?;
+        let vaults = inner.look_at_backup(&current).await?;
+        if vaults.as_ref().is_some_and(|v| v.in_use().is_some()) {
+            return if self.engine().lock().await.vault_id()?.is_some() {
                 Ok(())
-            }
+            } else {
+                Err(ChatError::protocol(
+                    "a key backup exists but this device cannot open it; restore it with the recovery code",
+                ))
+            };
         }
+        let replaced = vaults.is_some_and(|v| !v.replaced.is_empty());
+        let saved = {
+            let mut engine = self.engine().lock().await;
+            // The vault of this key was deleted. It is not made again under the same ID: other
+            // devices would take their keys for uploaded.
+            if let Some(held) = engine.vault_id()?
+                && (!replaced || engine.vault_made()?)
+            {
+                engine.vault_retire(&held)?;
+            }
+            if engine.vault_id()?.is_none() {
+                if replaced && engine.backup_key_registered(&current)? {
+                    return Err(ChatError::BackupKeyMissing);
+                }
+                engine.vault_create()?;
+            }
+            super::inner::Inner::save_for_good(&engine)
+        };
+        saved.await?;
+        inner.post_vault().await?;
+        // The vault key can approve devices from now on (§4.2.7).
+        let engine = self.engine().lock().await;
+        super::approval::register_vault(self.api(), &engine, &current).await;
+        Ok(())
+    }
+
+    /// The vault in use, for a wrapper made with the engine at hand.
+    fn vault_in_use(engine: &harmony_e2ee::E2eeEngine<S>) -> ChatResult<String> {
+        (engine.vault_id()?).ok_or(ChatError::BackupKeyMissing)
     }
 
     /// Creates a recovery code (opt-in, spec Q2) and stores its wrapper with the provider,
@@ -327,24 +302,15 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn vault_create_recovery_code(&self) -> ChatResult<String> {
+        let one = self.inner.vault_gate.lock().await;
         self.ensure_vault().await?;
-        let (code, wrapper): (String, Wrapper) = self
-            .engine()
-            .lock()
-            .await
-            .vault_recovery_wrapper()
-            .map_err(e2ee)?;
-        self.api()
-            .call(
-                Method::PUT,
-                &api_path!("/vault/wrappers/{}", wrapper.id),
-                &[],
-                Some(
-                    &serde_json::to_value(&wrapper)
-                        .map_err(|e| ChatError::protocol(e.to_string()))?,
-                ),
-            )
-            .await?;
+        let (vault_id, (code, wrapper)) = {
+            let engine = self.engine().lock().await;
+            let made = engine.vault_recovery_wrapper()?;
+            (Self::vault_in_use(&engine)?, made)
+        };
+        self.inner.put_wrapper(&vault_id, &wrapper).await?;
+        drop(one);
         self.fill_vault().await;
         Ok(code)
     }
@@ -362,24 +328,15 @@ impl<S: ClientStorage> ChatClient<S> {
         rp_id: &str,
         prf_output: &[u8; 32],
     ) -> ChatResult<Wrapper> {
+        let one = self.inner.vault_gate.lock().await;
         self.ensure_vault().await?;
-        let wrapper = self
-            .engine()
-            .lock()
-            .await
-            .vault_prf_wrapper(credential_id, rp_id, prf_output)
-            .map_err(e2ee)?;
-        self.api()
-            .call(
-                Method::PUT,
-                &api_path!("/vault/wrappers/{}", wrapper.id),
-                &[],
-                Some(
-                    &serde_json::to_value(&wrapper)
-                        .map_err(|e| ChatError::protocol(e.to_string()))?,
-                ),
-            )
-            .await?;
+        let (vault_id, wrapper) = {
+            let engine = self.engine().lock().await;
+            let made = engine.vault_prf_wrapper(credential_id, rp_id, prf_output)?;
+            (Self::vault_in_use(&engine)?, made)
+        };
+        self.inner.put_wrapper(&vault_id, &wrapper).await?;
+        drop(one);
         self.fill_vault().await;
         Ok(wrapper)
     }
@@ -406,8 +363,11 @@ impl<S: ClientStorage> ChatClient<S> {
     pub async fn vault_download(&self) -> ChatResult<VaultImport> {
         let mut restored = VaultImport::default();
         let mut after: Option<String> = None;
+        let held = self.engine().lock().await.vault_id()?;
+        let id = held.ok_or(E2eeError::VaultUnavailable)?;
         loop {
-            let mut query = vec![("limit", "100".to_owned())];
+            // By its ID: the server also has those that were replaced.
+            let mut query = vec![("limit", "100".to_owned()), ("vault_id", id.clone())];
             if let Some(a) = &after {
                 query.push(("after", a.clone()));
             }
@@ -432,15 +392,15 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Opens the vault with a recovery code and imports its keys: this device then reads the
-    /// history the other devices backed up. Returns how many keys were restored.
+    /// history the other devices backed up. Returns how many keys were restored. A code from before
+    /// the backup key was replaced opens the old backup, for its history and nothing else.
     ///
     /// # Errors
     ///
     /// [`ChatError::NoVault`] without a vault, [`ChatError::VaultKeyWrong`] if the code does
     /// not open it (nothing is kept then).
     pub async fn vault_restore_with_recovery_code(&self, code: &str) -> ChatResult<VaultImport> {
-        self.vault_unlock(VaultSecret::Recovery(code)).await?;
-        self.vault_download().await
+        self.vault_restore(&VaultSecret::Recovery(code)).await
     }
 
     /// Opens the vault with a passkey and imports its keys, like
@@ -457,46 +417,115 @@ impl<S: ClientStorage> ChatClient<S> {
         credential_id: &[u8],
         prf_output: &[u8; 32],
     ) -> ChatResult<VaultImport> {
-        self.vault_unlock(VaultSecret::Passkey {
+        self.vault_restore(&VaultSecret::Passkey {
             credential_id,
             prf_output,
         })
-        .await?;
-        self.vault_download().await
+        .await
     }
 
-    /// Opens the vault with `secret` and keeps its key on this device. Nothing is kept if it
-    /// does not open.
-    pub(crate) async fn vault_unlock(&self, secret: VaultSecret<'_>) -> ChatResult<()> {
+    async fn vault_restore(&self, secret: &VaultSecret<'_>) -> ChatResult<VaultImport> {
+        let restored = match self.vault_unlock(secret, false).await? {
+            Some(old) => {
+                let restored = {
+                    let _one = self.inner.vault_gate.lock().await;
+                    self.inner.import_old(&old).await?
+                };
+                self.retry_pending().await;
+                restored
+            }
+            None => self.vault_download().await?,
+        };
+        self.inner.settle_backup_soon();
+        Ok(restored)
+    }
+
+    /// Opens the vault with `secret` and keeps its key on this device. If it opens a replaced one,
+    /// that is returned; its key is for what is in it and nothing else, so with `to_approve` that
+    /// is an error. Nothing is kept if nothing opens or on an error.
+    pub(crate) async fn vault_unlock(
+        &self,
+        secret: &VaultSecret<'_>,
+        to_approve: bool,
+    ) -> ChatResult<Option<VaultInfo>> {
+        type Engine<S> = harmony_e2ee::E2eeEngine<S>;
         let _one = self.inner.vault_gate.lock().await;
-        let info = self.vault_info().await?.ok_or(ChatError::NoVault)?;
-        let mut engine = self.engine().lock().await;
-        match secret {
-            VaultSecret::Recovery(code) => engine.vault_unlock_recovery(&info, code),
+        let vaults = self.inner.vaults().await?.ok_or(ChatError::NoVault)?;
+        let opens = |info: &VaultInfo| match secret {
+            VaultSecret::Recovery(code) => Engine::<S>::opens_with_recovery(info, code),
             VaultSecret::Passkey {
                 credential_id,
                 prf_output,
-            } => engine.vault_unlock_prf(&info, credential_id, prf_output),
+            } => Engine::<S>::opens_with_prf(info, credential_id, prf_output),
+        };
+        let in_use = vaults.in_use().filter(|v| opens(v));
+        let old = (vaults.replaced.iter()).map(|f| &f.info).find(|v| opens(v));
+        if in_use.is_none() {
+            match old {
+                None => return Err(ChatError::VaultKeyWrong),
+                Some(_) if to_approve => return Err(ChatError::BackupReplaced),
+                Some(_) => {}
+            }
+        } else {
+            // A key of another vault that is held here is not written over.
+            self.inner.align(Some(&vaults)).await?;
         }
-        .map_err(|e| match e {
-            E2eeError::VaultUnavailable => ChatError::VaultKeyWrong,
-            other => e2ee(other),
-        })?;
-        super::inner::Inner::save(&engine);
-        Ok(())
+        let saved = {
+            let mut engine = self.engine().lock().await;
+            match (in_use.or(old), secret) {
+                (None, _) => return Err(ChatError::VaultKeyWrong),
+                (Some(v), VaultSecret::Recovery(code)) if in_use.is_some() => {
+                    engine.vault_unlock_recovery(v, code)?;
+                }
+                (Some(v), VaultSecret::Recovery(code)) => {
+                    engine.old_vault_unlock_recovery(v, code)?;
+                }
+                (
+                    Some(v),
+                    VaultSecret::Passkey {
+                        credential_id,
+                        prf_output,
+                    },
+                ) if in_use.is_some() => engine.vault_unlock_prf(v, credential_id, prf_output)?,
+                (
+                    Some(v),
+                    VaultSecret::Passkey {
+                        credential_id,
+                        prf_output,
+                    },
+                ) => engine.old_vault_unlock_prf(v, credential_id, prf_output)?,
+            }
+            super::inner::Inner::save_for_good(&engine)
+        };
+        saved.await?;
+        Ok(if in_use.is_some() { None } else { old.cloned() })
     }
 
     /// The wrappers of the vault (spec §4.9.1): each is one way to open it, a passkey (`prf`)
-    /// or a recovery code. Empty if there is no vault.
+    /// or a recovery code. Empty if there is no vault, or none with the new key after a loss
+    /// ([`VaultStatus::old`] and [`Self::old_vault_wrappers`] for those that were replaced).
     ///
     /// # Errors
     ///
     /// On any API error.
     pub async fn vault_wrappers(&self) -> ChatResult<Vec<Wrapper>> {
-        Ok(self
-            .vault_info()
-            .await?
-            .map_or_else(Vec::new, |info| info.wrappers))
+        let vaults = self.inner.vaults().await?;
+        let in_use = vaults.as_ref().and_then(|v| v.in_use());
+        Ok(in_use.map_or_else(Vec::new, |info| info.wrappers.clone()))
+    }
+
+    /// The wrappers of the vaults whose key was replaced: they open the old history
+    /// ([`Self::vault_restore_with_recovery_code`], [`Self::vault_restore_with_passkey`]) and
+    /// approve nothing.
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn old_vault_wrappers(&self) -> ChatResult<Vec<Wrapper>> {
+        let vaults = self.inner.vaults().await?;
+        Ok((vaults.into_iter().flat_map(|v| v.replaced))
+            .flat_map(|f| f.info.wrappers)
+            .collect())
     }
 
     /// Removes the wrapper `id` from the vault: that passkey or recovery code no longer opens
@@ -517,7 +546,8 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
-    /// Deletes the key backup from the provider. A sensitive action (core §6.6): the user
+    /// Deletes the key backup from the provider, and with it every old one whose key was replaced:
+    /// history that is only in them is gone. A sensitive action (core §6.6): the user
     /// confirms at the identity provider through `prompt` if the server asks for it. This
     /// device keeps its own keys; other devices lose their way to restore.
     ///

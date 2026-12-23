@@ -5,7 +5,12 @@
 //! on a.test, her contact Bob on b.test, which hosts their community. Needs
 //! `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::struct_excessive_bools, clippy::too_many_lines)]
+#![allow(
+    clippy::large_futures,
+    clippy::struct_excessive_bools,
+    clippy::struct_field_names,
+    clippy::too_many_lines
+)]
 
 #[path = "../../harmony-server/tests/fed_support/mod.rs"]
 mod fed_support;
@@ -18,7 +23,7 @@ use axum::response::IntoResponse as _;
 use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    ChatClient, ChatClientConfig, ChatEvents, Event, KeyRemoval, LostBackup, NewInvite,
+    ChatClient, ChatClientConfig, ChatError, ChatEvents, Event, KeyRemoval, LostBackup, NewInvite,
     StaticTokenSource, set_request_key_wait, signed_out_by,
 };
 use harmony_client::login::StepUpPrompt;
@@ -54,6 +59,15 @@ struct Knobs {
     brought: usize,
     /// How many times it fails to answer who asks for approvals once it was brought a revocation.
     forgets: usize,
+    /// The next request with this method and path fails: before (`false`) or after the server did
+    /// what it asks for. A path that ends in `/` stands for all below it.
+    fail: Option<(&'static str, &'static str, bool)>,
+    /// Leaves the first record out of what is in a backup.
+    short_lists: bool,
+    /// Takes no application messages.
+    mute: bool,
+    /// What was sent to the key backup: the path and the body.
+    vault_writes: Vec<(String, Value)>,
     /// How many application messages each group was brought.
     messages: HashMap<String, usize>,
 }
@@ -66,6 +80,35 @@ async fn turned(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let path = req.uri().path().to_owned();
+    let mut req = req;
+    let short = path.split_once("/v0").map_or("", |(_, p)| p).to_owned();
+    if short.starts_with("/vault") && req.method() != "GET" {
+        let (parts, body) = req.into_parts();
+        let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let sent = serde_json::from_slice(&raw).unwrap_or_default();
+        (knobs.lock().unwrap().vault_writes).push((short.clone(), sent));
+        req = axum::extract::Request::from_parts(parts, raw.into());
+    }
+    let fails = {
+        let mut k = knobs.lock().unwrap();
+        let hit = k.fail.filter(|(method, at, _)| {
+            req.method() == *method
+                && (short == *at || (at.ends_with('/') && short.starts_with(at)))
+        });
+        if hit.is_some() {
+            k.fail = None;
+        }
+        hit
+    };
+    if let Some((_, _, after)) = fails {
+        if after {
+            assert!(next.run(req).await.status().is_success(), "{short}");
+        }
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if path.ends_with("/messages") && path.contains("/mls/") && knobs.lock().unwrap().mute {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if req.method() == "POST" && path.ends_with("/me/approvals") {
         let (parts, body) = req.into_parts();
         let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap();
@@ -97,6 +140,13 @@ async fn turned(
     }
     if path.ends_with("/retire") && knobs.lock().unwrap().keeps_devices {
         return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    if req.method() == "GET" && short == "/vault/records" && knobs.lock().unwrap().short_lists {
+        let answer = next.run(req).await;
+        let raw = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let mut body: Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+        body["items"].as_array_mut().unwrap().remove(0);
+        return axum::Json(body).into_response();
     }
     if req.method() != "GET" || !path.contains("/approvals/") {
         return next.run(req).await;
@@ -912,4 +962,589 @@ async fn a_session_with_a_new_key_is_not_taken_for_ended() {
         .unwrap();
     assert_eq!(report.key, KeyRemoval::Revoked);
     assert_eq!(w.approved().await, ids(&[&desktop, &renewed]));
+}
+
+// ----- the backup key (§4.9.4) -----------------------------------------------------------
+
+/// A history key that only the backup has.
+const OLD: [u8; 32] = [7; 32];
+
+fn b64(bytes: &[u8]) -> String {
+    harmony_e2ee::B64(bytes.to_vec()).to_b64u()
+}
+
+/// Whether the device has the key that was only in the backup.
+async fn has_old(device: &Device) -> bool {
+    let keys = (device.client.storage_for_tests(|s| s.scan("hk/").unwrap())).await;
+    keys.iter().any(|(_, raw)| {
+        let v: Value = serde_json::from_slice(raw).unwrap();
+        v["entry"]["key"] == b64(&OLD)
+    })
+}
+
+/// The vault key in use, as the device stores it.
+async fn vault_of(device: &Device) -> Option<(String, String)> {
+    let raw = (device.client.storage_for_tests(|s| s.get("vault").unwrap())).await?;
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    let text = |at: &str| v[at].as_str().unwrap().to_owned();
+    Some((text("vault_id"), text("key")))
+}
+
+#[derive(sqlx::FromRow, Debug, Clone)]
+struct Vault {
+    vault_id: String,
+    frozen: bool,
+    finished: bool,
+    records: i64,
+}
+
+impl World {
+    /// Alice's devices, all of which have the backup key; what opens the backup; and [`OLD`] in
+    /// it, which no device has.
+    async fn with_backup(&self, devices: usize) -> (Vec<Device>, String) {
+        let first = self.alice().await;
+        let mut all = vec![first];
+        let client = &all[0].client;
+        until("there is a key", async || {
+            client
+                .storage_for_tests(|s| !s.scan("hk/").unwrap().is_empty())
+                .await
+                || client.create_community("Notes").await.is_err()
+        })
+        .await;
+        client
+            .storage_for_tests(|s| {
+                let (_, raw) = s.scan("hk/").unwrap().remove(0);
+                let mut v: Value = serde_json::from_slice(&raw).unwrap();
+                v["entry"]["key"] = b64(&OLD).into();
+                v["entry"]["epoch"] = 9_999_999.into();
+                v["confirmed"] = true.into();
+                s.put("hk/test", &serde_json::to_vec(&v).unwrap()).unwrap();
+            })
+            .await;
+        let code = client.vault_create_recovery_code().await.unwrap();
+        client.vault_upload().await.unwrap();
+        (client.storage_for_tests(|s| s.delete("hk/test").unwrap())).await;
+        for _ in 1..devices {
+            let next = self.approved_by(&all[0]).await;
+            until("it has the backup key", async || {
+                vault_of(&next).await.is_some()
+            })
+            .await;
+            all.push(next);
+        }
+        for d in &all {
+            assert!(!has_old(d).await);
+        }
+        (all, code)
+    }
+
+    /// The app is closed at once and starts again.
+    async fn restart(&self, device: Device) -> Device {
+        let store = (device.client.storage_for_tests(|s| s.export().unwrap())).await;
+        device.client.close();
+        self.start(device.actor, MemoryStore::import(&store).unwrap())
+            .await
+    }
+
+    /// A new device of Alice that nobody has approved.
+    async fn stranger(&self) -> Device {
+        self.start(self.a.actor("alice").await, MemoryStore::new())
+            .await
+    }
+
+    /// The frozen vaults first, by age.
+    async fn vaults(&self) -> Vec<Vault> {
+        sqlx::query_as(
+            "SELECT vault_id, frozen_at IS NOT NULL AS frozen, finished_at IS NOT NULL AS finished, \
+             (SELECT count(*) FROM chat_vault_records r WHERE r.fid = v.fid \
+              AND r.vault_id = v.vault_id) AS records \
+             FROM chat_vaults v WHERE fid = 'alice@a.test' ORDER BY frozen DESC, vault_id",
+        )
+        .fetch_all(&self.a.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The fingerprints of the backup keys that count.
+    async fn backup_keys(&self) -> BTreeSet<[u8; 32]> {
+        let url = format!("{}/.p2/harmony-chat/v0/approvals/alice@a.test", self.home.0);
+        let body: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        let statements = Statements::from_items(body["items"].as_array().unwrap());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let view = View::at(u64::try_from(now).unwrap());
+        (ApprovalSet::evaluate("alice@a.test", &statements, &view).unwrap()).vault_keys(&statements)
+    }
+
+    async fn all_finished(&self) {
+        until("every old backup is finished", async || {
+            let all = self.vaults().await;
+            all.iter().any(|v| !v.frozen) && all.iter().all(|v| v.frozen == v.finished)
+        })
+        .await;
+    }
+
+    /// The 30 days are over: `code` approves a new device, and it has the old history.
+    async fn is_safe(&self, code: &str) {
+        self.all_finished().await;
+        sqlx::query("DELETE FROM chat_vaults WHERE finished_at IS NOT NULL")
+            .execute(&self.a.pool)
+            .await
+            .unwrap();
+        let new = self.stranger().await;
+        new.client.approve_with_recovery_code(code).await.unwrap();
+        assert!(has_old(&new).await, "history was lost");
+        new.client.close();
+    }
+
+    /// Everything that was sent to the backup since `from` names another vault than `old`.
+    fn nothing_for(&self, old: &str, from: usize) {
+        for (path, body) in &self.home.1.lock().unwrap().vault_writes[from..] {
+            if path != "/vault/finished" {
+                assert_ne!(body["vault_id"], old, "{path}");
+            }
+        }
+    }
+
+    fn writes(&self) -> usize {
+        self.home.1.lock().unwrap().vault_writes.len()
+    }
+}
+
+async fn needs_new_way(device: &Device) -> bool {
+    device.client.vault_status().await.unwrap().needs_new_way
+}
+
+/// Nobody had a recovery code: the user sees nothing, and every device has the new key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_without_a_way_in_is_replaced_silently() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    sqlx::query("DELETE FROM chat_vault_wrappers")
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    let old = vault_of(desktop).await.unwrap();
+    let before = w.backup_keys().await;
+    let from = w.writes();
+    let report = (desktop.client)
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.backup, LostBackup::Replaced);
+    assert!(!needs_new_way(desktop).await);
+    w.all_finished().await;
+    let new = vault_of(desktop).await.unwrap();
+    assert!(new.0 != old.0 && new.1 != old.1);
+    assert!(has_old(desktop).await);
+    until("the laptop has the new key", async || {
+        vault_of(laptop).await.as_ref() == Some(&new)
+    })
+    .await;
+    assert_eq!(
+        vault_of(phone).await,
+        Some(old.clone()),
+        "the thief has the old one"
+    );
+    assert!(w.backup_keys().await.is_disjoint(&before));
+    laptop.client.vault_upload().await.unwrap();
+    w.nothing_for(&old.0, from);
+    let code = laptop.client.vault_create_recovery_code().await.unwrap();
+    w.is_safe(&code).await;
+}
+
+/// "Later" is where it stays: over a restart, on every device, also one that was away. Any of them
+/// ends it. The old code approves nothing any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn later_stays_until_any_device_makes_a_new_way() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, old_code) = w.with_backup(3).await;
+    let (phone, laptop, desktop) = (all.remove(2), all.remove(1), all.remove(0));
+    let old = vault_of(&desktop).await.unwrap();
+    let store = (laptop.client.storage_for_tests(|s| s.export().unwrap())).await;
+    laptop.client.close();
+    let from = w.writes();
+    let report = (desktop.client)
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.backup, LostBackup::NeedsNewWay);
+    let desktop = w.restart(desktop).await;
+    assert!(needs_new_way(&desktop).await);
+    desktop.client.vault_upload().await.unwrap();
+    let vaults = w.vaults().await;
+    assert!(
+        vaults.len() == 1 && vaults[0].frozen && !vaults[0].finished,
+        "{vaults:?}"
+    );
+
+    let wrong = w.stranger().await;
+    let err = wrong.client.approve_with_recovery_code(&old_code).await;
+    assert!(matches!(err, Err(ChatError::BackupReplaced)), "{err:?}");
+    assert_eq!(vault_of(&wrong).await, None);
+    assert!(!has_old(&wrong).await);
+
+    let laptop = w
+        .start(laptop.actor, MemoryStore::import(&store).unwrap())
+        .await;
+    until("the laptop knows", async || needs_new_way(&laptop).await).await;
+    until("the laptop has the new key", async || {
+        vault_of(&laptop).await == vault_of(&desktop).await
+    })
+    .await;
+    assert!(!laptop.client.vault_status().await.unwrap().waits_for_key);
+    let code = laptop.client.vault_create_recovery_code().await.unwrap();
+    assert!(!needs_new_way(&laptop).await && !needs_new_way(&desktop).await);
+    w.nothing_for(&old.0, from);
+    let err = wrong.client.approve_with_recovery_code(&old_code).await;
+    assert!(matches!(err, Err(ChatError::BackupReplaced)), "{err:?}");
+    w.is_safe(&code).await;
+}
+
+/// Each request fails once, before or after the server did what it asks for, and the app is
+/// started again each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_between_any_two_steps_loses_nothing() {
+    let steps = [
+        ("POST", "/me/approvals", false),
+        ("POST", "/me/approvals", true),
+        ("GET", "/vault", false),
+        ("GET", "/vault/records", false),
+        ("POST", "/vault", false),
+        ("POST", "/vault", true),
+        ("PUT", "/vault/wrappers/", false),
+        ("PUT", "/vault/wrappers/", true),
+        ("POST", "/vault/records", false),
+        ("POST", "/vault/records", true),
+        ("POST", "/vault/finished", false),
+        ("POST", "/vault/finished", true),
+    ];
+    let all: Vec<_> = (steps.into_iter().flat_map(|s| [(s, true), (s, false)]))
+        // Without a way in there is no wrapper to store.
+        .filter(|(step, way)| *way || step.0 != "PUT")
+        .collect();
+    for some in all.chunks(6) {
+        let runs = some.iter().map(|(step, way)| fails_once(*step, *way));
+        futures_util::future::join_all(runs).await;
+    }
+}
+
+async fn fails_once(step: (&'static str, &'static str, bool), way: bool) {
+    println!("step {step:?}, with a way in: {way}");
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(2).await;
+    let (phone, desktop) = (all.remove(1), all.remove(0));
+    if !way {
+        sqlx::query("DELETE FROM chat_vault_wrappers")
+            .execute(&w.a.pool)
+            .await
+            .unwrap();
+    }
+    let old = vault_of(&desktop).await.unwrap().0;
+    w.home.1.lock().unwrap().fail = Some(step);
+    let first = (desktop.client)
+        .report_lost(&[phone.id()], &[], &confirmed())
+        .await;
+    // From when the provider has the revocation, though the device may not know it.
+    let mut from = w.writes();
+    let desktop = w.restart(desktop).await;
+    if first.is_err() {
+        (desktop.client)
+            .report_lost(&[phone.id()], &[], &confirmed())
+            .await
+            .unwrap();
+        if !step.2 {
+            from = w.writes();
+        }
+    }
+    let desktop = w.restart(desktop).await;
+    until("the key is replaced", async || {
+        vault_of(&desktop).await.is_some_and(|v| v.0 != old)
+    })
+    .await;
+    let mut code = desktop.client.vault_create_recovery_code().await;
+    let desktop = w.restart(desktop).await;
+    if code.is_err() {
+        if way {
+            // Nobody has seen the code, though the server may have its wrapper.
+            assert!(needs_new_way(&desktop).await);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(w.vaults().await.iter().all(|v| !v.finished));
+        }
+        code = desktop.client.vault_create_recovery_code().await;
+    }
+    let code = code.unwrap();
+    let desktop = w.restart(desktop).await;
+    w.all_finished().await;
+    assert!(
+        w.home.1.lock().unwrap().fail.is_none(),
+        "{step:?} never came"
+    );
+    w.nothing_for(&old, from);
+    assert!(!needs_new_way(&desktop).await);
+    w.is_safe(&code).await;
+    desktop.client.close();
+}
+
+/// Two devices report the same loss at once: one key comes out of it, on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_replace_the_key_at_once() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    let old = vault_of(desktop).await.unwrap();
+    let (lost, keep) = ([phone.id()], [desktop.id(), laptop.id()]);
+    let (yes, too) = (confirmed(), confirmed());
+    let (one, two) = tokio::join!(
+        desktop.client.report_lost(&lost, &keep, &yes),
+        laptop.client.report_lost(&lost, &keep, &too),
+    );
+    assert_eq!(one.unwrap().backup, LostBackup::NeedsNewWay);
+    assert_eq!(two.unwrap().backup, LostBackup::NeedsNewWay);
+    until("both have the same new key", async || {
+        let (a, b) = (vault_of(desktop).await, vault_of(laptop).await);
+        a.is_some() && a == b && a.as_ref() != Some(&old)
+    })
+    .await;
+    assert_eq!(w.backup_keys().await.len(), 1);
+    let code = laptop.client.vault_create_recovery_code().await.unwrap();
+    w.is_safe(&code).await;
+}
+
+/// "Later", and then another device is lost, which knows the key that has no backup yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_loss_replaces_a_key_without_a_backup() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    let old = vault_of(desktop).await.unwrap();
+    (desktop
+        .client
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await)
+        .unwrap();
+    until("the laptop has the new key", async || {
+        vault_of(laptop).await.is_some_and(|v| v != old)
+    })
+    .await;
+    let second = vault_of(laptop).await.unwrap();
+    let known = w.backup_keys().await;
+    let report = (desktop.client)
+        .report_lost(&[laptop.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.backup, LostBackup::NeedsNewWay);
+    assert_ne!(vault_of(desktop).await.unwrap(), second);
+    assert!(w.backup_keys().await.is_disjoint(&known));
+    let code = desktop.client.vault_create_recovery_code().await.unwrap();
+    w.is_safe(&code).await;
+}
+
+/// "Later", and then every device is gone. The old code opens the old history after a fresh start,
+/// and its key never counts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_code_opens_the_old_history_after_a_fresh_start() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, old_code) = w.with_backup(2).await;
+    let old_id = vault_of(&all[0]).await.unwrap().0;
+    let known = w.backup_keys().await;
+    (all[0]
+        .client
+        .report_lost(&[all[1].id()], &[], &confirmed())
+        .await)
+        .unwrap();
+    for d in &all {
+        d.client.close();
+    }
+    let new = w.stranger().await;
+    let err = new.client.approve_with_recovery_code(&old_code).await;
+    assert!(matches!(err, Err(ChatError::BackupReplaced)), "{err:?}");
+    new.client.start_fresh(&confirmed()).await.unwrap();
+    let from = w.writes();
+    let wrong = (new.client)
+        .vault_restore_with_recovery_code("0000-0000-0000-0000-0000-0000-00")
+        .await;
+    assert!(matches!(wrong, Err(ChatError::VaultKeyWrong)), "{wrong:?}");
+    let got = (new.client.vault_restore_with_recovery_code(&old_code).await).unwrap();
+    assert!(got.keys > 0 && got.skipped == 0 && has_old(&new).await);
+    let new = w.restart(new).await;
+    assert_eq!(
+        vault_of(&new).await,
+        None,
+        "it opens the old history and nothing else"
+    );
+    assert!(needs_new_way(&new).await);
+    let code = new.client.vault_create_recovery_code().await.unwrap();
+    let new = w.restart(new).await;
+    assert!(w.backup_keys().await.is_disjoint(&known));
+    w.nothing_for(&old_id, from);
+    w.is_safe(&code).await;
+    drop(new);
+}
+
+/// A server that takes no revocations: nothing is replaced, and the backup goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_server_keeps_the_backup_key() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, code) = w.with_backup(2).await;
+    w.home.1.lock().unwrap().old = true;
+    let old = vault_of(&all[0]).await;
+    let report = (all[0]
+        .client
+        .report_lost(&[all[1].id()], &[], &confirmed())
+        .await)
+        .unwrap();
+    assert_eq!(
+        (report.key, report.backup),
+        (KeyRemoval::Unsupported, LostBackup::Known)
+    );
+    let first = w.restart(all.into_iter().next().unwrap()).await;
+    assert_eq!(vault_of(&first).await, old);
+    assert!(!needs_new_way(&first).await);
+    let new = w.stranger().await;
+    new.client.approve_with_recovery_code(&code).await.unwrap();
+    assert!(has_old(&new).await);
+}
+
+/// A record that does not open, or one the server leaves out: the old backup is never finished,
+/// while the new one gets the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_was_not_read_completely_stays() {
+    for (sql, read) in [
+        (
+            "INSERT INTO chat_vault_records (fid, vault_id, id, nonce, ciphertext, created_at) \
+             SELECT fid, vault_id, '01JE7R5C0000000000000000GN', nonce, ciphertext, created_at \
+             FROM chat_vault_records LIMIT 1",
+            harmony_e2ee::OldVaultRead::Partly,
+        ),
+        ("SELECT 1", harmony_e2ee::OldVaultRead::Unread),
+    ] {
+        let Some(w) = World::new(true).await else {
+            return;
+        };
+        let (all, _) = w.with_backup(2).await;
+        sqlx::query(sql).execute(&w.a.pool).await.unwrap();
+        w.home.1.lock().unwrap().short_lists = read == harmony_e2ee::OldVaultRead::Unread;
+        (all[0]
+            .client
+            .report_lost(&[all[1].id()], &[], &confirmed())
+            .await)
+            .unwrap();
+        // Before there is anything that can take its place, the server refuses the mark.
+        let old = w.vaults().await.remove(0);
+        let code = all[0].client.vault_create_recovery_code().await.unwrap();
+        let first = w.restart(all.into_iter().next().unwrap()).await;
+        first.client.vault_upload().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let vaults = w.vaults().await;
+        assert_eq!(vaults.len(), 2, "{vaults:?}");
+        assert!(
+            vaults[0].vault_id == old.vault_id && !vaults[0].finished,
+            "{vaults:?}"
+        );
+        assert!(vaults[1].records > 0, "{vaults:?}");
+        let status = first.client.vault_status().await.unwrap();
+        assert_eq!(status.old[0].read, Some(read));
+        assert!(!status.needs_new_way);
+        assert!(
+            !w.home
+                .1
+                .lock()
+                .unwrap()
+                .vault_writes
+                .iter()
+                .any(|(p, _)| p == "/vault/finished")
+        );
+        w.home.1.lock().unwrap().short_lists = false;
+        if read == harmony_e2ee::OldVaultRead::Unread {
+            // It is read again when the server gives all of it.
+            let _first = w.restart(first).await;
+            w.is_safe(&code).await;
+        }
+    }
+}
+
+/// The key of a backup that was deleted is registered still, and the lost device knows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_takes_away_the_key_of_a_deleted_backup() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(2).await;
+    all[0].client.delete_vault(&confirmed()).await.unwrap();
+    assert_eq!(w.backup_keys().await.len(), 1);
+    let report = (all[0]
+        .client
+        .report_lost(&[all[1].id()], &[], &confirmed())
+        .await)
+        .unwrap();
+    assert_eq!(
+        (report.key, report.backup),
+        (KeyRemoval::Revoked, LostBackup::None)
+    );
+    assert_eq!(w.backup_keys().await.len(), 0);
+    let code = all[0].client.vault_create_recovery_code().await.unwrap();
+    let new = w.stranger().await;
+    new.client.approve_with_recovery_code(&code).await.unwrap();
+}
+
+/// The only device with the new key signs out before the others have it: they say what is
+/// missing, and can replace the key once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_key_that_never_arrives_can_be_replaced() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    w.home.1.lock().unwrap().mute = true;
+    (desktop
+        .client
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await)
+        .unwrap();
+    desktop.client.sign_out().await.unwrap();
+    w.home.1.lock().unwrap().mute = false;
+    until("the laptop waits for the key", async || {
+        laptop.client.vault_status().await.unwrap().waits_for_key
+    })
+    .await;
+    let err = laptop.client.vault_create_recovery_code().await;
+    assert!(matches!(err, Err(ChatError::BackupKeyMissing)), "{err:?}");
+    assert!(laptop.client.replace_backup_key(&unasked()).await.is_err());
+    let backup = laptop
+        .client
+        .replace_backup_key(&confirmed())
+        .await
+        .unwrap();
+    assert_eq!(backup, LostBackup::NeedsNewWay);
+    assert_eq!(w.approved().await, ids(&[laptop]));
+    let code = laptop.client.vault_create_recovery_code().await.unwrap();
+    w.is_safe(&code).await;
 }
