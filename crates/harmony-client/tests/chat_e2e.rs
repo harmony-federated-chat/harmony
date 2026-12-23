@@ -1981,13 +1981,19 @@ async fn a_device_the_host_slips_in_reads_nothing() {
     minted.c().rejoin_group_for_tests(&group).await.unwrap();
     let session = minted.session.clone();
     for dev in [&mut alice, &mut bob] {
+        // It names the chats, and a chat says that it is held for as long as it is.
         dev.expect(|e| {
-            matches!(e, Event::DeviceRefused { fid, session_id, .. }
-                if *fid == alice_fid && *session_id == session)
+            matches!(e, Event::DeviceRefused { fid, session_id, channel_ids, .. }
+                if *fid == alice_fid && *session_id == session && channel_ids.contains(&general))
             .then_some(())
         })
         .await;
     }
+    let held = bob.c().held(&general).await.unwrap();
+    assert!(
+        held.is_some_and(|h| h.device.fid == alice_fid && h.device.session_id == session),
+        "the chat says why"
+    );
     let sent = bob.c().send_text(&general, "secret").await;
     assert!(
         matches!(&sent, Err(ChatError::Crypto(m)) if m.contains("not approved")),
@@ -2004,6 +2010,7 @@ async fn a_device_the_host_slips_in_reads_nothing() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     alice.expect_text(&general, "after").await;
+    assert!(bob.c().held(&general).await.unwrap().is_none());
     assert!(reads_nothing(&minted, &general).await, "no message keys");
 }
 

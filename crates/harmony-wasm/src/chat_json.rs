@@ -223,9 +223,10 @@ pub fn chat_event_json(event: &Event) -> Value {
             session_id,
             reason,
             call,
+            channel_ids,
         } => json!({
             "type": "deviceRefused", "host": host, "group_id": group_id, "fid": fid,
-            "session_id": session_id, "reason": reason, "call": call,
+            "session_id": session_id, "reason": reason, "call": call, "channel_ids": channel_ids,
         }),
         Event::ParticipantsChanged { channel_id } => {
             json!({"type": "participantsChanged", "channel_id": channel_id})

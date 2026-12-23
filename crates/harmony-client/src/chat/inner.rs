@@ -1880,7 +1880,34 @@ impl<S: ClientStorage> Inner<S> {
             session_id: held.device.session_id,
             reason: held.reason,
             call,
+            channel_ids: self.channels_of(&gid.to_b64u()),
         });
+    }
+
+    /// The channels known here whose current group is `gid`.
+    fn channels_of(&self, gid: &str) -> Vec<String> {
+        let channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids: Vec<String> = channels
+            .iter()
+            .filter(|(_, c)| c.group_id.as_deref() == Some(gid))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Why nothing can be sent in the channel or DM, if something keeps its group held.
+    pub(crate) async fn held(&self, channel_id: &str) -> Option<harmony_e2ee::Held> {
+        let gid = B64::decode(self.cached(channel_id)?.group_id.as_deref()?)?;
+        let gid = B64(gid);
+        // What is about to sort itself out is nothing to tell (`quiet_for`).
+        if self.quiet_for(&gid).await.is_some() {
+            return None;
+        }
+        self.engine.lock().await.held_by(&gid)
     }
 
     /// After an update of the app the members of a group are looked at once more. If that could

@@ -386,6 +386,7 @@ export type ChatErrorName =
  * more), `no_key` (it had none), `pending` (it still counts; the client tries again at every
  * connection), `unsupported` (it still counts; the server is too old) or `not_approved` (it still
  * counts; the client takes it away once this device is approved). The session has ended in every case. */
+export type Held = { fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member" | "unchecked" };
 export type KeyRemoval = "revoked" | "no_key" | "pending" | "unsupported" | "not_approved";
 /** The backup key after a loss: `none` (there is no backup), `replaced` (nothing left to do),
  * `needs_new_way` (it has a new key, and the user needs a new recovery code or passkey; it can
@@ -488,7 +489,7 @@ export type ChatEvent =
   | { type: "approvalNeeded" }
   | { type: "deviceApproved"; session_id: string }
   /** A device its user did not approve is in an encrypted group: nothing is sent there. */
-  | { type: "deviceRefused"; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member" | "unchecked"; call: string | null }
+  | { type: "deviceRefused"; channel_ids: string[]; host: string; group_id: string; fid: string; session_id: string; reason: "unapproved" | "not_in_dm" | "not_member" | "unchecked"; call: string | null }
   | { type: "participantsChanged"; channel_id: string }
   /** After `closed`: another device signed this one out. */
   | { type: "signedOut"; by: SignedOutBy }
@@ -1095,6 +1096,13 @@ chat_methods! {
     /// How the people of a group DM changed, as this device saw it, the oldest first.
     "participantChanges" fn participant_changes(channel: String) -> "Promise<ParticipantChange[]>" =
         |c| json(&c.participant_changes(&channel).await.map_err(chat_error)?);
+
+    /// The device that keeps this one from sending in the channel or DM, and why; else null.
+    /// Ask while the chat is open and after `deviceRefused`.
+    "held" fn held(channel: String) -> "Promise<Held | null>" =
+        |c| json(&c.held(&channel).await.map_err(chat_error)?.map(|h| serde_json::json!({
+            "fid": h.device.fid, "session_id": h.device.session_id, "reason": h.reason,
+        })));
 
     /// The pinned messages of a channel or DM, newest pin first.
     "listPins" fn list_pins(channel: String) -> "Promise<Pin[]>" =

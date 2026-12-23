@@ -1524,6 +1524,17 @@ impl<S: ClientStorage> ChatClient<S> {
             .map_err(ChatError::crypto)
     }
 
+    /// The device that keeps this one from sending in the channel or DM `channel_id`, and why:
+    /// show it in the chat for as long as this answers ([`Event::DeviceRefused`] says when to
+    /// ask). Sends nothing and asks no server.
+    ///
+    /// # Errors
+    ///
+    /// None yet.
+    pub async fn held(&self, channel_id: &str) -> ChatResult<Option<harmony_e2ee::Held>> {
+        Ok(self.on(channel_id).held(channel_id).await)
+    }
+
     /// The actors this actor blocked (provider).
     ///
     /// # Errors

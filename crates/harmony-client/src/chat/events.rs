@@ -259,6 +259,9 @@ pub enum Event {
         reason: harmony_e2ee::HoldReason,
         /// The room of the running call that sends nothing any more because of it.
         call: Option<String>,
+        /// The channels and DMs this client knows that use the group, for naming the chat;
+        /// none for the personal group.
+        channel_ids: Vec<String>,
     },
     /// The people of a group DM changed: `ChatClient::participant_changes` has the change for
     /// the chat. The library notices it itself, whatever the server says about it.
