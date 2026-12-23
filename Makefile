@@ -59,7 +59,7 @@ test-db:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		docker.io/library/postgres:17 -c max_connections=400 $(PG_FAST) >/dev/null; \
+		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
 		$(IMAGE) scripts/test-db-tests.sh
@@ -72,7 +72,7 @@ test-db-only:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		docker.io/library/postgres:17 -c max_connections=400 $(PG_FAST) >/dev/null; \
+		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
 		$(IMAGE) cargo test $(T) -- --nocapture

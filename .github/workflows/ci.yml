@@ -55,7 +55,7 @@ jobs:
       - name: PostgreSQL
         run: |
           docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=test \
-            docker.io/library/postgres:17 -c max_connections=400
+            docker.io/library/postgres:17 -c max_connections=1000
           until docker exec pg pg_isready -U postgres; do sleep 1; done
       - run: scripts/test-db-tests.sh
         env:

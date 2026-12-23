@@ -870,17 +870,26 @@ async fn too_many_revocations_leave_no_device_approved_at_a_host() {
     let (_, honest) = a.call("GET", &path, None, None).await;
     let fid = phone.fid.to_string();
     let root = phone.key.verifying_key().fingerprint();
-    let ask = async |list: &Value| {
+    let ask = async |list: &Value, want: (bool, bool), what: &str| {
+        let asked = mesh.approval_fetches();
         mesh.answer_approvals(Some(list.clone()));
         later(&b, 11).await;
         for token in &tokens {
             assert_eq!(chat_ok(&b, token).await, StatusCode::OK);
         }
+        eventually("the list is asked for", async || {
+            mesh.approval_fetches() > asked
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        (
-            device_at(&b, &phone).await.0,
-            device_at(&b, &tablet).await.0,
-        )
+        eventually(what, async || {
+            let now = (
+                device_at(&b, &phone).await.0,
+                device_at(&b, &tablet).await.0,
+            );
+            now == want
+        })
+        .await;
     };
     let mut many = honest.clone();
     for n in 0..60 {
@@ -888,15 +897,15 @@ async fn too_many_revocations_leave_no_device_approved_at_a_host() {
         let items = many["items"].as_array_mut().unwrap();
         items.push(serde_json::to_value(st.unwrap()).unwrap());
     }
-    assert_eq!(ask(&many).await, (false, false));
-    assert_eq!(ask(&honest).await, (false, false), "not served any more");
+    ask(&many, (false, false), "too many").await;
+    ask(&honest, (false, false), "not served any more").await;
     // The user's own revocation settles it.
     let kept = &honest["items"][1];
     let mut real = honest.clone();
     let st = revocation(&tablet, &phone, &phone, &[kept]);
     real["items"].as_array_mut().unwrap().push(st);
-    assert_eq!(ask(&real).await, (false, true));
-    assert_eq!(ask(&honest).await, (false, true));
+    ask(&real, (false, true), "the user's own").await;
+    ask(&honest, (false, true), "it stays").await;
 }
 
 #[tokio::test]

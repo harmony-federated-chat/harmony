@@ -323,11 +323,13 @@ impl Node {
             .execute(&admin)
             .await
             .unwrap();
-        // Postgres allows 100 connections by default and every node holds a pool.
+        // The connections of PostgreSQL are limited, and every node holds a pool.
         admin.close().await;
         let set_path = format!("SET search_path TO {schema}");
         let pool = PgPoolOptions::new()
             .max_connections(5)
+            // Many worlds share one PostgreSQL: what they do not use is given back.
+            .idle_timeout(Duration::from_secs(3))
             .acquire_timeout(Duration::from_secs(10))
             .after_connect(move |conn, _| {
                 let set_path = set_path.clone();
