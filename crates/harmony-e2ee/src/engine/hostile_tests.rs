@@ -1813,3 +1813,42 @@ fn a_host_can_note_only_so_many_unused_groups() {
     e.note_group_home(&gid(1), &home("evil.example")).unwrap();
     e.note_group_home(&gid(10_002), &home("c.example")).unwrap();
 }
+
+/// J12: a group's id says which host's it is, so another host's claim does not get it, also
+/// while nothing was read or written in the group.
+#[test]
+fn another_host_cannot_take_an_unused_group() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let lease = GroupNeeded {
+        lease_id: "l".into(),
+        kind: GroupKind::Scope,
+        community_id: Some(COMMUNITY.into()),
+        scope_id: Some(B64(vec![0xAB; 32])),
+        channel_id: None,
+        expires_at: u64::MAX,
+    };
+    let home = |host: &str| Home {
+        host: host.into(),
+        community_id: Some(COMMUNITY.into()),
+        channel_id: None,
+    };
+    let e = w.engine(&a);
+    let gid = e.create_group("c.example", &lease).unwrap().group_id;
+    let r = e.gives_way(&gid, &home("evil.example"));
+    assert!(matches!(r, Err(E2eeError::GroupMismatch)), "{r:?}");
+    // Somebody who named the id first does not keep the device out of the real group.
+    let early = gid.clone();
+    e.forget_group(&gid).unwrap();
+    e.storage
+        .put(
+            &format!("home/group/{early}"),
+            &serde_json::to_vec(&home("evil.example")).unwrap(),
+        )
+        .unwrap();
+    assert!(e.gives_way(&early, &home("c.example")).unwrap());
+    // An id of an older version names no host: as before.
+    let old = B64(vec![7; 16]);
+    e.note_group_home(&old, &home("c.example")).unwrap();
+    assert!(e.gives_way(&old, &home("evil.example")).unwrap());
+}

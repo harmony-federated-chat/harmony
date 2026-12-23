@@ -1058,7 +1058,7 @@ impl<S: Storage> E2eeEngine<S> {
         );
         ext.check_shape()?;
         self.check_personal(host, &ext)?;
-        let gid = B64(self.random::<16>()?.to_vec());
+        let gid = channel::group_id(host, self.random()?);
         let extensions = Extensions::from_vec(vec![
             ext.to_extension()?,
             Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(

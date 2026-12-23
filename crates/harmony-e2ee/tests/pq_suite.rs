@@ -153,7 +153,7 @@ fn legacy_welcomes_are_rejected() {
     let resolver = w.resolver.clone();
     let err = w
         .engine(&a)
-        .process_welcome("other.example", &item, &g, &resolver)
+        .process_welcome(common::HOST, &item, &g, &resolver)
         .unwrap_err();
     assert!(
         matches!(&err, E2eeError::Profile(m) if m.contains("ciphersuite")),

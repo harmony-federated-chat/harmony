@@ -17,11 +17,29 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{E2eeEngine, GroupRecord, group_key};
 use crate::group_ext::{ChannelGroup, GroupExt, Home};
 use crate::storage::Storage;
 use crate::{B64, E2eeError};
+
+/// The id of a new group at `host`: `random`, and the start of its hash with the host's
+/// domain, so that no other host can pass the group off as its own (spec §4.3.4).
+pub(super) fn group_id(host: &str, random: [u8; 8]) -> B64 {
+    let mut hash = Sha256::new();
+    hash.update(b"harmony group id v1\0");
+    hash.update(random);
+    hash.update(host.as_bytes());
+    B64([&random[..], &hash.finalize()[..8]].concat())
+}
+
+/// Whether `gid` was made for `host`. Not for one of an older version, which is all random.
+fn names_host(gid: &B64, host: &str) -> bool {
+    gid.0
+        .first_chunk()
+        .is_some_and(|random| group_id(host, *random) == *gid)
+}
 
 fn group_home_key(gid: &B64) -> String {
     format!("home/group/{gid}")
@@ -312,11 +330,14 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Whether the id of the group is known from elsewhere, but was never used there: another
     /// host may have named it first to keep this device out of the real group. Then
-    /// [`Self::give_way`] once the new group is checked. An id that was used is refused.
+    /// [`Self::give_way`] once the new group is checked. An id that was used is refused, and
+    /// so is one that names the host it is known at ([`group_id`]): that one is its own.
     pub(super) fn gives_way(&self, gid: &B64, home: &Home) -> Result<bool, E2eeError> {
         match self.group_home(gid)? {
             Some(known) if known != *home => {
-                if self.home_is_fixed(gid)? {
+                if self.home_is_fixed(gid)?
+                    || (known.host != home.host && names_host(gid, &known.host))
+                {
                     Err(E2eeError::GroupMismatch)
                 } else {
                     Ok(true)
