@@ -26,6 +26,8 @@ use serde_json::json;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::net::TcpListener;
 #[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::watch;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::time::{Instant, timeout_at};
 use url::{Url, form_urlencoded};
 
@@ -49,6 +51,7 @@ enum Confirm {
     Browser {
         open: Arc<dyn Fn(&str) + Send + Sync>,
         wait: Duration,
+        stop: Option<watch::Receiver<bool>>,
     },
     /// The ID token of a step-up the app already did ([`StepUpRedirect`]), or none.
     Proof(Option<String>),
@@ -74,8 +77,21 @@ impl StepUpPrompt {
             confirm: Confirm::Browser {
                 open: Arc::new(open),
                 wait,
+                stop: None,
             },
         }
+    }
+
+    /// The same, but the wait for the user ends with [`LoginError::Denied`] once the sender of
+    /// `stop` says `true`: a "Cancel" in the app. A request that was sent already goes on: one
+    /// that needs no confirmation, and the one with the proof.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn stopped_by(mut self, stop: watch::Receiver<bool>) -> Self {
+        if let Confirm::Browser { stop: s, .. } = &mut self.confirm {
+            *s = Some(stop);
+        }
+        self
     }
 
     /// The proof of a step-up the app did itself ([`StepUpRedirect::parse_callback_url`]),
@@ -387,14 +403,21 @@ where
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        Confirm::Browser { open, wait } => {
+        Confirm::Browser { open, wait, stop } => {
             let (status, body) = send(None).await?;
             let Some(nonce) = (status == 401).then(|| parse_challenge(&body)).flatten() else {
                 return Ok((status, body));
             };
-            let login = StepUpLogin::start(http, server_url, hsat, &nonce).await?;
-            open(login.authorize_url());
-            let token = login.complete(*wait).await?;
+            let confirm = async {
+                let login = StepUpLogin::start(http, server_url, hsat, &nonce).await?;
+                open(login.authorize_url());
+                login.complete(*wait).await
+            };
+            let token = tokio::select! {
+                biased;
+                () = stopped(stop.clone()) => Err(LoginError::Denied("cancelled".into())),
+                token = confirm => token,
+            }?;
             let (status, body) = send(Some(token)).await?;
             if status == 401 && parse_challenge(&body).is_some() {
                 return Err(LoginError::Protocol(
@@ -404,6 +427,17 @@ where
             Ok((status, body))
         }
     }
+}
+
+/// Ends once `stop` says so; without one, never.
+#[cfg(not(target_arch = "wasm32"))]
+async fn stopped(stop: Option<watch::Receiver<bool>>) {
+    if let Some(mut stop) = stop
+        && stop.wait_for(|stop| *stop).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Turns the final answer of [`run_sensitive`] into an error unless it is a success.
@@ -460,6 +494,56 @@ mod tests {
         .unwrap();
         assert_eq!((status, body.as_slice()), (200, b"fine".as_slice()));
     }
+    /// "Cancel" ends the wait for the browser, not a request that is on its way.
+    #[tokio::test]
+    async fn a_cancelled_confirmation_ends_the_wait_and_sends_nothing_more() {
+        crate::tls::install_crypto_provider();
+        let app = axum::Router::new().route(
+            STEP_UP_PATH,
+            axum::routing::post(|| async {
+                axum::Json(json!({ "authorize_url": "https://idp.test/" }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let challenge = json!({ "type": "sensitive_action_required", "nonce": "n".repeat(43), "max_auth_age": 120 });
+        for challenged in [true, false] {
+            let (cancel, stop) = watch::channel(false);
+            let opened = Arc::new(watch::Sender::new(cancel));
+            let on_open = Arc::clone(&opened);
+            let prompt = StepUpPrompt::new(
+                move |_| {
+                    let _ = on_open.borrow().send(true);
+                },
+                Duration::from_mins(1),
+            )
+            .stopped_by(stop);
+            let sent = std::sync::atomic::AtomicUsize::new(0);
+            let http = reqwest::Client::new();
+            let hsat = Hsat::new("h");
+            let run = run_sensitive(&http, &url, &hsat, &prompt, |_| {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = if challenged {
+                    (401, challenge.to_string().into_bytes())
+                } else {
+                    // Cancelled while it is on its way: it is done all the same.
+                    let _ = opened.borrow().send(true);
+                    (200, Vec::new())
+                };
+                async move { Ok(answer) }
+            });
+            let done = tokio::time::timeout(Duration::from_secs(10), run).await;
+            let done = done.expect("the wait ends");
+            if challenged {
+                assert!(matches!(done, Err(LoginError::Denied(_))), "{done:?}");
+            } else {
+                assert_eq!(done.unwrap().0, 200);
+            }
+            assert_eq!(sent.into_inner(), 1);
+        }
+    }
+
     /// The proofs `send` was called with, and the answers it gives in turn.
     async fn run_with(
         prompt: &StepUpPrompt,
