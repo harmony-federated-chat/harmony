@@ -304,6 +304,13 @@ impl World {
         })
     }
 
+    /// Gives back the connections to the database, of which there are 400 for all tests: the
+    /// servers go on until the test is over, and one test may need many worlds.
+    async fn close(self) {
+        self.a.pool.close().await;
+        self.b.pool.close().await;
+    }
+
     async fn start(&self, actor: Actor, store: MemoryStore) -> Device {
         let at_home = actor.fid.domain() == "a.test";
         let a_url = if at_home {
@@ -628,6 +635,8 @@ async fn a_session_that_could_not_be_checked_is_looked_at_again() {
             desktop.client.pending_sign_outs().await.unwrap(),
             Vec::<String>::new()
         );
+        desktop.client.close();
+        w.close().await;
     }
 }
 
@@ -1441,14 +1450,15 @@ async fn fails_once(step: (&'static str, &'static str, bool), way: bool) {
     // From when the provider has the revocation, though the device may not know it.
     let mut from = w.writes();
     let desktop = w.restart(desktop).await;
-    if first.is_err() {
+    // Refused, not answered: that is found out at once.
+    let refused = first.unwrap().key == KeyRemoval::Pending;
+    assert_eq!(refused, step == ("POST", "/me/approvals", false));
+    if refused {
         (desktop.client)
             .report_lost(&[phone.id()], &[], &confirmed())
             .await
             .unwrap();
-        if !step.2 {
-            from = w.writes();
-        }
+        from = w.writes();
     }
     let desktop = w.restart(desktop).await;
     until("the key is replaced", async || {
@@ -1477,6 +1487,7 @@ async fn fails_once(step: (&'static str, &'static str, bool), way: bool) {
     assert!(!needs_new_way(&desktop).await);
     w.is_safe(&code).await;
     desktop.client.close();
+    w.close().await;
 }
 
 /// Two devices report the same loss at once: one key comes out of it, on both.

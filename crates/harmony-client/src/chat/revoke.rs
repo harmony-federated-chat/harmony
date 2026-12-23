@@ -756,6 +756,13 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Whether the provider's statements approve none of `sessions`.
+    async fn none_counts(&self, sessions: &BTreeSet<String>) -> ChatResult<bool> {
+        let (statements, _) = served(&self.api, &self.me.fid).await?;
+        let approved = (self.engine.lock().await).approved_sessions(&statements)?;
+        Ok(approved.is_disjoint(sessions))
+    }
+
     fn owed_sign_outs(engine: &E2eeEngine<S>) -> ChatResult<Vec<String>> {
         Self::noted(engine, TO_SIGN_OUT)
     }
@@ -1200,11 +1207,25 @@ impl<S: ClientStorage> ChatClient<S> {
             return Err(why);
         }
         self.inner.retire_elsewhere_soon(sessions.clone());
+        let mut key = KeyRemoval::Pending;
+        let mut backup = None;
+        // Perhaps only the answer was lost.
+        if self.inner.none_counts(&sessions).await.unwrap_or(false) {
+            key = KeyRemoval::Revoked;
+            self.inner.owe_sign_out(&sessions, false).await?;
+            // Nothing is left to confirm, unless the backup key is still to be replaced.
+            let unasked = StepUpPrompt::with_proof(None);
+            let again = self.inner.take_away_lost(target, &unasked).await;
+            backup = again.ok().map(|taken| taken.backup);
+        }
         self.inner.tell_pending(&*self.engine().lock().await)?;
         Ok(LostReport {
-            key: KeyRemoval::Pending,
+            key,
             sessions: sessions.into_iter().collect(),
-            backup: self.inner.backup_key().await,
+            backup: match backup {
+                Some(backup) => backup,
+                None => self.inner.backup_key().await,
+            },
         })
     }
 
