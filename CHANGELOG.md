@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
+- Web client library: the saved session and the encryption state could be stored empty, when the WebAssembly memory grew while a record was encrypted.
 - Client library: a `FileStore` locks its file while it lives and writes, so that a second program cannot overwrite the encryption state of the first (`FileStore::IN_USE`).
 - Web client library: a second browser tab can no longer overwrite the newer encryption state of the first. The engine record has a counter; a refused write stops the store and the app gets `storeTaken`. `ChatClient.close` now returns a promise that resolves once everything is stored.
 - Web client library: signing out, or a session the server ended, deletes the session's keys from the browser.

@@ -160,7 +160,10 @@ export async function drop_key_unless(db, prefix) {
 }
 
 // The key is looked up every time: a sign-out, also in another tab, deletes it.
-export async function seal(db, aad, plain) {
+// `plain` and `data` are views into the wasm memory, which is detached when that grows: they are
+// copied before the first await, or an empty record could be stored.
+export async function seal(db, aad, bytes) {
+  const plain = bytes.slice();
   const key = await local_key(db);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const params = { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) };
@@ -171,7 +174,8 @@ export async function seal(db, aad, plain) {
   return out;
 }
 
-export async function open(db, aad, data) {
+export async function open(db, aad, sealed) {
+  const data = sealed.slice();
   const key = await local_key(db);
   if (data.length < 12) {
     throw new Error("the record is too short");
