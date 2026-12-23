@@ -3607,7 +3607,7 @@ impl<S: Storage> E2eeEngine<S> {
         let raw = self.storage.get(&key)?;
         let cached = CachedApprovals {
             digest: digest_of(statements, raw.as_deref(), self.told_raw(fid)?.as_deref()),
-            until: ignored_until(statements, now),
+            until: ignored_until(statements, now).min(crowded_until(&judgement, statements, now)),
             judgement: judgement.clone(),
         };
         self.approval_cache().insert(fid.to_owned(), cached);
@@ -3709,6 +3709,22 @@ fn ignored_until(statements: &Statements, now: u64) -> u64 {
         .chain(statements.revocations.iter().map(|s| s.issued_at))
         .filter(|at| too_far_ahead(*at, now))
         .map(|at| at.saturating_sub(MAX_AHEAD_MS))
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
+/// When the next of the revocations that others wait for is not dated ahead any more, if there are
+/// too many that wait.
+fn crowded_until(judgement: &Judgement, statements: &Statements, now: u64) -> u64 {
+    let Judgement::Approvals(set) = judgement else {
+        return u64::MAX;
+    };
+    if !set.is_crowded() {
+        return u64::MAX;
+    }
+    (statements.revocations.iter().chain(&set.pins()))
+        .map(|r| r.issued_at)
+        .filter(|at| *at > now)
         .min()
         .unwrap_or(u64::MAX)
 }

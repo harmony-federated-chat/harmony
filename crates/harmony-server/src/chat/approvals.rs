@@ -359,7 +359,7 @@ impl<'a> Change<'a> {
         let after = ApprovalSet::evaluate(fid, &all, &View::at(clock()).pinning(pinned))
             .ok_or_else(no_chain)?;
         // First: beyond the limit nobody is approved, and that is not what is wrong.
-        if !after.overfull().is_empty() {
+        if !after.overfull().is_empty() || after.is_crowded() {
             return Err(ChatError::limit("device revocations"));
         }
         for st in &new.approvals {
@@ -1009,7 +1009,7 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
             tracing::warn!(%fid, "device approvals from before a newer root");
             return Ok(());
         }
-        if !s.overfull().is_empty() {
+        if !s.overfull().is_empty() || s.is_crowded() {
             // No honest provider has so many. Which one is not kept must not be up to it.
             tracing::warn!(%fid, "too many device revocations: no device is approved");
         }

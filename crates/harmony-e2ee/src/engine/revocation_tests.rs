@@ -67,6 +67,13 @@ impl CertResolver for Fetching {
         (self.copy.lock().unwrap().clone()).map_or(Lookup::Pending, Lookup::Found)
     }
 
+    fn known_approvals(&self, fid: &harmony_core::fid::Fid) -> Option<Statements> {
+        if fid.to_string() != ALICE {
+            return self.server.known_approvals(fid);
+        }
+        self.copy.lock().unwrap().clone()
+    }
+
     fn forget_approvals(&self, fid: &harmony_core::fid::Fid) {
         if fid.to_string() == ALICE {
             *self.asked.lock().unwrap() += 1;
@@ -272,6 +279,40 @@ fn a_pin_outlives_one_in_its_place_that_is_dated_ahead() {
     assert_eq!(known.revocations, [earlier]);
 }
 
+/// P2: for a clock that is behind too many wait for a later date. That holds everybody only until
+/// then, with the same list and without a restart.
+#[test]
+fn too_many_that_wait_for_a_date_hold_nobody_after_it() {
+    let mut w = World::new();
+    let (a1, a2, b, _, _) = two_groups(&mut w);
+    let first = w.revocation(&a1, &[&a2]);
+    let root: [u8; 32] = first.root.as_slice().try_into().unwrap();
+    let lost: [u8; 32] = first.revoked[0].as_slice().try_into().unwrap();
+    let now = w.clock.ms();
+    for n in 0..60_u8 {
+        let mut named = vec![lost];
+        named.extend((n / 30 * 30..=n).map(|i| [i; 32]));
+        let key = &w.identities[&a1].0;
+        let at = now + 1000 + u64::from(n);
+        let r = Revocation::sign(key, ALICE, &root, &named, &[], "lost", at).unwrap();
+        w.resolver.publish_revocation(r);
+    }
+    let statements = w.resolver.statements(ALICE);
+    let sessions = |w: &mut World| {
+        let Judgement::Approvals(set) = w.engine(&b).judge(ALICE, &statements).unwrap() else {
+            panic!("alice has a root");
+        };
+        set.sessions().len()
+    };
+    assert_eq!(sessions(&mut w), 0);
+    assert_eq!(pin(&mut w, &b).overfull, []);
+    assert_eq!(sessions(&mut w), 0);
+    w.clock.advance(1059);
+    assert_eq!(sessions(&mut w), 1);
+    w.clock.advance(7 * 24 * 3600 * 1000);
+    assert_eq!(sessions(&mut w), 1);
+}
+
 /// L2: the server publishes a root for alice that is dated years ahead.
 #[test]
 fn a_root_dated_years_ahead_does_not_prevent_a_fresh_start() {
@@ -440,6 +481,31 @@ fn the_provider_is_asked_when_it_is_this_devices_turn() {
         assert_eq!(pin(&mut w, &b).revocations.len(), 1);
         assert!(!w.engine(&b).ask_now(None));
     }
+}
+
+/// P4: without a copy of the list a message starts no question before this device's turn.
+#[test]
+fn a_message_without_a_copy_of_the_list_asks_nobody() {
+    let mut w = World::new();
+    let (a1, a2, b, one, two) = two_groups(&mut w);
+    let server = Fetching::new(&w);
+    let r = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(r.clone());
+    let c = claim(&w, r);
+    *server.copy.lock().unwrap() = None;
+    assert!(tell(&mut w, &a1, &b, &one, c, &server));
+    assert_eq!(*server.wanted.lock().unwrap(), 0);
+    w.engine(&b).ask_after(ALICE, 20_000);
+    for gid in [&one, &two] {
+        settle(&mut w, &b, gid, &server).unwrap_err();
+        assert_eq!(held(&mut w, &b, gid), Some(a2.clone()));
+    }
+    assert_eq!(*server.wanted.lock().unwrap(), 0);
+    w.clock.advance(20_000);
+    server.answer();
+    settle(&mut w, &b, &one, &server).unwrap_err();
+    assert!(*server.wanted.lock().unwrap() > 0);
+    assert_eq!(pin(&mut w, &b).revocations.len(), 1);
 }
 
 /// L3 a: with an honest server, the thief alone can cause a pause until it has answered, once.

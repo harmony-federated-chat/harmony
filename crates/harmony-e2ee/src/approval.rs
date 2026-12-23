@@ -561,8 +561,12 @@ pub struct ApprovalSet {
     /// The hashes of all revocations surely in force, also of those not in `in_force`.
     applied: BTreeSet<Hash>,
     overfull: BTreeSet<Hash>,
+    crowded: bool,
     /// The signer and the hash of every statement that surely counts, and fits.
     counting: Vec<(Hash, Hash)>,
+    /// The same of the revocations that are superfluous only because of a later one: whoever
+    /// ignores that one for its date needs them. Those of the latest first.
+    spare: Vec<(Hash, Hash)>,
 }
 
 /// An approval with a valid signature by a key that has, or had, a chain from the root.
@@ -643,8 +647,8 @@ impl ApprovalSet {
     /// A revocation that came by message ([`View::claims`]) is never in force. It makes disputed
     /// what it would take away, unless a served one takes the power of its signer.
     ///
-    /// If more is in force than is kept ([`Self::overfull`]), or more is served than is checked,
-    /// everybody is disputed: what is left out may be the revocation that counts.
+    /// If more is in force than is kept ([`Self::overfull`], [`Self::is_crowded`]), or more is
+    /// served than is checked, everybody is disputed: what is left out may be the revocation that counts.
     #[must_use]
     pub fn evaluate(fid: &str, statements: &Statements, view: &View<'_>) -> Option<Self> {
         let usual =
@@ -717,16 +721,15 @@ impl ApprovalSet {
         let left = outcome(root, &approvals, &revocations, &against, false);
 
         let replaced = superseded(&approvals, &revocations, &sure.revocations, u64::MAX);
-        let (in_force, mut excess) = kept(&revocations, &sure.revocations, &replaced);
+        let (in_force, excess) = kept(&revocations, &sure.revocations, &replaced);
         let by_now = superseded(&approvals, &revocations, &sure.revocations, now);
-        let (waiting, more) = waiting(&revocations, &replaced, &by_now);
-        excess.extend(more);
+        let (waiting, crowded) = waiting(&revocations, &replaced, &by_now);
         let mut overfull = limits.overfull;
         overfull.retain(|k| !is_settled(k, &approvals, &revocations, &in_force, &possible));
         overfull.extend(excess);
 
         let mut approvers = BTreeSet::new();
-        if overfull.is_empty() && !limits.unread {
+        if overfull.is_empty() && !crowded && !limits.unread {
             approvers = (left.named.iter())
                 .filter(|key| !revoked(&against, key))
                 .copied()
@@ -748,6 +751,15 @@ impl ApprovalSet {
             .map(|i| (approvals[*i].signer, approvals[*i].hash))
             .chain((in_force.iter()).map(|i| (revocations[*i].signer, revocations[*i].hash)))
             .collect();
+        let whenever = superseded(&approvals, &revocations, &sure.revocations, 0);
+        let mut spare: Vec<(usize, usize)> = (replaced.iter())
+            .filter(|(earlier, _)| !whenever.contains_key(earlier))
+            .map(|(earlier, later)| (*earlier, *later))
+            .collect();
+        spare.sort_by_key(|(earlier, later)| {
+            let at = |i: &usize| revocations[*i].st.issued_at;
+            std::cmp::Reverse((at(later), at(earlier), revocations[*earlier].hash))
+        });
         Self {
             root,
             root_issued_at: since,
@@ -765,7 +777,11 @@ impl ApprovalSet {
                 .map(|i| revocations[*i].hash)
                 .collect(),
             overfull,
+            crowded,
             counting,
+            spare: (spare.iter())
+                .map(|(i, _)| (revocations[*i].signer, revocations[*i].hash))
+                .collect(),
         }
     }
 
@@ -851,6 +867,13 @@ impl ApprovalSet {
         &self.overfull
     }
 
+    /// Whether everybody is disputed because a signer has too many revocations that wait for the
+    /// date of another one. That is up to the clock and ends by itself, so it is not remembered.
+    #[must_use]
+    pub const fn is_crowded(&self) -> bool {
+        self.crowded
+    }
+
     /// The revocation in force that names this key.
     #[must_use]
     pub fn revoked_by(&self, fingerprint: &[u8; 32]) -> Option<&Revocation> {
@@ -865,13 +888,25 @@ impl ApprovalSet {
     }
 
     /// The hashes of the counting statements that `keys` signed: what a revocation of these keys
-    /// lists in `keep` if everything they did so far is to stay.
+    /// must list in `keep` if everything they did so far is to stay.
     #[must_use]
     pub fn statements_by(&self, keys: &[[u8; 32]]) -> Vec<[u8; 32]> {
         (self.counting.iter())
             .filter(|(signer, _)| keys.contains(signer))
             .map(|(_, hash)| *hash)
             .collect()
+    }
+
+    /// [`Self::statements_by`], and as far as they fit the revocations by `keys` that are
+    /// superfluous because of one with a later date. Somebody whose clock is behind may ignore
+    /// that one, and the earlier one must not be void then.
+    #[must_use]
+    pub fn keep_for(&self, keys: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        let mut keep = self.statements_by(keys);
+        let room = MAX_KEEP.saturating_sub(keep.len());
+        let spare = self.spare.iter().filter(|(by, _)| keys.contains(by));
+        keep.extend(spare.map(|(_, hash)| *hash).take(room));
+        keep
     }
 }
 
@@ -1193,13 +1228,14 @@ fn kept(
     (kept, excess)
 }
 
-/// The revocations that are `replaced`, but not `by_now`, and the signers of those that are too
-/// many. They count for no other limit, as they say nothing more.
+/// The revocations that are `replaced`, but not `by_now`, and whether a signer has too many. They
+/// count for no other limit, as they say nothing more. Those known before stay, however many: what
+/// they say must not be lost when the clock goes back.
 fn waiting(
     revocations: &[Revoking<'_>],
     replaced: &BTreeMap<usize, usize>,
     by_now: &BTreeMap<usize, usize>,
-) -> (Vec<usize>, BTreeSet<Hash>) {
+) -> (Vec<usize>, bool) {
     let mut all: Vec<usize> = (replaced.keys().copied())
         .filter(|i| !by_now.contains_key(i))
         .collect();
@@ -1208,17 +1244,13 @@ fn waiting(
         (r.source != Source::Pinned, r.st.issued_at, r.hash)
     });
     let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
-    let mut excess = BTreeSet::new();
     all.retain(|i| {
-        let signer = revocations[*i].signer;
-        let n = count.entry(signer).or_default();
+        let n = count.entry(revocations[*i].signer).or_default();
         *n += 1;
-        if *n > MAX_REVOCATIONS {
-            excess.insert(signer);
-        }
-        *n <= MAX_REVOCATIONS
+        *n <= MAX_REVOCATIONS || (revocations[*i].source == Source::Pinned && *n <= MAX_READ)
     });
-    (all, excess)
+    let crowded = count.values().any(|n| *n > MAX_REVOCATIONS);
+    (all, crowded)
 }
 
 /// Whether what `signer` signed beyond the limit counts for nothing by now: a kept revocation takes
@@ -2324,10 +2356,138 @@ mod tests {
             let known = quick_pinning(&st, &served, &pins, NOW);
             for set in [&known, &quick_pinning(&st, &served, &[], NOW)] {
                 assert_eq!(set.has_disputes(), full, "{n}");
-                assert!(set.pins().len() <= 2 + MAX_REVOCATIONS, "{n}");
+                assert_eq!(set.is_crowded(), full, "{n}");
+                assert!(set.overfull().is_empty(), "{n}");
                 assert_eq!(set.sessions().len(), if full { 0 } else { 3 }, "{n}");
             }
             pins = known.pins();
+        }
+    }
+
+    /// Too many that wait are a matter of the clock: it ends by itself, and nothing is remembered.
+    #[test]
+    fn too_many_that_wait_are_only_too_many_until_the_clock_is_past_them() {
+        const N: u8 = 60;
+        let (a, _, c, mut st) = family();
+        let devices: Vec<SigningKey> = (10..10 + N).map(key).collect();
+        let mut served = vec![quick_revoke(&a, fp(&a), &[fp(&c)], &[])];
+        let mut named = vec![fp(&c)];
+        for (n, k) in devices.iter().enumerate() {
+            st.push(quick_approve(&a, &format!("x{n}"), k));
+            if named.len() == MAX_REVOKED {
+                named = vec![fp(&c)];
+            }
+            named.push(fp(k));
+            let mut r = quick_revoke(&a, fp(&a), &named, &[]);
+            r.issued_at = NOW + 1 + n as u64;
+            served.push(r);
+        }
+        let end = NOW + u64::from(N);
+        // At once, and one after the other.
+        let mut one_by_one = quick_pinning(&st, &served[..1], &[], NOW);
+        for n in 1..=served.len() {
+            one_by_one = quick_pinning(&st, &served[..n], &one_by_one.pins(), NOW);
+        }
+        for (gradual, full) in [
+            (true, one_by_one),
+            (false, quick_pinning(&st, &served, &[], NOW)),
+        ] {
+            assert!(full.sessions().is_empty() && full.is_disputed(&fp(&a)));
+            assert!(full.is_crowded() && full.overfull().is_empty());
+            for (now, sessions) in [(NOW, 0), (end, 2), (end + 7 * MAX_AHEAD_MS, 2)] {
+                let set = quick_pinning(&st, &served, &full.pins(), now);
+                assert_eq!(set.sessions().len(), sessions, "{now}");
+                assert_eq!(set.is_crowded(), sessions == 0);
+            }
+            if gradual {
+                // What was pinned before is not given up for the number.
+                assert!(full.pins().contains(&served[0]));
+                assert_eq!(full.pins().len(), served.len());
+            }
+        }
+    }
+
+    /// Who revokes a device keeps also what another statement of that device has made superfluous:
+    /// for whom that one is dated too far ahead, the earlier one is the one that counts.
+    #[test]
+    fn a_revocation_keeps_what_waits_for_a_later_date() {
+        const T: u64 = 10 * MAX_AHEAD_MS;
+        let (a, b, c, st) = family();
+        let first = revoke_at(&b, &a, &[fp(&c)], &[], T - 5);
+        let thief = revoke_at(&b, &a, &[fp(&c), fp(&key(9))], &[], T + MAX_AHEAD_MS);
+        let mut served = vec![first.clone(), thief.clone()];
+        let set = eval_later(&eval(&st).unwrap(), &st, &served, T);
+        let must = [thief.hash().unwrap()];
+        assert_eq!(set.statements_by(&[fp(&b)]), must);
+        let keep = set.keep_for(&[fp(&b)]);
+        assert_eq!(keep, [must[0], first.hash().unwrap()]);
+        served.push(revoke_at(&a, &a, &[fp(&b)], &keep, T));
+        // The clock of this one is behind: it ignores the thief's.
+        let new = eval(&st).unwrap();
+        let behind = eval_later(&new, &st, &served, T - 1);
+        assert!(!behind.is_approver(&fp(&c)) && !behind.is_approver(&fp(&b)));
+        assert!(!behind.has_disputes() && behind.has_session("s1"));
+        // The same if it goes back.
+        let at_once = eval_later(&new, &st, &served, T);
+        assert!(!eval_later(&at_once, &st, &served, T - 1).is_approver(&fp(&c)));
+
+        // One in whose place is one of the same date or an earlier one is not needed.
+        let same = revoke_at(&b, &a, &[fp(&c), fp(&key(9))], &[], T - 5);
+        let set = eval_later(&new, &st, &[first, same.clone()], T);
+        assert_eq!(set.keep_for(&[fp(&b)]), [same.hash().unwrap()]);
+    }
+
+    /// As many as fit, those first that are ignored the longest.
+    #[test]
+    fn what_must_be_kept_comes_before_what_waits() {
+        let (a, b, _, mut st) = family();
+        for n in 0..MAX_KEEP - 3 {
+            let mut one = quick_approve(&b, &format!("x{n}"), &key(5));
+            one.issued_at = 30;
+            st.push(one);
+        }
+        let mut served = Vec::new();
+        for n in 1..=6_u8 {
+            let named: Vec<Fp> = (100..100 + n).map(|i| [i; 32]).collect();
+            let mut r = quick_revoke(&b, fp(&a), &named, &[]);
+            r.issued_at = 40 + u64::from(n);
+            served.push(r);
+        }
+        let set = quick_pinning(&st, &served, &[], NOW);
+        let must = set.statements_by(&[fp(&b)]);
+        assert_eq!(must.len(), MAX_KEEP - 2);
+        let keep = set.keep_for(&[fp(&b)]);
+        assert_eq!(keep.len(), MAX_KEEP);
+        assert_eq!(keep[..must.len()], must);
+        assert!(keep[must.len()..].iter().all(|h| !must.contains(h)));
+    }
+
+    /// No honest server serves a key as that of a device and of the backup. If one does, the key
+    /// has no more power than either, and one revocation takes all of it.
+    #[test]
+    fn a_key_in_both_roles_loses_both_at_once() {
+        let (a, b, _, mut st) = family();
+        let backup = vault_approver_key(&[7; 32]);
+        let vault = ApprovalStatement::sign(
+            &a,
+            FID,
+            ApprovalKind::Vault,
+            None,
+            &backup.verifying_key(),
+            "vault",
+            22,
+        );
+        st.push(vault.unwrap());
+        st.push(approve(&backup, "x", &backup, 23));
+        let all = Statements::from(st.clone());
+        let set = eval(&st).unwrap();
+        assert!(set.has_session("x") && set.vault_keys(&all).contains(&fp(&backup)));
+        for by in [&a, &b, &backup] {
+            let keep = set.keep_for(&[fp(&backup)]);
+            let gone = eval_with(&st, &[revoke(by, &a, &[&backup], &keep)], &[]);
+            assert!(!gone.is_approver(&fp(&backup)) && !gone.has_session("x"));
+            assert!(gone.vault_keys(&all).is_empty());
+            assert_eq!(gone.sessions().len(), 3);
         }
     }
 

@@ -194,7 +194,7 @@ impl<S: Storage> E2eeEngine<S> {
                     &self.device.fid,
                     &set.root,
                     keys,
-                    &set.statements_by(keys),
+                    &set.keep_for(keys),
                     reason,
                     self.now_ms(),
                 )

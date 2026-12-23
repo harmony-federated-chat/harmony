@@ -324,6 +324,35 @@ fn a_device_names_the_keys_it_revoked_before_again() {
     );
 }
 
+/// P3: the thief with a2 says once more what a2 said, dated a day ahead. When a2 is taken away,
+/// its own word stays for those whose clock is a little behind.
+#[test]
+fn a_revocation_keeps_the_earlier_one_of_a_thief_dated_ahead() {
+    let mut w = World::new();
+    let [a1, a2, a3, _] = row(&mut w);
+    let earlier = revoke(&mut w, &a2, &sign_out(&[&a3])).remove(0);
+    let now = w.clock.ms();
+    let root: [u8; 32] = earlier.root.as_slice().try_into().unwrap();
+    let mut named: Vec<[u8; 32]> = (earlier.revoked.iter())
+        .map(|k| k.as_slice().try_into().unwrap())
+        .collect();
+    named.push([1; 32]);
+    let keep: Vec<[u8; 32]> = (earlier.keep.iter())
+        .map(|k| k.as_slice().try_into().unwrap())
+        .collect();
+    let key = &w.identities[&a2].0;
+    let ahead = now + crate::approval::MAX_AHEAD_MS;
+    let thief = Revocation::sign(key, ALICE, &root, &named, &keep, "lost", ahead).unwrap();
+    w.resolver.publish_revocation(thief);
+    let signed = revoke(&mut w, &a1, &sign_out(&[&a2]));
+    assert!(signed[0].keep.contains(&B64(earlier.hash().unwrap().to_vec())));
+    let gone = fingerprint(&mut w, &a3);
+    for at in [now, now - 1] {
+        let set = ApprovalSet::evaluate(ALICE, &known(&w), &View::at(at)).unwrap();
+        assert!(!set.is_approver(&gone) && !set.has_disputes(), "{at}");
+    }
+}
+
 #[test]
 fn a_revoked_device_learns_who_did_it() {
     let mut w = World::new();
