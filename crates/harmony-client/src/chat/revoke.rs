@@ -770,7 +770,13 @@ impl<S: ClientStorage> ChatClient<S> {
         self.inner.settle_taken(&taken).await;
         self.inner.retire_elsewhere_soon(taken.sessions.clone());
         // Those without an approved key, and all of them at an old server.
-        self.end_sessions(&taken.sessions).await?;
+        if let Err(err) = self.end_sessions(&taken.sessions).await {
+            if taken.key != KeyRemoval::Revoked {
+                return Err(err);
+            }
+            // The statement ended those that had a key; the user is not to do it again.
+            tracing::warn!(%err, "ending the sessions of lost devices failed");
+        }
         Ok(LostReport {
             key: taken.key,
             sessions: taken.sessions.into_iter().collect(),
