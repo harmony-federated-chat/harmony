@@ -24,7 +24,7 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatError, ChatEvents, Event, KeyRemoval, LostBackup, NewInvite,
-    StaticTokenSource, set_request_key_wait, signed_out_by,
+    SignedOutTrace, StaticTokenSource, set_request_key_wait, signed_out_by,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::IdCsr;
@@ -875,7 +875,15 @@ async fn a_lost_device_takes_along_what_the_user_does_not_know() {
         .storage_for_tests(|s| s.export().unwrap())
         .await;
     let store = MemoryStore::import(&store).unwrap();
-    assert_eq!(signed_out_by(&w.home.0, store).await.unwrap(), Some(by));
+    assert_eq!(
+        signed_out_by(&w.home.0, store).await.unwrap().as_ref(),
+        Some(&by)
+    );
+    // What it keeps without its keys says the same.
+    let trace = laptop.client.signed_out_trace().await.unwrap();
+    let kept = serde_json::to_string(&trace).unwrap();
+    let trace: SignedOutTrace = serde_json::from_str(&kept).unwrap();
+    assert_eq!(trace.signed_out_by().await.unwrap(), Some(by));
     assert_eq!(phone.client.signed_out_by().await.unwrap(), None);
 }
 

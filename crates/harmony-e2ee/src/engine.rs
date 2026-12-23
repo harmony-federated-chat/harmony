@@ -75,7 +75,7 @@ mod trust;
 pub use backup::OldVaultRead;
 pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
-pub use revoke::{ApprovedDevice, OwedRevocation, Revoke, RevokedHere};
+pub use revoke::{ApprovedDevice, DeviceTrace, OwedRevocation, Revoke, RevokedHere};
 pub use trust::{Held, HoldReason};
 use trust::{HeldLeaf, KNOWN_NOTED};
 

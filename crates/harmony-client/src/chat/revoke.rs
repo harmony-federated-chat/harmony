@@ -15,10 +15,10 @@ use harmony_core::fid::Fid;
 use harmony_e2ee::B64;
 use harmony_e2ee::approval::{ApprovalKind, Revocation, Statements};
 use harmony_e2ee::wire::DeviceRef;
-use harmony_e2ee::{ApprovedDevice, OwedRevocation, Revoke};
+use harmony_e2ee::{ApprovedDevice, DeviceTrace, OwedRevocation, Revoke, RevokedHere};
 use harmony_e2ee::{E2eeEngine, E2eeError, Lookup};
 use reqwest::Method;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -216,16 +216,38 @@ fn signed_out_here<S: ClientStorage>(
     let Some(found) = engine.revoked_here(statements)? else {
         return Ok(None);
     };
-    let name = match &found.by_session {
-        Some(session) => names(engine)?.remove(session),
-        None => None,
-    };
-    Ok(Some(SignedOutBy {
+    Ok(Some(with_name(found, &names(engine)?)))
+}
+
+fn with_name(found: RevokedHere, names: &BTreeMap<String, String>) -> SignedOutBy {
+    SignedOutBy {
+        name: (found.by_session.as_ref()).and_then(|s| names.get(s).cloned()),
         session_id: found.by_session,
-        name,
         at: found.at,
         reason: found.reason,
-    }))
+    }
+}
+
+/// What a device that was signed out may keep, to ask later who did it: no key and no message is
+/// in it ([`ChatClient::signed_out_trace`]).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SignedOutTrace {
+    server: String,
+    device: DeviceTrace,
+    names: BTreeMap<String, String>,
+}
+
+impl SignedOutTrace {
+    /// As [`signed_out_by`].
+    ///
+    /// # Errors
+    ///
+    /// If the server cannot be reached.
+    pub async fn signed_out_by(&self) -> ChatResult<Option<SignedOutBy>> {
+        let served = ask_signed_out(&self.server, self.device.fid()).await?;
+        let found = self.device.revoked(&served, super::now_ms())?;
+        Ok(found.map(|found| with_name(found, &self.names)))
+    }
 }
 
 /// Who signed out the device whose key storage this is, asked without its session, which the
@@ -239,11 +261,17 @@ pub async fn signed_out_by<S: ClientStorage>(
     storage: S,
 ) -> ChatResult<Option<SignedOutBy>> {
     let engine = E2eeEngine::load(storage, Box::new(super::now_ms))?;
+    let served = ask_signed_out(server_url, &engine.device().fid).await?;
+    signed_out_here(&engine, &served)
+}
+
+/// The statements of `fid`, asked without a session.
+async fn ask_signed_out(server_url: &str, fid: &str) -> ChatResult<Statements> {
     let url = format!(
         "{}{}{}",
         server_url.trim_end_matches('/'),
         super::http::BASE_PATH,
-        api_path!("/approvals/{}", engine.device().fid)
+        api_path!("/approvals/{}", fid)
     );
     let http = super::http_client().map_err(ChatError::Transport)?;
     let response = http.get(url).send().await?;
@@ -254,7 +282,7 @@ pub async fn signed_out_by<S: ClientStorage>(
     }
     let answer: Value =
         serde_json::from_slice(&bytes).map_err(|e| ChatError::protocol(e.to_string()))?;
-    signed_out_here(&engine, &read_served(&answer).0)
+    Ok(read_served(&answer).0)
 }
 
 impl<S: ClientStorage> Inner<S> {
@@ -1384,6 +1412,21 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the key storage fails.
     pub async fn pending_sign_outs(&self) -> ChatResult<Vec<String>> {
         Inner::owed_sign_outs(&*self.engine().lock().await)
+    }
+
+    /// What this device may keep once its keys are deleted, to ask at the next start who signed it
+    /// out: the statement may come only after the app was closed.
+    ///
+    /// # Errors
+    ///
+    /// If the key storage fails.
+    pub async fn signed_out_trace(&self) -> ChatResult<SignedOutTrace> {
+        let engine = self.engine().lock().await;
+        Ok(SignedOutTrace {
+            server: self.api().server().to_owned(),
+            device: engine.trace()?,
+            names: names(&engine)?,
+        })
     }
 
     /// Who signed out this device, if a statement says so ([`signed_out_by`] for an application

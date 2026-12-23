@@ -88,11 +88,13 @@ pub use push::{
     decrypt_push, generate_push_keys,
 };
 pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
-pub use revoke::{KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, signed_out_by};
+pub use revoke::{
+    KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, SignedOutTrace, signed_out_by,
+};
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
-pub use storage::FileStore;
+pub use storage::{FileStore, FileStoreStop};
 pub use storage::{Persist, Saved};
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 pub use voice::{

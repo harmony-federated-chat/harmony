@@ -71,6 +71,76 @@ pub struct RevokedHere {
     pub reason: String,
 }
 
+/// What tells later who revoked this device, without any of its keys: whose it was, the
+/// fingerprint of its key, and what it pinned of the actor's statements.
+#[derive(Serialize, Deserialize)]
+pub struct DeviceTrace {
+    fid: String,
+    key: B64,
+    pin: Option<Pin>,
+}
+
+impl std::fmt::Debug for DeviceTrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceTrace")
+            .field("fid", &self.fid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceTrace {
+    /// Whose device it was.
+    #[must_use]
+    pub fn fid(&self) -> &str {
+        &self.fid
+    }
+
+    /// As [`E2eeEngine::revoked_here`], at the time `now` (ms).
+    ///
+    /// # Errors
+    ///
+    /// If the statements show no valid root.
+    pub fn revoked(
+        &self,
+        statements: &Statements,
+        now: u64,
+    ) -> Result<Option<RevokedHere>, E2eeError> {
+        let set = set_of(&self.fid, statements, self.pin.as_ref(), now)?;
+        Ok(<[u8; 32]>::try_from(self.key.as_slice())
+            .ok()
+            .and_then(|own| who_revoked(&set, statements, &own)))
+    }
+}
+
+/// What the statements of `fid` come to.
+fn set_of(
+    fid: &str,
+    statements: &Statements,
+    pin: Option<&Pin>,
+    now: u64,
+) -> Result<std::sync::Arc<ApprovalSet>, E2eeError> {
+    match weigh(fid, statements, pin, now, &[]) {
+        Judgement::Approvals(set) => Ok(set),
+        Judgement::NoRoot | Judgement::Older => Err(E2eeError::NotApproved(
+            "the server shows no valid root of this actor".into(),
+        )),
+    }
+}
+
+fn who_revoked(set: &ApprovalSet, statements: &Statements, own: &[u8; 32]) -> Option<RevokedHere> {
+    // The first one that says so: the same device names the key again when it signs out others.
+    let first = (statements.revocations.iter()).find(|r| r.revokes(own) && set.applies(r));
+    let r = first.or_else(|| set.revoked_by(own))?;
+    let by = (statements.approvals.iter())
+        .find(|s| key_of(s).is_some_and(|k| r.signer.as_slice() == k))
+        .and_then(|s| s.session_id.clone());
+    Some(RevokedHere {
+        by_session: by,
+        at: r.issued_at,
+        reason: r.reason.clone(),
+    })
+}
+
 /// A group that is still to be told of a revocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwedRevocation {
@@ -103,13 +173,20 @@ impl<S: Storage> E2eeEngine<S> {
         statements: &Statements,
     ) -> Result<std::sync::Arc<ApprovalSet>, E2eeError> {
         let fid = &self.device.fid;
-        let pin = self.pin_of(fid)?;
-        match weigh(fid, statements, pin.as_ref(), self.now_ms(), &[]) {
-            Judgement::Approvals(set) => Ok(set),
-            Judgement::NoRoot | Judgement::Older => Err(E2eeError::NotApproved(
-                "the server shows no valid root of this actor".into(),
-            )),
-        }
+        set_of(fid, statements, self.pin_of(fid)?.as_ref(), self.now_ms())
+    }
+
+    /// What is enough to ask who revoked this device once its keys are deleted.
+    ///
+    /// # Errors
+    ///
+    /// If the storage fails.
+    pub fn trace(&self) -> Result<DeviceTrace, E2eeError> {
+        Ok(DeviceTrace {
+            fid: self.device.fid.clone(),
+            key: B64(self.identity_key().fingerprint().to_vec()),
+            pin: self.pin_of(&self.device.fid)?,
+        })
     }
 
     /// Signs what takes away the keys of `what`, given the actor's statements as served: one
@@ -304,20 +381,11 @@ impl<S: Storage> E2eeEngine<S> {
     /// [`E2eeError::NotApproved`] if the statements have no valid root.
     pub fn revoked_here(&self, statements: &Statements) -> Result<Option<RevokedHere>, E2eeError> {
         let set = self.own_set(statements)?;
-        // The first one that says so: the same device names the key again when it signs out others.
-        let own = self.identity_key().fingerprint();
-        let first = (statements.revocations.iter()).find(|r| r.revokes(&own) && set.applies(r));
-        let Some(r) = first.or_else(|| set.revoked_by(&own)) else {
-            return Ok(None);
-        };
-        let by = (statements.approvals.iter())
-            .find(|s| key_of(s).is_some_and(|k| r.signer.as_slice() == k))
-            .and_then(|s| s.session_id.clone());
-        Ok(Some(RevokedHere {
-            by_session: by,
-            at: r.issued_at,
-            reason: r.reason.clone(),
-        }))
+        Ok(who_revoked(
+            &set,
+            statements,
+            &self.identity_key().fingerprint(),
+        ))
     }
 
     // ----- telling the groups (§4.6.5) ---------------------------------------

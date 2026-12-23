@@ -34,11 +34,12 @@ impl Persist for MemoryStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use file::FileStore;
+pub use file::{FileStore, FileStoreStop};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod file {
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     use harmony_e2ee::Storage;
 
@@ -56,9 +57,34 @@ mod file {
         path: PathBuf,
         inner: MemoryStore,
         seal: Option<SealKey>,
+        stopped: Arc<Mutex<bool>>,
+    }
+
+    /// Ends the writing of a [`FileStore`] that a client still holds, so that the file can be
+    /// deleted for good ([`FileStore::stopper`]).
+    #[derive(Debug, Clone)]
+    pub struct FileStoreStop(Arc<Mutex<bool>>);
+
+    impl FileStoreStop {
+        /// Nothing is written any more once this returns; the store goes on in memory.
+        pub fn stop(&self) {
+            *lock(&self.0) = true;
+        }
+    }
+
+    fn lock(stopped: &Mutex<bool>) -> MutexGuard<'_, bool> {
+        stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     impl FileStore {
+        /// What ends the writing of this store later.
+        #[must_use]
+        pub fn stopper(&self) -> FileStoreStop {
+            FileStoreStop(Arc::clone(&self.stopped))
+        }
+
         /// The file of a device below `dir`.
         #[must_use]
         pub fn path_for(dir: &Path, fid: &str, session_id: &str) -> PathBuf {
@@ -112,7 +138,12 @@ mod file {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (MemoryStore::new(), false),
                 Err(e) => return Err(err(&e)),
             };
-            let store = Self { path, inner, seal };
+            let store = Self {
+                path,
+                inner,
+                seal,
+                stopped: Arc::default(),
+            };
             if migrate {
                 store.persist()?;
             }
@@ -145,6 +176,11 @@ mod file {
 
     impl Persist for FileStore {
         fn persist(&self) -> Result<(), StorageError> {
+            // Held while it writes: a file is deleted before or after, not in between.
+            let stopped = lock(&self.stopped);
+            if *stopped {
+                return Ok(());
+            }
             let io = |e: std::io::Error| StorageError(format!("{}: {e}", self.path.display()));
             let mut bytes = self.inner.export()?;
             if let Some(key) = &self.seal {
@@ -223,6 +259,22 @@ mod file {
                 let mode = std::fs::metadata(&path).unwrap().permissions().mode();
                 assert_eq!(mode & 0o077, 0, "owner only");
             }
+        }
+
+        /// A client that is still open must not bring back what the app deleted.
+        #[test]
+        fn a_stopped_store_writes_nothing_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let keys = dir.path().join("keys");
+            let path = FileStore::path_for(&keys, "alice@example.org", "s1");
+            let store = FileStore::open(&path).unwrap();
+            store.persist().unwrap();
+            store.stopper().stop();
+            std::fs::remove_dir_all(&keys).unwrap();
+            store.put("a/1", b"secret").unwrap();
+            store.persist().unwrap();
+            assert!(!keys.exists());
+            assert_eq!(store.get("a/1").unwrap().unwrap(), b"secret");
         }
 
         #[test]
