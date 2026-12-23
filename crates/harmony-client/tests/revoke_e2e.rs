@@ -833,6 +833,90 @@ async fn at_an_old_server_a_loss_ends_what_the_user_does_not_know() {
     assert!(!w.ended(&phone).await && !w.ended(&desktop).await);
 }
 
+/// A device that nobody has approved ends the session of another one. The key goes as soon as it
+/// is approved, also after a restart; until then the sign-out is pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_from_an_unapproved_device_is_finished_once_it_is_approved() {
+    for lost in [false, true] {
+        let Some(w) = World::new(true).await else {
+            return;
+        };
+        let desktop = w.alice().await;
+        let laptop = w.approved_by(&desktop).await;
+        let stranger = w.approved_by(&laptop).await;
+        let new = w.stranger().await;
+        let key = if lost {
+            let report = (new.client)
+                .report_lost(&[laptop.id()], &[], &confirmed())
+                .await;
+            report.unwrap().key
+        } else {
+            new.client.sign_out_device(&laptop.id()).await.unwrap()
+        };
+        assert_eq!(key, KeyRemoval::NotApproved);
+        assert!(w.ended(&laptop).await);
+        assert_eq!(w.ended(&stranger).await, lost);
+        let owed: BTreeSet<_> = (new.client.pending_sign_outs().await.unwrap())
+            .into_iter()
+            .collect();
+        let left = if lost {
+            assert_eq!(owed, ids(&[&laptop, &stranger]));
+            ids(&[&desktop, &new])
+        } else {
+            assert_eq!(owed, ids(&[&laptop]));
+            ids(&[&desktop, &stranger, &new])
+        };
+        // Nothing is tried while it waits.
+        let brought = w.home.1.lock().unwrap().brought;
+        let new = w.restart(new).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(w.home.1.lock().unwrap().brought, brought);
+        let id = new.id();
+        until("the codes are compared", async || {
+            desktop.client.start_verification(&id).await.is_ok()
+        })
+        .await;
+        (desktop.client.approve_device(&id, &confirmed()).await).unwrap();
+        until("the key is taken away", async || w.approved().await == left).await;
+        until("nothing is owed", async || {
+            new.client.pending_sign_outs().await.unwrap().is_empty()
+        })
+        .await;
+        w.close().await;
+    }
+}
+
+/// The device that owed the removal of a key is gone itself: the next one that is approved looks
+/// once for sessions that ended while their keys still count. Who is only away stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newly_approved_device_takes_away_what_was_left() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let away = w.approved_by(&desktop).await;
+    let second = w.approved_by(&desktop).await;
+    away.client.close();
+    w.home.1.lock().unwrap().refuses = true;
+    let key = second.client.sign_out_device(&laptop.id()).await.unwrap();
+    assert_eq!(key, KeyRemoval::Pending);
+    second.client.sign_out().await.unwrap();
+    second.client.close();
+    w.home.1.lock().unwrap().refuses = false;
+    assert!(w.approved().await.contains(&laptop.id()));
+    let new = w.approved_by(&desktop).await;
+    until("the keys that were left are gone", async || {
+        w.approved().await == ids(&[&desktop, &away, &new])
+    })
+    .await;
+    // Once: a restart asks nobody to sign anything again.
+    let brought = w.home.1.lock().unwrap().brought;
+    let _new = w.restart(new).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(w.home.1.lock().unwrap().brought, brought);
+}
+
 /// A lost laptop had let in the phone and, in the wrong hands, another device: the user keeps
 /// the phone, which goes on working, and the other one goes with the laptop. The laptop can say
 /// who did it.

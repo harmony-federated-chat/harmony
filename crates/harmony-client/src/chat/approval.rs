@@ -13,6 +13,7 @@
 //! user compares ([`ChatClient::start_verification`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::rt::Instant;
@@ -312,7 +313,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// `device.approved`.
-    pub(crate) async fn on_device_approved(&self, data: &Value) -> ChatResult<()> {
+    pub(crate) async fn on_device_approved(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let Some(session) = data["session_id"].as_str() else {
             return Ok(());
         };
@@ -321,6 +322,8 @@ impl<S: ClientStorage> Inner<S> {
             let current = statements(&self.api, &self.me.fid).await?;
             let engine = self.engine.lock().await;
             register_vault(&self.api, &engine, &current).await;
+            drop(engine);
+            self.finish_sign_outs_soon();
         }
         self.emit(Event::DeviceApproved {
             session_id: session.to_owned(),
@@ -371,7 +374,11 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
             .own_approval(&current)
             .map_err(e2ee)?;
+        let waited = self.inner.is_waiting();
         self.inner.set_waiting(status != ApprovalStatus::Approved);
+        if waited && status == ApprovalStatus::Approved {
+            self.inner.finish_sign_outs_soon();
+        }
         Ok(status)
     }
 
@@ -564,6 +571,7 @@ impl<S: ClientStorage> ChatClient<S> {
             tracing::warn!(%err, "restoring the key backup failed");
         }
         self.inner.settle_backup_soon();
+        self.inner.finish_sign_outs_soon();
         Ok(())
     }
 
@@ -591,6 +599,7 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         self.inner.set_waiting(false);
+        self.inner.finish_sign_outs_soon();
         Ok(())
     }
 

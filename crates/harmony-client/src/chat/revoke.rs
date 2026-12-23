@@ -61,6 +61,8 @@ const TELL_ROUNDS: u32 = 5;
 const TO_SIGN_OUT: &str = "sign-out-owed/";
 /// Sessions of which it is not known yet whether they have ended.
 const TO_LOOK_AT: &str = "sign-out-unsure/";
+/// Set once this device has looked for keys that other devices left over.
+const LOOKED: &str = "sign-out-looked";
 /// The names of the actor's sessions, for the screen of a device that was signed out.
 const NAMES: &str = "session-names";
 /// Names kept of sessions that have ended.
@@ -86,7 +88,8 @@ pub enum KeyRemoval {
     /// The session has ended, but the server is too old to take the key away. After a loss, a
     /// fresh start is the safe way.
     Unsupported,
-    /// The session has ended, but this device is not approved itself and cannot take away keys.
+    /// The session has ended, but this device is not approved itself and cannot take away keys:
+    /// the key still counts. The client makes up for it once this device is approved.
     NotApproved,
 }
 
@@ -851,10 +854,19 @@ impl<S: ClientStorage> Inner<S> {
             .take_away(target, &StepUpPrompt::with_proof(None))
             .await
         {
-            Ok(taken) => {
+            Ok(mut taken) => {
                 self.settle_taken(&taken).await;
-                if taken.key != KeyRemoval::Unsupported {
-                    self.owe_sign_out(&target.sessions, false).await?;
+                // After a fresh start nothing is left of it at an old server either.
+                if taken.key == KeyRemoval::Unsupported
+                    && self.none_counts(&target.sessions).await.unwrap_or(false)
+                {
+                    taken.key = KeyRemoval::NoKey;
+                }
+                match taken.key {
+                    KeyRemoval::Unsupported => {}
+                    // Once this device is approved it makes up for it.
+                    KeyRemoval::NotApproved => self.tell_pending(&*self.engine.lock().await)?,
+                    _ => self.owe_sign_out(&target.sessions, false).await?,
                 }
                 Ok(taken.key)
             }
@@ -915,17 +927,18 @@ impl<S: ClientStorage> Inner<S> {
             if let Err(err) = this.finish_sign_outs().await {
                 tracing::warn!(%err, "finishing earlier sign-outs failed");
             }
+            if let Err(err) = this.note_left_over().await {
+                tracing::debug!(%err, "looking for what other devices left over failed");
+            }
             this.look_at_unsure_soon();
         });
     }
 
     async fn finish_sign_outs(self: &Arc<Self>) -> ChatResult<()> {
+        // Before the list: one that is signed out while the list is on its way is still in it.
+        let before = Self::owed_sign_outs(&*self.engine.lock().await)?;
         let list = self.sessions().await?.list().await?;
-        let before = {
-            let engine = self.engine.lock().await;
-            Self::keep_names(&engine, &list)?;
-            Self::owed_sign_outs(&engine)?
-        };
+        Self::keep_names(&*self.engine.lock().await, &list)?;
         let mut owed: BTreeSet<String> = before.iter().cloned().collect();
         // One that goes on was not signed out: ending it failed.
         let going_on: BTreeSet<String> = (list.into_iter().filter_map(|s| s.session_id))
@@ -943,6 +956,26 @@ impl<S: ClientStorage> Inner<S> {
         if Self::owed_sign_outs(&engine)? != before {
             self.tell_pending(&engine)?;
         }
+        Ok(())
+    }
+
+    /// Once in the life of an approved device: every other approved session is to be looked at,
+    /// whether it ended while its key still counts ([`Self::look_at_unsure_soon`]). Whoever owed
+    /// the removal of a key may have been signed out itself.
+    async fn note_left_over(&self) -> ChatResult<()> {
+        if self.is_waiting() || self.engine.lock().await.storage().get(LOOKED)?.is_some() {
+            return Ok(());
+        }
+        let (statements, supported) = served(&self.api, &self.me.fid).await?;
+        let mut approved = (self.engine.lock().await).approved_sessions(&statements)?;
+        if !supported || !approved.remove(&self.me.session_id) {
+            return Ok(());
+        }
+        approved.extend(Self::noted(&*self.engine.lock().await, TO_LOOK_AT)?);
+        self.note_unsure(&approved).await?;
+        let engine = self.engine.lock().await;
+        engine.storage().put(LOOKED, b"1")?;
+        Self::save(&engine);
         Ok(())
     }
 
@@ -1244,6 +1277,8 @@ impl<S: ClientStorage> ChatClient<S> {
             inner.owe_sign_out(&target.sessions, false).await?;
             return Err(err);
         }
+        // Again, if a look at the list took it for one that goes on while it was ending.
+        inner.owe_sign_out(&target.sessions, true).await?;
         let key = inner.after_sign_out(&target).await;
         inner.look_at_unsure_soon();
         key
@@ -1341,6 +1376,10 @@ impl<S: ClientStorage> ChatClient<S> {
             // The statement ended those that had a key; the user is not to do it again.
             tracing::warn!(%err, "ending the sessions of lost devices failed");
         }
+        if taken.key == KeyRemoval::NotApproved {
+            self.inner.owe_sign_out(&taken.sessions, true).await?;
+            self.inner.tell_pending(&*self.engine().lock().await)?;
+        }
         Ok(LostReport {
             key: taken.key,
             sessions: taken.sessions.into_iter().collect(),
@@ -1407,7 +1446,8 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// The devices that this one signed out and whose keys still count, because the statement
-    /// could not be stored ([`KeyRemoval::Pending`]) or the server is too old for it
+    /// could not be stored ([`KeyRemoval::Pending`]), this device is not approved
+    /// ([`KeyRemoval::NotApproved`]) or the server is too old for it
     /// ([`KeyRemoval::Unsupported`]). The client tries again at every connection and says so with
     /// [`super::Event::SignOutsPending`].
     ///
