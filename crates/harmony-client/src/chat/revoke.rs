@@ -489,6 +489,7 @@ impl<S: ClientStorage> Inner<S> {
         };
         let about_backup = target.lost.is_some() || target.backup;
         let mut with_ended = !own_only;
+        let mut looked_again = false;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -500,6 +501,7 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 return Ok(taken);
             }
+            let read = (!about_backup && !looked_again).then(|| statements.clone());
             let approved = match self.engine.lock().await.approved_sessions(&statements) {
                 Ok(approved) => approved,
                 Err(E2eeError::NotApproved(_)) => {
@@ -611,6 +613,17 @@ impl<S: ClientStorage> Inner<S> {
                     engine.drop_prepared_vault()?;
                 }
                 Self::save(&engine);
+            }
+            // A named key may have signed something since the list was read. What the statement does
+            // not keep needs a confirmation (§5.10.7), but the user is not to lose it, nor asked.
+            if matches!(&stored, Err(ChatError::StepUpRequired { .. }))
+                && let Some(read) = read
+            {
+                looked_again = true;
+                if matches!(served(&self.api, &self.me.fid).await, Ok((now, _)) if now != read) {
+                    tracing::debug!("signing the revocation again with the statements of now");
+                    continue;
+                }
             }
             match stored {
                 Ok(_) => {

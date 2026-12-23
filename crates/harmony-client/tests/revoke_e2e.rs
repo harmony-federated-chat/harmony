@@ -62,6 +62,8 @@ struct Knobs {
     /// The next request with this method and path fails: before (`false`) or after the server did
     /// what it asks for. A path that ends in `/` stands for all below it.
     fail: Option<(&'static str, &'static str, bool)>,
+    /// Leaves out so many of the newest statements until a revocation is brought.
+    behind: usize,
     /// Leaves the first record out of what is in a backup.
     short_lists: bool,
     /// Takes no application messages.
@@ -186,6 +188,11 @@ async fn turned(
         && let Some(items) = body["items"].as_array_mut()
     {
         items.retain(|st| st.get("revoked").is_none());
+    }
+    if k.brought == 0
+        && let Some(items) = body["items"].as_array_mut()
+    {
+        items.truncate(items.len().saturating_sub(k.behind));
     }
     if k.old {
         body.as_object_mut().unwrap().remove("revocations");
@@ -744,6 +751,33 @@ async fn nobody_is_asked_about_who_has_left_altogether() {
     desktop.client.leave_community(&community).await.unwrap();
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(asked(), before);
+}
+
+/// What a device signed since the list was read is missing in its statement, so the server wants a
+/// confirmation. Nobody is asked for one: the client reads the list again and keeps that, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_with_an_old_list_is_signed_again() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let phone = w.approved_by(&laptop).await;
+    w.home.1.lock().unwrap().behind = 1;
+    let key = laptop.client.sign_out().await.unwrap();
+    assert_eq!(key, KeyRemoval::Revoked);
+    assert_eq!(w.home.1.lock().unwrap().brought, 2);
+    assert_eq!(w.approved().await, ids(&[&desktop, &phone]));
+
+    // Without anything new it is not tried again for nothing.
+    let mut k = w.home.1.lock().unwrap();
+    (k.brought, k.behind) = (0, 0);
+    drop(k);
+    let tablet = w.approved_by(&phone).await;
+    let key = phone.client.sign_out().await.unwrap();
+    assert_eq!(key, KeyRemoval::Revoked);
+    assert_eq!(w.home.1.lock().unwrap().brought, 1);
+    assert_eq!(w.approved().await, ids(&[&desktop, &tablet]));
 }
 
 /// A server that does not know revocations gets none; the session ends as before.
