@@ -5233,13 +5233,22 @@ async fn a_replaced_vault_is_noticed_and_a_new_backup_can_be_made() {
     let mut one = w.device(&fid).await;
     one.c().vault_create_recovery_code().await.unwrap();
     let before = one.c().vault_status().await.unwrap().record_count;
-    // Another device made a new backup: the server has another vault ID.
-    sqlx::query("UPDATE chat_vaults SET vault_id = $2 WHERE fid = $1")
-        .bind(&fid)
-        .bind(harmony_server::chat::ulid())
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    // Another device made a new backup with as much in it: the server has another vault ID.
+    let id = harmony_server::chat::ulid();
+    for sql in [
+        "INSERT INTO chat_vaults (fid, vault_id, created_at, frozen_at) VALUES ($1, $2, 1, 1)",
+        "UPDATE chat_vault_wrappers SET vault_id = $2 WHERE fid = $1",
+        "UPDATE chat_vault_records SET vault_id = $2 WHERE fid = $1",
+        "DELETE FROM chat_vaults WHERE fid = $1 AND vault_id <> $2",
+        "UPDATE chat_vaults SET frozen_at = NULL WHERE fid = $1 AND vault_id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(&fid)
+            .bind(&id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
     assert!(!one.c().vault_status().await.unwrap().this_device_holds_key);
     community(&one).await;
     // Either this upload is refused, or the client's own was a moment ago.

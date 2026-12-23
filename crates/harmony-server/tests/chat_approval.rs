@@ -1213,9 +1213,9 @@ async fn a_vault_whose_key_is_revoked_is_frozen_and_stays_readable() {
         let wid = frozen[0]["wrappers"][0]["id"].as_str().unwrap();
         let gone = w.delete(&alice, &format!("/vault/wrappers/{wid}")).await;
         is(&gone, StatusCode::CONFLICT, "VAULT_REPLACED");
-        for (query, n) in [("".to_owned(), 2), (format!("?vault_id={}", IDS[0]), 1)] {
-            let (_, list) = w.get(&alice, &format!("/vault/records{query}")).await;
-            assert_eq!(list["items"].as_array().unwrap().len(), n, "{query}");
+        for (query, n) in [(String::new(), 2), (format!("?vault_id={}", IDS[0]), 1)] {
+            let (_, found) = w.get(&alice, &format!("/vault/records{query}")).await;
+            assert_eq!(found["items"].as_array().unwrap().len(), n, "{query}");
         }
         let other = format!("/vault/records?vault_id={}", IDS[2]);
         assert_eq!(w.get(&alice, &other).await.0, StatusCode::NOT_FOUND);

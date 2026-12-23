@@ -114,7 +114,7 @@ impl Wrapper {
 
 /// A stored vault without what is in it.
 #[derive(sqlx::FromRow)]
-struct Vault {
+struct Stored {
     vault_id: String,
     frozen_at: Option<i64>,
     finished_at: Option<i64>,
@@ -125,7 +125,7 @@ fn replaced() -> ChatError {
 }
 
 /// The vaults of an actor: the one in use, then the frozen ones, the newest first.
-async fn vaults(state: &ChatState, fid: &str) -> ChatResult<Vec<Vault>> {
+async fn vaults(state: &ChatState, fid: &str) -> ChatResult<Vec<Stored>> {
     Ok(sqlx::query_as(
         "SELECT vault_id, frozen_at, finished_at FROM chat_vaults WHERE fid = $1 \
          ORDER BY frozen_at DESC NULLS FIRST, vault_id DESC",
