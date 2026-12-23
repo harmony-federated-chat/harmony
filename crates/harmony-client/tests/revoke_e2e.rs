@@ -2273,6 +2273,85 @@ async fn interrupted(old: bool, step: (&'static str, &'static str, bool)) {
     w.close().await;
 }
 
+/// R2: a device that is not approved reports a loss. The backup key was not touched, and the answer
+/// says so; that stays true once the device is approved and has made up for the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_from_an_unapproved_device_leaves_the_backup_at_risk() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(2).await;
+    let (thief, desktop) = (all.remove(1), all.remove(0));
+    let known = w.backup_keys().await;
+    thief.client.start_fresh(&confirmed()).await.unwrap();
+    let thief = w.restart(thief).await;
+    until("its key counts", async || w.backup_keys().await == known).await;
+    let desktop = w.restart(desktop).await;
+    let report = (desktop.client)
+        .report_lost(&[thief.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.key, report.backup),
+        (KeyRemoval::NotApproved, LostBackup::Known)
+    );
+    assert_eq!(w.backup_keys().await, known);
+    assert!(desktop.client.remake_backup(&confirmed()).await.is_err());
+    assert_eq!(w.backup_keys().await, known, "nothing was touched");
+    assert!(desktop.client.vault_status().await.unwrap().exists);
+
+    desktop.client.start_fresh(&confirmed()).await.unwrap();
+    until("nothing is owed", async || {
+        (desktop.client.pending_sign_outs().await.unwrap()).is_empty()
+    })
+    .await;
+    until("the same key counts", async || {
+        w.backup_keys().await == known
+    })
+    .await;
+    let backup = desktop.client.replace_backup_key(&confirmed()).await;
+    assert_eq!(backup.unwrap(), LostBackup::NeedsNewWay);
+    assert!(w.backup_keys().await.is_disjoint(&known));
+}
+
+/// The same, and another device approves it: the owed removal is that of a sign-out and leaves the
+/// backup key, which can then be replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_loss_leaves_the_backup_key_to_be_replaced() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(2).await;
+    let (phone, desktop) = (all.remove(1), all.remove(0));
+    let known = w.backup_keys().await;
+    let new = w.stranger().await;
+    let report = (new.client)
+        .report_lost(&[phone.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    // It has no backup key, so it cannot tell.
+    assert_eq!(
+        (report.key, report.backup),
+        (KeyRemoval::NotApproved, LostBackup::Unchecked)
+    );
+    until("the codes are compared", async || {
+        desktop.client.start_verification(&new.id()).await.is_ok()
+    })
+    .await;
+    (desktop.client.approve_device(&new.id(), &confirmed()).await).unwrap();
+    until("the key is taken away", async || {
+        w.approved().await == ids(&[&desktop, &new])
+    })
+    .await;
+    assert_eq!(w.backup_keys().await, known);
+    until("it has the backup key", async || {
+        vault_of(&new).await.is_some()
+    })
+    .await;
+    new.client.replace_backup_key(&confirmed()).await.unwrap();
+    assert!(w.backup_keys().await.is_disjoint(&known));
+}
+
 /// A record that does not open, or one the server leaves out: the old backup is never finished,
 /// while the new one gets the rest.
 #[tokio::test(flavor = "multi_thread")]

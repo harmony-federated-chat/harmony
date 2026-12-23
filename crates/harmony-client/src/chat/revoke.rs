@@ -304,7 +304,18 @@ impl<S: ClientStorage> Inner<S> {
             return LostBackup::Unchecked;
         };
         match self.vaults().await {
-            Ok(None) => LostBackup::None,
+            // The key of a backup that was deleted may count all the same.
+            Ok(None) => match served(&self.api, &self.me.fid).await {
+                Ok((now, _)) => {
+                    let counts = self.engine.lock().await.backup_key_registered(&now);
+                    if counts.unwrap_or(false) {
+                        LostBackup::Known
+                    } else {
+                        LostBackup::None
+                    }
+                }
+                Err(_) => LostBackup::Unchecked,
+            },
             Ok(Some(v))
                 if v.in_use().is_none() || held == v.in_use().map(|v| v.vault_id.clone()) =>
             {
@@ -610,6 +621,12 @@ impl<S: ClientStorage> Inner<S> {
             }
             let read = (!about_backup && !looked_again).then(|| statements.clone());
             let mut meant = self.meant(target, &statements).await?;
+            // One that waits for approval can sign nothing, so there is nothing to plan either.
+            if let Some((_, sessions)) =
+                meant.take_if(|(approved, _)| !approved.contains(&self.me.session_id))
+            {
+                taken.sessions = sessions;
+            }
             let mut plan = None;
             if about_backup && let Some((_, sessions)) = &meant {
                 let made = self
@@ -668,7 +685,11 @@ impl<S: ClientStorage> Inner<S> {
                 let signed = match signed {
                     Ok(signed) => signed,
                     Err(E2eeError::NotApproved(_)) => {
+                        drop(engine);
                         taken.key = KeyRemoval::NotApproved;
+                        if about_backup {
+                            taken.backup = self.backup_key().await;
+                        }
                         return Ok(taken);
                     }
                     Err(err) => return Err(err.into()),
