@@ -82,6 +82,10 @@ impl CertResolver for TestResolver {
         }
     }
 
+    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+        self.1.read().unwrap().get(&fid.to_string()).cloned()
+    }
+
     fn forget_approvals(&self, _: &Fid) {}
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {

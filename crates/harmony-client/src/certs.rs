@@ -376,6 +376,12 @@ impl CertResolver for HttpCertResolver {
         Lookup::Pending
     }
 
+    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+        let state = lock(&self.shared.state);
+        let (statements, at) = state.approvals.get(&fid.to_string())?;
+        (at.elapsed() < MAX_AGE).then(|| statements.clone())
+    }
+
     fn forget_approvals(&self, fid: &Fid) {
         let mut state = lock(&self.shared.state);
         state.approvals.remove(&fid.to_string());

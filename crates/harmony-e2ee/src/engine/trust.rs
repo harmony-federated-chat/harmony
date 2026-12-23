@@ -66,6 +66,10 @@ impl CertResolver for InTurn<'_> {
         self.resolver.approvals(fid, session_id)
     }
 
+    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+        self.resolver.known_approvals(fid)
+    }
+
     fn forget_approvals(&self, fid: &Fid) {
         self.resolver.forget_approvals(fid);
     }

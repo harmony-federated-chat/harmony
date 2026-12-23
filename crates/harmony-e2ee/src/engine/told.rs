@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{E2eeEngine, Judgement, weigh};
 use crate::approval::{ApprovalSet, ApprovalStatement, Claim, Revocation, Statements};
-use crate::resolver::{CertResolver, Lookup};
+use crate::resolver::CertResolver;
 use crate::storage::Storage;
 use crate::{B64, E2eeError};
 
@@ -171,14 +171,12 @@ impl<S: Storage> E2eeEngine<S> {
         if claim.revocation.root != root || claim.verify(now).is_err() {
             return Ok(false);
         }
-        let list = match list_for(&claim, resolver) {
-            Some(list) => {
-                // It may say so already.
-                self.judge(&fid, &list)?;
-                Some(list)
-            }
-            None => None,
-        };
+        // Only a copy: a question now would come from every member of the group at the same moment.
+        let list = (fid.parse().ok()).and_then(|fid| resolver.known_approvals(&fid));
+        if let Some(list) = &list {
+            // It may say so already.
+            self.judge(&fid, list)?;
+        }
         let Some(pin) = self.pin_of(&fid)?.filter(|p| p.root == root) else {
             return Ok(false);
         };
@@ -264,18 +262,5 @@ impl<S: Storage> E2eeEngine<S> {
         }
         self.look_again(&fid)?;
         Ok(true)
-    }
-}
-
-/// The list of the actor as far as the resolver has it.
-fn list_for(claim: &Claim, resolver: &dyn CertResolver) -> Option<Statements> {
-    let fid = claim.revocation.fid.parse().ok()?;
-    let session = (claim.approvals.iter().rev())
-        .find_map(|s| s.session_id.as_deref())?
-        .parse()
-        .ok()?;
-    match resolver.approvals(&fid, &session) {
-        Lookup::Found(list) => Some(list),
-        Lookup::Pending | Lookup::NotFound => None,
     }
 }

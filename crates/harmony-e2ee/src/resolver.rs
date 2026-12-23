@@ -53,6 +53,12 @@ pub trait CertResolver {
     /// device approved a moment ago is seen. The engine verifies the statements itself.
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<crate::approval::Statements>;
 
+    /// The statements of `fid` if there is a copy that [`Self::approvals`] could answer with. This
+    /// asks nobody, and starts no question. `None` where no copy is kept.
+    fn known_approvals(&self, _fid: &Fid) -> Option<crate::approval::Statements> {
+        None
+    }
+
     /// From now on [`Self::approvals`] answers for `fid` only with what the provider was asked
     /// after this call: a copy, and the answer to a question under way, are dropped. Where no
     /// copy is kept there is nothing to do.
