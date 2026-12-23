@@ -507,11 +507,19 @@ pub async fn roster(state: &ChatState, group_id: &str) -> ChatResult<BTreeSet<De
 /// (spec §4.4.2). Devices that are entitled but cannot be added by anyone are told to join
 /// by external commit (`mls.join_needed`).
 pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()> {
+    // Each further round means that a commit landed meanwhile.
+    while !reconcile_once(state, group_id).await? {}
+    Ok(())
+}
+
+/// One round of [`reconcile_group`]; false if a commit changed the epoch before the lease was
+/// stored, so that what was compared no longer holds.
+async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
     let Some(group) = group(state, group_id).await? else {
-        return Ok(());
+        return Ok(true);
     };
     if group.archived {
-        return Ok(());
+        return Ok(true);
     }
     let pool = state.pool();
     let now = now_ms();
@@ -544,7 +552,7 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         && now - group.last_commit_at > ROTATE_AFTER_MS
         && has_content(state, &group).await?;
     if adds.is_empty() && removes.is_empty() && !rotate {
-        return Ok(());
+        return Ok(true);
     }
     let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
@@ -555,7 +563,7 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
     .fetch_one(pool)
     .await?;
     if pending {
-        return Ok(());
+        return Ok(true);
     }
     let add_json: Vec<Value> = adds
         .iter()
@@ -589,9 +597,12 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         }
         let id = lease_id();
         let expires_at = now + LEASE_MS;
-        sqlx::query(
+        // The lock waits for a commit under way. A lease for an epoch that is over would be
+        // ignored by the device and hold up the next one until it expires.
+        let stored = sqlx::query(
             "INSERT INTO chat_leases (id, kind, group_id, device_fid, device_session, epoch, adds, \
-             removes, rotate, expires_at) VALUES ($1, 'reconcile', $2, $3, $4, $5, $6, $7, $8, $9)",
+             removes, rotate, expires_at) SELECT $1, 'reconcile', group_id, $3, $4, epoch, $6::jsonb, \
+             $7::jsonb, $8::boolean, $9::bigint FROM chat_groups WHERE group_id = $2 AND epoch = $5 FOR SHARE",
         )
         .bind(&id)
         .bind(group_id)
@@ -604,6 +615,9 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
         .bind(expires_at)
         .execute(pool)
         .await?;
+        if stored.rows_affected() == 0 {
+            return Ok(false);
+        }
         let data = reconcile_event(
             &id,
             group_id,
@@ -617,7 +631,7 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
             .publish_session(&fid, &session, "mls.reconcile", data)
             .await
         {
-            return Ok(());
+            return Ok(true);
         }
         sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
             .bind(&id)
@@ -631,7 +645,7 @@ pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()
             .publish_session(fid, session, "mls.join_needed", data)
             .await;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn has_content(state: &ChatState, group: &GroupRow) -> ChatResult<bool> {

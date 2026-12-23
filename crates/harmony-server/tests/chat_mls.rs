@@ -801,6 +801,48 @@ async fn a_retired_device_is_removed_at_once_by_a_member_device() {
     assert!(reconcile_lease(&w, &phone).is_none());
 }
 
+/// A commit that lands between the host's look at the group and its lease must not leave a
+/// lease for the epoch that is over: devices ignore it, and it holds up the next one.
+#[tokio::test]
+async fn a_commit_under_way_does_not_leave_a_lease_for_the_old_epoch() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, id, &bob).await;
+    in_roster(&w, &gid, &bob).await;
+    for sql in [
+        "UPDATE chat_leases SET used = true WHERE group_id = $1",
+        "UPDATE chat_devices SET retired = true WHERE (fid, session_id) IN \
+         (SELECT fid, session_id FROM chat_group_members WHERE group_id = $1 AND fid = $2)",
+    ] {
+        let q = sqlx::query(sql).bind(&gid);
+        let q = if sql.contains("$2") {
+            q.bind(&bob.fid)
+        } else {
+            q
+        };
+        q.execute(&w.pool).await.unwrap();
+    }
+    w.events.clear();
+    // The commit holds the group's row and has not ended yet.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE chat_groups SET epoch = 1 WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (retired, ()) = tokio::join!(w.handle.device_retired(&bob.fid, &bob.session), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    });
+    retired.unwrap();
+    let lease = reconcile_lease(&w, &alice).expect("alice is leased to remove bob");
+    assert_eq!(lease["epoch"], 1);
+    assert_eq!(lease["remove"][0]["session_id"], bob.session);
+}
+
 #[tokio::test]
 async fn reconcile_leases_go_to_devices_that_joined_not_to_ones_with_a_pending_welcome() {
     let w = world!();
