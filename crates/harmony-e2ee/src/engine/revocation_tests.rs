@@ -232,6 +232,42 @@ fn a_new_revocation_is_a_reason_to_look_again_whatever_their_number() {
     assert_eq!(pin(&mut w, &b).revocations.len(), 1);
 }
 
+/// N2: a revocation that is dated just under a day ahead says what an earlier one says. Then the
+/// clock goes back a little, so that it is ignored, and the server shows neither.
+#[test]
+fn a_pin_outlives_one_in_its_place_that_is_dated_ahead() {
+    let mut w = World::new();
+    let (a1, a2, b, _, _) = two_groups(&mut w);
+    let earlier = w.revocation(&a1, &[&a2]);
+    w.resolver.publish_revocation(earlier.clone());
+    let fid = ALICE.to_owned();
+    let statements = w.resolver.statements(ALICE);
+    w.engine(&b).judge(&fid, &statements).unwrap();
+    let mut named: Vec<[u8; 32]> = (earlier.revoked.iter())
+        .map(|k| k.as_slice().try_into().unwrap())
+        .collect();
+    named.push([1; 32]);
+    let root: [u8; 32] = earlier.root.as_slice().try_into().unwrap();
+    let ahead = w.clock.ms() + MAX_AHEAD_MS;
+    let key = &w.identities[&a1].0;
+    let later = Revocation::sign(key, ALICE, &root, &named, &[], "lost", ahead).unwrap();
+    w.resolver.publish_revocation(later);
+    let statements = w.resolver.statements(ALICE);
+    w.engine(&b).judge(&fid, &statements).unwrap();
+    assert_eq!(pin(&mut w, &b).revocations.len(), 2);
+
+    w.clock.back(1);
+    drop_revocations(&w);
+    let statements = w.resolver.statements(ALICE);
+    let judged = w.engine(&b).judge(&fid, &statements).unwrap();
+    let Judgement::Approvals(set) = judged else {
+        panic!("alice has a root");
+    };
+    assert!(!set.has_session(a2.session_id.as_ref()));
+    let known = w.engine(&b).pin_of(&fid).unwrap().unwrap();
+    assert_eq!(known.revocations, [earlier]);
+}
+
 /// L2: the server publishes a root for alice that is dated years ahead.
 #[test]
 fn a_root_dated_years_ahead_does_not_prevent_a_fresh_start() {

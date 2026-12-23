@@ -3622,7 +3622,7 @@ impl<S: Storage> E2eeEngine<S> {
         let new = Pin {
             root: B64(set.root.to_vec()),
             issued_at: set.root_issued_at,
-            revocations: set.in_force().to_vec(),
+            revocations: set.pins(),
             overfull: (set.overfull().iter()).map(|k| B64(k.to_vec())).collect(),
             devices: Some(
                 (set.devices().iter())

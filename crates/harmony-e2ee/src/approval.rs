@@ -510,7 +510,7 @@ pub struct View<'a> {
     pub now: u64,
     /// The root accepted last: its fingerprint and date.
     pub root: Option<([u8; 32], u64)>,
-    /// The revocations accepted earlier ([`ApprovalSet::in_force`]): they apply from the start,
+    /// The revocations accepted earlier ([`ApprovalSet::pins`]): they apply from the start,
     /// also if they are not served any more.
     pub pinned: &'a [Revocation],
     /// The signers who revoked more than was kept ([`ApprovalSet::overfull`]).
@@ -556,6 +556,8 @@ pub struct ApprovalSet {
     devices: BTreeSet<(String, Hash)>,
     disputed: BTreeSet<Hash>,
     in_force: Vec<Revocation>,
+    /// Those that are superfluous only because of one that is dated ahead.
+    waiting: Vec<Revocation>,
     /// The hashes of all revocations surely in force, also of those not in `in_force`.
     applied: BTreeSet<Hash>,
     overfull: BTreeSet<Hash>,
@@ -686,6 +688,7 @@ impl ApprovalSet {
             found,
             revocations,
             limits,
+            view.now,
         ))
     }
 
@@ -696,6 +699,7 @@ impl ApprovalSet {
         mut approvals: Vec<Approval<'_>>,
         mut revocations: Vec<Revoking<'_>>,
         limits: Limits,
+        now: u64,
     ) -> Self {
         mark_void(&mut approvals, &mut revocations);
         let (sure, possible) = settle(root, &approvals, &revocations);
@@ -712,8 +716,11 @@ impl ApprovalSet {
         );
         let left = outcome(root, &approvals, &revocations, &against, false);
 
-        let replaced = superseded(&approvals, &revocations, &sure.revocations);
-        let (in_force, excess) = kept(&revocations, &sure.revocations, &replaced);
+        let replaced = superseded(&approvals, &revocations, &sure.revocations, u64::MAX);
+        let (in_force, mut excess) = kept(&revocations, &sure.revocations, &replaced);
+        let by_now = superseded(&approvals, &revocations, &sure.revocations, now);
+        let (waiting, more) = waiting(&revocations, &replaced, &by_now);
+        excess.extend(more);
         let mut overfull = limits.overfull;
         overfull.retain(|k| !is_settled(k, &approvals, &revocations, &in_force, &possible));
         overfull.extend(excess);
@@ -749,6 +756,9 @@ impl ApprovalSet {
             devices,
             disputed,
             in_force: (in_force.iter())
+                .map(|i| revocations[*i].st.clone())
+                .collect(),
+            waiting: (waiting.iter())
                 .map(|i| revocations[*i].st.clone())
                 .collect(),
             applied: (sure.revocations.iter())
@@ -817,10 +827,19 @@ impl ApprovalSet {
 
     /// The revocations that are surely in force, without the [`superseded`] ones and as far as
     /// they are kept: at most [`MAX_PER_SIGNER`] of a signer, and [`MAX_REVOCATIONS`] besides the
-    /// first of each. This is what a device pins.
+    /// first of each.
     #[must_use]
     pub fn in_force(&self) -> &[Revocation] {
         &self.in_force
+    }
+
+    /// What a device pins: [`Self::in_force`], and what is superfluous only because of one that
+    /// is dated after the reader's clock. If the clock goes back, that one can be [too far
+    /// ahead](too_far_ahead), and the earlier one must still be there. At most
+    /// [`MAX_REVOCATIONS`] of a signer wait like that; with more it is [overfull](Self::overfull).
+    #[must_use]
+    pub fn pins(&self) -> Vec<Revocation> {
+        self.in_force.iter().chain(&self.waiting).cloned().collect()
     }
 
     /// The signers of revocations that did not fit, now or earlier ([`View::overfull`]). While
@@ -1083,10 +1102,14 @@ fn usable<'a>(
 /// is not superfluous itself. It is by the same signer, revokes at least the same keys, and keeps
 /// nothing that they signed and the earlier one does not keep. So as long as it applies, the
 /// earlier one changes nothing. A kept hash of an unknown statement may be one of those keys'.
+///
+/// It is dated neither after `now` nor after the earlier one, or it could be ignored for its date
+/// while the earlier one is not. `u64::MAX` leaves that out.
 fn superseded(
     approvals: &[Approval<'_>],
     revocations: &[Revoking<'_>],
     sure: &BTreeSet<usize>,
+    now: u64,
 ) -> BTreeMap<usize, usize> {
     let signers: BTreeMap<&[u8], &Hash> = (approvals.iter().map(|a| (&a.hash[..], &a.signer)))
         .chain(revocations.iter().map(|r| (&r.hash[..], &r.signer)))
@@ -1094,6 +1117,7 @@ fn superseded(
     let says_all = |later: usize, earlier: usize| {
         let (later, earlier) = (&revocations[later], &revocations[earlier]);
         later.signer == earlier.signer
+            && later.st.issued_at <= now.max(earlier.st.issued_at)
             && (earlier.st.revoked.iter()).all(|k| later.st.revoked.contains(k))
             && (later.st.keep.iter()).all(|h| {
                 (signers.get(h.as_slice())).is_some_and(|by| !earlier.st.revokes(by))
@@ -1167,6 +1191,34 @@ fn kept(
         }
     }
     (kept, excess)
+}
+
+/// The revocations that are `replaced`, but not `by_now`, and the signers of those that are too
+/// many. They count for no other limit, as they say nothing more.
+fn waiting(
+    revocations: &[Revoking<'_>],
+    replaced: &BTreeMap<usize, usize>,
+    by_now: &BTreeMap<usize, usize>,
+) -> (Vec<usize>, BTreeSet<Hash>) {
+    let mut all: Vec<usize> = (replaced.keys().copied())
+        .filter(|i| !by_now.contains_key(i))
+        .collect();
+    all.sort_by_key(|i| {
+        let r = &revocations[*i];
+        (r.source != Source::Pinned, r.st.issued_at, r.hash)
+    });
+    let mut count: BTreeMap<Hash, usize> = BTreeMap::new();
+    let mut excess = BTreeSet::new();
+    all.retain(|i| {
+        let signer = revocations[*i].signer;
+        let n = count.entry(signer).or_default();
+        *n += 1;
+        if *n > MAX_REVOCATIONS {
+            excess.insert(signer);
+        }
+        *n <= MAX_REVOCATIONS
+    });
+    (all, excess)
 }
 
 /// Whether what `signer` signed beyond the limit counts for nothing by now: a kept revocation takes
@@ -1712,7 +1764,7 @@ mod tests {
 
     /// [`eval_with`] without checking signatures, which takes most of the time.
     fn quick(st: &[ApprovalStatement], served: &[Revocation], pin: Option<usize>) -> ApprovalSet {
-        quick_pinning(st, served, pin.map_or(&[], |i| &served[i..=i]))
+        quick_pinning(st, served, pin.map_or(&[], |i| &served[i..=i]), u64::MAX)
     }
 
     /// The same with any revocations pinned, served or not.
@@ -1720,6 +1772,7 @@ mod tests {
         st: &[ApprovalStatement],
         served: &[Revocation],
         pinned: &[Revocation],
+        now: u64,
     ) -> ApprovalSet {
         let hash = |b: &B64| -> Fp { b.as_slice().try_into().unwrap() };
         let approvals = st
@@ -1740,7 +1793,7 @@ mod tests {
             .map(|(r, source)| Revoking::new(r, hash(&r.signer), r.hash().unwrap(), source))
             .collect();
         let root = (&st[0], hash(&st[0].signer), st[0].issued_at);
-        ApprovalSet::combine(root, approvals, revocations, Limits::default())
+        ApprovalSet::combine(root, approvals, revocations, Limits::default(), now)
     }
 
     /// Small random families, always the same ones.
@@ -1897,15 +1950,25 @@ mod tests {
         approvals: &[ApprovalStatement],
         revocations: &[Revocation],
     ) -> ApprovalSet {
+        eval_later(before, approvals, revocations, NOW)
+    }
+
+    /// The same at another time.
+    fn eval_later(
+        before: &ApprovalSet,
+        approvals: &[ApprovalStatement],
+        revocations: &[Revocation],
+        now: u64,
+    ) -> ApprovalSet {
         let st = Statements {
             approvals: approvals.to_vec(),
             revocations: revocations.to_vec(),
         };
         let view = View {
             root: Some((before.root, before.root_issued_at)),
-            pinned: before.in_force(),
+            pinned: &before.pins(),
             overfull: &overfull(before),
-            ..View::at(NOW)
+            ..View::at(now)
         };
         ApprovalSet::evaluate(FID, &st, &view).unwrap()
     }
@@ -2208,6 +2271,66 @@ mod tests {
         assert!(!overfull(&set).contains(&B64(fp(&a).to_vec())));
     }
 
+    /// The one in its place is dated ahead, and then the clock goes back a little: it is ignored
+    /// again, and what the earlier one says must not be lost with it.
+    #[test]
+    fn what_is_superfluous_for_one_dated_ahead_stays_until_then() {
+        const T: u64 = 10 * MAX_AHEAD_MS;
+        let (a, b, c, st) = family();
+        let date = T + MAX_AHEAD_MS;
+        let earlier = revoke_at(&a, &a, &[fp(&c)], &[], 40);
+        let later = revoke_at(&a, &a, &[fp(&b), fp(&c)], &[], date);
+        let both = [earlier.clone(), later.clone()];
+        let new = eval(&st).unwrap();
+        for first in [&both[..1], &both[1..], &both[..]] {
+            let mut set = eval_later(&new, &st, first, T);
+            set = eval_later(&set, &st, &both, T);
+            assert_eq!(set.in_force(), &both[1..], "it says nothing more");
+            assert_eq!(set.pins().len(), 2);
+            let back = eval_later(&set, &st, &[], T - 1);
+            assert!(back.is_approver(&fp(&b)) && !back.is_approver(&fp(&c)));
+            assert_eq!(back.pins(), &both[..1]);
+            // Right again: it stays, and later it is not needed any more.
+            let again = eval_later(&back, &st, &[], T);
+            assert!(!again.is_approver(&fp(&c)));
+            for now in [date - 1, date] {
+                set = eval_later(&set, &st, &[], now);
+                assert_eq!(set.pins().len(), if now < date { 2 } else { 1 });
+                assert!(!set.is_approver(&fp(&b)) && !set.is_approver(&fp(&c)));
+            }
+            assert_eq!(set.pins(), &both[1..]);
+        }
+        // One that is dated further ahead itself is ignored first.
+        let ahead = revoke_at(&a, &a, &[fp(&c)], &[], date);
+        let set = eval_later(&new, &st, &[ahead, later.clone()], T);
+        assert_eq!(set.pins(), [later]);
+    }
+
+    /// A reader whose clock is behind finds many like that. They are no reason to doubt anybody,
+    /// up to a limit of their own.
+    #[test]
+    fn those_that_wait_count_for_themselves() {
+        let (a, _, _, mut st) = family();
+        let devices: Vec<SigningKey> = (10..70).map(key).collect();
+        let (mut served, mut pins) = (Vec::new(), Vec::new());
+        for (n, k) in devices.iter().enumerate() {
+            st.push(quick_approve(&a, &format!("x{n}"), k));
+            let from = n / MAX_REVOKED * MAX_REVOKED;
+            let named: Vec<Fp> = devices[from..=n].iter().map(fp).collect();
+            let mut r = quick_revoke(&a, fp(&a), &named, &[]);
+            r.issued_at = NOW + 1 + n as u64;
+            served.push(r);
+            let full = n - n / MAX_REVOKED > MAX_REVOCATIONS;
+            let known = quick_pinning(&st, &served, &pins, NOW);
+            for set in [&known, &quick_pinning(&st, &served, &[], NOW)] {
+                assert_eq!(set.has_disputes(), full, "{n}");
+                assert!(set.pins().len() <= 2 + MAX_REVOCATIONS, "{n}");
+                assert_eq!(set.sessions().len(), if full { 0 } else { 3 }, "{n}");
+            }
+            pins = known.pins();
+        }
+    }
+
     // ----- random families -----
 
     /// The end of the two-sided computation of §4.2.7, by [`rule`] alone: what surely counts and
@@ -2255,14 +2378,18 @@ mod tests {
 
     /// Who pins only what is left ([`superseded`]) comes to the same as who pins everything that
     /// was ever in force, whatever is served in each round: one of several signers, with lists to
-    /// keep that differ, a server that leaves things out, and a thief among them.
+    /// keep that differ, a server that leaves things out, and a thief among them. The dates lie up
+    /// to 30 hours ahead, and the reader's clock goes on and back by less than a day.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn leaving_out_what_is_said_again_changes_nothing() {
+        const HOUR: u64 = 3600 * 1000;
+        const START: u64 = 1000 * HOUR;
         let keys: Vec<SigningKey> = (1..=6).map(key).collect();
         let start = fp(&keys[0]);
         let mut dice = Dice(20_261_225);
-        let (mut left_out, mut lasting) = (0, 0);
-        for round in 0..600 {
+        let (mut left_out, mut lasting, mut waited) = (0, 0, 0);
+        for round in 0..1200 {
             let mut st = vec![root(&keys[0], "s0", 10)];
             let mut revocations: Vec<Revocation> = Vec::new();
             // Everything that was ever in force, and what the new rule leaves of it.
@@ -2289,17 +2416,21 @@ mod tests {
                     named.sort_unstable();
                     named.dedup();
                     let mut r = quick_revoke(by, start, &named, &keep);
-                    r.issued_at = dice.roll(100) as u64;
+                    r.issued_at = START + HOUR * dice.roll(50) as u64;
                     if !revocations.contains(&r) {
                         revocations.push(r);
                     }
                 }
+                let now = START + HOUR * dice.roll(24) as u64;
+                let usual = |r: &Revocation| !too_far_ahead(r.issued_at, now);
                 // The server leaves out what it likes.
                 let mut served = vec![st[0].clone()];
                 served.extend(st[1..].iter().filter(|_| dice.roll(5) > 0).cloned());
                 let shown: BTreeSet<usize> = (0..revocations.len())
-                    .filter(|_| dice.roll(5) > 0)
+                    .filter(|i| dice.roll(5) > 0 && usual(&revocations[*i]))
                     .collect();
+                all.retain(|i: &usize| usual(&revocations[*i]));
+                few.retain(usual);
                 let there: Vec<usize> = shown.union(&all).copied().collect();
                 let hashed: Vec<_> = (there.iter())
                     .map(|i| (revocations[*i].clone(), revocations[*i].hash().unwrap()))
@@ -2317,12 +2448,13 @@ mod tests {
                     .copied()
                     .collect();
                 let shown: Vec<_> = shown.iter().map(|i| revocations[*i].clone()).collect();
-                let set = quick_pinning(&served, &shown, &few);
+                let set = quick_pinning(&served, &shown, &few, now);
                 assert_eq!(set.approvers, approved, "round {round}, {step}");
                 assert_eq!(set.disputed, disputed, "round {round}, {step}");
                 all = sure.1.iter().map(|i| there[*i]).collect();
                 lasting += usize::from(!few.is_empty() && !approved.is_empty());
-                few = set.in_force().to_vec();
+                few = set.pins();
+                waited += usize::from(few.len() > set.in_force().len());
                 // What is left is among it, and says the rest.
                 assert!(
                     few.iter()
@@ -2331,7 +2463,79 @@ mod tests {
                 left_out += usize::from(few.len() < all.len());
             }
         }
-        assert!(left_out > 500 && lasting > 1000, "{left_out} {lasting}");
+        assert!(
+            left_out > 300 && lasting > 2000 && waited > 200,
+            "{left_out} {lasting} {waited}"
+        );
+    }
+
+    /// Several readers get the revocations of one device in any order and in any parts, with clocks
+    /// that go on and back by less than a day. Then the server shows none any more: each one still
+    /// comes to what all of them say that are not dated too far ahead for the clock.
+    #[test]
+    fn readers_agree_in_whatever_order_revocations_arrive() {
+        const HOUR: u64 = 3600 * 1000;
+        const START: u64 = 1000 * HOUR;
+        let keys: Vec<SigningKey> = (1..=6).map(key).collect();
+        let start = fp(&keys[0]);
+        let mut st = vec![root(&keys[0], "s0", 10)];
+        st.extend((1..6).map(|of| quick_approve(&keys[0], &format!("s{of}"), &keys[of])));
+        let mut dice = Dice(20_261_226);
+        let mut mattered = 0;
+        for round in 0..1500 {
+            let mut revocations: Vec<Revocation> = Vec::new();
+            for _ in 0..2 + dice.roll(4) {
+                let mut named: Vec<Fp> = (keys[1..].iter().map(fp))
+                    .filter(|_| dice.roll(3) == 0)
+                    .collect();
+                if let Some(last) = revocations.last().filter(|_| dice.roll(3) > 0) {
+                    named.extend(last.revoked.iter().map(|k| Fp::try_from(&k.0[..]).unwrap()));
+                }
+                named.sort_unstable();
+                named.dedup();
+                if !named.is_empty() {
+                    let mut r = quick_revoke(&keys[0], start, &named, &[]);
+                    r.issued_at = START + HOUR * dice.roll(47) as u64;
+                    revocations.push(r);
+                }
+            }
+            let end = START + HOUR * dice.roll(24) as u64;
+            let usual = |r: &Revocation, now| !too_far_ahead(r.issued_at, now);
+            let expected: BTreeSet<Fp> = (keys.iter().map(fp))
+                .filter(|k| !(revocations.iter()).any(|r| usual(r, end) && r.revokes(k)))
+                .collect();
+            for reader in 0..4 {
+                let mut pins: Vec<Revocation> = Vec::new();
+                let mut look = |shown: &[Revocation], now| {
+                    let shown: Vec<_> = shown.iter().filter(|r| usual(r, now)).cloned().collect();
+                    pins.retain(|r| usual(r, now));
+                    let set = quick_pinning(&st, &shown, &pins, now);
+                    pins = set.pins();
+                    set
+                };
+                let mut order = revocations.clone();
+                for i in (1..order.len()).rev() {
+                    order.swap(i, dice.roll(i + 1));
+                }
+                let mut from = 0;
+                while from < order.len() {
+                    let to = (from + 1 + dice.roll(3)).min(order.len());
+                    look(&order[from..to], START + HOUR * dice.roll(24) as u64);
+                    from = to;
+                }
+                // Whatever was dropped for its date is served once more, and then nothing.
+                look(&order, end);
+                let set = look(&[], end);
+                assert_eq!(set.approvers, expected, "round {round}, {reader}");
+                let earlier = look(&[], START);
+                let expected: BTreeSet<Fp> = (keys.iter().map(fp))
+                    .filter(|k| !(revocations.iter()).any(|r| usual(r, START) && r.revokes(k)))
+                    .collect();
+                assert_eq!(earlier.approvers, expected, "round {round}, {reader}");
+                mattered += usize::from(set.approvers != earlier.approvers);
+            }
+        }
+        assert!(mattered > 200, "{mattered}");
     }
 
     /// Approved and disputed are exactly what the rule says, not only within its bounds.

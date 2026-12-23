@@ -449,7 +449,7 @@ impl<'a> Change<'a> {
         // new one does not keep it (its signer had an old list).
         let newcomer = ApprovalSet::evaluate(fid, all, &View::at(clock())).ok_or_else(no_chain)?;
         let same = newcomer.devices() == self.after.devices()
-            && (self.after.in_force().iter()).all(|r| newcomer.in_force().contains(r))
+            && (self.after.in_force().iter()).all(|r| newcomer.applies(r))
             && (all.approvals.iter().filter_map(fingerprint))
                 .all(|k| newcomer.is_approver(&k) == self.after.is_approver(&k));
         if same {
@@ -1000,7 +1000,7 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
             )
             .bind(fid)
             .bind(date)
-            .bind(json!(s.in_force()))
+            .bind(json!(s.pins()))
             .bind(json!(overfull))
             .execute(&mut *tx)
             .await?;
