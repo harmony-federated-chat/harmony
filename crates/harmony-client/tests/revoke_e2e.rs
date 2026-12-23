@@ -1590,6 +1590,47 @@ async fn two_different_losses_at_once_leave_one_key() {
     w.is_safe(&code).await;
 }
 
+/// N4: the first of two losses is done, new backup and all, before its key has reached the device
+/// that reports the second one. That lost device may have got the key, so it is replaced again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_waits_for_the_key_another_one_has_just_made() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(4).await;
+    let [desktop, laptop, phone, tablet] = &all[..] else {
+        unreachable!()
+    };
+    // Without a way in, the first one makes the new backup by itself.
+    sqlx::query("DELETE FROM chat_vault_wrappers")
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    let all = [desktop.id(), laptop.id(), phone.id(), tablet.id()];
+    w.home.1.lock().unwrap().mute = true;
+    let yes = confirmed();
+    let first = desktop.client.report_lost(&[tablet.id()], &all, &yes).await;
+    assert_eq!(first.unwrap().backup, LostBackup::Replaced);
+    let between = vault_of(desktop).await;
+    assert_ne!(vault_of(laptop).await, between);
+    let (yes, lost) = (confirmed(), [phone.id()]);
+    let (second, ()) = tokio::join!(laptop.client.report_lost(&lost, &all, &yes), async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        w.home.1.lock().unwrap().mute = false;
+    });
+    let second = second.unwrap();
+    assert_eq!(
+        (second.key, second.backup),
+        (KeyRemoval::Revoked, LostBackup::Replaced)
+    );
+    until("both have the same new key", async || {
+        let (a, b) = (vault_of(desktop).await, vault_of(laptop).await);
+        a.is_some() && a == b && a != between
+    })
+    .await;
+    assert_eq!(w.backup_keys().await.len(), 1);
+}
+
 /// M2: the user chose "Later", and a backup turns up that is not that of the new key: the key is
 /// kept, the user is told, and a new backup can be made once that one is deleted.
 #[tokio::test(flavor = "multi_thread")]

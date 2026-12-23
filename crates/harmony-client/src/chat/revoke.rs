@@ -13,7 +13,7 @@ use std::time::Duration;
 use harmony_core::auth::SessionRecord;
 use harmony_core::fid::Fid;
 use harmony_e2ee::B64;
-use harmony_e2ee::approval::{Revocation, Statements};
+use harmony_e2ee::approval::{ApprovalKind, Revocation, Statements};
 use harmony_e2ee::{ApprovedDevice, OwedRevocation, Revoke};
 use harmony_e2ee::{E2eeEngine, E2eeError, Lookup};
 use reqwest::Method;
@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use super::backup::Vaults;
 use super::client::ChatClient;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::Event;
@@ -36,6 +37,10 @@ const OWN_LIMIT: Duration = Duration::from_secs(3);
 const RETIRE_LIMIT: Duration = Duration::from_secs(1);
 /// How often a statement is signed anew because the server's list changed meanwhile.
 const TRIES: u32 = 4;
+/// How long a loss waits for the backup key that another device has made a moment ago.
+const KEY_WAIT: Duration = Duration::from_secs(6);
+/// How old a backup key is at most that may still be on its way (ms).
+const NEW_KEY_MS: u64 = 10 * 60 * 1000;
 /// How long to look at the certificates that say which sessions have ended.
 const CERT_WAIT: Duration = Duration::from_secs(2);
 /// The same when nobody waits for it.
@@ -97,8 +102,9 @@ pub enum LostBackup {
     /// a new one ([`ChatClient::vault_create_recovery_code`], [`ChatClient::vault_add_passkey`]).
     /// That can wait; [`super::VaultStatus::needs_new_way`] says so until it is done.
     NeedsNewWay,
-    /// Whether this device holds the current backup key could not be told, so no backup key was
-    /// touched.
+    /// Whether this device holds the current backup key could not be told, or it does not, also
+    /// after a few seconds in which a new one could have arrived. So no backup key was touched.
+    /// Once it has the key, [`ChatClient::replace_backup_key`] makes up for it.
     Unchecked,
 }
 
@@ -275,6 +281,26 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Whether the backup in use has another key than this device, which was registered only just
+    /// now: then it arrives here by itself in a moment.
+    async fn waits_for_new_key(
+        &self,
+        current: &Statements,
+        vaults: Option<&Vaults>,
+    ) -> ChatResult<bool> {
+        let Some(in_use) = vaults.and_then(Vaults::in_use) else {
+            return Ok(false);
+        };
+        let registered = (current.approvals.iter())
+            .filter(|s| s.kind == ApprovalKind::Vault)
+            .map(|s| s.issued_at)
+            .max();
+        Ok(
+            registered.is_some_and(|at| at.saturating_add(NEW_KEY_MS) > super::now_ms())
+                && self.engine.lock().await.vault_id()?.as_ref() != Some(&in_use.vault_id),
+        )
+    }
+
     /// What to do about the backup key, which the devices `lost` may know. Also puts the keys held
     /// here in their places by `current`, so that a new one can be prepared.
     async fn plan_backup(
@@ -291,10 +317,26 @@ impl<S: ClientStorage> Inner<S> {
         };
         // The lost device must go, also if the backup cannot be looked at.
         let mut tries = 0;
+        let since = Instant::now();
         let vaults = loop {
             tries += 1;
             match self.look_at_backup(current).await {
-                Ok(vaults) => break vaults,
+                Ok(vaults) => {
+                    let waits = since.elapsed() < KEY_WAIT
+                        && self.waits_for_new_key(current, vaults.as_ref()).await?
+                        && (whoever
+                            || (self.engine.lock().await).may_know_backup(current, lost)?);
+                    if !waits {
+                        break vaults;
+                    }
+                    tries = 0;
+                    // Another device has just replaced the key for a loss of its own, and the
+                    // device lost here may have got the new one.
+                    crate::rt::sleep(Duration::from_millis(300)).await;
+                    if let Ok((now, _)) = served(&self.api, &self.me.fid).await {
+                        *current = now;
+                    }
+                }
                 Err(err) if tries < TRIES => {
                     tracing::debug!(%err, "looking at the key backup again");
                     crate::rt::sleep(Duration::from_millis(300)).await;
