@@ -308,6 +308,9 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         let mut out = Vec::new();
         for item in v["items"].as_array().into_iter().flatten() {
+            if !super::inner::Inner::<S>::is_message_of(channel_id, &item["message"]) {
+                continue;
+            }
             out.push(Pin {
                 pinned_by: item["pinned_by"].as_str().unwrap_or_default().to_owned(),
                 pinned_at: item["pinned_at"].as_u64().unwrap_or(0),

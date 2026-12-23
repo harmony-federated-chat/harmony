@@ -14,7 +14,7 @@ use crate::rt::Instant;
 use futures_util::StreamExt as _;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace, ServerPayload};
 use harmony_core::namespace::Namespace;
-use harmony_e2ee::content::{Emoji, Envelope};
+use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind};
 use harmony_e2ee::wire::{
     AppMessage, AppMessageRequest, ClaimedKeyPackage, CommitEvent, CommitKind, CommitRequest,
     CreateGroupRequest, DeviceRef, Group, GroupInfoResponse, GroupNeeded, HistoryRequestEvent,
@@ -162,6 +162,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     edits: StdMutex<Vec<QueuedEdit>>,
     /// One pass over the queued edits at a time.
     flushing: Mutex<()>,
+    /// The newest edit of each message that was read, by the message's id.
+    seen_edits: StdMutex<HashMap<String, Envelope>>,
     /// Who is in the communities, as far as the application and the host were asked.
     pub(super) lists: super::members::Lists,
     /// A task that retries the catch-up of pending messages and the queued edits.
@@ -188,6 +190,8 @@ const STORE_LIMIT: Duration = Duration::from_secs(10);
 /// The edits kept for later, and the tries each gets.
 const MAX_QUEUED_EDITS: usize = 500;
 const MAX_EDIT_ATTEMPTS: u32 = 8;
+/// The messages whose newest edit is remembered.
+const MAX_SEEN_EDITS: usize = 2000;
 
 struct QueuedEdit {
     /// The `message.update` event.
@@ -195,6 +199,12 @@ struct QueuedEdit {
     attempts: u32,
     /// Tells this entry from every other.
     seq: u64,
+}
+
+/// Whether `env` is an envelope of this kind for this message. All of it is signed, so once `env`
+/// is verified the author meant it so (§2.9.3).
+fn is_for(env: &Envelope, kind: EnvelopeKind, channel_id: &str, message_id: &str) -> bool {
+    env.kind == kind && env.channel_id == channel_id && env.target_id.as_deref() == Some(message_id)
 }
 
 /// The host answered and said no (an error code with a 4xx status). Anything else (the
@@ -297,6 +307,7 @@ impl<S: ClientStorage> Inner<S> {
             events,
             gateway,
             channels: StdMutex::default(),
+            seen_edits: StdMutex::default(),
             told: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
@@ -401,8 +412,46 @@ impl<S: ClientStorage> Inner<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn seen_edits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Envelope>> {
+        self.seen_edits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The edit of this message that was read last, if `env` is older.
+    fn newer_than(&self, message_id: &str, env: Option<&Envelope>) -> Option<Envelope> {
+        self.seen_edits()
+            .get(message_id)
+            .filter(|seen| env.is_none_or(|env| env.client_ts < seen.client_ts))
+            .cloned()
+    }
+
+    /// `env` is a verified edit of this message.
+    fn note_edit(&self, message_id: &str, env: &Envelope) {
+        let mut seen = self.seen_edits();
+        if seen.len() >= MAX_SEEN_EDITS
+            && !seen.contains_key(message_id)
+            && let Some(any) = seen.keys().next().cloned()
+        {
+            seen.remove(&any);
+        }
+        seen.insert(message_id.to_owned(), env.clone());
+    }
+
+    /// Whether the host's `raw` is a message of this channel, and not an edit or a reaction, or
+    /// something of another channel.
+    pub(crate) fn is_message_of(channel_id: &str, raw: &Value) -> bool {
+        let fits = raw["channel_id"] == channel_id
+            && (raw["kind"] == "message" || raw["kind"] == "webhook");
+        if !fits {
+            tracing::warn!(id = %raw["id"], "the server presents something else as a message");
+        }
+        fits
+    }
+
     /// A deleted message is neither shown late nor edited.
     fn drop_waiting(&self, message_id: &str) {
+        self.seen_edits().remove(message_id);
         self.parked().retain(|raw| raw["id"] != message_id);
         self.queued_edits()
             .retain(|e| e.data["message_id"] != message_id);
@@ -1088,7 +1137,7 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
+    pub(super) async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
         let own;
         let data = if name == "community.create" {
@@ -2986,25 +3035,44 @@ impl<S: ClientStorage> Inner<S> {
         let decrypted = self.decrypt(&env).await;
         let mut content = content_from(&decrypted);
         let mut edited = false;
-        if let Some(edit_raw) = raw.get("latest_edit").filter(|v| !v.is_null())
-            && let Ok(edit_env) = serde_json::from_value::<Envelope>(edit_raw.clone())
-            && let MessageContent::Ready(body) = &mut content
-            && let Decrypted::Ready(r) = self.decrypt(&edit_env).await
-            && r.payload.author == env.author
-        {
-            let edit = body_from(&r.payload.body, r.verification);
-            body.text = edit.text;
-            body.mentions = edit.mentions;
-            edited = true;
+        if env.kind != EnvelopeKind::Message {
+            content = MessageContent::Rejected("not a message".into());
+        }
+        let id = env.id.clone().unwrap_or_default();
+        if let MessageContent::Ready(body) = &mut content {
+            let offered = raw
+                .get("latest_edit")
+                .and_then(|v| serde_json::from_value::<Envelope>(v.clone()).ok());
+            // An older one than was seen before, or none, is not the latest.
+            let seen = self.newer_than(&id, offered.as_ref());
+            for edit_env in seen.iter().chain(&offered) {
+                if is_for(edit_env, EnvelopeKind::Edit, &env.channel_id, &id)
+                    && edit_env.author == env.author
+                    && let Decrypted::Ready(r) = self.decrypt(edit_env).await
+                {
+                    self.note_edit(&id, edit_env);
+                    let edit = body_from(&r.payload.body, r.verification);
+                    body.text = edit.text;
+                    body.mentions = edit.mentions;
+                    edited = true;
+                    break;
+                }
+            }
         }
         let mut reactions = Vec::new();
         for r in raw["reactions"].as_array().into_iter().flatten() {
             let mut emoji = None;
             if let Some(sample) = r.get("sample").filter(|v| !v.is_null())
                 && let Ok(sample_env) = serde_json::from_value::<Envelope>(sample.clone())
-                && let Decrypted::Ready(ready) = self.decrypt(&sample_env).await
             {
-                emoji = Emoji::from_body(&ready.payload.body["emoji"]).map(|e| e.token());
+                if !is_for(&sample_env, EnvelopeKind::Reaction, &env.channel_id, &id)
+                    || sample["reaction_tag"] != r["tag"]
+                {
+                    continue;
+                }
+                if let Decrypted::Ready(ready) = self.decrypt(&sample_env).await {
+                    emoji = Emoji::from_body(&ready.payload.body["emoji"]).map(|e| e.token());
+                }
             }
             reactions.push(Reaction {
                 tag: r["tag"].as_str().unwrap_or_default().to_owned(),
@@ -3014,7 +3082,7 @@ impl<S: ClientStorage> Inner<S> {
             });
         }
         Ok(Message {
-            id: env.id.clone().unwrap_or_default(),
+            id,
             channel_id: env.channel_id.clone(),
             author: env.author.clone(),
             session_id: env.session_id.clone(),
@@ -3073,6 +3141,9 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_message_create(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        if !Self::is_message_of(data["channel_id"].as_str().unwrap_or_default(), data) {
+            return Ok(());
+        }
         let message = self.readable_message(data).await?;
         if matches!(message.content, MessageContent::Pending(_)) {
             self.park(data);
@@ -3202,6 +3273,10 @@ impl<S: ClientStorage> Inner<S> {
         self.emit(Event::MessageUpdated {
             channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
             message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
+            author: data["edit"]["author"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             edit: None,
         });
     }
@@ -3224,13 +3299,24 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_message_update(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
-        let _: Envelope = parse(&data["edit"], "edit")?;
+        let env: Envelope = parse(&data["edit"], "edit")?;
+        let channel_id = data["channel_id"].as_str().unwrap_or_default();
+        let message_id = data["message_id"].as_str().unwrap_or_default();
+        if !is_for(&env, EnvelopeKind::Edit, channel_id, message_id) {
+            tracing::warn!(message_id, "the server presents something else as an edit");
+            return Ok(());
+        }
         // A message that still waits to be read must come back with the edit, not without it.
         if data["message_id"].is_string() {
             for raw in self
                 .parked()
                 .iter_mut()
-                .filter(|raw| raw["id"] == data["message_id"])
+                .filter(|raw| {
+                    raw["id"] == data["message_id"] && raw["author"] == env.author.as_str()
+                })
+                .filter(|raw| {
+                    (raw["latest_edit"]["client_ts"].as_u64()).is_none_or(|ts| ts <= env.client_ts)
+                })
             {
                 raw["latest_edit"] = data["edit"].clone();
             }
@@ -3273,23 +3359,40 @@ impl<S: ClientStorage> Inner<S> {
         }
         let edit = match decrypted {
             Decrypted::Ready(r) if original["author"] == r.payload.author.as_str() => {
-                Some(body_from(&r.payload.body, r.verification))
+                if self.newer_than(&message_id, Some(&env)).is_some() {
+                    return Ok(());
+                }
+                self.note_edit(&message_id, &env);
+                body_from(&r.payload.body, r.verification)
             }
             Decrypted::PendingEpoch | Decrypted::PendingKey | Decrypted::PendingVerify => {
                 return Err(ChatError::Transport("the edit is not readable yet".into()));
             }
-            _ => None,
+            _ => return Ok(()),
         };
         self.emit(Event::MessageUpdated {
             channel_id,
             message_id,
-            edit,
+            author: env.author,
+            edit: Some(edit),
         });
         Ok(())
     }
 
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let env: Envelope = parse(&data["envelope"], "reaction")?;
+        let channel_id = data["channel_id"].as_str().unwrap_or_default();
+        let message_id = data["message_id"].as_str().unwrap_or_default();
+        if !is_for(&env, EnvelopeKind::Reaction, channel_id, message_id)
+            || data["fid"] != env.author.as_str()
+            || data["envelope"]["reaction_tag"] != data["tag"]
+        {
+            tracing::warn!(
+                message_id,
+                "the server presents something else as a reaction"
+            );
+            return Ok(());
+        }
         let emoji = match self.decrypt(&env).await {
             Decrypted::Ready(r) => Emoji::from_body(&r.payload.body["emoji"]).map(|e| e.token()),
             _ => None,

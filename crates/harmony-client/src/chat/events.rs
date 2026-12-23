@@ -144,12 +144,14 @@ pub enum Event {
     /// A message announced as pending by [`Event::MessageCreated`] became readable.
     MessageDecrypted(Message),
     /// A message was edited. `edit` is the edit itself, decrypted, and verified to come from
-    /// the message's author.
+    /// the author the server names for the message.
     MessageUpdated {
         /// Channel.
         channel_id: String,
         /// The edited message.
         message_id: String,
+        /// Who signed the edit. It is not an edit of a message shown with another author.
+        author: String,
         /// The new text and mentions, if readable.
         edit: Option<super::message::MessageBody>,
     },

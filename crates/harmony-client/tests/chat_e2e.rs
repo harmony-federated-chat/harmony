@@ -256,6 +256,8 @@ struct Lies {
     unanswered: HashSet<String>,
     /// How often it was asked for a list or a member.
     asked: usize,
+    /// What it answers to a GET of a path that ends like this.
+    answers: HashMap<String, serde_json::Value>,
 }
 
 async fn lying(
@@ -265,6 +267,12 @@ async fn lying(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let path = req.uri().path().replace("%40", "@");
+    let forged = (lies.read().unwrap().answers.iter())
+        .find(|(end, _)| req.method() == "GET" && path.ends_with(end.as_str()))
+        .map(|(_, answer)| answer.clone());
+    if let Some(answer) = forged {
+        return axum::Json(answer).into_response();
+    }
     let Some((_, who)) = path
         .split_once("/members")
         .filter(|_| req.method() == "GET" && path.contains("/communities/"))
@@ -926,6 +934,183 @@ async fn community_chat_history_devices_and_removal() {
 
 /// Presence of a community's members is told when a device focuses it, whoever connected
 /// before the community existed (the `ready` snapshot cannot know it).
+/// What the host stores of the messages, edits and reactions of a kind in a channel, oldest first.
+async fn stored(w: &World, channel: &str, kind: &str) -> Vec<serde_json::Value> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(m) FROM chat_messages m WHERE channel_id = $1 AND kind = $2 ORDER BY id",
+    )
+    .bind(channel)
+    .bind(kind)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// E9: a host cannot pass an envelope off as something else: not as the edit of another message,
+/// not as a message, not as a reaction to another message.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_another_message_leaves_the_original() {
+    use serde_json::{Value, json};
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    let new = harmony_client::chat::NewChannel {
+        kind: "text".into(),
+        name: "elsewhere".into(),
+        ..harmony_client::chat::NewChannel::default()
+    };
+    let elsewhere = alice.c().create_channel(&community_id, &new).await.unwrap();
+    join(&alice, &community_id, &bob).await;
+    let asked = alice.c().send_text(&general, "delete it?").await.unwrap();
+    let other = alice.c().send_text(&general, "lunch?").await.unwrap();
+    let far = alice.c().send_text(&elsewhere.id, "coffee?").await.unwrap();
+    alice
+        .c()
+        .edit_message(&general, &other.id, "yes")
+        .await
+        .unwrap();
+    alice
+        .c()
+        .edit_message(&general, &asked.id, "keep it?")
+        .await
+        .unwrap();
+    alice
+        .c()
+        .edit_message(&general, &asked.id, "keep it!")
+        .await
+        .unwrap();
+    alice
+        .c()
+        .edit_message(&elsewhere.id, &far.id, "do it")
+        .await
+        .unwrap();
+    alice
+        .c()
+        .add_reaction(&general, &other.id, "🦀")
+        .await
+        .unwrap();
+    bob.expect(|e| match e {
+        Event::ReactionAdded { emoji, .. } => emoji.clone(),
+        _ => None,
+    })
+    .await;
+    let messages = stored(&w, &general, "message").await;
+    let edits = stored(&w, &general, "edit").await;
+    let far_edit = stored(&w, &elsewhere.id, "edit").await.remove(0);
+    let far_message = stored(&w, &elsewhere.id, "message").await.remove(0);
+    let reaction = stored(&w, &general, "reaction").await.remove(0);
+    let (of_other, first, last) = (&edits[0], &edits[1], &edits[2]);
+
+    let list = format!("/channels/{general}/messages");
+    let show = |edit: &Value, reactions: Value| {
+        let mut m = messages[0].clone();
+        m["latest_edit"] = edit.clone();
+        m["reactions"] = reactions;
+        json!({ "items": [m], "has_more_before": false, "has_more_after": false })
+    };
+    let lies = Arc::clone(&w.lies);
+    let say = |answer: Value| {
+        (lies.write().unwrap().answers).insert(list.clone(), answer);
+    };
+    // Whoever has seen nothing yet: the original stays.
+    let mut fresh = w.device(&bob_fid).await;
+    for wrong in [of_other, &far_edit, &messages[1], &reaction] {
+        say(show(wrong, json!([])));
+        assert_eq!(fresh.texts(&general).await, ["delete it?"], "{wrong}");
+    }
+    say(show(first, json!([])));
+    assert_eq!(fresh.texts(&general).await, ["keep it?"]);
+    say(show(last, json!([])));
+    assert_eq!(fresh.texts(&general).await, ["keep it!"]);
+    // An older edit does not come back.
+    say(show(first, json!([])));
+    assert_eq!(fresh.texts(&general).await, ["keep it!"]);
+    say(show(
+        last,
+        json!([{ "tag": reaction["reaction_tag"], "count": 1, "me": false, "sample": reaction }]),
+    ));
+    let page = fresh
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].reactions, []);
+    // Neither edits nor messages of another channel are messages of this one, listed or pinned.
+    let foreign = [
+        far_edit.clone(),
+        last.clone(),
+        far_message.clone(),
+        reaction.clone(),
+    ];
+    say(json!({ "items": foreign, "has_more_before": false, "has_more_after": false }));
+    assert_eq!(fresh.texts(&general).await, Vec::<String>::new());
+    let pins: Vec<_> = (foreign.iter())
+        .map(|m| json!({ "pinned_by": alice_fid, "pinned_at": 1, "message": m }))
+        .collect();
+    (w.lies.write().unwrap().answers).insert(
+        format!("/channels/{general}/pins"),
+        json!({ "items": pins }),
+    );
+    assert!(fresh.c().list_pins(&general).await.unwrap().is_empty());
+    w.lies.write().unwrap().answers.clear();
+
+    // The same as events.
+    while tokio::time::timeout(
+        Duration::from_secs(1),
+        fresh.events.as_mut().unwrap().next_event(),
+    )
+    .await
+    .is_ok()
+    {}
+    let update =
+        |edit: &Value| json!({ "channel_id": general, "message_id": asked.id, "edit": edit });
+    for wrong in [of_other, &far_edit, first, &messages[1]] {
+        (fresh
+            .c()
+            .event_for_tests("message.update", &update(wrong))
+            .await)
+            .unwrap();
+    }
+    for wrong in [&far_edit, last, &reaction] {
+        fresh
+            .c()
+            .event_for_tests("message.create", wrong)
+            .await
+            .unwrap();
+    }
+    let react = |to: &str, by: &str| {
+        json!({ "channel_id": general, "message_id": to, "tag": reaction["reaction_tag"],
+            "fid": by, "count": 1, "envelope": reaction })
+    };
+    for wrong in [react(&asked.id, &alice_fid), react(&other.id, &bob_fid)] {
+        fresh
+            .c()
+            .event_for_tests("reaction.add", &wrong)
+            .await
+            .unwrap();
+    }
+    let right = react(&other.id, &alice_fid);
+    fresh
+        .c()
+        .event_for_tests("reaction.add", &right)
+        .await
+        .unwrap();
+    let shown = fresh
+        .expect(|e| match e {
+            Event::MessageUpdated { .. } | Event::MessageCreated(_) => Some(format!("{e:?}")),
+            Event::ReactionAdded {
+                message_id, fid, ..
+            } => Some(format!("{message_id} {fid}")),
+            _ => None,
+        })
+        .await;
+    assert_eq!(shown, format!("{} {alice_fid}", other.id));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn focusing_a_community_tells_who_is_online() {
     let Some(mut w) = World::new().await else {

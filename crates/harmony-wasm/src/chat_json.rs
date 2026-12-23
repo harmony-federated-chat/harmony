@@ -144,11 +144,13 @@ pub fn chat_event_json(event: &Event) -> Value {
         Event::MessageUpdated {
             channel_id,
             message_id,
+            author,
             edit,
         } => json!({
             "type": "messageUpdated",
             "channel_id": channel_id,
             "message_id": message_id,
+            "author": author,
             "body": edit.as_ref().map(body_json),
         }),
         Event::MessageDeleted { channel_id, id } => {

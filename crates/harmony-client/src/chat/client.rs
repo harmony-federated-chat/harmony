@@ -324,6 +324,16 @@ impl<S: ClientStorage> ChatClient<S> {
         f(self.inner.engine.lock().await.storage())
     }
 
+    /// Takes a gateway event as if the host had sent it; for tests only.
+    ///
+    /// # Errors
+    ///
+    /// If the event cannot be taken.
+    #[doc(hidden)]
+    pub async fn event_for_tests(&self, name: &str, data: &Value) -> ChatResult<()> {
+        self.inner.dispatch(name, data).await
+    }
+
     /// Lets this client wait so long for its turn to ask a provider, whatever the size of the
     /// group; for tests only.
     #[doc(hidden)]
@@ -1600,7 +1610,9 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut items = Vec::new();
         let mut tried = Vec::new();
         for raw in page["items"].as_array().into_iter().flatten() {
-            items.push(host.readable_in_page(raw, &mut tried).await?);
+            if Inner::<S>::is_message_of(channel_id, raw) {
+                items.push(host.readable_in_page(raw, &mut tried).await?);
+            }
         }
         Ok(MessagePage {
             items,
@@ -1624,6 +1636,11 @@ impl<S: ClientStorage> ChatClient<S> {
                 message_id
             ))
             .await?;
+        if raw["id"] != message_id || !Inner::<S>::is_message_of(channel_id, &raw) {
+            return Err(ChatError::protocol(
+                "the server answers with another message",
+            ));
+        }
         host.readable_message(&raw).await
     }
 

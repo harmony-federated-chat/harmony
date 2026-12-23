@@ -465,7 +465,7 @@ export type ChatEvent =
   | { type: "certRenewed"; cert_pem: string }
   | { type: "sessionEnded"; reason: string }
   | { type: "messageCreated" | "messageDecrypted"; message: ChatMessage }
-  | { type: "messageUpdated"; channel_id: string; message_id: string; body: ChatMessage["body"] | null }
+  | { type: "messageUpdated"; channel_id: string; message_id: string; author: string; body: ChatMessage["body"] | null }
   | { type: "messageDeleted"; channel_id: string; id: string }
   | { type: "communityCreated"; community: CommunityView }
   | { type: "communityUpdated"; community: Community }
