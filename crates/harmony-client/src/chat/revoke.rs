@@ -986,9 +986,12 @@ impl<S: ClientStorage> Inner<S> {
                 let (Ok(fid), Ok(session)) = (person.parse(), session.parse()) else {
                     continue;
                 };
+                // Looked up before the copy is dropped: whoever needs it and has the engine would
+                // otherwise find none, and nobody asking for it.
+                let gone = person != own
+                    && matches!(engine.lock().await.shares_a_group(&person), Ok(false));
                 resolver.forget_approvals(&fid);
-                if person != own && matches!(engine.lock().await.shares_a_group(&person), Ok(false))
-                {
+                if gone {
                     continue;
                 }
                 let since = Instant::now();
