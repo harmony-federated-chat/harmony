@@ -346,28 +346,114 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(wrapper)
     }
 
-    /// Deletes the key backup and makes another one with a new key and a new recovery code, which
-    /// it returns to show once. For after a fresh start while a lost device may know the backup
-    /// key: at a server that takes no revocations it would count again. This device first reads
-    /// the backup in use, so that nothing it can open is lost; the old backups whose key was
-    /// replaced go too. A sensitive action (core §6.6). It can be called again if it fails.
+    /// Makes a new backup with a new key and a new recovery code, which it returns to show once.
+    /// For when a lost device may know the backup key: when this returns, no other backup key
+    /// counts, whatever counted before, and none of them comes back at a later start. Nothing that
+    /// this device can open is lost, and it can be called again if it fails at any point. A
+    /// sensitive action (core §6.6).
+    ///
+    /// - At a server that takes revocations ([`Self::takes_revocations`]) the key is replaced as by
+    ///   [`Self::replace_backup_key`]: one confirmation, and the backup so far stays readable.
+    /// - At an older one this device reads the backup and deletes it, with the old ones whose key
+    ///   was replaced. If a backup key counts then, only a new root takes it away: this device
+    ///   becomes the root (again), and the user's other devices are to be approved anew. That is a
+    ///   second confirmation. A proof ([`crate::login::StepUpPrompt::with_proof`]) is good for one,
+    ///   so this then fails with [`ChatError::StepUpRequired`] a second time, and the next call goes
+    ///   on from there.
     ///
     /// # Errors
     ///
     /// [`ChatError::BackupKeyMissing`] if this device cannot open the backup in use; nothing is
-    /// deleted then, nor if the backup cannot be read or the user does not confirm.
+    /// deleted then, nor if this device is not approved, the backup cannot be read or the user
+    /// does not confirm. [`ChatError::RootAlready`] at an older server that has revocations of this
+    /// device all the same: signing in again helps.
     pub async fn remake_backup(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<String> {
+        let (current, revocations) = super::revoke::served(self.api(), &self.inner.me.fid).await?;
+        let status = (self.engine().lock().await)
+            .own_approval(&current)
+            .map_err(e2ee)?;
+        if status != harmony_e2ee::ApprovalStatus::Approved {
+            return Err(ChatError::crypto("this device is not approved yet"));
+        }
+        if revocations {
+            use super::revoke::LostBackup;
+            if matches!(
+                self.replace_backup_key(prompt).await?,
+                LostBackup::Known | LostBackup::Unchecked
+            ) {
+                return Err(ChatError::BackupKeyMissing);
+            }
+        } else {
+            self.drop_backup(prompt).await?;
+        }
+        self.make_only_backup().await?;
+        self.vault_create_recovery_code().await
+    }
+
+    /// Reads the backup and deletes it, and then takes away the backup keys that still count, with
+    /// a new root. In this order: the key of a backup in use is registered again.
+    async fn drop_backup(&self, prompt: &crate::login::StepUpPrompt) -> ChatResult<()> {
+        let inner = &self.inner;
         let status = self.vault_status().await?;
         if status.exists {
-            if !status.this_device_holds_key || status.waits_for_key || status.foreign {
+            if !status.this_device_holds_key || status.foreign {
                 return Err(ChatError::BackupKeyMissing);
             }
             self.vault_download().await?;
         }
-        if status.exists || !status.old.is_empty() {
-            self.delete_vault(prompt).await?;
+        let _one = inner.vault_gate.lock().await;
+        if let Some(vaults) = inner.vaults().await? {
+            inner.read_old(&vaults).await?;
         }
-        self.vault_create_recovery_code().await
+        // From here on it may be the only copy.
+        let saved = super::inner::Inner::save_for_good(&*self.engine().lock().await);
+        saved.await?;
+        // Also said before the deletion if it cannot be done.
+        self.root_against_backup_keys().await?;
+        let mut prompt = prompt.clone();
+        if status.exists || !status.old.is_empty() {
+            self.api()
+                .sensitive(Method::DELETE, "/vault", &prompt)
+                .await?;
+            prompt = prompt.once_more();
+        }
+        match self.root_against_backup_keys().await? {
+            Some(root) => self.publish_root(&root, &prompt).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The root statement that takes away every backup key, if one counts.
+    async fn root_against_backup_keys(
+        &self,
+    ) -> ChatResult<Option<harmony_e2ee::approval::ApprovalStatement>> {
+        // The engine first: whoever registers the backup key has it until that is done.
+        let engine = self.engine().lock().await;
+        let current = super::approval::statements(self.api(), &self.inner.me.fid).await?;
+        if !engine.backup_key_registered(&current)? {
+            return Ok(None);
+        }
+        Ok(Some(engine.approval_root_again(&current)?))
+    }
+
+    /// Makes the vault of a new key, and makes sure that this key counts and no other.
+    async fn make_only_backup(&self) -> ChatResult<()> {
+        let _one = self.inner.vault_gate.lock().await;
+        self.ensure_vault().await?;
+        let engine = self.engine().lock().await;
+        let fid = &self.inner.me.fid;
+        let mut current = super::approval::statements(self.api(), fid).await?;
+        if engine.vault_key_unregistered(&current)? {
+            super::approval::register_vault(self.api(), &engine, &current).await;
+            current = super::approval::statements(self.api(), fid).await?;
+        }
+        if engine.holds_the_backup_key(&current)? {
+            Ok(())
+        } else {
+            Err(ChatError::protocol(
+                "the new backup key is not the only one that counts; try again",
+            ))
+        }
     }
 
     /// Uploads the keys this device has that the vault does not. Returns how many records

@@ -2123,6 +2123,156 @@ async fn at_an_old_server_a_fresh_start_and_a_new_backup_shut_out_the_old_code()
     assert!(has_old(&other).await);
 }
 
+/// Whether the server wants a confirmation. The nonce of the test server is none, so the client does
+/// not take it for a question.
+fn asks(err: &ChatError) -> bool {
+    matches!(err, ChatError::Api { status: 401, .. })
+}
+
+/// Makes a new backup like an app does: each confirmation is good for one request, so it may take
+/// two calls. Returns the code and how many it took.
+async fn remade(device: &Device) -> (String, usize) {
+    for calls in 1..=2 {
+        match device.client.remake_backup(&confirmed()).await {
+            Ok(code) => return (code, calls),
+            Err(err) if asks(&err) => {}
+            Err(err) => panic!("no new backup: {err:?}"),
+        }
+    }
+    panic!("a third confirmation");
+}
+
+/// How the key of the old backup came to count again after the fresh start, if it did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Again {
+    No,
+    Restart,
+    /// "Start fresh" on the waiting screen: the server says at once that the device is approved.
+    Waiting,
+}
+
+/// R1: whatever counted before, a new backup leaves its own key and no other, also after more
+/// starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_backup_leaves_no_other_backup_key() {
+    for old in [false, true] {
+        for again in [Again::No, Again::Restart, Again::Waiting] {
+            println!("old server: {old}, {again:?}");
+            let Some(w) = World::new(true).await else {
+                return;
+            };
+            let (mut all, code) = w.with_backup(3).await;
+            let (other, mut first) = (all.remove(2), all.remove(1));
+            let known = w.backup_keys().await;
+            assert_eq!(known.len(), 1);
+            w.home.1.lock().unwrap().old = old;
+            if again == Again::Waiting {
+                other.client.start_fresh(&confirmed()).await.unwrap();
+                first = w.restart(first).await;
+                assert_eq!(w.approved().await, ids(&[&other]));
+            }
+            first.client.start_fresh(&confirmed()).await.unwrap();
+            if again == Again::Restart {
+                first = w.restart(first).await;
+            }
+            if again != Again::No {
+                until("the old key counts again", async || {
+                    w.backup_keys().await == known
+                })
+                .await;
+            }
+            let (new_code, calls) = remade(&first).await;
+            let now = w.backup_keys().await;
+            assert!(now.len() == 1 && now.is_disjoint(&known));
+            // Only an old server has to be asked for two things.
+            let twice = old && again != Again::No;
+            assert_eq!(calls, if twice { 2 } else { 1 });
+            for _ in 0..2 {
+                first = w.restart(first).await;
+                first.client.approval_status().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(w.backup_keys().await, now);
+            }
+            assert_eq!(w.approved().await, ids(&[&first]));
+            let new = w.stranger().await;
+            assert!(new.client.approve_with_recovery_code(&code).await.is_err());
+            (new.client.approve_with_recovery_code(&new_code).await).unwrap();
+            assert!(has_old(&new).await);
+            w.close().await;
+        }
+    }
+}
+
+/// R1: a new backup that fails at any request can be made with another call, and loses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_backup_that_was_interrupted_can_be_made_again() {
+    let steps = [
+        (true, ("GET", "/vault/records", false)),
+        (true, ("DELETE", "/vault", true)),
+        (true, ("POST", "/me/approvals", false)),
+        (true, ("POST", "/me/approvals", true)),
+        (true, ("POST", "/vault", true)),
+        (true, ("PUT", "/vault/wrappers/", true)),
+        (false, ("POST", "/me/approvals", true)),
+        (false, ("PUT", "/vault/wrappers/", true)),
+    ];
+    for some in steps.chunks(2) {
+        let runs = some.iter().map(|(old, step)| interrupted(*old, *step));
+        futures_util::future::join_all(runs).await;
+    }
+}
+
+async fn interrupted(old: bool, step: (&'static str, &'static str, bool)) {
+    println!("old server: {old}, step {step:?}");
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(2).await;
+    let first = all.remove(1);
+    let known = w.backup_keys().await;
+    w.home.1.lock().unwrap().old = old;
+    first.client.start_fresh(&confirmed()).await.unwrap();
+    let first = w.restart(first).await;
+    until("the old key counts again", async || {
+        w.backup_keys().await == known
+    })
+    .await;
+    let first_part = !old || step.1 != "/me/approvals";
+    w.home.1.lock().unwrap().fail = first_part.then_some(step);
+    let mut failed = false;
+    for _ in 0..2 {
+        match first.client.remake_backup(&confirmed()).await {
+            Ok(_) => break,
+            // The statement goes out with the next proof.
+            Err(err) if asks(&err) && !first_part => {
+                w.home.1.lock().unwrap().fail = Some(step);
+            }
+            Err(err) if asks(&err) => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        w.home.1.lock().unwrap().fail.is_none(),
+        "{step:?} never came"
+    );
+    // At a server that takes revocations, some of it is made up for within the same call.
+    assert!(failed || !old, "{step:?}");
+    let first = w.restart(first).await;
+    println!("again after {old}, {step:?}");
+    let (code, _) = remade(&first).await;
+    let first = w.restart(first).await;
+    let now = w.backup_keys().await;
+    assert!(now.len() == 1 && now.is_disjoint(&known), "{step:?}");
+    first.client.close();
+    let new = w.stranger().await;
+    new.client.approve_with_recovery_code(&code).await.unwrap();
+    assert!(has_old(&new).await, "{step:?}: history was lost");
+    w.close().await;
+}
+
 /// A record that does not open, or one the server leaves out: the old backup is never finished,
 /// while the new one gets the rest.
 #[tokio::test(flavor = "multi_thread")]

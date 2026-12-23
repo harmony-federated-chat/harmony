@@ -181,7 +181,7 @@ struct Taken {
 }
 
 /// The statements of `fid` at its provider, and whether the provider takes revocations.
-async fn served(api: &Api, fid: &str) -> ChatResult<(Statements, bool)> {
+pub(crate) async fn served(api: &Api, fid: &str) -> ChatResult<(Statements, bool)> {
     let answer = api.get(&api_path!("/approvals/{}", fid)).await?;
     Ok(read_served(&answer))
 }

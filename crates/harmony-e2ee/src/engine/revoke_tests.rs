@@ -573,3 +573,25 @@ fn what_was_asked_for_after_a_removal_is_pinned() {
         .unwrap();
     assert!(w.engine(&stranger).pin_of(ALICE).unwrap().is_none());
 }
+
+/// At a server that takes no revocations only a new root takes a backup key away, also from the
+/// device that is the root. Where something was revoked it would go on, so there it is refused.
+#[test]
+fn a_root_can_be_made_again_while_nothing_was_revoked() {
+    let mut w = World::new();
+    let [a1, a2, a3, _] = row(&mut w);
+    let statements = known(&w);
+    let before = last_root(ALICE, &statements, w.clock.ms()).unwrap();
+    let root = w.engine(&a1).approval_root_again(&statements).unwrap();
+    assert!(root.issued_at > before.1);
+    assert_eq!(root.signer.as_slice(), before.0);
+    let only = Statements::from(vec![root]);
+    let set = ApprovalSet::evaluate(ALICE, &only, &View::at(w.clock.ms())).unwrap();
+    assert_eq!(set.sessions(), sessions(&[&a1]));
+    // Another device becomes the root as with a fresh start.
+    assert!(w.engine(&a2).approval_root_again(&statements).is_ok());
+    revoke(&mut w, &a1, &sign_out(&[&a3]));
+    let statements = known(&w);
+    let r = w.engine(&a1).approval_root_again(&statements);
+    assert!(matches!(r, Err(E2eeError::RootAlready)), "{r:?}");
+}

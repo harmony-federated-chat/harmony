@@ -590,6 +590,15 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
             .approval_root("reset", &known)
             .map_err(e2ee)?;
+        self.publish_root(&st, prompt).await
+    }
+
+    /// Makes this device the root with the statement `st`. A sensitive action.
+    pub(crate) async fn publish_root(
+        &self,
+        st: &ApprovalStatement,
+        prompt: &crate::login::StepUpPrompt,
+    ) -> ChatResult<()> {
         self.api()
             .sensitive_with(
                 Method::POST,

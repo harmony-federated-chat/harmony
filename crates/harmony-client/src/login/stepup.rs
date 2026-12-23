@@ -103,6 +103,16 @@ impl StepUpPrompt {
             confirm: Confirm::Proof(proof),
         }
     }
+
+    /// For another request after one that this prompt confirmed: a proof is good for one request
+    /// only, so the next one asks for a new one ([`LoginError::StepUpRequired`]).
+    pub(crate) fn once_more(&self) -> Self {
+        match &self.confirm {
+            #[cfg(not(target_arch = "wasm32"))]
+            Confirm::Browser { .. } => self.clone(),
+            Confirm::Proof(_) => Self::with_proof(None),
+        }
+    }
 }
 
 /// A random `state` for a step-up.

@@ -340,11 +340,7 @@ impl<S: ClientStorage> Inner<S> {
             return shared;
         };
         self.drop_unseen_codes().await?;
-        for old in &vaults.replaced {
-            if self.old_read(&old.info.vault_id).await? == Some(OldVaultRead::Unread) {
-                self.import_old(&old.info).await?;
-            }
-        }
+        self.read_old(&vaults).await?;
         if vaults.in_use().is_none() && !vaults.needs_new_way() && !vaults.replaced.is_empty() {
             let counts = {
                 let engine = self.engine.lock().await;
@@ -394,6 +390,16 @@ impl<S: ClientStorage> Inner<S> {
     async fn old_read(&self, id: &str) -> ChatResult<Option<OldVaultRead>> {
         let old = self.engine.lock().await.old_vaults()?;
         Ok(old.into_iter().find(|(v, _)| v == id).map(|(_, read)| read))
+    }
+
+    /// Reads the frozen vaults whose key this device has, unless it did so before.
+    pub(crate) async fn read_old(&self, vaults: &Vaults) -> ChatResult<()> {
+        for old in &vaults.replaced {
+            if self.old_read(&old.info.vault_id).await? == Some(OldVaultRead::Unread) {
+                self.import_old(&old.info).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads a frozen vault whose key this device has. It counts as read when every record of it
