@@ -300,3 +300,79 @@ fn keys_of_an_old_vault_are_sealed_again_for_the_new_one() {
     let got = sealed(&mut w, &fresh);
     assert!(got.contains(&vec![1; 32]) && got.contains(&vec![2; 32]));
 }
+
+/// An old vault is only finished when the new one has everything: also a key that is in doubt and
+/// one that does not fit count as missing.
+#[test]
+fn a_key_that_is_not_uploaded_is_missing_in_the_new_vault() {
+    let mut w = World::new();
+    let (all, _) = with_vault(&mut w, &["a2"]);
+    let (a1, a2) = (&all[0], &all[1]);
+    let entry = |n: u8, len: usize| HistoryKeyEntry {
+        group_id: B64(vec![n]),
+        epoch: 1,
+        channel_id: Some("01JE7R5C0000000000000000GN".to_owned()),
+        key: B64(vec![n; len]),
+        source: KeySource::Derived,
+        added_at: 1,
+        home: None,
+    };
+    let (old, vk) = w.engine(a1).vault_key32().unwrap();
+    let entries = [entry(1, 32), entry(2, 31)];
+    let record = vault::seal_record(&old, "r1", &vk, [1; 24], &entries).unwrap();
+    let request = report(&mut w, a1, a2);
+    store(&w, request);
+    settle(&mut w, a1);
+    let done = w.engine(a1).old_vault_import(&old, &[record]).unwrap();
+    assert_eq!((done.keys, done.skipped), (1, 1), "a key that is none");
+
+    let upload = |w: &mut World| {
+        let batch = w.engine(a1).vault_records_to_upload().unwrap();
+        w.engine(a1).vault_mark_uploaded(&batch).unwrap();
+    };
+    assert!(!w.engine(a1).vault_has_all().unwrap());
+    upload(&mut w);
+    assert!(w.engine(a1).vault_has_all().unwrap());
+    let (at, held) = (w.engine(a1).trusted_keys().unwrap().into_iter())
+        .find(|(_, s)| s.entry.key.0 == [1; 32])
+        .unwrap();
+    let mut held = serde_json::to_value(&held).unwrap();
+    held["suspect"] = true.into();
+    held["in_vault"] = false.into();
+    let raw = serde_json::to_vec(&held).unwrap();
+    w.engine(a1).storage().put(&at, &raw).unwrap();
+    upload(&mut w);
+    assert!(!w.engine(a1).vault_has_all().unwrap());
+}
+
+/// Who reports the same loss a moment later does not replace the new key again, but a device that
+/// was there after it may know it.
+#[test]
+fn only_devices_that_may_know_the_new_key_make_it_replaced_again() {
+    let mut w = World::new();
+    let (all, _) = with_vault(&mut w, &["a2", "a3"]);
+    let (a1, a2, a3) = (&all[0], &all[1], &all[2]);
+    let of = |d: &DeviceRef| BTreeSet::from([d.session_id.clone()]);
+    let knows = |w: &mut World, d: &DeviceRef| {
+        let statements = known(w);
+        w.engine(a1).may_know_backup(&statements, &of(d)).unwrap()
+    };
+    assert!(knows(&mut w, a2) && knows(&mut w, a3), "the first key");
+    let request = report(&mut w, a1, a2);
+    store(&w, request);
+    settle(&mut w, a1);
+    assert!(!knows(&mut w, a2));
+    assert!(knows(&mut w, a3));
+    // Signed out in peace, later: it had the new key.
+    w.clock.advance(60_000);
+    let statements = known(&w);
+    let what = Revoke {
+        sessions: of(a3),
+        ..Revoke::default()
+    };
+    for r in w.engine(a1).revoke(&statements, &what).unwrap() {
+        w.resolver.publish_revocation(r);
+    }
+    assert!(knows(&mut w, a3));
+    assert!(!knows(&mut w, a2));
+}

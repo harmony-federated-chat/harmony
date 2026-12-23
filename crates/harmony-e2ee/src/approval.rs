@@ -845,7 +845,7 @@ impl ApprovalSet {
 
 impl ApprovalSet {
     /// The approvals in `statements` that surely count.
-    fn counted<'a>(
+    pub(crate) fn counted<'a>(
         &'a self,
         statements: &'a Statements,
     ) -> impl Iterator<Item = &'a ApprovalStatement> {

@@ -3092,6 +3092,7 @@ impl<S: Storage> E2eeEngine<S> {
             };
             for mut e in entries {
                 if e.key.as_slice().len() != 32 {
+                    done.skipped += usize::from(!in_use);
                     continue;
                 }
                 e.source = if in_use {

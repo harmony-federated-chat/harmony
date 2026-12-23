@@ -7,9 +7,12 @@
 //! the one in use seals and wraps anything, is registered and given to other devices; none that
 //! was old is ever in use again.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::keys::StoredKey;
 use super::{E2eeEngine, Judgement, VAULT_KEY, VaultImport, VaultState, weigh};
 use crate::app_message::VaultKeyShare;
 use crate::approval::{
@@ -27,6 +30,9 @@ const OLD_PREFIX: &str = "vault-old/";
 const OFFERED_PREFIX: &str = "vault-offered/";
 /// Offers kept at most: one that no statement approves waits for one that does.
 const MAX_OFFERED: usize = 4;
+
+/// The statements of one request bear dates this close together.
+const ONE_REQUEST_MS: u64 = 5000;
 
 /// How much of a frozen vault this device has imported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +343,79 @@ impl<S: Storage> E2eeEngine<S> {
             self.storage.put(&at, &serde_json::to_vec(&old)?)?;
         }
         Ok(())
+    }
+
+    /// Whether every key of this actor that is held here is in the vault in use: also one that is
+    /// in doubt and therefore not uploaded, which an old vault may have the only copy of.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn vault_has_all(&self) -> Result<bool, E2eeError> {
+        let held = self.storage.scan("hk/")?;
+        // One that cannot be read is not known to be there.
+        Ok((held.iter()).all(|(_, raw)| {
+            serde_json::from_slice::<StoredKey>(raw).is_ok_and(|s| s.in_vault || !s.confirmed)
+        }))
+    }
+
+    /// Whether a backup key counts, held here or not.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::NotApproved`] if the statements have no valid root.
+    pub fn backup_key_registered(&self, statements: &Statements) -> Result<bool, E2eeError> {
+        Ok(!self.own_set(statements)?.vault_keys(statements).is_empty())
+    }
+
+    /// Whether the devices `sessions` may know the backup key that counts. Not if the request
+    /// that registered it took their keys away: another device was quicker to replace it.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::NotApproved`] if the statements have no valid root.
+    pub fn may_know_backup(
+        &self,
+        statements: &Statements,
+        sessions: &BTreeSet<String>,
+    ) -> Result<bool, E2eeError> {
+        let set = self.own_set(statements)?;
+        let keys = |wanted: &dyn Fn(&ApprovalStatement) -> bool| -> Vec<[u8; 32]> {
+            (statements.approvals.iter().filter(|s| wanted(s)))
+                .filter_map(|s| Some(s.subject().ok()?.fingerprint()))
+                .collect()
+        };
+        let Some(new) = (set.counted(statements))
+            .filter(|s| s.kind == ApprovalKind::Vault)
+            .max_by_key(|s| s.issued_at)
+        else {
+            return Ok(true);
+        };
+        // The statements of one request are signed one after the other, the new key's first.
+        let until = new.issued_at.saturating_add(ONE_REQUEST_MS);
+        let replaced = (keys(&|s| s.kind == ApprovalKind::Vault).iter())
+            .filter_map(|key| set.revoked_by(key))
+            .any(|r| r.signer == new.signer && (new.issued_at..=until).contains(&r.issued_at));
+        if !replaced {
+            return Ok(true);
+        }
+        let own = self.identity_key().fingerprint();
+        let theirs = keys(&|s| s.session_id.as_ref().is_some_and(|s| sessions.contains(s)));
+        Ok((theirs.iter().filter(|key| **key != own))
+            .any(|key| set.revoked_by(key).is_none_or(|r| r.issued_at > until)))
+    }
+
+    /// Whether the recovery code `code` opens the vault. Nothing is kept.
+    #[cfg(feature = "recovery-code")]
+    #[must_use]
+    pub fn opens_with_recovery(info: &VaultInfo, code: &str) -> bool {
+        Self::open_recovery(info, code).is_ok()
+    }
+
+    /// Whether a PRF output opens the vault. Nothing is kept.
+    #[must_use]
+    pub fn opens_with_prf(info: &VaultInfo, credential_id: &[u8], prf_output: &[u8; 32]) -> bool {
+        Self::open_prf(info, credential_id, prf_output).is_ok()
     }
 
     // ----- the other devices (§4.6.5) --------------------------------------------
