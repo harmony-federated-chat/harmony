@@ -1896,8 +1896,11 @@ impl<S: ClientStorage> ChatClient<S> {
             channel_id,
             Method::POST,
             &api_path!("/channels/{}/messages/{}/edits", channel_id, message_id),
+        // An older edit than the last one does not count, and that one may be from a device whose
+        // clock is ahead of this one's.
+        let last = (self.on(channel_id).newer_than(message_id, None)).map_or(0, |e| e.client_ts);
             |engine, gid, cref, expected| {
-                engine.encrypt(
+                engine.encrypt_after(
                     EnvelopeDraft {
                         channel_id: channel_id.to_owned(),
                         group_id: gid.clone(),
@@ -1914,6 +1917,7 @@ impl<S: ClientStorage> ChatClient<S> {
             },
         )
         .await?;
+                    last,
         Ok(())
     }
 

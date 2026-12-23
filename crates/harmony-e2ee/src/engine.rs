@@ -2549,7 +2549,7 @@ impl<S: Storage> E2eeEngine<S> {
             None => B64(self.random::<16>()?.to_vec()),
         };
         let cert_serial = serial_to_uint64s(self.cert.serial())?;
-        let client_ts = self.now_ms();
+        let client_ts = self.now_ms().max(after.saturating_add(1));
         let mut env = Envelope {
             id: None,
             channel_id: draft.channel_id.clone(),
@@ -2563,6 +2563,21 @@ impl<S: Storage> E2eeEngine<S> {
             nonce: B64::default(),
             ciphertext: B64::default(),
             client_ref: client_ref.clone(),
+    ) -> Result<Envelope, E2eeError> {
+        self.encrypt_after(draft, expected, 0)
+    }
+
+    /// [`Self::encrypt`], dated later than `after` (ms) also if this device's clock is behind: for
+    /// an edit, the date of the last one that was seen, as an older one does not count (§2.9.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encrypt`].
+    pub fn encrypt_after(
+        &mut self,
+        draft: EnvelopeDraft,
+        expected: &ChannelGroup,
+        after: u64,
             client_ts,
             attachment_ids: draft.attachment_ids,
             mention_hints: draft.mention_hints,

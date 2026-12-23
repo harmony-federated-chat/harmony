@@ -419,7 +419,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// The edit of this message that was read last, if `env` is older.
-    fn newer_than(&self, message_id: &str, env: Option<&Envelope>) -> Option<Envelope> {
+    pub(super) fn newer_than(&self, message_id: &str, env: Option<&Envelope>) -> Option<Envelope> {
         self.seen_edits()
             .get(message_id)
             .filter(|seen| env.is_none_or(|env| env.client_ts < seen.client_ts))
