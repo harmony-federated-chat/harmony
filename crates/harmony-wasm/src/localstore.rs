@@ -58,6 +58,24 @@ pub trait Backend {
     ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
     /// Removes `key`.
     fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
+    /// Stores `value` under `key` unless there is something under `guard`, in one step also
+    /// against other tabs. Returns whether it stored.
+    fn put_unless<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>>;
+    /// The keys that start with `prefix`.
+    fn keys<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, KeyStoreError>>;
+    /// Deletes the local storage key if no key of a record starts with `prefix`, in one step.
+    fn drop_key_unless<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,13 +135,18 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     ///
     /// Never: a record is plain strings.
     pub async fn put(&self, name: &str, plain: &[u8]) -> Result<(), KeyStoreError> {
+        let text = self.sealed(name, plain).await?;
+        self.backend.put(name, &text).await
+    }
+
+    /// The record `name` of `plain`.
+    async fn sealed(&self, name: &str, plain: &[u8]) -> Result<String, KeyStoreError> {
         let sealed = self.cipher.seal(&aad(name), plain).await?;
         let record = Record {
             v: FORMAT,
             data: URL_SAFE_NO_PAD.encode(sealed),
         };
-        let text = serde_json::to_string(&record).expect("a record is representable as JSON");
-        self.backend.put(name, &text).await
+        Ok(serde_json::to_string(&record).expect("a record is representable as JSON"))
     }
 
     /// Removes the record `name`.
@@ -134,11 +157,114 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     pub async fn delete(&self, name: &str) -> Result<(), KeyStoreError> {
         self.backend.delete(name).await
     }
+    /// Like [`Self::put`], unless the device was signed out here: [`Backend::put_unless`] with
+    /// `guard`. Nothing is sealed then, so that no new local storage key is made for it.
+    async fn put_unless(
+        &self,
+        guard: &str,
+        name: &str,
+        plain: &[u8],
+    ) -> Result<bool, KeyStoreError> {
+        if self.backend.get(guard).await?.is_some() {
+            return Ok(false);
+        }
+        let text = self.sealed(name, plain).await?;
+        self.backend.put_unless(guard, name, &text).await
+    }
+
+    /// Removes the session saved under `name` and everything kept for it. With `session_id`
+    /// only if that is the session saved; otherwise only what that older one left goes. The
+    /// local storage key goes with the last session.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn forget(&self, name: &str, session_id: Option<&str>) -> Result<(), KeyStoreError> {
+        // One that cannot be read is of no use to anybody: it goes too.
+        let saved = self.load(name).await.ok().flatten();
+        if let Some(id) = session_id {
+            self.backend.put(&gone_record(id), "").await?;
+        }
+        if saved
+            .as_ref()
+            .is_none_or(|s| session_id.is_none_or(|id| id == s.session_id))
+        {
+            if let Some(saved) = saved {
+                // Before the records go: from here on no tab writes them again.
+                self.backend
+                    .put(&gone_record(&saved.session_id), "")
+                    .await?;
+            }
+            self.delete(&session_record(name)).await?;
+            self.delete(ENDED).await?;
+        }
+        self.sweep().await
+    }
+
+    /// Removes the engine records that no saved session needs, and the local storage key if
+    /// there is no session. Nothing goes while a saved session cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn sweep(&self) -> Result<(), KeyStoreError> {
+        // Listed before the sessions: a record's session is saved before it.
+        let records = self.backend.keys(ENGINE).await?;
+        let mut needed = Vec::new();
+        for key in self.backend.keys(SESSION).await? {
+            match self.load(&key[SESSION.len()..]).await {
+                Ok(Some(s)) => needed.push(engine_record(&s.fid, &s.session_id)),
+                Ok(None) => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        for record in records.iter().filter(|r| !needed.contains(r)) {
+            self.backend.put(&gone_of(record), "").await?;
+            self.delete(record).await?;
+        }
+        self.backend.drop_key_unless(SESSION).await
+    }
+
+    /// What was noted of a session that the server ended, if anything: not encrypted, since it
+    /// stays when the local storage key is gone. No key and no message is in it.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn ended_note(&self) -> Result<Option<String>, KeyStoreError> {
+        self.backend.get(ENDED).await
+    }
+
+    /// Keeps [`Self::ended_note`] until the next sign-in or sign-out.
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn set_ended_note(&self, note: &str) -> Result<(), KeyStoreError> {
+        self.backend.put(ENDED, note).await
+    }
+}
+
+/// How the records of sessions, and of their engines, start.
+const SESSION: &str = "session/";
+const ENGINE: &str = "engine/";
+/// The record of [`EncryptedStore::ended_note`].
+const ENDED: &str = "ended";
+
+/// The mark that the device of this session was signed out here, so that no tab that still runs
+/// writes its records back. It holds nothing.
+fn gone_record(session_id: &str) -> String {
+    format!("gone/{session_id}")
+}
+
+/// [`gone_record`] of the engine record `name`.
+fn gone_of(name: &str) -> String {
+    gone_record(name.rsplit('/').next().unwrap_or(name))
 }
 
 /// The record of the session saved under `name`.
 fn session_record(name: &str) -> String {
-    format!("session/{name}")
+    format!("{SESSION}{name}")
 }
 
 impl<C: Cipher, B: Backend> KeyStore for EncryptedStore<C, B> {
@@ -162,8 +288,13 @@ impl<C: Cipher, B: Backend> KeyStore for EncryptedStore<C, B> {
         session: &'a StoredSession,
     ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
         Box::pin(async move {
-            self.put(&session_record(name), session.encode().as_bytes())
-                .await
+            let guard = gone_record(&session.session_id);
+            let (name, text) = (session_record(name), session.encode());
+            if self.put_unless(&guard, &name, text.as_bytes()).await? {
+                // Signed in: what was noted of an ended session is over.
+                self.delete(ENDED).await?;
+            }
+            Ok(())
         })
     }
 
@@ -175,7 +306,7 @@ impl<C: Cipher, B: Backend> KeyStore for EncryptedStore<C, B> {
 /// The record of the encryption engine of a device.
 #[must_use]
 pub fn engine_record(fid: &str, session_id: &str) -> String {
-    format!("engine/{fid}/{session_id}")
+    format!("{ENGINE}{fid}/{session_id}")
 }
 
 /// What the writer has done: how many exports it handled, and its last error.
@@ -253,7 +384,11 @@ impl EngineStore {
                     bytes = newer;
                     written.count += 1;
                 }
-                written.error = store.put(&name, &bytes).await.err().map(|e| e.0);
+                written.error = match store.put_unless(&gone_of(&name), &name, &bytes).await {
+                    Ok(true) => None,
+                    Ok(false) => Some("this device was signed out".to_owned()),
+                    Err(e) => Some(e.0),
+                };
                 let _ = done.send(written.clone());
             }
         };
@@ -327,9 +462,16 @@ impl Storage for EngineStore {
 #[derive(Debug, Default)]
 pub struct MemoryBackend {
     entries: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    key_dropped: std::cell::Cell<bool>,
 }
 
 impl MemoryBackend {
+    /// Whether the local storage key was deleted.
+    #[must_use]
+    pub fn key_dropped(&self) -> bool {
+        self.key_dropped.get()
+    }
+
     /// The raw value under `key`.
     #[must_use]
     pub fn raw(&self, key: &str) -> Option<String> {
@@ -369,6 +511,47 @@ impl Backend for MemoryBackend {
             Ok(())
         })
     }
+
+    fn put_unless<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>> {
+        Box::pin(async move {
+            let free = self.raw(guard).is_none();
+            if free {
+                self.set_raw(key, value);
+            }
+            Ok(free)
+        })
+    }
+
+    fn keys<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, KeyStoreError>> {
+        Box::pin(async move {
+            let entries = self.entries.borrow();
+            Ok(entries
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn drop_key_unless<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            if self.keys(prefix).await?.is_empty() {
+                self.key_dropped.set(true);
+            }
+            Ok(())
+        })
+    }
 }
 
 impl<B: Backend> Backend for std::rc::Rc<B> {
@@ -389,6 +572,29 @@ impl<B: Backend> Backend for std::rc::Rc<B> {
 
     fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
         (**self).delete(key)
+    }
+
+    fn put_unless<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>> {
+        (**self).put_unless(guard, key, value)
+    }
+
+    fn keys<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, KeyStoreError>> {
+        (**self).keys(prefix)
+    }
+
+    fn drop_key_unless<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        (**self).drop_key_unless(prefix)
     }
 }
 
@@ -568,5 +774,110 @@ mod tests {
             assert!(matches!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         }
         assert!(backend.raw("e").is_some());
+    }
+
+    /// The records of the device of `session`, with its engine store running.
+    fn signed_in(
+        key: &SealKey,
+        backend: &Rc<MemoryBackend>,
+        name: &str,
+        session: &StoredSession,
+    ) -> (EngineStore, std::pin::Pin<Box<dyn Future<Output = ()>>>) {
+        let s = Rc::new(store(key, backend));
+        ready(s.save(name, session)).unwrap();
+        let record = engine_record(&session.fid, &session.session_id);
+        let (engine, writer) = ready(EngineStore::open(s, record)).unwrap();
+        (engine, Box::pin(writer))
+    }
+
+    /// Persists `value` and lets the writer run.
+    fn persist(
+        engine: &EngineStore,
+        writer: &mut std::pin::Pin<Box<dyn Future<Output = ()>>>,
+        value: &[u8],
+    ) -> Result<(), KeyStoreError> {
+        engine.put("device", value).unwrap();
+        engine.persist().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        ready(engine.flush())
+    }
+
+    fn other_session() -> StoredSession {
+        StoredSession {
+            session_id: "other000000001".into(),
+            ..session()
+        }
+    }
+
+    fn engine_of(session: &StoredSession) -> String {
+        engine_record(&session.fid, &session.session_id)
+    }
+
+    #[test]
+    fn a_forgotten_session_leaves_no_engine_record_and_the_last_one_no_key() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (a, mut a_writer) = signed_in(&key, &backend, "default", &session());
+        let (b, mut b_writer) = signed_in(&key, &backend, "second", &other_session());
+        persist(&a, &mut a_writer, b"a").unwrap();
+        persist(&b, &mut b_writer, b"b").unwrap();
+        let s = store(&key, &backend);
+        ready(s.forget("default", None)).unwrap();
+        assert_eq!(backend.raw("session/default"), None);
+        assert_eq!(backend.raw(&engine_of(&session())), None);
+        assert!(backend.raw(&engine_of(&other_session())).is_some());
+        assert!(!backend.key_dropped(), "another session needs it");
+        ready(s.forget("second", None)).unwrap();
+        assert_eq!(backend.raw(&engine_of(&other_session())), None);
+        assert!(backend.key_dropped());
+    }
+
+    /// Also another tab's: it has its own store and writer of the same record.
+    #[test]
+    fn a_running_client_does_not_write_back_what_was_forgotten() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (engine, mut writer) = signed_in(&key, &backend, "default", &session());
+        persist(&engine, &mut writer, b"one").unwrap();
+        ready(store(&key, &backend).forget("default", None)).unwrap();
+        assert!(persist(&engine, &mut writer, b"two").is_err());
+        assert_eq!(backend.raw(&engine_of(&session())), None);
+        // Nor the session, for example with a renewed certificate.
+        ready(store(&key, &backend).save("default", &session())).unwrap();
+        assert_eq!(backend.raw("session/default"), None);
+    }
+
+    #[test]
+    fn a_sweep_removes_what_no_session_needs() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (engine, mut writer) = signed_in(&key, &backend, "default", &session());
+        persist(&engine, &mut writer, b"one").unwrap();
+        // Left behind by an earlier version's sign-out.
+        let left = engine_record("alice@example.org", "gone000000001");
+        backend.set_raw(&left, "anything");
+        let s = store(&key, &backend);
+        ready(s.sweep()).unwrap();
+        assert_eq!(backend.raw(&left), None);
+        assert!(backend.raw(&engine_of(&session())).is_some());
+        assert!(!backend.key_dropped());
+        persist(&engine, &mut writer, b"two").unwrap();
+    }
+
+    /// A tab that still has an old session signs out after another tab signed in again.
+    #[test]
+    fn forgetting_an_old_session_leaves_the_new_one() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (old, mut old_writer) = signed_in(&key, &backend, "default", &session());
+        persist(&old, &mut old_writer, b"old").unwrap();
+        let (new, mut new_writer) = signed_in(&key, &backend, "default", &other_session());
+        persist(&new, &mut new_writer, b"new").unwrap();
+        ready(store(&key, &backend).forget("default", Some(&session().session_id))).unwrap();
+        assert!(backend.raw("session/default").is_some());
+        assert_eq!(backend.raw(&engine_of(&session())), None);
+        assert!(backend.raw(&engine_of(&other_session())).is_some());
+        assert!(persist(&old, &mut old_writer, b"old again").is_err());
     }
 }

@@ -705,22 +705,6 @@ impl ChatClient {
     }
 }
 
-/// Who signed out the device of `session`, whose key state is still in `store`: for a page that
-/// loads after it happened, when `ChatClient.start` rejects. Ask before the keys are forgotten.
-/// Resolves to null if no statement says so (the session just ended).
-#[wasm_bindgen(js_name = signedOutBy, unchecked_return_type = "Promise<SignedOutBy | null>")]
-#[must_use]
-pub fn signed_out_by(store: &WebKeyStore, session: &Session) -> js_sys::Promise {
-    let (store, stored) = (store.inner(), session.stored().clone());
-    future_to_promise(async move {
-        let record = engine_record(&stored.fid, &stored.session_id);
-        // It only reads, so nothing has to write.
-        let (engine, _) = EngineStore::open(store, record).await.map_err(js_error)?;
-        let by = harmony_client::chat::signed_out_by(&stored.server_url, engine).await;
-        json(&by.map_err(chat_error)?)
-    })
-}
-
 /// The JavaScript method `$js` of [`ChatClient`] for the chat client's method of the same
 /// meaning: its arguments are strings or JSON objects ([`arg`]), and `$body` turns the
 /// client's answer into a value with [`json`] (anything `Serialize`) or the converters of
@@ -1328,7 +1312,7 @@ chat_methods! {
     "takesRevocations" fn takes_revocations() -> "Promise<boolean>" =
         |c| json(&c.takes_revocations().await.map_err(chat_error)?);
     /// Who signed out this device; null if no statement says so. The `signedOut` event brings
-    /// it by itself; the function `signedOutBy` asks without a client.
+    /// it by itself; after `WebKeyStore.end`, its `ended` asks without a client.
     "signedOutBy" fn signed_out_by() -> "Promise<SignedOutBy | null>" =
         |c| json(&c.signed_out_by().await.map_err(chat_error)?);
     /// Replaces the backup key once more, when the new one never arrives here

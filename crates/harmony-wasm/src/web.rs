@@ -27,6 +27,7 @@ use wasm_bindgen_futures::future_to_promise;
 use crate::events::event_json;
 use std::rc::Rc;
 
+use crate::chat::json;
 use crate::keystore::{KeyStore, StoredSession};
 use crate::webstore::{WebStore, open_web_store};
 
@@ -391,12 +392,62 @@ impl WebKeyStore {
         })
     }
 
-    /// Forgets the session under `name`.
+    /// The user signs out: deletes the session under `name`, its encryption state, and with
+    /// the last session the local storage key. A client still running writes nothing back.
+    /// With `sessionId` only if that is the session saved (another tab may have signed in).
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
-    pub fn remove(&self, name: String) -> js_sys::Promise {
+    pub fn remove(
+        &self,
+        name: String,
+        #[wasm_bindgen(js_name = sessionId)] session_id: Option<String>,
+    ) -> js_sys::Promise {
         let store = Rc::clone(&self.inner);
         future_to_promise(async move {
-            store.remove(&name).await.map_err(js_error)?;
+            store
+                .forget(&name, session_id.as_deref())
+                .await
+                .map_err(js_error)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The server ended the session `sessionId` saved under `name`: deletes what [`Self::remove`]
+    /// deletes, and notes what is needed to say who signed this device out ([`Self::ended`]).
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn end(
+        &self,
+        name: String,
+        #[wasm_bindgen(js_name = sessionId)] session_id: String,
+    ) -> js_sys::Promise {
+        let store = Rc::clone(&self.inner);
+        future_to_promise(async move {
+            crate::ended::end(&store, &name, &session_id)
+                .await
+                .map_err(js_error)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Of a session ended with [`Self::end`], until the next sign-in: who signed the device out,
+    /// or null if no statement says so. `undefined` if no session was ended.
+    #[wasm_bindgen(unchecked_return_type = "Promise<SignedOutBy | null | undefined>")]
+    pub fn ended(&self) -> js_sys::Promise {
+        let store = Rc::clone(&self.inner);
+        future_to_promise(async move {
+            match crate::ended::ask(&store).await.map_err(js_error)? {
+                Some(by) => json(&by),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        })
+    }
+
+    /// At a start: deletes the encryption state that no saved session needs, and the local
+    /// storage key if there is no session.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn sweep(&self) -> js_sys::Promise {
+        let store = Rc::clone(&self.inner);
+        future_to_promise(async move {
+            store.sweep().await.map_err(js_error)?;
             Ok(JsValue::UNDEFINED)
         })
     }

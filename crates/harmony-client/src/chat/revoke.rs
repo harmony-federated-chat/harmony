@@ -135,7 +135,7 @@ pub struct OthersSignedOut {
 }
 
 /// Which device signed this one out, and when.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedOutBy {
     /// The session that signed it. This device's own after a normal sign-out.
     pub session_id: Option<String>,
@@ -266,6 +266,24 @@ pub async fn signed_out_by<S: ClientStorage>(
     let engine = E2eeEngine::load(storage, Box::new(super::now_ms))?;
     let served = ask_signed_out(server_url, &engine.device().fid).await?;
     signed_out_here(&engine, &served)
+}
+
+/// What may be kept of the device whose key storage this is once that is deleted, to ask who
+/// signed it out ([`SignedOutTrace`]), for an application without a running client.
+///
+/// # Errors
+///
+/// If the storage holds no device.
+pub fn signed_out_trace<S: ClientStorage>(
+    server_url: &str,
+    storage: S,
+) -> ChatResult<SignedOutTrace> {
+    let engine = E2eeEngine::load(storage, Box::new(super::now_ms))?;
+    Ok(SignedOutTrace {
+        server: server_url.to_owned(),
+        device: engine.trace()?,
+        names: names(&engine)?,
+    })
 }
 
 /// The statements of `fid`, asked without a session.

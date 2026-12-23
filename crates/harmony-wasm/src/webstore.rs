@@ -4,8 +4,8 @@
 //! The browser side of the local store ([`crate::localstore`]): records in `IndexedDB`, sealed
 //! with AES-GCM under the device's local storage key (harmony-chat §4.6.2).
 //!
-//! The key is a non-extractable `WebCrypto` key made the first time the database is opened and
-//! kept in the database itself: `IndexedDB` stores a `CryptoKey` as an object, and script can use
+//! The key is a non-extractable `WebCrypto` key made for the first record, deleted with the last
+//! session, and kept in the database itself: `IndexedDB` stores a `CryptoKey` as an object, and script can use
 //! it but never read its bytes. Each record is sealed with a fresh 96-bit IV, which is put in
 //! front of the ciphertext. The few calls to `IndexedDB` and `WebCrypto` are plain JavaScript
 //! below; both are globals in browsers, and in Node `crypto.subtle` is too (an `IndexedDB` must
@@ -94,7 +94,42 @@ export async function remove(db, key) {
   await committed(records.transaction);
 }
 
-export async function seal(key, aad, plain) {
+export async function put_unless(db, guard, key, value) {
+  const records = store(db, RECORDS, "readwrite");
+  let stored = false;
+  const found = records.get(guard);
+  found.onsuccess = () => {
+    if (found.result === undefined) {
+      records.put(value, key);
+      stored = true;
+    }
+  };
+  await committed(records.transaction);
+  return stored;
+}
+
+function starting(keys, prefix) {
+  return keys.filter((key) => typeof key === "string" && key.startsWith(prefix));
+}
+
+export async function keys(db, prefix) {
+  return starting(await done(store(db, RECORDS, "readonly").getAllKeys()), prefix);
+}
+
+export async function drop_key_unless(db, prefix) {
+  const transaction = db.transaction([RECORDS, KEYS], "readwrite");
+  const found = transaction.objectStore(RECORDS).getAllKeys();
+  found.onsuccess = () => {
+    if (starting(found.result, prefix).length === 0) {
+      transaction.objectStore(KEYS).delete("local");
+    }
+  };
+  await committed(transaction);
+}
+
+// The key is looked up every time: a sign-out, also in another tab, deletes it.
+export async function seal(db, aad, plain) {
+  const key = await local_key(db);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const params = { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) };
   const sealed = new Uint8Array(await crypto.subtle.encrypt(params, key, plain));
@@ -104,7 +139,8 @@ export async function seal(key, aad, plain) {
   return out;
 }
 
-export async function open(key, aad, data) {
+export async function open(db, aad, data) {
+  const key = await local_key(db);
   if (data.length < 12) {
     throw new Error("the record is too short");
   }
@@ -118,12 +154,14 @@ export async function open(key, aad, data) {
 "#)]
 extern "C" {
     fn open_db(name: &str) -> js_sys::Promise;
-    fn local_key(db: &JsValue) -> js_sys::Promise;
     fn get(db: &JsValue, key: &str) -> js_sys::Promise;
     fn put(db: &JsValue, key: &str, value: &str) -> js_sys::Promise;
     fn remove(db: &JsValue, key: &str) -> js_sys::Promise;
-    fn seal(key: &JsValue, aad: &str, plain: &[u8]) -> js_sys::Promise;
-    fn open(key: &JsValue, aad: &str, data: &[u8]) -> js_sys::Promise;
+    fn seal(db: &JsValue, aad: &str, plain: &[u8]) -> js_sys::Promise;
+    fn open(db: &JsValue, aad: &str, data: &[u8]) -> js_sys::Promise;
+    fn put_unless(db: &JsValue, guard: &str, key: &str, value: &str) -> js_sys::Promise;
+    fn keys(db: &JsValue, prefix: &str) -> js_sys::Promise;
+    fn drop_key_unless(db: &JsValue, prefix: &str) -> js_sys::Promise;
 }
 
 /// What a rejected promise says.
@@ -163,11 +201,47 @@ impl Backend for IdbBackend {
     fn delete<'a>(&'a self, key: &'a str) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
         Box::pin(async move { wait("IndexedDB", remove(&self.db, key)).await.map(drop) })
     }
+
+    fn put_unless<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+    ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>> {
+        Box::pin(async move {
+            let stored = wait("IndexedDB", put_unless(&self.db, guard, key, value)).await?;
+            Ok(stored.as_bool().unwrap_or(false))
+        })
+    }
+
+    fn keys<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<Vec<String>, KeyStoreError>> {
+        Box::pin(async move {
+            let found = wait("IndexedDB", keys(&self.db, prefix)).await?;
+            Ok(js_sys::Array::from(&found)
+                .iter()
+                .filter_map(|k| k.as_string())
+                .collect())
+        })
+    }
+
+    fn drop_key_unless<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>> {
+        Box::pin(async move {
+            wait("IndexedDB", drop_key_unless(&self.db, prefix))
+                .await
+                .map(drop)
+        })
+    }
 }
 
-/// AES-GCM under the non-extractable local storage key.
+/// AES-GCM under the non-extractable local storage key of the database.
 pub struct WebCipher {
-    key: JsValue,
+    db: JsValue,
 }
 
 impl Cipher for WebCipher {
@@ -177,7 +251,7 @@ impl Cipher for WebCipher {
         plain: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
         Box::pin(async move {
-            let sealed = wait("encrypting", seal(&self.key, aad, plain)).await?;
+            let sealed = wait("encrypting", seal(&self.db, aad, plain)).await?;
             Ok(js_sys::Uint8Array::new(&sealed).to_vec())
         })
     }
@@ -188,7 +262,7 @@ impl Cipher for WebCipher {
         sealed: &'a [u8],
     ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
         Box::pin(async move {
-            let plain = wait("decrypting", open(&self.key, aad, sealed)).await?;
+            let plain = wait("decrypting", open(&self.db, aad, sealed)).await?;
             Ok(js_sys::Uint8Array::new(&plain).to_vec())
         })
     }
@@ -197,13 +271,16 @@ impl Cipher for WebCipher {
 /// The browser's local store.
 pub type WebStore = EncryptedStore<WebCipher, IdbBackend>;
 
-/// Opens (or creates) the `IndexedDB` database `name` and its local storage key.
+/// Opens (or creates) the `IndexedDB` database `name`. Its local storage key is made when the
+/// first record is sealed.
 ///
 /// # Errors
 ///
 /// If there is no `IndexedDB` or it refuses.
 pub async fn open_web_store(name: &str) -> Result<WebStore, KeyStoreError> {
     let db = wait("opening IndexedDB", open_db(name)).await?;
-    let key = wait("the local storage key", local_key(&db)).await?;
-    Ok(EncryptedStore::new(WebCipher { key }, IdbBackend { db }))
+    Ok(EncryptedStore::new(
+        WebCipher { db: db.clone() },
+        IdbBackend { db },
+    ))
 }
