@@ -394,7 +394,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// New keys arrived: tell the application and retry the messages announced as pending.
-    pub(crate) async fn keys_updated(&self) {
+    pub(crate) async fn keys_updated(self: &Arc<Self>) {
         self.emit(Event::KeysUpdated);
         self.voice_push_keys().await;
         self.check_senders().await;
@@ -429,7 +429,7 @@ impl<S: ClientStorage> Inner<S> {
                     Ok(m) => {
                         pending.remove(at);
                         if matches!(m.content, MessageContent::Ready(_)) {
-                            self.emit(Event::MessageDecrypted(m));
+                            self.emit_message(m, Event::MessageDecrypted);
                         }
                     }
                     Err(_) => {
@@ -439,6 +439,8 @@ impl<S: ClientStorage> Inner<S> {
                 break;
             }
         }
+        // They may be the first ones of their author, and their mark comes later (§4.8.3).
+        self.check_senders_soon();
         // The keys were not there when the request was made, or only some arrived: ask again
         // for what is still missing.
         for channel in without_key {
@@ -499,10 +501,12 @@ impl<S: ClientStorage> Inner<S> {
         fits
     }
 
-    /// A deleted message is neither shown late nor edited.
-    fn drop_waiting(&self, message_id: &str) {
+    /// A deleted message (`message.delete`) is neither shown late nor edited.
+    fn drop_waiting(&self, data: &Value) {
+        let channel_id = data["channel_id"].as_str().unwrap_or_default();
+        let message_id = data["id"].as_str().unwrap_or_default();
         self.seen_edits().remove(message_id);
-        self.senders.forget(message_id);
+        self.senders.forget(channel_id, message_id);
         self.parked().retain(|raw| raw["id"] != message_id);
         self.queued_edits()
             .retain(|e| e.data["message_id"] != message_id);
@@ -1261,7 +1265,7 @@ impl<S: ClientStorage> Inner<S> {
             _ => {
                 match name {
                     "message.delete" => {
-                        self.drop_waiting(data["id"].as_str().unwrap_or_default());
+                        self.drop_waiting(data);
                     }
                     "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
                         if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
@@ -2368,7 +2372,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Sends what a merged commit asks for and tells the application.
-    async fn after_commit(&self, gid: &B64, outcome: CommitOutcome) -> bool {
+    async fn after_commit(self: &Arc<Self>, gid: &B64, outcome: CommitOutcome) -> bool {
         match outcome {
             CommitOutcome::Applied {
                 removed, outgoing, ..
@@ -2535,12 +2539,12 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// One pass over the missed commits, under the group's guard, and a look at who is in it.
-    async fn catch_up_pass(&self, gid: &B64) -> ChatResult<()> {
+    async fn catch_up_pass(self: &Arc<Self>, gid: &B64) -> ChatResult<()> {
         self.missed_commits(gid).await?;
         self.settle_held(gid).await
     }
 
-    async fn missed_commits(&self, gid: &B64) -> ChatResult<()> {
+    async fn missed_commits(self: &Arc<Self>, gid: &B64) -> ChatResult<()> {
         loop {
             let Some(have) = self.engine.lock().await.group_epoch(gid) else {
                 return Ok(());
@@ -2707,7 +2711,7 @@ impl<S: ClientStorage> Inner<S> {
     /// Asks the host whether it stored the commit of an unconfirmed external join as the next
     /// epoch's. If so the join is confirmed and its key stored (`true`); if not, the join is
     /// dropped (`false`).
-    async fn settle_unanswered_join(&self, gid: &B64) -> ChatResult<bool> {
+    async fn settle_unanswered_join(self: &Arc<Self>, gid: &B64) -> ChatResult<bool> {
         let Some((base, commit)) = self
             .engine
             .lock()
@@ -3128,7 +3132,7 @@ impl<S: ClientStorage> Inner<S> {
         let decrypted = self.decrypt(&env).await;
         let mut content = content_from(&decrypted);
         let mut signers = match decrypted {
-            Decrypted::Ready(r) => Some((r.signer, None)),
+            Decrypted::Ready(r) => Some((r.signer, None, r.certificate)),
             _ => None,
         };
         let mut edited = false;
@@ -3152,17 +3156,22 @@ impl<S: ClientStorage> Inner<S> {
                     body.text = edit.text;
                     body.mentions = edit.mentions;
                     body.verification = body.verification.with(edit.verification);
-                    if let Some((_, edit_signer)) = &mut signers {
-                        *edit_signer = Some(r.signer);
+                    if let Some((_, edit_signer, certificate)) = &mut signers {
+                        *edit_signer = Some((edit_env.client_ts, r.signer));
+                        *certificate = certificate.with(r.certificate);
                     }
                     edited = true;
                     break;
                 }
             }
         }
-        if let (MessageContent::Ready(body), Some((signer, edit))) = (&mut content, signers) {
-            body.verification =
-                self.note_sender(&env.channel_id, &id, signer, edit, body.verification);
+        let mut kept = None;
+        if let (MessageContent::Ready(body), Some((signer, edit, certificate))) =
+            (&mut content, signers)
+        {
+            let state = body.verification;
+            (body.verification, kept) =
+                self.note_sender(&env.channel_id, &id, signer, edit, certificate, state);
         }
         let mut reactions = Vec::new();
         for r in raw["reactions"].as_array().into_iter().flatten() {
@@ -3186,7 +3195,7 @@ impl<S: ClientStorage> Inner<S> {
                 me: r["me"].as_bool().unwrap_or(false),
             });
         }
-        Ok(Message {
+        let mut message = Message {
             id,
             channel_id: env.channel_id.clone(),
             author: env.author.clone(),
@@ -3200,7 +3209,10 @@ impl<S: ClientStorage> Inner<S> {
             ),
             thread_id: raw["thread_id"].as_str().map(str::to_owned),
             envelope: env,
-        })
+        };
+        // An answer may have come while the reactions were read.
+        self.refresh(std::iter::once((&mut message, kept))).await;
+        Ok(message)
     }
 
     /// Like [`Inner::message_from`], and gets the message readable if it can: catches up on
@@ -3250,12 +3262,11 @@ impl<S: ClientStorage> Inner<S> {
         if !Self::is_message_of(data["channel_id"].as_str().unwrap_or_default(), data) {
             return Ok(());
         }
-        let mut message = self.readable_message(data).await?;
+        let message = self.readable_message(data).await?;
         if matches!(message.content, MessageContent::Pending(_)) {
             self.park(data);
         }
-        self.senders.refresh(&mut message);
-        self.emit(Event::MessageCreated(message));
+        self.emit_message(message, Event::MessageCreated);
         Ok(())
     }
 
@@ -3471,7 +3482,13 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 self.note_edit(&message_id, &env);
                 let state = self
-                    .note_edit_sender(&channel_id, &message_id, r.signer, r.verification)
+                    .note_edit_sender(
+                        &channel_id,
+                        &message_id,
+                        (env.client_ts, r.signer),
+                        r.certificate,
+                        r.verification,
+                    )
                     .await;
                 self.check_senders_soon();
                 body_from(&r.payload.body, state)

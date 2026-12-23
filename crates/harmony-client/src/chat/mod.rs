@@ -93,7 +93,7 @@ pub use revoke::{
     KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, SignedOutTrace,
     signed_out_by, signed_out_trace,
 };
-pub use senders::set_sender_wait;
+pub use senders::{set_max_marks, set_sender_wait};
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]

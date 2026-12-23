@@ -1220,6 +1220,15 @@ async fn signed_anew(
     out
 }
 
+/// Another ID than `id`: the `n`th after it (below 32).
+fn other_id(id: &str, n: usize) -> serde_json::Value {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let (start, last) = id.split_at(id.len() - 1);
+    let last = DIGITS.iter().position(|d| [*d] == last.as_bytes()).unwrap();
+    let digit = char::from(DIGITS[(last + 1 + n) % 32]);
+    serde_json::json!(format!("{start}{digit}"))
+}
+
 fn verification_of(m: &Message) -> Verification {
     match &m.content {
         MessageContent::Ready(body) => body.verification,
@@ -1255,7 +1264,7 @@ async fn a_message_of_an_unapproved_device_is_marked() {
     let mut page = Vec::new();
     for n in 0..5 {
         let mut m = signed_anew(&good, &bob, &intruder, now + n).await;
-        m["id"] = json!(format!("{}{n}", &sent.id[..25]));
+        m["id"] = other_id(&sent.id, usize::try_from(n).unwrap());
         page.push(m);
     }
     page.push(good.clone());
@@ -1301,7 +1310,7 @@ async fn a_message_of_an_unapproved_device_is_marked() {
     assert_eq!(verification_of(&again[5]), Verification::CurrentVerified);
     // An edit by the intruder marks a good message, live and in the list.
     let mut bad_edit = signed_anew(&edit, &bob, &intruder, now + 10_000).await;
-    bad_edit["id"] = json!(format!("{}9", &sent.id[..25]));
+    bad_edit["id"] = other_id(&sent.id, 9);
     let update = json!({ "channel_id": general, "message_id": sent.id, "edit": bad_edit });
     (w.lies.write().unwrap().answers).insert(
         format!("/channels/{general}/messages/{}", sent.id),
@@ -1331,6 +1340,168 @@ async fn a_message_of_an_unapproved_device_is_marked() {
     );
     let shown = bob.c().get_message(&general, &sent.id).await.unwrap();
     assert_eq!(verification_of(&shown), Verification::Unapproved);
+    // The mark goes when alice edits it herself. An event says so: an edit alone takes no mark away.
+    let mut last = signed_anew(&edit, &bob, &alice, now + 20_000).await;
+    last["id"] = other_id(&sent.id, 10);
+    let update = json!({ "channel_id": general, "message_id": sent.id, "edit": last });
+    bob.c()
+        .event_for_tests("message.update", &update)
+        .await
+        .unwrap();
+    let cleared = bob.expect(|e| mark_of(e, &sent.id)).await;
+    assert_eq!(cleared, Verification::CurrentVerified);
+}
+
+/// What the event says about the mark of the message `id`.
+fn mark_of(e: &Event, id: &str) -> Option<Verification> {
+    match e {
+        Event::SenderChecked {
+            message_id,
+            verification,
+            ..
+        } if *message_id == id => Some(*verification),
+        _ => None,
+    }
+}
+
+/// A host answers for `path`, until the test ends.
+fn lie(w: &World, path: String, answer: serde_json::Value) {
+    (w.lies.write().unwrap().answers).insert(path, answer);
+}
+
+fn page_of(items: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({ "items": items, "has_more_before": false, "has_more_after": false })
+}
+
+/// IDs are not signed: the host shows a forgery and a good message of the same author under one.
+/// What is known of the good one says nothing about the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_good_message_with_the_same_id_does_not_clear_a_forgery() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "hi").await.unwrap();
+    let intruder = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    assert_eq!(bob.texts(&general).await, ["hi"]);
+    let good = stored(&w, &general, "message").await.remove(0);
+    let now = good["created_at"].as_u64().unwrap();
+    // As old as history, so that one answer is enough.
+    let forged = signed_anew(&good, &bob, &intruder, now).await;
+    let list = format!("/channels/{general}/messages");
+    let all = MessageQuery::default();
+    for page in [[&forged, &good], [&good, &forged]] {
+        lie(&w, list.clone(), page_of(&page.map(Clone::clone)));
+        let items = bob.c().list_messages(&general, &all).await.unwrap().items;
+        let at = usize::from(page[0]["session_id"] == good["session_id"]);
+        assert_eq!(items[at].session_id, intruder.session);
+        assert_ne!(verification_of(&items[at]), Verification::CurrentVerified);
+    }
+    lie(&w, list, page_of(std::slice::from_ref(&forged)));
+    loop {
+        let items = bob.c().list_messages(&general, &all).await.unwrap().items;
+        if verification_of(&items[0]) == Verification::Unapproved {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let events = bob.events.as_mut().unwrap();
+    let quiet = Duration::from_secs(1);
+    while let Ok(Some(_)) = tokio::time::timeout(quiet, events.next_event()).await {}
+    // The application shows the forgery, and asks for one message, which is the good one.
+    lie(
+        &w,
+        format!("/channels/{general}/messages/{}", sent.id),
+        good,
+    );
+    let client = bob.client.as_ref().unwrap();
+    client.get_message(&general, &sent.id).await.unwrap();
+    while let Ok(Some(e)) = tokio::time::timeout(quiet, events.next_event()).await {
+        assert_eq!(mark_of(&e, &sent.id), None);
+    }
+}
+
+/// M1: a forgery that had to wait for a certificate gets its mark like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgery_that_waited_for_a_certificate_is_marked() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hi").await.unwrap();
+    bob.expect_text(&general, "hi").await;
+    let good = stored(&w, &general, "message").await.remove(0);
+    let intruder = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    let mut forged = signed_anew(&good, &bob, &intruder, now_s() * 1000).await;
+    let id = other_id(good["id"].as_str().unwrap(), 0);
+    forged["id"] = id.clone();
+    let id = id.as_str().unwrap();
+    bob.c().retry_pending_when(Arc::clone(&w.directory.3));
+    w.directory.hold(&alice_fid);
+    bob.c()
+        .event_for_tests("message.create", &forged)
+        .await
+        .unwrap();
+    bob.expect(|e| match e {
+        Event::MessageCreated(m) if m.id == id => {
+            assert!(matches!(m.content, MessageContent::Pending(_)));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    w.directory.release(&alice_fid);
+    let marked = bob.expect(|e| match e {
+        Event::MessageDecrypted(m) if m.id == id => {
+            (verification_of(m) == Verification::Unapproved).then_some(())
+        }
+        _ => (mark_of(e, id) == Some(Verification::Unapproved)).then_some(()),
+    });
+    marked.await;
+}
+
+/// S1: more forgeries than are kept. None of them counts as verified.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_forgeries_hides_none() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "hi").await.unwrap();
+    let intruder = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    assert_eq!(bob.texts(&general).await, ["hi"]);
+    let good = stored(&w, &general, "message").await.remove(0);
+    let now = good["created_at"].as_u64().unwrap();
+    let forged = signed_anew(&good, &bob, &intruder, now).await;
+    // More than any other test here has marks.
+    harmony_client::chat::set_max_marks(100);
+    let page: Vec<_> = (0..150)
+        .map(|n| {
+            let mut m = forged.clone();
+            m["id"] = serde_json::json!(format!("{}{n:04}", &sent.id[..22]));
+            m
+        })
+        .collect();
+    lie(&w, format!("/channels/{general}/messages"), page_of(&page));
+    let all = MessageQuery::default();
+    let items = bob.c().list_messages(&general, &all).await.unwrap().items;
+    assert_eq!(items.len(), 150);
+    let verified = (items.iter())
+        .filter(|m| verification_of(m) == Verification::CurrentVerified)
+        .count();
+    assert_eq!(verified, 0);
 }
 
 /// E10: while the provider does not answer there is no mark, then the mild one, which goes with the
@@ -1376,7 +1547,7 @@ async fn a_silent_provider_gives_a_mild_mark_until_it_answers() {
     bob.c().close();
     bob.boot(&w).await;
     let mut m = signed_anew(&good, &alice, &second, now_s() * 1000 + 200).await;
-    m["id"] = serde_json::json!(format!("{}7", &good["id"].as_str().unwrap()[..25]));
+    m["id"] = other_id(good["id"].as_str().unwrap(), 7);
     let id = m["id"].as_str().unwrap().to_owned();
     let before = provider.asked(&alice_fid);
     bob.c().event_for_tests("message.create", &m).await.unwrap();

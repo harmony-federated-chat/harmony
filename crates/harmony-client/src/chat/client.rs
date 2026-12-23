@@ -1619,16 +1619,17 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         let mut items = Vec::new();
+        let mut kept = Vec::new();
         let mut tried = Vec::new();
         for raw in page["items"].as_array().into_iter().flatten() {
             if Inner::<S>::is_message_of(channel_id, raw) {
-                items.push(host.readable_in_page(raw, &mut tried).await?);
+                let message = host.readable_in_page(raw, &mut tried).await?;
+                kept.push(host.senders.of(&message));
+                items.push(message);
             }
         }
         // An answer may have come while the rest was read.
-        for message in &mut items {
-            host.senders.refresh(message);
-        }
+        host.refresh(items.iter_mut().zip(kept)).await;
         Ok(MessagePage {
             items,
             has_more_before: page["has_more_before"].as_bool().unwrap_or(false),
