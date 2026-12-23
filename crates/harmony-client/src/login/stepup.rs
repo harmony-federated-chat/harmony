@@ -449,11 +449,7 @@ pub fn ensure_success(status: u16, body: &[u8]) -> Result<(), LoginError> {
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let detail = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["detail"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    Err(LoginError::Server { status, detail })
+    Err(LoginError::from_answer(status, body))
 }
 
 #[cfg(test)]

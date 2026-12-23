@@ -242,9 +242,7 @@ impl RenewingTokenSource {
                         crate::rt::sleep(rest.max(Duration::from_millis(10))).await;
                     }
                 }
-                Err(LoginError::Server {
-                    status: 401 | 403, ..
-                }) => {
+                Err(err) if err.session_over() => {
                     on_event(RenewEvent::SessionEnded(
                         "the server no longer accepts this session".into(),
                     ))

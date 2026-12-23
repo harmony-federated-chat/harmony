@@ -115,7 +115,12 @@ mod native {
                 );
             }
         }
-        Err(LoginError::Server { status, detail })
+        let code = value["code"].as_str().unwrap_or_default().to_owned();
+        Err(LoginError::Server {
+            status,
+            code,
+            detail,
+        })
     }
 
     /// A new name for a downloaded export: the form of core §12.7 (`export`, 20 random digits,
@@ -419,6 +424,7 @@ mod native {
             if status == 429 {
                 return Err(LoginError::Server {
                     status,
+                    code: String::new(),
                     detail: format!("retry-after {}", wait.map_or(1, |w| w.as_secs())),
                 });
             }
@@ -475,6 +481,7 @@ mod native {
                             Err(LoginError::Server {
                                 status: 429,
                                 detail,
+                                ..
                             }) => {
                                 let secs = detail
                                     .rsplit(' ')

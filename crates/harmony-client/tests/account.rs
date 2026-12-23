@@ -172,7 +172,7 @@ async fn a_refused_sensitive_call_reports_the_servers_reason() {
     );
     let err = client(&url).disable_user(&prompt, "u1").await.unwrap_err();
     assert!(
-        matches!(err, LoginError::Server { status: 403, ref detail } if detail.contains("administrator")),
+        matches!(err, LoginError::Server { status: 403, ref detail, .. } if detail.contains("administrator")),
         "{err:?}"
     );
 }

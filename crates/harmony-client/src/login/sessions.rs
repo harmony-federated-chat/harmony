@@ -1,10 +1,82 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use std::time::Duration;
+
 use harmony_core::auth::{LOGOUT_PATH, RevokedCount, SESSIONS_PATH, SessionList, SessionRecord};
+use serde::{Deserialize, Serialize};
 
 use super::stepup::{StepUpPrompt, ensure_success, run_sensitive};
 use super::{Hsat, LoginError, base, check};
+
+/// How long the server may take to say whether a session goes on.
+const ASK_LIMIT: Duration = Duration::from_secs(10);
+/// How far apart the two answers are that end a session for good ([`EndCheck`]).
+pub const END_APART: Duration = Duration::from_secs(30);
+
+/// What the home server says when asked with a session's token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAnswer {
+    /// It answered the request.
+    GoesOn,
+    /// The session is over, in its own words ([`LoginError::session_over`]).
+    Ended,
+    /// No answer, or one that says nothing about the session.
+    Unknown,
+}
+
+/// What follows from the answers so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndVerdict {
+    /// The session is valid.
+    GoesOn,
+    /// The server said that it is over: the user is signed out, but the keys stay. Ask again
+    /// after [`END_APART`]; a later start may do that.
+    Ended,
+    /// It said so twice, some time apart: the keys go.
+    EndedForGood,
+    /// Nothing new is known.
+    Unknown,
+}
+
+/// Decides when the keys of a session that the user did not sign out of may be deleted: only
+/// after the server has said twice that it is over, [`END_APART`] apart. The date of the
+/// certificate, this computer's clock and an error page only give reason to ask. Keep it with
+/// the session, so that the second answer may come after a restart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCheck {
+    /// When the server first said so (ms).
+    first: Option<u64>,
+}
+
+impl EndCheck {
+    /// Asks the server and takes its answer.
+    pub async fn ask(&mut self, sessions: &SessionsClient) -> EndVerdict {
+        let answer = sessions.ask().await;
+        self.hear(answer, crate::rt::unix_ms())
+    }
+
+    /// Takes an answer that came at `now` (ms).
+    pub fn hear(&mut self, answer: SessionAnswer, now: u64) -> EndVerdict {
+        match (answer, self.first) {
+            (SessionAnswer::Unknown, _) => EndVerdict::Unknown,
+            (SessionAnswer::GoesOn, _) => {
+                self.first = None;
+                EndVerdict::GoesOn
+            }
+            (SessionAnswer::Ended, Some(first))
+                if u128::from(now.saturating_sub(first)) >= END_APART.as_millis() =>
+            {
+                EndVerdict::EndedForGood
+            }
+            (SessionAnswer::Ended, first) => {
+                // A clock that was put back counts anew.
+                self.first = Some(first.map_or(now, |first| first.min(now)));
+                EndVerdict::Ended
+            }
+        }
+    }
+}
 
 /// Session calls of a logged-in client (core §6.4.1).
 #[derive(Clone, Debug)]
@@ -30,6 +102,15 @@ impl SessionsClient {
 
     fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         request.bearer_auth(self.hsat.expose())
+    }
+
+    /// Asks whether the session goes on.
+    pub async fn ask(&self) -> SessionAnswer {
+        match crate::rt::timeout(ASK_LIMIT, self.list()).await {
+            Ok(Ok(_)) => SessionAnswer::GoesOn,
+            Ok(Err(err)) if err.session_over() => SessionAnswer::Ended,
+            _ => SessionAnswer::Unknown,
+        }
     }
 
     /// Lists the actor's own sessions. The calling one has `current` set.

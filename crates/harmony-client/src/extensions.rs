@@ -135,6 +135,7 @@ pub async fn fetch(
     if !(200..300).contains(&status) {
         return Err(LoginError::Server {
             status,
+            code: String::new(),
             detail: String::new(),
         });
     }

@@ -263,7 +263,7 @@ impl From<LoginError> for ChatError {
                 Self::protocol(format!("the confirmation was not completed: {err}"))
             }
             LoginError::StepUpRequired { nonce } => Self::StepUpRequired { nonce },
-            LoginError::Server { status, detail } => Self::Api {
+            LoginError::Server { status, detail, .. } => Self::Api {
                 status,
                 code: ChatErrorCode::Other(format!("HTTP_{status}")),
                 message: detail,

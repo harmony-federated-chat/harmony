@@ -37,6 +37,8 @@ struct Home {
     calls: AtomicU32,
     /// Answer 401 from this call on (the session was revoked).
     revoked_after: AtomicU32,
+    /// That 401 is not the server's own.
+    page: AtomicBool,
     /// Answer 502 (a server in trouble).
     broken: AtomicBool,
     seen: Mutex<Vec<String>>,
@@ -46,7 +48,7 @@ async fn renew(
     State(home): State<Arc<Home>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>), StatusCode> {
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let call = home.calls.fetch_add(1, Ordering::SeqCst) + 1;
     home.seen
         .lock()
@@ -55,10 +57,16 @@ async fn renew(
     if headers["authorization"] != "Bearer hsat_good"
         || call > home.revoked_after.load(Ordering::SeqCst)
     {
-        return Err(StatusCode::UNAUTHORIZED);
+        // Harmony's own problem document, or the page of something in between.
+        let body = if home.page.load(Ordering::SeqCst) {
+            json!("Authorization Required")
+        } else {
+            json!({ "status": 401, "code": "unauthorized", "detail": "invalid session token" })
+        };
+        return Err((StatusCode::UNAUTHORIZED, Json(body)));
     }
     if home.broken.load(Ordering::SeqCst) {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err((StatusCode::BAD_GATEWAY, Json(Value::Null)));
     }
     let csr = IdCsr::from_pem(body["idCsr"].as_str().unwrap()).unwrap();
     let t = now();
@@ -109,6 +117,7 @@ async fn fixture(lifetime: u64) -> Fixture {
         serial: AtomicU64::new(100),
         calls: AtomicU32::new(0),
         revoked_after: AtomicU32::new(u32::MAX),
+        page: AtomicBool::new(false),
         broken: AtomicBool::new(false),
         seen: Mutex::new(Vec::new()),
     });
@@ -253,6 +262,29 @@ async fn a_revoked_session_ends_the_task_with_one_clear_event() {
         matches!(events.last(), Some(RenewEvent::SessionEnded(_))),
         "{events:?}"
     );
+}
+
+/// Q2: a proxy that refuses the renewal does not end the session.
+#[tokio::test]
+async fn a_refusal_that_is_not_the_servers_own_is_retried() {
+    let f = fixture(2).await;
+    f.home.page.store(true, Ordering::SeqCst);
+    f.home.revoked_after.store(0, Ordering::SeqCst);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let task = tokio::spawn(source(&f).run(move |event| {
+        let sink = Arc::clone(&sink);
+        Box::pin(async move { sink.lock().unwrap().push(event) })
+    }));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!task.is_finished());
+    task.abort();
+    let events = events.lock().unwrap();
+    assert!(
+        matches!(events.first(), Some(RenewEvent::Failed(_))),
+        "{events:?}"
+    );
+    assert!(events.iter().all(|e| matches!(e, RenewEvent::Failed(_))));
 }
 
 #[tokio::test]

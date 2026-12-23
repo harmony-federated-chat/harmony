@@ -50,7 +50,7 @@ pub use onetime::{
 };
 pub use pending::{LoginOutcome, PendingLogin};
 pub use renew::renew_cert;
-pub use sessions::SessionsClient;
+pub use sessions::{END_APART, EndCheck, EndVerdict, SessionAnswer, SessionsClient};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stepup::StepUpLogin;
 pub use stepup::{StepUpPrompt, StepUpRedirect, ensure_success, parse_challenge, run_sensitive};
@@ -95,6 +95,8 @@ pub enum LoginError {
     Server {
         /// HTTP status.
         status: u16,
+        /// The problem document's `code`; empty if the answer is not one of Harmony's.
+        code: String,
         /// The problem document's `detail`, if any.
         detail: String,
     },
@@ -122,6 +124,39 @@ pub enum LoginError {
     },
 }
 
+impl LoginError {
+    /// The error in the answer `body` of a request that was not successful.
+    pub(crate) fn from_answer(status: u16, body: &[u8]) -> Self {
+        let problem = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+        let text = |field: &str| problem[field].as_str().unwrap_or_default().to_owned();
+        Self::Server {
+            status,
+            code: text("code"),
+            detail: text("detail"),
+        }
+    }
+
+    /// Whether the home server itself says, in answer to an authenticated request, that the
+    /// session is over. An error page of something in between does not, nor a refusal for
+    /// another reason (an account that is not active may become so again).
+    #[must_use]
+    pub fn session_over(&self) -> bool {
+        match self {
+            Self::Server {
+                status: 401,
+                code,
+                detail,
+            } => code == "unauthorized" && detail == "invalid session token",
+            Self::Server {
+                status: 403,
+                code,
+                detail,
+            } => code == "forbidden" && detail == "the ID-Cert of this session was invalidated",
+            _ => false,
+        }
+    }
+}
+
 impl From<reqwest::Error> for LoginError {
     fn from(err: reqwest::Error) -> Self {
         Self::Http(err.without_url().to_string())
@@ -134,13 +169,8 @@ pub(crate) async fn check(response: reqwest::Response) -> Result<reqwest::Respon
         return Ok(response);
     }
     let status = response.status().as_u16();
-    let detail = response
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|v| v["detail"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    Err(LoginError::Server { status, detail })
+    let body = response.bytes().await.unwrap_or_default();
+    Err(LoginError::from_answer(status, &body))
 }
 
 /// `server_url` without a trailing slash, checked to be http(s).
