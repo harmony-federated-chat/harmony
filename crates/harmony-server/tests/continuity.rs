@@ -307,7 +307,7 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
     for _ in 0..40 {
         b.state.federation.resolver.probe(a_host()).await;
     }
-    assert_eq!(continuity::sweep(&b.state).await, 1);
+    continuity::sweep(&b.state).await;
     assert_eq!(
         next_mode(&mut events).await,
         ContinuityModeChange::Entered {
@@ -336,7 +336,7 @@ async fn a_session_goes_restricted_when_the_home_server_stays_unreachable_and_le
 
     // The home server returns: the session leaves continuity mode.
     mesh.set_down(a_host(), false);
-    assert_eq!(continuity::sweep(&b.state).await, 1);
+    continuity::sweep(&b.state).await;
     assert_eq!(
         next_mode(&mut events).await,
         ContinuityModeChange::Left { reason: None }
@@ -717,7 +717,8 @@ async fn an_expired_fsat_downgrades_to_baseline_and_the_baseline_ends_when_the_h
     // The home server answers again and the certificate validates: the baseline session ends
     // with `left` and `recovered`, and the connection is closed with 4003 (§11.2.1).
     mesh.set_down(a_host(), false);
-    assert!(continuity::sweep(&b.state).await >= 1);
+    // Not counted: the server sweeps by itself every second, and only one of the two announces it.
+    continuity::sweep(&b.state).await;
     assert_eq!(
         next_mode(&mut baseline_events).await,
         ContinuityModeChange::Left {
