@@ -74,6 +74,9 @@ struct Knobs {
     messages: HashMap<String, usize>,
 }
 
+/// Stands in [`Knobs::vault_writes`] where a revocation was stored.
+const REVOKED: &str = "revoked";
+
 type SharedKnobs = Arc<Mutex<Knobs>>;
 
 async fn turned(
@@ -116,9 +119,11 @@ async fn turned(
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if req.method() == "POST" && path.ends_with("/me/approvals") {
+        let mut revokes = false;
         let (parts, body) = req.into_parts();
         let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         if String::from_utf8_lossy(&raw).contains("\"revoked\"") {
+            revokes = true;
             let (refuses, hangs) = {
                 let mut k = knobs.lock().unwrap();
                 k.brought += 1;
@@ -131,9 +136,14 @@ async fn turned(
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
-        return next
+        let answer = next
             .run(axum::extract::Request::from_parts(parts, raw.into()))
             .await;
+        if revokes && answer.status().is_success() {
+            let mut k = knobs.lock().unwrap();
+            k.vault_writes.push((REVOKED.to_owned(), Value::Null));
+        }
+        return answer;
     }
     if req.method() == "POST"
         && let Some(group) = path
@@ -1111,10 +1121,17 @@ impl World {
     /// Everything that was sent to the backup since `from` names another vault than `old`.
     fn nothing_for(&self, old: &str, from: usize) {
         for (path, body) in &self.home.1.lock().unwrap().vault_writes[from..] {
-            if path != "/vault/finished" {
+            if path != "/vault/finished" && path != REVOKED {
                 assert_ne!(body["vault_id"], old, "{path}");
             }
         }
+    }
+
+    /// Where the first revocation after `from` was stored. Until then the lost device may still
+    /// have filled the backup.
+    fn revoked_after(&self, from: usize) -> usize {
+        let writes = &self.home.1.lock().unwrap().vault_writes[from..];
+        from + (writes.iter().position(|(path, _)| path == REVOKED)).expect("a revocation")
     }
 
     fn writes(&self) -> usize {
@@ -1164,7 +1181,7 @@ async fn a_backup_without_a_way_in_is_replaced_silently() {
     );
     assert!(w.backup_keys().await.is_disjoint(&before));
     laptop.client.vault_upload().await.unwrap();
-    w.nothing_for(&old.0, from);
+    w.nothing_for(&old.0, w.revoked_after(from));
     let code = laptop.client.vault_create_recovery_code().await.unwrap();
     w.is_safe(&code).await;
 }
@@ -1213,7 +1230,7 @@ async fn later_stays_until_any_device_makes_a_new_way() {
     assert!(!laptop.client.vault_status().await.unwrap().waits_for_key);
     let code = laptop.client.vault_create_recovery_code().await.unwrap();
     assert!(!needs_new_way(&laptop).await && !needs_new_way(&desktop).await);
-    w.nothing_for(&old.0, from);
+    w.nothing_for(&old.0, w.revoked_after(from));
     let err = wrong.client.approve_with_recovery_code(&old_code).await;
     assert!(matches!(err, Err(ChatError::BackupReplaced)), "{err:?}");
     w.is_safe(&code).await;
