@@ -1558,7 +1558,10 @@ async fn a_devices_key_is_no_backup_key() {
     is(&answer, BAD, "VALIDATION_FAILED");
     let bob = w.user();
     w.get(&bob, "/mls/key-packages/count").await;
-    let both = json!([root(&bob), signed(&bob.key, &bob.fid, None, &bob.key, "vault")]);
+    let both = json!([
+        root(&bob),
+        signed(&bob.key, &bob.fid, None, &bob.key, "vault")
+    ]);
     is(&publish(&w, &bob, both).await, BAD, "VALIDATION_FAILED");
     assert_eq!(served(&w, &alice.fid).await.len(), 2, "nothing was stored");
 }

@@ -49,6 +49,8 @@ struct Knobs {
     silent: bool,
     /// Fails to store revocations.
     refuses: bool,
+    /// How many revocations it says are made from an old list.
+    stale: usize,
     /// Never answers who brings a revocation.
     hangs: bool,
     /// Lets nobody take a device out of its groups.
@@ -126,11 +128,18 @@ async fn turned(
         let raw = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         if String::from_utf8_lossy(&raw).contains("\"revoked\"") {
             revokes = true;
-            let (refuses, hangs) = {
+            let (refuses, hangs, stale) = {
                 let mut k = knobs.lock().unwrap();
                 k.brought += 1;
-                (k.refuses, k.hangs)
+                let stale = k.stale > 0;
+                k.stale = k.stale.saturating_sub(1);
+                (k.refuses, k.hangs, stale)
             };
+            if stale {
+                let code = serde_json::json!({ "code": "STALE_APPROVALS", "message": "old" });
+                let body = axum::Json(serde_json::json!({ "error": code }));
+                return (axum::http::StatusCode::CONFLICT, body).into_response();
+            }
             if hangs {
                 tokio::time::sleep(Duration::from_mins(5)).await;
             }
@@ -1722,6 +1731,70 @@ async fn a_loss_waits_for_the_key_another_one_has_just_made() {
     })
     .await;
     assert_eq!(w.backup_keys().await.len(), 1);
+}
+
+/// P5: while the key is on its way, a device is let in with the new recovery code. It stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_is_let_in_while_a_loss_waits_for_the_key_stays() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, tablet] = &all[..] else {
+        unreachable!()
+    };
+    sqlx::query("DELETE FROM chat_vault_wrappers")
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    let stay = [desktop.id(), laptop.id()];
+    w.home.1.lock().unwrap().mute = true;
+    let (yes, lost) = (confirmed(), [tablet.id()]);
+    let first = desktop.client.report_lost(&lost, &stay, &yes).await;
+    assert_eq!(first.unwrap().backup, LostBackup::Replaced);
+    let between = vault_of(desktop).await;
+    let code = desktop.client.vault_create_recovery_code().await.unwrap();
+    let new = w.stranger().await;
+    let yes = confirmed();
+    let (replaced, ()) = tokio::join!(laptop.client.replace_backup_key(&yes), async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        new.client.approve_with_recovery_code(&code).await.unwrap();
+        w.home.1.lock().unwrap().mute = false;
+    });
+    assert_eq!(replaced.unwrap(), LostBackup::NeedsNewWay);
+    assert_ne!(vault_of(laptop).await, between);
+    assert_eq!(w.approved().await, ids(&[desktop, laptop, &new]));
+}
+
+/// P6: a loss waits for the key once, however often it is signed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_that_is_signed_again_does_not_wait_again() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(4).await;
+    let [desktop, laptop, phone, tablet] = &all[..] else {
+        unreachable!()
+    };
+    let all = [desktop.id(), laptop.id(), phone.id(), tablet.id()];
+    w.home.1.lock().unwrap().mute = true;
+    let yes = confirmed();
+    let first = desktop.client.report_lost(&[tablet.id()], &all, &yes).await;
+    assert_eq!(first.unwrap().key, KeyRemoval::Revoked);
+    w.home.1.lock().unwrap().stale = 3;
+    // The new key has a backup, so that there is something to wait for.
+    desktop.client.vault_create_recovery_code().await.unwrap();
+    let since = std::time::Instant::now();
+    let yes = confirmed();
+    let second = (laptop.client.report_lost(&[phone.id()], &all, &yes).await).unwrap();
+    let took = since.elapsed();
+    assert_eq!(
+        (second.key, second.backup),
+        (KeyRemoval::Revoked, LostBackup::Unchecked)
+    );
+    assert_eq!(w.home.1.lock().unwrap().stale, 0);
+    let limits = Duration::from_secs(6)..Duration::from_secs(12);
+    assert!(limits.contains(&took), "{took:?}");
 }
 
 /// M2: the user chose "Later", and a backup turns up that is not that of the new key: the key is

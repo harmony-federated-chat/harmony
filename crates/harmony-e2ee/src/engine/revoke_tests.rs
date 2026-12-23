@@ -345,7 +345,11 @@ fn a_revocation_keeps_the_earlier_one_of_a_thief_dated_ahead() {
     let thief = Revocation::sign(key, ALICE, &root, &named, &keep, "lost", ahead).unwrap();
     w.resolver.publish_revocation(thief);
     let signed = revoke(&mut w, &a1, &sign_out(&[&a2]));
-    assert!(signed[0].keep.contains(&B64(earlier.hash().unwrap().to_vec())));
+    assert!(
+        signed[0]
+            .keep
+            .contains(&B64(earlier.hash().unwrap().to_vec()))
+    );
     let gone = fingerprint(&mut w, &a3);
     for at in [now, now - 1] {
         let set = ApprovalSet::evaluate(ALICE, &known(&w), &View::at(at)).unwrap();

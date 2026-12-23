@@ -38,7 +38,8 @@ const OWN_LIMIT: Duration = Duration::from_secs(3);
 const RETIRE_LIMIT: Duration = Duration::from_secs(1);
 /// How often a statement is signed anew because the server's list changed meanwhile.
 const TRIES: u32 = 4;
-/// How long a loss waits for the backup key that another device has made a moment ago.
+/// How long a loss waits for the backup key that another device has made a moment ago, over all
+/// tries.
 const KEY_WAIT: Duration = Duration::from_secs(6);
 /// How old a backup key is at most that may still be on its way (ms).
 const NEW_KEY_MS: u64 = 10 * 60 * 1000;
@@ -303,12 +304,14 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// What to do about the backup key, which the devices `lost` may know. Also puts the keys held
-    /// here in their places by `current`, so that a new one can be prepared.
+    /// here in their places by `current`, so that a new one can be prepared. That can become a
+    /// newer list. `waited`: how long a key was waited for so far.
     async fn plan_backup(
         &self,
         current: &mut Statements,
         lost: &BTreeSet<String>,
         whoever: bool,
+        waited: &mut Duration,
     ) -> ChatResult<BackupPlan> {
         let nothing = |after| BackupPlan {
             revoke: false,
@@ -318,12 +321,12 @@ impl<S: ClientStorage> Inner<S> {
         };
         // The lost device must go, also if the backup cannot be looked at.
         let mut tries = 0;
-        let since = Instant::now();
+        let (since, before) = (Instant::now(), *waited);
         let vaults = loop {
             tries += 1;
             match self.look_at_backup(current).await {
                 Ok(vaults) => {
-                    let waits = since.elapsed() < KEY_WAIT
+                    let waits = before + since.elapsed() < KEY_WAIT
                         && self.waits_for_new_key(current, vaults.as_ref()).await?
                         && (whoever
                             || (self.engine.lock().await).may_know_backup(current, lost)?);
@@ -337,6 +340,7 @@ impl<S: ClientStorage> Inner<S> {
                     if let Ok((now, _)) = served(&self.api, &self.me.fid).await {
                         *current = now;
                     }
+                    *waited = before + since.elapsed();
                 }
                 Err(err) if tries < TRIES => {
                     tracing::debug!(%err, "looking at the key backup again");
@@ -514,6 +518,30 @@ impl<S: ClientStorage> Inner<S> {
         Ok(unsure.is_empty())
     }
 
+    /// The approved sessions by these statements, and those that `target` means: for a loss also
+    /// whom the lost devices let in and the user does not want. `None` if this actor has no root.
+    async fn meant(
+        &self,
+        target: &Target,
+        statements: &Statements,
+    ) -> ChatResult<Option<(BTreeSet<String>, BTreeSet<String>)>> {
+        let engine = self.engine.lock().await;
+        let approved = match engine.approved_sessions(statements) {
+            Ok(approved) => approved,
+            Err(E2eeError::NotApproved(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut sessions = target.sessions.clone();
+        if let Some(stay) = &target.lost {
+            let through = (engine
+                .approved_through(statements, &target.sessions)?
+                .into_iter())
+            .filter(|d| !d.current && !stay.contains(&d.session_id));
+            sessions.extend(through.map(|d| d.session_id));
+        }
+        Ok(Some((approved, sessions)))
+    }
+
     async fn sessions_listed(&self) -> ChatResult<BTreeSet<String>> {
         let list = self.sessions().await?.list().await?;
         Ok(list.into_iter().filter_map(|s| s.session_id).collect())
@@ -534,6 +562,7 @@ impl<S: ClientStorage> Inner<S> {
         let mut with_ended = !own_only;
         let mut looked_again = false;
         let mut attempt = 0;
+        let mut waited = Duration::ZERO;
         loop {
             attempt += 1;
             let (mut statements, supported) = served(&self.api, &self.me.fid).await?;
@@ -545,32 +574,25 @@ impl<S: ClientStorage> Inner<S> {
                 return Ok(taken);
             }
             let read = (!about_backup && !looked_again).then(|| statements.clone());
-            let approved = match self.engine.lock().await.approved_sessions(&statements) {
-                Ok(approved) => approved,
-                Err(E2eeError::NotApproved(_)) => {
-                    taken.key = KeyRemoval::NotApproved;
-                    if about_backup {
-                        taken.backup = self.backup_key().await;
-                    }
-                    return Ok(taken);
-                }
-                Err(err) => return Err(err.into()),
-            };
-            if let Some(stay) = &target.lost {
-                let through = (self.engine.lock().await)
-                    .approved_through(&statements, &target.sessions)?
-                    .into_iter()
-                    .filter(|d| !d.current && !stay.contains(&d.session_id));
-                taken.sessions = target.sessions.clone();
-                taken.sessions.extend(through.map(|d| d.session_id));
-            }
+            let mut meant = self.meant(target, &statements).await?;
             let mut plan = None;
-            if about_backup {
-                let made =
-                    (self.plan_backup(&mut statements, &taken.sessions, target.backup)).await?;
+            if about_backup && let Some((_, sessions)) = &meant {
+                let made = self
+                    .plan_backup(&mut statements, sessions, target.backup, &mut waited)
+                    .await?;
                 taken.backup = made.after;
                 plan = Some(made);
+                // It may have read a newer list, with a device that was let in meanwhile.
+                meant = self.meant(target, &statements).await?;
             }
+            let Some((approved, sessions)) = meant else {
+                taken.key = KeyRemoval::NotApproved;
+                if about_backup {
+                    taken.backup = self.backup_key().await;
+                }
+                return Ok(taken);
+            };
+            taken.sessions = sessions;
             let revoke = plan.as_ref().is_some_and(|p| p.revoke);
             let replace = plan.as_ref().is_some_and(|p| p.replace);
             let mut what = Revoke {
