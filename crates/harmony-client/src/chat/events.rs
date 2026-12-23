@@ -155,6 +155,16 @@ pub enum Event {
         /// The new text and mentions, if readable.
         edit: Option<super::message::MessageBody>,
     },
+    /// Whether the device of a message was approved by its author is known now, or was asked about
+    /// in vain for a minute (§4.8.3). Not a new message: only its mark changes.
+    SenderChecked {
+        /// Channel.
+        channel_id: String,
+        /// Message.
+        message_id: String,
+        /// What [`super::message::MessageBody::verification`] is now.
+        verification: harmony_e2ee::Verification,
+    },
     /// A message was deleted.
     MessageDeleted {
         /// Channel.

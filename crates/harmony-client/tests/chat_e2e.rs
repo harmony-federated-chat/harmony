@@ -40,7 +40,7 @@ use harmony_core::session_id::SessionId;
 use harmony_e2ee::ApprovalStatus;
 use harmony_e2ee::approval::Statements;
 use harmony_e2ee::signing::serial_to_uint64s;
-use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
+use harmony_e2ee::{CertResolver, Lookup, SessionCerts, Verification};
 use harmony_server::chat::{
     CertLookup, ChatSensitive, ChatServices, StaticCerts, testing::StaticTokens,
 };
@@ -99,6 +99,16 @@ impl CertResolver for Directory {
         self.1
             .get()
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
+    }
+
+    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+        self.1.get()?.known_approvals(fid)
+    }
+
+    fn ask_approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Statements> {
+        self.1
+            .get()
+            .map_or(Lookup::NotFound, |r| r.ask_approvals(fid, session_id))
     }
 
     fn forget_approvals(&self, fid: &Fid) {
@@ -1109,6 +1119,324 @@ async fn an_edit_of_another_message_leaves_the_original() {
         })
         .await;
     assert_eq!(shown, format!("{} {alice_fid}", other.id));
+}
+
+/// What an actor's provider says about its devices, instead of the server.
+#[derive(Clone, Default)]
+struct Provider {
+    /// The statements; without any it does not answer.
+    items: Arc<RwLock<Option<serde_json::Value>>>,
+    /// The paths it was asked for.
+    asked: Arc<RwLock<Vec<String>>>,
+}
+
+impl Provider {
+    fn serve(&self, items: serde_json::Value) {
+        *self.items.write().unwrap() = Some(items);
+    }
+
+    /// How often it was asked about `fid`.
+    fn asked(&self, fid: &str) -> usize {
+        let asked = self.asked.read().unwrap();
+        (asked.iter())
+            .filter(|p| p.replace("%40", "@").ends_with(fid))
+            .count()
+    }
+
+    /// Certificates as in `w`, and approvals from here.
+    async fn directory(&self, w: &World) -> Directory {
+        use axum::response::IntoResponse as _;
+        let this = self.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            this.asked.write().unwrap().push(uri.path().to_owned());
+            let items = this.items.read().unwrap().clone();
+            async move {
+                items.map_or_else(
+                    || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    |items| axum::Json(serde_json::json!({ "items": items })).into_response(),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+        let slot = std::sync::OnceLock::new();
+        let _ = slot.set(resolver);
+        Directory(
+            w.directory.0.clone(),
+            Arc::new(slot),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+}
+
+/// `envelope` signed anew by `by`, with the key that `reader` has for it, and dated `at`.
+async fn signed_anew(
+    envelope: &serde_json::Value,
+    reader: &Dev,
+    by: &Dev,
+    at: u64,
+) -> serde_json::Value {
+    use harmony_e2ee::content::{Envelope, SignedContent, open_content, seal_content};
+    use harmony_e2ee::{E2eeEngine, MemoryStore, Storage as _};
+    let mut env: Envelope = serde_json::from_value(envelope.clone()).unwrap();
+    let store = (reader.c())
+        .storage_for_tests(|s| {
+            let copy = MemoryStore::new();
+            for (key, value) in s.scan("").unwrap() {
+                copy.put(&key, &value).unwrap();
+            }
+            copy
+        })
+        .await;
+    let engine = E2eeEngine::load(store, Box::new(|| now_s() * 1000)).unwrap();
+    let ck = harmony_e2ee::history::Key32::new(
+        engine
+            .history_key(&env.channel_id, &env.group_id, env.epoch)
+            .unwrap(),
+    );
+    let (_, content) = open_content(&env, &ck).unwrap();
+    let (key, cert) = by.source.identity().unwrap();
+    let mut payload = content.payload;
+    payload.author.clone_from(&by.fid);
+    payload.session_id.clone_from(&by.session);
+    payload.cert_serial = serial_to_uint64s(cert.serial()).unwrap();
+    payload.client_ts = at;
+    env.author.clone_from(&payload.author);
+    env.session_id.clone_from(&payload.session_id);
+    env.cert_serial.clone_from(&payload.cert_serial);
+    env.client_ts = at;
+    env.created_at = Some(at);
+    let content = SignedContent::sign(payload, &key).unwrap();
+    seal_content(&mut env, &content, &ck, rand::random()).unwrap();
+    env.sign_outer(&key).unwrap();
+    let mut out = envelope.clone();
+    for (name, value) in serde_json::to_value(&env).unwrap().as_object().unwrap() {
+        out[name] = value.clone();
+    }
+    out
+}
+
+fn verification_of(m: &Message) -> Verification {
+    match &m.content {
+        MessageContent::Ready(body) => body.verification,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// E10: a message of a device that its author never approved is shown and marked, live, in the list
+/// and after an edit; one of an approved device is not, and one answer is enough for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_of_an_unapproved_device_is_marked() {
+    use serde_json::json;
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "hi").await.unwrap();
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "ho")
+        .await
+        .unwrap();
+    let intruder = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    // The host answers with the messages the intruder signed.
+    assert_eq!(bob.texts(&general).await, ["ho"]);
+    let good = stored(&w, &general, "message").await.remove(0);
+    let edit = stored(&w, &general, "edit").await.remove(0);
+    let now = good["created_at"].as_u64().unwrap();
+    let mut page = Vec::new();
+    for n in 0..5 {
+        let mut m = signed_anew(&good, &bob, &intruder, now + n).await;
+        m["id"] = json!(format!("{}{n}", &sent.id[..25]));
+        page.push(m);
+    }
+    page.push(good.clone());
+    (w.lies.write().unwrap().answers).insert(
+        format!("/channels/{general}/messages"),
+        json!({ "items": page, "has_more_before": false, "has_more_after": false }),
+    );
+    let all = MessageQuery::default();
+    let first = bob.c().list_messages(&general, &all).await.unwrap();
+    assert_eq!(first.items.len(), 6, "all of them are shown");
+    // The answer may come while the page is read; whoever was shown without a mark gets an event.
+    let mut unmarked: HashSet<String> = (first.items[..5].iter())
+        .filter(|m| verification_of(m) != Verification::Unapproved)
+        .inspect(|m| assert_ne!(verification_of(m), Verification::CurrentVerified))
+        .map(|m| m.id.clone())
+        .collect();
+    while !unmarked.is_empty() {
+        let (id, verification) = bob
+            .expect(|e| match e {
+                // Another test may have shortened the minute.
+                Event::SenderChecked {
+                    message_id,
+                    verification,
+                    ..
+                } if *verification != Verification::ApprovalUnanswered => {
+                    Some((message_id.clone(), *verification))
+                }
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            verification,
+            Verification::Unapproved,
+            "{id} of {unmarked:?}, good: {}",
+            sent.id
+        );
+        unmarked.remove(&id);
+    }
+    let again = bob.c().list_messages(&general, &all).await.unwrap().items;
+    for m in &again[..5] {
+        assert_eq!(verification_of(m), Verification::Unapproved);
+    }
+    assert_eq!(verification_of(&again[5]), Verification::CurrentVerified);
+    // An edit by the intruder marks a good message, live and in the list.
+    let mut bad_edit = signed_anew(&edit, &bob, &intruder, now + 10_000).await;
+    bad_edit["id"] = json!(format!("{}9", &sent.id[..25]));
+    let update = json!({ "channel_id": general, "message_id": sent.id, "edit": bad_edit });
+    (w.lies.write().unwrap().answers).insert(
+        format!("/channels/{general}/messages/{}", sent.id),
+        good.clone(),
+    );
+    bob.c()
+        .event_for_tests("message.update", &update)
+        .await
+        .unwrap();
+    let marked = bob.expect(|e| match e {
+        Event::MessageUpdated {
+            edit: Some(body), ..
+        } if body.verification == Verification::Unapproved => Some(()),
+        Event::SenderChecked {
+            message_id,
+            verification: Verification::Unapproved,
+            ..
+        } if *message_id == sent.id => Some(()),
+        _ => None,
+    });
+    marked.await;
+    let mut with_edit = good.clone();
+    with_edit["latest_edit"] = bad_edit;
+    (w.lies.write().unwrap().answers).insert(
+        format!("/channels/{general}/messages/{}", sent.id),
+        with_edit,
+    );
+    let shown = bob.c().get_message(&general, &sent.id).await.unwrap();
+    assert_eq!(verification_of(&shown), Verification::Unapproved);
+}
+
+/// E10: while the provider does not answer there is no mark, then the mild one, which goes with the
+/// answer. The provider is not flooded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_provider_gives_a_mild_mark_until_it_answers() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    harmony_client::chat::set_sender_wait(Duration::from_secs(3));
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hi").await.unwrap();
+    bob.expect_text(&general, "hi").await;
+    let good = stored(&w, &general, "message").await.remove(0);
+    let served: Vec<String> =
+        sqlx::query_scalar("SELECT statement FROM chat_device_approvals WHERE fid = $1")
+            .bind(&alice_fid)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    // A second device, approved a moment ago; bob's copy does not have it, and nobody answers.
+    let second = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    let (_, cert) = second.source.identity().unwrap();
+    let approval = {
+        let (root, _) = alice.source.identity().unwrap();
+        harmony_e2ee::approval::ApprovalStatement::sign(
+            &root,
+            &alice_fid,
+            harmony_e2ee::approval::ApprovalKind::Device,
+            Some(&second.session),
+            cert.public_key(),
+            "prompt",
+            now_s() * 1000 + 100,
+        )
+        .unwrap()
+    };
+    let provider = Provider::default();
+    bob.directory = Some(provider.directory(&w).await);
+    bob.c().close();
+    bob.boot(&w).await;
+    let mut m = signed_anew(&good, &alice, &second, now_s() * 1000 + 200).await;
+    m["id"] = serde_json::json!(format!("{}7", &good["id"].as_str().unwrap()[..25]));
+    let id = m["id"].as_str().unwrap().to_owned();
+    let before = provider.asked(&alice_fid);
+    bob.c().event_for_tests("message.create", &m).await.unwrap();
+    let live = bob
+        .expect(|e| match e {
+            Event::MessageCreated(m) if m.id == id => Some(m.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(verification_of(&live), Verification::ApprovalPending);
+    let checked = |e: &Event| match e {
+        Event::SenderChecked {
+            message_id,
+            verification,
+            ..
+        } if *message_id == id => Some(*verification),
+        _ => None,
+    };
+    assert_eq!(bob.expect(checked).await, Verification::ApprovalUnanswered);
+    let asked = provider.asked(&alice_fid) - before;
+    assert!((1..=2).contains(&asked), "{asked}");
+    let mut items: Vec<serde_json::Value> = (served.iter())
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    items.push(serde_json::to_value(&approval).unwrap());
+    provider.serve(serde_json::json!(items));
+    assert_eq!(bob.expect(checked).await, Verification::CurrentVerified);
+}
+
+/// E9: an edit made with a clock that is behind that of the device which edited before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_is_dated_after_the_last_one_seen() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (_, general) = community(&alice).await;
+    let sent = alice.c().send_text(&general, "one").await.unwrap();
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "two")
+        .await
+        .unwrap();
+    let message = stored(&w, &general, "message").await.remove(0);
+    let edit = stored(&w, &general, "edit").await.remove(0);
+    // As if it came from a device whose clock is two minutes ahead.
+    let ahead = now_s() * 1000 + 120_000;
+    let mut shown = message.clone();
+    shown["latest_edit"] = signed_anew(&edit, &alice, &alice, ahead).await;
+    let path = format!("/channels/{general}/messages/{}", sent.id);
+    (w.lies.write().unwrap().answers).insert(path, shown);
+    alice.c().get_message(&general, &sent.id).await.unwrap();
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "three")
+        .await
+        .unwrap();
+    let last = stored(&w, &general, "edit").await.pop().unwrap();
+    assert!(last["client_ts"].as_u64().unwrap() > ahead);
 }
 
 #[tokio::test(flavor = "multi_thread")]

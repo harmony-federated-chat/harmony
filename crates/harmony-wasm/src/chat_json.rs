@@ -19,11 +19,7 @@ fn to_value(value: &impl serde::Serialize) -> Value {
 /// `{text, format, reply_to, silent, verification, attachments, sticker}` of a decrypted body.
 #[must_use]
 pub fn body_json(body: &MessageBody) -> Value {
-    let verification = match body.verification {
-        Verification::CurrentVerified => "currentVerified",
-        Verification::HistoricallyVerified => "historicallyVerified",
-        Verification::RevokedAfter => "revokedAfter",
-    };
+    let verification = verification_name(body.verification);
     json!({
         "text": body.text,
         "format": body.format,
@@ -80,6 +76,20 @@ pub fn message_json(message: &Message) -> Value {
         out.extend(extra);
     }
     out
+}
+
+/// How a message was judged. Of `approvalPending`, `approvalUnanswered` and `unapproved` none is
+/// verified; the last two are to be shown (§4.8.3).
+#[must_use]
+pub const fn verification_name(verification: Verification) -> &'static str {
+    match verification {
+        Verification::CurrentVerified => "currentVerified",
+        Verification::HistoricallyVerified => "historicallyVerified",
+        Verification::RevokedAfter => "revokedAfter",
+        Verification::ApprovalPending => "approvalPending",
+        Verification::ApprovalUnanswered => "approvalUnanswered",
+        Verification::Unapproved => "unapproved",
+    }
 }
 
 /// `approved`, `waiting` or `noRoot`.
@@ -152,6 +162,16 @@ pub fn chat_event_json(event: &Event) -> Value {
             "message_id": message_id,
             "author": author,
             "body": edit.as_ref().map(body_json),
+        }),
+        Event::SenderChecked {
+            channel_id,
+            message_id,
+            verification,
+        } => json!({
+            "type": "senderChecked",
+            "channel_id": channel_id,
+            "message_id": message_id,
+            "verification": verification_name(*verification),
         }),
         Event::MessageDeleted { channel_id, id } => {
             json!({"type": "messageDeleted", "channel_id": channel_id, "id": id})
@@ -390,6 +410,14 @@ mod tests {
         assert_eq!(pending["pending"], "key");
         assert_eq!(pending["channel_id"], "c1");
         assert!(pending.get("body").is_none());
+        assert_eq!(
+            chat_event_json(&Event::SenderChecked {
+                channel_id: "c1".into(),
+                message_id: "m1".into(),
+                verification: Verification::Unapproved,
+            }),
+            json!({"type": "senderChecked", "channel_id": "c1", "message_id": "m1", "verification": "unapproved"})
+        );
         let rejected = message_json(&message(MessageContent::Rejected("bad".into())));
         assert_eq!(rejected["state"], "rejected");
         assert_eq!(rejected["reason"], "bad");

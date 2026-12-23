@@ -41,6 +41,7 @@ mod push;
 mod renew;
 mod revoke;
 mod scope;
+mod senders;
 mod spaces;
 mod status;
 mod storage;
@@ -91,6 +92,7 @@ pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
 pub use revoke::{
     KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, SignedOutTrace, signed_out_by,
 };
+pub use senders::set_sender_wait;
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]

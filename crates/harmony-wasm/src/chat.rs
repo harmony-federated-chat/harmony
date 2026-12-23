@@ -50,6 +50,13 @@ use crate::web::{Session, WebKeyStore, js_error, to_js};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
+/** How the signature of a message was judged. `unapproved`: its author never approved the device
+ * that sent it. `approvalPending`: that is not known yet, say nothing. `approvalUnanswered`: it could
+ * not be checked for a minute. None of the three is verified; a `senderChecked` event tells when one
+ * changes. */
+export type Verification =
+  | "currentVerified" | "historicallyVerified" | "revokedAfter"
+  | "approvalPending" | "approvalUnanswered" | "unapproved";
 /** A message. `state` says whether it could be decrypted: `ready` has `body`; `pending`
  * (`epoch`, `key` or `verify`) can still become readable, after a `keysUpdated` event;
  * `rejected` must not be shown. */
@@ -67,7 +74,7 @@ export interface ChatMessage {
     format: string;
     reply_to: string | null;
     silent: boolean;
-    verification: "currentVerified" | "historicallyVerified" | "revokedAfter";
+    verification: Verification;
     attachments: AttachmentRef[];
     /** The id of the community sticker this message is, if any. */
     sticker: string | null;
@@ -466,6 +473,7 @@ export type ChatEvent =
   | { type: "sessionEnded"; reason: string }
   | { type: "messageCreated" | "messageDecrypted"; message: ChatMessage }
   | { type: "messageUpdated"; channel_id: string; message_id: string; author: string; body: ChatMessage["body"] | null }
+  | { type: "senderChecked"; channel_id: string; message_id: string; verification: Verification }
   | { type: "messageDeleted"; channel_id: string; id: string }
   | { type: "communityCreated"; community: CommunityView }
   | { type: "communityUpdated"; community: Community }

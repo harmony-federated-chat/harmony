@@ -1614,6 +1614,10 @@ impl<S: ClientStorage> ChatClient<S> {
                 items.push(host.readable_in_page(raw, &mut tried).await?);
             }
         }
+        // An answer may have come while the rest was read.
+        for message in &mut items {
+            host.senders.refresh(message);
+        }
         Ok(MessagePage {
             items,
             has_more_before: page["has_more_before"].as_bool().unwrap_or(false),
@@ -1892,13 +1896,13 @@ impl<S: ClientStorage> ChatClient<S> {
         text: &str,
     ) -> ChatResult<()> {
         let body = json!({ "text": text, "embeds": [], "mentions": { "users": [], "roles": [], "everyone": false }, "kept_attachments": [] });
+        // An older edit than the last one does not count, and that one may be from a device whose
+        // clock is ahead of this one's.
+        let last = (self.on(channel_id).newer_than(message_id, None)).map_or(0, |e| e.client_ts);
         self.post_signed(
             channel_id,
             Method::POST,
             &api_path!("/channels/{}/messages/{}/edits", channel_id, message_id),
-        // An older edit than the last one does not count, and that one may be from a device whose
-        // clock is ahead of this one's.
-        let last = (self.on(channel_id).newer_than(message_id, None)).map_or(0, |e| e.client_ts);
             |engine, gid, cref, expected| {
                 engine.encrypt_after(
                     EnvelopeDraft {
@@ -1913,11 +1917,11 @@ impl<S: ClientStorage> ChatClient<S> {
                         client_ref: cref.cloned(),
                     },
                     expected,
+                    last,
                 )
             },
         )
         .await?;
-                    last,
         Ok(())
     }
 

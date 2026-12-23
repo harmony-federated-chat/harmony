@@ -164,6 +164,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     flushing: Mutex<()>,
     /// The newest edit of each message that was read, by the message's id.
     seen_edits: StdMutex<HashMap<String, Envelope>>,
+    /// Messages of devices that are not known to be approved.
+    pub(super) senders: super::senders::Senders,
     /// Who is in the communities, as far as the application and the host were asked.
     pub(super) lists: super::members::Lists,
     /// A task that retries the catch-up of pending messages and the queued edits.
@@ -308,6 +310,7 @@ impl<S: ClientStorage> Inner<S> {
             gateway,
             channels: StdMutex::default(),
             seen_edits: StdMutex::default(),
+            senders: super::senders::Senders::default(),
             told: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
@@ -348,6 +351,7 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) async fn keys_updated(&self) {
         self.emit(Event::KeysUpdated);
         self.voice_push_keys().await;
+        self.check_senders().await;
         let resets = self.engine.lock().await.take_approval_resets();
         for fid in resets.unwrap_or_default() {
             self.emit(Event::DevicesReset { fid });
@@ -452,6 +456,7 @@ impl<S: ClientStorage> Inner<S> {
     /// A deleted message is neither shown late nor edited.
     fn drop_waiting(&self, message_id: &str) {
         self.seen_edits().remove(message_id);
+        self.senders.forget(message_id);
         self.parked().retain(|raw| raw["id"] != message_id);
         self.queued_edits()
             .retain(|e| e.data["message_id"] != message_id);
@@ -3034,6 +3039,10 @@ impl<S: ClientStorage> Inner<S> {
         let env: Envelope = parse(raw, "envelope")?;
         let decrypted = self.decrypt(&env).await;
         let mut content = content_from(&decrypted);
+        let mut signers = match decrypted {
+            Decrypted::Ready(r) => Some((r.signer, None)),
+            _ => None,
+        };
         let mut edited = false;
         if env.kind != EnvelopeKind::Message {
             content = MessageContent::Rejected("not a message".into());
@@ -3054,10 +3063,18 @@ impl<S: ClientStorage> Inner<S> {
                     let edit = body_from(&r.payload.body, r.verification);
                     body.text = edit.text;
                     body.mentions = edit.mentions;
+                    body.verification = body.verification.with(edit.verification);
+                    if let Some((_, edit_signer)) = &mut signers {
+                        *edit_signer = Some(r.signer);
+                    }
                     edited = true;
                     break;
                 }
             }
+        }
+        if let (MessageContent::Ready(body), Some((signer, edit))) = (&mut content, signers) {
+            body.verification =
+                self.note_sender(&env.channel_id, &id, signer, edit, body.verification);
         }
         let mut reactions = Vec::new();
         for r in raw["reactions"].as_array().into_iter().flatten() {
@@ -3137,6 +3154,7 @@ impl<S: ClientStorage> Inner<S> {
                 }
             });
         }
+        self.check_senders_soon();
         Ok(message)
     }
 
@@ -3144,10 +3162,11 @@ impl<S: ClientStorage> Inner<S> {
         if !Self::is_message_of(data["channel_id"].as_str().unwrap_or_default(), data) {
             return Ok(());
         }
-        let message = self.readable_message(data).await?;
+        let mut message = self.readable_message(data).await?;
         if matches!(message.content, MessageContent::Pending(_)) {
             self.park(data);
         }
+        self.senders.refresh(&mut message);
         self.emit(Event::MessageCreated(message));
         Ok(())
     }
@@ -3363,7 +3382,11 @@ impl<S: ClientStorage> Inner<S> {
                     return Ok(());
                 }
                 self.note_edit(&message_id, &env);
-                body_from(&r.payload.body, r.verification)
+                let state = self
+                    .note_edit_sender(&channel_id, &message_id, r.signer, r.verification)
+                    .await;
+                self.check_senders_soon();
+                body_from(&r.payload.body, state)
             }
             Decrypted::PendingEpoch | Decrypted::PendingKey | Decrypted::PendingVerify => {
                 return Err(ChatError::Transport("the edit is not readable yet".into()));
