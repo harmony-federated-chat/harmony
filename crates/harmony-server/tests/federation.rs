@@ -724,6 +724,10 @@ async fn publish(home: &Node, actor: &Actor, statement: Value) {
 
 /// `by` approves `new`, whose sign-in it let in: that needs no confirmation.
 async fn approve(home: &Node, by: &Actor, new: &Actor) {
+    approve_with(home, by, new, approval(by, new)).await;
+}
+
+async fn approve_with(home: &Node, by: &Actor, new: &Actor, statement: Value) {
     sqlx::query(
         "UPDATE sessions SET sign_in_method = 'device_flow', sign_in_approver = $2 WHERE id = $1",
     )
@@ -732,7 +736,7 @@ async fn approve(home: &Node, by: &Actor, new: &Actor) {
     .execute(&home.pool)
     .await
     .unwrap();
-    publish(home, by, approval(by, new)).await;
+    publish(home, by, statement).await;
 }
 
 /// `by` signs `of` out and revokes its key, as a client does: that needs none either.
@@ -928,7 +932,8 @@ async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
         return;
     };
     let third = a.actor("alice").await;
-    approve(&a, &tablet, &third).await;
+    let let_in = approval(&tablet, &third);
+    approve_with(&a, &tablet, &third, let_in.clone()).await;
     let token = fsat(&b, &third).await;
     for _ in 0..2 {
         assert_eq!(chat_ok(&b, &token).await, StatusCode::OK);
@@ -937,7 +942,7 @@ async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
 
     let log = Arc::new(RetiredLog::default());
     a.state.gateway.add_hooks(log.clone());
-    sign_out(&a, &phone, &phone, &tablet, &[]).await;
+    sign_out(&a, &phone, &phone, &tablet, &[&let_in]).await;
     let retired = log.0.lock().unwrap().clone();
     assert_eq!(
         retired,
@@ -952,6 +957,8 @@ async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
             .await
             .unwrap();
     assert!(invalid, "its certificate ends with the session");
+    // The third is signed out, too, but its certificate is not reported to b.
+    sign_out(&a, &phone, &phone, &third, &[]).await;
 
     let asked = mesh.approval_fetches();
     let now = harmony_server::identity::now_secs();
