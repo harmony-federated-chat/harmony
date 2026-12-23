@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use harmony_e2ee::E2eeError;
@@ -28,6 +29,21 @@ use super::model::Channel;
 
 /// How often a certificate or approval lookup that is still being fetched is retried.
 const CERT_TRIES: u32 = 25;
+
+/// How long a device that lacks the private half of the published DM request key waits for
+/// another one to send it.
+static KEY_WAIT_MS: AtomicU64 = AtomicU64::new(600_000);
+/// How often a device replaces a published key for the same reason at most.
+const REPLACE_EVERY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// When this device replaced a published key, by reason.
+const REPLACED: &str = "request-key-replaced/";
+
+/// Changes how long a device waits for the private half of the DM request key; for tests only.
+#[doc(hidden)]
+pub fn set_request_key_wait(wait: Duration) {
+    let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    KEY_WAIT_MS.store(ms, Ordering::Relaxed);
+}
 
 /// The first message of a request, as read from its sealed copy (spec §4.3.8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -103,13 +119,16 @@ impl<S: ClientStorage> Inner<S> {
     /// was removed (the provider then unpublishes the key). With a key published, this device
     /// drops keys of its own that lost to it; the device that made it shares it here. With none,
     /// this device makes one: the first device to publish wins, and only the winner shares its
-    /// key. Devices still waiting for approval publish nothing.
+    /// key. Devices still waiting for approval publish nothing. A published key that is of no use
+    /// is replaced ([`Self::mend_request_key`]).
     pub(crate) async fn ensure_request_key(self: &Arc<Self>) -> ChatResult<()> {
         if !self.home || self.is_waiting() {
             return Ok(());
         }
         if let Some(published) = self.published_request_key().await? {
-            return self.keep_request_key(&published).await;
+            self.keep_request_key(&published).await?;
+            self.mend_request_key_soon();
+            return Ok(());
         }
         let (statement, saved) = {
             let mut engine = self.engine.lock().await;
@@ -119,7 +138,7 @@ impl<S: ClientStorage> Inner<S> {
             (update.statement, Self::save_for_good(&engine))
         };
         saved.await?;
-        match self.publish_request_key(&statement).await {
+        match self.publish_request_key(&statement, None).await {
             Ok(()) => self.share_request_key().await,
             // Another device published first: its key is the actor's.
             Err(e) if e.code() == Some(&ChatErrorCode::AlreadyExists) => {
@@ -130,6 +149,140 @@ impl<S: ClientStorage> Inner<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Looks after the published key in the background. A later call starts the wait anew: after a
+    /// time without a connection the key may be among what is delivered now.
+    fn mend_request_key_soon(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let turn = this.mended.fetch_add(1, Ordering::SeqCst) + 1;
+        super::life::spawn(&self.life, async move {
+            if let Err(err) = this.mend_request_key(turn).await {
+                tracing::warn!(%err, "replacing the DM request key failed");
+            }
+        });
+    }
+
+    /// Replaces the published key (spec §4.3.8) at once if its statement does not verify, since
+    /// nobody can seal a request to it then, and after a while if this device still lacks the
+    /// private half. Each at most once a week, the first per signing session: two devices that
+    /// each take the other for revoked would go on forever.
+    async fn mend_request_key(self: &Arc<Self>, turn: u64) -> ChatResult<()> {
+        let lacking = {
+            let _one = self.mending.lock().await;
+            let Some(published) = self.published_request_key().await? else {
+                return Ok(());
+            };
+            let held = (self.engine.lock().await).holds_request_key(&published.key_id)?;
+            if self.request_key_is_broken(&published).await {
+                if held && published.session_id == self.me.session_id {
+                    // Its certificate is a newer one by now: the key is as good as before.
+                    let statement = self.engine.lock().await.request_key_statement()?;
+                    if let Some(st) = statement.filter(|st| st.key_id == published.key_id) {
+                        return self.publish_request_key(&st, None).await;
+                    }
+                }
+                return (self.replace_request_key(&published, &published.session_id)).await;
+            }
+            if held {
+                return Ok(());
+            }
+            published.key_id
+        };
+        crate::rt::sleep(Duration::from_millis(KEY_WAIT_MS.load(Ordering::Relaxed))).await;
+        let _one = self.mending.lock().await;
+        if self.mended.load(Ordering::SeqCst) != turn || self.is_waiting() {
+            return Ok(());
+        }
+        let Some(published) = self.published_request_key().await? else {
+            return Ok(());
+        };
+        let could_have_it = {
+            let engine = self.engine.lock().await;
+            engine.in_personal_group() && !engine.holds_request_key(&published.key_id)?
+        };
+        // Another key than before has its own time to arrive, from the next connection on.
+        if could_have_it && published.key_id == lacking {
+            self.replace_request_key(&published, "").await?;
+        }
+        Ok(())
+    }
+
+    /// Whether others cannot verify the published key either. Not if that cannot be told.
+    async fn request_key_is_broken(&self, published: &RequestKeyStatement) -> bool {
+        let mut failed = false;
+        for _ in 0..CERT_TRIES {
+            let checked = (self.engine.lock().await).verify_request_key(
+                published,
+                &self.me.fid,
+                &*self.resolver,
+            );
+            match checked {
+                Ok(()) => return false,
+                Err(E2eeError::CertPending) => {}
+                Err(err) if failed => {
+                    tracing::warn!(%err, "the published DM request key does not verify");
+                    return true;
+                }
+                // What is remembered may be from before its device was approved.
+                Err(_) => {
+                    failed = true;
+                    if let Ok(fid) = self.me.fid.parse() {
+                        self.resolver.forget_approvals(&fid);
+                    }
+                }
+            }
+            crate::rt::sleep(Duration::from_millis(200)).await;
+        }
+        false
+    }
+
+    /// Puts a new key in place of `published`, if it is still the published one and this device
+    /// did not do so for the same `reason` within a week.
+    async fn replace_request_key(
+        self: &Arc<Self>,
+        published: &RequestKeyStatement,
+        reason: &str,
+    ) -> ChatResult<()> {
+        let note = format!("{REPLACED}{reason}");
+        let (statement, saved) = {
+            let mut engine = self.engine.lock().await;
+            let now = super::now_ms();
+            for (key, raw) in engine.storage().scan(REPLACED)? {
+                let at = std::str::from_utf8(&raw).ok().and_then(|t| t.parse().ok());
+                if at.is_none_or(|at: u64| at > now || now - at >= REPLACE_EVERY_MS) {
+                    engine.storage().delete(&key)?;
+                }
+            }
+            if engine.storage().get(&note)?.is_some() {
+                return Ok(());
+            }
+            engine.storage().put(&note, now.to_string().as_bytes())?;
+            let update = engine.rotate_request_key(&*self.resolver)?;
+            (update.statement, Self::save_for_good(&engine))
+        };
+        saved.await?;
+        let done = self
+            .publish_request_key(&statement, Some(&published.key_id))
+            .await;
+        if let Err(err) = done {
+            {
+                let engine = self.engine.lock().await;
+                engine.storage().delete(&note)?;
+                Self::save(&engine);
+            }
+            // Another device was quicker, or the server does not know `replaces`.
+            if err.code() == Some(&ChatErrorCode::AlreadyExists) {
+                if let Some(now) = self.published_request_key().await? {
+                    self.keep_request_key(&now).await?;
+                }
+                return Ok(());
+            }
+            return Err(err);
+        }
+        // This clock may be behind that of the device that made the old key.
+        self.keep_request_key(&statement).await?;
+        self.share_request_key().await
     }
 
     async fn published_request_key(&self) -> ChatResult<Option<RequestKeyStatement>> {
@@ -198,8 +351,16 @@ impl<S: ClientStorage> Inner<S> {
         ))
     }
 
-    async fn publish_request_key(&self, statement: &RequestKeyStatement) -> ChatResult<()> {
-        let body = json!({ "statement": statement });
+    /// Publishes a key; `replaces` names the published one whose place it takes.
+    async fn publish_request_key(
+        &self,
+        statement: &RequestKeyStatement,
+        replaces: Option<&str>,
+    ) -> ChatResult<()> {
+        let mut body = json!({ "statement": statement });
+        if let Some(id) = replaces {
+            body["replaces"] = json!(id);
+        }
         self.api
             .call(Method::PUT, "/me/request-key", &[], Some(&body))
             .await

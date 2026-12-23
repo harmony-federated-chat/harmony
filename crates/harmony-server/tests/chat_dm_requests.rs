@@ -742,6 +742,46 @@ async fn removing_a_device_unpublishes_the_request_key_and_the_first_new_one_win
     assert_eq!(got["statement"]["key_id"], b.key_id);
 }
 
+/// A device that lacks the private half, or finds a statement that does not verify, puts a new
+/// key in place of the one it saw, and of no other.
+#[tokio::test]
+async fn a_request_key_takes_the_place_of_the_one_it_names() {
+    let w = world!();
+    let bob = w.user();
+    w.get(&bob, "/mls/key-packages/count").await;
+    let path = format!("/actors/{}/request-key", bob.fid);
+    let put = async |pair: &RequestKeyPair, replaces: Option<&str>| {
+        let st =
+            RequestKeyStatement::sign(&bob.key, &bob.fid, &bob.session, &bob.serial, pair, now())
+                .unwrap();
+        let mut body = json!({ "statement": st });
+        if let Some(id) = replaces {
+            body["replaces"] = json!(id);
+        }
+        let (status, body) = w.put(&bob, "/me/request-key", body).await;
+        (status, body["code"].as_str().unwrap_or_default().to_owned())
+    };
+    let published = async || {
+        let (_, got) = w.call(None, "GET", &path, None).await;
+        got["statement"]["key_id"].as_str().unwrap().to_owned()
+    };
+    let keys: Vec<_> = (0..3)
+        .map(|_| RequestKeyPair::generate(&ulid()).unwrap())
+        .collect();
+    let refused = (StatusCode::CONFLICT, "ALREADY_EXISTS".to_owned());
+    assert_eq!(put(&keys[0], None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(put(&keys[1], Some(&keys[2].key_id)).await, refused);
+    assert_eq!(
+        put(&keys[1], Some(&keys[0].key_id)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(published().await, keys[1].key_id);
+    // Another device saw the first one too: it is too late.
+    assert_eq!(put(&keys[2], Some(&keys[0].key_id)).await, refused);
+    assert_eq!(put(&keys[2], None).await, refused);
+    assert_eq!(published().await, keys[1].key_id);
+}
+
 #[tokio::test]
 async fn existing_dms_count_as_accepted() {
     let w = world!();

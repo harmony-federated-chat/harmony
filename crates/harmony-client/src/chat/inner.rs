@@ -166,6 +166,9 @@ pub(crate) struct Inner<S: ClientStorage> {
     pending_retry: std::sync::atomic::AtomicBool,
     /// One task at a time tells the groups of revocations.
     pub(super) telling: Mutex<()>,
+    /// Looking after the published DM request key: one at a time, and how often it was begun.
+    pub(super) mending: Mutex<()>,
+    pub(super) mended: std::sync::atomic::AtomicU64,
 }
 
 /// The pauses before a commit that got no answer is posted again.
@@ -312,6 +315,8 @@ impl<S: ClientStorage> Inner<S> {
             lists: super::members::Lists::default(),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
             telling: Mutex::new(()),
+            mending: Mutex::new(()),
+            mended: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

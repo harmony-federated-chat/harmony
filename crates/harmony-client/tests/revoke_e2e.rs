@@ -19,13 +19,13 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatEvents, Event, KeyRemoval, LostBackup, NewInvite,
-    StaticTokenSource, signed_out_by,
+    StaticTokenSource, set_request_key_wait, signed_out_by,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::IdCsr;
 use harmony_core::keys::SigningKey;
-use harmony_e2ee::MemoryStore;
 use harmony_e2ee::approval::{ApprovalSet, Statements, View};
+use harmony_e2ee::{MemoryStore, Storage as _};
 use harmony_server::chat::{ChatServices, HeaderSensitive, extension_with_handle};
 use harmony_server::federation::FederatedCerts;
 use harmony_server::repo::ServiceRepo;
@@ -726,7 +726,9 @@ async fn every_group_is_told_once_though_the_list_cannot_be_read() {
             .collect::<Vec<_>>()
     };
     until("the group is told", async || !told().is_empty()).await;
-    // Another start has nothing left to say.
+    // Another start has nothing left to say, once the answer is noted: a crash before that would
+    // tell the group again, which does no harm.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let store = (again.client)
         .storage_for_tests(|s| s.export().unwrap())
         .await;
@@ -737,6 +739,132 @@ async fn every_group_is_told_once_though_the_list_cannot_be_read() {
     last.client.connect_host("b.test").await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(told(), [1], "each group once");
+}
+
+const REQUEST_KEYS: &str = "reqkey/";
+
+impl World {
+    /// The published DM request key of Alice and the session that signed it.
+    async fn request_key(&self) -> (String, String) {
+        let st: Value = sqlx::query_scalar(
+            "SELECT statement FROM chat_request_keys WHERE fid = 'alice@a.test'",
+        )
+        .fetch_one(&self.a.pool)
+        .await
+        .unwrap();
+        let text = |name: &str| st[name].as_str().unwrap().to_owned();
+        (text("key_id"), text("session_id"))
+    }
+
+    /// Says that the published key was signed by a session nobody has.
+    async fn spoil_request_key(&self) {
+        sqlx::query(
+            "UPDATE chat_request_keys \
+             SET statement = jsonb_set(statement, '{session_id}', '\"sghost\"')",
+        )
+        .execute(&self.a.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Starts `device` again, without its DM request keys if `without`.
+    async fn again(&self, device: Device, without: bool) -> Device {
+        let raw = (device.client)
+            .storage_for_tests(|s| s.export().unwrap())
+            .await;
+        device.client.close();
+        let store = MemoryStore::import(&raw).unwrap();
+        if without {
+            for (key, _) in store.scan(REQUEST_KEYS).unwrap() {
+                store.delete(&key).unwrap();
+            }
+        }
+        self.start(device.actor, store).await
+    }
+}
+
+impl Device {
+    async fn has_request_key(&self, id: &str) -> bool {
+        let key = format!("{REQUEST_KEYS}{id}");
+        (self.client)
+            .storage_for_tests(move |s| s.get(&key).unwrap().is_some())
+            .await
+    }
+}
+
+/// Two devices lack the private half of the published DM request key: after a while one key takes
+/// its place, both have it, and it stays. Within a week no device does it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_key_nobody_holds_is_replaced_once() {
+    set_request_key_wait(Duration::from_secs(4));
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let (first, _) = w.request_key().await;
+    until("both have the key", async || {
+        desktop.has_request_key(&first).await && laptop.has_request_key(&first).await
+    })
+    .await;
+    let (desktop, laptop) = tokio::join!(w.again(desktop, true), w.again(laptop, true));
+    assert_eq!(w.request_key().await.0, first, "it waits first");
+    until("the key is replaced", async || {
+        w.request_key().await.0 != first
+    })
+    .await;
+    // Both have looked by then.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (second, signer) = w.request_key().await;
+    until("both have the new key", async || {
+        desktop.has_request_key(&second).await && laptop.has_request_key(&second).await
+    })
+    .await;
+    assert_eq!(w.request_key().await.0, second);
+
+    // The device that made it loses it, and the other one is away.
+    let (maker, other) = if signer == desktop.id() {
+        (desktop, laptop)
+    } else {
+        (laptop, desktop)
+    };
+    other.client.close();
+    let _maker = w.again(maker, true).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(w.request_key().await.0, second, "not twice in a week");
+}
+
+/// The published statement does not verify, so nobody can seal a request to it: it is replaced at
+/// once, but not again and again if this happens with the same signer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_key_that_does_not_verify_is_replaced_at_once() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let (first, _) = w.request_key().await;
+    laptop.client.close();
+    w.spoil_request_key().await;
+    let desktop = w.again(desktop, false).await;
+    until("the key is replaced", async || {
+        w.request_key().await.0 != first
+    })
+    .await;
+    let (second, signer) = w.request_key().await;
+    assert_eq!(signer, desktop.id());
+    let desktop = w.again(desktop, false).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        w.request_key().await,
+        (second.clone(), signer),
+        "it is fine"
+    );
+
+    w.spoil_request_key().await;
+    let _desktop = w.again(desktop, false).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(w.request_key().await.0, second);
 }
 
 /// A session got a certificate for a new key, by a server whose clock is a little ahead, and is

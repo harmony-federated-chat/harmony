@@ -2178,6 +2178,21 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(self.stored_request_keys()?.pop().map(Self::pair_of))
     }
 
+    /// Whether this device has the private half of the DM request key `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn holds_request_key(&self, key_id: &str) -> Result<bool, E2eeError> {
+        Ok((self.stored_request_keys()?.iter()).any(|k| k.key_id == key_id))
+    }
+
+    /// Whether this device is in the actor's personal group, where it is sent their keys.
+    #[must_use]
+    pub fn in_personal_group(&self) -> bool {
+        (self.device.personal_group.as_ref()).is_some_and(|gid| self.active_group(gid).is_ok())
+    }
+
     fn save_request_key(&self, k: &StoredRequestKey) -> Result<(), E2eeError> {
         self.storage.put(
             &format!("{REQUEST_KEY_PREFIX}{}", k.key_id),

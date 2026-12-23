@@ -531,6 +531,9 @@ async fn put_community(
 #[derive(Deserialize)]
 struct KeyBody {
     statement: Value,
+    /// The published key this one is to take the place of.
+    #[serde(default)]
+    replaces: Option<String>,
 }
 
 /// `PUT /me/request-key` (spec §4.3.8).
@@ -593,19 +596,22 @@ async fn put_request_key(
     let issued = i64::try_from(st.issued_at).unwrap_or(i64::MAX);
     let stored = sqlx::query(
         "INSERT INTO chat_request_keys (fid, key_id, issued_at, statement) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (fid) DO UPDATE SET issued_at = $3, statement = $4 \
-         WHERE chat_request_keys.key_id = $2 AND chat_request_keys.issued_at < $3",
+         ON CONFLICT (fid) DO UPDATE SET key_id = $2, issued_at = $3, statement = $4 \
+         WHERE (chat_request_keys.key_id = $2 AND chat_request_keys.issued_at < $3) \
+         OR (chat_request_keys.key_id = $5 AND $5 <> $2)",
     )
     .bind(&caller.fid)
     .bind(&st.key_id)
     .bind(issued)
     .bind(&body.statement)
+    .bind(&body.replaces)
     .execute(state.pool())
     .await?
     .rows_affected();
     if stored == 0 {
         // Another key, or a newer statement of this one, is published: the first device to
-        // publish after a removal makes the actor's key (§4.3.8).
+        // publish after a removal makes the actor's key (§4.3.8), and one that replaces a key
+        // names the one it saw.
         return Err(ChatError::new(
             ChatCode::AlreadyExists,
             "another request key, or a newer statement of it, is published",
