@@ -728,7 +728,7 @@ async fn seed(w: &World, fid: &str, kind: &str, statement: &Value, n: i32) {
     sqlx::query(
         "INSERT INTO chat_device_approvals \
          (fid, kind, statement, signature_hash, issued_at, created_at) \
-         SELECT $1, $2, $3, sha256(('seed' || $2 || i)::bytea), 0, 0 FROM generate_series(1, $4) i",
+         SELECT $1, $2, $3, sha256(('seed' || md5($3) || i)::bytea), 0, 0 FROM generate_series(1, $4) i",
     )
     .bind(fid)
     .bind(kind)
@@ -763,16 +763,99 @@ async fn neither_approvals_nor_revocations_can_push_the_others_out() {
     // The statements under the old root mean nothing any more and take up no place.
     assert_eq!(served(&w, &alice.fid).await.len(), 1);
 
-    // 50 revocations: another one is refused, an approval is not.
-    let (bob, others) = devices(&w, 2).await;
-    let old = revocation(&bob, &bob, &[print(&others[0].0.key)], &[]);
-    seed(&w, &bob.fid, "revoke", &old, 50).await;
+    // One device may revoke 25 times: another one is refused, an approval is not, and neither is
+    // the first one of another device.
+    let (bob, others) = devices(&w, 3).await;
+    let old: Vec<Value> = (0..25)
+        .map(|n| revocation(&bob, &bob, &[print(&others[0].0.key), [n; 32]], &[]))
+        .collect();
+    for st in &old {
+        seed(&w, &bob.fid, "revoke", st, 1).await;
+    }
     let revoke = revocation(&bob, &bob, &[print(&others[1].0.key)], &[]);
     let answer = publish_stepped(&w, &bob, json!([revoke])).await;
     is(&answer, BAD, "LIMIT_REACHED");
     let new = w.device_of(&bob);
     let st = approval(&bob, &new, "prompt");
     let (status, body) = publish_stepped(&w, &bob, json!([st])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (phone, _) = &others[2];
+    let mut keep: Vec<&Value> = others.iter().map(|(_, st)| st).collect();
+    keep.push(&st);
+    keep.extend(&old);
+    let real = revocation(phone, &bob, &[print(&bob.key)], &keep);
+    let (status, body) = publish_stepped(&w, phone, json!([real])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!alive(&w, &bob).await);
+}
+
+/// What needs no step-up names the key of the session's certificate: a script in the client could
+/// otherwise make a key of its own an approver.
+#[tokio::test]
+async fn without_the_step_up_the_key_is_that_of_the_certificate() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let foreign = SigningKey::from_test_seed([77; 32]);
+    let alice = w.user();
+    signed_in(&w, &alice, "browser", None).await;
+    let phone = w.device_of(&alice);
+    let with_root = |key: &SigningKey| {
+        json!([
+            root(&alice),
+            signed(
+                &alice.key,
+                &alice.fid,
+                Some(&phone.session),
+                key,
+                "migration"
+            )
+        ])
+    };
+    assert_eq!(
+        publish(&w, &alice, with_root(&foreign)).await.0,
+        NO,
+        "migration"
+    );
+    let mut false_root = alice.clone();
+    false_root.key = std::sync::Arc::new(foreign.clone());
+    assert_eq!(
+        publish(&w, &alice, json!([root(&false_root)])).await.0,
+        NO,
+        "root"
+    );
+    let (status, body) = publish(&w, &alice, with_root(&phone.key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let vault = vault_approver_key(&[1; 32]);
+    let st = signed(&alice.key, &alice.fid, None, &vault, "vault");
+    assert_eq!(publish(&w, &alice, json!([st])).await.0, StatusCode::OK);
+    let own = signed(
+        &vault,
+        &alice.fid,
+        Some(&alice.session),
+        &foreign,
+        "recovery",
+    );
+    assert_eq!(
+        publish(&w, &alice, json!([own])).await.0,
+        NO,
+        "the own session"
+    );
+
+    let let_in = w.device_of(&alice);
+    signed_in(&w, &let_in, "new_device_link", Some(&alice)).await;
+    let by_link = |key| {
+        json!([signed(
+            &alice.key,
+            &alice.fid,
+            Some(&let_in.session),
+            key,
+            "new_device_link"
+        )])
+    };
+    assert_eq!(publish(&w, &alice, by_link(&foreign)).await.0, NO, "let in");
+    let (status, body) = publish(&w, &alice, by_link(&let_in.key)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -904,11 +987,11 @@ async fn revoking_needs_the_step_up_unless_the_session_has_ended() {
     let (status, body) = publish(&w, &alice, revoke(&[key(0)])).await;
     assert_eq!(status, StatusCode::OK, "ended: {body}");
 
-    // A statement that names another device's key for the caller's session (the vault key signs
-    // it, so it needs none) does not make that key the caller's own.
+    // A statement that names another device's key for the caller's session (it needs the
+    // step-up) does not make that key the caller's own.
     let victim = &others[3].0;
     let false_own = signed(&vault, &alice.fid, Some(&alice.session), &victim.key, "x");
-    let (status, body) = publish(&w, &alice, json!([false_own])).await;
+    let (status, body) = publish_stepped(&w, &alice, json!([false_own])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(publish(&w, &alice, revoke(&[key(3)])).await.0, NO);
 

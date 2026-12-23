@@ -25,9 +25,10 @@ use axum::{
     routing::{get, post},
 };
 use harmony_core::fid::Fid;
+use harmony_e2ee::B64;
 use harmony_e2ee::approval::{
-    self, ApprovalKind, ApprovalSet, ApprovalStatement, MAX_REVOCATIONS, MAX_STATEMENTS,
-    Revocation, Statements, View,
+    self, ApprovalKind, ApprovalSet, ApprovalStatement, MAX_STATEMENTS, Revocation, Statements,
+    View,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -139,8 +140,12 @@ async fn publish(
             Duration::from_secs(60),
         )
         .map_err(IntoResponse::into_response)?;
+    // Asked before the lock is taken: it needs a connection of its own.
+    let certified: Certified = (state.certs().session_keys(&caller.fid).await.into_iter())
+        .map(|(session, key)| (session, key.fingerprint()))
+        .collect();
     let run = async |confirmed| {
-        store(&state, &caller, &new, body.reset, confirmed)
+        store(&state, &caller, &new, &certified, body.reset, confirmed)
             .await
             .map_err(IntoResponse::into_response)
     };
@@ -273,6 +278,9 @@ fn parse(caller: &Caller, body: &PublishBody) -> ChatResult<Statements> {
     Ok(out)
 }
 
+/// The sessions of the caller's actor with the keys of their certificates.
+type Certified = BTreeSet<(String, [u8; 32])>;
+
 fn no_chain() -> ChatError {
     ChatError::new(ChatCode::SignatureInvalid, "no approval chain")
 }
@@ -334,6 +342,9 @@ impl<'a> Change<'a> {
                 return Err(no_chain());
             }
         }
+        if !after.overfull().is_empty() {
+            return Err(ChatError::limit("device revocations"));
+        }
         if new
             .revocations
             .iter()
@@ -366,24 +377,16 @@ impl<'a> Change<'a> {
         if !has_root && change.old.approvals.len() + change.new.approvals.len() > MAX_STATEMENTS {
             return Err(ChatError::limit("device approvals"));
         }
-        change.check_revocations(&all, has_root)?;
+        change.check_revocations(&all)?;
         Ok(change)
     }
 
-    fn check_revocations(&self, all: &Statements, new_root: bool) -> ChatResult<()> {
+    fn check_revocations(&self, all: &Statements) -> ChatResult<()> {
         let new = &self.new.revocations;
         if new.is_empty() {
             return Ok(());
         }
         let fid = &self.caller.fid;
-        let stored = if new_root {
-            0
-        } else {
-            self.old.revocations.len()
-        };
-        if stored + new.len() > MAX_REVOCATIONS {
-            return Err(ChatError::limit("device revocations"));
-        }
         // What there is to take away: the keys approved before, or by this request.
         let without = Statements {
             approvals: all.approvals.clone(),
@@ -457,7 +460,24 @@ impl<'a> Change<'a> {
 
     /// Whether the person must confirm this at the identity provider (spec §5.10.7). `via` has
     /// no say in it: the caller writes it.
-    async fn needs_step_up(&self, db: &mut PgConnection) -> ChatResult<bool> {
+    ///
+    /// Without that a device's key must be the one in its session's certificate. The statement
+    /// makes the key an approver, and a script in the client could name one of its own. A session
+    /// gets its certificate when it starts, before it can use any chat route, so no client has to
+    /// register a key earlier.
+    async fn needs_step_up(
+        &self,
+        db: &mut PgConnection,
+        certified: &Certified,
+    ) -> ChatResult<bool> {
+        let foreign = |st: &ApprovalStatement| {
+            st.kind != ApprovalKind::Vault
+                && !(st.session_id.clone().zip(fingerprint(st)))
+                    .is_some_and(|device| certified.contains(&device))
+        };
+        if self.new.approvals.iter().any(foreign) {
+            return Ok(true);
+        }
         let Some(before) = &self.before else {
             // The first root, and what comes with it.
             return Ok(false);
@@ -563,6 +583,7 @@ async fn store(
     state: &ChatState,
     caller: &Caller,
     new: &Statements,
+    certified: &Certified,
     reset: bool,
     confirmed: bool,
 ) -> ChatResult<Option<Value>> {
@@ -571,7 +592,7 @@ async fn store(
     lock(&mut tx, fid).await?;
     let old = Statements::from_items(&load(&mut *tx, fid).await?);
     let change = Change::weigh(caller, old, new.clone(), reset)?;
-    if !confirmed && change.needs_step_up(&mut tx).await? {
+    if !confirmed && change.needs_step_up(&mut tx, certified).await? {
         return Ok(None);
     }
     let Change {
@@ -808,38 +829,54 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
         return Ok(());
     };
     let mut statements = Statements::from_items(items);
-    statements.approvals.retain(|s| !too_far_ahead(s.issued_at));
 
     let mut tx = state.pool().begin().await?;
     lock(&mut tx, fid).await?;
-    let known: Option<(i64, Value)> = sqlx::query_as(
-        "SELECT root_issued_at, revocations FROM chat_foreign_revocations WHERE fid = $1",
+    let known: Option<(i64, Value, Value)> = sqlx::query_as(
+        "SELECT root_issued_at, revocations, overfull FROM chat_foreign_revocations WHERE fid = $1",
     )
     .bind(fid)
     .fetch_optional(&mut *tx)
     .await?;
-    let pinned = known.as_ref().and_then(|(_, r)| r.as_array());
+    let pinned = known.as_ref().and_then(|(_, r, _)| r.as_array());
     let pinned = pinned.map_or_else(Vec::new, |r| Statements::from_items(r).revocations);
-    let mut set = ApprovalSet::evaluate(fid, &statements, &View::at(clock()).pinning(&pinned));
+    let overfull: Vec<B64> = (known.as_ref())
+        .and_then(|(.., k)| serde_json::from_value(k.clone()).ok())
+        .unwrap_or_default();
+    let mut view = View::at(clock()).pinning(&pinned);
+    if !overfull.is_empty() {
+        // They are about the root they were stored with.
+        view.root = ApprovalSet::evaluate(fid, &statements, &view)
+            .filter(|s| {
+                let date = i64::try_from(s.root_issued_at).unwrap_or(i64::MAX);
+                known.as_ref().is_some_and(|(at, ..)| date == *at)
+            })
+            .map(|s| (s.root, s.root_issued_at));
+        view.overfull = &overfull;
+    }
+    let set = ApprovalSet::evaluate(fid, &statements, &view);
     if let Some(s) = &set {
         let date = i64::try_from(s.root_issued_at).unwrap_or(i64::MAX);
-        if known.as_ref().is_some_and(|(at, _)| date < *at) {
+        if known.as_ref().is_some_and(|(at, ..)| date < *at) {
             tracing::warn!(%fid, "device approvals from before a newer root");
             return Ok(());
         }
-        if s.in_force().len() > MAX_REVOCATIONS {
+        if !s.overfull().is_empty() {
             // No honest provider has so many. Which one is not kept must not be up to it.
             tracing::warn!(%fid, "too many device revocations: no device is approved");
-            set = None;
-        } else if known.is_some() || !s.in_force().is_empty() {
+        }
+        if known.is_some() || !s.in_force().is_empty() {
+            let overfull: Vec<B64> = s.overfull().iter().map(|k| B64(k.to_vec())).collect();
             sqlx::query(
-                "INSERT INTO chat_foreign_revocations (fid, root_issued_at, revocations) \
-                 VALUES ($1, $2, $3) ON CONFLICT (fid) DO UPDATE \
-                 SET root_issued_at = EXCLUDED.root_issued_at, revocations = EXCLUDED.revocations",
+                "INSERT INTO chat_foreign_revocations (fid, root_issued_at, revocations, overfull) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (fid) DO UPDATE \
+                 SET root_issued_at = EXCLUDED.root_issued_at, revocations = EXCLUDED.revocations, \
+                 overfull = EXCLUDED.overfull",
             )
             .bind(fid)
             .bind(date)
             .bind(json!(s.in_force()))
+            .bind(json!(overfull))
             .execute(&mut *tx)
             .await?;
         }

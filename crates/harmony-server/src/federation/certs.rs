@@ -75,6 +75,32 @@ impl FederatedCerts {
         }
     }
 
+    /// The sessions of a local actor with the keys of their valid certificates. A session has more
+    /// than one after a renewal.
+    async fn keys_of(&self, fid: &str) -> Vec<(String, harmony_core::keys::VerifyingKey)> {
+        let (Some(identity), Ok(fid)) = (&self.identity, fid.parse::<Fid>()) else {
+            return Vec::new();
+        };
+        let all = match ActorCertRepo::new(self.pool.clone()).all_of(&fid).await {
+            Ok(all) => all,
+            Err(err) => {
+                tracing::warn!(error = %err, "certificate lookup failed");
+                return Vec::new();
+            }
+        };
+        let (now, server) = (now_secs(), identity.cert());
+        all.into_iter()
+            .filter(|c| c.invalidated_at.is_none_or(|t| t > now))
+            .filter(|c| c.cert.verify(&server, now).is_ok())
+            .filter_map(|c| {
+                Some((
+                    c.cert.session_id()?.to_string(),
+                    c.cert.public_key().clone(),
+                ))
+            })
+            .collect()
+    }
+
     async fn foreign(&self, fid: &Fid, session: &SessionId, serial: &Serial) -> CertLookup {
         match self.resolver.actor_status(fid, serial, false).await {
             CertStatus::Current(resolved) if resolved.cert.session_id() == Some(session) => {
@@ -119,6 +145,13 @@ impl FederatedCerts {
 }
 
 impl ChatCerts for FederatedCerts {
+    fn session_keys<'a>(
+        &'a self,
+        fid: &'a str,
+    ) -> BoxFuture<'a, Vec<(String, harmony_core::keys::VerifyingKey)>> {
+        Box::pin(self.keys_of(fid))
+    }
+
     fn lookup_degraded<'a>(
         &'a self,
         fid: &'a str,

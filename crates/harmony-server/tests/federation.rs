@@ -855,6 +855,46 @@ async fn a_host_asks_again_about_approved_devices_of_other_servers() {
     assert!(!device_at(&b, &phone).await.0 && device_at(&b, &tablet).await.0);
 }
 
+/// A provider and a stolen key can make as many revocations as they like. What a host does not
+/// keep is not forgotten.
+#[tokio::test]
+async fn too_many_revocations_leave_no_device_approved_at_a_host() {
+    let Some((a, b, mesh, [phone, tablet], tokens)) = known_abroad().await else {
+        return;
+    };
+    let path = format!("{CHAT}/approvals/{}", phone.fid);
+    let (_, honest) = a.call("GET", &path, None, None).await;
+    let fid = phone.fid.to_string();
+    let root = phone.key.verifying_key().fingerprint();
+    let ask = async |list: &Value| {
+        mesh.answer_approvals(Some(list.clone()));
+        later(&b, 11).await;
+        for token in &tokens {
+            assert_eq!(chat_ok(&b, token).await, StatusCode::OK);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (
+            device_at(&b, &phone).await.0,
+            device_at(&b, &tablet).await.0,
+        )
+    };
+    let mut many = honest.clone();
+    for n in 0..60 {
+        let st = Revocation::sign(&phone.key, &fid, &root, &[[n; 32]], &[], "lost", now_ms());
+        let items = many["items"].as_array_mut().unwrap();
+        items.push(serde_json::to_value(st.unwrap()).unwrap());
+    }
+    assert_eq!(ask(&many).await, (false, false));
+    assert_eq!(ask(&honest).await, (false, false), "not served any more");
+    // The user's own revocation settles it.
+    let kept = &honest["items"][1];
+    let mut real = honest.clone();
+    let st = revocation(&tablet, &phone, &phone, &[kept]);
+    real["items"].as_array_mut().unwrap().push(st);
+    assert_eq!(ask(&real).await, (false, true));
+    assert_eq!(ask(&honest).await, (false, true));
+}
+
 #[tokio::test]
 async fn approved_devices_keep_their_place_when_their_server_does_not_answer() {
     let Some((_a, b, mesh, [phone, tablet], tokens)) = known_abroad().await else {

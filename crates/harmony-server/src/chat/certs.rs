@@ -34,6 +34,11 @@ pub trait ChatCerts: Send + Sync + 'static {
         serial: &'a str,
     ) -> BoxFuture<'a, CertLookup>;
 
+    /// The sessions of a local actor with the keys of their certificates that are valid now.
+    fn session_keys<'a>(&'a self, _fid: &'a str) -> BoxFuture<'a, Vec<(String, VerifyingKey)>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// The key of a certificate this server knows and that was valid when it was last seen,
     /// whose status cannot be checked with the home server now (core §11.2.3, availability
     /// profile). `None` if the certificate is not known, expired or marked invalid.
@@ -91,6 +96,21 @@ impl ChatCerts for StaticCerts {
             .get(&(fid.to_owned(), session_id.to_owned(), serial.to_owned()))
             .cloned()
             .unwrap_or(CertLookup::Rejected);
+        Box::pin(async move { found })
+    }
+
+    fn session_keys<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, Vec<(String, VerifyingKey)>> {
+        let found = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((owner, ..), _)| owner == fid)
+            .filter_map(|((_, session, _), result)| match result {
+                CertLookup::Verified(key) => Some((session.clone(), key.clone())),
+                CertLookup::Unverifiable | CertLookup::Rejected => None,
+            })
+            .collect();
         Box::pin(async move { found })
     }
 }
