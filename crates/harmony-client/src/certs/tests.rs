@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Which sessions count as ended, against a stub that keeps certificates as a server does.
+
+use std::sync::atomic::AtomicUsize;
+
+use axum::extract::{Query, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use harmony_core::certs::{Serial, ValidityPeriod};
+use serde_json::json;
+
+use super::*;
+
+const DAY: u64 = 86400;
+const FID: &str = "ada@example.org";
+
+struct Stub {
+    home: IdCert,
+    key: SigningKey,
+    /// The certificates of the session, and when each was given up.
+    certs: Vec<(IdCert, Option<u64>)>,
+    asked: AtomicUsize,
+}
+
+impl Stub {
+    fn bundle(&self, cert: &IdCert, at: u64, given_up: Option<u64>) -> Value {
+        // The window of the information is short, however long the certificate is valid.
+        let cache = CacheValidity::sign(cert.serial(), at, at + 600, given_up, &self.key);
+        let mut v = serde_json::to_value(cache).unwrap();
+        v["idCert"] = json!(cert.to_pem());
+        v
+    }
+
+    fn actor(&self, at: Option<u64>) -> Value {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let when = at.unwrap_or_else(now_secs);
+        let certs: Vec<Value> = (self.certs.iter())
+            .filter(|(cert, given_up)| {
+                let valid = cert.validity();
+                (valid.not_before..=valid.not_after).contains(&when)
+                    && (at.is_some() || given_up.is_none())
+            })
+            .map(|(cert, given_up)| self.bundle(cert, when, *given_up))
+            .collect();
+        json!({ "certs": certs })
+    }
+}
+
+/// Whether a session that was approved `since` seconds ago has ended, and how often the server
+/// was asked. Each of `certs`: from, until and given up, in seconds before now.
+async fn ended(since: u64, certs: &[(u64, i64, Option<u64>)]) -> (bool, usize) {
+    let now = now_secs();
+    let key = SigningKey::from_test_seed([1; 32]);
+    let validity = ValidityPeriod {
+        not_before: now - 1000 * DAY,
+        not_after: now + 1000 * DAY,
+    };
+    let csr = IdCsr::home_server("example.org", &key).unwrap();
+    let home = IdCert::self_sign(&csr, &key, Serial::try_from(1).unwrap(), validity).unwrap();
+    let (fid, session): (Fid, SessionId) = (FID.parse().unwrap(), "s1".parse().unwrap());
+    let certs = (certs.iter().zip(2u8..))
+        .map(|((from, until, given_up), n)| {
+            let csr = IdCsr::actor(
+                &fid,
+                session.clone(),
+                &SigningKey::from_test_seed([n; 32]),
+            )
+            .unwrap();
+            let validity = ValidityPeriod {
+                not_before: now - from,
+                not_after: now.checked_add_signed(-until).unwrap(),
+            };
+            let serial = Serial::try_from(u64::from(n)).unwrap();
+            let cert =
+                IdCert::issue(&csr, &home, &key, serial, validity, validity.not_before).unwrap();
+            (cert, given_up.map(|t| now - t))
+        })
+        .collect();
+    let stub = Arc::new(Stub {
+        home,
+        key,
+        certs,
+        asked: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .route(
+            "/.p2/core/v1/idcert/server",
+            get(|State(s): State<Arc<Stub>>| async move {
+                Json(s.bundle(&s.home, now_secs() - 1, None))
+            }),
+        )
+        .route(
+            "/.p2/core/v1/idcert/actor/{fid}",
+            get(
+                |State(s): State<Arc<Stub>>, Query(q): Query<HashMap<String, u64>>| async move {
+                    Json(s.actor(q.get("timestamp").copied()))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&stub));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resolver = HttpCertResolver::new(crate::tls::http_client().unwrap()).with_server("example.org", &url);
+    let answer = resolver
+        .session_was_ended(&fid, &session, now - since)
+        .await
+        .unwrap();
+    (answer, stub.asked.load(Ordering::SeqCst))
+}
+
+const AHEAD: i64 = -30 * 86400;
+
+#[tokio::test]
+async fn a_session_that_ended_long_ago_is_told_with_few_questions() {
+    for ago in [2, 30, 3600, 20 * DAY] {
+        let (answer, asked) = ended(ago + 60, &[(ago + 70, AHEAD, Some(ago))]).await;
+        assert!(answer, "ended {ago} s ago");
+        assert!(asked <= 3, "{asked} questions about one that ended {ago} s ago");
+    }
+}
+
+#[tokio::test]
+async fn one_that_ended_in_the_second_of_its_approval_or_before_has_ended() {
+    assert!(ended(500, &[(600, AHEAD, Some(500))]).await.0);
+    // The clock of the device that approved it was ahead.
+    assert!(ended(500, &[(600, AHEAD, Some(510))]).await.0);
+}
+
+#[tokio::test]
+async fn one_that_was_signed_out_after_it_ran_out_has_ended() {
+    let ran_out = (20 * DAY, 10 * 86400);
+    assert!(ended(15 * DAY, &[(ran_out.0, ran_out.1, Some(5 * DAY))]).await.0);
+}
+
+#[tokio::test]
+async fn one_that_renewed_before_it_ended_has_ended() {
+    // The server gives up those that ran out as well.
+    let given_up = Some(2 * DAY);
+    let certs = [
+        (90 * DAY, 60 * 86400, given_up),
+        (61 * DAY, 30 * 86400, given_up),
+        (31 * DAY, 0, given_up),
+    ];
+    assert!(ended(80 * DAY, &certs).await.0);
+}
+
+#[tokio::test]
+async fn one_that_is_only_away_has_not_ended() {
+    // Offline, run out, and renewed before it ran out.
+    assert!(!ended(DAY, &[(2 * DAY, AHEAD, None)]).await.0);
+    assert!(!ended(80 * DAY, &[(90 * DAY, 60 * 86400, None)]).await.0);
+    let renewed = [(90 * DAY, 60 * 86400, None), (61 * DAY, 30 * 86400, None)];
+    assert!(!ended(80 * DAY, &renewed).await.0);
+}
+
+#[tokio::test]
+async fn one_with_a_new_key_has_not_ended() {
+    let old = (90 * DAY, 60 * 86400, Some(70 * DAY));
+    // The new certificate is valid, or has run out by now.
+    assert!(!ended(80 * DAY, &[old, (70 * DAY, AHEAD, None)]).await.0);
+    assert!(!ended(80 * DAY, &[old, (70 * DAY, 40 * 86400, None)]).await.0);
+    // The new key came after the old certificate had run out.
+    let late = (90 * DAY, 60 * 86400, Some(50 * DAY));
+    assert!(!ended(80 * DAY, &[late, (50 * DAY, 20 * 86400, None)]).await.0);
+    // It ended after that.
+    let gone = (70 * DAY, 40 * 86400, Some(45 * DAY));
+    assert!(ended(80 * DAY, &[old, gone]).await.0);
+}

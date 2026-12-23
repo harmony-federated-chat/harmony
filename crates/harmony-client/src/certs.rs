@@ -520,10 +520,10 @@ impl HttpCertResolver {
                 }
                 (b.cert.verify(&home.cert, at)).map_err(|_| "a certificate does not verify")?;
                 (b.cache.verify(&b.cert, &home.cert)).map_err(|_| "forged cache information")?;
-                let runs_out = b.cache.not_valid_after;
+                // The server also gives up those that ran out before.
                 let end = match b.cache.invalidated_at {
-                    Some(t) if t < runs_out => (t, true),
-                    _ => (runs_out, false),
+                    Some(t) => (t, true),
+                    None => (b.cert.validity().not_after.saturating_add(1), false),
                 };
                 last = last.max(Some(end));
             }
@@ -531,13 +531,18 @@ impl HttpCertResolver {
                 break;
             };
             given_up = invalidated;
-            at = end.max(at) + 1;
+            // The server shows one that was given up for every time until it runs out. That it was
+            // is known then, and nothing took its place.
+            if end <= at {
+                break;
+            }
+            // From this second on, one for a new key takes its place.
+            at = end;
         }
         if !given_up {
             return Ok(false);
         }
-        // One for a new key takes the place of the one given up from that very second on, and the
-        // server's clock may be ahead of this one: what it shows for its present decides.
+        // The server's clock may be ahead of this one: what it shows for its present decides.
         let present = actor_bundles(&self.shared, &base, fid, None).await?;
         Ok(!present
             .iter()
@@ -643,3 +648,6 @@ fn check_server_cert(domain: &str, bundle: &Bundle, now: u64) -> Result<(), Stri
         .verify(&bundle.cert, &bundle.cert)
         .map_err(|_| "server certificate: cache information not self-signed".to_owned())
 }
+
+#[cfg(test)]
+mod tests;

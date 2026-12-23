@@ -66,6 +66,8 @@ struct Knobs {
     short_lists: bool,
     /// Takes no application messages.
     mute: bool,
+    /// How long it thinks about each question for the certificates of an actor.
+    slow_certs: Duration,
     /// What was sent to the key backup: the path and the body.
     vault_writes: Vec<(String, Value)>,
     /// How many application messages each group was brought.
@@ -105,6 +107,10 @@ async fn turned(
             assert!(next.run(req).await.status().is_success(), "{short}");
         }
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if path.contains("/idcert/actor/") {
+        let pause = knobs.lock().unwrap().slow_certs;
+        tokio::time::sleep(pause).await;
     }
     if path.ends_with("/messages") && path.contains("/mls/") && knobs.lock().unwrap().mute {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -533,6 +539,8 @@ async fn signing_out_another_device_cuts_off_no_device_that_is_only_away() {
 
     // Longer than the server shows an ended certificate to who asks for the present.
     tokio::time::sleep(Duration::from_secs(8)).await;
+    // The session that ended is found in time however long ago that was.
+    w.home.1.lock().unwrap().slow_certs = Duration::from_millis(250);
     let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
     assert_eq!(key, KeyRemoval::Revoked);
     assert!(w.ended(&laptop).await);

@@ -333,28 +333,32 @@ impl<S: ClientStorage> Inner<S> {
             };
             let resolver = HttpCertResolver::new(self.api.http().clone())
                 .with_server(fid.domain(), self.api.server());
-            for session in approved {
-                // It had a certificate when it was approved.
-                let since = (all.approvals.iter())
+            // It had a certificate when it was approved.
+            let since = |session: &String| {
+                (all.approvals.iter())
                     .filter(|s| s.session_id.as_ref() == Some(session))
                     .map(|s| s.issued_at / 1000)
-                    .max();
-                let (Some(since), Ok(id)) = (since, session.parse()) else {
-                    continue;
-                };
-                if *session == self.me.session_id || listed.contains(session) {
-                    continue;
-                }
-                match resolver.session_was_ended(&fid, &id, since).await {
-                    Ok(true) => {
-                        ended.lock().await.insert(session.clone());
+                    .max()
+            };
+            let (resolver, fid, ended) = (&resolver, &fid, &ended);
+            // Side by side: one with a long history does not take the time of the others.
+            let questions = (approved.iter())
+                .filter(|s| **s != self.me.session_id && !listed.contains(*s))
+                .filter_map(|s| Some((s, since(s)?, s.parse().ok()?)))
+                .map(|(session, since, id)| async move {
+                    match resolver.session_was_ended(fid, &id, since).await {
+                        Ok(true) => {
+                            ended.lock().await.insert(session.clone());
+                        }
+                        Ok(false) => {}
+                        Err(why) => tracing::warn!(%session, %why, "cannot tell whether it ended"),
                     }
-                    Ok(false) => {}
-                    Err(why) => tracing::debug!(%session, %why, "cannot tell whether it ended"),
-                }
-            }
+                });
+            futures_util::future::join_all(questions).await;
         };
-        let _ = crate::rt::timeout(CERT_WAIT, look).await;
+        if crate::rt::timeout(CERT_WAIT, look).await.is_err() {
+            tracing::warn!("no time to look at all sessions that may have ended");
+        }
         ended.into_inner()
     }
 
