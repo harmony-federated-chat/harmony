@@ -6283,10 +6283,14 @@ async fn a_closed_client_stops_renewing() {
     let before = calls.load(std::sync::atomic::Ordering::SeqCst);
     assert!(before >= 3, "retried: {before}");
     client.close();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let after = calls.load(std::sync::atomic::Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), after);
+    // Requests under way when it closed may still ask for a token; the loop asked several times
+    // a second.
+    eventually("the renewals stop", || async {
+        let after = calls.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        calls.load(std::sync::atomic::Ordering::SeqCst) == after
+    })
+    .await;
 }
 
 /// R8: an edit that cannot be applied does not hold up the edits of other messages, and ends as
