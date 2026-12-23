@@ -25,7 +25,7 @@ use super::{E2eeEngine, GroupRecord, device_ref};
 use crate::credential::HarmonyCredential;
 use crate::group_ext::{ChannelGroup, GroupExt};
 use crate::storage::Storage;
-use crate::wire::GroupKind;
+use crate::wire::{DeviceRef, GroupKind};
 use crate::{B64, E2eeError};
 
 /// How long somebody who left may still have a leaf before that is worth a word.
@@ -264,6 +264,30 @@ impl<S: Storage> E2eeEngine<S> {
         for (_, raw) in self.storage.scan("group/")? {
             if let Ok(record) = serde_json::from_slice::<GroupRecord>(&raw)
                 && self.people_in(&record.group_id).contains(fid)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `device` has a leaf in a group of another host than `host`. That one may not know
+    /// yet that the device is gone.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn is_at_another_host(&self, device: &DeviceRef, host: &str) -> Result<bool, E2eeError> {
+        for (_, raw) in self.storage.scan("group/")? {
+            let Ok(record) = serde_json::from_slice::<GroupRecord>(&raw) else {
+                continue;
+            };
+            if record.ext.host != host
+                && let Ok(group) = self.active_group(&record.group_id)
+                && group.members().any(|m| {
+                    (HarmonyCredential::from_mls(&m.credential).and_then(|c| c.device()))
+                        .is_ok_and(|d| device_ref(&d) == *device)
+                })
             {
                 return Ok(true);
             }

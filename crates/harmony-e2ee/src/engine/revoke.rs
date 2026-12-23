@@ -562,17 +562,14 @@ impl<S: Storage> E2eeEngine<S> {
             })
             .map(|d| super::device_ref(&d))
             .collect();
-        self.removed_people.extend(
-            (leaving.into_iter())
-                .filter(|d| *d != me && !still.contains(d))
-                .map(|d| d.fid),
-        );
+        self.removed_devices
+            .extend((leaving.into_iter()).filter(|d| *d != me && !still.contains(d)));
     }
 
-    /// The people of whom a commit removed a device since the last call. Their statements are to
-    /// be asked for ([`Self::note_statements`]): the device may have been revoked.
-    pub fn take_removed_people(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.removed_people)
+    /// The devices that a commit removed since the last call. The statements of their people are
+    /// to be asked for ([`Self::note_statements`]): a device may have been revoked.
+    pub fn take_removed_devices(&mut self) -> Vec<DeviceRef> {
+        std::mem::take(&mut self.removed_devices)
             .into_iter()
             .collect()
     }

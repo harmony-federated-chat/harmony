@@ -14,6 +14,7 @@ use harmony_core::auth::SessionRecord;
 use harmony_core::fid::Fid;
 use harmony_e2ee::B64;
 use harmony_e2ee::approval::{ApprovalKind, Revocation, Statements};
+use harmony_e2ee::wire::DeviceRef;
 use harmony_e2ee::{ApprovedDevice, OwedRevocation, Revoke};
 use harmony_e2ee::{E2eeEngine, E2eeError, Lookup};
 use reqwest::Method;
@@ -1007,73 +1008,122 @@ impl<S: ClientStorage> Inner<S> {
     // ---- whose devices were removed -----------------------------------------
 
     /// How long this device waits before it asks about somebody in the group.
-    async fn wait_for_turn(&self, gid: &B64) -> Duration {
-        let members = self.engine.lock().await.group_members(gid);
-        my_turn(members.map_or(0, |m| m.len()))
+    pub(crate) fn turn_in(&self, engine: &E2eeEngine<S>, gid: &B64) -> Duration {
+        let fixed = *(self.fixed_turn.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        fixed.unwrap_or_else(|| my_turn(engine.group_members(gid).map_or(0, |m| m.len())))
     }
 
-    /// A member says that a device was revoked, which holds the group until the person's provider
-    /// has answered: settles it, but not everybody at once.
-    pub(crate) async fn settle_in_turn(self: &Arc<Self>, gid: B64) {
-        let wait = self.wait_for_turn(&gid).await;
+    /// Does not wait any longer for this device's turn to ask about `who`, or about anybody:
+    /// what waits for the answer tries again.
+    pub(crate) async fn ask_now(&self, who: Option<&str>) {
+        if self.engine.lock().await.ask_now(who)
+            && let Some(registry) = self.registry.upgrade()
+        {
+            for host in registry.all() {
+                host.wake_groups();
+            }
+        }
+    }
+
+    /// A member says that a device of `who` was revoked, which holds the groups until the
+    /// person's provider has answered: settles it, but not everybody at once
+    /// ([`E2eeEngine::ask_after`]). A call does not wait, as it would be silent.
+    pub(crate) async fn settle_in_turn(self: &Arc<Self>, gid: B64, who: String) {
+        let wait = self.engine.lock().await.waits_for_turn(&who);
         let this = Arc::clone(self);
         super::life::spawn(&self.life, async move {
-            crate::rt::sleep(wait).await;
+            this.voice_push_keys().await;
+            if !this.call_is_held() {
+                crate::rt::sleep(Duration::from_millis(wait)).await;
+            }
+            this.ask_now(Some(&who)).await;
             this.settle_soon(gid, None);
         });
     }
 
-    /// Asks the providers of `people`, of whom a commit in the group `gid` removed a device, for
-    /// their statements: the device may have been revoked, and what is known stays known. Nobody
-    /// is asked about who has left altogether: that is done when they come back.
-    pub(crate) async fn ask_about_removed(&self, gid: &B64, people: Vec<String>) {
-        if people.is_empty() {
+    /// Asks the providers of those of whom a commit in the group `gid` removed `devices` for
+    /// their statements: the device may have been revoked, and what is known stays known. If the
+    /// device is still in a group of another host, that is urgent; otherwise not all members of
+    /// the group ask at the same moment.
+    pub(crate) async fn ask_about_removed(&self, gid: &B64, devices: Vec<DeviceRef>) {
+        if devices.is_empty() {
             return;
         }
-        let (engine, resolver) = (Arc::clone(&self.engine), Arc::clone(&self.resolver));
-        let (registry, session) = (self.registry.clone(), self.me.session_id.clone());
-        let own = self.me.fid.clone();
-        let wait = REMOVAL_WAIT + self.wait_for_turn(gid).await;
+        let wait = self.turn_in(&*self.engine.lock().await, gid);
+        let (registry, here) = (self.registry.clone(), self.host.clone());
+        let this = move || {
+            let hosts = registry.upgrade()?.all();
+            hosts.into_iter().find(|h| h.host == here)
+        };
         super::life::spawn(&self.life, async move {
-            crate::rt::sleep(wait).await;
-            let mut revoked = false;
-            for person in people {
-                let (Ok(fid), Ok(session)) = (person.parse(), session.parse()) else {
-                    continue;
-                };
-                // Looked up before the copy is dropped: whoever needs it and has the engine would
-                // otherwise find none, and nobody asking for it.
-                let gone = person != own
-                    && matches!(engine.lock().await.shares_a_group(&person), Ok(false));
-                resolver.forget_approvals(&fid);
-                if gone {
-                    continue;
-                }
-                let since = Instant::now();
-                while since.elapsed() < Duration::from_secs(10) {
-                    match resolver.approvals(&fid, &session) {
-                        Lookup::Found(statements) => {
-                            revoked |= !statements.revocations.is_empty();
-                            let engine = engine.lock().await;
-                            if let Err(err) = engine.note_statements(&person, &statements) {
-                                tracing::warn!(%err, "cannot keep the statements of a person");
-                            }
-                            Self::save(&engine);
-                            break;
-                        }
-                        Lookup::Pending => crate::rt::sleep(Duration::from_millis(200)).await,
-                        Lookup::NotFound => break,
+            crate::rt::sleep(REMOVAL_WAIT).await;
+            let (mut now, mut later) = (BTreeSet::new(), BTreeSet::new());
+            {
+                let Some(this) = this() else { return };
+                let engine = this.engine.lock().await;
+                for device in devices {
+                    let urgent = engine.is_at_another_host(&device, &this.host);
+                    if urgent.unwrap_or(true) {
+                        now.insert(device.fid);
+                    } else {
+                        later.insert(device.fid);
                     }
                 }
             }
-            if revoked && let Some(registry) = registry.upgrade() {
-                let hosts = registry.all();
-                let used: BTreeSet<_> = hosts.iter().flat_map(|h| h.groups_in_use()).collect();
-                if let Some(host) = hosts.first() {
-                    host.look_at_held(used.into_iter().collect());
+            later.retain(|person| !now.contains(person));
+            if let Some(this) = this() {
+                this.ask_statements_of(now).await;
+            }
+            if !later.is_empty() {
+                crate::rt::sleep(wait).await;
+                if let Some(this) = this() {
+                    this.ask_statements_of(later).await;
                 }
             }
         });
+    }
+
+    /// Asks the providers of `people` for their statements anew and keeps what they say. Nobody
+    /// is asked about who has left altogether: that is done when they come back.
+    async fn ask_statements_of(&self, people: BTreeSet<String>) {
+        let (engine, resolver) = (&self.engine, &self.resolver);
+        let mut revoked = false;
+        for person in people {
+            let (Ok(fid), Ok(session)) = (person.parse(), self.me.session_id.parse()) else {
+                continue;
+            };
+            // Looked up before the copy is dropped: whoever needs it and has the engine would
+            // otherwise find none, and nobody asking for it.
+            let gone = person != self.me.fid
+                && matches!(engine.lock().await.shares_a_group(&person), Ok(false));
+            resolver.forget_approvals(&fid);
+            if gone {
+                continue;
+            }
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(10) {
+                match resolver.approvals(&fid, &session) {
+                    Lookup::Found(statements) => {
+                        revoked |= !statements.revocations.is_empty();
+                        let engine = engine.lock().await;
+                        if let Err(err) = engine.note_statements(&person, &statements) {
+                            tracing::warn!(%err, "cannot keep the statements of a person");
+                        }
+                        Self::save(&engine);
+                        break;
+                    }
+                    Lookup::Pending => crate::rt::sleep(Duration::from_millis(200)).await,
+                    Lookup::NotFound => break,
+                }
+            }
+        }
+        if revoked && let Some(registry) = self.registry.upgrade() {
+            let hosts = registry.all();
+            let used: BTreeSet<_> = hosts.iter().flat_map(|h| h.groups_in_use()).collect();
+            if let Some(host) = hosts.first() {
+                host.look_at_held(used.into_iter().collect());
+            }
+        }
     }
 }
 

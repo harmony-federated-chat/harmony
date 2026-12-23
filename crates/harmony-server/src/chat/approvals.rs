@@ -574,8 +574,8 @@ impl<'a> Change<'a> {
                 return Ok(true);
             }
         }
-        let named = (self.new.revocations.iter())
-            .flat_map(|r| revoked_keys(r).map(move |key| (r, key)));
+        let named =
+            (self.new.revocations.iter()).flat_map(|r| revoked_keys(r).map(move |key| (r, key)));
         for (r, key) in named {
             if !self.keeps_all_by(r, &key) {
                 return Ok(true);

@@ -21,6 +21,8 @@ struct Fetching {
     server: TestResolver,
     copy: Arc<Mutex<Option<Statements>>>,
     asked: Arc<Mutex<usize>>,
+    /// How often somebody wanted alice's statements.
+    wanted: Arc<Mutex<usize>>,
 }
 
 impl Fetching {
@@ -29,6 +31,7 @@ impl Fetching {
             server: w.resolver.clone(),
             copy: Arc::default(),
             asked: Arc::default(),
+            wanted: Arc::default(),
         };
         f.answer();
         f
@@ -60,6 +63,7 @@ impl CertResolver for Fetching {
         if fid.to_string() != ALICE {
             return self.server.approvals(fid, session_id);
         }
+        *self.wanted.lock().unwrap() += 1;
         (self.copy.lock().unwrap().clone()).map_or(Lookup::Pending, Lookup::Found)
     }
 
@@ -400,6 +404,42 @@ fn an_altered_copy_does_not_block_the_genuine_revocation() {
     w.resolver.publish_revocation(real);
     look(&mut w, &b, &one).unwrap_err();
     assert_eq!(held(&mut w, &b, &one), Some(a2));
+}
+
+/// N5: after a message a device waits for its turn, whatever happens in its groups meanwhile, and
+/// sends nothing. It asks at once when the user writes, or when the time is over.
+#[test]
+fn the_provider_is_asked_when_it_is_this_devices_turn() {
+    for by_time in [false, true] {
+        let mut w = World::new();
+        let (a1, a2, b, one, two) = two_groups(&mut w);
+        let server = Fetching::new(&w);
+        let wanted = || std::mem::take(&mut *server.wanted.lock().unwrap());
+        let r = w.revocation(&a1, &[&a2]);
+        w.resolver.publish_revocation(r.clone());
+        let c = claim(&w, r);
+        assert!(tell(&mut w, &a1, &b, &one, c, &server));
+        w.engine(&b).ask_after(ALICE, 20_000);
+        server.answer();
+        wanted();
+        for gid in [&one, &two, &one] {
+            settle(&mut w, &b, gid, &server).unwrap_err();
+            say(&mut w, &b, gid).unwrap_err();
+            assert_eq!(held(&mut w, &b, gid), Some(a2.clone()));
+        }
+        assert_eq!(wanted(), 0);
+        assert_eq!(pin(&mut w, &b).revocations, []);
+        if by_time {
+            w.clock.advance(20_000);
+        } else {
+            assert!(!w.engine(&b).ask_now(Some(BOB)));
+            assert!(w.engine(&b).ask_now(None));
+        }
+        settle(&mut w, &b, &two, &server).unwrap_err();
+        assert!(wanted() > 0);
+        assert_eq!(pin(&mut w, &b).revocations.len(), 1);
+        assert!(!w.engine(&b).ask_now(None));
+    }
 }
 
 /// L3 a: with an honest server, the thief alone can cause a pause until it has answered, once.

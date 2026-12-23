@@ -20,7 +20,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use harmony_core::fid::Fid;
 use harmony_core::keys::VerifyingKey;
+use harmony_core::session_id::SessionId;
 use openmls::prelude::{
     Credential, LeafNode, LeafNodeIndex, LeafNodeLifetimePolicy, Member, MlsGroup,
     MlsMessageBodyIn, ProposalStore, PublicGroup,
@@ -30,9 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{E2eeEngine, GroupRecord, Judgement, OWN_ROOT_SEEN, PIN_PREFIX, device_ref, parse_mls};
 use crate::app_message::{AppBody, RequestKeyShare, VaultKeyShare};
+use crate::approval::Statements;
 use crate::credential::{DeviceId, HarmonyCredential};
 use crate::group_ext::GroupExt;
-use crate::resolver::{CertResolver, Lookup};
+use crate::resolver::{CertResolver, Lookup, SessionCerts};
 use crate::storage::Storage;
 use crate::wire::{AppMessageRequest, DeviceRef, Group, GroupInfoResponse, GroupKind};
 use crate::{B64, E2eeError};
@@ -44,6 +47,29 @@ const KNOWN_PREFIX: &str = "approval-known/";
 const RECHECK: &str = "approval-recheck";
 /// Since when that is due, and what is in the way ([`Due`]).
 const RECHECK_DUE: &str = "approval-recheck-due";
+
+/// The resolver for a second look at members ([`E2eeEngine::ask_after`]).
+struct InTurn<'a> {
+    resolver: &'a dyn CertResolver,
+    waiting: BTreeSet<String>,
+}
+
+impl CertResolver for InTurn<'_> {
+    fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
+        self.resolver.session_certs(fid, session_id)
+    }
+
+    fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<Statements> {
+        if self.waiting.contains(&fid.to_string()) {
+            return Lookup::Pending;
+        }
+        self.resolver.approvals(fid, session_id)
+    }
+
+    fn forget_approvals(&self, fid: &Fid) {
+        self.resolver.forget_approvals(fid);
+    }
+}
 /// The identity keys of a group's members, as they were when each was accepted.
 const LEAF_PREFIX: &str = "approval-leaf/";
 /// How long (ms) a member may stay unchecked before the user is told who it is.
@@ -451,6 +477,40 @@ impl<S: Storage> E2eeEngine<S> {
         self.approved_leaf(leaf, true, resolver).map(drop)
     }
 
+    /// Nobody asks for the statements of `fid` for the next `wait` ms only to look at the
+    /// members of the groups again, so that not all members of a large group ask at once. Until
+    /// then those groups are as if the provider did not answer: held, if a device is in doubt.
+    /// Whatever else needs the statements asks for them. Forgotten when the app is closed.
+    pub fn ask_after(&mut self, fid: &str, wait: u64) {
+        let until = self.now_ms().saturating_add(wait);
+        self.turns.insert(fid.to_owned(), until);
+    }
+
+    /// Ends the wait of [`Self::ask_after`], for all if `fid` is `None`: somebody wants to use a
+    /// group, or it is this device's turn. Whether there was one.
+    pub fn ask_now(&mut self, fid: Option<&str>) -> bool {
+        let before = self.turns.len();
+        self.turns
+            .retain(|who, _| fid.is_some_and(|fid| fid != who));
+        self.turns.len() < before
+    }
+
+    /// How long the wait of [`Self::ask_after`] for `fid` still is (ms).
+    #[must_use]
+    pub fn waits_for_turn(&self, fid: &str) -> u64 {
+        (self.turns.get(fid)).map_or(0, |until| until.saturating_sub(self.now_ms()))
+    }
+
+    /// `resolver`, but it asks nothing about those whose turn is still to come.
+    fn in_turn<'a>(&mut self, resolver: &'a dyn CertResolver) -> InTurn<'a> {
+        let now = self.now_ms();
+        self.turns.retain(|_, until| *until > now);
+        InTurn {
+            resolver,
+            waiting: self.turns.keys().cloned().collect(),
+        }
+    }
+
     /// Looks again at members that were accepted earlier: in all groups those of an actor who is
     /// marked ([`Self::look_again`]), and in `gid` all of them after an older version used the
     /// group. Those without an approval hold the group from now on. What cannot be told yet stays
@@ -460,6 +520,7 @@ impl<S: Storage> E2eeEngine<S> {
         gid: Option<&B64>,
         resolver: &dyn CertResolver,
     ) -> Result<(), E2eeError> {
+        let resolver = &self.in_turn(resolver);
         // A pass may learn something new about somebody it was not looking at.
         for _ in 0..3 {
             if !self.recheck_pass(gid, resolver)? {
@@ -584,6 +645,7 @@ impl<S: Storage> E2eeEngine<S> {
         };
         let mut record = self.record(gid)?;
         if !record.unapproved.is_empty() {
+            let resolver = &self.in_turn(resolver);
             let keys = self.leaf_keys(gid)?;
             let mut still = Vec::new();
             let mut pending = false;

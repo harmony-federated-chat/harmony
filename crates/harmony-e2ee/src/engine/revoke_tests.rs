@@ -471,18 +471,18 @@ fn a_revocation_the_server_does_not_have_is_told_nobody() {
 }
 
 #[test]
-fn a_commit_that_removes_a_device_says_whose() {
+fn a_commit_that_removes_a_device_says_which() {
     let mut w = World::new();
     let (a1, a2, b, one, _) = two_groups(&mut w);
     for d in [&a1, &b] {
-        assert_eq!(w.engine(d).take_removed_people(), [""; 0]);
+        assert_eq!(w.engine(d).take_removed_devices(), []);
     }
     w.reconcile(&one, &a1, &[], std::slice::from_ref(&a2), false);
     w.pump();
     // For whoever made it, and the others.
     for d in [&a1, &b] {
-        assert_eq!(w.engine(d).take_removed_people(), [ALICE]);
-        assert_eq!(w.engine(d).take_removed_people(), [""; 0]);
+        assert_eq!(w.engine(d).take_removed_devices(), [a2.clone()]);
+        assert_eq!(w.engine(d).take_removed_devices(), []);
     }
 }
 
@@ -498,6 +498,25 @@ fn who_has_no_device_left_in_any_group_shares_none() {
         w.pump();
     }
     assert!(!shares(&mut w));
+}
+
+#[test]
+fn a_device_is_at_another_host_while_it_has_a_leaf_there() {
+    let mut w = World::new();
+    let (a1, a2, b, one, two) = two_groups(&mut w);
+    let host = w.engine(&b).record(&one).unwrap().ext.host;
+    let there = |w: &mut World, d: &DeviceRef, host: &str| {
+        w.engine(&b).is_at_another_host(d, host).unwrap()
+    };
+    assert!(!there(&mut w, &a2, &host));
+    assert!(there(&mut w, &a2, "other.example"));
+    for gid in [&one, &two] {
+        assert!(there(&mut w, &a2, "other.example"));
+        w.reconcile(gid, &a1, &[], std::slice::from_ref(&a2), false);
+        w.pump();
+    }
+    assert!(!there(&mut w, &a2, "other.example"));
+    assert!(there(&mut w, &a1, "other.example"));
 }
 
 /// What bob's client asked for after such a commit stays, whatever the server says later.

@@ -168,6 +168,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pending_retry: std::sync::atomic::AtomicBool,
     /// One task at a time tells the groups of revocations.
     pub(super) telling: Mutex<()>,
+    /// How long this device waits for its turn to ask a provider, for tests.
+    pub(super) fixed_turn: std::sync::Mutex<Option<Duration>>,
     /// Looking after the published DM request key: one at a time, and how often it was begun.
     pub(super) mending: Mutex<()>,
     pub(super) mended: std::sync::atomic::AtomicU64,
@@ -318,6 +320,7 @@ impl<S: ClientStorage> Inner<S> {
             lists: super::members::Lists::default(),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
             telling: Mutex::new(()),
+            fixed_turn: std::sync::Mutex::new(None),
             mending: Mutex::new(()),
             mended: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1651,6 +1654,9 @@ impl<S: ClientStorage> Inner<S> {
                             // nothing: approvals and removals take a moment to get through.
                             refusals += 1;
                             this.voice_push_keys().await;
+                            if this.call_is_held() {
+                                this.ask_now(None).await;
+                            }
                             pause = Duration::from_secs(1 << refusals.min(6));
                             // Somebody who left is mostly out in a moment.
                             let quiet = this.quiet_for(&gid).await;
@@ -2230,8 +2236,8 @@ impl<S: ClientStorage> Inner<S> {
             CommitOutcome::Applied {
                 removed, outgoing, ..
             } => {
-                let people = self.engine.lock().await.take_removed_people();
-                self.ask_about_removed(gid, people).await;
+                let devices = self.engine.lock().await.take_removed_devices();
+                self.ask_about_removed(gid, devices).await;
                 // What fails is still owed: `settle_held` follows.
                 self.post_owed(gid, &outgoing).await;
                 self.tell_people(gid).await;
@@ -2762,7 +2768,7 @@ impl<S: ClientStorage> Inner<S> {
             // The device it takes away holds its groups until the provider has answered.
             AppMessageOutcome::Revocation { doubted, fid, .. } => {
                 if doubted {
-                    self.settle_in_turn(msg.group_id.clone()).await;
+                    self.settle_in_turn(msg.group_id.clone(), fid.clone()).await;
                 }
                 // One of this actor's: the backup key may have been replaced with it.
                 if fid == self.me.fid {
@@ -2799,6 +2805,11 @@ impl<S: ClientStorage> Inner<S> {
     )> {
         let mut engine = self.engine.lock().await;
         let r = engine.process_app_message(msg, &*self.resolver);
+        if let Ok(AppMessageOutcome::Revocation { doubted: true, fid }) = &r {
+            // Before anything else looks at the groups and asks.
+            let wait = self.turn_in(&engine, &msg.group_id);
+            engine.ask_after(fid, u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        }
         let saved = Self::save_for_good(&engine);
         Ok((r?, saved))
     }

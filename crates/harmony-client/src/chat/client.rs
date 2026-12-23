@@ -324,6 +324,18 @@ impl<S: ClientStorage> ChatClient<S> {
         f(self.inner.engine.lock().await.storage())
     }
 
+    /// Lets this client wait so long for its turn to ask a provider, whatever the size of the
+    /// group; for tests only.
+    #[doc(hidden)]
+    pub fn fix_turn_for_tests(&self, wait: Duration) {
+        for host in self.registry.all() {
+            *host
+                .fixed_turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
+        }
+    }
+
     pub(super) fn on_id(&self, id: &str) -> Arc<Inner<S>> {
         self.on(id)
     }
@@ -1702,6 +1714,7 @@ impl<S: ClientStorage> ChatClient<S> {
                     if held >= 25 && host.quiet_for(&gid).await.is_none() {
                         return Err(err.into());
                     }
+                    host.ask_now(None).await;
                     if held == 0 {
                         host.settle_soon(gid.clone(), None);
                     }

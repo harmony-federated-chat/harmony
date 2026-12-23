@@ -528,8 +528,11 @@ pub struct E2eeEngine<S: Storage> {
     newly_held: Vec<B64>,
     /// Who has a leaf in a community's group and is no member.
     outsiders: people::Outsiders,
-    /// Whose devices commits removed ([`Self::take_removed_people`]).
-    removed_people: BTreeSet<String>,
+    /// The devices that commits removed ([`Self::take_removed_devices`]).
+    removed_devices: BTreeSet<DeviceRef>,
+    /// Until when nobody is asked for somebody's statements only to look at them again
+    /// ([`Self::ask_after`]).
+    turns: HashMap<String, u64>,
     /// The messages for the personal group that wait for [`Self::owed_sent`].
     offered: Option<trust::Offered>,
     /// The engine of an attacker, which skips its own checks of who is in a group.
@@ -604,7 +607,8 @@ impl<S: Storage> E2eeEngine<S> {
             refused_leaf: None,
             newly_held: Vec::new(),
             outsiders: people::Outsiders::new(),
-            removed_people: BTreeSet::new(),
+            removed_devices: BTreeSet::new(),
+            turns: HashMap::new(),
             offered: None,
             #[cfg(test)]
             lax: false,
@@ -643,7 +647,8 @@ impl<S: Storage> E2eeEngine<S> {
             refused_leaf: None,
             newly_held: Vec::new(),
             outsiders: people::Outsiders::new(),
-            removed_people: BTreeSet::new(),
+            removed_devices: BTreeSet::new(),
+            turns: HashMap::new(),
             offered: None,
             #[cfg(test)]
             lax: false,

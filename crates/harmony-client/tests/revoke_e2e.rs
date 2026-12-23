@@ -914,6 +914,98 @@ async fn a_contact_is_told_of_a_revocation_its_provider_withholds() {
     let _ = &mut bob;
 }
 
+/// N5: Bob is told of a revocation, and it is not his turn yet. What goes on in his other groups
+/// is no reason to ask, but writing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_of_a_revocation_lets_everybody_ask_in_turn() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    let (bob, channel) = (w.community(&mut [&mut desktop, &mut laptop])).await;
+    bob.client.fix_turn_for_tests(Duration::from_secs(40));
+    // Bob's server hears nothing and keeps the laptop, so that no commit says anything.
+    w.b_url.1.lock().unwrap().keeps_devices = true;
+    w.mesh.set_down("a.test", true);
+    let asked = || w.bobs_way.1.lock().unwrap().asked;
+    let before = asked();
+    let sent = |w: &World| w.b_url.1.lock().unwrap().messages.values().sum::<usize>();
+    let told = sent(&w);
+    let report = (desktop.client)
+        .report_lost(&[laptop.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.key, KeyRemoval::Revoked);
+    until("the group is told", async || sent(&w) > told).await;
+    for name in ["one", "two", "three"] {
+        let view = bob.client.create_community(name).await.unwrap();
+        let general = (view.channels.iter())
+            .find(|c| c.name.as_deref() == Some("general"))
+            .unwrap();
+        until("a group of his own", async || {
+            bob.client.send_text(&general.id, "hello").await.is_ok()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(asked(), before, "it is not his turn");
+    // The laptop is still there, so nothing is sent; but he learns whether that is right.
+    let refused = bob.client.send_text(&channel, "too early").await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(asked() > before, "he wants to write");
+}
+
+/// N5: a group at a.test loses the laptop. At b.test it is still in one, and nobody told Bob: he
+/// does not wait for his turn. If it is in none, he does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_still_at_another_host_is_asked_about_soon() {
+    for elsewhere in [true, false] {
+        let Some(w) = World::new(true).await else {
+            return;
+        };
+        let mut desktop = w.alice().await;
+        let mut laptop = w.approved_by(&desktop).await;
+        let bob = if elsewhere {
+            (w.community(&mut [&mut desktop, &mut laptop])).await.0
+        } else {
+            w.first(&w.b, "bob").await
+        };
+        let view = desktop.client.create_community("Home").await.unwrap();
+        let channel = (view.channels.iter())
+            .find(|c| c.name.as_deref() == Some("general"))
+            .unwrap()
+            .id
+            .clone();
+        let invite = (desktop.client)
+            .create_invite(&view.community.id, &NewInvite::default())
+            .await
+            .unwrap();
+        (bob.client.accept_invite_on("a.test", &invite.code).await).unwrap();
+        for device in [&bob, &laptop] {
+            until("all are in the group at a.test", async || {
+                device.client.send_text(&channel, "here").await.is_ok()
+            })
+            .await;
+        }
+        bob.client.fix_turn_for_tests(Duration::from_secs(40));
+        {
+            let mut b = w.b_url.1.lock().unwrap();
+            (b.keeps_devices, b.mute) = (true, true);
+        }
+        w.home.1.lock().unwrap().mute = true;
+        w.mesh.set_down("a.test", true);
+        // What is left of the start.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let asked = || w.bobs_way.1.lock().unwrap().asked;
+        let before = asked();
+        laptop.client.sign_out().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(asked() > before, elsewhere);
+        w.close().await;
+    }
+}
+
 /// Two devices sign out a third at the same moment: both succeed and both stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_devices_sign_out_a_third_at_once() {
