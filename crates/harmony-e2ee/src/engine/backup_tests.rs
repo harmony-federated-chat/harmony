@@ -376,3 +376,34 @@ fn only_devices_that_may_know_the_new_key_make_it_replaced_again() {
     assert!(knows(&mut w, a3));
     assert!(!knows(&mut w, a2));
 }
+
+/// S2: a clock that is ahead, or a hurry, does not hide that a device had the new key.
+#[test]
+fn what_was_signed_out_after_the_new_key_may_know_it_whatever_the_clocks_say() {
+    let of = |d: &DeviceRef| BTreeSet::from([d.session_id.clone()]);
+    // How far the clock of the device that replaces the key is ahead, and who signs out then.
+    for (ahead, by) in [(600_000, 1), (0, 1), (0, 0)] {
+        let mut w = World::new();
+        let (all, _) = with_vault(&mut w, &["a2", "a3", "a4"]);
+        let (a1, a3, a4) = (&all[0], &all[2], &all[3]);
+        w.clock.advance(ahead);
+        let request = report(&mut w, a1, a4);
+        store(&w, request);
+        settle(&mut w, a1);
+        w.clock.back(ahead);
+        w.clock.advance(1000);
+        let statements = known(&w);
+        let what = Revoke {
+            sessions: of(a3),
+            ..Revoke::default()
+        };
+        for r in w.engine(&all[by]).revoke(&statements, &what).unwrap() {
+            w.resolver.publish_revocation(r);
+        }
+        let statements = known(&w);
+        let mut knows =
+            |d: &DeviceRef| (w.engine(a1).may_know_backup(&statements, &of(d))).unwrap();
+        assert!(knows(a3), "{ahead} {by}");
+        assert!(!knows(a4), "{ahead} {by}");
+    }
+}

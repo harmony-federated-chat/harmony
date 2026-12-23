@@ -368,8 +368,10 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(!self.own_set(statements)?.vault_keys(statements).is_empty())
     }
 
-    /// Whether the devices `sessions` may know the backup key that counts. Not if the request
-    /// that registered it took their keys away: another device was quicker to replace it.
+    /// Whether the devices `sessions` may know the backup key that counts. Not if their keys were
+    /// taken away before it was registered or by the same request: another device was quicker to
+    /// replace it. What came first is said by the order of the served list, as the clocks of
+    /// different devices differ. In doubt they know it: that costs a new recovery code, no more.
     ///
     /// # Errors
     ///
@@ -380,29 +382,40 @@ impl<S: Storage> E2eeEngine<S> {
         sessions: &BTreeSet<String>,
     ) -> Result<bool, E2eeError> {
         let set = self.own_set(statements)?;
-        let keys = |wanted: &dyn Fn(&ApprovalStatement) -> bool| -> Vec<[u8; 32]> {
+        let keys = |wanted: &dyn Fn(&ApprovalStatement) -> bool| -> BTreeSet<[u8; 32]> {
             (statements.approvals.iter().filter(|s| wanted(s)))
                 .filter_map(|s| Some(s.subject().ok()?.fingerprint()))
                 .collect()
         };
-        let Some(new) = (set.counted(statements))
-            .filter(|s| s.kind == ApprovalKind::Vault)
-            .max_by_key(|s| s.issued_at)
+        let mut current = (set.counted(statements)).filter(|s| {
+            s.kind == ApprovalKind::Vault
+                && s.subject().is_ok_and(|k| set.is_approver(&k.fingerprint()))
+        });
+        let (Some(new), None) = (current.next(), current.next()) else {
+            return Ok(true);
+        };
+        let revocations: Vec<_> = (statements.revocations.iter())
+            .filter(|r| set.applies(r))
+            .collect();
+        // A later one by the same device may name the key again.
+        let first = |key: &[u8; 32]| revocations.iter().position(|r| r.revokes(key));
+        // The statements of one request are signed one after the other, the new key's first.
+        let until = new.issued_at.saturating_add(ONE_REQUEST_MS);
+        let Some(last) = (keys(&|s| s.kind == ApprovalKind::Vault).iter())
+            .filter_map(first)
+            .filter(|i| {
+                let r = revocations[*i];
+                r.signer == new.signer && (new.issued_at..=until).contains(&r.issued_at)
+            })
+            .max()
         else {
             return Ok(true);
         };
-        // The statements of one request are signed one after the other, the new key's first.
-        let until = new.issued_at.saturating_add(ONE_REQUEST_MS);
-        let replaced = (keys(&|s| s.kind == ApprovalKind::Vault).iter())
-            .filter_map(|key| set.revoked_by(key))
-            .any(|r| r.signer == new.signer && (new.issued_at..=until).contains(&r.issued_at));
-        if !replaced {
-            return Ok(true);
-        }
         let own = self.identity_key().fingerprint();
         let theirs = keys(&|s| s.session_id.as_ref().is_some_and(|s| sessions.contains(s)));
-        Ok((theirs.iter().filter(|key| **key != own))
-            .any(|key| set.revoked_by(key).is_none_or(|r| r.issued_at > until)))
+        Ok((theirs.iter().filter(|key| **key != own)).any(|key| {
+            first(key).is_none_or(|i| i > last || revocations[i].issued_at > until)
+        }))
     }
 
     /// Whether the recovery code `code` opens the vault. Nothing is kept.
