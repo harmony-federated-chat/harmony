@@ -3144,9 +3144,11 @@ impl<S: ClientStorage> Inner<S> {
             let offered = raw
                 .get("latest_edit")
                 .and_then(|v| serde_json::from_value::<Envelope>(v.clone()).ok());
-            // An older one than was seen before, or none, is not the latest.
-            let seen = self.newer_than(&id, offered.as_ref());
-            for edit_env in seen.iter().chain(&offered) {
+            let seen = self.seen_edits().get(&id).cloned();
+            // An older one than was seen before, none, or one that is unreadable is not the latest.
+            let mut edits: Vec<&Envelope> = offered.iter().chain(&seen).collect();
+            edits.sort_by_key(|e| std::cmp::Reverse(e.client_ts));
+            for edit_env in edits {
                 if is_for(edit_env, EnvelopeKind::Edit, &env.channel_id, &id)
                     && edit_env.author == env.author
                     && let Decrypted::Ready(r) = self.decrypt(edit_env).await

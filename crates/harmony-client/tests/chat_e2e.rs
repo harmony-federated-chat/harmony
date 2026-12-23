@@ -1504,6 +1504,36 @@ async fn a_flood_of_forgeries_hides_none() {
     assert_eq!(verified, 0);
 }
 
+/// K1: an unreadable edit does not bring the original text back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_edit_undoes_no_edit() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (_, general) = community(&alice).await;
+    let sent = alice.c().send_text(&general, "one").await.unwrap();
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "two")
+        .await
+        .unwrap();
+    let mut message = stored(&w, &general, "message").await.remove(0);
+    let edit = stored(&w, &general, "edit").await.remove(0);
+    let path = format!("/channels/{general}/messages/{}", sent.id);
+    message["latest_edit"] = edit.clone();
+    lie(&w, path.clone(), message.clone());
+    let shown = alice.c().get_message(&general, &sent.id).await.unwrap();
+    assert_eq!(shown.text(), Some("two"));
+    // The signature does not fit the date.
+    message["latest_edit"]["client_ts"] =
+        serde_json::json!(edit["client_ts"].as_u64().unwrap() + 60_000);
+    lie(&w, path, message);
+    let shown = alice.c().get_message(&general, &sent.id).await.unwrap();
+    assert_eq!((shown.text(), shown.edited), (Some("two"), true));
+}
+
 /// E10: while the provider does not answer there is no mark, then the mild one, which goes with the
 /// answer. The provider is not flooded.
 #[tokio::test(flavor = "multi_thread")]
