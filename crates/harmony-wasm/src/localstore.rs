@@ -810,13 +810,11 @@ pub(crate) mod tests {
         (engine, Box::pin(writer))
     }
 
+    type TestStore = EncryptedStore<SealCipher, Rc<MemoryBackend>>;
+
     /// A browser in which [`session`] is signed in: its records, what opens a store on them as
     /// a tab does, and the name of the engine record.
-    pub(crate) fn signed_in_store() -> (
-        Rc<MemoryBackend>,
-        impl Fn() -> Rc<EncryptedStore<SealCipher, Rc<MemoryBackend>>>,
-        String,
-    ) {
+    pub(crate) fn signed_in_store() -> (Rc<MemoryBackend>, impl Fn() -> Rc<TestStore>, String) {
         let backend = Rc::new(MemoryBackend::default());
         let key = SealKey::generate();
         let (engine, mut writer) = signed_in(&key, &backend, "default", &session());
