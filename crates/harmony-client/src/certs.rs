@@ -37,6 +37,9 @@ pub const MAX_AGE: Duration = Duration::from_secs(300);
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How far back the point-in-time query looks, so the server does not call it "in the future".
 const SKEW_SECS: u64 = 5;
+
+/// Certificates of one session that are looked at to see whether it ended.
+const MAX_RENEWALS: usize = 50;
 /// Largest answer that is read.
 const MAX_ANSWER: usize = 1024 * 1024;
 /// Largest list of approval statements: 500 of about 10 kB and 50 revocations of up to 32 kB.
@@ -474,6 +477,65 @@ async fn fetch(
         },
         ttl,
     )))
+}
+
+impl HttpCertResolver {
+    /// Whether the server gave up the certificates of `session`, which had one at `since`
+    /// (seconds): the session cannot come back. It has not ended like that if its last
+    /// certificate is valid or has just run out. An old certificate also ends when a new one
+    /// takes its place, so the later ones are looked at too.
+    ///
+    /// # Errors
+    ///
+    /// If the server does not answer or its answer does not verify.
+    pub(crate) async fn session_was_ended(
+        &self,
+        fid: &Fid,
+        session: &SessionId,
+        since: u64,
+    ) -> Result<bool, String> {
+        let base = lock_servers(&self.shared)
+            .get(fid.domain())
+            .cloned()
+            .ok_or("no server")?;
+        let now = now_secs();
+        let home = get_bundle(&self.shared, &format!("{base}{CORE}/idcert/server"))
+            .await?
+            .ok_or("the server has no certificate")?;
+        check_server_cert(fid.domain(), &home, now)?;
+        let (mut at, mut given_up) = (since, false);
+        for _ in 0..MAX_RENEWALS {
+            if at > now {
+                return Ok(given_up);
+            }
+            let bundles = actor_bundles(&self.shared, &base, fid, Some(at)).await?;
+            // When the last of them ends, and whether it was given up then.
+            let mut last = None;
+            for b in bundles {
+                if b.cert.session_id() != Some(session) || b.cert.fid() != Some(fid) {
+                    continue;
+                }
+                (b.cert.verify(&home.cert, at)).map_err(|_| "a certificate does not verify")?;
+                (b.cache.verify(&b.cert, &home.cert)).map_err(|_| "forged cache information")?;
+                let runs_out = b.cache.not_valid_after;
+                let end = match b.cache.invalidated_at {
+                    Some(t) if t < runs_out => (t, true),
+                    _ => (runs_out, false),
+                };
+                last = last.max(Some(end));
+            }
+            let Some((end, invalidated)) = last else {
+                return Ok(given_up);
+            };
+            given_up = invalidated;
+            at = end.max(at) + 1;
+        }
+        Ok(false)
+    }
+}
+
+fn lock_servers(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    (shared.servers.lock()).unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Bundle {

@@ -5,6 +5,8 @@
 
 use serde_json::Value;
 
+use crate::login::LoginError;
+
 /// The `code` of an error body (spec §5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -57,6 +59,9 @@ pub enum ChatErrorCode {
     CommunityCreationRestricted,
     /// `VAULT_REPLACED`: the records are sealed for a key backup that is not the current one.
     VaultReplaced,
+    /// `STALE_APPROVALS`: a signed revocation does not know an earlier one (§5.10.7): read the
+    /// statements again and sign a new one.
+    StaleApprovals,
     /// A code this client does not know.
     Other(String),
 }
@@ -67,6 +72,7 @@ impl ChatErrorCode {
     pub fn parse(code: &str) -> Self {
         match code {
             "VALIDATION_FAILED" => Self::ValidationFailed,
+            "STALE_APPROVALS" => Self::StaleApprovals,
             "VAULT_REPLACED" => Self::VaultReplaced,
             "COMMUNITY_CREATION_RESTRICTED" => Self::CommunityCreationRestricted,
             "SIGNATURE_INVALID" => Self::SignatureInvalid,
@@ -136,6 +142,10 @@ pub enum ChatError {
     /// sent: whoever wrote it may not want everybody to read it. Sending again works.
     #[error("the channel is no longer private; nothing was sent")]
     ChannelOpened,
+    /// This device's key is the root of the actor's devices already, so it cannot start fresh:
+    /// what was revoked under it would go on. Signing in again makes a new key.
+    #[error("this device's key is the root already; sign in again to start fresh")]
+    RootAlready,
     /// The client was closed.
     #[error("the client is closed")]
     Closed,
@@ -225,7 +235,29 @@ impl From<reqwest::Error> for ChatError {
 
 impl From<harmony_e2ee::E2eeError> for ChatError {
     fn from(err: harmony_e2ee::E2eeError) -> Self {
-        Self::Crypto(err.to_string())
+        match err {
+            harmony_e2ee::E2eeError::RootAlready => Self::RootAlready,
+            err => Self::Crypto(err.to_string()),
+        }
+    }
+}
+
+impl From<LoginError> for ChatError {
+    fn from(err: LoginError) -> Self {
+        match err {
+            LoginError::Denied(_) | LoginError::Timeout => {
+                Self::protocol(format!("the confirmation was not completed: {err}"))
+            }
+            LoginError::StepUpRequired { nonce } => Self::StepUpRequired { nonce },
+            LoginError::Server { status, detail } => Self::Api {
+                status,
+                code: ChatErrorCode::Other(format!("HTTP_{status}")),
+                message: detail,
+                details: Value::Null,
+                retry_after: None,
+            },
+            other => Self::Transport(other.to_string()),
+        }
     }
 }
 
@@ -296,6 +328,18 @@ mod tests {
             ChatErrorCode::AutomodBlocked
         );
         assert_eq!(ChatError::Closed.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn a_stale_revocation_and_a_refused_fresh_start_have_errors_of_their_own() {
+        assert_eq!(
+            ChatErrorCode::parse("STALE_APPROVALS"),
+            ChatErrorCode::StaleApprovals
+        );
+        assert!(matches!(
+            ChatError::from(harmony_e2ee::E2eeError::RootAlready),
+            ChatError::RootAlready
+        ));
     }
 
     #[test]

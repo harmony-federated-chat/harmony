@@ -164,6 +164,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(super) lists: super::members::Lists,
     /// A task that retries the catch-up of pending messages and the queued edits.
     pending_retry: std::sync::atomic::AtomicBool,
+    /// One task at a time tells the groups of revocations.
+    pub(super) telling: Mutex<()>,
 }
 
 /// The pauses before a commit that got no answer is posted again.
@@ -309,6 +311,7 @@ impl<S: ClientStorage> Inner<S> {
             flushing: Mutex::new(()),
             lists: super::members::Lists::default(),
             pending_retry: std::sync::atomic::AtomicBool::new(false),
+            telling: Mutex::new(()),
         }
     }
 
@@ -1120,6 +1123,8 @@ impl<S: ClientStorage> Inner<S> {
                     session_id: data["session_id"].as_str().unwrap_or_default().to_owned(),
                 });
                 self.on_device_add(data);
+                // For its name.
+                self.finish_sign_outs_soon();
                 Ok(())
             }
             "device.approved" if self.home => self.on_device_approved(data).await,
@@ -1394,6 +1399,10 @@ impl<S: ClientStorage> Inner<S> {
                 tracing::warn!(%err, "resynchronising the encryption state failed");
             }
             drop(done);
+            this.tell_revocations_soon();
+            if this.home {
+                this.finish_sign_outs_soon();
+            }
         });
         let _ = crate::rt::timeout(READY_BUDGET, synced).await;
         // Publish the DM request key before saying ready: a request sent right after `Ready`
@@ -2192,6 +2201,8 @@ impl<S: ClientStorage> Inner<S> {
             CommitOutcome::Applied {
                 removed, outgoing, ..
             } => {
+                let people = self.engine.lock().await.take_removed_people();
+                self.ask_about_removed(people);
                 // What fails is still owed: `settle_held` follows.
                 self.post_owed(gid, &outgoing).await;
                 self.tell_people(gid).await;

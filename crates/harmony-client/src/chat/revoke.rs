@@ -1,0 +1,798 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Signing out devices and reporting them lost (§4.2.7, §5.10.7). Ending a session is the home
+//! server's word; what takes the key of a device away for everybody is a statement signed by
+//! another device of the actor (or by the device itself). After it is stored, every group this
+//! device is in is told (§4.6.5), so that a server cannot keep it from the others.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use harmony_core::auth::SessionRecord;
+use harmony_core::fid::Fid;
+use harmony_e2ee::approval::{Revocation, Statements};
+use harmony_e2ee::{ApprovedDevice, OwedRevocation, Revoke};
+use harmony_e2ee::{E2eeEngine, E2eeError, Lookup};
+use reqwest::Method;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use super::client::ChatClient;
+use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::http::Api;
+use super::inner::{ClientStorage, Inner};
+use crate::certs::HttpCertResolver;
+use crate::login::{Hsat, LoginError, SessionsClient, StepUpPrompt};
+use crate::rt::Instant;
+
+/// How long signing out waits for the statement before it goes on without.
+const OWN_LIMIT: Duration = Duration::from_secs(3);
+/// How much of that the other servers get to hear of it.
+const RETIRE_LIMIT: Duration = Duration::from_secs(1);
+/// How often a statement is signed anew because the server's list changed meanwhile.
+const TRIES: u32 = 4;
+/// How long to look at the certificates that say which sessions have ended.
+const CERT_WAIT: Duration = Duration::from_secs(2);
+/// A host ends a session a moment before the statement about it is stored.
+const REMOVAL_WAIT: Duration = Duration::from_secs(3);
+/// Rounds of telling the groups, with a growing pause, before it waits for the next connection.
+const TELL_ROUNDS: u32 = 5;
+
+/// Sessions that were signed out, whose keys are still to be taken away.
+const TO_SIGN_OUT: &str = "sign-out-owed/";
+/// The names of the actor's sessions, for the screen of a device that was signed out.
+const NAMES: &str = "session-names";
+/// Names kept of sessions that have ended.
+const MAX_NAMES: usize = 200;
+
+/// What became of the key of a device that was signed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyRemoval {
+    /// It is revoked: nobody believes it any more.
+    Revoked,
+    /// It had no approved key, so there was nothing to take away.
+    NoKey,
+    /// The session has ended, but the statement could not be stored. The client tries again
+    /// when it connects the next time.
+    Pending,
+    /// The session has ended, but the server is too old to take the key away. After a loss, a
+    /// fresh start is the safe way.
+    Unsupported,
+    /// The session has ended, but this device is not approved itself and cannot take away keys.
+    NotApproved,
+}
+
+/// The backup key after a device was lost, which knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LostBackup {
+    /// There is no key backup.
+    None,
+    /// The lost device knows the current backup key; it still counts.
+    Known,
+    /// Whether this device holds the current backup key could not be told, so no backup key was
+    /// touched.
+    Unchecked,
+}
+
+/// What came of [`ChatClient::report_lost`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LostReport {
+    /// What became of the keys.
+    pub key: KeyRemoval,
+    /// The sessions that were signed out: the lost ones, and those approved through them that
+    /// the user does not know.
+    pub sessions: Vec<String>,
+    /// The backup key.
+    pub backup: LostBackup,
+}
+
+/// What came of [`ChatClient::sign_out_others`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OthersSignedOut {
+    /// How many sessions were ended.
+    pub count: usize,
+    /// What became of their keys.
+    pub key: KeyRemoval,
+}
+
+/// Which device signed this one out, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SignedOutBy {
+    /// The session that signed it. This device's own after a normal sign-out.
+    pub session_id: Option<String>,
+    /// Its name, if this device saw it in the list of sessions before.
+    pub name: Option<String>,
+    /// When it was signed (ms), as the statement says.
+    pub at: u64,
+    /// `signed_out` or `lost`.
+    pub reason: String,
+}
+
+/// Whose keys to take away.
+#[derive(Default)]
+struct Target {
+    sessions: BTreeSet<String>,
+    /// Every session but this one.
+    others: bool,
+    /// Lost: the devices approved through them that stay.
+    lost: Option<BTreeSet<String>>,
+}
+
+struct Taken {
+    key: KeyRemoval,
+    statements: Vec<Revocation>,
+    /// All sessions meant, also those that lose their key only by being approved through a lost
+    /// one.
+    sessions: BTreeSet<String>,
+    backup: LostBackup,
+}
+
+/// The statements of `fid` at its provider, and whether the provider takes revocations.
+async fn served(api: &Api, fid: &str) -> ChatResult<(Statements, bool)> {
+    let answer = api.get(&api_path!("/approvals/{}", fid)).await?;
+    Ok(read_served(&answer))
+}
+
+fn read_served(answer: &Value) -> (Statements, bool) {
+    let statements = answer["items"]
+        .as_array()
+        .map_or_else(Statements::default, |a| Statements::from_items(a));
+    (statements, answer["revocations"] == true)
+}
+
+fn names<S: ClientStorage>(engine: &E2eeEngine<S>) -> ChatResult<BTreeMap<String, String>> {
+    let raw = engine.storage().get(NAMES)?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default())
+}
+
+fn signed_out_here<S: ClientStorage>(
+    engine: &E2eeEngine<S>,
+    statements: &Statements,
+) -> ChatResult<Option<SignedOutBy>> {
+    let Some(found) = engine.revoked_here(statements)? else {
+        return Ok(None);
+    };
+    let name = match &found.by_session {
+        Some(session) => names(engine)?.remove(session),
+        None => None,
+    };
+    Ok(Some(SignedOutBy {
+        session_id: found.by_session,
+        name,
+        at: found.at,
+        reason: found.reason,
+    }))
+}
+
+/// Who signed out the device whose key storage this is, asked without its session, which the
+/// server does not know any more. `None` if no statement says so: the session just ended.
+///
+/// # Errors
+///
+/// If the storage holds no device, or the server at `server_url` cannot be reached.
+pub async fn signed_out_by<S: ClientStorage>(
+    server_url: &str,
+    storage: S,
+) -> ChatResult<Option<SignedOutBy>> {
+    let engine = E2eeEngine::load(storage, Box::new(super::now_ms))?;
+    let url = format!(
+        "{}{}{}",
+        server_url.trim_end_matches('/'),
+        super::http::BASE_PATH,
+        api_path!("/approvals/{}", engine.device().fid)
+    );
+    let http = super::http_client().map_err(ChatError::Transport)?;
+    let response = http.get(url).send().await?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    if !status.is_success() {
+        return Err(ChatError::from_response(status.as_u16(), None, &bytes));
+    }
+    let answer: Value =
+        serde_json::from_slice(&bytes).map_err(|e| ChatError::protocol(e.to_string()))?;
+    signed_out_here(&engine, &read_served(&answer).0)
+}
+
+impl<S: ClientStorage> Inner<S> {
+    async fn sessions(&self) -> ChatResult<SessionsClient> {
+        let hsat = Hsat::new(self.api.token().await?);
+        Ok(SessionsClient::new(
+            self.api.http().clone(),
+            self.api.server(),
+            hsat,
+        )?)
+    }
+
+    /// Whether this device holds the key of the backup the provider has.
+    async fn backup_key(&self) -> LostBackup {
+        let held = match self.engine.lock().await.vault_id() {
+            Ok(held) => held,
+            Err(_) => return LostBackup::Unchecked,
+        };
+        match self.api.get("/vault").await {
+            Ok(info) if held.is_some() && info["vault_id"].as_str() == held.as_deref() => {
+                LostBackup::Known
+            }
+            Err(err) if err.code() == Some(&ChatErrorCode::NotFound) => LostBackup::None,
+            _ => LostBackup::Unchecked,
+        }
+    }
+
+    /// The approved sessions that ended for good: the server gave up their certificates and
+    /// lists them no more. One that is offline or has expired is not: it can come back.
+    async fn ended(&self, approved: &BTreeSet<String>, all: &Statements) -> BTreeSet<String> {
+        let ended = Mutex::new(BTreeSet::new());
+        let look = async {
+            let (Ok(listed), Ok(fid)) = (self.sessions_listed().await, self.me.fid.parse::<Fid>())
+            else {
+                return;
+            };
+            let resolver = HttpCertResolver::new(self.api.http().clone())
+                .with_server(fid.domain(), self.api.server());
+            for session in approved {
+                // It had a certificate when it was approved.
+                let since = (all.approvals.iter())
+                    .filter(|s| s.session_id.as_ref() == Some(session))
+                    .map(|s| s.issued_at / 1000)
+                    .max();
+                let (Some(since), Ok(id)) = (since, session.parse()) else {
+                    continue;
+                };
+                if *session == self.me.session_id || listed.contains(session) {
+                    continue;
+                }
+                match resolver.session_was_ended(&fid, &id, since).await {
+                    Ok(true) => {
+                        ended.lock().await.insert(session.clone());
+                    }
+                    Ok(false) => {}
+                    Err(why) => tracing::debug!(%session, %why, "cannot tell whether it ended"),
+                }
+            }
+        };
+        let _ = crate::rt::timeout(CERT_WAIT, look).await;
+        ended.into_inner()
+    }
+
+    async fn sessions_listed(&self) -> ChatResult<BTreeSet<String>> {
+        let list = self.sessions().await?.list().await?;
+        Ok(list.into_iter().filter_map(|s| s.session_id).collect())
+    }
+
+    /// Signs and stores what takes away the keys of `target`.
+    async fn take_away(&self, target: &Target, prompt: &StepUpPrompt) -> ChatResult<Taken> {
+        let own_only = !target.others
+            && (target.sessions.iter()).all(|session| *session == self.me.session_id);
+        let mut taken = Taken {
+            key: KeyRemoval::NoKey,
+            statements: Vec::new(),
+            sessions: target.sessions.clone(),
+            backup: LostBackup::None,
+        };
+        if target.lost.is_some() {
+            taken.backup = self.backup_key().await;
+        }
+        let mut with_ended = !own_only;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (statements, supported) = served(&self.api, &self.me.fid).await?;
+            if !supported {
+                taken.key = KeyRemoval::Unsupported;
+                return Ok(taken);
+            }
+            let approved = match self.engine.lock().await.approved_sessions(&statements) {
+                Ok(approved) => approved,
+                Err(E2eeError::NotApproved(_)) => {
+                    taken.key = KeyRemoval::NotApproved;
+                    return Ok(taken);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let mut what = Revoke {
+                sessions: target.sessions.clone(),
+                lost: target.lost.clone(),
+                leave_backup: taken.backup != LostBackup::Known,
+                ..Revoke::default()
+            };
+            if target.others {
+                let others = approved.iter().filter(|s| **s != self.me.session_id);
+                what.sessions.extend(others.cloned());
+            }
+            if with_ended {
+                what.ended = self.ended(&approved, &statements).await;
+            }
+            let signed = {
+                let engine = self.engine.lock().await;
+                if let Some(stay) = &target.lost {
+                    let through = engine.approved_through(&statements, &target.sessions);
+                    // An unapproved device cannot revoke; that is said below.
+                    let gone = through
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|d| !d.current && !stay.contains(&d.session_id));
+                    taken.sessions = target.sessions.clone();
+                    taken.sessions.extend(gone.map(|d| d.session_id));
+                } else {
+                    taken.sessions.clone_from(&what.sessions);
+                }
+                engine.revoke(&statements, &what)
+            };
+            let signed = match signed {
+                Ok(signed) => signed,
+                Err(E2eeError::NotApproved(_)) => {
+                    taken.key = KeyRemoval::NotApproved;
+                    return Ok(taken);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if signed.is_empty() {
+                // Also if another device was quicker.
+                taken.key = KeyRemoval::NoKey;
+                return Ok(taken);
+            }
+            let body = json!({ "statements": signed });
+            let stored = self
+                .api
+                .sensitive_with(Method::POST, "/me/approvals", Some(&body), prompt)
+                .await;
+            match stored {
+                Ok(_) => {
+                    taken.key = KeyRemoval::Revoked;
+                    taken.statements = signed;
+                    return Ok(taken);
+                }
+                // The server does not see one of the others as ended. They are extra.
+                Err(ChatError::StepUpRequired { .. })
+                    if target.lost.is_none() && !what.ended.is_empty() =>
+                {
+                    with_ended = false;
+                }
+                // Another device of the actor signed something since the list was read.
+                Err(err)
+                    if attempt < TRIES
+                        && matches!(
+                            err.code(),
+                            Some(
+                                ChatErrorCode::StaleApprovals
+                                    | ChatErrorCode::ValidationFailed
+                                    | ChatErrorCode::SignatureInvalid
+                            )
+                        ) =>
+                {
+                    tracing::debug!(%err, "signing the revocation again");
+                    crate::rt::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Notes what the provider stored: this device keeps to it whatever is served later, and
+    /// every group is told.
+    async fn note_taken(self: &Arc<Self>, signed: &[Revocation]) -> ChatResult<()> {
+        let (statements, _) = served(&self.api, &self.me.fid).await?;
+        self.resolver
+            .forget_approvals(&self.me.fid.parse().map_err(ChatError::crypto)?);
+        {
+            let mut engine = self.engine.lock().await;
+            engine.own_approval(&statements)?;
+            for r in signed {
+                if let Err(err) = engine.owe_revocation(&statements, r) {
+                    tracing::warn!(%err, "the groups are not told of a revocation");
+                }
+            }
+            Self::save(&engine);
+        }
+        if let Some(registry) = self.registry.upgrade() {
+            for host in registry.all() {
+                host.tell_revocations_soon();
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the other servers this client uses that `sessions` are gone, so that they take them
+    /// out of their groups now and not when they next ask the provider (§5.10.6).
+    async fn retire_elsewhere(&self, sessions: &BTreeSet<String>) {
+        let hosts = self.registry.upgrade().map(|r| r.all()).unwrap_or_default();
+        let calls = (hosts.iter().filter(|h| !h.home))
+            .flat_map(|host| sessions.iter().map(move |session| (host, session)))
+            .map(|(host, session)| async move {
+                let path = api_path!("/me/devices/{}/retire", session);
+                match host.api.post(&path, &Value::Null).await {
+                    Err(err) if err.code() != Some(&ChatErrorCode::NotFound) => {
+                        tracing::warn!(%err, host = %host.host, "retiring a device failed");
+                    }
+                    _ => {}
+                }
+            });
+        futures_util::future::join_all(calls).await;
+    }
+
+    fn retire_elsewhere_soon(self: &Arc<Self>, sessions: BTreeSet<String>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            this.retire_elsewhere(&sessions).await;
+        });
+    }
+
+    async fn settle_taken(self: &Arc<Self>, taken: &Taken) {
+        if !taken.statements.is_empty()
+            && let Err(err) = self.note_taken(&taken.statements).await
+        {
+            tracing::warn!(%err, "cannot tell the groups of a revocation");
+        }
+    }
+
+    /// Takes away the keys of sessions that have ended already; what fails is owed.
+    async fn after_sign_out(self: &Arc<Self>, target: &Target) -> ChatResult<KeyRemoval> {
+        self.retire_elsewhere_soon(target.sessions.clone());
+        match self
+            .take_away(target, &StepUpPrompt::with_proof(None))
+            .await
+        {
+            Ok(taken) => {
+                self.settle_taken(&taken).await;
+                if taken.key != KeyRemoval::Unsupported {
+                    self.owe_sign_out(&target.sessions, false).await?;
+                }
+                Ok(taken.key)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "taking away the key of a signed-out device failed");
+                Ok(KeyRemoval::Pending)
+            }
+        }
+    }
+
+    async fn owe_sign_out(&self, sessions: &BTreeSet<String>, owed: bool) -> ChatResult<()> {
+        let engine = self.engine.lock().await;
+        for session in sessions {
+            let key = format!("{TO_SIGN_OUT}{session}");
+            if owed {
+                engine.storage().put(&key, b"1")?;
+            } else {
+                engine.storage().delete(&key)?;
+            }
+        }
+        Self::save(&engine);
+        Ok(())
+    }
+
+    /// What is left of earlier sign-outs, once the home server is connected: the statements that
+    /// could not be stored, and the names of the sessions for later.
+    pub(crate) fn finish_sign_outs_soon(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            if let Err(err) = this.finish_sign_outs().await {
+                tracing::warn!(%err, "finishing earlier sign-outs failed");
+            }
+        });
+    }
+
+    async fn finish_sign_outs(self: &Arc<Self>) -> ChatResult<()> {
+        let list = self.sessions().await?.list().await?;
+        let mut owed: BTreeSet<String> = {
+            let engine = self.engine.lock().await;
+            Self::keep_names(&engine, &list)?;
+            (engine.storage().scan(TO_SIGN_OUT)?.into_iter())
+                .map(|(key, _)| key[TO_SIGN_OUT.len()..].to_owned())
+                .collect()
+        };
+        // One that goes on was not signed out: ending it failed.
+        let going_on: BTreeSet<String> = (list.into_iter().filter_map(|s| s.session_id))
+            .filter(|s| owed.remove(s))
+            .collect();
+        self.owe_sign_out(&going_on, false).await?;
+        if !owed.is_empty() && !self.is_waiting() {
+            let target = Target {
+                sessions: owed,
+                ..Target::default()
+            };
+            self.after_sign_out(&target).await?;
+        }
+        Ok(())
+    }
+
+    fn keep_names(engine: &E2eeEngine<S>, list: &[SessionRecord]) -> ChatResult<()> {
+        let mut names = names(engine)?;
+        let before = names.clone();
+        for s in list {
+            if let (Some(session), Some(name)) = (&s.session_id, &s.client_hint) {
+                names.insert(session.clone(), name.clone());
+            }
+        }
+        let listed = |id: &String| list.iter().any(|s| s.session_id.as_ref() == Some(id));
+        while names.len() > MAX_NAMES.max(list.len()) {
+            let Some(old) = names.keys().find(|id| !listed(id)).cloned() else {
+                break;
+            };
+            names.remove(&old);
+        }
+        if names != before {
+            let raw = serde_json::to_vec(&names).map_err(ChatError::crypto)?;
+            engine.storage().put(NAMES, &raw)?;
+            Self::save(engine);
+        }
+        Ok(())
+    }
+
+    // ---- telling the groups (§4.6.5) ----------------------------------------
+
+    /// Tells the groups at this host of the revocations they are owed.
+    pub(crate) fn tell_revocations_soon(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            // One at a time, or a group is told twice.
+            let _one = this.telling.lock().await;
+            for round in 0..TELL_ROUNDS {
+                match this.tell_revocations().await {
+                    Ok(()) => return,
+                    Err(err) => tracing::debug!(%err, "a group is not told of a revocation yet"),
+                }
+                crate::rt::sleep(Duration::from_secs(2 << round)).await;
+            }
+        });
+    }
+
+    async fn tell_revocations(self: &Arc<Self>) -> ChatResult<()> {
+        let owed = self.engine.lock().await.owed_revocations(&self.host)?;
+        let mut result = Ok(());
+        for which in owed {
+            if let Err(err) = self.tell_group(&which).await {
+                result = Err(err);
+            }
+        }
+        result
+    }
+
+    async fn tell_group(self: &Arc<Self>, which: &OwedRevocation) -> ChatResult<()> {
+        let mut stale = 0;
+        loop {
+            let message = {
+                let mut engine = self.engine.lock().await;
+                let message = engine.revocation_message(which)?;
+                Self::save(&engine);
+                message
+            };
+            let Some(message) = message else {
+                return Ok(());
+            };
+            match self.post_app(&message).await {
+                Ok(()) => {
+                    let mut engine = self.engine.lock().await;
+                    engine.revocation_sent(which, &message.recipients)?;
+                    Self::save(&engine);
+                }
+                // The host has removed the device meanwhile.
+                Err(err) if err.code() == Some(&ChatErrorCode::StaleEpoch) && stale < 5 => {
+                    stale += 1;
+                    self.catch_up(&message.group_id).await?;
+                    crate::rt::sleep(Duration::from_millis(150)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    // ---- whose devices were removed -----------------------------------------
+
+    /// Asks the providers of `people`, of whom a commit removed a device, for their statements:
+    /// the device may have been revoked, and what is known stays known.
+    pub(crate) fn ask_about_removed(&self, people: Vec<String>) {
+        if people.is_empty() {
+            return;
+        }
+        let (engine, resolver) = (Arc::clone(&self.engine), Arc::clone(&self.resolver));
+        let (registry, session) = (self.registry.clone(), self.me.session_id.clone());
+        super::life::spawn(&self.life, async move {
+            crate::rt::sleep(REMOVAL_WAIT).await;
+            let mut revoked = false;
+            for person in people {
+                let (Ok(fid), Ok(session)) = (person.parse(), session.parse()) else {
+                    continue;
+                };
+                resolver.forget_approvals(&fid);
+                let since = Instant::now();
+                while since.elapsed() < Duration::from_secs(10) {
+                    match resolver.approvals(&fid, &session) {
+                        Lookup::Found(statements) => {
+                            revoked |= !statements.revocations.is_empty();
+                            let engine = engine.lock().await;
+                            if let Err(err) = engine.note_statements(&person, &statements) {
+                                tracing::warn!(%err, "cannot keep the statements of a person");
+                            }
+                            Self::save(&engine);
+                            break;
+                        }
+                        Lookup::Pending => crate::rt::sleep(Duration::from_millis(200)).await,
+                        Lookup::NotFound => break,
+                    }
+                }
+            }
+            if revoked && let Some(registry) = registry.upgrade() {
+                let hosts = registry.all();
+                let used: BTreeSet<_> = hosts.iter().flat_map(|h| h.groups_in_use()).collect();
+                if let Some(host) = hosts.first() {
+                    host.look_at_held(used.into_iter().collect());
+                }
+            }
+        });
+    }
+}
+
+impl<S: ClientStorage> ChatClient<S> {
+    /// Signs out this device: takes away its key with a statement of its own, which keeps every
+    /// device it approved, and ends its session. The statement gets 3 seconds; after that the
+    /// session is ended without it. The application then deletes this device's keys. It may call
+    /// this after [`ChatClient::close`].
+    ///
+    /// # Errors
+    ///
+    /// If the session cannot be ended either.
+    pub async fn sign_out(&self) -> ChatResult<KeyRemoval> {
+        let inner = &self.inner;
+        let target = Target {
+            sessions: BTreeSet::from([inner.me.session_id.clone()]),
+            ..Target::default()
+        };
+        let prompt = StepUpPrompt::with_proof(None);
+        let work = async {
+            // The other servers first: after the statement this session proves nothing to them.
+            let retired = inner.retire_elsewhere(&target.sessions);
+            let _ = crate::rt::timeout(RETIRE_LIMIT, retired).await;
+            inner.take_away(&target, &prompt).await
+        };
+        let key = match crate::rt::timeout(OWN_LIMIT, work).await {
+            // The server ended the session with it.
+            Ok(Ok(taken)) if taken.key == KeyRemoval::Revoked => return Ok(taken.key),
+            Ok(Ok(taken)) => taken.key,
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "signing out without a statement");
+                KeyRemoval::Pending
+            }
+            Err(_) => KeyRemoval::Pending,
+        };
+        match inner.sessions().await?.logout().await {
+            // The statement arrived after all.
+            Err(LoginError::Server { status: 401, .. }) if key == KeyRemoval::Pending => {
+                Ok(KeyRemoval::Revoked)
+            }
+            other => Ok(other.map(|()| key)?),
+        }
+    }
+
+    /// Signs out another device that the user still has: ends its session, then takes its key
+    /// away. What it approved stays approved. No confirmation is needed.
+    ///
+    /// # Errors
+    ///
+    /// If the session cannot be ended. If only the statement fails, that is
+    /// [`KeyRemoval::Pending`].
+    pub async fn sign_out_device(&self, session_id: &str) -> ChatResult<KeyRemoval> {
+        let inner = &self.inner;
+        if session_id == inner.me.session_id {
+            return self.sign_out().await;
+        }
+        let target = Target {
+            sessions: BTreeSet::from([session_id.to_owned()]),
+            ..Target::default()
+        };
+        // Before the session ends: this app may be closed in between.
+        inner.owe_sign_out(&target.sessions, true).await?;
+        if let Err(err) = self.end_sessions(&target.sessions).await {
+            inner.owe_sign_out(&target.sessions, false).await?;
+            return Err(err);
+        }
+        inner.after_sign_out(&target).await
+    }
+
+    /// Ends those of `sessions` that the server still lists.
+    async fn end_sessions(&self, sessions: &BTreeSet<String>) -> ChatResult<()> {
+        let client = self.inner.sessions().await?;
+        for record in client.list().await? {
+            if !record.current && record.session_id.is_some_and(|s| sessions.contains(&s)) {
+                match client.revoke(&record.id).await {
+                    // Another device was quicker.
+                    Ok(()) | Err(LoginError::Server { status: 404, .. }) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Signs out every other device and takes their keys away. A sensitive action (core §6.6):
+    /// the user confirms once.
+    ///
+    /// # Errors
+    ///
+    /// If the user does not confirm or the sessions cannot be ended.
+    pub async fn sign_out_others(&self, prompt: &StepUpPrompt) -> ChatResult<OthersSignedOut> {
+        let inner = &self.inner;
+        let mut sessions = inner.sessions_listed().await?;
+        sessions.remove(&inner.me.session_id);
+        let count = inner.sessions().await?.revoke_others(prompt).await?;
+        inner.owe_sign_out(&sessions, true).await?;
+        let target = Target {
+            sessions,
+            others: true,
+            lost: None,
+        };
+        let key = inner.after_sign_out(&target).await?;
+        Ok(OthersSignedOut { count, key })
+    }
+
+    /// The devices that were approved through the devices `sessions`, to ask the user "Are these
+    /// yours?" before [`Self::report_lost`].
+    ///
+    /// # Errors
+    ///
+    /// If the provider cannot be reached or shows no valid root.
+    pub async fn approved_through(&self, sessions: &[String]) -> ChatResult<Vec<ApprovedDevice>> {
+        let (statements, _) = served(self.api(), &self.inner.me.fid).await?;
+        let sessions = sessions.iter().cloned().collect();
+        let engine = self.engine().lock().await;
+        Ok(engine.approved_through(&statements, &sessions)?)
+    }
+
+    /// Takes away the keys of devices that are lost, stolen or not the user's, and of every
+    /// device approved through them that is not in `keep` ([`Self::approved_through`]); this
+    /// device always stays. Their sessions end with it. A sensitive action (core §6.6): the user
+    /// confirms once.
+    ///
+    /// # Errors
+    ///
+    /// If the user does not confirm, or the server cannot be reached; nothing has changed then.
+    pub async fn report_lost(
+        &self,
+        sessions: &[String],
+        keep: &[String],
+        prompt: &StepUpPrompt,
+    ) -> ChatResult<LostReport> {
+        if sessions.contains(&self.inner.me.session_id) {
+            return Err(ChatError::protocol("this device is not lost"));
+        }
+        let target = Target {
+            sessions: sessions.iter().cloned().collect(),
+            others: false,
+            lost: Some(keep.iter().cloned().collect()),
+        };
+        let taken = self.inner.take_away(&target, prompt).await?;
+        self.inner.settle_taken(&taken).await;
+        self.inner.retire_elsewhere_soon(taken.sessions.clone());
+        // Those without an approved key, and all of them at an old server.
+        self.end_sessions(&taken.sessions).await?;
+        Ok(LostReport {
+            key: taken.key,
+            sessions: taken.sessions.into_iter().collect(),
+            backup: taken.backup,
+        })
+    }
+
+    /// Who signed out this device, if a statement says so ([`signed_out_by`] for an application
+    /// that starts after it happened).
+    ///
+    /// # Errors
+    ///
+    /// If the provider cannot be reached.
+    pub async fn signed_out_by(&self) -> ChatResult<Option<SignedOutBy>> {
+        // Without the session, which has ended.
+        let answer: Value = (self.registry)
+            .anonymous_get(
+                &self.inner.host,
+                &api_path!("/approvals/{}", self.inner.me.fid),
+            )
+            .await?;
+        let engine = self.engine().lock().await;
+        signed_out_here(&engine, &read_served(&answer).0)
+    }
+}

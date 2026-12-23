@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::auth::TokenSource;
 use super::error::{ChatError, ChatResult};
-use crate::login::{Hsat, LoginError, StepUpPrompt, run_sensitive};
+use crate::login::{Hsat, StepUpPrompt, run_sensitive};
 use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 
 /// Base path of the extension (spec §1.2).
@@ -56,6 +56,11 @@ impl Api {
             base: format!("{}{base_path}", self.server),
             ..self.clone()
         }
+    }
+
+    /// The token of the session at this server.
+    pub(crate) async fn token(&self) -> ChatResult<String> {
+        self.tokens.token().await
     }
 
     /// The server's URL without the extension's path.
@@ -243,14 +248,7 @@ impl Api {
                 Ok((status, response.bytes().await?.to_vec()))
             }
         })
-        .await
-        .map_err(|e| match e {
-            LoginError::Denied(_) | LoginError::Timeout => {
-                ChatError::protocol(format!("the confirmation was not completed: {e}"))
-            }
-            LoginError::StepUpRequired { nonce } => ChatError::StepUpRequired { nonce },
-            other => ChatError::Transport(other.to_string()),
-        })?;
+        .await?;
         if (200..300).contains(&status) {
             return Ok(serde_json::from_slice(&body).unwrap_or(Value::Null));
         }

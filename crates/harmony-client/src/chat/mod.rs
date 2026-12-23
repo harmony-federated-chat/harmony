@@ -38,6 +38,7 @@ mod moderation;
 mod profiles;
 mod push;
 mod renew;
+mod revoke;
 mod scope;
 mod spaces;
 mod status;
@@ -86,6 +87,7 @@ pub use push::{
     decrypt_push, generate_push_keys,
 };
 pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
+pub use revoke::{KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, signed_out_by};
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]

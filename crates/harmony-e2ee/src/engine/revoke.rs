@@ -44,6 +44,9 @@ pub struct Revoke {
     pub ended: BTreeSet<String>,
     /// The backup key, if it is replaced.
     pub vault: Option<VaultChange>,
+    /// With `lost`: revoke no backup key, because it is not sure that this device holds the
+    /// current one. Otherwise the real one could be revoked for good.
+    pub leave_backup: bool,
 }
 
 /// A device that was approved through a lost one.
@@ -149,7 +152,7 @@ impl<S: Storage> E2eeEngine<S> {
                 let Some(key) = key_of(st) else { continue };
                 let wanted = match st.kind {
                     // Only this device's backup key is known to be the user's.
-                    ApprovalKind::Vault => backup.is_none_or(|b| b == key),
+                    ApprovalKind::Vault => what.leave_backup || backup.is_none_or(|b| b == key),
                     ApprovalKind::Device | ApprovalKind::Root => stay.contains(&key),
                 };
                 if !wanted {
@@ -249,6 +252,18 @@ impl<S: Storage> E2eeEngine<S> {
             }
         }
         Ok(out)
+    }
+
+    /// The sessions whose keys count by these statements, this device's own included.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::NotApproved`] if the statements have no valid root.
+    pub fn approved_sessions(
+        &self,
+        statements: &Statements,
+    ) -> Result<BTreeSet<String>, E2eeError> {
+        Ok(self.own_set(statements)?.sessions())
     }
 
     /// Who took away the key of this device, if somebody did.
