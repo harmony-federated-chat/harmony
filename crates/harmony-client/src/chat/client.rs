@@ -368,9 +368,17 @@ impl<S: ClientStorage> ChatClient<S> {
     /// (its media is closed) and nothing is joined again.
     pub fn close(&self) {
         self.inner.life.end();
+        self.close_voice();
+        for host in self.registry.all() {
+            host.gateway.close();
+        }
+    }
+
+    /// Ends the voice sessions locally, for good: of a client whose session is over, but which
+    /// stays open until it knows who signed this device out ([`super::Event::SignedOut`]).
+    pub fn close_voice(&self) {
         for host in self.registry.all() {
             host.voice_shutdown();
-            host.gateway.close();
         }
     }
 
