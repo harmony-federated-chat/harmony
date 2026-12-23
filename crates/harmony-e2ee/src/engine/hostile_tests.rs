@@ -674,6 +674,55 @@ fn a_leaf_does_not_become_another_device() {
     assert!(is_refused(&r), "{r:?}");
 }
 
+/// The device proposes an update of its own leaf, for another device if its identity was changed.
+fn propose_update(w: &mut World, d: &DeviceRef, gid: &B64) -> CommitEvent {
+    let e = w.engine(d);
+    let mut group = e.active_group(gid).unwrap();
+    let old = e.signer(&e.record(gid).unwrap().mls_key).unwrap();
+    e.rotate_mls_key().unwrap();
+    let new = e.signer(&e.device.mls_key).unwrap();
+    let epoch = group.epoch().as_u64();
+    let (proposal, _) = group
+        .propose_self_update_with_new_signer(
+            &e.provider(),
+            &old,
+            openmls::credentials::NewSignerBundle {
+                signer: &new,
+                credential_with_key: e.credential_with_key().unwrap(),
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    CommitEvent {
+        group_id: gid.clone(),
+        epoch: epoch + 1,
+        commit: mls_out_bytes(&proposal).unwrap(),
+        ..w.host.group(gid).commits.last().unwrap().clone()
+    }
+}
+
+/// E14: the same with an `Update` proposal instead of an update path. One for the own device is
+/// taken.
+#[test]
+fn a_proposal_does_not_make_a_leaf_another_device() {
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let c = propose_update(&mut w, &a, &gid);
+    let r = process(&mut w, &b, &c);
+    assert!(matches!(r, Ok(CommitOutcome::ProposalStored)), "{r:?}");
+
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let a2 = w.add_device(ALICE, "a2");
+    let (identity, cert) = w.identities[&a2].clone();
+    let e = w.engine(&a);
+    e.identity = identity;
+    e.cert = cert;
+    let c = propose_update(&mut w, &a, &gid);
+    let r = process(&mut w, &b, &c);
+    assert!(is_refused(&r), "{r:?}");
+}
+
 /// H2: what a device without approval sends to the personal group is not taken.
 #[test]
 fn a_device_without_approval_syncs_nothing() {
