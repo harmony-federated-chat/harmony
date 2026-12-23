@@ -378,11 +378,8 @@ impl<'a> Change<'a> {
                 return Err(no_chain());
             }
         }
-        if new
-            .revocations
-            .iter()
-            .any(|r| !after.in_force().contains(r))
-        {
+        // One that was stored before may be superfluous by now.
+        if new.revocations.iter().any(|r| !after.applies(r)) {
             return Err(no_chain());
         }
         // Said before, as when an answer was lost: nothing to store.
@@ -486,14 +483,12 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// Whether an earlier revocation took this key away and `r` keeps all that is left of what it
-    /// signed: then naming it again changes nothing. A device does that so that its earlier
-    /// revocations become superfluous.
-    fn says_again(&self, r: &Revocation, key: &[u8; 32]) -> bool {
+    /// Whether `r` keeps every statement by the key that still counts. Without one of them it
+    /// takes away more than it names: other devices, or the backup key, so that anybody could
+    /// register the next one as if it were the first.
+    fn keeps_all_by(&self, r: &Revocation, key: &[u8; 32]) -> bool {
         self.before.as_ref().is_some_and(|b| {
-            b.revoked_by(key).is_some()
-                && (b.statements_by(&[*key]).iter())
-                    .all(|h| r.keep.iter().any(|k| k.as_slice() == h))
+            (b.statements_by(&[*key]).iter()).all(|h| r.keep.iter().any(|k| k.as_slice() == h))
         })
     }
 
@@ -580,9 +575,16 @@ impl<'a> Change<'a> {
             }
         }
         let named = (self.new.revocations.iter())
-            .flat_map(|r| revoked_keys(r).map(move |key| (r, key)))
-            .filter(|(r, key)| !self.says_again(r, key));
-        for (_, key) in named {
+            .flat_map(|r| revoked_keys(r).map(move |key| (r, key)));
+        for (r, key) in named {
+            if !self.keeps_all_by(r, &key) {
+                return Ok(true);
+            }
+            // Naming a revoked key again changes nothing then. A device does that so that its
+            // earlier revocations become superfluous.
+            if before.revoked_by(&key).is_some() {
+                continue;
+            }
             // A key without a session, such as the vault key, has none that ended.
             let mut sessions = self.sessions_of(&key);
             let known = !sessions.is_empty();

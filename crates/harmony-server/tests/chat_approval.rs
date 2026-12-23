@@ -1411,6 +1411,100 @@ async fn while_the_new_key_waits_nobody_plants_another_one() {
     assert_eq!(publish(&w, &bob, json!([st])).await.0, StatusCode::OK);
 }
 
+/// Whoever revokes the key that registered the backup key and does not keep that statement takes
+/// the backup key away unseen, and could then register one of their own.
+#[tokio::test]
+async fn a_backup_key_is_not_taken_away_by_leaving_it_out() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    for later in [false, true] {
+        let (alice, others) = devices(&w, 3).await;
+        let (desktop, laptop, old) = (&others[0].0, &others[1].0, &others[2].0);
+        let mut by_desktop = vec![backup(&w, desktop, IDS[0], 1, true, true).await];
+        let mut seed = 1;
+        if later {
+            // The new key waits for its vault.
+            let gone = [print(&vault_approver_key(&[1; 32]))];
+            let key = vault_approver_key(&[2; 32]);
+            let st = signed(&desktop.key, &desktop.fid, None, &key, "vault");
+            let body = json!([revocation(desktop, &alice, &gone, &[]), st]);
+            by_desktop.push(st);
+            let answer = publish_stepped(&w, desktop, body).await;
+            assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+            seed = 2;
+        }
+        let plant = json!([signed(
+            &laptop.key,
+            &laptop.fid,
+            None,
+            &vault_approver_key(&[9; 32]),
+            "vault"
+        )]);
+        let earlier: Vec<Value> = (served(&w, &alice.fid).await.into_iter())
+            .filter(|s| s.get("revoked").is_some())
+            .collect();
+        sign_out(&w, desktop).await;
+        sign_out(&w, old).await;
+        let desktop_key = print(&desktop.key);
+        for named in [vec![desktop_key], vec![print(&old.key), desktop_key]] {
+            let without = revocation(laptop, &alice, &named, &earlier.iter().collect::<Vec<_>>());
+            assert_eq!(publish(&w, laptop, json!([without])).await.0, NO, "{later}");
+        }
+        assert_eq!(publish(&w, laptop, plant.clone()).await.0, NO, "{later}");
+
+        // With everything the desktop signed no confirmation is needed, and the key stays.
+        let mut keep: Vec<&Value> = earlier.iter().collect();
+        keep.extend(&by_desktop);
+        let whole = revocation(laptop, &alice, &[desktop_key], &keep);
+        let answer = publish(&w, laptop, json!([whole])).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert_eq!(publish(&w, laptop, plant).await.0, NO, "{later}");
+        let still = signed(
+            &vault_approver_key(&[seed; 32]),
+            &laptop.fid,
+            Some(&laptop.session),
+            &laptop.key,
+            "recovery",
+        );
+        let answer = publish(&w, laptop, json!([still])).await;
+        assert_eq!(answer.0, StatusCode::OK, "the key counts: {answer:?}");
+    }
+
+    // The same with the caller's own key: signing itself out takes nobody else along.
+    let (alice, others) = devices(&w, 1).await;
+    let desktop = &others[0].0;
+    let st = backup(&w, desktop, IDS[0], 1, true, true).await;
+    let own = |keep: &[&Value]| json!([revocation(desktop, &alice, &[print(&desktop.key)], keep)]);
+    assert_eq!(publish(&w, desktop, own(&[])).await.0, NO);
+    let answer = publish(&w, desktop, own(&[&st])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+}
+
+/// The answer to a request can get lost, and a later one can say the same and more by the time it
+/// is sent again.
+#[tokio::test]
+async fn a_revocation_that_became_superfluous_is_accepted_again() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 3).await;
+    let key = |i: usize| print(&others[i].0.key);
+    let first = revocation(&alice, &alice, &[key(0)], &[]);
+    let second = revocation(&alice, &alice, &[key(0), key(1)], &[]);
+    for st in [&first, &second] {
+        let answer = publish_stepped(&w, &alice, json!([st])).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    }
+    let before = served(&w, &alice.fid).await;
+    for st in [&first, &second] {
+        let answer = publish(&w, &alice, json!([st])).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    }
+    assert_eq!(served(&w, &alice.fid).await, before);
+    assert!(approved(&w, &others[2].0).await);
+}
+
 /// S1: two devices report different losses, both with the same list in hand.
 #[tokio::test]
 async fn two_losses_at_once_leave_one_backup_key() {
