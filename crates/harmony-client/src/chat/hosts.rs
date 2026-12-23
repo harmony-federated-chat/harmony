@@ -847,7 +847,12 @@ mod tests {
     fn a_host_cannot_pile_up_names() {
         let mut routes = super::Routes::default();
         for i in 0..super::MAX_NAMED {
-            assert!(super::claim(&mut routes, &i.to_string(), "evil.test", false));
+            assert!(super::claim(
+                &mut routes,
+                &i.to_string(),
+                "evil.test",
+                false
+            ));
         }
         assert!(super::claim(&mut routes, "more", "evil.test", false));
         assert_eq!(routes.by_id.len(), super::MAX_NAMED);

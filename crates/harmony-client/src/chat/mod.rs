@@ -90,8 +90,8 @@ pub use push::{
 };
 pub use renew::{RenewEvent, Renewals, RenewingTokenSource};
 pub use revoke::{
-    KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, SignedOutTrace, signed_out_by,
-    signed_out_trace,
+    KeyRemoval, LostBackup, LostReport, OthersSignedOut, SignedOutBy, SignedOutTrace,
+    signed_out_by, signed_out_trace,
 };
 pub use senders::set_sender_wait;
 pub use spaces::UnavailableHost;
