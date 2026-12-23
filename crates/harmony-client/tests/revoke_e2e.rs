@@ -1469,7 +1469,9 @@ impl World {
                 let (_, raw) = s.scan("hk/").unwrap().remove(0);
                 let mut v: Value = serde_json::from_slice(&raw).unwrap();
                 v["entry"]["key"] = b64(&OLD).into();
-                v["entry"]["epoch"] = 9_999_999.into();
+                // Of a group no device is in any more: in their own group a key for an epoch to
+                // come would not count.
+                v["entry"]["group_id"] = b64(b"a group from earlier").into();
                 v["confirmed"] = true.into();
                 s.put("hk/test", &serde_json::to_vec(&v).unwrap()).unwrap();
             })
