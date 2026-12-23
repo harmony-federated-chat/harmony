@@ -214,7 +214,7 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Takes the keys out that are not used yet ([`Self::is_early`]).
-    pub(super) fn drop_early(&self, keys: &mut Vec<(String, StoredKey)>) -> Result<(), E2eeError> {
+    pub(super) fn drop_early(&self, keys: &mut Vec<(String, StoredKey)>) {
         let mut epochs: HashMap<B64, Option<u64>> = HashMap::new();
         for (_, s) in keys.iter().filter(|(_, s)| s.is_received()) {
             if !epochs.contains_key(&s.entry.group_id) {
@@ -227,7 +227,6 @@ impl<S: Storage> E2eeEngine<S> {
         keys.retain(|(_, s)| {
             !(epochs.get(&s.entry.group_id).copied().flatten()).is_some_and(|e| s.is_ahead(e))
         });
-        Ok(())
     }
 
     /// Every key held for a channel and epoch that may be used, the most trusted first.

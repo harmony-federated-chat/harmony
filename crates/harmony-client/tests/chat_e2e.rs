@@ -1003,7 +1003,7 @@ async fn an_edit_of_another_message_leaves_the_original() {
     let far_edit = stored(&w, &elsewhere.id, "edit").await.remove(0);
     let far_message = stored(&w, &elsewhere.id, "message").await.remove(0);
     let reaction = stored(&w, &general, "reaction").await.remove(0);
-    let (of_other, first, last) = (&edits[0], &edits[1], &edits[2]);
+    let (of_other, first, newest) = (&edits[0], &edits[1], &edits[2]);
 
     let list = format!("/channels/{general}/messages");
     let show = |edit: &Value, reactions: Value| {
@@ -1012,9 +1012,9 @@ async fn an_edit_of_another_message_leaves_the_original() {
         m["reactions"] = reactions;
         json!({ "items": [m], "has_more_before": false, "has_more_after": false })
     };
-    let lies = Arc::clone(&w.lies);
+    let answers = Arc::clone(&w.lies);
     let say = |answer: Value| {
-        (lies.write().unwrap().answers).insert(list.clone(), answer);
+        (answers.write().unwrap().answers).insert(list.clone(), answer);
     };
     // Whoever has seen nothing yet: the original stays.
     let mut fresh = w.device(&bob_fid).await;
@@ -1024,13 +1024,13 @@ async fn an_edit_of_another_message_leaves_the_original() {
     }
     say(show(first, json!([])));
     assert_eq!(fresh.texts(&general).await, ["keep it?"]);
-    say(show(last, json!([])));
+    say(show(newest, json!([])));
     assert_eq!(fresh.texts(&general).await, ["keep it!"]);
     // An older edit does not come back.
     say(show(first, json!([])));
     assert_eq!(fresh.texts(&general).await, ["keep it!"]);
     say(show(
-        last,
+        newest,
         json!([{ "tag": reaction["reaction_tag"], "count": 1, "me": false, "sample": reaction }]),
     ));
     let page = fresh
@@ -1042,7 +1042,7 @@ async fn an_edit_of_another_message_leaves_the_original() {
     // Neither edits nor messages of another channel are messages of this one, listed or pinned.
     let foreign = [
         far_edit.clone(),
-        last.clone(),
+        newest.clone(),
         far_message.clone(),
         reaction.clone(),
     ];
@@ -1075,7 +1075,7 @@ async fn an_edit_of_another_message_leaves_the_original() {
             .await)
             .unwrap();
     }
-    for wrong in [&far_edit, last, &reaction] {
+    for wrong in [&far_edit, newest, &reaction] {
         fresh
             .c()
             .event_for_tests("message.create", wrong)

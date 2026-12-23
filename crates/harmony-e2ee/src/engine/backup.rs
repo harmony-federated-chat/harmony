@@ -361,7 +361,7 @@ impl<S: Storage> E2eeEngine<S> {
             };
             held.push((k, s));
         }
-        self.drop_early(&mut held)?;
+        self.drop_early(&mut held);
         let told: HashSet<(B64, u64)> = (held.iter())
             .filter(|(_, s)| s.own_live)
             .map(|(_, s)| (s.entry.group_id.clone(), s.entry.epoch))
