@@ -770,9 +770,10 @@ async fn a_sign_out_with_an_old_list_is_signed_again() {
     assert_eq!(w.approved().await, ids(&[&desktop, &phone]));
 
     // Without anything new it is not tried again for nothing.
-    let mut k = w.home.1.lock().unwrap();
-    (k.brought, k.behind) = (0, 0);
-    drop(k);
+    {
+        let mut k = w.home.1.lock().unwrap();
+        (k.brought, k.behind) = (0, 0);
+    }
     let tablet = w.approved_by(&phone).await;
     let key = phone.client.sign_out().await.unwrap();
     assert_eq!(key, KeyRemoval::Revoked);

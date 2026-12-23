@@ -481,7 +481,10 @@ fn a_commit_that_removes_a_device_says_which() {
     w.pump();
     // For whoever made it, and the others.
     for d in [&a1, &b] {
-        assert_eq!(w.engine(d).take_removed_devices(), [a2.clone()]);
+        assert_eq!(
+            w.engine(d).take_removed_devices(),
+            std::slice::from_ref(&a2)
+        );
         assert_eq!(w.engine(d).take_removed_devices(), []);
     }
 }
