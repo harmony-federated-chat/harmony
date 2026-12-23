@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
+- Web client library: signing out, or a session the server ended, deletes the session's keys from the browser.
+- A server can pile up only so much on a device: IDs it names, waiting history requests and groups nothing was read in.
+- The id of a new encryption group names its server, so another server cannot claim the group.
 - Server: devices can revoke the keys of a device or backup key (`POST /me/approvals` takes signed revocations, §4.2.7). Storing one ends the sessions of those keys. One that takes nothing away, leaves the caller without approval or does not keep an earlier revocation (`STALE_APPROVALS`) is refused, all statements of a request are stored or none, and none may be dated more than 24 hours ahead.
 - Server: whether approving a device needs a confirmation at the login page is decided by who signed it and by the server's own records, no longer by the `via` the caller writes. A script in the web client could approve a session of its own with `via: "recovery"`. A second backup key needs it too.
 - Server: approvals of members from other servers are asked for again every 10 minutes and after one of their certificates was invalidated, not only until they are approved. Revocations seen once stay in force here even if their server leaves them out later. If it does not answer, nothing changes.
