@@ -407,9 +407,27 @@ impl<'a> Change<'a> {
         if !has_root && change.old.approvals.len() + change.new.approvals.len() > MAX_STATEMENTS {
             return Err(ChatError::limit("device approvals"));
         }
+        change.check_roles()?;
         change.check_revocations(&all)?;
         change.check_vault_key()?;
         Ok(change)
+    }
+
+    /// A key is that of a device or of the backup, never both: every device knows the backup key,
+    /// and could take it away as that of a session of its own.
+    fn check_roles(&self) -> ChatResult<()> {
+        let is_vault = |s: &ApprovalStatement| s.kind == ApprovalKind::Vault;
+        let both = self.new.approvals.iter().any(|new| {
+            (self.old.approvals.iter().chain(&self.new.approvals))
+                .any(|s| is_vault(s) != is_vault(new) && s.subject_key == new.subject_key)
+        });
+        if both {
+            return Err(ChatError::validation(
+                "statements",
+                "one key for a device and for the backup",
+            ));
+        }
+        Ok(())
     }
 
     fn check_revocations(&self, all: &Statements) -> ChatResult<()> {
@@ -555,7 +573,12 @@ impl<'a> Change<'a> {
             // The first root, and what comes with it.
             return Ok(false);
         };
+        // However it comes about: without a backup key that counts, any session could register one
+        // of its own as the first.
         let vaults = self.vault_keys();
+        if vaults.iter().any(|k| !self.after.is_approver(k)) {
+            return Ok(true);
+        }
         let mut new_vaults = 0;
         for st in &self.new.approvals {
             let allowed = match (st.kind, &st.session_id) {

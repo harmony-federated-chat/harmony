@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use chat_support::{User, World, code};
 use harmony_core::keys::SigningKey;
 use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement, Revocation, vault_approver_key};
-use harmony_server::chat::{Target, b64u};
+use harmony_server::chat::{CertLookup, Target, b64u};
 use serde_json::{Value, json};
 
 fn now() -> u64 {
@@ -1479,6 +1479,88 @@ async fn a_backup_key_is_not_taken_away_by_leaving_it_out() {
     assert_eq!(publish(&w, desktop, own(&[])).await.0, NO);
     let answer = publish(&w, desktop, own(&[&st])).await;
     assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+}
+
+/// P1: every device knows the backup key, so a script in one can get a certificate for it, make it
+/// a device's key as well and then take it away as that of a session, which nobody confirms.
+#[tokio::test]
+async fn a_backup_key_is_not_taken_away_as_a_devices_key() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    for (later, by_itself) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("later {later}, by itself {by_itself}");
+        let (alice, _) = devices(&w, 0).await;
+        backup(&w, &alice, IDS[0], 1, true, true).await;
+        let seed_now = if later {
+            replace_key(&w, &alice, None, 1, 2).await;
+            2
+        } else {
+            1
+        };
+        let backup_key = vault_approver_key(&[seed_now; 32]);
+        let mut x = w.device_of(&alice);
+        x.key = std::sync::Arc::new(backup_key.clone());
+        let certified = CertLookup::Verified(x.key.verifying_key());
+        w.certs.insert(&x.fid, &x.session, &x.serial, certified);
+        signed_in(&w, &x, "browser", None).await;
+        w.get(&x, "/mls/key-packages/count").await;
+        let as_device = signed(&backup_key, &x.fid, Some(&x.session), &x.key, "recovery");
+        let answer = publish(&w, &x, json!([as_device.clone()])).await;
+        is(&answer, BAD, "VALIDATION_FAILED");
+        let answer = publish_stepped(&w, &x, json!([as_device.clone()])).await;
+        is(&answer, BAD, "VALIDATION_FAILED");
+        let fresh = json!({ "statements": [root(&x)], "reset": true });
+        is(&post_stepped(&w, &x, fresh).await, BAD, "VALIDATION_FAILED");
+
+        // Also if a server took that before it refused it.
+        seed(&w, &alice.fid, "device", &as_device, 1).await;
+        let earlier = served(&w, &alice.fid).await;
+        let by_key: Vec<&Value> = (earlier.iter())
+            .filter(|s| s["signer"] == json!(b64u(&print(&backup_key))))
+            .collect();
+        assert_eq!(by_key.len(), 1, "{case}");
+        let by = if by_itself {
+            &x
+        } else {
+            sign_out(&w, &x).await;
+            &alice
+        };
+        let gone = revocation(by, &alice, &[print(&backup_key)], &by_key);
+        assert_eq!(publish(&w, by, json!([gone])).await.0, NO, "{case}");
+        let key = vault_approver_key(&[9; 32]);
+        let plant = signed(&alice.key, &alice.fid, None, &key, "vault");
+        assert_eq!(publish(&w, &alice, json!([plant])).await.0, NO, "{case}");
+        // With the confirmation it goes.
+        let answer = publish_stepped(&w, by, json!([gone])).await;
+        assert_eq!(answer.0, StatusCode::OK, "{case}: {answer:?}");
+    }
+}
+
+/// The other way round, and both in one request.
+#[tokio::test]
+async fn a_devices_key_is_no_backup_key() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 1).await;
+    for key in [&alice.key, &others[0].0.key] {
+        let st = signed(&alice.key, &alice.fid, None, key, "vault");
+        let answer = publish_stepped(&w, &alice, json!([st])).await;
+        is(&answer, BAD, "VALIDATION_FAILED");
+    }
+    let new = w.device_of(&alice);
+    let both = json!([
+        signed(&alice.key, &alice.fid, None, &new.key, "vault"),
+        approval(&alice, &new, "prompt"),
+    ]);
+    let answer = publish_stepped(&w, &alice, both).await;
+    is(&answer, BAD, "VALIDATION_FAILED");
+    let bob = w.user();
+    w.get(&bob, "/mls/key-packages/count").await;
+    let both = json!([root(&bob), signed(&bob.key, &bob.fid, None, &bob.key, "vault")]);
+    is(&publish(&w, &bob, both).await, BAD, "VALIDATION_FAILED");
+    assert_eq!(served(&w, &alice.fid).await.len(), 2, "nothing was stored");
 }
 
 /// The answer to a request can get lost, and a later one can say the same and more by the time it
