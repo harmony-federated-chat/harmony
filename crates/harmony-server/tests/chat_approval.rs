@@ -1075,3 +1075,348 @@ async fn the_migration_keeps_the_statements_and_allows_revocations() {
     let drop = format!("DROP SCHEMA {schema} CASCADE");
     sqlx::raw_sql(&drop).execute(&mut db).await.unwrap();
 }
+
+// ---- the backup key is replaced (§4.9.4) --------------------------------------------
+
+/// The body of `POST /vault` for the vault key `seed`.
+fn new_vault(id: &str, seed: Option<u8>) -> Value {
+    let mut body = json!({ "vault_id": id, "wrappers": [] });
+    if let Some(seed) = seed {
+        body["approver"] = b64u(&print(&vault_approver_key(&[seed; 32]))).into();
+    }
+    body
+}
+
+fn wrapper(id: &str, vault: Option<&str>) -> Value {
+    let mut w = json!({
+        "id": id, "kind": "recovery", "nonce": b64u(&[1; 24]), "wrapped_key": b64u(&[2; 48]),
+    });
+    if let Some(vault) = vault {
+        w["vault_id"] = vault.into();
+    }
+    w
+}
+
+fn records(vault: Option<&str>) -> Value {
+    let mut body = json!({ "records": [{
+        "id": harmony_server::chat::ulid(), "nonce": b64u(&[3; 24]), "ciphertext": b64u(&[4; 100]),
+    }] });
+    if let Some(vault) = vault {
+        body["vault_id"] = vault.into();
+    }
+    body
+}
+
+/// Registers the vault key `seed` and makes its vault `id`, with a record and maybe a wrapper.
+async fn backup(w: &World, u: &User, id: &str, seed: u8, named: bool, wrapped: bool) -> Value {
+    let key = vault_approver_key(&[seed; 32]);
+    let st = signed(&u.key, &u.fid, None, &key, "vault");
+    let answer = publish_stepped(w, u, json!([st.clone()])).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    let answer = w
+        .post(u, "/vault", new_vault(id, named.then_some(seed)))
+        .await;
+    assert_eq!(answer.0, StatusCode::CREATED, "{answer:?}");
+    fill(w, u, id, wrapped).await;
+    st
+}
+
+async fn fill(w: &World, u: &User, id: &str, wrapped: bool) {
+    if wrapped {
+        let wid = harmony_server::chat::ulid();
+        let path = format!("/vault/wrappers/{wid}");
+        let answer = w.put(u, &path, wrapper(&wid, Some(id))).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    }
+    let answer = w.post(u, "/vault/records", records(Some(id))).await;
+    assert_eq!(answer.0, StatusCode::NO_CONTENT, "{answer:?}");
+}
+
+/// `alice` reports `lost` and puts the vault key `new` in place of `old`.
+async fn replace_key(w: &World, alice: &User, lost: Option<&User>, old: u8, new: u8) -> Value {
+    let key = vault_approver_key(&[new; 32]);
+    let mut gone = vec![print(&vault_approver_key(&[old; 32]))];
+    gone.extend(lost.map(|u| print(&u.key)));
+    let st = signed(&alice.key, &alice.fid, None, &key, "vault");
+    let body = json!([revocation(alice, alice, &gone, &[]), st]);
+    let answer = publish_stepped(w, alice, body).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    answer.1
+}
+
+const IDS: [&str; 3] = [
+    "01HZZZZZZZZZZZZZZZZZZZZZZ1",
+    "01HZZZZZZZZZZZZZZZZZZZZZZ2",
+    "01HZZZZZZZZZZZZZZZZZZZZZZ3",
+];
+
+#[tokio::test]
+async fn a_vault_whose_key_is_revoked_is_frozen_and_stays_readable() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    for named in [true, false] {
+        let (alice, more) = devices(&w, 1).await;
+        let lost = &more[0].0;
+        backup(&w, &alice, IDS[0], 1, named, true).await;
+        let (_, before) = w.get(&alice, "/vault").await;
+        let mut fields: Vec<_> = before.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            ["record_count", "vault_id", "wrappers"],
+            "nothing new while nothing is frozen"
+        );
+        replace_key(&w, &alice, Some(lost), 1, 2).await;
+
+        let (status, vault) = w.get(&alice, "/vault").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&vault["vault_id"], &vault["frozen"]),
+            (&json!(IDS[0]), &json!(true))
+        );
+        assert_eq!(vault["wrappers"].as_array().unwrap().len(), 1);
+        assert_eq!(vault["frozen_vaults"][0]["vault_id"], IDS[0]);
+        let refused = async |vault: Option<&str>| {
+            let wid = harmony_server::chat::ulid();
+            let path = format!("/vault/wrappers/{wid}");
+            let put = w.put(&alice, &path, wrapper(&wid, vault)).await;
+            is(&put, StatusCode::CONFLICT, "VAULT_REPLACED");
+            let post = w.post(&alice, "/vault/records", records(vault)).await;
+            is(&post, StatusCode::CONFLICT, "VAULT_REPLACED");
+        };
+        refused(Some(IDS[0])).await;
+        refused(None).await;
+
+        // The new one next to it. Its key is not the revoked one, and there is only one.
+        let again = w.post(&alice, "/vault", new_vault(IDS[1], Some(1))).await;
+        is(&again, StatusCode::CONFLICT, "VAULT_REPLACED");
+        let made = w.post(&alice, "/vault", new_vault(IDS[1], Some(2))).await;
+        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+        let third = w.post(&alice, "/vault", new_vault(IDS[2], None)).await;
+        is(&third, StatusCode::CONFLICT, "ALREADY_EXISTS");
+        fill(&w, &alice, IDS[1], true).await;
+        fill(&w, &alice, IDS[1], false).await;
+        // Whoever does not say for which vault may mean the old one.
+        refused(Some(IDS[0])).await;
+        refused(None).await;
+
+        let (_, vault) = w.get(&alice, "/vault").await;
+        assert_eq!(vault["vault_id"], IDS[1]);
+        assert_eq!(vault["record_count"], 2);
+        assert!(vault.get("frozen").is_none());
+        let frozen = vault["frozen_vaults"].as_array().unwrap();
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0]["record_count"], 1);
+        assert_eq!(frozen[0]["wrappers"].as_array().unwrap().len(), 1);
+        assert!(frozen[0]["frozen_at"].is_i64() && frozen[0]["finished_at"].is_null());
+        let wid = frozen[0]["wrappers"][0]["id"].as_str().unwrap();
+        let gone = w.delete(&alice, &format!("/vault/wrappers/{wid}")).await;
+        is(&gone, StatusCode::CONFLICT, "VAULT_REPLACED");
+        for (query, n) in [("".to_owned(), 2), (format!("?vault_id={}", IDS[0]), 1)] {
+            let (_, list) = w.get(&alice, &format!("/vault/records{query}")).await;
+            assert_eq!(list["items"].as_array().unwrap().len(), n, "{query}");
+        }
+        let other = format!("/vault/records?vault_id={}", IDS[2]);
+        assert_eq!(w.get(&alice, &other).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn a_vault_is_only_frozen_with_its_own_key() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, more) = devices(&w, 1).await;
+    // A key left over from a vault that was deleted, and the one of the vault there is.
+    let left = vault_approver_key(&[7; 32]);
+    let st = signed(&alice.key, &alice.fid, None, &left, "vault");
+    assert_eq!(
+        publish_stepped(&w, &alice, json!([st])).await.0,
+        StatusCode::OK
+    );
+    backup(&w, &alice, IDS[0], 1, true, true).await;
+    let gone = json!([revocation(
+        &alice,
+        &alice,
+        &[print(&left), print(&more[0].0.key)],
+        &[]
+    )]);
+    assert_eq!(publish_stepped(&w, &alice, gone).await.0, StatusCode::OK);
+    let (_, vault) = w.get(&alice, "/vault").await;
+    assert!(vault.get("frozen").is_none(), "its key still counts");
+    replace_key(&w, &alice, None, 1, 2).await;
+    assert_eq!(w.get(&alice, "/vault").await.1["frozen"], true);
+
+    // One whose key the server was not told, next to a key left over: the request names it.
+    let (bob, _) = devices(&w, 0).await;
+    let st = signed(&bob.key, &bob.fid, None, &left, "vault");
+    assert_eq!(
+        publish_stepped(&w, &bob, json!([st])).await.0,
+        StatusCode::OK
+    );
+    backup(&w, &bob, IDS[0], 1, false, true).await;
+    let revoke = |seed: u8| revocation(&bob, &bob, &[print(&vault_approver_key(&[seed; 32]))], &[]);
+    let body = json!({ "statements": [revoke(1)], "freeze": IDS[0] });
+    let answer = post_stepped(&w, &bob, body).await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    assert_eq!(w.get(&bob, "/vault").await.1["frozen"], true);
+}
+
+#[tokio::test]
+async fn a_vault_key_that_was_revoked_is_never_registered_again() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, _) = devices(&w, 0).await;
+    backup(&w, &alice, IDS[0], 1, true, true).await;
+    replace_key(&w, &alice, None, 1, 2).await;
+    // Everything is lost, a new device starts fresh: the revocation is not served any more.
+    let new = w.device_of(&alice);
+    signed_in(&w, &new, "browser", None).await;
+    w.get(&new, "/mls/key-packages/count").await;
+    let body = json!({ "statements": [root(&new)], "reset": true });
+    assert_eq!(post_stepped(&w, &new, body).await.0, StatusCode::OK);
+    assert_eq!(served(&w, &alice.fid).await.len(), 1);
+    let vault = |seed: u8| {
+        let key = vault_approver_key(&[seed; 32]);
+        json!([signed(&new.key, &new.fid, None, &key, "vault")])
+    };
+    let again = publish_stepped(&w, &new, vault(1)).await;
+    is(&again, StatusCode::CONFLICT, "VAULT_REPLACED");
+    // Nor by an older client that made its vault with it.
+    let made = w.post(&new, "/vault", new_vault(IDS[1], Some(1))).await;
+    is(&made, StatusCode::CONFLICT, "VAULT_REPLACED");
+    assert_eq!(publish(&w, &new, vault(3)).await.0, StatusCode::OK);
+    let made = w.post(&new, "/vault", new_vault(IDS[1], Some(3))).await;
+    assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+    // A key next to that of the vault needs the step-up, though it is newer than the vault.
+    assert_eq!(publish(&w, &new, vault(4)).await.0, NO);
+}
+
+#[tokio::test]
+async fn a_frozen_vault_goes_thirty_days_after_its_replacement_is_finished() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, _) = devices(&w, 0).await;
+    let finish = async |id: &str| {
+        w.post(&alice, "/vault/finished", json!({ "vault_id": id }))
+            .await
+    };
+    let age = async |days: i64| {
+        sqlx::query(
+            "UPDATE chat_vaults SET frozen_at = frozen_at - $2, finished_at = finished_at - $2 \
+             WHERE fid = $1",
+        )
+        .bind(&alice.fid)
+        .bind(days * 86_400_000)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+        w.handle.sweep().await.unwrap();
+    };
+    let frozen = async || {
+        let (_, vault) = w.get(&alice, "/vault").await;
+        vault["frozen_vaults"].as_array().map_or(0, Vec::len)
+    };
+    backup(&w, &alice, IDS[0], 1, true, true).await;
+    is(&finish(IDS[0]).await, StatusCode::NOT_FOUND, "NOT_FOUND");
+    replace_key(&w, &alice, None, 1, 2).await;
+    is(
+        &finish(IDS[0]).await,
+        StatusCode::BAD_REQUEST,
+        "VALIDATION_FAILED",
+    );
+    age(4000).await;
+    assert_eq!(frozen().await, 1, "\"Later\" never starts the 30 days");
+    let made = w.post(&alice, "/vault", new_vault(IDS[1], Some(2))).await;
+    assert_eq!(made.0, StatusCode::CREATED);
+    is(
+        &finish(IDS[0]).await,
+        StatusCode::BAD_REQUEST,
+        "VALIDATION_FAILED",
+    );
+    fill(&w, &alice, IDS[1], false).await;
+    is(
+        &finish(IDS[0]).await,
+        StatusCode::BAD_REQUEST,
+        "VALIDATION_FAILED",
+    );
+    fill(&w, &alice, IDS[1], true).await;
+    age(4000).await;
+    assert_eq!(frozen().await, 1, "not marked");
+
+    assert_eq!(finish(IDS[0]).await.0, StatusCode::NO_CONTENT);
+    age(29).await;
+    assert_eq!(frozen().await, 1);
+    // Said once more: the time does not start anew.
+    assert_eq!(finish(IDS[0]).await.0, StatusCode::NO_CONTENT);
+    age(1).await;
+    assert_eq!(frozen().await, 0, "30 days");
+    let (_, vault) = w.get(&alice, "/vault").await;
+    assert_eq!(
+        (&vault["vault_id"], &vault["record_count"]),
+        (&json!(IDS[1]), &json!(2))
+    );
+    assert!(vault.get("frozen_vaults").is_none());
+    let old = format!("/vault/records?vault_id={}", IDS[0]);
+    assert_eq!(w.get(&alice, &old).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Migration 0246 on a database with vaults in it.
+#[tokio::test]
+async fn the_migration_keeps_the_vaults() {
+    use sqlx::Connection as _;
+    let Ok(url) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
+        return;
+    };
+    let mut db = sqlx::PgConnection::connect(&url).await.unwrap();
+    let schema = format!("mig_{:x}", rand::random::<u64>());
+    let run = async |db: &mut sqlx::PgConnection, sql: &str| sqlx::raw_sql(sql).execute(db).await;
+    run(&mut db, &format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    run(&mut db, &format!("SET search_path TO {schema}"))
+        .await
+        .unwrap();
+    for m in sqlx::migrate!("./migrations").iter() {
+        if m.version == 246 {
+            for sql in [
+                "INSERT INTO chat_vaults VALUES ('a@b.c', 'va', 1), ('d@b.c', 'vd', 2)",
+                "INSERT INTO chat_vault_wrappers VALUES ('a@b.c', 'w', '{}')",
+                "INSERT INTO chat_vault_records VALUES ('a@b.c', 'r', 'n', 'c', 1), \
+                 ('d@b.c', 'r', 'n', 'c', 1)",
+            ] {
+                run(&mut db, sql).await.unwrap();
+            }
+        }
+        sqlx::raw_sql(&m.sql).execute(&mut db).await.unwrap();
+    }
+    let kept: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT fid, vault_id, (SELECT count(*) FROM chat_vault_records r WHERE r.fid = v.fid AND \
+         r.vault_id = v.vault_id), (SELECT count(*) FROM chat_vault_wrappers w WHERE \
+         w.fid = v.fid AND w.vault_id = v.vault_id) FROM chat_vaults v \
+         WHERE frozen_at IS NULL AND approver IS NULL ORDER BY fid",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    let of = |fid: &str, id: &str, w| (fid.to_owned(), id.to_owned(), 1, w);
+    assert_eq!(kept, [of("a@b.c", "va", 1), of("d@b.c", "vd", 0)]);
+    let second = "INSERT INTO chat_vaults (fid, vault_id, created_at) VALUES ('a@b.c', 'x', 1)";
+    assert!(run(&mut db, second).await.is_err(), "one in use at most");
+    run(&mut db, "UPDATE chat_vaults SET frozen_at = 1")
+        .await
+        .unwrap();
+    run(&mut db, second).await.unwrap();
+    run(&mut db, "DELETE FROM chat_vaults").await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_vault_records")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    run(&mut db, &format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

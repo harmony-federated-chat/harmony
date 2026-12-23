@@ -82,12 +82,30 @@ async fn load(db: impl sqlx::PgExecutor<'_>, fid: &str) -> ChatResult<Vec<Value>
 }
 
 /// One at a time for the statements of an actor, until the transaction ends.
-async fn lock(db: &mut PgConnection, fid: &str) -> ChatResult<()> {
+pub(crate) async fn lock(db: &mut PgConnection, fid: &str) -> ChatResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("approvals:{fid}"))
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Whether a revocation of this actor ever named the key, also one from before its newest root:
+/// that one is not served any more, and who had the key still has it.
+pub(crate) async fn was_revoked(
+    db: &mut PgConnection,
+    fid: &str,
+    key: &[u8; 32],
+) -> ChatResult<bool> {
+    let all: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM chat_device_approvals WHERE fid = $1 AND kind = 'revoke'",
+    )
+    .bind(fid)
+    .fetch_all(db)
+    .await?;
+    Ok((all.iter())
+        .filter_map(|s| serde_json::from_str::<Revocation>(s).ok())
+        .any(|r| r.revokes(key)))
 }
 
 /// Whether `issued_at` is further in the future than a clock that is a little off explains.
@@ -125,6 +143,9 @@ struct PublishBody {
     statements: Vec<Value>,
     #[serde(default)]
     reset: bool,
+    /// The vault whose key the request revokes, in case the server was not told that key.
+    #[serde(default)]
+    freeze: Option<String>,
 }
 
 /// `POST /me/approvals`.
@@ -149,7 +170,7 @@ async fn publish(
         .map(|(session, key)| (session, key.fingerprint()))
         .collect();
     let run = async |confirmed| {
-        store(&state, &caller, &new, &certified, body.reset, confirmed)
+        store(&state, &caller, &new, &certified, &body, confirmed)
             .await
             .map_err(IntoResponse::into_response)
     };
@@ -443,6 +464,15 @@ impl<'a> Change<'a> {
             .collect()
     }
 
+    /// The keys of vaults that counted before the request.
+    fn vault_keys(&self) -> BTreeSet<[u8; 32]> {
+        (self.old.approvals.iter())
+            .filter(|s| s.kind == ApprovalKind::Vault)
+            .filter_map(fingerprint)
+            .filter(|k| self.before.as_ref().is_some_and(|b| b.is_approver(k)))
+            .collect()
+    }
+
     /// The keys the caller's session is or was approved with.
     fn own_keys(&self) -> BTreeSet<[u8; 32]> {
         (self.old.approvals.iter().chain(&self.new.approvals))
@@ -486,11 +516,7 @@ impl<'a> Change<'a> {
             // The first root, and what comes with it.
             return Ok(false);
         };
-        let vaults: BTreeSet<_> = (self.old.approvals.iter())
-            .filter(|s| s.kind == ApprovalKind::Vault)
-            .filter_map(fingerprint)
-            .filter(|k| before.is_approver(k))
-            .collect();
+        let vaults = self.vault_keys();
         let mut new_vaults = 0;
         for st in &self.new.approvals {
             let allowed = match (st.kind, &st.session_id) {
@@ -528,9 +554,24 @@ impl<'a> Change<'a> {
         db: &mut PgConnection,
         before: &ApprovalSet,
     ) -> ChatResult<bool> {
+        // One that takes the place of a revoked key is registered long before its vault is made.
+        let of_vault: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT approver FROM chat_vaults WHERE fid = $1 AND frozen_at IS NULL \
+             AND approver IS NOT NULL",
+        )
+        .bind(&self.caller.fid)
+        .fetch_optional(&mut *db)
+        .await?;
+        if of_vault
+            .and_then(|k| k.try_into().ok())
+            .is_some_and(|k: [u8; 32]| before.is_approver(&k))
+        {
+            return Ok(false);
+        }
         let since: Vec<String> = sqlx::query_scalar(
             "SELECT statement FROM chat_device_approvals WHERE fid = $1 AND kind = 'vault' \
-             AND created_at >= COALESCE((SELECT created_at FROM chat_vaults WHERE fid = $1), 0)",
+             AND created_at >= COALESCE( \
+             (SELECT created_at FROM chat_vaults WHERE fid = $1 AND frozen_at IS NULL), 0)",
         )
         .bind(&self.caller.fid)
         .fetch_all(db)
@@ -588,14 +629,25 @@ async fn store(
     caller: &Caller,
     new: &Statements,
     certified: &Certified,
-    reset: bool,
+    body: &PublishBody,
     confirmed: bool,
 ) -> ChatResult<Option<Value>> {
     let fid = &caller.fid;
     let mut tx = state.pool().begin().await?;
     lock(&mut tx, fid).await?;
     let old = Statements::from_items(&load(&mut *tx, fid).await?);
-    let change = Change::weigh(caller, old, new.clone(), reset)?;
+    let change = Change::weigh(caller, old, new.clone(), body.reset)?;
+    for st in &change.new.approvals {
+        if st.kind == ApprovalKind::Vault
+            && let Some(key) = fingerprint(st)
+            && was_revoked(&mut tx, fid, &key).await?
+        {
+            return Err(ChatError::new(
+                ChatCode::VaultReplaced,
+                "this key of the backup was revoked",
+            ));
+        }
+    }
     if !confirmed && change.needs_step_up(&mut tx, certified).await? {
         return Ok(None);
     }
@@ -636,6 +688,13 @@ async fn store(
             st.issued_at,
         )
         .await?;
+    }
+    let revoked: BTreeSet<_> = new.revocations.iter().flat_map(revoked_keys).collect();
+    let vault_keys = change.vault_keys();
+    if vault_keys.iter().any(|k| revoked.contains(k)) {
+        let all = vault_keys.is_subset(&revoked);
+        let keys: Vec<_> = revoked.iter().map(|k| k.to_vec()).collect();
+        super::vault::freeze(&mut tx, fid, &keys, body.freeze.as_deref(), all).await?;
     }
     let ended = change.ended();
     let new_root = before.as_ref().is_some_and(|b| b.root != after.root);

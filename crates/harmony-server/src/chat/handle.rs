@@ -138,6 +138,7 @@ impl ChatHandle {
         mls::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
         super::audit::sweep(&self.state).await?;
+        super::vault::sweep(&self.state).await?;
         self.state.sweep_status().await?;
         self.state.sweep_push();
         self.state.resume_pushes().await?;
