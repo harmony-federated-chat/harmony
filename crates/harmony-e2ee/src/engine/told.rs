@@ -67,6 +67,11 @@ fn unserved(claim: &Claim, served: &BTreeSet<[u8; 32]>) -> Option<B64> {
 }
 
 impl Told {
+    /// Whether the key is doubted while the provider has not answered.
+    pub(super) fn doubts(&self, key: &[u8]) -> bool {
+        self.full || (self.waiting.iter()).any(|w| w.doubted.iter().any(|k| k.as_slice() == key))
+    }
+
     fn claims(&self) -> Vec<Claim> {
         self.waiting.iter().map(|w| w.claim.clone()).collect()
     }
@@ -104,7 +109,7 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(self.storage.get(&format!("{TOLD_PREFIX}{fid}"))?)
     }
 
-    fn told(&self, fid: &str) -> Result<Told, E2eeError> {
+    pub(super) fn told(&self, fid: &str) -> Result<Told, E2eeError> {
         Ok(match self.told_raw(fid)? {
             Some(raw) => serde_json::from_slice(&raw)?,
             None => Told::default(),
@@ -150,9 +155,7 @@ impl<S: Storage> E2eeEngine<S> {
 
     /// Whether the key is doubted while the provider has not answered.
     pub(super) fn is_doubted(&self, fid: &str, key: &[u8]) -> Result<bool, E2eeError> {
-        let told = self.told(fid)?;
-        Ok(told.full
-            || (told.waiting.iter()).any(|w| w.doubted.iter().any(|k| k.as_slice() == key)))
+        Ok(self.told(fid)?.doubts(key))
     }
 
     /// Takes a revocation that came by message, from whomever. Whether devices are doubted for
@@ -196,7 +199,7 @@ impl<S: Storage> E2eeEngine<S> {
         if told.full || known {
             return Ok(false);
         }
-        let served = list.as_ref().map_or_else(BTreeSet::new, hashes);
+        let served = list.as_ref().map_or_else(BTreeSet::new, |l| hashes(l));
         let heard = if list.is_some() {
             // Nothing new if it is all there.
             unserved(&claim, &served).is_some_and(|signer| !told.caught.contains(&signer))
@@ -211,7 +214,7 @@ impl<S: Storage> E2eeEngine<S> {
 
         // What it would take away.
         let complete = list.is_some();
-        let base = list.unwrap_or_else(|| claim.approvals.clone().into());
+        let base = list.unwrap_or_else(|| Statements::from(claim.approvals.clone()).into());
         let judge = |claims: &[Claim]| weigh(&fid, &base, Some(&pin), now, claims);
         let (Judgement::Approvals(plain), Judgement::Approvals(without)) =
             (judge(&[]), judge(&told.claims()))

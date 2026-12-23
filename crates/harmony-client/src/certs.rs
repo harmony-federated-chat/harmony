@@ -77,7 +77,7 @@ struct State {
     entries: HashMap<Key, Entry>,
     inflight: HashSet<Key>,
     /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
-    approvals: HashMap<String, (Statements, Instant)>,
+    approvals: HashMap<String, (Arc<Statements>, Instant)>,
     /// The questions for them under way, by number: the answer to one that is not here any more
     /// is dropped.
     approvals_inflight: HashMap<String, Question>,
@@ -300,7 +300,7 @@ impl HttpCertResolver {
         let (statements, at) = state.approvals.get(fid)?;
         let age = at.elapsed();
         (age < MAX_AGE && (age < APPROVALS_FRESH || names_session(statements, session)))
-            .then(|| statements.clone())
+            .then(|| (**statements).clone())
     }
 }
 
@@ -353,7 +353,7 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
                 .map_or_else(Statements::default, |a| Statements::from_items(a));
             state
                 .approvals
-                .insert(fid.to_string(), (statements, Instant::now()));
+                .insert(fid.to_string(), (Arc::new(statements), Instant::now()));
         }
         Err(why) => tracing::debug!(%fid, %why, "cannot fetch device approvals"),
     }
@@ -427,17 +427,17 @@ impl CertResolver for HttpCertResolver {
                 return lock(&self.shared.state)
                     .approvals
                     .get(&key)
-                    .map_or(Lookup::Pending, |(s, _)| Lookup::Found(s.clone()));
+                    .map_or(Lookup::Pending, |(s, _)| Lookup::Found((**s).clone()));
             }
             self.spawn(task);
         }
         Lookup::Pending
     }
 
-    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+    fn known_approvals(&self, fid: &Fid) -> Option<Arc<Statements>> {
         let state = lock(&self.shared.state);
         let (statements, at) = state.approvals.get(&fid.to_string())?;
-        (at.elapsed() < MAX_AGE).then(|| statements.clone())
+        (at.elapsed() < MAX_AGE).then(|| Arc::clone(statements))
     }
 
     fn ask_approvals(&self, fid: &Fid, _: &SessionId) -> Lookup<Statements> {

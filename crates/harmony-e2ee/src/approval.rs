@@ -364,6 +364,22 @@ pub struct Statements {
     pub revocations: Vec<Revocation>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often statements were hashed and evaluated, which is what costs time.
+    static COUNTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn hashed() -> u32 {
+    COUNTS.with(|c| c.get().0)
+}
+
+#[cfg(test)]
+pub(crate) fn evaluated() -> u32 {
+    COUNTS.with(|c| c.get().1)
+}
+
 impl From<Vec<ApprovalStatement>> for Statements {
     fn from(approvals: Vec<ApprovalStatement>) -> Self {
         Self {
@@ -397,6 +413,8 @@ impl Statements {
     /// Hashes them whole. A name or a signature alone does not say what a statement contains
     /// before that was checked.
     pub(crate) fn digest(&self, h: &mut Sha256) {
+        #[cfg(test)]
+        COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
         let mut put = |bytes: &[u8]| {
             h.update((bytes.len() as u64).to_be_bytes());
             h.update(bytes);
@@ -651,6 +669,8 @@ impl ApprovalSet {
     /// served than is checked, everybody is disputed: what is left out may be the revocation that counts.
     #[must_use]
     pub fn evaluate(fid: &str, statements: &Statements, view: &View<'_>) -> Option<Self> {
+        #[cfg(test)]
+        COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
         let usual =
             |st: &&ApprovalStatement| st.fid == fid && !too_far_ahead(st.issued_at, view.now);
         let approvals: Vec<_> = (statements.approvals.iter())

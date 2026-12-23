@@ -73,7 +73,7 @@ impl CertResolver for Directory {
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
     }
 
-    fn known_approvals(&self, fid: &Fid) -> Option<harmony_e2ee::approval::Statements> {
+    fn known_approvals(&self, fid: &Fid) -> Option<Arc<harmony_e2ee::approval::Statements>> {
         self.1.get()?.known_approvals(fid)
     }
 

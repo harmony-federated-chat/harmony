@@ -66,7 +66,7 @@ impl CertResolver for InTurn<'_> {
         self.resolver.approvals(fid, session_id)
     }
 
-    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+    fn known_approvals(&self, fid: &Fid) -> Option<std::sync::Arc<Statements>> {
         self.resolver.known_approvals(fid)
     }
 

@@ -82,8 +82,9 @@ impl CertResolver for TestResolver {
         }
     }
 
-    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
-        self.1.read().unwrap().get(&fid.to_string()).cloned()
+    fn known_approvals(&self, fid: &Fid) -> Option<Arc<Statements>> {
+        let all = self.1.read().unwrap();
+        all.get(&fid.to_string()).cloned().map(Arc::new)
     }
 
     fn forget_approvals(&self, _: &Fid) {}

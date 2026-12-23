@@ -67,11 +67,11 @@ impl CertResolver for Fetching {
         (self.copy.lock().unwrap().clone()).map_or(Lookup::Pending, Lookup::Found)
     }
 
-    fn known_approvals(&self, fid: &harmony_core::fid::Fid) -> Option<Statements> {
+    fn known_approvals(&self, fid: &harmony_core::fid::Fid) -> Option<Arc<Statements>> {
         if fid.to_string() != ALICE {
             return self.server.known_approvals(fid);
         }
-        self.copy.lock().unwrap().clone()
+        self.copy.lock().unwrap().clone().map(Arc::new)
     }
 
     fn forget_approvals(&self, fid: &harmony_core::fid::Fid) {

@@ -56,7 +56,9 @@ pub trait CertResolver {
     /// The statements of `fid` if there is a copy that [`Self::approvals`] could answer with. This
     /// asks nobody, and starts no question. `None` where no copy is kept; a resolver that answers
     /// [`Lookup::Pending`] must have it, or the devices of messages stay unchecked (§4.8.3).
-    fn known_approvals(&self, _fid: &Fid) -> Option<crate::approval::Statements> {
+    /// It is asked for each message: the same copy should come as the same [`Arc`](std::sync::Arc),
+    /// or it is hashed each time.
+    fn known_approvals(&self, _fid: &Fid) -> Option<std::sync::Arc<crate::approval::Statements>> {
         None
     }
 

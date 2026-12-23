@@ -274,6 +274,8 @@ pub struct ReadyContent {
     pub plaintext: Vec<u8>,
     /// The verification state.
     pub verification: Verification,
+    /// What the certificate alone says: `verification` if the author approved the device.
+    pub certificate: Verification,
     /// Who signed it, to look again later ([`E2eeEngine::sender_state`]).
     pub signer: Signer,
 }
@@ -550,7 +552,7 @@ pub struct E2eeEngine<S: Storage> {
     /// Evaluated approval statements by actor, keyed by a digest of the statements (§4.2.7).
     approval_cache: std::sync::Mutex<HashMap<String, CachedApprovals>>,
     /// What is known of the authors of messages ([`Self::sender_state`]).
-    senders: std::sync::Mutex<HashMap<String, sender::Actor>>,
+    senders: std::sync::Mutex<sender::Actors>,
     /// The identity keys of leaves whose certificates were checked, by their MLS keys, until they
     /// are noted with the group ([`Self::keep_keys`]).
     checked_keys: std::sync::Mutex<HashMap<Vec<u8>, [u8; 32]>>,
@@ -2800,8 +2802,9 @@ impl<S: Storage> E2eeEngine<S> {
         };
         // Shown all the same: hiding it would let a server silence people by keeping the
         // approvals back (§4.8.3).
+        let certificate = verification;
         let verification = match self.sender_state(&signer, resolver) {
-            SenderState::Approved => verification,
+            SenderState::Approved => certificate,
             SenderState::Pending => Verification::ApprovalPending,
             SenderState::Unapproved => Verification::Unapproved,
         };
@@ -2809,6 +2812,7 @@ impl<S: Storage> E2eeEngine<S> {
             payload: content.payload,
             plaintext,
             verification,
+            certificate,
             signer,
         })))
     }
@@ -3215,7 +3219,7 @@ const RESET_PREFIX: &str = "approval-reset/";
 /// Set once a root of the own actor was seen: from then on there is one (§4.2.7).
 const OWN_ROOT_SEEN: &str = "approval-own-root";
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 struct Pin {
     root: B64,
     issued_at: u64,
@@ -3230,6 +3234,65 @@ struct Pin {
     /// The signers of revocations that did not fit: as long as there are any, nobody is approved.
     #[serde(default)]
     overfull: Vec<B64>,
+    /// The date of the first root that was seen, which stays when the root changes (§4.8.3).
+    /// `None` from an older version: `issued_at`, as nothing is known of a root before it.
+    #[serde(default)]
+    first: Option<u64>,
+    /// The devices that were approved before and were signed out, or not taken over by the root
+    /// that came after.
+    #[serde(default)]
+    earlier: Vec<EarlierDevice>,
+}
+
+/// A device that was approved until some time, for its messages from before (§4.8.3).
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+struct EarlierDevice {
+    session: String,
+    key: B64,
+    /// The date of the revocation or of the next root (ms).
+    until: u64,
+}
+
+/// The earlier devices that are kept of an actor, those that were approved last.
+const MAX_EARLIER: usize = 500;
+
+impl Pin {
+    /// The date of the first root and the earlier devices, when `set` takes the place of this.
+    fn past(self, set: &ApprovalSet) -> (u64, Vec<EarlierDevice>) {
+        let first = self.first.unwrap_or(self.issued_at).min(set.root_issued_at);
+        let same_root = self.root.as_slice() == set.root;
+        let pins = if same_root { set.pins() } else { Vec::new() };
+        let mut earlier = self.earlier;
+        for (session, key) in self.devices.into_iter().flatten() {
+            let Ok(hash) = <[u8; 32]>::try_from(key.as_slice()) else {
+                continue;
+            };
+            let until = if !same_root {
+                Some(set.root_issued_at)
+            } else if set.is_fingerprint_approved(&session, &hash) {
+                None
+            } else {
+                // A device that is only disputed, or not served any more, was not signed out.
+                (pins.iter().filter(|r| r.revokes(&hash)))
+                    .map(|r| r.issued_at)
+                    .min()
+            };
+            let Some(until) = until else { continue };
+            match (earlier.iter_mut()).find(|e| e.session == session && e.key == key) {
+                Some(e) => e.until = e.until.max(until),
+                None => earlier.push(EarlierDevice {
+                    session,
+                    key,
+                    until,
+                }),
+            }
+        }
+        if earlier.len() > MAX_EARLIER {
+            earlier.sort_by_key(|e| std::cmp::Reverse(e.until));
+            earlier.truncate(MAX_EARLIER);
+        }
+        (first, earlier)
+    }
 }
 
 /// What an actor's statements come to, given what this device pinned of them.
@@ -3654,10 +3717,20 @@ impl<S: Storage> E2eeEngine<S> {
     /// Evaluates an actor's statements with what this device pinned, and pins what is new: the
     /// root on first sight, a newer root (which is reported as a reset) and revocations.
     fn judge(&self, fid: &str, statements: &Statements) -> Result<Judgement, E2eeError> {
+        self.judge_hashed(fid, statements, &hash_of(statements))
+    }
+
+    /// [`Self::judge`] with the [`hash_of`] the statements.
+    fn judge_hashed(
+        &self,
+        fid: &str,
+        statements: &Statements,
+        hash: &[u8; 32],
+    ) -> Result<Judgement, E2eeError> {
         let key = format!("{PIN_PREFIX}{fid}");
         let now = self.now_ms();
         let raw = self.storage.get(&key)?;
-        let digest = digest_of(statements, raw.as_deref(), self.told_raw(fid)?.as_deref());
+        let digest = digest_of(hash, raw.as_deref(), self.told_raw(fid)?.as_deref());
         if let Some(c) = self.approval_cache().get(fid)
             && c.digest == digest
             && now < c.until
@@ -3676,7 +3749,7 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let raw = self.storage.get(&key)?;
         let cached = CachedApprovals {
-            digest: digest_of(statements, raw.as_deref(), self.told_raw(fid)?.as_deref()),
+            digest: digest_of(hash, raw.as_deref(), self.told_raw(fid)?.as_deref()),
             until: ignored_until(statements, now).min(crowded_until(&judgement, statements, now)),
             judgement: judgement.clone(),
         };
@@ -3694,7 +3767,15 @@ impl<S: Storage> E2eeEngine<S> {
     /// (another root, a new revocation, a contradiction), the actor's devices are looked at again
     /// in every group.
     fn save_pin(&self, fid: &str, old: Option<&Pin>, set: &ApprovalSet) -> Result<(), E2eeError> {
+        let key = format!("{PIN_PREFIX}{fid}");
+        // Also one that is not used any more because of its date: what it knew of the past stays.
+        let last: Option<Pin> = (self.storage.get(&key)?)
+            .map(|raw| serde_json::from_slice(&raw))
+            .transpose()?;
+        let (first, earlier) = last.map_or((set.root_issued_at, Vec::new()), |p| p.past(set));
         let new = Pin {
+            first: Some(first),
+            earlier,
             root: B64(set.root.to_vec()),
             issued_at: set.root_issued_at,
             revocations: set.pins(),
@@ -3720,8 +3801,7 @@ impl<S: Storage> E2eeEngine<S> {
         if look_again {
             self.look_again(fid)?;
         }
-        self.storage
-            .put(&format!("{PIN_PREFIX}{fid}"), &serde_json::to_vec(&new)?)?;
+        self.storage.put(&key, &serde_json::to_vec(&new)?)?;
         Ok(())
     }
 
@@ -3799,10 +3879,18 @@ fn crowded_until(judgement: &Judgement, statements: &Statements, now: u64) -> u6
         .unwrap_or(u64::MAX)
 }
 
-fn digest_of(statements: &Statements, pin: Option<&[u8]>, told: Option<&[u8]>) -> [u8; 32] {
+fn hash_of(statements: &Statements) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     statements.digest(&mut h);
+    h.finalize().into()
+}
+
+/// `statements` is their [`hash_of`], as there may be many of them.
+fn digest_of(statements: &[u8; 32], pin: Option<&[u8]>, told: Option<&[u8]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(statements);
     for part in [pin, told] {
         let part = part.unwrap_or_default();
         h.update((part.len() as u64).to_be_bytes());

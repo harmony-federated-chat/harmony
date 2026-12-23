@@ -72,7 +72,7 @@ impl CertResolver for Directory {
             .map_or(Lookup::NotFound, |r| r.approvals(fid, session_id))
     }
 
-    fn known_approvals(&self, fid: &Fid) -> Option<Statements> {
+    fn known_approvals(&self, fid: &Fid) -> Option<Arc<Statements>> {
         self.1.get()?.known_approvals(fid)
     }
 

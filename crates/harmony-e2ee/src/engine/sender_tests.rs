@@ -18,7 +18,7 @@ const HOUR: u64 = 3_600_000;
 /// kept until somebody asks anew.
 struct Remote {
     provider: TestResolver,
-    copy: Mutex<Option<Statements>>,
+    copy: Mutex<Option<Arc<Statements>>>,
     asked: Mutex<u32>,
 }
 
@@ -37,7 +37,7 @@ impl Remote {
 
     /// The provider answers with what it has now.
     fn answer(&self) {
-        *self.copy.lock().unwrap() = Some(self.provider.statements(ALICE));
+        *self.copy.lock().unwrap() = Some(Arc::new(self.provider.statements(ALICE)));
     }
 }
 
@@ -49,13 +49,13 @@ impl CertResolver for Remote {
     fn approvals(&self, fid: &Fid, _: &SessionId) -> Lookup<Statements> {
         assert_eq!(fid.to_string(), ALICE);
         if let Some(copy) = self.copy.lock().unwrap().clone() {
-            return Lookup::Found(copy);
+            return Lookup::Found((*copy).clone());
         }
         *self.asked.lock().unwrap() += 1;
         Lookup::Pending
     }
 
-    fn known_approvals(&self, _: &Fid) -> Option<Statements> {
+    fn known_approvals(&self, _: &Fid) -> Option<Arc<Statements>> {
         self.copy.lock().unwrap().clone()
     }
 
@@ -377,4 +377,192 @@ fn the_worse_of_a_message_and_its_edit_counts() {
     assert_eq!(Unapproved.with(ApprovalPending), Unapproved);
     assert_eq!(ApprovalPending.with(CurrentVerified), ApprovalPending);
     assert_eq!(RevokedAfter.with(CurrentVerified), RevokedAfter);
+}
+
+/// Alice starts fresh with the new device `z`, at the time it is.
+fn start_fresh(w: &mut World, z: &DeviceRef) {
+    let known = w.resolver.statements(ALICE);
+    let root = w.engine(z).approval_root("reset", &known).unwrap();
+    w.resolver.publish(root);
+}
+
+/// Whoever saw the first root knows which devices were approved under it: the others do not become
+/// verified by a fresh start, and nobody is accused by one.
+#[test]
+fn a_fresh_start_clears_no_earlier_forgery() {
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let (a2, gone) = (w.add_device(ALICE, "a2"), w.add_device(ALICE, "a3"));
+    let x = w.add_unapproved_device(ALICE, "ax");
+    let root = w.resolver.statements(ALICE).approvals[0].issued_at;
+    w.clock.advance(HOUR);
+    let sent = w.clock.ms();
+    let resolver = w.resolver.clone();
+    let good: Vec<_> = [(&a, sent), (&a2, sent), (&gone, sent), (&x, root - 1)]
+        .map(|(d, at)| signed_by(&mut w, &b, d, &gid, at))
+        .into();
+    let bad = signed_by(&mut w, &b, &x, &gid, sent);
+    let after = signed_by(&mut w, &b, &gone, &gid, sent + 3 * HOUR);
+    // Made now, as nobody sends in a group while the devices in it are looked at again.
+    let mut later = Vec::new();
+    for (session, hours) in [("az", 5), ("ay", 7)] {
+        let z = w.add_unapproved_device(ALICE, session);
+        let new = signed_by(&mut w, &b, &z, &gid, sent + hours * HOUR);
+        let late = signed_by(&mut w, &b, &x, &gid, sent + hours * HOUR);
+        later.push((z, new, late));
+    }
+    let all = |w: &mut World, r: &dyn CertResolver| {
+        for env in &good {
+            assert_eq!(seen(w, &b, env, r), Verification::CurrentVerified);
+        }
+    };
+    all(&mut w, &resolver);
+    assert_eq!(seen(&mut w, &b, &bad, &resolver), Verification::Unapproved);
+    let out = w.revocation(&a, &[&gone]);
+    w.resolver.publish_revocation(out);
+    all(&mut w, &resolver);
+    w.clock.advance(3 * HOUR);
+    assert_eq!(
+        seen(&mut w, &b, &after, &resolver),
+        Verification::Unapproved
+    );
+
+    // Twice, as the second one must not forget what the first one knew.
+    for (z, new, late) in later {
+        w.clock.advance(HOUR);
+        start_fresh(&mut w, &z);
+        w.clock.advance(HOUR);
+        assert_eq!(
+            seen(&mut w, &b, &new, &resolver),
+            Verification::CurrentVerified
+        );
+        all(&mut w, &resolver);
+        for env in [&bad, &after] {
+            assert_eq!(
+                seen(&mut w, &b, env, &resolver),
+                Verification::ApprovalPending
+            );
+        }
+        // What it signs now is not approved by anybody.
+        assert_eq!(seen(&mut w, &b, &late, &resolver), Verification::Unapproved);
+    }
+    // The same while the provider is silent, without a question about them, and if it hides all.
+    let r = Remote::new(&w);
+    all(&mut w, &r);
+    assert_eq!(seen(&mut w, &b, &bad, &r), Verification::ApprovalPending);
+    assert_eq!(r.questions(), 0);
+    let served = w.resolver.1.write().unwrap().remove(ALICE).unwrap();
+    all(&mut w, &resolver);
+    assert_eq!(
+        seen(&mut w, &b, &bad, &resolver),
+        Verification::ApprovalPending
+    );
+    w.resolver.1.write().unwrap().insert(ALICE.into(), served);
+    // Who never saw the earlier roots cannot tell.
+    a_stranger(&mut w, &b);
+    all(&mut w, &resolver);
+    assert_eq!(
+        seen(&mut w, &b, &bad, &resolver),
+        Verification::CurrentVerified
+    );
+}
+
+/// What a version from before this one pinned: no date of a first root, no earlier devices.
+#[test]
+fn a_pin_of_an_older_version_accuses_nobody_after_a_fresh_start() {
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let x = w.add_unapproved_device(ALICE, "ax");
+    let root = w.resolver.statements(ALICE).approvals[0].issued_at;
+    w.clock.advance(HOUR);
+    let sent = w.clock.ms();
+    let resolver = w.resolver.clone();
+    let old = signed_by(&mut w, &b, &x, &gid, root - 1);
+    let mine = signed_by(&mut w, &b, &a, &gid, sent);
+    let bad = signed_by(&mut w, &b, &x, &gid, sent);
+    seen(&mut w, &b, &bad, &resolver);
+    let fresh = ["ay", "az"].map(|s| w.add_unapproved_device(ALICE, s));
+    for without_devices in [false, true] {
+        let key = format!("{PIN_PREFIX}{ALICE}");
+        let raw = w.engine(&b).storage().get(&key).unwrap().unwrap();
+        let mut pin: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let fields = pin.as_object_mut().unwrap();
+        fields.remove("first");
+        fields.remove("earlier");
+        if without_devices {
+            fields.remove("devices");
+        }
+        let raw = serde_json::to_vec(&pin).unwrap();
+        w.engine(&b).storage().put(&key, &raw).unwrap();
+        w.clock.advance(HOUR);
+        start_fresh(&mut w, &fresh[usize::from(without_devices)]);
+        let mut see = |env| seen(&mut w, &b, env, &resolver);
+        assert_eq!(see(&old), Verification::CurrentVerified);
+        if without_devices {
+            // Its root was the one after the message: from before the approvals, for all it knows.
+            assert_eq!(see(&mine), Verification::CurrentVerified);
+        } else {
+            assert_eq!(see(&mine), Verification::CurrentVerified);
+            assert_eq!(see(&bad), Verification::ApprovalPending);
+        }
+    }
+}
+
+/// S2: the statements are hashed when they come, not for each message.
+#[test]
+fn many_messages_cost_no_more_than_one() {
+    let mut w = World::new();
+    let (_, b, gid) = community(&mut w);
+    let x = w.add_unapproved_device(ALICE, "ax");
+    let r = Remote::new(&w);
+    let now = w.clock.ms() + 1;
+    let page: Vec<_> = (0..30)
+        .map(|i| signed_by(&mut w, &b, &x, &gid, now + i))
+        .collect();
+    w.clock.advance(HOUR);
+    let mut signers = Vec::new();
+    for env in page {
+        let Decrypted::Ready(ready) = w.engine(&b).decrypt(&env, &r) else {
+            panic!()
+        };
+        signers.push(ready.signer);
+    }
+    r.answer();
+    let before = crate::approval::hashed();
+    let states = w.engine(&b).sender_states(&signers, &r);
+    assert_eq!(states, vec![SenderState::Unapproved; 30]);
+    for signer in &signers {
+        assert_eq!(
+            w.engine(&b).sender_state(signer, &r),
+            SenderState::Unapproved
+        );
+    }
+    assert_eq!(crate::approval::hashed() - before, 1);
+}
+
+/// S2: with a sign-out between any two messages each of them would need a look of its own.
+#[test]
+fn judging_the_past_has_a_limit() {
+    let mut w = World::new();
+    let (a, b, gid) = community(&mut w);
+    let x = w.add_unapproved_device(ALICE, "ax");
+    let resolver = w.resolver.clone();
+    let mut signers = Vec::new();
+    for _ in 0..100 {
+        let r = w.revocation(&x, &[&a]);
+        w.resolver.publish_revocation(r);
+        w.clock.advance(1000);
+        let at = w.clock.ms() + HOUR;
+        let env = signed_by(&mut w, &b, &x, &gid, at);
+        let Decrypted::Ready(ready) = w.engine(&b).decrypt(&env, &resolver) else {
+            panic!()
+        };
+        signers.push(ready.signer);
+    }
+    w.clock.advance(2 * HOUR);
+    let before = crate::approval::evaluated();
+    let states = w.engine(&b).sender_states(&signers, &resolver);
+    assert!(crate::approval::evaluated() - before < 80);
+    assert!(!states.contains(&SenderState::Approved));
+    assert!(states.contains(&SenderState::Unapproved));
 }
