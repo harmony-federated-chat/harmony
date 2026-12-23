@@ -43,7 +43,7 @@ mod file {
 
     use harmony_e2ee::Storage;
 
-    use super::{MemoryStore, Persist, StorageError};
+    use super::{MemoryStore, Persist, Saved, StorageError};
     use crate::seal::{self, SealKey};
 
     /// A file-backed store: one JSON file per device below a data directory, replaced
@@ -63,9 +63,18 @@ mod file {
     /// The hold of a store on its file, shared with its [`FileStoreStop`].
     #[derive(Debug)]
     struct Claim {
-        stopped: bool,
-        /// The locked file beside the store's; the lock goes when it is closed.
+        stopped: Option<Stopped>,
+        /// The locked file beside the store's; the lock goes when it is closed. None also where
+        /// the file system has no locks.
         lock: Option<std::fs::File>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Stopped {
+        /// The keys are deleted: nothing to store any more.
+        Discarded,
+        /// The store is closed and the keys stay: what is not written is refused.
+        Closed,
     }
 
     /// Ends the writing of a [`FileStore`] that a client still holds, so that the file can be
@@ -74,13 +83,40 @@ mod file {
     pub struct FileStoreStop(Arc<Mutex<Claim>>);
 
     impl FileStoreStop {
-        /// Nothing is written any more once this returns; the store goes on in memory, and its
-        /// file can be opened again.
+        /// For keys that are deleted: nothing is written any more once this returns, the store
+        /// goes on in memory without saying so, and its file can be opened again.
         pub fn stop(&self) {
+            self.end(Stopped::Discarded);
+        }
+
+        /// For keys that stay: as [`FileStoreStop::stop`], but [`Persist::persist`] and
+        /// [`Persist::saved`] fail from then on, so that nothing is published that is not on the
+        /// disk.
+        pub fn close(&self) {
+            self.end(Stopped::Closed);
+        }
+
+        fn end(&self, how: Stopped) {
             let mut claim = lock(&self.0);
-            claim.stopped = true;
+            claim.stopped.get_or_insert(how);
             claim.lock = None;
         }
+    }
+
+    const CLOSED: &str = "the key storage is closed";
+
+    /// Whether this says that the file system cannot lock, rather than that something is wrong.
+    fn no_locks(e: &std::io::Error) -> bool {
+        // ENOLCK: an NFS mount without its lock service.
+        let no_lock = if cfg!(any(target_os = "linux", target_os = "android")) {
+            Some(37)
+        } else if cfg!(target_vendor = "apple") {
+            Some(77)
+        } else {
+            None
+        };
+        e.kind() == std::io::ErrorKind::Unsupported
+            || (no_lock.is_some() && e.raw_os_error() == no_lock)
     }
 
     fn lock(claim: &Mutex<Claim>) -> MutexGuard<'_, Claim> {
@@ -89,8 +125,9 @@ mod file {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Locks the file beside `path`, so that no other store writes `path` meanwhile.
-    fn lock_beside(path: &Path) -> Result<std::fs::File, StorageError> {
+    /// Locks the file beside `path`, so that no other store writes `path` meanwhile. None where
+    /// the file system has no locks: there two programs are not kept apart.
+    fn lock_beside(path: &Path) -> Result<Option<std::fs::File>, StorageError> {
         let io = |e: std::io::Error| StorageError(format!("{}: {e}", path.display()));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
@@ -105,9 +142,13 @@ mod file {
         let file = options.open(path.with_extension("json.lock")).map_err(io)?;
         for _ in 0..LOCK_TRIES {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(Some(file)),
                 // A store that was just closed may not be dropped yet.
                 Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
+                Err(std::fs::TryLockError::Error(e)) if no_locks(&e) => {
+                    tracing::warn!(%e, "the key storage cannot be locked here");
+                    return Ok(None);
+                }
                 Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
             }
         }
@@ -193,8 +234,8 @@ mod file {
                 inner,
                 seal,
                 claim: Arc::new(Mutex::new(Claim {
-                    stopped: false,
-                    lock: Some(lock),
+                    stopped: None,
+                    lock,
                 })),
             };
             if migrate {
@@ -231,8 +272,10 @@ mod file {
         fn persist(&self) -> Result<(), StorageError> {
             // Held while it writes: a file is deleted before or after, not in between.
             let claim = lock(&self.claim);
-            if claim.stopped {
-                return Ok(());
+            match claim.stopped {
+                Some(Stopped::Discarded) => return Ok(()),
+                Some(Stopped::Closed) => return Err(StorageError(CLOSED.into())),
+                None => {}
             }
             let io = |e: std::io::Error| StorageError(format!("{}: {e}", self.path.display()));
             let mut bytes = self.inner.export()?;
@@ -261,6 +304,15 @@ mod file {
                 file.sync_all().map_err(io)?;
             }
             std::fs::rename(&tmp, &self.path).map_err(io)
+        }
+
+        fn saved(&self) -> Saved {
+            let closed = matches!(lock(&self.claim).stopped, Some(Stopped::Closed));
+            Box::pin(std::future::ready(if closed {
+                Err(StorageError(CLOSED.into()))
+            } else {
+                Ok(())
+            }))
         }
     }
 
@@ -397,6 +449,38 @@ mod file {
             drop(third);
             std::fs::remove_dir_all(dir.path().join("keys")).unwrap();
             FileStore::open(&path).unwrap();
+        }
+
+        /// A closed store must not say "stored": what waits for it is not published.
+        #[tokio::test]
+        async fn a_closed_store_refuses_and_a_stopped_one_stays_silent() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = FileStore::path_for(&dir.path().join("keys"), "alice@example.org", "s1");
+            let store = FileStore::open(&path).unwrap();
+            store.persist().unwrap();
+            let before = std::fs::read(&path).unwrap();
+            store.stopper().close();
+            store.put("a/1", b"secret").unwrap();
+            assert!(store.persist().is_err());
+            assert!(store.saved().await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // It gives up the file, as a stopped one does.
+            let next = FileStore::open(&path).unwrap();
+            // A sign-out stops silently, and a later close does not change that.
+            next.stopper().stop();
+            next.stopper().close();
+            next.persist().unwrap();
+            next.saved().await.unwrap();
+        }
+
+        #[test]
+        fn only_a_system_without_locks_is_gone_on_without() {
+            use std::io::{Error, ErrorKind};
+            assert!(no_locks(&Error::from(ErrorKind::Unsupported)));
+            #[cfg(target_os = "linux")]
+            assert!(no_locks(&Error::from_raw_os_error(37)), "ENOLCK");
+            assert!(!no_locks(&Error::from(ErrorKind::PermissionDenied)));
+            assert!(!no_locks(&Error::from(ErrorKind::Other)));
         }
 
         #[test]
