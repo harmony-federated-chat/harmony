@@ -480,6 +480,20 @@ fn a_commit_that_removes_a_device_says_whose() {
     }
 }
 
+#[test]
+fn who_has_no_device_left_in_any_group_shares_none() {
+    let mut w = World::new();
+    let (a1, a2, b, one, two) = two_groups(&mut w);
+    let mut shares = |w: &mut World| w.engine(&b).shares_a_group(ALICE).unwrap();
+    assert!(shares(&mut w));
+    for gid in [&one, &two] {
+        assert!(shares(&mut w));
+        w.reconcile(gid, &b, &[], &[a1.clone(), a2.clone()], false);
+        w.pump();
+    }
+    assert!(!shares(&mut w));
+}
+
 /// What bob's client asked for after such a commit stays, whatever the server says later.
 #[test]
 fn what_was_asked_for_after_a_removal_is_pinned() {

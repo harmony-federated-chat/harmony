@@ -2231,7 +2231,7 @@ impl<S: ClientStorage> Inner<S> {
                 removed, outgoing, ..
             } => {
                 let people = self.engine.lock().await.take_removed_people();
-                self.ask_about_removed(people);
+                self.ask_about_removed(gid, people).await;
                 // What fails is still owed: `settle_held` follows.
                 self.post_owed(gid, &outgoing).await;
                 self.tell_people(gid).await;
@@ -2762,7 +2762,7 @@ impl<S: ClientStorage> Inner<S> {
             // The device it takes away holds its groups until the provider has answered.
             AppMessageOutcome::Revocation { doubted, fid, .. } => {
                 if doubted {
-                    self.settle_soon(msg.group_id.clone(), None);
+                    self.settle_in_turn(msg.group_id.clone()).await;
                 }
                 // One of this actor's: the backup key may have been replaced with it.
                 if fid == self.me.fid {

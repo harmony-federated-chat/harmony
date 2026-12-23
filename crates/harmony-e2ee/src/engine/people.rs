@@ -255,6 +255,22 @@ impl<S: Storage> E2eeEngine<S> {
             .collect())
     }
 
+    /// Whether `fid`, somebody else, has a leaf in a group of this device.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn shares_a_group(&self, fid: &str) -> Result<bool, E2eeError> {
+        for (_, raw) in self.storage.scan("group/")? {
+            if let Ok(record) = serde_json::from_slice::<GroupRecord>(&raw)
+                && self.people_in(&record.group_id).contains(fid)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn community_groups(
         &self,
         host: &str,

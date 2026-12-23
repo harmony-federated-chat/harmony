@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use harmony_core::auth::SessionRecord;
 use harmony_core::fid::Fid;
+use harmony_e2ee::B64;
 use harmony_e2ee::approval::{Revocation, Statements};
 use harmony_e2ee::{ApprovedDevice, OwedRevocation, Revoke};
 use harmony_e2ee::{E2eeEngine, E2eeError, Lookup};
@@ -41,6 +42,11 @@ const CERT_WAIT: Duration = Duration::from_secs(2);
 const LATER_CERT_WAIT: Duration = Duration::from_secs(60);
 /// A host ends a session a moment before the statement about it is stored.
 const REMOVAL_WAIT: Duration = Duration::from_secs(3);
+/// How far apart, for each member of the group, those who heard of a removal or a revocation ask
+/// the person's provider: it gets about 50 questions a second from a large group.
+const ASK_APART: Duration = Duration::from_millis(20);
+/// The longest they wait for that.
+const ASK_SPREAD: Duration = Duration::from_secs(60);
 /// Rounds of telling the groups, with a growing pause, before it waits for the next connection.
 const TELL_ROUNDS: u32 = 5;
 
@@ -52,6 +58,12 @@ const TO_LOOK_AT: &str = "sign-out-unsure/";
 const NAMES: &str = "session-names";
 /// Names kept of sessions that have ended.
 const MAX_NAMES: usize = 200;
+
+/// A wait by chance, so that the `members` of a group do not all ask at the same moment.
+fn my_turn(members: usize) -> Duration {
+    let all = ASK_APART.saturating_mul(u32::try_from(members).unwrap_or(u32::MAX));
+    all.min(ASK_SPREAD).mul_f64(rand::random())
+}
 
 /// What became of the key of a device that was signed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -932,22 +944,46 @@ impl<S: ClientStorage> Inner<S> {
 
     // ---- whose devices were removed -----------------------------------------
 
-    /// Asks the providers of `people`, of whom a commit removed a device, for their statements:
-    /// the device may have been revoked, and what is known stays known.
-    pub(crate) fn ask_about_removed(&self, people: Vec<String>) {
+    /// How long this device waits before it asks about somebody in the group.
+    async fn wait_for_turn(&self, gid: &B64) -> Duration {
+        let members = self.engine.lock().await.group_members(gid);
+        my_turn(members.map_or(0, |m| m.len()))
+    }
+
+    /// A member says that a device was revoked, which holds the group until the person's provider
+    /// has answered: settles it, but not everybody at once.
+    pub(crate) async fn settle_in_turn(self: &Arc<Self>, gid: B64) {
+        let wait = self.wait_for_turn(&gid).await;
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            crate::rt::sleep(wait).await;
+            this.settle_soon(gid, None);
+        });
+    }
+
+    /// Asks the providers of `people`, of whom a commit in the group `gid` removed a device, for
+    /// their statements: the device may have been revoked, and what is known stays known. Nobody
+    /// is asked about who has left altogether: that is done when they come back.
+    pub(crate) async fn ask_about_removed(&self, gid: &B64, people: Vec<String>) {
         if people.is_empty() {
             return;
         }
         let (engine, resolver) = (Arc::clone(&self.engine), Arc::clone(&self.resolver));
         let (registry, session) = (self.registry.clone(), self.me.session_id.clone());
+        let own = self.me.fid.clone();
+        let wait = REMOVAL_WAIT + self.wait_for_turn(gid).await;
         super::life::spawn(&self.life, async move {
-            crate::rt::sleep(REMOVAL_WAIT).await;
+            crate::rt::sleep(wait).await;
             let mut revoked = false;
             for person in people {
                 let (Ok(fid), Ok(session)) = (person.parse(), session.parse()) else {
                     continue;
                 };
                 resolver.forget_approvals(&fid);
+                if person != own && matches!(engine.lock().await.shares_a_group(&person), Ok(false))
+                {
+                    continue;
+                }
                 let since = Instant::now();
                 while since.elapsed() < Duration::from_secs(10) {
                     match resolver.approvals(&fid, &session) {
@@ -1207,5 +1243,24 @@ impl<S: ClientStorage> ChatClient<S> {
     /// If the provider cannot be reached.
     pub async fn signed_out_by(&self) -> ChatResult<Option<SignedOutBy>> {
         self.inner.signed_out_by().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_group_does_not_ask_at_the_same_moment() {
+        let waits = |members: usize| (0..2000).map(move |_| my_turn(members));
+        assert!(waits(0).all(|w| w.is_zero()));
+        assert!(waits(5).all(|w| w <= Duration::from_millis(100)));
+        assert!(waits(1_000_000).all(|w| w <= ASK_SPREAD));
+        // 1,000 members take 20 seconds, and no second has far more than its part.
+        let mut seconds = [0; 20];
+        for wait in waits(1000) {
+            seconds[usize::try_from(wait.as_secs()).unwrap().min(19)] += 1;
+        }
+        assert!(seconds.iter().all(|n| (40..200).contains(n)), "{seconds:?}");
     }
 }

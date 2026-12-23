@@ -711,6 +711,29 @@ async fn after_many_sign_outs_a_loss_is_still_taken() {
     assert_eq!(w.approved().await, ids(&[desktop]));
 }
 
+/// S4: somebody who leaves a community altogether is no reason to ask about their devices, but a
+/// device that goes while another one stays is.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_asked_about_who_has_left_altogether() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    let (bob, _) = w.community(&mut [&mut desktop, &mut laptop]).await;
+    let community = bob.client.list_communities().await.unwrap()[0].id.clone();
+    let asked = || w.bobs_way.1.lock().unwrap().asked;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let before = asked();
+    laptop.client.sign_out().await.unwrap();
+    until("bob asks about the laptop", async || asked() > before).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = asked();
+    desktop.client.leave_community(&community).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(asked(), before);
+}
+
 /// A server that does not know revocations gets none; the session ends as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_server_is_sent_no_revocation() {
