@@ -359,8 +359,9 @@ export interface Paged<T> {
  * `NoPasskey` (the backup has no passkey wrapper for the provider's RP), `PrfUnavailable`
  * (the PRF provider failed or was cancelled, `message` says how), `RootAlready` (this device
  * cannot start fresh again: sign in again first), `BackupReplaced` (that code or passkey is from
- * before a loss: it opens the old history and approves nothing) and `BackupKeyMissing` (the new
- * backup key has not arrived here). Other errors are plain. */
+ * before a loss: it opens the old history and approves nothing), `BackupKeyMissing` (the new
+ * backup key has not arrived here) and `BackupForeign` (the backup on the server is not the one
+ * of this account's key: delete it first). Other errors are plain. */
 export type ChatErrorName =
   | "StepUpRequired"
   | "NoVault"
@@ -372,7 +373,8 @@ export type ChatErrorName =
   | "ChannelOpened"
   | "RootAlready"
   | "BackupReplaced"
-  | "BackupKeyMissing";
+  | "BackupKeyMissing"
+  | "BackupForeign";
 /** What became of the key of a device that was signed out: `revoked` (nobody believes it any
  * more), `no_key` (it had none), `pending` (it still counts; the client tries again at every
  * connection), `unsupported` (it still counts; the server is too old) or `not_approved` (it still
@@ -419,6 +421,8 @@ export interface OldBackup {
   has_recovery_code: boolean;
   has_passkey: boolean;
   finished: boolean;
+  /** When it is removed for good (ms), once it is `finished`. */
+  goes_at: number | null;
   read: "unread" | "read" | "partly" | null;
 }
 /** The account's key backup (vault, harmony-chat §4.9). */
@@ -434,6 +438,9 @@ export interface VaultStatus {
   /** The new key has not arrived here from the other devices: one of them makes the new way, or
    * `replaceBackupKey`. */
   waits_for_key: boolean;
+  /** Something is wrong: the backup on the server is not the one of the key that counts, which this
+   * device holds. Nothing goes into it: `deleteVault`, then make a new one. */
+  foreign: boolean;
   /** The backups whose key was replaced. `exists` is only about the one in use. */
   old: OldBackup[];
 }
@@ -748,6 +755,7 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
         ChatError::RootAlready => named_error("RootAlready", &err.to_string()),
         ChatError::BackupReplaced => named_error("BackupReplaced", &err.to_string()),
         ChatError::BackupKeyMissing => named_error("BackupKeyMissing", &err.to_string()),
+        ChatError::BackupForeign => named_error("BackupForeign", &err.to_string()),
         _ => js_error(&err),
     }
 }

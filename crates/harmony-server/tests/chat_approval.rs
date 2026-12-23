@@ -1489,7 +1489,11 @@ async fn a_frozen_vault_goes_thirty_days_after_its_replacement_is_finished() {
     age(4000).await;
     assert_eq!(frozen().await, 1, "not marked");
 
+    let goes_at = async || w.get(&alice, "/vault").await.1["frozen_vaults"][0]["goes_at"].clone();
+    assert!(goes_at().await.is_null(), "it stays until it is finished");
     assert_eq!(finish(IDS[0]).await.0, StatusCode::NO_CONTENT);
+    let left = goes_at().await.as_i64().unwrap() - i64::try_from(now()).unwrap();
+    assert!((29 * 86_400_000..=30 * 86_400_000).contains(&left), "{left}");
     age(29).await;
     assert_eq!(frozen().await, 1);
     // Said once more: the time does not start anew.

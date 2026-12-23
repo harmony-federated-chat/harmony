@@ -427,7 +427,8 @@ mod tests {
                 record_count: 2,
                 has_recovery_code: true,
                 has_passkey: false,
-                finished: false,
+                finished: true,
+                goes_at: Some(7),
                 read: Some(harmony_e2ee::OldVaultRead::Partly),
             }],
             ..Default::default()
@@ -437,10 +438,10 @@ mod tests {
             json!({"type": "backupChanged", "status": {
                 "exists": false, "this_device_holds_key": false, "has_recovery_code": false,
                 "has_passkey": false, "record_count": 0, "needs_new_way": true,
-                "waits_for_key": false, "old": [{
+                "waits_for_key": false, "foreign": false, "old": [{
                     "vault_id": "v1", "frozen_at": 5, "record_count": 2,
-                    "has_recovery_code": true, "has_passkey": false, "finished": false,
-                    "read": "partly"
+                    "has_recovery_code": true, "has_passkey": false, "finished": true,
+                    "goes_at": 7, "read": "partly"
                 }]
             }})
         );

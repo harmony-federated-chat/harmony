@@ -193,6 +193,7 @@ async fn show(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json
         if v.frozen_at.is_some() {
             item["frozen_at"] = v.frozen_at.into();
             item["finished_at"] = v.finished_at.into();
+            item["goes_at"] = v.finished_at.map(|at| at + FROZEN_FOR_MS).into();
         }
         all.push(item);
     }

@@ -1316,6 +1316,13 @@ async fn a_backup_without_a_way_in_is_replaced_silently() {
     assert_eq!(report.backup, LostBackup::Replaced);
     assert!(!needs_new_way(desktop).await);
     w.all_finished().await;
+    let status = desktop.client.vault_status().await.unwrap();
+    let month = 30 * 86_400_000;
+    assert!(status.old[0].finished);
+    assert!(
+        status.old[0].goes_at >= Some(status.old[0].frozen_at + month),
+        "{status:?}"
+    );
     let new = vault_of(desktop).await.unwrap();
     assert!(new.0 != old.0 && new.1 != old.1);
     assert!(has_old(desktop).await);
