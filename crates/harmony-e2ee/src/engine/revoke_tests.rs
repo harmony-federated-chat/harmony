@@ -3,6 +3,8 @@
 
 //! A device of alice takes away the key of another, or its own (§4.2.7), and tells the groups.
 
+#![allow(clippy::similar_names)]
+
 use std::collections::BTreeSet;
 
 use super::hostile_tests::common::World;
@@ -425,13 +427,32 @@ fn a_commit_that_removes_a_device_says_whose() {
     let mut w = World::new();
     let (a1, a2, b, one, _) = two_groups(&mut w);
     for d in [&a1, &b] {
-        assert!(w.engine(d).take_removed_people().is_empty());
+        assert_eq!(w.engine(d).take_removed_people(), [""; 0]);
     }
     w.reconcile(&one, &a1, &[], std::slice::from_ref(&a2), false);
     w.pump();
     // For whoever made it, and the others.
     for d in [&a1, &b] {
         assert_eq!(w.engine(d).take_removed_people(), [ALICE]);
-        assert!(w.engine(d).take_removed_people().is_empty());
+        assert_eq!(w.engine(d).take_removed_people(), [""; 0]);
     }
+}
+
+/// What bob's client asked for after such a commit stays, whatever the server says later.
+#[test]
+fn what_was_asked_for_after_a_removal_is_pinned() {
+    let mut w = World::new();
+    let (a1, a2, b, one, _) = two_groups(&mut w);
+    revoke(&mut w, &a1, &sign_out(&[&a2]));
+    let statements = known(&w);
+    w.engine(&b).note_statements(ALICE, &statements).unwrap();
+    drop_revocations(&w);
+    look(&mut w, &b, &one).unwrap_err();
+    assert_eq!(held(&mut w, &b, &one), Some(a2));
+    // Of somebody nobody has seen nothing is noted.
+    let stranger = w.add_device(BOB, "b2");
+    w.engine(&stranger)
+        .note_statements(ALICE, &statements)
+        .unwrap();
+    assert!(w.engine(&stranger).pin_of(ALICE).unwrap().is_none());
 }
