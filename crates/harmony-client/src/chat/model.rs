@@ -573,6 +573,10 @@ pub struct VaultStatus {
     /// them has to make the new way, or the key is replaced once more
     /// (`ChatClient::replace_backup_key`).
     pub waits_for_key: bool,
+    /// Something is wrong: the backup in use is not the one of the backup key that counts, which
+    /// this device holds. It did not come from the user's devices, or the server has lost the
+    /// right one. Nothing goes into it. The user deletes it and makes a new one.
+    pub foreign: bool,
     /// The backups whose key was replaced: readable still, with what opened them before.
     pub old: Vec<OldBackup>,
 }
@@ -592,6 +596,9 @@ pub struct OldBackup {
     pub has_passkey: bool,
     /// Everything in it is in the new backup. It is removed 30 days after that.
     pub finished: bool,
+    /// When it is removed for good (ms), once it is `finished`: as the server says, 30 days
+    /// after that. Until then it can still be read.
+    pub goes_at: Option<u64>,
     /// How much of it this device has read; `None` without its key.
     pub read: Option<harmony_e2ee::OldVaultRead>,
 }

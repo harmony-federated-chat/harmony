@@ -37,6 +37,8 @@ const RETIRE_LIMIT: Duration = Duration::from_secs(1);
 const TRIES: u32 = 4;
 /// How long to look at the certificates that say which sessions have ended.
 const CERT_WAIT: Duration = Duration::from_secs(2);
+/// The same when nobody waits for it.
+const LATER_CERT_WAIT: Duration = Duration::from_secs(60);
 /// A host ends a session a moment before the statement about it is stored.
 const REMOVAL_WAIT: Duration = Duration::from_secs(3);
 /// Rounds of telling the groups, with a growing pause, before it waits for the next connection.
@@ -44,6 +46,8 @@ const TELL_ROUNDS: u32 = 5;
 
 /// Sessions that were signed out, whose keys are still to be taken away.
 const TO_SIGN_OUT: &str = "sign-out-owed/";
+/// Sessions of which it is not known yet whether they have ended.
+const TO_LOOK_AT: &str = "sign-out-unsure/";
 /// The names of the actor's sessions, for the screen of a device that was signed out.
 const NAMES: &str = "session-names";
 /// Names kept of sessions that have ended.
@@ -57,8 +61,8 @@ pub enum KeyRemoval {
     Revoked,
     /// It had no approved key, so there was nothing to take away.
     NoKey,
-    /// The session has ended, but the statement could not be stored. The client tries again
-    /// when it connects the next time.
+    /// The session has ended, but the statement could not be stored: the key still counts. The
+    /// client tries again when it connects the next time.
     Pending,
     /// The session has ended, but the server is too old to take the key away. After a loss, a
     /// fresh start is the safe way.
@@ -164,6 +168,18 @@ fn read_served(answer: &Value) -> (Statements, bool) {
         .as_array()
         .map_or_else(Statements::default, |a| Statements::from_items(a));
     (statements, answer["revocations"] == true)
+}
+
+/// Whether the user did not confirm what they were asked, or this session is over itself.
+fn not_confirmed(err: &ChatError) -> bool {
+    matches!(
+        err,
+        ChatError::StepUpRequired { .. }
+            | ChatError::Protocol(_)
+            | ChatError::Closed
+            | ChatError::SessionExpired
+            | ChatError::Api { status: 401, .. }
+    )
 }
 
 fn names<S: ClientStorage>(engine: &E2eeEngine<S>) -> ChatResult<BTreeMap<String, String>> {
@@ -325,13 +341,23 @@ impl<S: ClientStorage> Inner<S> {
 
     /// The approved sessions that ended for good: the server gave up their certificates and
     /// lists them no more. One that is offline or has expired is not: it can come back.
-    async fn ended(&self, approved: &BTreeSet<String>, all: &Statements) -> BTreeSet<String> {
+    /// Those of which this could not be told in `time` are the second set.
+    async fn ended(
+        &self,
+        approved: &BTreeSet<String>,
+        all: &Statements,
+        time: Duration,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let ended = Mutex::new(BTreeSet::new());
+        let mut unsure = approved.clone();
+        unsure.remove(&self.me.session_id);
+        let unsure = Mutex::new(unsure);
         let look = async {
             let (Ok(listed), Ok(fid)) = (self.sessions_listed().await, self.me.fid.parse::<Fid>())
             else {
                 return;
             };
+            unsure.lock().await.retain(|s| !listed.contains(s));
             let resolver = HttpCertResolver::new(self.api.http().clone())
                 .with_server(fid.domain(), self.api.server());
             // It had a certificate when it was approved.
@@ -341,26 +367,96 @@ impl<S: ClientStorage> Inner<S> {
                     .map(|s| s.issued_at / 1000)
                     .max()
             };
-            let (resolver, fid, ended) = (&resolver, &fid, &ended);
+            let (resolver, fid, ended, unsure) = (&resolver, &fid, &ended, &unsure);
             // Side by side: one with a long history does not take the time of the others.
             let questions = (approved.iter())
                 .filter(|s| **s != self.me.session_id && !listed.contains(*s))
                 .filter_map(|s| Some((s, since(s)?, s.parse().ok()?)))
                 .map(|(session, since, id)| async move {
-                    match resolver.session_was_ended(fid, &id, since).await {
-                        Ok(true) => {
-                            ended.lock().await.insert(session.clone());
+                    let answer = match resolver.session_was_ended(fid, &id, since).await {
+                        Ok(answer) => answer,
+                        Err(why) => {
+                            tracing::warn!(%session, %why, "cannot tell whether it ended");
+                            return;
                         }
-                        Ok(false) => {}
-                        Err(why) => tracing::warn!(%session, %why, "cannot tell whether it ended"),
+                    };
+                    unsure.lock().await.remove(session);
+                    if answer {
+                        ended.lock().await.insert(session.clone());
                     }
                 });
             futures_util::future::join_all(questions).await;
         };
-        if crate::rt::timeout(CERT_WAIT, look).await.is_err() {
+        if crate::rt::timeout(time, look).await.is_err() {
             tracing::warn!("no time to look at all sessions that may have ended");
         }
-        ended.into_inner()
+        (ended.into_inner(), unsure.into_inner())
+    }
+
+    /// Remembers which of the `approved` sessions are still to be looked at
+    /// ([`Self::look_at_unsure_soon`]).
+    async fn note_unsure(&self, unsure: &BTreeSet<String>) -> ChatResult<()> {
+        let engine = self.engine.lock().await;
+        let before = Self::noted(&engine, TO_LOOK_AT)?;
+        if before.iter().eq(unsure) {
+            return Ok(());
+        }
+        for session in before.iter().filter(|s| !unsure.contains(*s)) {
+            engine.storage().delete(&format!("{TO_LOOK_AT}{session}"))?;
+        }
+        for session in unsure {
+            engine
+                .storage()
+                .put(&format!("{TO_LOOK_AT}{session}"), b"1")?;
+        }
+        Self::save(&engine);
+        Ok(())
+    }
+
+    /// Looks again at the sessions of which it could not be told in time whether they have ended,
+    /// with a growing pause; the next connection goes on with it.
+    fn look_at_unsure_soon(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            for round in 0..TELL_ROUNDS {
+                match this.look_at_unsure().await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(err) => tracing::debug!(%err, "looking for ended sessions failed"),
+                }
+                crate::rt::sleep(Duration::from_secs(2 << round)).await;
+            }
+        });
+    }
+
+    /// Whether nothing is left to look at. The keys of those that have ended are taken away.
+    async fn look_at_unsure(self: &Arc<Self>) -> ChatResult<bool> {
+        let noted = Self::noted(&*self.engine.lock().await, TO_LOOK_AT)?;
+        if noted.is_empty() {
+            return Ok(true);
+        }
+        if self.is_waiting() {
+            return Ok(false);
+        }
+        let (statements, _) = served(&self.api, &self.me.fid).await?;
+        let approved = (self.engine.lock().await).approved_sessions(&statements)?;
+        let left = (noted.into_iter())
+            .filter(|s| approved.contains(s))
+            .collect();
+        let (ended, unsure) = self.ended(&left, &statements, LATER_CERT_WAIT).await;
+        if !ended.is_empty() {
+            // From here on they are owed like any other sign-out.
+            self.owe_sign_out(&ended, true).await?;
+        }
+        self.note_unsure(&unsure).await?;
+        if !ended.is_empty() {
+            let target = Target {
+                sessions: ended,
+                ..Target::default()
+            };
+            self.after_sign_out(&target).await?;
+        }
+        Ok(unsure.is_empty())
     }
 
     async fn sessions_listed(&self) -> ChatResult<BTreeSet<String>> {
@@ -437,7 +533,9 @@ impl<S: ClientStorage> Inner<S> {
                 what.sessions.extend(others.cloned());
             }
             if with_ended {
-                what.ended = self.ended(&approved, &statements).await;
+                let (ended, unsure) = self.ended(&approved, &statements, CERT_WAIT).await;
+                what.ended = ended;
+                self.note_unsure(&unsure).await?;
             }
             if !about_backup {
                 taken.sessions.clone_from(&what.sessions);
@@ -647,8 +745,12 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     fn owed_sign_outs(engine: &E2eeEngine<S>) -> ChatResult<Vec<String>> {
-        Ok((engine.storage().scan(TO_SIGN_OUT)?.into_iter())
-            .map(|(key, _)| key[TO_SIGN_OUT.len()..].to_owned())
+        Self::noted(engine, TO_SIGN_OUT)
+    }
+
+    fn noted(engine: &E2eeEngine<S>, at: &str) -> ChatResult<Vec<String>> {
+        Ok((engine.storage().scan(at)?.into_iter())
+            .map(|(key, _)| key[at.len()..].to_owned())
             .collect())
     }
 
@@ -684,6 +786,7 @@ impl<S: ClientStorage> Inner<S> {
             if let Err(err) = this.finish_sign_outs().await {
                 tracing::warn!(%err, "finishing earlier sign-outs failed");
             }
+            this.look_at_unsure_soon();
         });
     }
 
@@ -936,7 +1039,9 @@ impl<S: ClientStorage> ChatClient<S> {
             inner.owe_sign_out(&target.sessions, false).await?;
             return Err(err);
         }
-        inner.after_sign_out(&target).await
+        let key = inner.after_sign_out(&target).await;
+        inner.look_at_unsure_soon();
+        key
     }
 
     /// Ends those of `sessions` that the server still lists.
@@ -972,6 +1077,7 @@ impl<S: ClientStorage> ChatClient<S> {
             ..Target::default()
         };
         let key = inner.after_sign_out(&target).await?;
+        inner.look_at_unsure_soon();
         Ok(OthersSignedOut { count, key })
     }
 
@@ -992,7 +1098,9 @@ impl<S: ClientStorage> ChatClient<S> {
     /// device approved through them that is not in `keep` ([`Self::approved_through`]); this
     /// device always stays. Their sessions end with it. A sensitive action (core §6.6): the user
     /// confirms once. The backup key, which a lost device knows, is replaced with it
-    /// ([`LostReport::backup`]); the backup so far stays readable.
+    /// ([`LostReport::backup`]); the backup so far stays readable. If the statement cannot be
+    /// stored, the sessions end all the same: then the key is [`KeyRemoval::Pending`], still counts
+    /// and is taken away later ([`Self::pending_sign_outs`]).
     ///
     /// # Errors
     ///
@@ -1013,7 +1121,12 @@ impl<S: ClientStorage> ChatClient<S> {
             lost: Some(keep.iter().cloned().collect()),
             backup: false,
         };
-        let taken = self.inner.take_away_lost(&target, prompt).await?;
+        let taken = match self.inner.take_away_lost(&target, prompt).await {
+            Ok(taken) => taken,
+            Err(err) if not_confirmed(&err) => return Err(err),
+            Err(err) => return self.end_lost(&target, err).await,
+        };
+        self.inner.look_at_unsure_soon();
         self.inner.retire_elsewhere_soon(taken.sessions.clone());
         // Those without an approved key, and all of them at an old server.
         if let Err(err) = self.end_sessions(&taken.sessions).await {
@@ -1027,6 +1140,35 @@ impl<S: ClientStorage> ChatClient<S> {
             key: taken.key,
             sessions: taken.sessions.into_iter().collect(),
             backup: taken.backup,
+        })
+    }
+
+    /// The statement about a loss could not be stored: whoever has the devices is thrown out all
+    /// the same. Their keys are owed like those of a sign-out.
+    async fn end_lost(&self, target: &Target, why: ChatError) -> ChatResult<LostReport> {
+        tracing::warn!(err = %why, "a loss without its statement");
+        let mut sessions = target.sessions.clone();
+        let lost: Vec<String> = sessions.iter().cloned().collect();
+        let keep = target.lost.as_ref();
+        if let Ok(through) = self.approved_through(&lost).await {
+            sessions.extend(
+                (through.into_iter())
+                    .filter(|d| !d.current && !keep.is_some_and(|k| k.contains(&d.session_id)))
+                    .map(|d| d.session_id),
+            );
+        }
+        self.inner.owe_sign_out(&sessions, true).await?;
+        if let Err(err) = self.end_sessions(&sessions).await {
+            tracing::warn!(%err, "ending the sessions of lost devices failed");
+            self.inner.owe_sign_out(&sessions, false).await?;
+            return Err(why);
+        }
+        self.inner.retire_elsewhere_soon(sessions.clone());
+        self.inner.tell_pending(&*self.engine().lock().await)?;
+        Ok(LostReport {
+            key: KeyRemoval::Pending,
+            sessions: sessions.into_iter().collect(),
+            backup: self.inner.backup_key().await,
         })
     }
 

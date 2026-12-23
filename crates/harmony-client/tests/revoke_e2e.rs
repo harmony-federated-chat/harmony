@@ -29,7 +29,7 @@ use harmony_client::chat::{
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::IdCsr;
 use harmony_core::keys::SigningKey;
-use harmony_e2ee::approval::{ApprovalSet, Statements, View};
+use harmony_e2ee::approval::{ApprovalSet, Revocation, Statements, View};
 use harmony_e2ee::{MemoryStore, Storage as _};
 use harmony_server::chat::{ChatServices, HeaderSensitive, extension_with_handle};
 use harmony_server::federation::FederatedCerts;
@@ -583,6 +583,132 @@ async fn a_sign_out_without_its_statement_is_finished_at_the_next_start() {
         w.approved().await == ids(&[&again])
     })
     .await;
+}
+
+/// The certificates are not answered in time: which session has ended is asked again by itself,
+/// also after a restart, and nobody who is only away loses the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_could_not_be_checked_is_looked_at_again() {
+    for restarted in [false, true] {
+        let Some(w) = World::new(false).await else {
+            return;
+        };
+        let desktop = w.alice().await;
+        let laptop = w.approved_by(&desktop).await;
+        let offline = w.approved_by(&desktop).await;
+        let gone = w.approved_by(&desktop).await;
+        offline.client.close();
+        gone.client.close();
+        w.home.1.lock().unwrap().old = true;
+        gone.client.sign_out().await.unwrap();
+        w.home.1.lock().unwrap().old = false;
+        w.home.1.lock().unwrap().slow_certs = Duration::from_mins(1);
+        let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+        assert_eq!(key, KeyRemoval::Revoked);
+        assert_eq!(w.approved().await, ids(&[&desktop, &offline, &gone]));
+        let desktop = if restarted {
+            w.home.1.lock().unwrap().slow_certs = Duration::ZERO;
+            w.restart(desktop).await
+        } else {
+            w.home.1.lock().unwrap().slow_certs = Duration::ZERO;
+            desktop
+        };
+        until("the key of the one that ended is gone", async || {
+            w.approved().await == ids(&[&desktop, &offline])
+        })
+        .await;
+        until("nothing is left to look at", async || {
+            let left = (desktop.client)
+                .storage_for_tests(|s| s.scan("sign-out-unsure/").unwrap().len())
+                .await;
+            left == 0
+        })
+        .await;
+        assert_eq!(
+            desktop.client.pending_sign_outs().await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// M1: a loss of which the statement cannot be stored ends the session all the same, says that the
+/// key still counts, and takes it away later. Without the confirmation nothing happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_ends_the_session_also_without_its_statement() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(4).await;
+    let phone = all.remove(1);
+    let [desktop, friend, tablet] = &all[..] else {
+        unreachable!()
+    };
+    let lost = [phone.id()];
+    let err = desktop.client.report_lost(&lost, &[], &unasked()).await;
+    // This test's server asks without a proper nonce.
+    assert!(matches!(err, Err(ChatError::Api { status: 401, .. })), "{err:?}");
+    assert!(!w.ended(&phone).await);
+
+    w.home.1.lock().unwrap().refuses = true;
+    let report = (desktop.client)
+        .report_lost(&lost, &[friend.id(), tablet.id()], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.key, KeyRemoval::Pending);
+    assert_eq!(report.sessions, lost);
+    assert_eq!(report.backup, LostBackup::Known);
+    assert!(w.ended(&phone).await && !w.ended(friend).await);
+    assert!(w.approved().await.contains(&phone.id()));
+    assert_eq!(desktop.client.pending_sign_outs().await.unwrap(), lost);
+
+    w.home.1.lock().unwrap().refuses = false;
+    let again = w.restart(all.remove(0)).await;
+    until("the key of the phone is taken away", async || {
+        !w.approved().await.contains(&phone.id())
+    })
+    .await;
+    until("nothing is pending", async || {
+        again.client.pending_sign_outs().await.unwrap().is_empty()
+    })
+    .await;
+}
+
+/// M1: a device that revoked as often as it may goes on with the next one, and a loss works.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_many_sign_outs_a_loss_is_still_taken() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    // As this device signed them before it named the earlier keys again.
+    let key = &desktop.actor.key;
+    let root = key.verifying_key().fingerprint();
+    for n in 1..=25_u8 {
+        let old = [[n; 32]];
+        let st = Revocation::sign(key, "alice@a.test", &root, &old, &[], "signed_out", 1).unwrap();
+        sqlx::query(
+            "INSERT INTO chat_device_approvals \
+             (fid, kind, statement, signature_hash, issued_at, created_at) \
+             VALUES ('alice@a.test', 'revoke', $1, sha256($1::bytea), 1, 1)",
+        )
+        .bind(String::from_utf8(st.to_jcs().unwrap()).unwrap())
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    }
+    let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    assert_eq!(key, KeyRemoval::Revoked);
+    let report = (desktop.client)
+        .report_lost(&[phone.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.key, KeyRemoval::Revoked);
+    assert_eq!(report.backup, LostBackup::NeedsNewWay);
+    assert!(w.ended(phone).await);
+    assert_eq!(w.approved().await, ids(&[desktop]));
 }
 
 /// A server that does not know revocations gets none; the session ends as before.
@@ -1350,6 +1476,111 @@ async fn two_devices_replace_the_key_at_once() {
     assert_eq!(w.backup_keys().await.len(), 1);
     let code = laptop.client.vault_create_recovery_code().await.unwrap();
     w.is_safe(&code).await;
+}
+
+/// S1: two devices report different losses at once: one key comes out of it, which neither of the
+/// lost devices has.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_different_losses_at_once_leave_one_key() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(4).await;
+    let [desktop, laptop, phone, tablet] = &all[..] else {
+        unreachable!()
+    };
+    let all = [desktop.id(), laptop.id(), phone.id(), tablet.id()];
+    let (yes, too) = (confirmed(), confirmed());
+    let (first, second) = ([tablet.id()], [phone.id()]);
+    let (one, two) = tokio::join!(
+        desktop.client.report_lost(&first, &all, &yes),
+        laptop.client.report_lost(&second, &all, &too),
+    );
+    assert_eq!(one.unwrap().key, KeyRemoval::Revoked);
+    assert_eq!(two.unwrap().key, KeyRemoval::Revoked);
+    assert_eq!(w.approved().await, ids(&[desktop, laptop]));
+    assert_eq!(w.backup_keys().await.len(), 1);
+    until("both have the same new key", async || {
+        let (a, b) = (vault_of(desktop).await, vault_of(laptop).await);
+        a.is_some() && a == b
+    })
+    .await;
+    for lost in [phone, tablet] {
+        assert_ne!(vault_of(lost).await, vault_of(desktop).await);
+    }
+    let code = laptop.client.vault_create_recovery_code().await.unwrap();
+    w.is_safe(&code).await;
+}
+
+/// M2: the user chose "Later", and a backup turns up that is not that of the new key: the key is
+/// kept, the user is told, and a new backup can be made once that one is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_backup_does_not_push_out_the_key_that_waits() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(2).await;
+    let (phone, desktop) = (all.remove(1), all.remove(0));
+    (desktop.client)
+        .report_lost(&[phone.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    let key = vault_of(&desktop).await.unwrap();
+    assert!(!desktop.client.vault_status().await.unwrap().foreign);
+    sqlx::query(
+        "INSERT INTO chat_vaults (fid, vault_id, created_at, approver) \
+         VALUES ('alice@a.test', '01HZZZZZZZZZZZZZZZZZZZZZZ9', 1, sha256('thief'))",
+    )
+    .execute(&w.a.pool)
+    .await
+    .unwrap();
+    let desktop = w.restart(desktop).await;
+    assert!(desktop.client.vault_status().await.unwrap().foreign);
+    desktop.client.vault_upload().await.unwrap();
+    let err = desktop.client.vault_create_recovery_code().await;
+    assert!(matches!(err, Err(ChatError::BackupForeign)), "{err:?}");
+    assert_eq!(vault_of(&desktop).await.unwrap(), key, "it is kept");
+    assert_eq!(w.vaults().await.last().unwrap().records, 0);
+
+    desktop.client.delete_vault(&confirmed()).await.unwrap();
+    let code = desktop.client.vault_create_recovery_code().await.unwrap();
+    assert!(!desktop.client.vault_status().await.unwrap().foreign);
+    w.is_safe(&code).await;
+}
+
+/// S3: a device holds a key that nobody registered, from a device that was lost since. No backup
+/// is made with it while another one counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_backup_is_made_with_a_key_that_does_not_count() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (all, _) = w.with_backup(3).await;
+    let [desktop, laptop, phone] = &all[..] else {
+        unreachable!()
+    };
+    let old = vault_of(desktop).await;
+    (desktop.client)
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await
+        .unwrap();
+    until("the laptop has the new key", async || {
+        let new = vault_of(laptop).await;
+        new.is_some() && new != old
+    })
+    .await;
+    let planted = serde_json::json!({
+        "vault_id": "01HZZZZZZZZZZZZZZZZZZZZZZ9", "key": b64(&[9; 32]),
+        "resent": true, "made": false,
+    });
+    (laptop.client)
+        .storage_for_tests(|s| s.put("vault", planted.to_string().as_bytes()).unwrap())
+        .await;
+    let before = w.writes();
+    let err = laptop.client.vault_create_recovery_code().await;
+    assert!(matches!(err, Err(ChatError::BackupKeyMissing)), "{err:?}");
+    assert_eq!(w.writes(), before, "nothing was sent");
+    assert_eq!(w.vaults().await.len(), 1);
 }
 
 /// "Later", and then another device is lost, which knows the key that has no backup yet.

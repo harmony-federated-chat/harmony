@@ -57,6 +57,9 @@ pub(crate) struct Frozen {
     since: Option<u64>,
     #[serde(default)]
     finished_at: Option<u64>,
+    /// When the server removes it.
+    #[serde(default)]
+    goes_at: Option<u64>,
 }
 
 impl Vaults {
@@ -211,9 +214,28 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
+    /// Whether the vault in use is another one than that of the backup key that counts, which this
+    /// device holds.
+    async fn is_foreign(&self, vaults: Option<&Vaults>) -> ChatResult<bool> {
+        let Some(in_use) = vaults.and_then(Vaults::in_use) else {
+            return Ok(false);
+        };
+        let held = self.engine.lock().await.vault_id()?;
+        if held.is_none_or(|held| held == in_use.vault_id) {
+            return Ok(false);
+        }
+        let current = statements(&self.api, &self.me.fid).await?;
+        // Without a valid root nothing counts.
+        Ok((self.engine.lock().await)
+            .holds_the_backup_key(&current)
+            .unwrap_or(false))
+    }
+
     /// Puts the key held here where it belongs by what the provider has. Whose vault is frozen or
-    /// was replaced opens what is in it, and is never in use again.
+    /// was replaced opens what is in it, and is never in use again. The only key that counts stays,
+    /// whatever vault the provider has: then something is wrong ([`VaultStatus::foreign`]).
     pub(crate) async fn align(&self, vaults: Option<&Vaults>) -> ChatResult<()> {
+        let foreign = self.is_foreign(vaults).await?;
         let saved = {
             let mut engine = self.engine.lock().await;
             let (Some(held), Some(vaults)) = (engine.vault_id()?, vaults) else {
@@ -221,6 +243,9 @@ impl<S: ClientStorage> Inner<S> {
             };
             match vaults.in_use() {
                 Some(v) if v.vault_id == held => engine.note_vault_made(&held)?,
+                Some(_) if foreign => {
+                    tracing::warn!("the key backup in use is not that of the registered key");
+                }
                 Some(_) => engine.vault_retire(&held)?,
                 None if vaults.is_frozen(&held) => engine.vault_retire(&held)?,
                 None => {}
@@ -477,6 +502,7 @@ impl<S: ClientStorage> Inner<S> {
                 ..VaultStatus::default()
             });
         };
+        let foreign = self.is_foreign(Some(&vaults)).await?;
         let in_use = vaults.in_use();
         let needs_new_way = vaults.needs_new_way();
         let mut waits_for_key = false;
@@ -494,6 +520,7 @@ impl<S: ClientStorage> Inner<S> {
                 has_recovery_code: has(&f.info.wrappers, WrapperKind::Recovery),
                 has_passkey: has(&f.info.wrappers, WrapperKind::Prf),
                 finished: f.finished_at.is_some(),
+                goes_at: f.goes_at,
                 read: (read.iter())
                     .find(|(id, _)| *id == f.info.vault_id)
                     .map(|(_, read)| *read),
@@ -512,6 +539,7 @@ impl<S: ClientStorage> Inner<S> {
             record_count: in_use.map_or(0, |v| v.record_count),
             needs_new_way,
             waits_for_key,
+            foreign,
             old,
         })
     }

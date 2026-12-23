@@ -168,6 +168,11 @@ pub enum ChatError {
     /// devices yet, so it cannot add a way to open it.
     #[error("the new backup key has not arrived from your other devices yet")]
     BackupKeyMissing,
+    /// The key backup at the provider is not the one of the key that the user's devices agreed on
+    /// ([`super::VaultStatus::foreign`]). Nothing goes into it; the way out is to delete it
+    /// (`ChatClient::delete_vault`) and to make a new one.
+    #[error("the key backup on the server is not yours; delete it, then make a new one")]
+    BackupForeign,
     /// A sensitive action (core §6.6) the user must confirm at the identity provider, and no
     /// proof was given (`StepUpPrompt::with_proof`): do a `StepUpRedirect` with `nonce` and
     /// call again with its proof.

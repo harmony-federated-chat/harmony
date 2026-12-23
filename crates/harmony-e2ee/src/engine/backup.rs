@@ -368,6 +368,18 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(!self.own_set(statements)?.vault_keys(statements).is_empty())
     }
 
+    /// Whether the vault key held here is one that counts, and the only one: then a vault in use
+    /// that is not its own was not made by the devices of this actor.
+    ///
+    /// # Errors
+    ///
+    /// [`E2eeError::NotApproved`] if the statements have no valid root.
+    pub fn holds_the_backup_key(&self, statements: &Statements) -> Result<bool, E2eeError> {
+        let counting = self.own_set(statements)?.vault_keys(statements);
+        let held = self.vault_approver()?;
+        Ok(counting.len() == 1 && held.is_some_and(|k| counting.contains(&k)))
+    }
+
     /// Whether the devices `sessions` may know the backup key that counts. Not if their keys were
     /// taken away before it was registered or by the same request: another device was quicker to
     /// replace it. What came first is said by the order of the served list, as the clocks of

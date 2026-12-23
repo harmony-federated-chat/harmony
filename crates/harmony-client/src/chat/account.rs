@@ -247,20 +247,20 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Makes sure this device holds the vault key and the provider has the vault: creates both
     /// on the first device, and the vault alone for a key that took the place of a revoked one.
     /// Fails if the provider has a vault this device cannot open (restore it with a recovery code
-    /// or a passkey first), or if the new key has not arrived here. Old vaults that this device
+    /// or a passkey first), or if the key that counts has not arrived here. Old vaults that this device
     /// cannot open are no reason to fail. The caller holds `vault_gate`: no upload may meet a
     /// backup that this device has the key of and the provider not yet.
     async fn ensure_vault(&self) -> ChatResult<()> {
         let inner = &self.inner;
         let current = super::approval::statements(self.api(), &inner.me.fid).await?;
         let vaults = inner.look_at_backup(&current).await?;
-        if vaults.as_ref().is_some_and(|v| v.in_use().is_some()) {
-            return if self.engine().lock().await.vault_id()?.is_some() {
-                Ok(())
-            } else {
-                Err(ChatError::protocol(
+        if let Some(in_use) = vaults.as_ref().and_then(|v| v.in_use()) {
+            return match self.engine().lock().await.vault_id()? {
+                Some(held) if held == in_use.vault_id => Ok(()),
+                Some(_) => Err(ChatError::BackupForeign),
+                None => Err(ChatError::protocol(
                     "a key backup exists but this device cannot open it; restore it with the recovery code",
-                ))
+                )),
             };
         }
         let replaced = vaults.is_some_and(|v| !v.replaced.is_empty());
@@ -273,10 +273,15 @@ impl<S: ClientStorage> ChatClient<S> {
             {
                 engine.vault_retire(&held)?;
             }
-            if engine.vault_id()?.is_none() {
-                if replaced && engine.backup_key_registered(&current)? {
-                    return Err(ChatError::BackupKeyMissing);
-                }
+            let held = engine.vault_id()?.is_some();
+            // A key that came from another device may be one that was never registered.
+            if replaced
+                && engine.backup_key_registered(&current)?
+                && (!held || engine.vault_key_unregistered(&current)?)
+            {
+                return Err(ChatError::BackupKeyMissing);
+            }
+            if !held {
                 engine.vault_create()?;
             }
             super::inner::Inner::save_for_good(&engine)
