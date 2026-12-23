@@ -19,6 +19,10 @@ use crate::wire::{AppMessageRequest, DeviceRef};
 use crate::{B64, E2eeError};
 
 const OWED_PREFIX: &str = "approval-owed/";
+/// Revocations that went to the provider and are not confirmed yet.
+const SIGNED_PREFIX: &str = "approval-signed/";
+/// How long the provider may take to show one before it is taken for refused.
+const SIGNED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
 /// Recipients of a message at most (§4.6.5).
 const MAX_RECIPIENTS: usize = 100;
 
@@ -328,6 +332,64 @@ impl<S: Storage> E2eeEngine<S> {
             groups,
         };
         Ok(self.storage.put(&key, &serde_json::to_vec(&owed)?)?)
+    }
+
+    /// Notes revocations before they go to the provider: if it stores them and this device does
+    /// not learn of it, the groups are still told ([`Self::settle_signed`]).
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn note_signed(&self, signed: &[Revocation]) -> Result<(), E2eeError> {
+        for r in signed {
+            let key = format!("{SIGNED_PREFIX}{}", hash_id(r)?);
+            self.storage.put(&key, &serde_json::to_vec(r)?)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets revocations of [`Self::note_signed`] that the provider refused.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn forget_signed(&self, refused: &[Revocation]) -> Result<(), E2eeError> {
+        for r in refused {
+            (self.storage).delete(&format!("{SIGNED_PREFIX}{}", hash_id(r)?))?;
+        }
+        Ok(())
+    }
+
+    /// Whether there are revocations of which it is not known whether the provider has them.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn has_signed(&self) -> Result<bool, E2eeError> {
+        Ok(!self.storage.scan(SIGNED_PREFIX)?.is_empty())
+    }
+
+    /// The provider serves `statements`: every group is owed those of the noted revocations that
+    /// are in them, each once.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn settle_signed(&mut self, statements: &Statements) -> Result<(), E2eeError> {
+        for (key, raw) in self.storage.scan(SIGNED_PREFIX)? {
+            let r: Revocation = serde_json::from_slice(&raw)?;
+            if statements.revocations.contains(&r) {
+                match self.owe_revocation(statements, &r) {
+                    // Not in force: another one took its power, so there is nothing to tell.
+                    Ok(()) | Err(E2eeError::NotApproved(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            } else if r.issued_at.saturating_add(SIGNED_FOR_MS) > self.now_ms() {
+                continue;
+            }
+            self.storage.delete(&key)?;
+        }
+        Ok(())
     }
 
     fn owed(&self, id: &str) -> Result<Option<Owed>, E2eeError> {

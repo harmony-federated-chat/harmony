@@ -22,6 +22,8 @@ use harmony_client::chat::{
     StaticTokenSource, signed_out_by,
 };
 use harmony_client::login::StepUpPrompt;
+use harmony_core::certs::IdCsr;
+use harmony_core::keys::SigningKey;
 use harmony_e2ee::MemoryStore;
 use harmony_e2ee::approval::{ApprovalSet, Statements, View};
 use harmony_server::chat::{ChatServices, HeaderSensitive, extension_with_handle};
@@ -50,6 +52,10 @@ struct Knobs {
     asked: usize,
     /// How many revocations it was brought.
     brought: usize,
+    /// How many times it fails to answer who asks for approvals once it was brought a revocation.
+    forgets: usize,
+    /// How many application messages each group was brought.
+    messages: HashMap<String, usize>,
 }
 
 type SharedKnobs = Arc<Mutex<Knobs>>;
@@ -80,13 +86,29 @@ async fn turned(
             .run(axum::extract::Request::from_parts(parts, raw.into()))
             .await;
     }
+    if req.method() == "POST"
+        && let Some(group) = path
+            .split_once("/mls/groups/")
+            .and_then(|(_, rest)| rest.strip_suffix("/messages"))
+    {
+        *(knobs.lock().unwrap().messages)
+            .entry(group.to_owned())
+            .or_default() += 1;
+    }
     if path.ends_with("/retire") && knobs.lock().unwrap().keeps_devices {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
     if req.method() != "GET" || !path.contains("/approvals/") {
         return next.run(req).await;
     }
-    knobs.lock().unwrap().asked += 1;
+    {
+        let mut k = knobs.lock().unwrap();
+        k.asked += 1;
+        if k.brought > 0 && k.forgets > 0 {
+            k.forgets -= 1;
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
     while knobs.lock().unwrap().silent {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -665,4 +687,101 @@ async fn signing_out_all_others_takes_their_keys_away() {
     assert_eq!((done.count, done.key), (2, KeyRemoval::Revoked));
     assert_eq!(w.approved().await, ids(&[&phone]));
     assert!(w.ended(&desktop).await && w.ended(&laptop).await);
+}
+
+/// The server stores a revocation and then does not answer who reads the list, however often, until
+/// the next start: every group is told all the same, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_group_is_told_once_though_the_list_cannot_be_read() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    let (_bob, _) = (w.community(&mut [&mut desktop, &mut laptop])).await;
+    // What the new devices are owed goes out first.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let counted = || w.b_url.1.lock().unwrap().messages.clone();
+    let before = counted();
+    w.home.1.lock().unwrap().forgets = usize::MAX;
+    let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    assert_eq!(key, KeyRemoval::Revoked);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(counted(), before, "nothing is said before the list has it");
+
+    let store = (desktop.client)
+        .storage_for_tests(|s| s.export().unwrap())
+        .await;
+    desktop.client.close();
+    w.home.1.lock().unwrap().forgets = 0;
+    let again = w
+        .start(desktop.actor, MemoryStore::import(&store).unwrap())
+        .await;
+    again.client.connect_host("b.test").await.unwrap();
+    let told = || {
+        let now = counted();
+        now.iter()
+            .map(|(group, n)| n - before.get(group).unwrap_or(&0))
+            .filter(|n| *n > 0)
+            .collect::<Vec<_>>()
+    };
+    until("the group is told", async || !told().is_empty()).await;
+    // Another start has nothing left to say.
+    let store = (again.client)
+        .storage_for_tests(|s| s.export().unwrap())
+        .await;
+    again.client.close();
+    let last = w
+        .start(again.actor, MemoryStore::import(&store).unwrap())
+        .await;
+    last.client.connect_host("b.test").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(told(), [1], "each group once");
+}
+
+/// A session got a certificate for a new key, by a server whose clock is a little ahead, and is
+/// offline since: the certificate it had before was given up, the session was not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_a_new_key_is_not_taken_for_ended() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let renewed = w.approved_by(&desktop).await;
+    renewed.client.close();
+    // The approval is from before the new certificate.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let actor = &renewed.actor;
+    let csr = IdCsr::actor(&actor.fid, actor.session_id.clone(), &key).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let certs = w.a.state.actor_certs();
+    let serial = certs.next_serial().await.unwrap();
+    let identity = w.a.state.identity.clone().unwrap();
+    let cert = identity.issue_actor(&csr, serial, now).unwrap();
+    (certs
+        .insert(&cert, &actor.fid, &actor.session_id, false, now)
+        .await)
+        .unwrap();
+    let kept = Some(cert.serial());
+    (certs
+        .invalidate_session(&actor.fid, &actor.session_id, now + 60, kept)
+        .await)
+        .unwrap();
+    // The list of sessions does not have it, so that only the certificates tell.
+    sqlx::query("UPDATE sessions SET id_cert_expires_at = now() - interval '1 day' WHERE id = $1")
+        .bind(actor.record)
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    let report = (desktop.client)
+        .report_lost(&[laptop.id()], &[], &confirmed())
+        .await
+        .unwrap();
+    assert_eq!(report.key, KeyRemoval::Revoked);
+    assert_eq!(w.approved().await, ids(&[&desktop, &renewed]));
 }

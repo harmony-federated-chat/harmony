@@ -338,11 +338,29 @@ impl<S: ClientStorage> Inner<S> {
                 taken.key = KeyRemoval::NoKey;
                 return Ok(taken);
             }
+            // Noted before it goes out: whatever fails from here on, the groups are told once the
+            // list has it. A device that signs itself out cannot tell them any more.
+            if !own_only {
+                let noted = {
+                    let engine = self.engine.lock().await;
+                    engine.note_signed(&signed)?;
+                    Self::save_for_good(&engine)
+                };
+                noted.await?;
+            }
             let body = json!({ "statements": signed });
             let stored = self
                 .api
                 .sensitive_with(Method::POST, "/me/approvals", Some(&body), prompt)
                 .await;
+            if let Err(err) = &stored
+                && (matches!(err, ChatError::StepUpRequired { .. })
+                    || matches!(err, ChatError::Api { status, .. } if *status < 500))
+            {
+                let engine = self.engine.lock().await;
+                engine.forget_signed(&signed)?;
+                Self::save(&engine);
+            }
             match stored {
                 Ok(_) => {
                     taken.key = KeyRemoval::Revoked;
@@ -375,20 +393,19 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    /// Notes what the provider stored: this device keeps to it whatever is served later, and
-    /// every group is told.
-    async fn note_taken(self: &Arc<Self>, signed: &[Revocation]) -> ChatResult<()> {
+    /// Reads what the provider stored: this device keeps to it whatever is served later, and
+    /// every group is told of the revocations that this device signed.
+    async fn settle_signed(self: &Arc<Self>) -> ChatResult<()> {
+        if !self.engine.lock().await.has_signed()? {
+            return Ok(());
+        }
         let (statements, _) = served(&self.api, &self.me.fid).await?;
         self.resolver
             .forget_approvals(&self.me.fid.parse().map_err(ChatError::crypto)?);
         {
             let mut engine = self.engine.lock().await;
             engine.own_approval(&statements)?;
-            for r in signed {
-                if let Err(err) = engine.owe_revocation(&statements, r) {
-                    tracing::warn!(%err, "the groups are not told of a revocation");
-                }
-            }
+            engine.settle_signed(&statements)?;
             Self::save(&engine);
         }
         if let Some(registry) = self.registry.upgrade() {
@@ -397,6 +414,21 @@ impl<S: ClientStorage> Inner<S> {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::settle_signed`] again, with a growing pause, before it waits for the next
+    /// connection.
+    fn settle_signed_soon(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            for round in 0..TELL_ROUNDS {
+                crate::rt::sleep(Duration::from_secs(2 << round)).await;
+                match this.settle_signed().await {
+                    Ok(()) => return,
+                    Err(err) => tracing::debug!(%err, "a revocation is not confirmed yet"),
+                }
+            }
+        });
     }
 
     /// Tells the other servers this client uses that `sessions` are gone, so that they take them
@@ -426,9 +458,10 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn settle_taken(self: &Arc<Self>, taken: &Taken) {
         if !taken.statements.is_empty()
-            && let Err(err) = self.note_taken(&taken.statements).await
+            && let Err(err) = self.settle_signed().await
         {
-            tracing::warn!(%err, "cannot tell the groups of a revocation");
+            tracing::warn!(%err, "cannot tell the groups of a revocation yet");
+            self.settle_signed_soon();
         }
     }
 
@@ -472,6 +505,10 @@ impl<S: ClientStorage> Inner<S> {
     pub(crate) fn finish_sign_outs_soon(self: &Arc<Self>) {
         let this = Arc::clone(self);
         super::life::spawn(&self.life, async move {
+            if let Err(err) = this.settle_signed().await {
+                tracing::warn!(%err, "an earlier revocation is not confirmed yet");
+                this.settle_signed_soon();
+            }
             if let Err(err) = this.finish_sign_outs().await {
                 tracing::warn!(%err, "finishing earlier sign-outs failed");
             }

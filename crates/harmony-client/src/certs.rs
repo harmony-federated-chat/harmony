@@ -504,9 +504,12 @@ impl HttpCertResolver {
             .ok_or("the server has no certificate")?;
         check_server_cert(fid.domain(), &home, now)?;
         let (mut at, mut given_up) = (since, false);
-        for _ in 0..MAX_RENEWALS {
+        for round in 0..=MAX_RENEWALS {
+            if round == MAX_RENEWALS {
+                return Ok(false);
+            }
             if at > now {
-                return Ok(given_up);
+                break;
             }
             let bundles = actor_bundles(&self.shared, &base, fid, Some(at)).await?;
             // When the last of them ends, and whether it was given up then.
@@ -525,12 +528,20 @@ impl HttpCertResolver {
                 last = last.max(Some(end));
             }
             let Some((end, invalidated)) = last else {
-                return Ok(given_up);
+                break;
             };
             given_up = invalidated;
             at = end.max(at) + 1;
         }
-        Ok(false)
+        if !given_up {
+            return Ok(false);
+        }
+        // One for a new key takes the place of the one given up from that very second on, and the
+        // server's clock may be ahead of this one: what it shows for its present decides.
+        let present = actor_bundles(&self.shared, &base, fid, None).await?;
+        Ok(!present
+            .iter()
+            .any(|b| b.cert.session_id() == Some(session) && b.cache.invalidated_at.is_none()))
     }
 }
 
