@@ -1985,34 +1985,46 @@ impl<S: ClientStorage> Inner<S> {
         Ok(out)
     }
 
-    /// Gives a resolver that fetches over the network a moment to find the certificates and
-    /// approvals of a device about to be added: a commit skips devices whose certificates are unknown, and
-    /// the host would only offer them again after the lease ran out.
-    async fn await_cert(&self, device: &DeviceRef) {
+    /// Whether the certificates and approvals of a device about to be added are there; asks for
+    /// them if not.
+    fn can_add(&self, device: &DeviceRef) -> bool {
         let (Ok(fid), Ok(session)) = (device.fid.parse(), device.session_id.parse()) else {
-            return;
+            return true;
         };
+        // Its certificates, and its actor's approval statements (§4.2.7) once they name it
+        // (or the actor has none): the host adds approved devices only, and statements
+        // fetched a moment before the approval are fetched again shortly.
+        !matches!(
+            self.resolver.session_certs(&fid, &session),
+            harmony_e2ee::Lookup::Pending
+        ) && matches!(
+            self.resolver.approvals(&fid, &session),
+            harmony_e2ee::Lookup::Found(s)
+                if s.is_empty() || crate::certs::names_session(&s, &device.session_id)
+        )
+    }
+
+    /// Gives a resolver that fetches over the network a moment to find the certificates and
+    /// approvals of devices about to be added: a commit skips devices whose certificates are
+    /// unknown, and the host would only offer them again after the lease ran out. One wait for
+    /// all of them, so that several that do not come cannot use up the lease.
+    async fn await_certs(&self, devices: &[DeviceRef]) {
+        let mut missing: Vec<&DeviceRef> = devices.iter().collect();
         for _ in 0..40 {
-            // Its certificates, and its actor's approval statements (§4.2.7) once they name it
-            // (or the actor has none): the host adds approved devices only, and statements
-            // fetched a moment before the approval are fetched again shortly.
-            if !matches!(
-                self.resolver.session_certs(&fid, &session),
-                harmony_e2ee::Lookup::Pending
-            ) && matches!(
-                self.resolver.approvals(&fid, &session),
-                harmony_e2ee::Lookup::Found(s)
-                    if s.is_empty() || crate::certs::names_session(&s, &device.session_id)
-            ) {
+            missing.retain(|d| !self.can_add(d));
+            if missing.is_empty() {
                 return;
             }
             crate::rt::sleep(Duration::from_millis(100)).await;
         }
     }
 
-    /// A lease for a group that a background task is at work on is not waited for here.
+    /// Nothing else that the host says waits for a lease that has to wait: for a group that a
+    /// background task is at work on, or for the certificates of a device to add.
     async fn take_lease(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
-        if !self.is_settling(&b64_of(&data["group_id"])?) {
+        if !self.is_settling(&b64_of(&data["group_id"])?)
+            && Self::devices(&data["add"]).iter().all(|d| self.can_add(d))
+        {
             return self.on_reconcile(data).await;
         }
         let (this, data) = (Arc::clone(self), data.clone());
@@ -2043,9 +2055,7 @@ impl<S: ClientStorage> Inner<S> {
         let add = Self::devices(&data["add"]);
         let remove = Self::devices(&data["remove"]);
         let rotate = data["rotate"].as_bool().unwrap_or(false);
-        for device in &add {
-            self.await_cert(device).await;
-        }
+        self.await_certs(&add).await;
         let key_packages = self.claim(&add).await?;
 
         let mut engine = self.engine.lock().await;

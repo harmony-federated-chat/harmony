@@ -714,6 +714,38 @@ async fn a_welcome_waiting_for_a_certificate_is_taken_once_it_arrives() {
     eventually("the welcome taken", || welcomes(&w, &bob, 0)).await;
 }
 
+/// A device whose certificates do not come (its server is slow or away) holds up its own place
+/// in the group, not everything else the member who was asked to add it hears.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_waits_for_a_certificate_to_add_somebody_still_hears_the_rest() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let bob = w.device(&bob_fid).await;
+    let (first, general) = community(&alice).await;
+    alice
+        .c()
+        .send_message(&general, &MessageDraft::text("hi"))
+        .await
+        .unwrap();
+
+    w.directory.hold(&bob_fid);
+    join(&alice, &first, &bob).await;
+    // The host asks her to make the group of a new community, too.
+    let start = std::time::Instant::now();
+    let (_, other) = community(&alice).await;
+    alice
+        .c()
+        .send_message(&other, &MessageDraft::text("hello"))
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "it took {took:?}");
+    w.directory.release(&bob_fid);
+}
+
 /// Whether `dev` has `n` welcomes waiting on the server.
 async fn welcomes(w: &World, dev: &Dev, n: usize) -> bool {
     let token = dev.source.token().await.unwrap();
