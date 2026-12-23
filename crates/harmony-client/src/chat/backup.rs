@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::approval::statements;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::events::Event;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner};
 use super::model::{OldBackup, Paged, VaultStatus};
@@ -291,11 +292,20 @@ impl<S: ClientStorage> Inner<S> {
         });
     }
 
-    /// Everything that is left to do after the backup key was replaced.
+    /// Everything that is left to do after the backup key was replaced. The application hears of
+    /// what changed, whoever did it.
     pub(crate) async fn settle_backup(self: &Arc<Self>) -> ChatResult<()> {
         if !self.home || self.is_waiting() {
             return Ok(());
         }
+        let settled = self.settle_backup_now().await;
+        if let Err(err) = self.tell_backup().await {
+            tracing::debug!(%err, "cannot see how the key backup stands");
+        }
+        settled
+    }
+
+    async fn settle_backup_now(self: &Arc<Self>) -> ChatResult<()> {
         let _one = self.vault_gate.lock().await;
         let current = statements(&self.api, &self.me.fid).await?;
         let vaults = self.look_at_backup(&current).await?;
@@ -437,6 +447,21 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     // ---- what the user is told -------------------------------------------------
+
+    async fn tell_backup(&self) -> ChatResult<()> {
+        let status = self.backup_status().await?;
+        // The number of records grows all the time.
+        let seen = VaultStatus {
+            record_count: 0,
+            ..status.clone()
+        };
+        let mut told = (self.backup_told.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *told != seen {
+            *told = seen;
+            self.emit(Event::BackupChanged(status));
+        }
+        Ok(())
+    }
 
     pub(crate) async fn backup_status(&self) -> ChatResult<VaultStatus> {
         let vaults = self.vaults().await?;

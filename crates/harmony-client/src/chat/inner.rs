@@ -147,6 +147,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     vault_upload: StdMutex<VaultSchedule>,
     /// One at a time: uploading keys, and making, replacing or deleting the backup.
     pub(crate) vault_gate: Mutex<()>,
+    /// The key backup as the application was last told of it.
+    pub(crate) backup_told: StdMutex<super::model::VaultStatus>,
     /// One per group: held by whoever catches it up, joins it or settles its join.
     group_guards: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The groups a background task is working on; `true`: there is more to do for it.
@@ -305,6 +307,7 @@ impl<S: ClientStorage> Inner<S> {
             voice: super::voice::VoiceHost::default(),
             vault_upload: StdMutex::default(),
             vault_gate: Mutex::new(()),
+            backup_told: StdMutex::default(),
             group_guards: StdMutex::default(),
             settling: StdMutex::default(),
             group_slots: Semaphore::new(GROUPS_AT_ONCE),
@@ -942,6 +945,9 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 GatewayEvent::Closed { reason, .. } => {
                     self.emit(Event::Closed { reason });
+                    if self.home {
+                        self.look_who_signed_out();
+                    }
                     break;
                 }
                 GatewayEvent::Event(ServerPayload::Extension(env)) => self.on_extension(env).await,

@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 
 use super::client::ChatClient;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
+use super::events::Event;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner};
 use crate::certs::HttpCertResolver;
@@ -639,9 +640,22 @@ impl<S: ClientStorage> Inner<S> {
             }
             Err(err) => {
                 tracing::warn!(%err, "taking away the key of a signed-out device failed");
+                self.tell_pending(&*self.engine.lock().await)?;
                 Ok(KeyRemoval::Pending)
             }
         }
+    }
+
+    fn owed_sign_outs(engine: &E2eeEngine<S>) -> ChatResult<Vec<String>> {
+        Ok((engine.storage().scan(TO_SIGN_OUT)?.into_iter())
+            .map(|(key, _)| key[TO_SIGN_OUT.len()..].to_owned())
+            .collect())
+    }
+
+    fn tell_pending(&self, engine: &E2eeEngine<S>) -> ChatResult<()> {
+        let sessions = Self::owed_sign_outs(engine)?;
+        self.emit(Event::SignOutsPending { sessions });
+        Ok(())
     }
 
     async fn owe_sign_out(&self, sessions: &BTreeSet<String>, owed: bool) -> ChatResult<()> {
@@ -675,13 +689,12 @@ impl<S: ClientStorage> Inner<S> {
 
     async fn finish_sign_outs(self: &Arc<Self>) -> ChatResult<()> {
         let list = self.sessions().await?.list().await?;
-        let mut owed: BTreeSet<String> = {
+        let before = {
             let engine = self.engine.lock().await;
             Self::keep_names(&engine, &list)?;
-            (engine.storage().scan(TO_SIGN_OUT)?.into_iter())
-                .map(|(key, _)| key[TO_SIGN_OUT.len()..].to_owned())
-                .collect()
+            Self::owed_sign_outs(&engine)?
         };
+        let mut owed: BTreeSet<String> = before.iter().cloned().collect();
         // One that goes on was not signed out: ending it failed.
         let going_on: BTreeSet<String> = (list.into_iter().filter_map(|s| s.session_id))
             .filter(|s| owed.remove(s))
@@ -693,6 +706,10 @@ impl<S: ClientStorage> Inner<S> {
                 ..Target::default()
             };
             self.after_sign_out(&target).await?;
+        }
+        let engine = self.engine.lock().await;
+        if Self::owed_sign_outs(&engine)? != before {
+            self.tell_pending(&engine)?;
         }
         Ok(())
     }
@@ -718,6 +735,38 @@ impl<S: ClientStorage> Inner<S> {
             Self::save(engine);
         }
         Ok(())
+    }
+
+    // ---- when this device is the one -------------------------------------------
+
+    async fn signed_out_by(&self) -> ChatResult<Option<SignedOutBy>> {
+        // Without the session, which has ended.
+        let answer: Value = (self.registry.upgrade().ok_or(ChatError::Closed)?)
+            .anonymous_get(&self.host, &api_path!("/approvals/{}", self.me.fid))
+            .await?;
+        signed_out_here(&*self.engine.lock().await, &read_served(&answer).0)
+    }
+
+    /// Tells the application who ended this session, if a statement says so. The one who did it
+    /// ends the session first and signs the statement then.
+    pub(crate) fn look_who_signed_out(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            for round in 0..TELL_ROUNDS {
+                crate::rt::sleep(Duration::from_secs(1 << round)).await;
+                match this.signed_out_by().await {
+                    Ok(Some(by)) => {
+                        // A sign-out by the user of this device is no news to them.
+                        if by.session_id.as_ref() != Some(&this.me.session_id) {
+                            this.emit(Event::SignedOut(by));
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::debug!(%err, "cannot ask who signed out this device"),
+                }
+            }
+        });
     }
 
     // ---- telling the groups (§4.6.5) ----------------------------------------
@@ -905,8 +954,8 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
-    /// Signs out every other device and takes their keys away. A sensitive action (core §6.6):
-    /// the user confirms once.
+    /// Signs out every other device and takes their keys away. The server may treat it as a
+    /// sensitive action (core §6.6), which the user confirms once; Harmony's own does not.
     ///
     /// # Errors
     ///
@@ -996,6 +1045,18 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(self.inner.take_away_lost(&target, prompt).await?.backup)
     }
 
+    /// The devices that this one signed out and whose keys still count, because the statement
+    /// could not be stored ([`KeyRemoval::Pending`]) or the server is too old for it
+    /// ([`KeyRemoval::Unsupported`]). The client tries again at every connection and says so with
+    /// [`super::Event::SignOutsPending`].
+    ///
+    /// # Errors
+    ///
+    /// If the key storage fails.
+    pub async fn pending_sign_outs(&self) -> ChatResult<Vec<String>> {
+        Inner::owed_sign_outs(&*self.engine().lock().await)
+    }
+
     /// Who signed out this device, if a statement says so ([`signed_out_by`] for an application
     /// that starts after it happened).
     ///
@@ -1003,14 +1064,6 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the provider cannot be reached.
     pub async fn signed_out_by(&self) -> ChatResult<Option<SignedOutBy>> {
-        // Without the session, which has ended.
-        let answer: Value = (self.registry)
-            .anonymous_get(
-                &self.inner.host,
-                &api_path!("/approvals/{}", self.inner.me.fid),
-            )
-            .await?;
-        let engine = self.engine().lock().await;
-        signed_out_here(&engine, &read_served(&answer).0)
+        self.inner.signed_out_by().await
     }
 }

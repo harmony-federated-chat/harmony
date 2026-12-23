@@ -1556,3 +1556,107 @@ async fn a_new_key_that_never_arrives_can_be_replaced() {
     let code = laptop.client.vault_create_recovery_code().await.unwrap();
     w.is_safe(&code).await;
 }
+
+// ----- what the app is told ----------------------------------------------------------------
+
+impl Device {
+    /// The first event of the coming ones that `f` takes.
+    async fn hears<T>(&mut self, what: &str, f: impl Fn(&Event) -> Option<T>) -> T {
+        let found = tokio::time::timeout(WAIT, async {
+            while let Some(e) = self.events.next_event().await {
+                if let Some(found) = f(&e) {
+                    return found;
+                }
+            }
+            panic!("the events ended before {what}");
+        });
+        found
+            .await
+            .unwrap_or_else(|_| panic!("never heard of {what}"))
+    }
+}
+
+fn pending(event: &Event) -> Option<Vec<String>> {
+    match event {
+        Event::SignOutsPending { sessions } => Some(sessions.clone()),
+        _ => None,
+    }
+}
+
+/// The app of a device that another one signs out is told by whom, though the statement comes
+/// after the end of the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_is_told_who_signed_it_out() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    let by = laptop.hears("who did it", |e| match e {
+        Event::SignedOut(by) => Some(by.clone()),
+        _ => None,
+    });
+    let by = by.await;
+    assert_eq!(by.session_id, Some(desktop.id()));
+    assert_eq!(by.reason, "signed_out");
+}
+
+/// A key that still counts after a sign-out is shown until it does not any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_sign_out_is_told_until_it_is_done() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    assert_eq!(
+        desktop.client.pending_sign_outs().await.unwrap(),
+        Vec::<String>::new()
+    );
+    w.home.1.lock().unwrap().refuses = true;
+    let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    assert_eq!(key, KeyRemoval::Pending);
+    let owed = vec![laptop.id()];
+    assert_eq!(desktop.client.pending_sign_outs().await.unwrap(), owed);
+    assert_eq!(desktop.hears("the pending one", pending).await, owed);
+    w.home.1.lock().unwrap().refuses = false;
+    let mut desktop = w.restart(desktop).await;
+    assert_eq!(
+        desktop.hears("the end of it", pending).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        desktop.client.pending_sign_outs().await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// Every device's app is told by itself that the backup needs a new way in, and that it has one.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_device_is_told_that_the_backup_changed() {
+    let Some(w) = World::new(true).await else {
+        return;
+    };
+    let (mut all, _) = w.with_backup(3).await;
+    let (phone, mut laptop, mut desktop) = (all.remove(2), all.remove(1), all.remove(0));
+    (desktop.client)
+        .report_lost(&[phone.id()], &[laptop.id()], &confirmed())
+        .await
+        .unwrap();
+    let needs = |e: &Event| match e {
+        Event::BackupChanged(s) => s.needs_new_way.then_some(()),
+        _ => None,
+    };
+    desktop.hears("the new way it needs", needs).await;
+    laptop.hears("the new way it needs", needs).await;
+    laptop.client.vault_create_recovery_code().await.unwrap();
+    laptop
+        .hears("the new way", |e| match e {
+            Event::BackupChanged(s) => {
+                (!s.needs_new_way && s.has_recovery_code && s.this_device_holds_key).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+}

@@ -62,12 +62,8 @@ async fn ended(since: u64, certs: &[(u64, i64, Option<u64>)]) -> (bool, usize) {
     let (fid, session): (Fid, SessionId) = (FID.parse().unwrap(), "s1".parse().unwrap());
     let certs = (certs.iter().zip(2u8..))
         .map(|((from, until, given_up), n)| {
-            let csr = IdCsr::actor(
-                &fid,
-                session.clone(),
-                &SigningKey::from_test_seed([n; 32]),
-            )
-            .unwrap();
+            let csr =
+                IdCsr::actor(&fid, session.clone(), &SigningKey::from_test_seed([n; 32])).unwrap();
             let validity = ValidityPeriod {
                 not_before: now - from,
                 not_after: now.checked_add_signed(-until).unwrap(),
@@ -103,7 +99,8 @@ async fn ended(since: u64, certs: &[(u64, i64, Option<u64>)]) -> (bool, usize) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let resolver = HttpCertResolver::new(crate::tls::http_client().unwrap()).with_server("example.org", &url);
+    let resolver =
+        HttpCertResolver::new(crate::tls::http_client().unwrap()).with_server("example.org", &url);
     let answer = resolver
         .session_was_ended(&fid, &session, now - since)
         .await
@@ -118,7 +115,10 @@ async fn a_session_that_ended_long_ago_is_told_with_few_questions() {
     for ago in [2, 30, 3600, 20 * DAY] {
         let (answer, asked) = ended(ago + 60, &[(ago + 70, AHEAD, Some(ago))]).await;
         assert!(answer, "ended {ago} s ago");
-        assert!(asked <= 3, "{asked} questions about one that ended {ago} s ago");
+        assert!(
+            asked <= 3,
+            "{asked} questions about one that ended {ago} s ago"
+        );
     }
 }
 
@@ -132,7 +132,11 @@ async fn one_that_ended_in_the_second_of_its_approval_or_before_has_ended() {
 #[tokio::test]
 async fn one_that_was_signed_out_after_it_ran_out_has_ended() {
     let ran_out = (20 * DAY, 10 * 86400);
-    assert!(ended(15 * DAY, &[(ran_out.0, ran_out.1, Some(5 * DAY))]).await.0);
+    assert!(
+        ended(15 * DAY, &[(ran_out.0, ran_out.1, Some(5 * DAY))])
+            .await
+            .0
+    );
 }
 
 #[tokio::test]
@@ -161,10 +165,18 @@ async fn one_with_a_new_key_has_not_ended() {
     let old = (90 * DAY, 60 * 86400, Some(70 * DAY));
     // The new certificate is valid, or has run out by now.
     assert!(!ended(80 * DAY, &[old, (70 * DAY, AHEAD, None)]).await.0);
-    assert!(!ended(80 * DAY, &[old, (70 * DAY, 40 * 86400, None)]).await.0);
+    assert!(
+        !ended(80 * DAY, &[old, (70 * DAY, 40 * 86400, None)])
+            .await
+            .0
+    );
     // The new key came after the old certificate had run out.
     let late = (90 * DAY, 60 * 86400, Some(50 * DAY));
-    assert!(!ended(80 * DAY, &[late, (50 * DAY, 20 * 86400, None)]).await.0);
+    assert!(
+        !ended(80 * DAY, &[late, (50 * DAY, 20 * 86400, None)])
+            .await
+            .0
+    );
     // It ended after that.
     let gone = (70 * DAY, 40 * 86400, Some(45 * DAY));
     assert!(ended(80 * DAY, &[old, gone]).await.0);

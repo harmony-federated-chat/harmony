@@ -296,6 +296,23 @@ pub enum Event {
         /// Its session.
         session_id: String,
     },
+    /// Another device of this actor took this one's key away, so its session has ended: after
+    /// [`Event::Closed`] the client looks for the statement for some seconds, unless the
+    /// application calls [`ChatClient::close`](super::ChatClient::close) first. Without a
+    /// statement the session just ended, and this does not come.
+    SignedOut(super::revoke::SignedOutBy),
+    /// The devices that are signed out but whose keys still count changed: the statement could
+    /// not be stored, or was stored at a later connection. The same as
+    /// [`ChatClient::pending_sign_outs`](super::ChatClient::pending_sign_outs); empty when
+    /// nothing is left to do.
+    SignOutsPending {
+        /// Their sessions.
+        sessions: Vec<String>,
+    },
+    /// The key backup changed, here or through another device: its key was replaced, arrived or is
+    /// missing, a way to open it came or went, or an old backup was read. Not sent for its number
+    /// of records alone.
+    BackupChanged(super::model::VaultStatus),
     /// A command of this client was refused.
     CommandError {
         /// The command.
