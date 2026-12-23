@@ -1256,12 +1256,13 @@ impl<S: ClientStorage> Inner<S> {
 impl<S: ClientStorage> ChatClient<S> {
     /// Signs out this device: takes away its key with a statement of its own, which keeps every
     /// device it approved, and ends its session. The statement gets 3 seconds; after that the
-    /// session is ended without it. The application then deletes this device's keys. It may call
-    /// this after [`ChatClient::close`].
+    /// session is ended without it, which gets 3 seconds too. The application deletes this
+    /// device's keys whatever comes of it, and may do that first: the client needs nothing of the
+    /// storage for this. It may call this after [`ChatClient::close`].
     ///
     /// # Errors
     ///
-    /// If the session cannot be ended either.
+    /// If the session cannot be ended either, or the server does not answer.
     pub async fn sign_out(&self) -> ChatResult<KeyRemoval> {
         let inner = &self.inner;
         let target = Target {
@@ -1285,12 +1286,14 @@ impl<S: ClientStorage> ChatClient<S> {
             }
             Err(_) => KeyRemoval::Pending,
         };
-        match inner.sessions().await?.logout().await {
+        let end = async { ChatResult::Ok(inner.sessions().await?.logout().await) };
+        match crate::rt::timeout(OWN_LIMIT, end).await {
             // The statement arrived after all.
-            Err(LoginError::Server { status: 401, .. }) if key == KeyRemoval::Pending => {
+            Ok(Ok(Err(LoginError::Server { status: 401, .. }))) if key == KeyRemoval::Pending => {
                 Ok(KeyRemoval::Revoked)
             }
-            other => Ok(other.map(|()| key)?),
+            Ok(ended) => Ok(ended?.map(|()| key)?),
+            Err(_) => Err(ChatError::Timeout("ending the session".into())),
         }
     }
 

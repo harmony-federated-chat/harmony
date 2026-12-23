@@ -26,7 +26,7 @@ use harmony_client::chat::{
     ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents, Event, KeyRemoval,
     LostBackup, NewInvite, SignedOutTrace, StaticTokenSource, set_request_key_wait, signed_out_by,
 };
-use harmony_client::login::StepUpPrompt;
+use harmony_client::login::{Hsat, SessionAnswer, SessionsClient, StepUpPrompt};
 use harmony_core::certs::IdCsr;
 use harmony_core::keys::SigningKey;
 use harmony_e2ee::approval::{ApprovalSet, Revocation, Statements, View};
@@ -57,6 +57,10 @@ struct Knobs {
     stale: usize,
     /// Never answers who brings a revocation.
     hangs: bool,
+    /// Never answers who signs out.
+    hangs_at_logout: bool,
+    /// How long it takes to answer who brought a revocation, once that is stored.
+    late_answer: Duration,
     /// Lets nobody take a device out of its groups.
     keeps_devices: bool,
     /// How often approvals were asked for.
@@ -119,6 +123,9 @@ async fn turned(
         }
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if path.ends_with("/auth/logout") && knobs.lock().unwrap().hangs_at_logout {
+        tokio::time::sleep(Duration::from_mins(5)).await;
+    }
     if path.contains("/idcert/actor/") {
         let pause = knobs.lock().unwrap().slow_certs;
         tokio::time::sleep(pause).await;
@@ -155,8 +162,12 @@ async fn turned(
             .run(axum::extract::Request::from_parts(parts, raw.into()))
             .await;
         if revokes && answer.status().is_success() {
-            let mut k = knobs.lock().unwrap();
-            k.vault_writes.push((REVOKED.to_owned(), Value::Null));
+            let late = {
+                let mut k = knobs.lock().unwrap();
+                k.vault_writes.push((REVOKED.to_owned(), Value::Null));
+                k.late_answer
+            };
+            tokio::time::sleep(late).await;
         }
         return answer;
     }
@@ -559,6 +570,43 @@ async fn signing_out_waits_three_seconds_for_the_statement() {
     assert!(w.ended(&laptop).await);
 }
 
+/// Q3: nor when the server accepts every request and answers none.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_ends_when_the_server_answers_nothing() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    {
+        let mut k = w.home.1.lock().unwrap();
+        (k.hangs, k.hangs_at_logout) = (true, true);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(9), laptop.client.sign_out()).await;
+    let out = out.expect("signing out hangs");
+    assert!(matches!(out, Err(ChatError::Timeout(_))), "{out:?}");
+}
+
+/// Q1, Q2: what the server says of a session that goes on, and of one that was ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_says_that_a_session_is_over() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    let ask = async |device: &Device| {
+        let http = harmony_client::tls::http_client().unwrap();
+        let hsat = Hsat::new(device.actor.hsat.clone());
+        let sessions = SessionsClient::new(http, &w.home.0, hsat).unwrap();
+        sessions.ask().await
+    };
+    assert_eq!(ask(&laptop).await, SessionAnswer::GoesOn);
+    desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    assert_eq!(ask(&laptop).await, SessionAnswer::Ended);
+    assert_eq!(ask(&desktop).await, SessionAnswer::GoesOn);
+}
+
 /// Signing out another device needs no confirmation, and devices that are only offline or whose
 /// session has expired keep their keys; one that ended for good loses it with this one.
 #[tokio::test(flavor = "multi_thread")]
@@ -647,6 +695,8 @@ async fn a_session_that_could_not_be_checked_is_looked_at_again() {
         gone.client.sign_out().await.unwrap();
         w.home.1.lock().unwrap().old = false;
         w.home.1.lock().unwrap().slow_certs = Duration::from_mins(1);
+        // The server has a statement before the client knows that it is stored.
+        w.home.1.lock().unwrap().late_answer = Duration::from_secs(1);
         let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
         assert_eq!(key, KeyRemoval::Revoked);
         assert_eq!(w.approved().await, ids(&[&desktop, &offline, &gone]));
@@ -668,10 +718,10 @@ async fn a_session_that_could_not_be_checked_is_looked_at_again() {
             left == 0
         })
         .await;
-        assert_eq!(
-            desktop.client.pending_sign_outs().await.unwrap(),
-            Vec::<String>::new()
-        );
+        until("no sign-out is pending", async || {
+            desktop.client.pending_sign_outs().await.unwrap().is_empty()
+        })
+        .await;
         desktop.client.close();
         w.close().await;
     }
