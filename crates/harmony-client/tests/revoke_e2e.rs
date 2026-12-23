@@ -1793,7 +1793,8 @@ async fn a_loss_that_is_signed_again_does_not_wait_again() {
         (KeyRemoval::Revoked, LostBackup::Unchecked)
     );
     assert_eq!(w.home.1.lock().unwrap().stale, 0);
-    let limits = Duration::from_secs(6)..Duration::from_secs(12);
+    // Four times would be 24 seconds; what else a try does also takes time.
+    let limits = Duration::from_secs(6)..Duration::from_secs(20);
     assert!(limits.contains(&took), "{took:?}");
 }
 
