@@ -83,6 +83,34 @@ impl TokenSource for FsatSource {
     }
 }
 
+/// How many IDs one host's word alone is remembered for: 500 channels a community and their
+/// threads stay far below it, and what the user did is not counted.
+const MAX_NAMED: usize = 100_000;
+/// The same for roles and categories: at most 250 and 500 a community.
+const MAX_PARTS: usize = 50_000;
+
+#[derive(Default)]
+struct Routes {
+    by_id: HashMap<String, Route>,
+    /// How many entries each host added by naming them.
+    named: HashMap<String, usize>,
+}
+
+/// The host of each role or category, and how many each has.
+#[derive(Default)]
+struct Parts {
+    by_id: HashMap<String, String>,
+    named: HashMap<String, usize>,
+}
+
+/// Counts one more name of `host`; not if it has `max` already.
+fn count(named: &mut HashMap<String, usize>, host: &str, max: usize) -> bool {
+    let count = named.entry(host.to_ascii_lowercase()).or_default();
+    let free = *count < max;
+    *count += usize::from(free);
+    free
+}
+
 /// Where a community, channel or thread lives.
 struct Route {
     host: String,
@@ -90,11 +118,15 @@ struct Route {
     own: bool,
 }
 
-fn claim(routes: &mut HashMap<String, Route>, id: &str, host: &str, own: bool) -> bool {
-    let route = routes.entry(id.to_owned()).or_insert_with(|| Route {
-        host: host.to_owned(),
-        own,
-    });
+fn claim(routes: &mut Routes, id: &str, host: &str, own: bool) -> bool {
+    let Some(route) = routes.by_id.get_mut(id) else {
+        // Beyond the limit a new ID is this host's all the same, only not remembered.
+        if own || count(&mut routes.named, host, MAX_NAMED) {
+            let host = host.to_owned();
+            routes.by_id.insert(id.to_owned(), Route { host, own });
+        }
+        return true;
+    };
     if route.host.eq_ignore_ascii_case(host) {
         route.own |= own;
     } else if own && !route.own {
@@ -270,10 +302,10 @@ pub(crate) struct Registry<S: ClientStorage> {
     http: reqwest::Client,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
-    routes: StdMutex<HashMap<String, Route>>,
+    routes: StdMutex<Routes>,
     /// The host of a role or category, for calls that name only it. The first to name one is
     /// asked; two hosts may have the same.
-    parts: StdMutex<HashMap<String, String>>,
+    parts: StdMutex<Parts>,
     /// One lock per domain: a server that hangs while being connected holds up no other.
     connecting: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) inbox_lock: Mutex<()>,
@@ -352,11 +384,13 @@ impl<S: ClientStorage> Registry<S> {
 
     /// Records that a role or category lives on `host`.
     pub(crate) fn note_part(&self, id: &str, host: &str) {
-        self.parts
+        let mut parts = self
+            .parts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(id.to_owned())
-            .or_insert_with(|| host.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !parts.by_id.contains_key(id) && count(&mut parts.named, host, MAX_PARTS) {
+            parts.by_id.insert(id.to_owned(), host.to_owned());
+        }
     }
 
     /// The home server's space list says where the communities and DMs of other servers are,
@@ -374,6 +408,7 @@ impl<S: ClientStorage> Registry<S> {
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_id
             .get(id)
             .map(|route| route.host.clone())
     }
@@ -384,6 +419,7 @@ impl<S: ClientStorage> Registry<S> {
             self.parts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .by_id
                 .get(id)
                 .cloned()
         };
@@ -796,7 +832,7 @@ mod tests {
     /// H6: what the user did wins over a server that named the ID first, and nothing over that.
     #[test]
     fn what_the_user_did_says_where_a_community_lives() {
-        let mut routes = std::collections::HashMap::new();
+        let mut routes = super::Routes::default();
         let mut claim = |host: &str, own| super::claim(&mut routes, "c", host, own);
         assert!(claim("evil.test", false));
         assert!(!claim("c.test", false), "the first to name it keeps it");
@@ -804,6 +840,20 @@ mod tests {
         assert!(!claim("evil.test", false));
         assert!(!claim("evil.test", true), "not even by joining elsewhere");
         assert!(claim("c.test", false));
+    }
+
+    /// H10: what a host only names is remembered up to a limit; what the user did always is.
+    #[test]
+    fn a_host_cannot_pile_up_names() {
+        let mut routes = super::Routes::default();
+        for i in 0..super::MAX_NAMED {
+            assert!(super::claim(&mut routes, &i.to_string(), "evil.test", false));
+        }
+        assert!(super::claim(&mut routes, "more", "evil.test", false));
+        assert_eq!(routes.by_id.len(), super::MAX_NAMED);
+        assert!(super::claim(&mut routes, "other", "c.test", false));
+        assert!(super::claim(&mut routes, "joined", "evil.test", true));
+        assert_eq!(routes.by_id.len(), super::MAX_NAMED + 2);
     }
 
     #[test]

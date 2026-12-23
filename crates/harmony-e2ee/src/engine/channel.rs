@@ -32,6 +32,11 @@ fn group_used_key(gid: &B64) -> String {
     format!("home/used/{gid}")
 }
 
+/// How many groups of one host are noted before anything was read or written in them. A
+/// person in twenty communities whose 500 channels all have a group of their own, and are all
+/// quiet, is within it.
+const MAX_UNUSED_GROUPS: usize = 10_000;
+
 const CHANNEL_HOMES: &str = "home/channel/";
 
 fn channel_home_key(channel: &str) -> String {
@@ -260,7 +265,13 @@ impl<S: Storage> E2eeEngine<S> {
     pub(super) fn note_group_home(&self, gid: &B64, home: &Home) -> Result<(), E2eeError> {
         match self.group_home(gid)? {
             Some(known) if known != *home => Err(E2eeError::GroupMismatch),
-            _ => {
+            known => {
+                if known.is_none() && self.unused_groups(&home.host)? >= MAX_UNUSED_GROUPS {
+                    return Err(E2eeError::Limit(format!(
+                        "{} has too many groups that were never used",
+                        home.host
+                    )));
+                }
                 // Before the note is there: it says by its absence that the group is old.
                 if self.home_is_fixed(gid)? {
                     self.storage.put(&group_used_key(gid), b"1")?;
@@ -270,6 +281,22 @@ impl<S: Storage> E2eeEngine<S> {
                 Ok(())
             }
         }
+    }
+
+    /// How many groups of `host` are noted that nothing was read or written in.
+    fn unused_groups(&self, host: &str) -> Result<usize, E2eeError> {
+        let mut unused = 0;
+        for (key, raw) in self.storage.scan("home/group/")? {
+            if serde_json::from_slice::<Home>(&raw)?.host == host
+                && self
+                    .storage
+                    .get(&key.replacen("group", "used", 1))?
+                    .is_none()
+            {
+                unused += 1;
+            }
+        }
+        Ok(unused)
     }
 
     /// Takes the home of a group from the vault or another own device, unless one is known.

@@ -1789,3 +1789,27 @@ fn a_pin_from_before_revocations_still_counts() {
     see_alice(&mut w, &b);
     assert_eq!(held(&mut w, &b, &one), Some(a2));
 }
+
+/// H10: a host cannot pile up notes of groups that nothing was ever read or written in.
+#[test]
+fn a_host_can_note_only_so_many_unused_groups() {
+    let mut w = World::new();
+    let a = w.add_device("alice@a.example", "a1");
+    let home = |host: &str| Home {
+        host: host.into(),
+        community_id: Some(COMMUNITY.into()),
+        channel_id: None,
+    };
+    let gid = |i: usize| B64(i.to_be_bytes().to_vec());
+    let e = w.engine(&a);
+    let raw = serde_json::to_vec(&home("evil.example")).unwrap();
+    for i in 0..10_000 {
+        let key = format!("home/group/{}", gid(i));
+        e.storage.put(&key, &raw).unwrap();
+    }
+    let r = e.note_group_home(&gid(10_001), &home("evil.example"));
+    assert!(matches!(r, Err(E2eeError::Limit(_))), "{r:?}");
+    // Those it has already, and other hosts' groups, are not concerned.
+    e.note_group_home(&gid(1), &home("evil.example")).unwrap();
+    e.note_group_home(&gid(10_002), &home("c.example")).unwrap();
+}

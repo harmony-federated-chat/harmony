@@ -86,6 +86,50 @@ const GROUP_WAIT: Duration = Duration::from_secs(20);
 const GROUP_NEWS_WAIT: Duration = Duration::from_millis(200);
 pub(crate) const GROUP_NEWS_TRIES: u32 = 100;
 const HISTORY_TRIES: u32 = 25;
+/// How many channels and devices may wait at one host for their `history.request` to fit: a
+/// newcomer asking about every channel of the largest community (500) is within it.
+const HISTORY_WAITING: usize = 512;
+/// The requests kept for one of them; a device asks again a few seconds later at the earliest.
+const HISTORY_PER_TASK: usize = 4;
+
+/// The `history.request`s waiting, by channel and requesting device.
+#[derive(Default)]
+struct HistoryWaiting(HashMap<(String, String, String), Vec<HistoryRequestEvent>>);
+
+impl HistoryWaiting {
+    /// Keeps the request; the key if a task is to be started for it.
+    fn add(&mut self, ev: HistoryRequestEvent) -> Option<(String, String, String)> {
+        let by = &ev.requester;
+        let key = (ev.channel_id.clone(), by.fid.clone(), by.session_id.clone());
+        if let Some(waiting) = self.0.get_mut(&key) {
+            if waiting.len() == HISTORY_PER_TASK {
+                waiting.remove(0);
+            }
+            waiting.push(ev);
+            return None;
+        }
+        if self.0.len() == HISTORY_WAITING {
+            tracing::warn!(channel = %ev.channel_id, "too many history requests are waiting");
+            return None;
+        }
+        self.0.insert(key.clone(), vec![ev]);
+        Some(key)
+    }
+
+    fn pending(&self, key: &(String, String, String)) -> Vec<HistoryRequestEvent> {
+        self.0.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Drops an answered request, and the key with its last one.
+    fn settled(&mut self, key: &(String, String, String), request_id: &str) {
+        if let Some(waiting) = self.0.get_mut(key) {
+            waiting.retain(|ev| ev.request_id != request_id);
+            if waiting.is_empty() {
+                self.0.remove(key);
+            }
+        }
+    }
+}
 
 /// Whether to read the channel again on the `n`th wait for its group to fit.
 pub(crate) fn refresh_due(n: u32) -> bool {
@@ -130,6 +174,7 @@ pub(crate) struct Inner<S: ClientStorage> {
     told: StdMutex<HashMap<String, Told>>,
     group_changed: Notify,
     history_asked: StdMutex<HashMap<String, Instant>>,
+    history_waiting: StdMutex<HistoryWaiting>,
     /// When a voice channel was last read again because its group did not fit it.
     pub(super) voice_misfit: StdMutex<Option<Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
@@ -314,6 +359,7 @@ impl<S: ClientStorage> Inner<S> {
             told: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
+            history_waiting: StdMutex::default(),
             voice_misfit: StdMutex::default(),
             pending: StdMutex::default(),
             welcomes: StdMutex::default(),
@@ -2885,29 +2931,44 @@ impl<S: ClientStorage> Inner<S> {
         }
         // The channel is changing groups, or the requester is just being added: later, beside
         // the events that bring the news.
+        let Some(key) = self.history_waiting().add(ev) else {
+            return Ok(());
+        };
         let this = Arc::clone(self);
         super::life::spawn(&self.life, async move {
             for n in 0..HISTORY_TRIES {
-                if refresh_due(n) {
-                    let _ = this.refresh_channel(&ev.channel_id).await;
-                    let _ = this.catch_up(&ev.group_id).await;
-                }
-                if let Err(err) = this.look_up_members(&ev.group_id, false).await {
-                    tracing::debug!(%err, "cannot ask who is in the community");
-                }
-                this.group_news().await;
-                match this.answer_history(&ev).await {
-                    Ok(false) => {}
-                    Ok(true) => return,
-                    Err(err) => {
-                        tracing::debug!(%err, "answering a history request failed");
-                        return;
+                // Those that came in meanwhile are answered too.
+                let pending = this.history_waiting().pending(&key);
+                for ev in pending {
+                    if refresh_due(n) {
+                        let _ = this.refresh_channel(&ev.channel_id).await;
+                        let _ = this.catch_up(&ev.group_id).await;
                     }
+                    if let Err(err) = this.look_up_members(&ev.group_id, false).await {
+                        tracing::debug!(%err, "cannot ask who is in the community");
+                    }
+                    this.group_news().await;
+                    match this.answer_history(&ev).await {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => tracing::debug!(%err, "answering a history request failed"),
+                    }
+                    this.history_waiting().settled(&key, &ev.request_id);
+                }
+                if !this.history_waiting().0.contains_key(&key) {
+                    return;
                 }
             }
-            tracing::warn!(host = %this.host, channel = %ev.channel_id, "a history request for a group or member that is not the channel's");
+            this.history_waiting().0.remove(&key);
+            tracing::warn!(host = %this.host, channel = %key.0, "a history request for a group or member that is not the channel's");
         });
         Ok(())
+    }
+
+    fn history_waiting(&self) -> std::sync::MutexGuard<'_, HistoryWaiting> {
+        self.history_waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether the request is settled; not if the group does not fit the channel, the
@@ -3429,5 +3490,40 @@ impl<S: ClientStorage> Inner<S> {
             count: data["count"].as_u64().unwrap_or(0),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asks(channel: &str, device: &str, request: &str) -> HistoryRequestEvent {
+        serde_json::from_value(serde_json::json!({
+            "request_id": request,
+            "requester": { "fid": "bob@b.example", "session_id": device },
+            "channel_id": channel,
+            "group_id": "AAAA",
+            "entries": [],
+        }))
+        .unwrap()
+    }
+
+    /// H10: one task per channel and requester, and only so many of them.
+    #[test]
+    fn history_requests_cannot_pile_up() {
+        let mut waiting = HistoryWaiting::default();
+        let first = waiting.add(asks("c", "one", "r0"));
+        assert!(first.is_some(), "a task is started");
+        for i in 1..20 {
+            assert!(waiting.add(asks("c", "one", &format!("r{i}"))).is_none());
+        }
+        let kept = waiting.pending(&first.unwrap());
+        assert_eq!(kept.len(), HISTORY_PER_TASK);
+        assert_eq!(kept.last().unwrap().request_id, "r19", "the newest stay");
+        for i in 1..HISTORY_WAITING {
+            assert!(waiting.add(asks(&format!("c{i}"), "one", "r")).is_some());
+        }
+        assert!(waiting.add(asks("too", "one", "r")).is_none());
+        assert_eq!(waiting.0.len(), HISTORY_WAITING);
     }
 }
