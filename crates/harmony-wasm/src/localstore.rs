@@ -12,7 +12,7 @@
 //! engine.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -66,6 +66,16 @@ pub trait Backend {
         key: &'a str,
         value: &'a str,
     ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>>;
+    /// Stores `value`, a record with a counter, under `key`: only if there is nothing under
+    /// `guard` and the record stored under `key` has the counter `last` (none counts as 0).
+    /// Compared and written in one step, also against other tabs.
+    fn put_if<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+        last: u64,
+    ) -> LocalBoxFuture<'a, Result<Put, KeyStoreError>>;
     /// The keys that start with `prefix`.
     fn keys<'a>(
         &'a self,
@@ -78,15 +88,31 @@ pub trait Backend {
     ) -> LocalBoxFuture<'a, Result<(), KeyStoreError>>;
 }
 
+/// What became of a [`Backend::put_if`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    Stored,
+    /// There is something under the guard.
+    Guarded,
+    /// Another store wrote the record since.
+    Newer,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     v: u32,
+    /// How often the record was written, for the engine records; bound into the ciphertext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<u64>,
     data: String,
 }
 
 /// The associated data of the record `name`.
-fn aad(name: &str) -> String {
-    format!("harmony-local-store/{FORMAT}/{name}")
+fn aad(name: &str, counter: Option<u64>) -> String {
+    match counter {
+        Some(n) => format!("harmony-local-store/{FORMAT}/{n}/{name}"),
+        None => format!("harmony-local-store/{FORMAT}/{name}"),
+    }
 }
 
 /// Records encrypted with the local storage key.
@@ -108,6 +134,11 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     /// If the backend fails, or the record is malformed, of an unknown format, or does not open
     /// (another key, another name, or changed).
     pub async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Ok(self.counted(name).await?.map(|(plain, _)| plain))
+    }
+
+    /// [`Self::get`] with the record's counter, 0 if it has none.
+    async fn counted(&self, name: &str) -> Result<Option<(Vec<u8>, u64)>, KeyStoreError> {
         let Some(text) = self.backend.get(name).await? else {
             return Ok(None);
         };
@@ -122,7 +153,8 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
         let sealed = URL_SAFE_NO_PAD
             .decode(record.data)
             .map_err(|e| KeyStoreError(format!("unreadable record {name}: {e}")))?;
-        self.cipher.open(&aad(name), &sealed).await.map(Some)
+        let plain = self.cipher.open(&aad(name, record.n), &sealed).await?;
+        Ok(Some((plain, record.n.unwrap_or(0))))
     }
 
     /// Encrypts `plain` and stores it as the record `name`.
@@ -135,15 +167,21 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     ///
     /// Never: a record is plain strings.
     pub async fn put(&self, name: &str, plain: &[u8]) -> Result<(), KeyStoreError> {
-        let text = self.sealed(name, plain).await?;
+        let text = self.sealed(name, plain, None).await?;
         self.backend.put(name, &text).await
     }
 
     /// The record `name` of `plain`.
-    async fn sealed(&self, name: &str, plain: &[u8]) -> Result<String, KeyStoreError> {
-        let sealed = self.cipher.seal(&aad(name), plain).await?;
+    async fn sealed(
+        &self,
+        name: &str,
+        plain: &[u8],
+        counter: Option<u64>,
+    ) -> Result<String, KeyStoreError> {
+        let sealed = self.cipher.seal(&aad(name, counter), plain).await?;
         let record = Record {
             v: FORMAT,
+            n: counter,
             data: URL_SAFE_NO_PAD.encode(sealed),
         };
         Ok(serde_json::to_string(&record).expect("a record is representable as JSON"))
@@ -168,8 +206,24 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
         if self.backend.get(guard).await?.is_some() {
             return Ok(false);
         }
-        let text = self.sealed(name, plain).await?;
+        let text = self.sealed(name, plain, None).await?;
         self.backend.put_unless(guard, name, &text).await
+    }
+
+    /// Like [`Self::put_unless`] for a record with a counter, of which `last` is the one this
+    /// store read or wrote last: it writes the next one.
+    async fn put_next(
+        &self,
+        guard: &str,
+        name: &str,
+        plain: &[u8],
+        last: u64,
+    ) -> Result<Put, KeyStoreError> {
+        if self.backend.get(guard).await?.is_some() {
+            return Ok(Put::Guarded);
+        }
+        let text = self.sealed(name, plain, Some(last + 1)).await?;
+        self.backend.put_if(guard, name, &text, last).await
     }
 
     /// Removes the session saved under `name` and everything kept for it. With `session_id`
@@ -261,6 +315,14 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
 /// How the records of sessions, and of their engines, start.
 const SESSION: &str = "session/";
 const ENGINE: &str = "engine/";
+/// Why a store was refused.
+const TAKEN: &str = "another tab took over the encryption state";
+/// The counter of the record `text`, 0 if it has none; `None` if it is no record.
+fn counter_of(text: &str) -> Option<u64> {
+    serde_json::from_str::<Record>(text)
+        .ok()
+        .map(|r| r.n.unwrap_or(0))
+}
 /// The record of [`EncryptedStore::ended_note`].
 const ENDED: &str = "ended";
 
@@ -334,6 +396,8 @@ pub fn engine_record(fid: &str, session_id: &str) -> String {
 struct Written {
     count: u64,
     error: Option<String>,
+    /// Another store wrote the record: this one writes no more.
+    refused: bool,
 }
 
 /// The storage of the encryption engine: the state in memory, written to an
@@ -352,6 +416,8 @@ pub struct EngineStore {
 #[derive(Clone, Debug)]
 pub struct Flusher {
     queued: Arc<AtomicU64>,
+    /// Nothing more is taken to be written.
+    stopped: Arc<AtomicBool>,
     written: Arc<Mutex<watch::Receiver<Written>>>,
 }
 
@@ -375,6 +441,28 @@ impl Flusher {
             .clone();
         state.error.map_or(Ok(()), |e| Err(KeyStoreError(e)))
     }
+
+    /// Takes nothing more to be written and waits for what was taken. From here on nothing
+    /// counts as saved that was not stored by now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush`].
+    pub async fn close(&self) -> Result<(), KeyStoreError> {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.flush().await
+    }
+
+    /// Waits until the store is refused because another one wrote the record; `false` if it
+    /// ends without that.
+    pub async fn refused(&self) -> bool {
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        written.wait_for(|w| w.refused).await.is_ok()
+    }
 }
 
 impl EngineStore {
@@ -389,10 +477,15 @@ impl EngineStore {
         store: std::rc::Rc<EncryptedStore<C, B>>,
         name: String,
     ) -> Result<(Self, impl Future<Output = ()>), KeyStoreError> {
-        let inner = match store.get(&name).await? {
-            Some(bytes) => MemoryStore::import(&bytes).map_err(|e| KeyStoreError(e.0))?,
-            None => MemoryStore::new(),
+        let (inner, mut last) = match store.counted(&name).await? {
+            Some((bytes, n)) => (
+                MemoryStore::import(&bytes).map_err(|e| KeyStoreError(e.0))?,
+                n,
+            ),
+            None => (MemoryStore::new(), 0),
         };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
         let (snapshots, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (done, written) = watch::channel(Written::default());
         let writer = async move {
@@ -404,11 +497,22 @@ impl EngineStore {
                     bytes = newer;
                     written.count += 1;
                 }
-                written.error = match store.put_unless(&gone_of(&name), &name, &bytes).await {
-                    Ok(true) => None,
-                    Ok(false) => Some("this device was signed out".to_owned()),
-                    Err(e) => Some(e.0),
-                };
+                if !written.refused {
+                    written.error = match store.put_next(&gone_of(&name), &name, &bytes, last).await
+                    {
+                        Ok(Put::Stored) => {
+                            last += 1;
+                            None
+                        }
+                        Ok(Put::Guarded) => Some("this device was signed out".to_owned()),
+                        Ok(Put::Newer) => {
+                            written.refused = true;
+                            stop.store(true, Ordering::SeqCst);
+                            Some(TAKEN.to_owned())
+                        }
+                        Err(e) => Some(e.0),
+                    };
+                }
                 let _ = done.send(written.clone());
             }
         };
@@ -417,6 +521,7 @@ impl EngineStore {
             writes: snapshots,
             flusher: Flusher {
                 queued: Arc::new(AtomicU64::new(0)),
+                stopped,
                 written: Arc::new(Mutex::new(written)),
             },
         };
@@ -441,6 +546,9 @@ impl EngineStore {
 
 impl Persist for EngineStore {
     fn persist(&self) -> Result<(), StorageError> {
+        if self.flusher.stopped.load(Ordering::SeqCst) {
+            return Err(StorageError("the engine store is closed".into()));
+        }
         let bytes = self.inner.export()?;
         self.flusher.queued.fetch_add(1, Ordering::SeqCst);
         self.writes
@@ -450,7 +558,15 @@ impl Persist for EngineStore {
 
     fn saved(&self) -> Saved {
         let flusher = self.flusher.clone();
-        Box::pin(async move { flusher.flush().await.map_err(|e| StorageError(e.0)) })
+        // What comes after the close is not stored.
+        let closed = flusher.stopped.load(Ordering::SeqCst);
+        Box::pin(async move {
+            flusher.flush().await.map_err(|e| StorageError(e.0))?;
+            if closed {
+                return Err(StorageError("the engine store is closed".into()));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -547,6 +663,25 @@ impl Backend for MemoryBackend {
         })
     }
 
+    fn put_if<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+        last: u64,
+    ) -> LocalBoxFuture<'a, Result<Put, KeyStoreError>> {
+        Box::pin(async move {
+            if self.raw(guard).is_some() {
+                return Ok(Put::Guarded);
+            }
+            if self.raw(key).map_or(Some(0), |t| counter_of(&t)) != Some(last) {
+                return Ok(Put::Newer);
+            }
+            self.set_raw(key, value);
+            Ok(Put::Stored)
+        })
+    }
+
     fn keys<'a>(
         &'a self,
         prefix: &'a str,
@@ -601,6 +736,16 @@ impl<B: Backend> Backend for std::rc::Rc<B> {
         value: &'a str,
     ) -> LocalBoxFuture<'a, Result<bool, KeyStoreError>> {
         (**self).put_unless(guard, key, value)
+    }
+
+    fn put_if<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+        last: u64,
+    ) -> LocalBoxFuture<'a, Result<Put, KeyStoreError>> {
+        (**self).put_if(guard, key, value, last)
     }
 
     fn keys<'a>(
@@ -810,6 +955,8 @@ pub(crate) mod tests {
         (engine, Box::pin(writer))
     }
 
+    type Writer = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+
     type TestStore = EncryptedStore<SealCipher, Rc<MemoryBackend>>;
 
     /// A browser in which [`session`] is signed in: its records, what opens a store on them as
@@ -835,6 +982,80 @@ pub(crate) mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(writer.as_mut().poll(&mut cx).is_pending());
         ready(engine.flush())
+    }
+
+    #[test]
+    fn two_stores_on_one_backend_the_older_cannot_overwrite_the_newer() {
+        let (backend, open, record) = signed_in_store();
+        let (old, old_writer) = ready(EngineStore::open(open(), record.clone())).unwrap();
+        let (new, new_writer) = ready(EngineStore::open(open(), record.clone())).unwrap();
+        let (mut old_writer, mut new_writer): (Writer, Writer) =
+            (Box::pin(old_writer), Box::pin(new_writer));
+        persist(&new, &mut new_writer, b"newer").unwrap();
+        let stored = backend.raw(&record);
+        assert!(persist(&old, &mut old_writer, b"older").is_err());
+        assert_eq!(backend.raw(&record), stored);
+        assert!(ready(old.flusher().refused()), "the app is told");
+        // For good: nothing is taken any more, and nothing counts as saved.
+        assert!(old.persist().is_err());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            old.saved().as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        // The newer one goes on.
+        persist(&new, &mut new_writer, b"newest").unwrap();
+    }
+
+    #[test]
+    fn a_record_without_a_counter_is_read_and_counts_as_zero() {
+        let (backend, open, record) = signed_in_store();
+        // As an earlier version wrote it.
+        let state = MemoryStore::new();
+        state.put("device", b"old").unwrap();
+        ready(open().put(&record, &state.export().unwrap())).unwrap();
+        assert!(!backend.raw(&record).unwrap().contains("\"n\""));
+        let (engine, writer) = ready(EngineStore::open(open(), record.clone())).unwrap();
+        let mut writer: Writer = Box::pin(writer);
+        assert_eq!(engine.get("device").unwrap().as_deref(), Some(&b"old"[..]));
+        persist(&engine, &mut writer, b"new").unwrap();
+        assert!(backend.raw(&record).unwrap().contains("\"n\":1"));
+    }
+
+    #[test]
+    fn the_counter_is_bound_to_the_record() {
+        let (backend, open, record) = signed_in_store();
+        let raw = backend.raw(&record).unwrap();
+        assert!(raw.contains("\"n\":1"), "{raw}");
+        backend.set_raw(&record, &raw.replace("\"n\":1", "\"n\":7"));
+        assert!(ready(open().get(&record)).is_err());
+        backend.set_raw(&record, &raw.replace("\"n\":1,", ""));
+        assert!(ready(open().get(&record)).is_err());
+    }
+
+    #[test]
+    fn a_closed_store_writes_what_it_has_and_nothing_more() {
+        let (backend, open, record) = signed_in_store();
+        let (engine, writer) = ready(EngineStore::open(open(), record.clone())).unwrap();
+        let mut writer: Writer = Box::pin(writer);
+        engine.put("device", b"last").unwrap();
+        engine.persist().unwrap();
+        let flusher = engine.flusher();
+        let mut closing = std::pin::pin!(flusher.close());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            closing.as_mut().poll(&mut cx).is_pending(),
+            "not stored yet"
+        );
+        assert!(engine.persist().is_err());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(closing.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        let (reopened, _) = ready(EngineStore::open(open(), record)).unwrap();
+        assert_eq!(
+            reopened.get("device").unwrap().as_deref(),
+            Some(&b"last"[..])
+        );
+        drop(backend);
     }
 
     fn other_session() -> StoredSession {

@@ -226,7 +226,7 @@ step("a DM request is accepted, and a DM is sent and read decrypted, its event t
 
 // Reload: a new client on the same store keeps the session and still decrypts.
 await b.chat.flush();
-b.chat.close();
+await b.chat.close().catch(() => {});
 const bobStoreAgain = await WebKeyStore.open("bob");
 const bobAgain = await bobStoreAgain.load("default");
 assert.equal(bobAgain.sessionId, bob.sessionId);
@@ -358,9 +358,11 @@ for (const [name, session] of [["alice-1", alice], ["alice-2", alice2], ["bob", 
   assert.ok(keys.includes(`engine/${session.fid}/${session.sessionId}`), `${name}: ${keys}`);
   assert.equal(local.constructor.name, "CryptoKey");
   assert.equal(local.extractable, false);
-  for (const value of values) {
+  for (const [i, value] of values.entries()) {
     const record = JSON.parse(value);
-    assert.deepEqual(Object.keys(record).sort(), ["data", "v"]);
+    // The engine record has its counter beside the ciphertext.
+    const fields = keys[i].startsWith("engine/") ? ["data", "n", "v"] : ["data", "v"];
+    assert.deepEqual(Object.keys(record).sort(), fields);
     const decoded = Buffer.from(record.data, "base64url").toString("latin1");
     for (const s of secrets) {
       assert.ok(!value.includes(s) && !decoded.includes(s), `${name} stores "${s}" in the clear`);
@@ -383,7 +385,7 @@ const { by } = await until("who signed the phone out", () =>
 assert.equal(by.session_id, alice.sessionId);
 assert.equal(by.reason, "signed_out");
 assert.deepEqual(await a2.chat.signedOutBy(), by);
-a2.chat.close();
+await a2.chat.close().catch(() => {});
 assert.equal(await alice2Store.checkEnded("default", alice2.sessionId), "ended");
 assert.equal((await alice2Store.ended()).session_id, alice.sessionId);
 assert.ok(await alice2Store.load("default"), "one answer deletes nothing");
@@ -415,6 +417,6 @@ assert.deepEqual(await a1.chat.signOutOthers(), { count: 1, key: "revoked" });
 await until("who signed the tablet out", () => a3.events.find((e) => e.type === "signedOut"));
 step("all other devices are signed out at once");
 
-for (const client of [a1, a2, a3, a4, b2]) client.chat.close();
+for (const client of [a1, a2, a3, a4, b2]) await client.chat.close().catch(() => {});
 clearTimeout(timeout);
 process.exit(0);

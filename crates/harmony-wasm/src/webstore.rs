@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::keystore::{KeyStoreError, LocalBoxFuture};
-use crate::localstore::{Backend, Cipher, EncryptedStore};
+use crate::localstore::{Backend, Cipher, EncryptedStore, Put};
 
 #[wasm_bindgen(inline_js = r#"
 const RECORDS = "records";
@@ -108,6 +108,38 @@ export async function put_unless(db, guard, key, value) {
   return stored;
 }
 
+// Like put_unless, only if the record under `key` still has the counter `last`, a decimal string.
+// Returns 0 if stored, 1 if guarded, 2 if another store wrote it.
+export async function put_if(db, guard, key, value, last) {
+  const records = store(db, RECORDS, "readwrite");
+  let result = 1;
+  const found = records.get(guard);
+  found.onsuccess = () => {
+    if (found.result !== undefined) {
+      return;
+    }
+    const old = records.get(key);
+    old.onsuccess = () => {
+      let counter = "0";
+      if (old.result !== undefined) {
+        try {
+          counter = String(JSON.parse(old.result).n ?? 0);
+        } catch (_) {
+          counter = undefined;
+        }
+      }
+      if (counter === last) {
+        records.put(value, key);
+        result = 0;
+      } else {
+        result = 2;
+      }
+    };
+  };
+  await committed(records.transaction);
+  return result;
+}
+
 function starting(keys, prefix) {
   return keys.filter((key) => typeof key === "string" && key.startsWith(prefix));
 }
@@ -160,6 +192,7 @@ extern "C" {
     fn seal(db: &JsValue, aad: &str, plain: &[u8]) -> js_sys::Promise;
     fn open(db: &JsValue, aad: &str, data: &[u8]) -> js_sys::Promise;
     fn put_unless(db: &JsValue, guard: &str, key: &str, value: &str) -> js_sys::Promise;
+    fn put_if(db: &JsValue, guard: &str, key: &str, value: &str, last: &str) -> js_sys::Promise;
     fn keys(db: &JsValue, prefix: &str) -> js_sys::Promise;
     fn drop_key_unless(db: &JsValue, prefix: &str) -> js_sys::Promise;
 }
@@ -211,6 +244,24 @@ impl Backend for IdbBackend {
         Box::pin(async move {
             let stored = wait("IndexedDB", put_unless(&self.db, guard, key, value)).await?;
             Ok(stored.as_bool().unwrap_or(false))
+        })
+    }
+
+    fn put_if<'a>(
+        &'a self,
+        guard: &'a str,
+        key: &'a str,
+        value: &'a str,
+        last: u64,
+    ) -> LocalBoxFuture<'a, Result<Put, KeyStoreError>> {
+        Box::pin(async move {
+            let last = last.to_string();
+            let put = wait("IndexedDB", put_if(&self.db, guard, key, value, &last)).await?;
+            Ok(match put.as_f64() {
+                Some(0.0) => Put::Stored,
+                Some(1.0) => Put::Guarded,
+                _ => Put::Newer,
+            })
         })
     }
 

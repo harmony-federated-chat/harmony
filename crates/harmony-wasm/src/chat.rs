@@ -521,6 +521,8 @@ export type ChatEvent =
   | { type: "ready"; host: string; home: boolean; resumed: boolean; presences: { fid: string; status: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
+  /** Another tab wrote the encryption state: this client stores and sends nothing more. Close it. */
+  | { type: "storeTaken" }
   | { type: "other"; name: string };
 "#;
 
@@ -596,6 +598,13 @@ impl ChatClient {
                     .map_err(js_error)?;
             wasm_bindgen_futures::spawn_local(writer);
             let flusher = engine.flusher();
+            let (taken, report) = (engine.flusher(), on_event.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                if taken.refused().await {
+                    let event = serde_json::json!({ "type": "storeTaken" });
+                    let _ = report.call1(&JsValue::NULL, &to_js(&event));
+                }
+            });
             let resolver = HttpCertResolver::new(reqwest::Client::new())
                 .with_server(&fid.host(), &stored.server_url);
             let tokens = Arc::new(RenewingTokenSource::new(
@@ -667,8 +676,16 @@ impl ChatClient {
     }
 
     /// Disconnects. The client cannot be used afterwards; a last `closed` event follows.
-    pub fn close(&self) {
+    /// Nothing more is stored from here on; resolves once what was to be stored is, and rejects
+    /// if that failed.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn close(&self) -> js_sys::Promise {
         self.client.close();
+        let flusher = self.flusher.clone();
+        future_to_promise(async move {
+            flusher.close().await.map_err(js_error)?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     /// On an approved device: the secret of a new-device link, for the link's fragment
