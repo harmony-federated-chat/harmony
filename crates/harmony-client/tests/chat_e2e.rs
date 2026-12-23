@@ -1149,7 +1149,11 @@ impl Provider {
         let this = self.clone();
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
             this.asked.write().unwrap().push(uri.path().to_owned());
-            let items = this.items.read().unwrap().clone();
+            let mut items = this.items.read().unwrap().clone();
+            if let Some(items) = items.as_mut().and_then(|i| i.as_array_mut()) {
+                let path = uri.path().replace("%40", "@");
+                items.retain(|st| path.ends_with(st["fid"].as_str().unwrap()));
+            }
             async move {
                 items.map_or_else(
                     || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1466,6 +1470,65 @@ async fn a_forgery_that_waited_for_a_certificate_is_marked() {
         _ => (mark_of(e, id) == Some(Verification::Unapproved)).then_some(()),
     });
     marked.await;
+}
+
+/// T1: the host names mallory as the author of alice's message and passes on an edit of theirs, then
+/// alice again and a forged edit. That mallory's device is approved says nothing about the forgery.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_by_somebody_else_does_not_clear_a_forged_one() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, mallory_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mallory = w.device(&mallory_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "one").await.unwrap();
+    bob.expect_text(&general, "one").await;
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "two")
+        .await
+        .unwrap();
+    bob.expect(|e| matches!(e, Event::MessageUpdated { .. }).then_some(()))
+        .await;
+    let edit = stored(&w, &general, "edit").await.remove(0);
+    let good = stored(&w, &general, "message").await.remove(0);
+    let intruder = w.unbooted_device_as(&alice_fid, format!("s{}", hex(6)));
+    let served: Vec<String> = sqlx::query_scalar("SELECT statement FROM chat_device_approvals")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    // Nobody answers about approvals until both edits have come.
+    let provider = Provider::default();
+    bob.directory = Some(provider.directory(&w).await);
+    bob.c().close();
+    bob.boot(&w).await;
+    let now = now_s() * 1000;
+    for (n, by) in [&mallory, &intruder].into_iter().enumerate() {
+        let at = now + 10_000 * (n as u64 + 1);
+        let mut edit = signed_anew(&edit, &bob, by, at).await;
+        edit["id"] = other_id(&sent.id, n);
+        let mut original = good.clone();
+        original["author"] = serde_json::json!(by.fid);
+        lie(
+            &w,
+            format!("/channels/{general}/messages/{}", sent.id),
+            original,
+        );
+        let update =
+            serde_json::json!({ "channel_id": general, "message_id": sent.id, "edit": edit });
+        let done = bob.c().event_for_tests("message.update", &update).await;
+        done.unwrap();
+    }
+    let served: Vec<serde_json::Value> = (served.iter())
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    provider.serve(serde_json::json!(served));
+    let sure = |e: &Event| mark_of(e, &sent.id).filter(|v| *v != Verification::ApprovalUnanswered);
+    assert_eq!(bob.expect(sure).await, Verification::Unapproved);
 }
 
 /// S1: more forgeries than are kept. None of them counts as verified.

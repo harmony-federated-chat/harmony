@@ -89,6 +89,18 @@ impl Unsure {
         self.messages.iter().chain(self.edit.iter().map(|(_, s)| s))
     }
 
+    /// Somebody else signed something under this ID, too.
+    fn also(&mut self, signer: &Signer) {
+        if self.messages.contains(signer) {
+            return;
+        }
+        if self.messages.len() < MAX_SIGNERS {
+            self.messages.push(signer.clone());
+        } else {
+            self.crowded = true;
+        }
+    }
+
     /// What the engine says of all signers (`states`), as the application is to see it.
     fn judge(&self, states: &[SenderState]) -> Verification {
         let mut state = (states.iter())
@@ -210,19 +222,17 @@ impl<S: ClientStorage> Inner<S> {
                     continue;
                 }
                 others = true;
-                if now.messages.len() < MAX_SIGNERS {
-                    now.messages.push(signer.clone());
-                } else {
-                    now.crowded = true;
-                }
+                now.also(signer);
             }
-            // An older edit, or none, is not the one the application shows.
-            if let Some((at, signer)) = &known.edit
-                && now.edit.as_ref().is_none_or(|(new, _)| new < at)
-                && signer.author() == now.messages[0].author()
-            {
-                others = true;
-                now.edit = Some((*at, signer.clone()));
+            if let Some((at, signer)) = &known.edit {
+                if signer.author() != now.messages[0].author() {
+                    others = true;
+                    now.also(signer);
+                } else if now.edit.as_ref().is_none_or(|(new, _)| new < at) {
+                    // An older edit, or none, is not the one the application shows.
+                    others = true;
+                    now.edit = Some((*at, signer.clone()));
+                }
             }
             if others {
                 state = state.with(known.told);
@@ -271,19 +281,19 @@ impl<S: ClientStorage> Inner<S> {
             }
             return state;
         };
-        let author = edit.1.author();
-        if known.signers().any(|s| s.author() != author) {
-            return state; // not an edit of that message
+        let mut now = known;
+        if let Some((at, before)) = now.edit.take() {
+            if before.author() != edit.1.author() {
+                // The host says who wrote the message, so it can have the edits of two people
+                // taken: which of them the application shows is not known.
+                now.also(&before);
+            } else if at > edit.0 {
+                return state.with(now.told);
+            }
         }
-        if known.edit.as_ref().is_some_and(|(at, _)| *at > edit.0) {
-            return state.with(known.told);
-        }
-        let mut now = Unsure {
-            edit: Some(edit),
-            certificate: known.certificate.with(certificate),
-            since: Instant::now(),
-            ..known
-        };
+        now.edit = Some(edit);
+        now.certificate = now.certificate.with(certificate);
+        now.since = Instant::now();
         let signers: Vec<Signer> = now.signers().cloned().collect();
         let told = now.judge(&engine.sender_states(&signers, &*self.resolver));
         if told != now.told {
