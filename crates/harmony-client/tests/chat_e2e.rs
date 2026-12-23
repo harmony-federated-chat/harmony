@@ -26,11 +26,11 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents,
-    CustomStatus, Event, FileStore, IceServer, JoinOptions, KeyUpdate, LocalOffer, LocalTrack,
-    MediaFactory, MediaState, Message, MessageContent, MessageDraft, MessageQuery, ModerationPatch,
-    NewChannel, NewInvite, NotificationLevel, NotificationUpdate, PeerMedia, Pending, Renewals,
-    RenewingTokenSource, SessionEvent, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
-    VoiceEvent, generate_push_keys,
+    CustomStatus, Event, FileStore, FileStoreStop, IceServer, JoinOptions, KeyUpdate, LocalOffer,
+    LocalTrack, MediaFactory, MediaState, Message, MessageContent, MessageDraft, MessageQuery,
+    ModerationPatch, NewChannel, NewInvite, NotificationLevel, NotificationUpdate, PeerMedia,
+    Pending, Renewals, RenewingTokenSource, SessionEvent, StaticTokenSource, StatusEmoji,
+    StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -535,6 +535,7 @@ impl World {
             session,
             source,
             client: None,
+            saving: None,
             events: None,
             dir: self.data.path().to_path_buf(),
             via: self.via.clone(),
@@ -548,6 +549,8 @@ struct Dev {
     session: String,
     source: Arc<StaticTokenSource>,
     client: Option<ChatClient<FileStore>>,
+    /// Ends the writing of the running client's store: a stopped app holds its file no more.
+    saving: Option<FileStoreStop>,
     events: Option<ChatEvents>,
     dir: PathBuf,
     /// A fault proxy in front of the HTTP API (the gateway connects directly).
@@ -559,7 +562,12 @@ struct Dev {
 impl Dev {
     /// (Re)starts the client from whatever is in the device's storage file.
     async fn boot(&mut self, world: &World) {
+        // The client before is gone for the file, as a closed app is.
+        if let Some(saving) = self.saving.take() {
+            saving.stop();
+        }
         let store = FileStore::open_device(&self.dir, &self.fid, &self.session).unwrap();
+        self.saving = Some(store.stopper());
         let mut config = ChatClientConfig::new(&world.url).unwrap();
         config.host = DOMAIN.to_owned();
         if let Some(proxy) = &self.via {
@@ -591,6 +599,9 @@ impl Dev {
 
     fn stop(&mut self) {
         self.c().close();
+        if let Some(saving) = self.saving.take() {
+            saving.stop();
+        }
         self.client = None;
         self.events = None;
     }

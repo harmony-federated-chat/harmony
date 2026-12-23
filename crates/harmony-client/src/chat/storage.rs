@@ -57,32 +57,78 @@ mod file {
         path: PathBuf,
         inner: MemoryStore,
         seal: Option<SealKey>,
-        stopped: Arc<Mutex<bool>>,
+        claim: Arc<Mutex<Claim>>,
+    }
+
+    /// The hold of a store on its file, shared with its [`FileStoreStop`].
+    #[derive(Debug)]
+    struct Claim {
+        stopped: bool,
+        /// The locked file beside the store's; the lock goes when it is closed.
+        lock: Option<std::fs::File>,
     }
 
     /// Ends the writing of a [`FileStore`] that a client still holds, so that the file can be
     /// deleted for good ([`FileStore::stopper`]).
     #[derive(Debug, Clone)]
-    pub struct FileStoreStop(Arc<Mutex<bool>>);
+    pub struct FileStoreStop(Arc<Mutex<Claim>>);
 
     impl FileStoreStop {
-        /// Nothing is written any more once this returns; the store goes on in memory.
+        /// Nothing is written any more once this returns; the store goes on in memory, and its
+        /// file can be opened again.
         pub fn stop(&self) {
-            *lock(&self.0) = true;
+            let mut claim = lock(&self.0);
+            claim.stopped = true;
+            claim.lock = None;
         }
     }
 
-    fn lock(stopped: &Mutex<bool>) -> MutexGuard<'_, bool> {
-        stopped
+    fn lock(claim: &Mutex<Claim>) -> MutexGuard<'_, Claim> {
+        claim
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Locks the file beside `path`, so that no other store writes `path` meanwhile.
+    fn lock_beside(path: &Path) -> Result<std::fs::File, StorageError> {
+        let io = |e: std::io::Error| StorageError(format!("{}: {e}", path.display()));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path.with_extension("json.lock")).map_err(io)?;
+        for _ in 0..LOCK_TRIES {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                // A store that was just closed may not be dropped yet.
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
+                Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+            }
+        }
+        Err(StorageError(format!(
+            "{}: {}",
+            path.display(),
+            FileStore::IN_USE
+        )))
+    }
+
+    const LOCK_TRIES: u32 = 20;
+    const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+
     impl FileStore {
+        /// What the error of an open says when another store has the file.
+        pub const IN_USE: &'static str = "the file is open in another program";
+
         /// What ends the writing of this store later.
         #[must_use]
         pub fn stopper(&self) -> FileStoreStop {
-            FileStoreStop(Arc::clone(&self.stopped))
+            FileStoreStop(Arc::clone(&self.claim))
         }
 
         /// The file of a device below `dir`.
@@ -103,10 +149,12 @@ mod file {
         }
 
         /// Opens the store at `path`: its content if the file exists, an empty store otherwise.
+        /// A file beside it is locked for as long as the store lives and writes.
         ///
         /// # Errors
         ///
-        /// If the file exists but cannot be read or parsed.
+        /// If the file exists but cannot be read or parsed, or another store has it
+        /// ([`Self::IN_USE`]).
         pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
             Self::open_with(path.into(), None)
         }
@@ -126,6 +174,8 @@ mod file {
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             let err = |e: &dyn std::fmt::Display| StorageError(format!("{}: {e}", path.display()));
+            // Before the file is read: what another store writes later would be lost.
+            let lock = lock_beside(&path)?;
             let (inner, migrate) = match std::fs::read(&path) {
                 Ok(bytes) if seal::is_sealed(&bytes) => {
                     let key = seal.as_ref().ok_or_else(|| {
@@ -142,7 +192,10 @@ mod file {
                 path,
                 inner,
                 seal,
-                stopped: Arc::default(),
+                claim: Arc::new(Mutex::new(Claim {
+                    stopped: false,
+                    lock: Some(lock),
+                })),
             };
             if migrate {
                 store.persist()?;
@@ -177,8 +230,8 @@ mod file {
     impl Persist for FileStore {
         fn persist(&self) -> Result<(), StorageError> {
             // Held while it writes: a file is deleted before or after, not in between.
-            let stopped = lock(&self.stopped);
-            if *stopped {
+            let claim = lock(&self.claim);
+            if claim.stopped {
                 return Ok(());
             }
             let io = |e: std::io::Error| StorageError(format!("{}: {e}", self.path.display()));
@@ -250,6 +303,7 @@ mod file {
             store.put("a/2", b"more").unwrap();
             store.persist().unwrap();
             assert!(!path.with_extension("json.tmp").exists());
+            drop(store);
             let again = FileStore::open(&path).unwrap();
             assert_eq!(again.get("a/1").unwrap().unwrap(), b"secret");
             assert_eq!(again.scan("a/").unwrap().len(), 2);
@@ -289,8 +343,10 @@ mod file {
             let raw = std::fs::read(&path).unwrap();
             assert!(crate::seal::is_sealed(&raw));
             assert!(!raw.windows(17).any(|w| w == b"very-secret-bytes"));
+            drop(store);
             let again = FileStore::open_sealed(&path, &key).unwrap();
             assert_eq!(again.get("a/1").unwrap().unwrap(), b"very-secret-bytes");
+            drop(again);
             assert!(FileStore::open_sealed(&path, &SealKey::generate()).is_err());
             assert!(
                 FileStore::open(&path).is_err(),
@@ -306,6 +362,7 @@ mod file {
             let old = FileStore::open(&path).unwrap();
             old.put("a/1", b"legacy-secret").unwrap();
             old.persist().unwrap();
+            drop(old);
             assert!(!crate::seal::is_sealed(&std::fs::read(&path).unwrap()));
             let key = SealKey::generate();
             let migrated = FileStore::open_sealed(&path, &key).unwrap();
@@ -316,6 +373,30 @@ mod file {
                 "rewritten at once, not at the next change"
             );
             assert!(!raw.windows(13).any(|w| w == b"legacy-secret"));
+        }
+
+        #[test]
+        fn one_file_is_open_in_one_store_at_a_time() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = FileStore::path_for(&dir.path().join("keys"), "alice@example.org", "s1");
+            let first = FileStore::open(&path).unwrap();
+            first.persist().unwrap();
+            let err = FileStore::open(&path).unwrap_err();
+            assert!(err.0.contains(FileStore::IN_USE), "{}", err.0);
+            // Another device's file is another matter.
+            FileStore::open(path.with_file_name("other.json")).unwrap();
+            // The lock goes with the store, or with its writing.
+            drop(first);
+            let second = FileStore::open(&path).unwrap();
+            let stop = second.stopper();
+            stop.stop();
+            let third = FileStore::open(&path).unwrap();
+            drop(second);
+            assert!(FileStore::open(&path).is_err(), "third still has it");
+            // Deleting the device's files takes the lock file along.
+            drop(third);
+            std::fs::remove_dir_all(dir.path().join("keys")).unwrap();
+            FileStore::open(&path).unwrap();
         }
 
         #[test]
