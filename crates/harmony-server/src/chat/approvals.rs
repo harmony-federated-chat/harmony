@@ -113,7 +113,11 @@ async fn served(
     if !is_local(&state, &fid) {
         return Err(ChatError::not_found());
     }
-    Ok(Json(json!({ "items": load(state.pool(), &fid).await? })))
+    // A client signs no revocation for a server that does not say that it takes them.
+    Ok(Json(json!({
+        "items": load(state.pool(), &fid).await?,
+        "revocations": true,
+    })))
 }
 
 #[derive(Deserialize)]

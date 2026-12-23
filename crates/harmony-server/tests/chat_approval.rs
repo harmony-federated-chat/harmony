@@ -438,6 +438,7 @@ async fn devices(w: &World, more: usize) -> (User, Vec<(User, Value)>) {
 async fn served(w: &World, fid: &str) -> Vec<Value> {
     let (status, body) = get_public(w, &format!("/approvals/{fid}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revocations"], true, "it says that it takes them");
     body["items"].as_array().unwrap().clone()
 }
 
