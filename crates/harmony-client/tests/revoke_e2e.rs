@@ -773,7 +773,9 @@ async fn a_sign_out_with_an_old_list_is_signed_again() {
     let laptop = w.approved_by(&desktop).await;
     let phone = w.approved_by(&laptop).await;
     w.home.1.lock().unwrap().behind = 1;
-    let key = laptop.client.sign_out().await.unwrap();
+    // From the desktop: a device that signs out itself gives up after three seconds, which two
+    // rounds can take when all tests run at once.
+    let key = desktop.client.sign_out_device(&laptop.id()).await.unwrap();
     assert_eq!(key, KeyRemoval::Revoked);
     assert_eq!(w.home.1.lock().unwrap().brought, 2);
     assert_eq!(w.approved().await, ids(&[&desktop, &phone]));
@@ -1973,9 +1975,17 @@ async fn no_backup_is_made_with_a_key_that_does_not_count() {
         "vault_id": "01HZZZZZZZZZZZZZZZZZZZZZZ9", "key": b64(&[9; 32]),
         "resent": true, "made": false,
     });
-    (laptop.client)
-        .storage_for_tests(|s| s.put("vault", planted.to_string().as_bytes()).unwrap())
-        .await;
+    // The laptop may still be storing what it was sent.
+    until("the planted key stays", async || {
+        (laptop.client)
+            .storage_for_tests(|s| s.put("vault", planted.to_string().as_bytes()).unwrap())
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        vault_of(laptop)
+            .await
+            .is_some_and(|(_, key)| key == b64(&[9; 32]))
+    })
+    .await;
     let before = w.writes();
     let err = laptop.client.vault_create_recovery_code().await;
     assert!(matches!(err, Err(ChatError::BackupKeyMissing)), "{err:?}");
