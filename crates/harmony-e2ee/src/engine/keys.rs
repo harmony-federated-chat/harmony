@@ -286,12 +286,12 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     /// Stores a key from this actor's vault or another device of theirs. One that differs from
-    /// what is held is kept too: messages decide.
+    /// what is held is kept too: messages decide. `false` if there is no room for it.
     pub(super) fn store_own_key(
         &self,
         entry: HistoryKeyEntry,
         from: Option<DeviceRef>,
-    ) -> Result<(), E2eeError> {
+    ) -> Result<bool, E2eeError> {
         let in_vault = entry.source == KeySource::Vault;
         let held = self.slot(&entry.group_id, entry.epoch, entry.channel_id.as_deref())?;
         if let Some((k, mut s)) = held.iter().find(|(_, s)| s.entry.key == entry.key).cloned() {
@@ -300,10 +300,10 @@ impl<S: Storage> E2eeEngine<S> {
                 s.in_vault |= in_vault;
                 self.put_key(&k, &s)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         if held.len() >= MAX_KEYS {
-            return Ok(());
+            return Ok(false);
         }
         self.add_key(&StoredKey {
             entry,
@@ -313,7 +313,8 @@ impl<S: Storage> E2eeEngine<S> {
             own_live: false,
             proven: false,
             suspect: false,
-        })
+        })?;
+        Ok(true)
     }
 
     /// Takes a channel key from another member. Whether it is held now.

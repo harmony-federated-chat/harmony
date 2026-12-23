@@ -225,17 +225,12 @@ fn a_replaced_backup_key_is_revoked_in_the_same_statement() {
     let st = w.engine(&a1).approve_vault_key().unwrap();
     w.resolver.publish(st);
     let old = w.engine(&a1).vault_approver().unwrap().unwrap();
-    w.engine(&a1).vault_forget().unwrap();
-    w.engine(&a1).vault_create().unwrap();
-    let new = w.engine(&a1).approve_vault_key().unwrap();
+    let new = w.engine(&a1).prepare_vault().unwrap();
     w.resolver.publish(new.clone());
     let lost = Revoke {
         sessions: sessions(&[&a2]),
         lost: Some(sessions(&[&a3, &a4])),
-        vault: Some(VaultChange {
-            old,
-            new: new.clone(),
-        }),
+        replace_backup: true,
         ..Revoke::default()
     };
     let r = revoke(&mut w, &a1, &lost);

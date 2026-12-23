@@ -57,6 +57,9 @@ use crate::wire::{
 };
 use crate::{B64, CIPHERSUITE, CREDENTIAL_TYPE, E2eeError, GROUP_EXTENSION_TYPE};
 
+mod backup;
+#[cfg(test)]
+mod backup_tests;
 mod channel;
 #[cfg(test)]
 mod hostile_tests;
@@ -69,9 +72,10 @@ mod revoke;
 mod revoke_tests;
 mod told;
 mod trust;
+pub use backup::OldVaultRead;
 pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
-pub use revoke::{ApprovedDevice, OwedRevocation, Revoke, RevokedHere, VaultChange};
+pub use revoke::{ApprovedDevice, OwedRevocation, Revoke, RevokedHere};
 pub use trust::{Held, HoldReason};
 use trust::{HeldLeaf, KNOWN_NOTED};
 
@@ -200,6 +204,11 @@ pub enum AppMessageOutcome {
         /// Whether it replaced the current key.
         adopted: bool,
     },
+    /// Another device of the actor offers a new vault key (§4.9.4).
+    VaultKey {
+        /// Whether it is not known yet; [`E2eeEngine::settle_vault`] takes it.
+        new: bool,
+    },
     /// Keys of an actor were revoked, says a member (§4.2.7).
     Revocation {
         /// The actor.
@@ -316,6 +325,7 @@ struct DeviceRecord {
     personal_group: Option<B64>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Serialize, Deserialize, Clone)]
 struct GroupRecord {
     group_id: B64,
@@ -353,6 +363,9 @@ struct GroupRecord {
     /// The other devices still get the DM request key (personal group).
     #[serde(default)]
     owed_request_key: bool,
+    /// The other devices still get the vault key (personal group).
+    #[serde(default)]
+    owed_vault_key: bool,
     /// The version of the membership rules the members were checked by ([`trust::RULES`]).
     #[serde(default)]
     rules: u32,
@@ -413,6 +426,13 @@ struct VaultState {
     /// uploaded once more. A vault made by this version needs no repair.
     #[serde(default)]
     resent: bool,
+    /// The provider had it. Not said of a vault from before keys were replaced.
+    #[serde(default = "yes")]
+    made: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn group_key(gid: &B64) -> String {
@@ -1070,6 +1090,7 @@ impl<S: Storage> E2eeEngine<S> {
             unapproved,
             owed_sync: Vec::new(),
             owed_request_key: false,
+            owed_vault_key: false,
             rules: trust::RULES,
         })?;
         self.keep_keys(group)?;
@@ -1987,7 +2008,7 @@ impl<S: Storage> E2eeEngine<S> {
                 home: None,
             })
             .collect();
-        let vault = self.vault_state()?.map(|v| VaultKeyShare {
+        let vault = self.sealing_vault()?.map(|v| VaultKeyShare {
             vault_id: v.vault_id,
             key: v.key,
         });
@@ -2099,6 +2120,13 @@ impl<S: Storage> E2eeEngine<S> {
                 let adopted = self.adopt_request_key(&request_key)?;
                 Ok(AppMessageOutcome::RequestKey { adopted })
             }
+            AppBody::VaultKey { vault } => {
+                if record.ext.kind != GroupKind::Personal || sender.fid != self.device.fid {
+                    return Err(E2eeError::Profile("vault_key from another actor".into()));
+                }
+                let new = self.take_offer(&vault)?;
+                Ok(AppMessageOutcome::VaultKey { new })
+            }
             AppBody::Unknown => Ok(AppMessageOutcome::Ignored),
             AppBody::Revocation(claim) => Ok(AppMessageOutcome::Revocation {
                 fid: claim.revocation.fid.clone(),
@@ -2137,13 +2165,23 @@ impl<S: Storage> E2eeEngine<S> {
                     stored += 1;
                 }
                 let vault_key = match vault {
-                    Some(v) if self.vault_state()?.is_none() && v.key.as_slice().len() == 32 => {
-                        self.save_vault(&VaultState {
-                            vault_id: v.vault_id,
-                            key: v.key,
-                            resent: true,
-                        })?;
-                        true
+                    Some(v)
+                        if v.key.as_slice().len() == 32
+                            && !self.is_old_vault(&v.vault_id)?
+                            && !self.vault_key_revoked(&v.key)? =>
+                    {
+                        if self.vault_state()?.is_none() {
+                            self.save_vault(&VaultState {
+                                vault_id: v.vault_id,
+                                key: v.key,
+                                resent: true,
+                                made: false,
+                            })?;
+                            true
+                        } else {
+                            self.take_offer(&v)?;
+                            false
+                        }
                     }
                     _ => false,
                 };
@@ -2755,6 +2793,9 @@ impl<S: Storage> E2eeEngine<S> {
     }
 
     fn save_vault(&self, v: &VaultState) -> Result<(), E2eeError> {
+        if self.is_old_vault(&v.vault_id)? || self.vault_key_revoked(&v.key)? {
+            return Err(E2eeError::Profile("this vault key was revoked".into()));
+        }
         let same = |old: VaultState| old.vault_id == v.vault_id && old.resent;
         if !self.vault_state()?.is_some_and(same) {
             // What is marked is in another vault, or was marked before it was there.
@@ -2768,6 +2809,14 @@ impl<S: Storage> E2eeEngine<S> {
         }
         self.storage.put(VAULT_KEY, &serde_json::to_vec(v)?)?;
         Ok(())
+    }
+
+    /// The key to seal, wrap and register with. None that was revoked.
+    fn sealing_key32(&self) -> Result<(String, Key32), E2eeError> {
+        match self.sealing_vault()? {
+            Some(_) => self.vault_key32(),
+            None => Err(E2eeError::VaultUnavailable),
+        }
     }
 
     fn vault_key32(&self) -> Result<(String, Key32), E2eeError> {
@@ -2810,6 +2859,7 @@ impl<S: Storage> E2eeEngine<S> {
             vault_id: vault_id.clone(),
             key: B64(key.to_vec()),
             resent: true,
+            made: false,
         })?;
         Ok(VaultInfo {
             vault_id,
@@ -2830,7 +2880,7 @@ impl<S: Storage> E2eeEngine<S> {
         rp_id: &str,
         prf_output: &[u8; 32],
     ) -> Result<Wrapper, E2eeError> {
-        let (vault_id, vk) = self.vault_key32()?;
+        let (vault_id, vk) = self.sealing_key32()?;
         let id = self.new_ulid()?;
         let wk = vault::prf_wrapping_key(prf_output, credential_id);
         let (nonce, wrapped_key) = vault::wrap_key(&vault_id, &id, &wk, &vk, self.random::<24>()?)?;
@@ -2857,21 +2907,29 @@ impl<S: Storage> E2eeEngine<S> {
         credential_id: &[u8],
         prf_output: &[u8; 32],
     ) -> Result<(), E2eeError> {
+        let vk = Self::open_prf(info, credential_id, prf_output)?;
+        self.save_vault(&VaultState {
+            vault_id: info.vault_id.clone(),
+            key: B64(vk.to_vec()),
+            resent: true,
+            made: true,
+        })
+    }
+
+    fn open_prf(
+        info: &VaultInfo,
+        credential_id: &[u8],
+        prf_output: &[u8; 32],
+    ) -> Result<Key32, E2eeError> {
         let wk = vault::prf_wrapping_key(prf_output, credential_id);
-        let vk = info
-            .wrappers
+        info.wrappers
             .iter()
             .filter(|w| {
                 w.kind == WrapperKind::Prf
                     && w.credential_id.as_ref().map(B64::as_slice) == Some(credential_id)
             })
             .find_map(|w| vault::unwrap_key(&info.vault_id, w, &wk).ok())
-            .ok_or(E2eeError::VaultUnavailable)?;
-        self.save_vault(&VaultState {
-            vault_id: info.vault_id.clone(),
-            key: B64(vk.to_vec()),
-            resent: true,
-        })
+            .ok_or(E2eeError::VaultUnavailable)
     }
 
     /// A recovery-code wrapper (§4.9.2; deferred in v0.1, §9.2). Returns the
@@ -2882,7 +2940,7 @@ impl<S: Storage> E2eeEngine<S> {
     /// [`E2eeError::VaultUnavailable`] without a vault key.
     #[cfg(feature = "recovery-code")]
     pub fn vault_recovery_wrapper(&self) -> Result<(String, Wrapper), E2eeError> {
-        let (vault_id, vk) = self.vault_key32()?;
+        let (vault_id, vk) = self.sealing_key32()?;
         let code = vault::recovery_code(self.random::<16>()?);
         let id = self.new_ulid()?;
         let wk = vault::recovery_wrapping_key(&code);
@@ -2908,18 +2966,23 @@ impl<S: Storage> E2eeEngine<S> {
     /// [`E2eeError::VaultUnavailable`] if the code is wrong.
     #[cfg(feature = "recovery-code")]
     pub fn vault_unlock_recovery(&mut self, info: &VaultInfo, code: &str) -> Result<(), E2eeError> {
-        let wk = vault::recovery_wrapping_key(code);
-        let vk = info
-            .wrappers
-            .iter()
-            .filter(|w| w.kind == WrapperKind::Recovery)
-            .find_map(|w| vault::unwrap_key(&info.vault_id, w, &wk).ok())
-            .ok_or(E2eeError::VaultUnavailable)?;
+        let vk = Self::open_recovery(info, code)?;
         self.save_vault(&VaultState {
             vault_id: info.vault_id.clone(),
             key: B64(vk.to_vec()),
             resent: true,
+            made: true,
         })
+    }
+
+    #[cfg(feature = "recovery-code")]
+    fn open_recovery(info: &VaultInfo, code: &str) -> Result<Key32, E2eeError> {
+        let wk = vault::recovery_wrapping_key(code);
+        info.wrappers
+            .iter()
+            .filter(|w| w.kind == WrapperKind::Recovery)
+            .find_map(|w| vault::unwrap_key(&info.vault_id, w, &wk).ok())
+            .ok_or(E2eeError::VaultUnavailable)
     }
 
     /// Records with every key not yet in the vault, for
@@ -2933,7 +2996,7 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// [`E2eeError::VaultUnavailable`] without a vault key.
     pub fn vault_records_to_upload(&self) -> Result<VaultBatch, E2eeError> {
-        let (vault_id, vk) = self.vault_key32()?;
+        let (vault_id, vk) = self.sealing_key32()?;
         let full = !self.vault_state()?.is_some_and(|v| v.resent);
         let mut pending = self.trusted_keys()?;
         pending.retain(|(_, s)| {
@@ -3011,9 +3074,19 @@ impl<S: Storage> E2eeEngine<S> {
     /// [`E2eeError::VaultUnavailable`] without a vault key.
     pub fn vault_import_records(&mut self, records: &[Record]) -> Result<VaultImport, E2eeError> {
         let (vault_id, vk) = self.vault_key32()?;
+        self.import_records(records, true, |r| vault::open_record(&vault_id, &vk, r))
+    }
+
+    /// `in_use`: the records are in the vault in use, so their keys need no upload.
+    fn import_records(
+        &mut self,
+        records: &[Record],
+        in_use: bool,
+        open: impl Fn(&Record) -> Result<Vec<HistoryKeyEntry>, E2eeError>,
+    ) -> Result<VaultImport, E2eeError> {
         let mut done = VaultImport::default();
         for r in records {
-            let Ok(entries) = vault::open_record(&vault_id, &vk, r) else {
+            let Ok(entries) = open(r) else {
                 done.skipped += 1;
                 continue;
             };
@@ -3021,11 +3094,18 @@ impl<S: Storage> E2eeEngine<S> {
                 if e.key.as_slice().len() != 32 {
                     continue;
                 }
-                e.source = KeySource::Vault;
+                e.source = if in_use {
+                    KeySource::Vault
+                } else {
+                    KeySource::DeviceSync
+                };
                 let home = e.home.take();
                 self.take_home(&e.group_id, home.as_ref())?;
-                self.store_own_key(e, None)?;
-                done.keys += 1;
+                if self.store_own_key(e, None)? {
+                    done.keys += 1;
+                } else if !in_use {
+                    done.skipped += 1;
+                }
             }
         }
         Ok(done)
@@ -3258,7 +3338,7 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// [`E2eeError::VaultUnavailable`] without the vault key.
     pub fn approve_vault_key(&self) -> Result<ApprovalStatement, E2eeError> {
-        let (_, vk) = self.vault_key32()?;
+        let (_, vk) = self.sealing_key32()?;
         ApprovalStatement::sign(
             &self.identity,
             &self.device.fid,

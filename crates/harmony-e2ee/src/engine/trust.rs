@@ -29,7 +29,7 @@ use openmls_memory_storage::MemoryStorage;
 use serde::{Deserialize, Serialize};
 
 use super::{E2eeEngine, GroupRecord, Judgement, OWN_ROOT_SEEN, PIN_PREFIX, device_ref, parse_mls};
-use crate::app_message::{AppBody, RequestKeyShare};
+use crate::app_message::{AppBody, RequestKeyShare, VaultKeyShare};
 use crate::credential::{DeviceId, HarmonyCredential};
 use crate::group_ext::GroupExt;
 use crate::resolver::{CertResolver, Lookup};
@@ -97,6 +97,7 @@ pub enum HoldReason {
 pub(super) struct Offered {
     synced: Vec<DeviceRef>,
     request_key: Option<String>,
+    vault: Option<String>,
 }
 
 /// An own device that was a member before the approval rules.
@@ -911,7 +912,7 @@ impl<S: Storage> E2eeEngine<S> {
             .any(|k| k.session_id == device.session_id.as_ref() && k.mls_key.as_slice() == key))
     }
 
-    /// The device syncs and the DM request key that the personal group's members have not been
+    /// The device syncs, the DM request key and the vault key that the personal group's members have not been
     /// sent yet. They go out only when every leaf is an approved device of this actor
     /// (§4.5): until then they stay owed.
     pub(super) fn owed_messages(
@@ -921,7 +922,7 @@ impl<S: Storage> E2eeEngine<S> {
     ) -> Result<Vec<AppMessageRequest>, E2eeError> {
         let mut record = self.record(gid)?;
         if record.ext.kind != GroupKind::Personal
-            || (record.owed_sync.is_empty() && !record.owed_request_key)
+            || (record.owed_sync.is_empty() && !record.owed_request_key && !record.owed_vault_key)
         {
             return Ok(Vec::new());
         }
@@ -933,16 +934,30 @@ impl<S: Storage> E2eeEngine<S> {
         let pair = self.request_key()?.filter(|_| !others.is_empty());
         record.owed_request_key &= pair.is_some();
         let pair = pair.filter(|_| record.owed_request_key);
+        let vault = self.sealing_vault()?.filter(|_| !others.is_empty());
+        record.owed_vault_key &= vault.is_some();
+        let vault = vault.filter(|_| record.owed_vault_key);
         self.save_record(&record)?;
         let mut offered = Offered {
             synced: Vec::new(),
             request_key: None,
+            vault: None,
         };
         let mut out = Vec::new();
         let make = || {
             if !to.is_empty() {
                 out = self.device_sync_messages(&mut group, &to)?;
                 offered.synced = to;
+            }
+            if let Some(v) = vault {
+                let body = AppBody::VaultKey {
+                    vault: VaultKeyShare {
+                        vault_id: v.vault_id.clone(),
+                        key: v.key,
+                    },
+                };
+                out.push(self.app_message(&mut group, &body, others.clone(), None, None)?);
+                offered.vault = Some(v.vault_id);
             }
             if let Some(pair) = pair {
                 let body = AppBody::RequestKey {
@@ -986,6 +1001,9 @@ impl<S: Storage> E2eeEngine<S> {
             && offered.request_key == self.request_key()?.map(|k| k.key_id.clone())
         {
             record.owed_request_key = false;
+        }
+        if offered.vault.is_some() && offered.vault == self.vault_id()? {
+            record.owed_vault_key = false;
         }
         self.save_record(&record)
     }

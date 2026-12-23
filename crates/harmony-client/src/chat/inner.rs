@@ -2740,6 +2740,7 @@ impl<S: ClientStorage> Inner<S> {
                 self.settle_soon(msg.group_id.clone(), None);
             }
             AppMessageOutcome::RequestKey { .. }
+            | AppMessageOutcome::VaultKey { .. }
             | AppMessageOutcome::Revocation { .. }
             | AppMessageOutcome::Ignored => {}
         }

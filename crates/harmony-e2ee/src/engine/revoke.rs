@@ -26,15 +26,6 @@ const SIGNED_FOR_MS: u64 = 24 * 60 * 60 * 1000;
 /// Recipients of a message at most (§4.6.5).
 const MAX_RECIPIENTS: usize = 100;
 
-/// A new backup key that takes the place of the one a lost device knows (§4.9.3).
-#[derive(Debug, Clone)]
-pub struct VaultChange {
-    /// The fingerprint of the old vault approver key. It is revoked too.
-    pub old: [u8; 32],
-    /// The `vault` statement for the new key, to go out in the same request.
-    pub new: ApprovalStatement,
-}
-
 /// What a revocation is to take away.
 #[derive(Debug, Clone, Default)]
 pub struct Revoke {
@@ -46,8 +37,9 @@ pub struct Revoke {
     pub lost: Option<BTreeSet<String>>,
     /// Sessions that have ended for good. Their keys are revoked along with the others.
     pub ended: BTreeSet<String>,
-    /// The backup key, if it is replaced.
-    pub vault: Option<VaultChange>,
+    /// The backup key is replaced by the prepared one ([`E2eeEngine::prepare_vault`]): also
+    /// revoke every other backup key that counts.
+    pub replace_backup: bool,
     /// With `lost`: revoke no backup key, because it is not sure that this device holds the
     /// current one. Otherwise the real one could be revoked for good.
     pub leave_backup: bool,
@@ -164,8 +156,11 @@ impl<S: Storage> E2eeEngine<S> {
                 }
             }
         }
-        if let Some(vault) = &what.vault {
-            add(vault.old);
+        if what.replace_backup {
+            let new = self.prepared_approver()?;
+            (set.vault_keys(statements).into_iter())
+                .filter(|key| Some(*key) != new)
+                .for_each(&mut add);
         }
         if keys.is_empty() {
             return Ok(Vec::new());

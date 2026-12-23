@@ -96,6 +96,12 @@ pub enum AppBody {
         /// The key.
         request_key: RequestKeyShare,
     },
+    /// The vault key that takes the place of a revoked one, for the actor's other devices
+    /// (personal group only, §4.9.4).
+    VaultKey {
+        /// The vault and its key.
+        vault: VaultKeyShare,
+    },
     /// Keys of a member's actor, or another's, that were revoked (§4.2.7).
     Revocation(Box<Claim>),
     /// A type of a later version: it is ignored.
@@ -139,7 +145,10 @@ impl AppBody {
         let n = match &w.body {
             Self::HistoryShare { keys, .. } => keys.len(),
             Self::DeviceSync { keys, .. } => keys.len(),
-            Self::RequestKey { .. } | Self::Revocation(_) | Self::Unknown => 0,
+            Self::RequestKey { .. }
+            | Self::VaultKey { .. }
+            | Self::Revocation(_)
+            | Self::Unknown => 0,
         };
         if n > MAX_KEYS_PER_MESSAGE {
             return Err(E2eeError::Limit("too many keys".into()));
