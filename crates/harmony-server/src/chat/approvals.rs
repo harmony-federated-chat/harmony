@@ -81,9 +81,10 @@ async fn load(db: impl sqlx::PgExecutor<'_>, fid: &str) -> ChatResult<Vec<Value>
         .collect())
 }
 
-/// One at a time for the statements of an actor, until the transaction ends.
+/// One at a time for the statements of an actor, until the transaction ends. Such locks count for
+/// the whole database, which servers with a schema each may share (the tests do).
 pub(crate) async fn lock(db: &mut PgConnection, fid: &str) -> ChatResult<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema() || $1))")
         .bind(format!("approvals:{fid}"))
         .execute(db)
         .await?;
