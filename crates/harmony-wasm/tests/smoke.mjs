@@ -16,7 +16,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { Login, WebKeyStore, Gateway, ChatClient, signedOutBy, setLogLevel, vaultPrfSalt } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
+const { Login, WebKeyStore, Gateway, ChatClient, setLogLevel, vaultPrfSalt } = require(`${process.env.WASM_PKG}/harmony_wasm.js`);
 // The library writes warnings (failed background work) to the console; SMOKE_LOG=debug shows more.
 setLogLevel(process.env.SMOKE_LOG ?? "warn");
 const server = process.env.HARMONY_SERVER;
@@ -384,8 +384,11 @@ assert.equal(by.session_id, alice.sessionId);
 assert.equal(by.reason, "signed_out");
 assert.deepEqual(await a2.chat.signedOutBy(), by);
 a2.chat.close();
-assert.equal((await signedOutBy(alice2Store, alice2)).session_id, alice.sessionId);
-assert.equal(await signedOutBy(aliceStore, alice), null);
+assert.equal(await alice2Store.checkEnded("default", alice2.sessionId), "ended");
+assert.equal((await alice2Store.ended()).session_id, alice.sessionId);
+assert.ok(await alice2Store.load("default"), "one answer deletes nothing");
+assert.equal(await aliceStore.checkEnded("default", alice.sessionId), "goesOn");
+assert.equal(await aliceStore.ended(), undefined);
 step("a device that another one signs out is told by whom");
 
 // A lost device: the names of the lists and errors. The proof needs a passkey, which this test

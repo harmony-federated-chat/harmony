@@ -6318,7 +6318,8 @@ async fn an_old_saved_certificate_gives_way_and_an_expired_one_ends_the_session(
     let fid = w.actor();
     let mut two = w.device(&fid).await;
     two.stop();
-    std::fs::remove_file(FileStore::path_for(&two.dir, &two.fid, &two.session)).unwrap();
+    // Without what it had stored; the closed client may still write a last time.
+    two.dir = two.dir.join("empty");
     let expired = w.cert_of(&two, now - 7000, now - 10);
     let result = start_renewing(&w, &two, &url, expired).await;
     assert!(
