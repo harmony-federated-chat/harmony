@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 - Web client library: signing out, or a session the server ended, deletes the session's keys from the browser.
+- Client library: the keys of a session that the user did not sign out of go only after the server itself has said twice, at least 30 seconds apart, that the session is over (`EndCheck`, `SessionsClient::ask`; wasm `WebKeyStore.checkEnded` in place of `end`). The date of the certificate, a wrong clock or the error page of a proxy only make it ask. A session that was ended while the browser was closed is noticed at the next start.
+- Client library: signing out takes at most some seconds, also when the server accepts the connection and does not answer.
+- Encryption: a server at the limit of unused groups no longer stops a key import or sync, and notes of groups the device is not in any more make room for new ones.
 - A server can pile up only so much on a device: IDs it names, waiting history requests and groups nothing was read in.
 - The id of a new encryption group names its server, so another server cannot claim the group.
 - Server: devices can revoke the keys of a device or backup key (`POST /me/approvals` takes signed revocations, §4.2.7). Storing one ends the sessions of those keys. One that takes nothing away, leaves the caller without approval or does not keep an earlier revocation (`STALE_APPROVALS`) is refused, all statements of a request are stored or none, and none may be dated more than 24 hours ahead.

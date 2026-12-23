@@ -8,7 +8,7 @@ pub mod admin;
 #[cfg(target_arch = "wasm32")]
 pub mod chat;
 pub mod chat_json;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod ended;
 pub mod events;
 pub mod keystore;

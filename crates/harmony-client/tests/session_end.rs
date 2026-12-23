@@ -77,7 +77,11 @@ fn a_session_ends_for_good_after_two_answers_some_time_apart() {
     let mut check = EndCheck::default();
     assert_eq!(check.hear(Unknown, 1000), EndVerdict::Unknown);
     assert_eq!(check.hear(Ended, 1000), EndVerdict::Ended);
-    assert_eq!(check.hear(Ended, 999 + apart), EndVerdict::Ended, "too soon");
+    assert_eq!(
+        check.hear(Ended, 999 + apart),
+        EndVerdict::Ended,
+        "too soon"
+    );
     assert_eq!(check.hear(Unknown, 1000 + apart), EndVerdict::Unknown);
     // Kept over a restart.
     let kept = serde_json::to_string(&check).unwrap();

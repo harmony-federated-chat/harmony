@@ -29,6 +29,7 @@
 //! }
 //! ```
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use harmony_client::certs::HttpCertResolver;
@@ -368,11 +369,14 @@ export interface Paged<T> {
  * cannot start fresh again: sign in again first), `BackupReplaced` (that code or passkey is from
  * before a loss: it opens the old history and approves nothing), `BackupKeyMissing` (the new
  * backup key has not arrived here) and `BackupForeign` (the backup on the server is not the one
- * of this account's key: delete it first). Other errors are plain. */
+ * of this account's key: delete it first). `SessionExpired` (by this computer's clock) and
+ * `SessionRefused` (a 401, from whoever) come from `start`: ask with `WebKeyStore.checkEnded`.
+ * Other errors are plain. */
 export type ChatErrorName =
   | "StepUpRequired"
   | "NoVault"
   | "SessionExpired"
+  | "SessionRefused"
   | "VaultKeyWrong"
   | "VaultLocked"
   | "NoPasskey"
@@ -382,6 +386,10 @@ export type ChatErrorName =
   | "BackupReplaced"
   | "BackupKeyMissing"
   | "BackupForeign";
+/** What `WebKeyStore.checkEnded` found out: the server accepts the session, did not say, said for
+ * the first time that it is over (ask again after 30 seconds or more), or the session and its keys
+ * are deleted. */
+export type EndCheck = "goesOn" | "unknown" | "ended" | "deleted";
 /** What became of the key of a device that was signed out: `revoked` (nobody believes it any
  * more), `no_key` (it had none), `pending` (it still counts; the client tries again at every
  * connection), `unsupported` (it still counts; the server is too old) or `not_approved` (it still
@@ -581,6 +589,7 @@ impl ChatClient {
             let fid = cert
                 .fid()
                 .ok_or_else(|| js_error("the certificate names no FID"))?;
+            let records = Rc::clone(&store);
             let (engine, writer) =
                 EngineStore::open(store, engine_record(&stored.fid, &stored.session_id))
                     .await
@@ -603,7 +612,11 @@ impl ChatClient {
             let (client, mut events) =
                 Client::start(config, tokens.clone(), engine, Arc::new(resolver))
                     .await
-                    .map_err(chat_error)?;
+                    .map_err(start_error)?;
+            // The server accepts the session.
+            if let Err(err) = crate::ended::goes_on(&records, &stored.session_id).await {
+                tracing::warn!(%err, "an earlier refusal of the session is still noted");
+            }
             let report = on_event.clone();
             client.keep_session(tokens.clone(), renewals, move |event| {
                 let _ = report.call1(&JsValue::NULL, &to_js(&session_event_json(&event)));
@@ -728,6 +741,15 @@ macro_rules! chat_methods {
             )*
         }
     };
+}
+
+/// Why the client did not start. `SessionRefused`: with a 401, which is not certain to come from
+/// the server itself; like `SessionExpired` a reason for `WebKeyStore.checkEnded`.
+fn start_error(err: ChatError) -> JsValue {
+    match &err {
+        ChatError::Api { status: 401, .. } => named_error("SessionRefused", &err.to_string()),
+        _ => chat_error(err),
+    }
 }
 
 /// A chat error as a JavaScript `Error`. A sensitive action the user must confirm is named

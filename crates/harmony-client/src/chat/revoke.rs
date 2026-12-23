@@ -36,6 +36,8 @@ use crate::rt::Instant;
 const OWN_LIMIT: Duration = Duration::from_secs(3);
 /// How much of that the other servers get to hear of it.
 const RETIRE_LIMIT: Duration = Duration::from_secs(1);
+/// How long the server may take to say who signed out a device.
+const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// How often a statement is signed anew because the server's list changed meanwhile.
 const TRIES: u32 = 4;
 /// How long a loss waits for the backup key that another device has made a moment ago, over all
@@ -288,6 +290,12 @@ pub fn signed_out_trace<S: ClientStorage>(
 
 /// The statements of `fid`, asked without a session.
 async fn ask_signed_out(server_url: &str, fid: &str) -> ChatResult<Statements> {
+    let asked = fetch_signed_out(server_url, fid);
+    (crate::rt::timeout(ASK_LIMIT, asked).await)
+        .unwrap_or_else(|_| Err(ChatError::Timeout("who signed out this device".into())))
+}
+
+async fn fetch_signed_out(server_url: &str, fid: &str) -> ChatResult<Statements> {
     let url = format!(
         "{}{}{}",
         server_url.trim_end_matches('/'),

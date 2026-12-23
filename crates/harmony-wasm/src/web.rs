@@ -19,7 +19,7 @@
 use harmony_client::gateway::{
     GatewayClient, GatewayClientConfig, WebSocketConnector, gateway_url,
 };
-use harmony_client::login::{Hsat, PendingLogin, StepUpRedirect, enroll};
+use harmony_client::login::{Hsat, PendingLogin, SessionsClient, StepUpRedirect, enroll};
 use harmony_core::auth::SessionRecord;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -28,7 +28,7 @@ use crate::events::event_json;
 use std::rc::Rc;
 
 use crate::chat::json;
-use crate::keystore::{KeyStore, StoredSession};
+use crate::keystore::{KeyStore, KeyStoreError, StoredSession};
 use crate::webstore::{WebStore, open_web_store};
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -411,24 +411,33 @@ impl WebKeyStore {
         })
     }
 
-    /// The server ended the session `sessionId` saved under `name`: deletes what [`Self::remove`]
-    /// deletes, and notes what is needed to say who signed this device out ([`Self::ended`]).
-    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
-    pub fn end(
+    /// The user did not sign out, but the session `sessionId` saved under `name` may be over (a
+    /// refused start, a closed gateway, a certificate that ran out): asks the server. The first
+    /// time it says so nothing is deleted, and the answer is `"ended"`: ask again some time
+    /// later (30 seconds at least); a later start may do that. The second time what
+    /// [`Self::remove`] deletes goes (`"deleted"`, also when it was gone already). An error page
+    /// or no answer is `"unknown"`. From the first time on [`Self::ended`] says who did it.
+    #[wasm_bindgen(js_name = checkEnded, unchecked_return_type = "Promise<EndCheck>")]
+    pub fn check_ended(
         &self,
         name: String,
         #[wasm_bindgen(js_name = sessionId)] session_id: String,
     ) -> js_sys::Promise {
         let store = Rc::clone(&self.inner);
         future_to_promise(async move {
-            crate::ended::end(&store, &name, &session_id)
+            let client = |s: &StoredSession| {
+                let hsat = Hsat::new(s.hsat.clone());
+                SessionsClient::new(reqwest::Client::new(), &s.server_url, hsat)
+                    .map_err(|e| KeyStoreError(e.to_string()))
+            };
+            let checked = crate::ended::check(&store, &name, &session_id, client)
                 .await
                 .map_err(js_error)?;
-            Ok(JsValue::UNDEFINED)
+            Ok(checked.as_str().into())
         })
     }
 
-    /// Of a session ended with [`Self::end`], until the next sign-in: who signed the device out,
+    /// Of a session that the server ended ([`Self::check_ended`]), until the next sign-in: who signed the device out,
     /// or null if no statement says so. `undefined` if no session was ended.
     #[wasm_bindgen(unchecked_return_type = "Promise<SignedOutBy | null | undefined>")]
     pub fn ended(&self) -> js_sys::Promise {

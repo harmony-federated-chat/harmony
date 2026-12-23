@@ -180,14 +180,18 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     ///
     /// If the backend fails.
     pub async fn forget(&self, name: &str, session_id: Option<&str>) -> Result<(), KeyStoreError> {
+        let saved = self.load(name).await;
+        // Another tab was first: what it noted of the end stays.
+        let gone_already = session_id.is_some() && matches!(saved, Ok(None));
         // One that cannot be read is of no use to anybody: it goes too.
-        let saved = self.load(name).await.ok().flatten();
+        let saved = saved.ok().flatten();
         if let Some(id) = session_id {
             self.backend.put(&gone_record(id), "").await?;
         }
-        if saved
-            .as_ref()
-            .is_none_or(|s| session_id.is_none_or(|id| id == s.session_id))
+        if !gone_already
+            && saved
+                .as_ref()
+                .is_none_or(|s| session_id.is_none_or(|id| id == s.session_id))
         {
             if let Some(saved) = saved {
                 // Before the records go: from here on no tab writes them again.
@@ -233,6 +237,15 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     /// If the backend fails.
     pub async fn ended_note(&self) -> Result<Option<String>, KeyStoreError> {
         self.backend.get(ENDED).await
+    }
+
+    /// Forgets [`Self::ended_note`].
+    ///
+    /// # Errors
+    ///
+    /// If the backend fails.
+    pub async fn drop_ended_note(&self) -> Result<(), KeyStoreError> {
+        self.backend.delete(ENDED).await
     }
 
     /// Keeps [`Self::ended_note`] until the next sign-in or sign-out.
@@ -290,11 +303,18 @@ impl<C: Cipher, B: Backend> KeyStore for EncryptedStore<C, B> {
         Box::pin(async move {
             let guard = gone_record(&session.session_id);
             let (name, text) = (session_record(name), session.encode());
-            if self.put_unless(&guard, &name, text.as_bytes()).await? {
-                // Signed in: what was noted of an ended session is over.
-                self.delete(ENDED).await?;
+            // Another tab, signed out, may delete the local storage key after this was sealed and
+            // before it is stored. Once it is stored the key stays, so the second time is good.
+            for _ in 0..2 {
+                if !self.put_unless(&guard, &name, text.as_bytes()).await? {
+                    return Ok(());
+                }
+                if self.get(&name).await.is_ok() {
+                    break;
+                }
             }
-            Ok(())
+            // Signed in: what was noted of an ended session is over.
+            self.delete(ENDED).await
         })
     }
 
@@ -599,7 +619,7 @@ impl<B: Backend> Backend for std::rc::Rc<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
@@ -618,7 +638,7 @@ mod tests {
     }
 
     /// Runs a future that never waits for anything outside it.
-    fn ready<T>(future: impl Future<Output = T>) -> T {
+    pub(crate) fn ready<T>(future: impl Future<Output = T>) -> T {
         let mut future = std::pin::pin!(future);
         match future
             .as_mut()
@@ -630,7 +650,7 @@ mod tests {
     }
 
     /// ChaCha20-Poly1305 in place of the browser's AES-GCM.
-    struct SealCipher(SealKey);
+    pub(crate) struct SealCipher(SealKey);
 
     impl Cipher for SealCipher {
         fn seal<'a>(
@@ -694,7 +714,7 @@ mod tests {
         assert!(ready(s.get("d")).is_err());
     }
 
-    fn session() -> StoredSession {
+    pub(crate) fn session() -> StoredSession {
         StoredSession {
             server_url: "http://localhost:8080".into(),
             fid: "alice@example.org".into(),
@@ -790,6 +810,22 @@ mod tests {
         (engine, Box::pin(writer))
     }
 
+    /// A browser in which [`session`] is signed in: its records, what opens a store on them as
+    /// a tab does, and the name of the engine record.
+    pub(crate) fn signed_in_store() -> (
+        Rc<MemoryBackend>,
+        impl Fn() -> Rc<EncryptedStore<SealCipher, Rc<MemoryBackend>>>,
+        String,
+    ) {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (engine, mut writer) = signed_in(&key, &backend, "default", &session());
+        persist(&engine, &mut writer, b"one").unwrap();
+        let records = Rc::clone(&backend);
+        let open = move || Rc::new(store(&key, &records));
+        (backend, open, engine_of(&session()))
+    }
+
     /// Persists `value` and lets the writer run.
     fn persist(
         engine: &EngineStore,
@@ -879,5 +915,48 @@ mod tests {
         assert_eq!(backend.raw(&engine_of(&session())), None);
         assert!(backend.raw(&engine_of(&other_session())).is_some());
         assert!(persist(&old, &mut old_writer, b"old again").is_err());
+    }
+
+    /// Encrypts with the key that is there at the moment, as the browser does.
+    struct CurrentKey(Rc<std::cell::RefCell<SealKey>>, std::cell::Cell<u32>);
+
+    impl Cipher for CurrentKey {
+        fn seal<'a>(
+            &'a self,
+            aad: &'a str,
+            plain: &'a [u8],
+        ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
+            Box::pin(async move {
+                let sealed = seal::seal(&self.0.borrow(), aad, plain);
+                if aad.ends_with("/session/default") {
+                    self.1.set(self.1.get() + 1);
+                    if self.1.get() == 1 {
+                        // Another tab, signed out, sweeps before this is stored.
+                        *self.0.borrow_mut() = SealKey::generate();
+                    }
+                }
+                Ok(sealed)
+            })
+        }
+
+        fn open<'a>(
+            &'a self,
+            aad: &'a str,
+            sealed: &'a [u8],
+        ) -> LocalBoxFuture<'a, Result<Vec<u8>, KeyStoreError>> {
+            Box::pin(async move {
+                seal::open(&self.0.borrow(), aad, sealed).map_err(|e| KeyStoreError(e.0))
+            })
+        }
+    }
+
+    /// Q8: the storage key goes between the sealing and the storing of a new session.
+    #[test]
+    fn a_new_session_can_be_read_although_the_key_went_while_it_was_saved() {
+        let key = Rc::new(std::cell::RefCell::new(SealKey::generate()));
+        let cipher = CurrentKey(key, std::cell::Cell::new(0));
+        let s = EncryptedStore::new(cipher, Rc::new(MemoryBackend::default()));
+        ready(s.save("default", &session())).unwrap();
+        assert_eq!(ready(s.load("default")).unwrap(), Some(session()));
     }
 }
