@@ -425,9 +425,8 @@ impl<S: Storage> E2eeEngine<S> {
         };
         let own = self.identity_key().fingerprint();
         let theirs = keys(&|s| s.session_id.as_ref().is_some_and(|s| sessions.contains(s)));
-        Ok((theirs.iter().filter(|key| **key != own)).any(|key| {
-            first(key).is_none_or(|i| i > last || revocations[i].issued_at > until)
-        }))
+        Ok((theirs.iter().filter(|key| **key != own))
+            .any(|key| first(key).is_none_or(|i| i > last || revocations[i].issued_at > until)))
     }
 
     /// Whether the recovery code `code` opens the vault. Nothing is kept.

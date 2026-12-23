@@ -109,10 +109,7 @@ pub(crate) async fn was_revoked(
 }
 
 /// The approver keys of vaults that count now.
-pub(crate) async fn vault_keys(
-    db: &mut PgConnection,
-    fid: &str,
-) -> ChatResult<BTreeSet<[u8; 32]>> {
+pub(crate) async fn vault_keys(db: &mut PgConnection, fid: &str) -> ChatResult<BTreeSet<[u8; 32]>> {
     let statements = Statements::from_items(&load(db, fid).await?);
     let set = ApprovalSet::evaluate(fid, &statements, &View::at(clock()));
     Ok(set.map_or_else(BTreeSet::new, |s| s.vault_keys(&statements)))
@@ -527,9 +524,8 @@ impl<'a> Change<'a> {
 
     /// The sessions of the keys the request revokes, without those revoked before.
     fn ended(&self) -> Vec<String> {
-        let before = |key: &[u8; 32]| {
-            (self.before.as_ref()).is_some_and(|b| b.revoked_by(key).is_some())
-        };
+        let before =
+            |key: &[u8; 32]| (self.before.as_ref()).is_some_and(|b| b.revoked_by(key).is_some());
         (self.new.revocations.iter().flat_map(revoked_keys))
             .filter(|key| !before(key))
             .flat_map(|key| self.sessions_of(&key))

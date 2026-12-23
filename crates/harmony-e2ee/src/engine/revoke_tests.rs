@@ -305,7 +305,10 @@ fn a_device_names_the_keys_it_revoked_before_again() {
         let more = n + 2 > MAX_REVOKED;
         assert_eq!(r[0].revoked.len(), if more { 1 } else { n + 2 });
         assert_eq!(set(&w).in_force().len(), 2 + usize::from(more), "{n}");
-        assert_eq!(set(&w).sessions(), BTreeSet::from(["a1", "a2", "a4"].map(str::to_owned)));
+        assert_eq!(
+            set(&w).sessions(),
+            BTreeSet::from(["a1", "a2", "a4"].map(str::to_owned))
+        );
     }
     // Who was signed out long ago still sees when and why.
     let statements = known(&w);
@@ -315,7 +318,10 @@ fn a_device_names_the_keys_it_revoked_before_again() {
     // A device that signs itself out does the same.
     revoke(&mut w, &a1, &sign_out(&[&a1]));
     assert_eq!(set(&w).in_force().len(), 3);
-    assert_eq!(set(&w).sessions(), BTreeSet::from(["a2", "a4"].map(str::to_owned)));
+    assert_eq!(
+        set(&w).sessions(),
+        BTreeSet::from(["a2", "a4"].map(str::to_owned))
+    );
 }
 
 #[test]
@@ -484,7 +490,7 @@ fn a_commit_that_removes_a_device_says_whose() {
 fn who_has_no_device_left_in_any_group_shares_none() {
     let mut w = World::new();
     let (a1, a2, b, one, two) = two_groups(&mut w);
-    let mut shares = |w: &mut World| w.engine(&b).shares_a_group(ALICE).unwrap();
+    let shares = |w: &mut World| w.engine(&b).shares_a_group(ALICE).unwrap();
     assert!(shares(&mut w));
     for gid in [&one, &two] {
         assert!(shares(&mut w));

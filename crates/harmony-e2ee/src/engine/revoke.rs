@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use super::{E2eeEngine, GroupRecord, Judgement, Pin, weigh};
 use crate::app_message::AppBody;
 use crate::approval::{
-    ApprovalKind, ApprovalSet, ApprovalStatement, Claim, MAX_KEEP, MAX_REVOKED, Revocation, Statements,
+    ApprovalKind, ApprovalSet, ApprovalStatement, Claim, MAX_KEEP, MAX_REVOKED, Revocation,
+    Statements,
 };
 use crate::credential::HarmonyCredential;
 use crate::storage::Storage;

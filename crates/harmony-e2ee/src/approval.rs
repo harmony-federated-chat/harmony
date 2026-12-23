@@ -1102,9 +1102,8 @@ fn superseded(
     };
     // Of two that say the same the known one stays.
     let rank = |i: usize| (revocations[i].source == Source::Pinned, revocations[i].hash);
-    let better = |a: usize, b: usize| {
-        a != b && says_all(a, b) && (rank(a) > rank(b) || !says_all(b, a))
-    };
+    let better =
+        |a: usize, b: usize| a != b && says_all(a, b) && (rank(a) > rank(b) || !says_all(b, a));
     let mut by: BTreeMap<usize, usize> = BTreeMap::new();
     for i in sure {
         // Whatever is better than a better one is better, too: this ends at the best.
@@ -2122,7 +2121,7 @@ mod tests {
     #[test]
     fn a_family_at_the_limit_recovers_with_the_next_revocation() {
         let (a, _, _, mut st) = family();
-        let devices: Vec<SigningKey> = (10..=10 + MAX_PER_SIGNER as u8).map(key).collect();
+        let devices: Vec<SigningKey> = (10..).map(key).take(MAX_PER_SIGNER + 1).collect();
         for (n, k) in devices.iter().enumerate() {
             st.push(approve(&a, &format!("x{n}"), k, 30));
         }
@@ -2137,7 +2136,10 @@ mod tests {
         assert!(eval_after(&full, &st, &served).has_disputes());
         let named: Vec<Fp> = devices.iter().map(fp).collect();
         served[MAX_PER_SIGNER] = revoke_at(&a, &a, &named, &[], 60);
-        for set in [eval_after(&full, &st, &served), eval_with(&st, &served, &[])] {
+        for set in [
+            eval_after(&full, &st, &served),
+            eval_with(&st, &served, &[]),
+        ] {
             assert_eq!(set.in_force(), &served[MAX_PER_SIGNER..]);
             assert!(!set.has_disputes() && set.sessions().len() == 3);
         }
@@ -2247,9 +2249,8 @@ mod tests {
         let has = |list: &[B64], x: &B64| list.contains(x);
         later.signer == earlier.signer
             && (earlier.revoked.iter()).all(|k| has(&later.revoked, k))
-            && (later.keep.iter().filter(|h| !has(&earlier.keep, h))).all(|h| {
-                (signers.get(h.as_slice())).is_some_and(|by| !has(&earlier.revoked, by))
-            })
+            && (later.keep.iter().filter(|h| !has(&earlier.keep, h)))
+                .all(|h| (signers.get(h.as_slice())).is_some_and(|by| !has(&earlier.revoked, by)))
     }
 
     /// Who pins only what is left ([`superseded`]) comes to the same as who pins everything that
@@ -2323,7 +2324,10 @@ mod tests {
                 lasting += usize::from(!few.is_empty() && !approved.is_empty());
                 few = set.in_force().to_vec();
                 // What is left is among it, and says the rest.
-                assert!(few.iter().all(|r| all.iter().any(|i| revocations[*i] == *r)));
+                assert!(
+                    few.iter()
+                        .all(|r| all.iter().any(|i| revocations[*i] == *r))
+                );
                 left_out += usize::from(few.len() < all.len());
             }
         }
@@ -2387,9 +2391,8 @@ mod tests {
             for (n, r) in in_force.iter().enumerate() {
                 let others = || in_force.iter().enumerate().filter(|(i, _)| *i != n);
                 if set.in_force.contains(r) {
-                    let more = |o: &&Revocation| {
-                        says_all(o, r, &signers) && !says_all(r, o, &signers)
-                    };
+                    let more =
+                        |o: &&Revocation| says_all(o, r, &signers) && !says_all(r, o, &signers);
                     assert!(!others().any(|(_, o)| more(o)), "round {round}");
                 } else {
                     let by = |o: &Revocation| set.in_force.contains(o) && says_all(o, r, &signers);
@@ -2447,7 +2450,12 @@ mod tests {
                 // Also one that says what the pinned one or an earlier one of theirs says.
                 if dice.roll(2) == 0 {
                     let earlier = &revocations[dice.roll(revocations.len())];
-                    of.extend(earlier.revoked.iter().map(|k| Fp::try_from(&k.0[..]).unwrap()));
+                    of.extend(
+                        earlier
+                            .revoked
+                            .iter()
+                            .map(|k| Fp::try_from(&k.0[..]).unwrap()),
+                    );
                 }
                 let who = thieves[dice.roll(thieves.len())];
                 let r = quick_revoke(who, start, &of, &keep);

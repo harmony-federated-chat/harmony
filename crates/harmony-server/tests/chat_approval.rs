@@ -829,7 +829,11 @@ async fn naming_the_earlier_keys_again_makes_room_and_needs_no_step_up() {
     }
     sign_out(&w, &others[1].0).await;
     let alone = revocation(&alice, &alice, &[key(1)], &[]);
-    is(&publish(&w, &alice, json!([alone])).await, BAD, "LIMIT_REACHED");
+    is(
+        &publish(&w, &alice, json!([alone])).await,
+        BAD,
+        "LIMIT_REACHED",
+    );
     let mut named = vec![key(1), key(0), print(&backup)];
     named.extend((1..25).map(|n| [n; 32]));
     // Keeping less than before takes something away, which nobody has confirmed.
@@ -1137,7 +1141,9 @@ async fn the_migration_keeps_the_statements_and_allows_revocations() {
 
 async fn delete_backup(w: &World, u: &User) -> StatusCode {
     let proof = [("X-P2-Sensitive-Solution", "ok")];
-    (w.raw(Some(u), "DELETE", "/vault", None, Vec::new(), &proof).await).0
+    (w.raw(Some(u), "DELETE", "/vault", None, Vec::new(), &proof)
+        .await)
+        .0
 }
 
 /// The body of `POST /vault` for the vault key `seed`.
@@ -1493,7 +1499,10 @@ async fn a_frozen_vault_goes_thirty_days_after_its_replacement_is_finished() {
     assert!(goes_at().await.is_null(), "it stays until it is finished");
     assert_eq!(finish(IDS[0]).await.0, StatusCode::NO_CONTENT);
     let left = goes_at().await.as_i64().unwrap() - i64::try_from(now()).unwrap();
-    assert!((29 * 86_400_000..=30 * 86_400_000).contains(&left), "{left}");
+    assert!(
+        (29 * 86_400_000..=30 * 86_400_000).contains(&left),
+        "{left}"
+    );
     age(29).await;
     assert_eq!(frozen().await, 1);
     // Said once more: the time does not start anew.

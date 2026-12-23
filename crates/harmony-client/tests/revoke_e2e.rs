@@ -655,7 +655,10 @@ async fn a_loss_ends_the_session_also_without_its_statement() {
     let lost = [phone.id()];
     let err = desktop.client.report_lost(&lost, &[], &unasked()).await;
     // This test's server asks without a proper nonce.
-    assert!(matches!(err, Err(ChatError::Api { status: 401, .. })), "{err:?}");
+    assert!(
+        matches!(err, Err(ChatError::Api { status: 401, .. })),
+        "{err:?}"
+    );
     assert!(!w.ended(&phone).await);
 
     w.home.1.lock().unwrap().refuses = true;
