@@ -80,12 +80,22 @@ struct State {
     approvals: HashMap<String, (Statements, Instant)>,
     /// The questions for them under way, by number: the answer to one that is not here any more
     /// is dropped.
-    approvals_inflight: HashMap<String, u64>,
+    approvals_inflight: HashMap<String, Question>,
     approvals_asked: u64,
     /// Domains that did not answer a blocking lookup in time, with when: nothing waits for
     /// them for a while.
     #[cfg(not(target_arch = "wasm32"))]
     slow: HashMap<String, Instant>,
+}
+
+/// A question for an actor's approval statements under way.
+struct Question {
+    number: u64,
+    /// It is only for the marks of messages ([`CertResolver::ask_approvals`]): nothing waits for
+    /// the answer, so it may stand in line, and nobody is told that it came.
+    in_background: bool,
+    /// It stands in line and has not been sent.
+    queued: bool,
 }
 
 struct Shared {
@@ -196,18 +206,24 @@ impl HttpCertResolver {
     }
 }
 
+impl Shared {
+    /// The places for fetches from one domain.
+    fn places_of(&self, domain: &str) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(
+            self.domain_fetches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(domain.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_DOMAIN))),
+        )
+    }
+}
+
 /// Fetches one session's certificates and files the answer.
 /// `queued` is set while the fetch waits for one of the places all domains share.
 async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId, queued: Arc<AtomicBool>) {
-    let domain = Arc::clone(
-        shared
-            .domain_fetches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(fid.domain().to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_DOMAIN))),
-    );
     // The domain's own place first, so that its queue takes none of the shared ones.
+    let domain = shared.places_of(fid.domain());
     let _of_domain = domain.acquire().await;
     queued.store(true, Ordering::Relaxed);
     let _permit = shared.fetches.acquire().await;
@@ -241,17 +257,42 @@ pub(crate) fn names_session(statements: &Statements, session: &str) -> bool {
         .any(|s| s.session_id.as_deref() == Some(session))
 }
 
+impl State {
+    fn new_question(&mut self, fid: &str, in_background: bool, queued: bool) -> u64 {
+        self.approvals_asked += 1;
+        let number = self.approvals_asked;
+        let question = Question {
+            number,
+            in_background,
+            queued,
+        };
+        self.approvals_inflight.insert(fid.to_owned(), question);
+        number
+    }
+
+    /// Whether the question was not replaced or dropped meanwhile.
+    fn is_open(&self, fid: &str, number: u64) -> bool {
+        (self.approvals_inflight.get(fid)).is_some_and(|q| q.number == number)
+    }
+}
+
 impl HttpCertResolver {
-    /// The number of a new question for an actor's statements; `None` if one is under way.
+    /// The number of a new question for an actor's statements; `None` if one is under way. Of
+    /// one in the background nobody hears, and it may take long: whoever needs the answer takes
+    /// its place if it was not sent yet or if they wait for it, and else is told when it is there.
     fn start_asking(&self, fid: &str) -> Option<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let waits = self.blocking;
+        #[cfg(target_arch = "wasm32")]
+        let waits = false;
         let mut state = lock(&self.shared.state);
-        if state.approvals_inflight.contains_key(fid) {
+        if let Some(q) = state.approvals_inflight.get_mut(fid)
+            && !(q.queued || (q.in_background && waits))
+        {
+            q.in_background = false;
             return None;
         }
-        state.approvals_asked += 1;
-        let question = state.approvals_asked;
-        state.approvals_inflight.insert(fid.to_owned(), question);
-        Some(question)
+        Some(state.new_question(fid, false, false))
     }
 
     fn cached_approvals(&self, fid: &str, session: &str) -> Option<Statements> {
@@ -261,6 +302,21 @@ impl HttpCertResolver {
         (age < MAX_AGE && (age < APPROVALS_FRESH || names_session(statements, session)))
             .then(|| statements.clone())
     }
+}
+
+/// [`resolve_approvals`] when it is its turn, like a certificate.
+async fn resolve_approvals_in_turn(shared: Arc<Shared>, fid: Fid, question: u64) {
+    let domain = shared.places_of(fid.domain());
+    let _of_domain = domain.acquire().await;
+    let _permit = shared.fetches.acquire().await;
+    {
+        let mut state = lock(&shared.state);
+        match state.approvals_inflight.get_mut(&fid.to_string()) {
+            Some(q) if q.number == question => q.queued = false,
+            _ => return,
+        }
+    }
+    resolve_approvals(Arc::clone(&shared), fid, question).await;
 }
 
 /// Fetches an actor's approval statements from its provider and files them.
@@ -285,10 +341,10 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
     )
     .await;
     let mut state = lock(&shared.state);
-    if state.approvals_inflight.get(&fid.to_string()) != Some(&question) {
+    if !state.is_open(&fid.to_string(), question) {
         return;
     }
-    state.approvals_inflight.remove(&fid.to_string());
+    let answered = state.approvals_inflight.remove(&fid.to_string());
     match found {
         Ok(value) => {
             let statements = value
@@ -302,7 +358,9 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
         Err(why) => tracing::debug!(%fid, %why, "cannot fetch device approvals"),
     }
     drop(state);
-    shared.updated.notify_one();
+    if answered.is_some_and(|q| !q.in_background) {
+        shared.updated.notify_one();
+    }
 }
 
 impl HttpCertResolver {
@@ -380,6 +438,28 @@ impl CertResolver for HttpCertResolver {
         let state = lock(&self.shared.state);
         let (statements, at) = state.approvals.get(&fid.to_string())?;
         (at.elapsed() < MAX_AGE).then(|| statements.clone())
+    }
+
+    fn ask_approvals(&self, fid: &Fid, _: &SessionId) -> Lookup<Statements> {
+        let key = fid.to_string();
+        let question = {
+            let mut state = lock(&self.shared.state);
+            state.approvals.remove(&key);
+            let before = state.approvals_inflight.get(&key);
+            if before.is_some_and(|q| q.queued) {
+                // It will be sent later than now.
+                return Lookup::Pending;
+            }
+            // Whoever waits for the one before is told about this one.
+            let in_background = before.is_none_or(|q| q.in_background);
+            state.new_question(&key, in_background, true)
+        };
+        self.spawn(resolve_approvals_in_turn(
+            Arc::clone(&self.shared),
+            fid.clone(),
+            question,
+        ));
+        Lookup::Pending
     }
 
     fn forget_approvals(&self, fid: &Fid) {

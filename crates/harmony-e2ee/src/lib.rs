@@ -49,7 +49,8 @@ pub use engine::{
     AppMessageOutcome, ApprovalStatus, ApprovedDevice, CommitOutcome, Decrypted, DeviceIdentity,
     DeviceTrace, E2eeEngine, EnvelopeDraft, GroupMember, Held, HoldReason, Joined, MediaSecret,
     OldVaultRead, OwedRevocation, ParticipantChange, ReadyContent, ReconcileOutcome,
-    RequestKeyUpdate, Revoke, RevokedHere, VaultBatch, VaultImport, Verification,
+    RequestKeyUpdate, Revoke, RevokedHere, SenderState, Signer, VaultBatch, VaultImport,
+    Verification,
 };
 pub use error::E2eeError;
 pub use group_ext::{ChannelGroup, scope_id};

@@ -54,9 +54,22 @@ pub trait CertResolver {
     fn approvals(&self, fid: &Fid, session_id: &SessionId) -> Lookup<crate::approval::Statements>;
 
     /// The statements of `fid` if there is a copy that [`Self::approvals`] could answer with. This
-    /// asks nobody, and starts no question. `None` where no copy is kept.
+    /// asks nobody, and starts no question. `None` where no copy is kept; a resolver that answers
+    /// [`Lookup::Pending`] must have it, or the devices of messages stay unchecked (§4.8.3).
     fn known_approvals(&self, _fid: &Fid) -> Option<crate::approval::Statements> {
         None
+    }
+
+    /// Asks the provider of `fid` anew, whatever copy there is, for the mark of a message (§4.8.3).
+    /// It must not wait for the answer: [`Lookup::Pending`], and [`Self::known_approvals`] has it
+    /// later.
+    fn ask_approvals(
+        &self,
+        fid: &Fid,
+        session_id: &SessionId,
+    ) -> Lookup<crate::approval::Statements> {
+        self.forget_approvals(fid);
+        self.approvals(fid, session_id)
     }
 
     /// From now on [`Self::approvals`] answers for `fid` only with what the provider was asked

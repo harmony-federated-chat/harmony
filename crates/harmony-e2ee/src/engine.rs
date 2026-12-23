@@ -70,12 +70,16 @@ mod revocation_tests;
 mod revoke;
 #[cfg(test)]
 mod revoke_tests;
+mod sender;
+#[cfg(test)]
+mod sender_tests;
 mod told;
 mod trust;
 pub use backup::OldVaultRead;
 pub use channel::ParticipantChange;
 use keys::{FailedKeys, StoredKey, Unopened};
 pub use revoke::{ApprovedDevice, DeviceTrace, OwedRevocation, Revoke, RevokedHere};
+pub use sender::{SenderState, Signer};
 pub use trust::{Held, HoldReason};
 use trust::{HeldLeaf, KNOWN_NOTED};
 
@@ -231,6 +235,34 @@ pub enum Verification {
     HistoricallyVerified,
     /// The session was revoked after the message was sent.
     RevokedAfter,
+    /// Whether the author approved the device is not known yet (§4.8.3). Not verified.
+    ApprovalPending,
+    /// The same, and the author's provider has not answered for a minute. The client says so, not
+    /// the engine.
+    ApprovalUnanswered,
+    /// The author had not approved the device when it sent this. Not verified.
+    Unapproved,
+}
+
+impl Verification {
+    /// What the message says about its device, if two envelopes make it up: the message and its
+    /// last edit.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        const fn rank(v: Verification) -> u8 {
+            match v {
+                Verification::Unapproved => 3,
+                Verification::ApprovalUnanswered => 2,
+                Verification::ApprovalPending => 1,
+                _ => 0,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// Decrypted and verified content.
@@ -242,6 +274,8 @@ pub struct ReadyContent {
     pub plaintext: Vec<u8>,
     /// The verification state.
     pub verification: Verification,
+    /// Who signed it, to look again later ([`E2eeEngine::sender_state`]).
+    pub signer: Signer,
 }
 
 /// The internal state of an envelope (§4.10). `unavailable` is decided by
@@ -515,6 +549,8 @@ pub struct E2eeEngine<S: Storage> {
     cert: IdCert,
     /// Evaluated approval statements by actor, keyed by a digest of the statements (§4.2.7).
     approval_cache: std::sync::Mutex<HashMap<String, CachedApprovals>>,
+    /// What is known of the authors of messages ([`Self::sender_state`]).
+    senders: std::sync::Mutex<HashMap<String, sender::Actor>>,
     /// The identity keys of leaves whose certificates were checked, by their MLS keys, until they
     /// are noted with the group ([`Self::keep_keys`]).
     checked_keys: std::sync::Mutex<HashMap<Vec<u8>, [u8; 32]>>,
@@ -601,6 +637,7 @@ impl<S: Storage> E2eeEngine<S> {
             identity: identity.identity_key,
             cert: identity.cert,
             approval_cache: std::sync::Mutex::default(),
+            senders: std::sync::Mutex::default(),
             checked_keys: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
@@ -641,6 +678,7 @@ impl<S: Storage> E2eeEngine<S> {
             identity,
             cert,
             approval_cache: std::sync::Mutex::default(),
+            senders: std::sync::Mutex::default(),
             checked_keys: std::sync::Mutex::default(),
             failed_keys: FailedKeys::default(),
             key_newly_proven: false,
@@ -2526,6 +2564,21 @@ impl<S: Storage> E2eeEngine<S> {
         draft: EnvelopeDraft,
         expected: &ChannelGroup,
     ) -> Result<Envelope, E2eeError> {
+        self.encrypt_after(draft, expected, 0)
+    }
+
+    /// [`Self::encrypt`], dated later than `after` (ms) also if this device's clock is behind: for
+    /// an edit, the date of the last one that was seen, as an older one does not count (§2.9.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encrypt`].
+    pub fn encrypt_after(
+        &mut self,
+        draft: EnvelopeDraft,
+        expected: &ChannelGroup,
+        after: u64,
+    ) -> Result<Envelope, E2eeError> {
         let group = self.active_group(&draft.group_id)?;
         let epoch = group.epoch().as_u64();
         // Only the live group says what the key of this epoch is: a stored key may be wrong or
@@ -2563,21 +2616,6 @@ impl<S: Storage> E2eeEngine<S> {
             nonce: B64::default(),
             ciphertext: B64::default(),
             client_ref: client_ref.clone(),
-    ) -> Result<Envelope, E2eeError> {
-        self.encrypt_after(draft, expected, 0)
-    }
-
-    /// [`Self::encrypt`], dated later than `after` (ms) also if this device's clock is behind: for
-    /// an edit, the date of the last one that was seen, as an older one does not count (§2.9.3).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::encrypt`].
-    pub fn encrypt_after(
-        &mut self,
-        draft: EnvelopeDraft,
-        expected: &ChannelGroup,
-        after: u64,
             client_ts,
             attachment_ids: draft.attachment_ids,
             mention_hints: draft.mention_hints,
@@ -2752,10 +2790,26 @@ impl<S: Storage> E2eeEngine<S> {
             }
             None => Verification::HistoricallyVerified,
         };
+        let signer = Signer {
+            device: DeviceId {
+                fid,
+                session_id: sid,
+            },
+            key: cert.public_key().fingerprint(),
+            sent_ms,
+        };
+        // Shown all the same: hiding it would let a server silence people by keeping the
+        // approvals back (§4.8.3).
+        let verification = match self.sender_state(&signer, resolver) {
+            SenderState::Approved => verification,
+            SenderState::Pending => Verification::ApprovalPending,
+            SenderState::Unapproved => Verification::Unapproved,
+        };
         Ok(Decrypted::Ready(Box::new(ReadyContent {
             payload: content.payload,
             plaintext,
             verification,
+            signer,
         })))
     }
 

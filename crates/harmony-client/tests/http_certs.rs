@@ -411,3 +411,50 @@ async fn forgotten_approvals_are_asked_for_anew() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(answer().await, 2);
 }
+
+/// Questions for the marks of messages stand in line, a few of a domain at a time, and nobody is
+/// told of the answers; but whoever needs one of them is not kept waiting, and is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_for_marks_stand_in_line() {
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (n, m) = (Arc::clone(&now), Arc::clone(&most));
+    let app = Router::new().route(
+        "/.p2/harmony-chat/v0/approvals/{fid}",
+        get(move || {
+            let (n, m) = (Arc::clone(&n), Arc::clone(&m));
+            async move {
+                m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                n.fetch_sub(1, Ordering::SeqCst);
+                Json(json!({ "items": [] }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let updated = resolver.updated();
+    let session: SessionId = "s1".parse().unwrap();
+    let fid = |i: usize| format!("u{i}@example.org").parse::<Fid>().unwrap();
+    for i in 0..40 {
+        assert_eq!(resolver.ask_approvals(&fid(i), &session), Lookup::Pending);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let quiet = tokio::time::timeout(Duration::from_millis(500), updated.notified()).await;
+    assert!(quiet.is_err(), "nobody waits for these");
+    assert!(most.load(Ordering::SeqCst) <= 6, "{most:?}");
+    // The last one in line is wanted now.
+    let started = std::time::Instant::now();
+    assert_eq!(resolver.approvals(&fid(39), &session), Lookup::Pending);
+    updated.notified().await;
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert!(resolver.known_approvals(&fid(39)).is_some());
+    for _ in 0..100 {
+        if (0..40).all(|i| resolver.known_approvals(&fid(i)).is_some()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not all were asked");
+}

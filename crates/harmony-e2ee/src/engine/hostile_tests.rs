@@ -103,7 +103,7 @@ pub(super) fn approve(w: &mut World, by: &DeviceRef, d: &DeviceRef) {
 }
 
 /// Alice's a1 and bob's b1 in a community's group.
-fn community(w: &mut World) -> (DeviceRef, DeviceRef, B64) {
+pub(super) fn community(w: &mut World) -> (DeviceRef, DeviceRef, B64) {
     let a = w.add_device(ALICE, "a1");
     let b = w.add_device(BOB, "b1");
     let gid = w.create_group(&a, GroupKind::Scope, Some(COMMUNITY), None);
