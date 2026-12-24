@@ -360,6 +360,20 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_a_text_is_a_sentence_too() {
+        let other = |status: u16| ChatErrorCode::Other(format!("HTTP_{status}"));
+        // A proxy's page while the server restarts refuses nothing.
+        assert_eq!(
+            api_error_text(&other(502), "", None),
+            "The server did not answer properly. Try again in a moment."
+        );
+        assert_eq!(
+            api_error_text(&other(418), "", None),
+            "The server refused this (418)."
+        );
+    }
+
+    #[test]
     fn unknown_codes_and_bodies_are_kept() {
         let err = ChatError::from_response(502, None, b"<html>");
         assert_eq!(err.code(), Some(&ChatErrorCode::Other("HTTP_502".into())));
@@ -391,7 +405,16 @@ pub fn api_error_text(code: &ChatErrorCode, message: &str, retry_after: Option<u
         return format!("You do not have the permission for this ({}).", words(bit));
     }
     if message.is_empty() {
-        return format!("The server refused this ({code:?}).");
+        // Without a body of Harmony's own, the code is `HTTP_` and the status.
+        let status = match code {
+            ChatErrorCode::Other(code) => code.strip_prefix("HTTP_").and_then(|s| s.parse().ok()),
+            _ => None,
+        };
+        return match status {
+            Some(500_u16..) => "The server did not answer properly. Try again in a moment.".to_owned(),
+            Some(status) => format!("The server refused this ({status})."),
+            None => format!("The server refused this ({code:?})."),
+        };
     }
     // A name of a field stays as it is.
     let first = message.split([' ', ':']).next().unwrap_or_default();
