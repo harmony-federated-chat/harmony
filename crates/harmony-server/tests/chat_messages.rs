@@ -639,8 +639,10 @@ async fn attachments_upload_download_and_limits() {
     w.sign(&alice, &general, &mut again);
     let (status, _) = w.send_envelope(&alice, &general, &again).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, bytes) = w.raw(Some(&bob), "GET", &url, None, vec![], &[]).await;
+    let (status, headers, bytes) = w.raw(Some(&bob), "GET", &url, None, vec![], &[]).await;
     assert_eq!((status, bytes), (StatusCode::OK, blob.clone()));
+    // The files users supply are on the origin of the web client.
+    assert_eq!(headers["x-content-type-options"], "nosniff");
     let (status, headers, bytes) = w
         .raw(
             Some(&bob),

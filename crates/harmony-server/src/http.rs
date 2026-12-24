@@ -142,7 +142,8 @@ pub fn apply(router: Router, config: &Config) -> Router {
 /// server can call the others directly (DMs, profiles, read states, push, account moves). The
 /// routes take a bearer token in a header, never a cookie, so any origin may call them and
 /// credentials stay off. The spec has no allowed-origins policy. Operational and static routes
-/// are not opened.
+/// are not opened. The protocol routes also say `nosniff`: they serve files that users supply,
+/// on the origin of the web client.
 async fn browser_cors(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if !(path.starts_with("/.p2/") || path.starts_with("/.well-known/")) {
@@ -172,6 +173,10 @@ async fn browser_cors(request: Request, next: Next) -> Response {
         next.run(request).await
     };
     let h = response.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),

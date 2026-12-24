@@ -125,6 +125,9 @@ for all: pass the real addresses on where you can.
   at a reverse proxy.
 - Errors on `/.p2/` and `/.well-known/` use `application/problem+json`, see
   `docs/spec-notes.md`.
+- The web client's Content-Security-Policy lets it call other servers over HTTPS
+  only, so it cannot reach a server that is served over plain `http` (development
+  setups).
 
 ## Federation
 
