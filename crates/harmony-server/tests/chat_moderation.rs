@@ -1096,3 +1096,47 @@ async fn a_moderator_of_another_server_shows_up_in_the_audit_log_of_the_host() {
     .await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_member_cannot_flood_the_moderators_with_refused_messages() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let (s, _) = w
+        .put(
+            &alice,
+            &format!("/communities/{}/automod", c.id),
+            json!({ "host_rules": { "enabled": true, "mention_limit": { "max": 1 }, "actions": ["block", "alert"] } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let mut statuses = Vec::new();
+    for _ in 0..100 {
+        let mut env = w.envelope(&bob, &c.general, &c.group, 0);
+        env.mention_hints = Some(harmony_server::chat::envelope::MentionHints {
+            users: vec![alice.fid.clone(), bob.fid.clone()],
+            roles: vec![],
+            everyone: false,
+        });
+        w.sign(&bob, &c.general, &mut env);
+        statuses.push(w.send_envelope(&bob, &c.general, &env).await.0);
+    }
+    assert_eq!(statuses[99], StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        log(&w, &alice, &c, "&action=automod.trigger").await.len(),
+        1
+    );
+    assert_eq!(w.events.for_actor(&alice.fid, "automod.alert").len(), 1);
+}
+
+#[tokio::test]
+async fn reports_are_rate_limited() {
+    let w = world!();
+    let u = w.user();
+    let body = json!({ "reason": "none of these", "evidence": [] });
+    let mut last = StatusCode::OK;
+    for _ in 0..30 {
+        last = w.post(&u, "/reports", body.clone()).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}

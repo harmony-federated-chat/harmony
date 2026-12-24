@@ -243,3 +243,29 @@ async fn an_expired_custom_status_is_cleared_and_announced() {
     w.handle.sweep().await.unwrap();
     assert_eq!(w.events.for_actor(&alice.fid, "status.update").len(), 0);
 }
+
+#[tokio::test]
+async fn somebody_banned_hears_no_more_presence_of_the_community() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    let (s, body) = w
+        .put(
+            &alice,
+            &format!("/communities/{id}/bans/{}", bob.fid),
+            json!({}),
+        )
+        .await;
+    assert!(s.is_success(), "{body}");
+    let heard = w.events.for_actor(&bob.fid, "presence.update").len();
+    w.handle
+        .command(
+            &alice.fid,
+            &alice.session,
+            "presence.set",
+            &json!({ "status": "idle" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.events.for_actor(&bob.fid, "presence.update").len(), heard);
+}

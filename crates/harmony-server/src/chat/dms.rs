@@ -387,6 +387,8 @@ async fn remove(
         )
         .await;
     if remaining.is_empty() {
+        // The rows go with the channel, so the sweep would never find the files.
+        super::attachments::remove_files_where(&state, "channel_id = $1", &cid).await?;
         sqlx::query("DELETE FROM chat_channels WHERE id = $1")
             .bind(&cid)
             .execute(state.pool())

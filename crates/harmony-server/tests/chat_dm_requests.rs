@@ -927,3 +927,37 @@ async fn existing_dms_count_as_accepted() {
     assert_eq!(list["items"][0]["request"], false);
     assert_eq!(list["items"][0]["pending_recipients"], json!([]));
 }
+
+#[tokio::test]
+async fn the_last_one_to_leave_a_group_takes_its_files_along() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (_, group) = w
+        .post(&alice, "/dms", json!({ "recipients": [bob.fid, carol.fid] }))
+        .await;
+    let gid = group["id"].as_str().unwrap();
+    let file = ulid();
+    sqlx::query(
+        "INSERT INTO chat_attachments (id, channel_id, uploader, size, sha256, uploaded, created_at) \
+         VALUES ($1, $2, $3, 1, 'x', true, 0)",
+    )
+    .bind(&file)
+    .bind(gid)
+    .bind(&alice.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let path = w.dir.path().join("attachments").join(&file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "x").unwrap();
+    for u in [&bob, &carol] {
+        w.post(u, &format!("/dms/{gid}/accept"), json!({})).await;
+    }
+    for u in [&bob, &carol, &alice] {
+        let (s, body) = w
+            .delete(u, &format!("/dms/{gid}/recipients/{}", u.fid))
+            .await;
+        assert!(s.is_success(), "{body}");
+    }
+    assert!(!path.exists());
+}

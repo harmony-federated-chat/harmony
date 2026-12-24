@@ -256,6 +256,7 @@ pub(crate) async fn remove_member(
         .bind(fid)
         .execute(state.pool())
         .await?;
+    state.presence().unfocus(fid, community_id);
     sqlx::query(
         "DELETE FROM chat_read_states WHERE fid = $2 AND channel_id IN \
          (SELECT id FROM chat_channels WHERE community_id = $1)",

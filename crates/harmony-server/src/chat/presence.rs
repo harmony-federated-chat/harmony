@@ -83,6 +83,15 @@ impl PresenceHub {
             .contains_key(&(fid.to_owned(), session.to_owned()))
     }
 
+    /// Ends the focus of `fid`'s devices on a community it left.
+    pub(crate) fn unfocus(&self, fid: &str, community_id: &str) {
+        for ((f, _), conn) in self.lock().iter_mut() {
+            if f == fid && conn.focus.as_deref() == Some(community_id) {
+                conn.focus = None;
+            }
+        }
+    }
+
     /// Sessions that focus `community_id`.
     pub fn focused_on(&self, community_id: &str) -> Vec<(String, String)> {
         self.lock()

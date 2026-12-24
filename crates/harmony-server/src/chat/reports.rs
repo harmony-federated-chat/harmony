@@ -3,6 +3,8 @@
 
 //! Moderation reports with verifiable evidence (spec §4.11, §5.9.7).
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -207,6 +209,11 @@ async fn create(
     caller: Caller,
     ChatJson(body): ChatJson<CreateBody>,
 ) -> ChatResult<(axum::http::StatusCode, Json<Value>)> {
+    state.limiter().check(
+        &format!("report:{}", caller.fid),
+        20,
+        Duration::from_secs(600),
+    )?;
     if !REASONS.contains(&body.reason.as_str()) {
         return Err(ChatError::validation("reason", "unknown reason"));
     }

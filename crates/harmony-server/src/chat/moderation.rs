@@ -5,6 +5,8 @@
 //! what it can see: arrival times, member state and the cleartext metadata of envelopes. Rules
 //! on message text are the clients' business and the host only stores them, encrypted.
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -491,7 +493,24 @@ pub(crate) async fn check_message(
         .filter_map(Value::as_str)
         .collect();
     let channel_id = access.channel.id.as_str();
-    if actions.contains(&"alert") {
+    // Refused messages do not reach the send limit, so they have one of their own.
+    if actions.contains(&"block") {
+        state.limiter().check(
+            &format!("automod-refused:{community_id}:{}", caller.fid),
+            30,
+            Duration::from_secs(60),
+        )?;
+    }
+    // One alert for each member and rule in a minute: the moderators have heard.
+    let alert = format!(
+        "automod-alert:{community_id}:{}:{}",
+        violation.rule, caller.fid
+    );
+    if actions.contains(&"alert")
+        && (state.limiter())
+            .check(&alert, 1, Duration::from_secs(60))
+            .is_ok()
+    {
         audit::record(
             state,
             &community_id,
