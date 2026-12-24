@@ -375,11 +375,12 @@ impl<S: ClientStorage> ChatClient<S> {
         provider: Arc<Inner<S>>,
         first: Option<&str>,
     ) -> ChatResult<()> {
-        let persona_name = channel
-            .personas
-            .get(&self.inner.me.fid)
-            .and_then(|c| c.statement().profile().display_name())
-            .map(str::to_owned);
+        let persona_name = channel.personas.get(&self.inner.me.fid).map(|c| {
+            c.statement()
+                .profile()
+                .display_name()
+                .map(str::to_owned)
+        });
         // Where the DM is, which need not be this actor's server (a group someone else runs).
         let host = self.on(&channel.id).host.clone();
         let request = self
@@ -390,7 +391,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 &host,
                 channel,
                 first.unwrap_or_default(),
-                persona_name.as_deref(),
+                persona_name.as_ref().map(Option::as_deref),
             )
             .await;
         self.post_inbox_item(

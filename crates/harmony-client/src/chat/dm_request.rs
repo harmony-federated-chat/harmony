@@ -466,12 +466,12 @@ impl<S: ClientStorage> Registry<S> {
         host: &str,
         channel: &Channel,
         text: &str,
-        persona_name: Option<&str>,
+        persona: Option<Option<&str>>,
     ) -> Option<Value> {
         let statement = self.verified_request_key(provider, peer).await?;
-        // A persona's name, never the root profile's, when the actor presents one.
-        let name = match persona_name {
-            Some(n) => Some(n.to_owned()),
+        // A persona's name, or none, never the root profile's, when the actor presents one.
+        let name = match persona {
+            Some(n) => n.map(str::to_owned),
             None => self
                 .home_inner()
                 .ok()?
@@ -517,7 +517,7 @@ impl<S: ClientStorage> Registry<S> {
             .from_profile
             .as_ref()
             .and_then(|p| p["display_name"].as_str().map(str::to_owned));
-        let avatar = item
+        let mut avatar = item
             .from_profile
             .as_ref()
             .and_then(|p| p["avatar"].as_str().map(str::to_owned));
@@ -557,9 +557,12 @@ impl<S: ClientStorage> Registry<S> {
                         Err(_) => break,
                     }
                 }
-                if display_name.is_none() {
-                    display_name.clone_from(&payload.display_name);
+                // The sealed name wins: a server that hosts neither the DM nor the persona
+                // adds the account's profile. A picture goes only with the same name.
+                if payload.display_name.is_none() || payload.display_name != display_name {
+                    avatar = None;
                 }
+                display_name.clone_from(&payload.display_name);
                 message = Some(RequestMessage {
                     text: payload.text,
                     sent_at: payload.sent_at,

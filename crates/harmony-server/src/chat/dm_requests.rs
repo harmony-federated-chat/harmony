@@ -352,8 +352,18 @@ pub(crate) async fn item_json(
         "request": request,
     });
     // The sender's profile comes with the item only for senders of this server, so that the
-    // recipient's client never has to ask the sender's server about a request.
-    if is_local(state, from) {
+    // recipient's client never has to ask the sender's server about a request. A sender who
+    // presents a persona in the DM, if it is here, shows nothing of the account.
+    let persona = host.eq_ignore_ascii_case(state.host())
+        && sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_dm_recipients \
+             WHERE channel_id = $1 AND fid = $2 AND persona IS NOT NULL)",
+        )
+        .bind(channel_id)
+        .bind(from)
+        .fetch_one(state.pool())
+        .await?;
+    if is_local(state, from) && !persona {
         let p = profile::profile_value(state, from).await?;
         item["from_profile"] = json!({ "display_name": p["display_name"], "avatar": p["avatar"] });
     }

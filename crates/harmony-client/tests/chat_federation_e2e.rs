@@ -240,6 +240,8 @@ struct Trio {
     bob: Client,
     carol: Client,
     dave: Client,
+    /// Alice (a.test) as her server made her, to sign her persona certificates.
+    me: Actor,
     _nodes: (Node, Node, Node),
 }
 
@@ -274,6 +276,7 @@ async fn trio_with(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Option<Tr
         bob: start("b.test", &bob, &urls, &directory).await,
         carol: start("c.test", &carol, &urls, &directory).await,
         dave: start("a.test", &dave, &urls, &directory).await,
+        me: alice,
         _nodes: (a, b, c),
     })
 }
@@ -428,6 +431,127 @@ async fn a_group_request_that_fails_does_not_stop_the_others() {
         .await
         .unwrap();
     wait_request(&t.bob.0, &group.channel.id).await;
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
+/// Alice's certificate for a persona called `name` (or without one) in the DM `scope` names.
+fn persona_cert(
+    me: &Actor,
+    persona: &str,
+    name: Option<&str>,
+    scope: &str,
+) -> Result<harmony_core::persona::PersonaCert, String> {
+    let profile = harmony_core::persona::PersonaProfile::new(
+        name.map(str::to_owned),
+        None,
+        Some("they".into()),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    harmony_client::personas::dm_cert(
+        &me.key,
+        &me.fid,
+        &me.session_id,
+        me.cert.serial(),
+        &persona.parse().unwrap(),
+        profile,
+        scope.strip_prefix("dm:").unwrap_or_default(),
+        now,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Gives the actor a root name and picture, which a persona's requests must not show.
+async fn root_profile(client: &ChatClient<MemoryStore>) {
+    client.update_profile(Some(Some("Henrik"))).await.unwrap();
+    let picture = client.upload_image(PNG, "image/png").await.unwrap();
+    client.set_avatar(Some(&picture)).await.unwrap();
+}
+
+/// With sender and recipient on one server, the request of a persona shows the persona's name,
+/// and nothing of the account: for a group, a request sent again and a one-person one. A
+/// persona without a name shows none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persona_request_on_ones_own_server_shows_no_root_profile() {
+    let Some(t) = Box::pin(trio()).await else {
+        return;
+    };
+    let (alice, dave) = (&t.alice.0, &t.dave.0);
+    root_profile(alice).await;
+    let check = async |dm: &str, name: Option<&str>| {
+        let request = wait_request(dave, dm).await;
+        assert_eq!(request.display_name.as_deref(), name);
+        assert_eq!(request.avatar, None);
+        let items = dave.list_inbox().await.unwrap();
+        let item = items.iter().find(|i| i.channel_id == dm).unwrap();
+        assert_eq!(item.from_profile, None, "the server sends no root profile");
+    };
+    let work = |scope: &str| persona_cert(&t.me, "work", Some("Work"), scope);
+    let group = alice
+        .create_group(&["dave@a.test", "bob@b.test"], Some("lunch"), Some(&work))
+        .await
+        .unwrap()
+        .channel;
+    check(&group.id, Some("Work")).await;
+    alice
+        .add_dm_recipient(&group.id, "dave@a.test")
+        .await
+        .unwrap();
+    check(&group.id, Some("Work")).await;
+    let pair = alice
+        .create_dm_with(&["dave@a.test"], None, Some(&work), Some("hi"))
+        .await
+        .unwrap();
+    check(&pair.id, Some("Work")).await;
+    let quiet = |scope: &str| persona_cert(&t.me, "quiet", None, scope);
+    let unnamed = alice
+        .create_group(&["dave@a.test", "carol@c.test"], None, Some(&quiet))
+        .await
+        .unwrap()
+        .channel;
+    check(&unnamed.id, None).await;
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
+/// A group on another server: the recipient's own server does not know the sender's persona
+/// there and adds the account's name and picture. The name sealed in the request wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persona_request_for_a_group_elsewhere_shows_only_the_sealed_name() {
+    let Some(t) = Box::pin(trio()).await else {
+        return;
+    };
+    let (alice, dave) = (&t.alice.0, &t.dave.0);
+    root_profile(alice).await;
+    // A new creator for each: the request of one Alice accepted before would be skipped.
+    for (creator, other, persona, name) in [
+        (&t.bob.0, "carol@c.test", "work", Some("Work")),
+        (&t.carol.0, "bob@b.test", "quiet", None),
+    ] {
+        let group = creator
+            .create_group(&["alice@a.test", other], None, None)
+            .await
+            .unwrap()
+            .channel;
+        accept_request(alice, &group.id).await;
+        expect_dm(alice, &group.id).await;
+        let cert = persona_cert(&t.me, persona, name, &format!("dm:{}", group.id)).unwrap();
+        alice.set_dm_persona(&group.id, &cert).await.unwrap();
+        alice
+            .add_dm_recipient(&group.id, "dave@a.test")
+            .await
+            .unwrap();
+        let request = wait_request(dave, &group.id).await;
+        assert_eq!(request.display_name.as_deref(), name);
+        assert_eq!(request.avatar, None);
+    }
     for c in [t.alice, t.bob, t.carol, t.dave] {
         c.0.close();
     }
