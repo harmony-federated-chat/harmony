@@ -1245,7 +1245,13 @@ async fn signing_out_all_others_takes_their_keys_away() {
     let laptop = w.approved_by(&desktop).await;
     let phone = w.approved_by(&laptop).await;
     let done = phone.client.sign_out_others(&unasked()).await.unwrap();
-    assert_eq!((done.count, done.key), (2, KeyRemoval::Revoked));
+    assert_eq!(done.count, 2);
+    // What the phone does once it is approved may still run, and finishes the sign-out first.
+    assert!(
+        matches!(done.key, KeyRemoval::Revoked | KeyRemoval::NoKey),
+        "{:?}",
+        done.key
+    );
     assert_eq!(w.approved().await, ids(&[&phone]));
     assert!(w.ended(&desktop).await && w.ended(&laptop).await);
 }
