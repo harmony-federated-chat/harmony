@@ -345,7 +345,8 @@ impl ChatClient {
 
     /// Starts a DM with `peer` whose first message is `first`, presenting persona `pid` from the
     /// first moment (the request the peer reads shows the persona, not the account). A DM that
-    /// exists already is returned as it is; the caller then sets the persona on it.
+    /// exists already gets the message too; unless this wrote its request or accepted one, the
+    /// caller sets the persona on it.
     #[wasm_bindgen(js_name = startDmAs, unchecked_return_type = "Promise<Channel>")]
     pub fn start_dm_as(&self, peer: String, first: String, pid: String) -> js_sys::Promise {
         let this = self.clone_handle();
@@ -429,6 +430,20 @@ impl ChatClient {
             }
             .map_err(chat_error)?;
             json(&json!({ "channel": group.channel, "not_asked": group.not_asked }))
+        })
+    }
+
+    /// Adds `fid` to a group DM. For somebody in it who has not accepted, the request is sent
+    /// again.
+    #[wasm_bindgen(js_name = addDmRecipient, unchecked_return_type = "Promise<Channel>")]
+    pub fn add_dm_recipient(&self, channel: String, fid: String) -> js_sys::Promise {
+        let client = self.client.clone();
+        future_to_promise(async move {
+            let channel = client
+                .add_dm_recipient(&channel, &fid)
+                .await
+                .map_err(chat_error)?;
+            json(&channel)
         })
     }
 
