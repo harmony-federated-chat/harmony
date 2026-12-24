@@ -13,7 +13,7 @@
 //! subscribes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use harmony_core::fid::Fid;
@@ -27,15 +27,25 @@ use tokio::time::Instant;
 
 use super::GatewayConfig;
 use super::auth::SessionKey;
-use super::store::{InMemoryReplayStore, ReplayStore};
+use super::store::{InMemoryReplayStore, ReplayStore, Sequenced};
 
 /// What the hub tells a connection to do.
 #[derive(Debug)]
 pub(crate) enum Command {
-    /// Send this envelope.
-    Event(Envelope),
+    /// Send this event. The charge is given back when the command is taken or thrown away.
+    Event(Sequenced, Option<Charge>),
     /// Close the connection.
     Close(CloseCode, &'static str),
+}
+
+/// The bytes a queued event takes of its connection's allowance.
+#[derive(Debug)]
+pub(crate) struct Charge(Arc<AtomicUsize>, usize);
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
 }
 
 /// Why a heartbeat acknowledgement was refused.
@@ -49,6 +59,31 @@ pub(crate) struct NotResumable;
 struct Attachment {
     id: u64,
     tx: mpsc::Sender<Command>,
+    /// The bytes of the events in the queue.
+    queued: Arc<AtomicUsize>,
+}
+
+impl Attachment {
+    fn new(id: u64, tx: mpsc::Sender<Command>) -> Self {
+        Self {
+            id,
+            tx,
+            queued: Arc::default(),
+        }
+    }
+
+    /// Queues `event`, unless the connection is gone or reads too slowly: the queue is full,
+    /// or what waits in it would take more than `limit` bytes.
+    fn queue(&self, event: Sequenced, limit: usize) -> bool {
+        let size = event.size();
+        let before = self.queued.fetch_add(size, Ordering::Relaxed);
+        let charge = Charge(Arc::clone(&self.queued), size);
+        (before == 0 || before.saturating_add(size) <= limit)
+            && self
+                .tx
+                .try_send(Command::Event(event, Some(charge)))
+                .is_ok()
+    }
 }
 
 struct Core {
@@ -75,12 +110,24 @@ struct Entry {
 struct Inner {
     config: GatewayConfig,
     store: Arc<dyn ReplayStore>,
-    sessions: RwLock<HashMap<SessionKey, Arc<Entry>>>,
+    /// By actor and then session, so that an actor's sessions are found without looking at
+    /// the others.
+    sessions: RwLock<Sessions>,
     services: RwLock<HashMap<String, HashSet<SessionKey>>>,
     next_attachment: AtomicU64,
     /// The per-session locks of [`GatewayHub::session_lock`]; an entry exists only while
     /// somebody holds or waits for the lock.
     session_locks: std::sync::Mutex<HashMap<SessionKey, Arc<Mutex<()>>>>,
+}
+
+type Sessions = HashMap<Fid, HashMap<SessionId, Arc<Entry>>>;
+
+fn lookup<'a>(sessions: &'a Sessions, key: &SessionKey) -> Option<&'a Arc<Entry>> {
+    sessions.get(&key.fid)?.get(&key.session)
+}
+
+fn all(sessions: &Sessions) -> Vec<Arc<Entry>> {
+    sessions.values().flat_map(HashMap::values).cloned().collect()
 }
 
 /// The ordering lock of one session's lifecycle hooks (see [`GatewayHub::session_lock`]).
@@ -140,7 +187,10 @@ impl GatewayHub {
     /// A hub with an in-memory replay store sized by the configuration.
     #[must_use]
     pub fn new(config: GatewayConfig) -> Self {
-        let store = Arc::new(InMemoryReplayStore::new(config.replay_buffer_events));
+        let store = Arc::new(
+            InMemoryReplayStore::new(config.replay_buffer_events)
+                .with_byte_limit(config.replay_buffer_bytes),
+        );
         Self::with_store(config, store)
     }
 
@@ -183,13 +233,13 @@ impl GatewayHub {
     }
 
     fn entry(&self, key: &SessionKey) -> Option<Arc<Entry>> {
-        read(&self.inner.sessions).get(key).cloned()
+        lookup(&read(&self.inner.sessions), key).cloned()
     }
 
     /// Whether the session exists, connected or waiting for a resume.
     #[must_use]
     pub fn has_session(&self, key: &SessionKey) -> bool {
-        read(&self.inner.sessions).contains_key(key)
+        lookup(&read(&self.inner.sessions), key).is_some()
     }
 
     /// Whether a connection is currently attached to the session.
@@ -203,7 +253,7 @@ impl GatewayHub {
     /// The number of sessions, connected or waiting for a resume.
     #[must_use]
     pub fn session_count(&self) -> usize {
-        read(&self.inner.sessions).len()
+        read(&self.inner.sessions).values().map(HashMap::len).sum()
     }
 
     // ---- publishing ----
@@ -214,7 +264,7 @@ impl GatewayHub {
     pub async fn publish_to_session(&self, key: &SessionKey, event: Envelope) -> bool {
         match self.entry(key) {
             Some(entry) => {
-                self.push(&entry, event).await;
+                self.push(&entry, Sequenced::new(event)).await;
                 true
             }
             None => false,
@@ -227,13 +277,13 @@ impl GatewayHub {
         let keys: Vec<SessionKey> = read(&self.inner.services)
             .get(service)
             .map_or_else(Vec::new, |set| set.iter().cloned().collect());
-        let mut delivered = 0;
-        for key in keys {
-            if self.publish_to_session(&key, event.clone()).await {
-                delivered += 1;
-            }
-        }
-        delivered
+        let entries: Vec<Arc<Entry>> = {
+            let sessions = read(&self.inner.sessions);
+            keys.iter()
+                .filter_map(|key| lookup(&sessions, key).cloned())
+                .collect()
+        };
+        self.push_all(entries, event).await
     }
 
     /// Sends `event` to every session of `fid`, except `except`.
@@ -243,14 +293,37 @@ impl GatewayHub {
         except: Option<&SessionId>,
         event: &Envelope,
     ) -> usize {
-        let entries: Vec<Arc<Entry>> = read(&self.inner.sessions)
-            .values()
-            .filter(|e| &e.key.fid == fid && except != Some(&e.key.session))
-            .cloned()
-            .collect();
+        self.publish_to_actors(std::slice::from_ref(fid), except, event)
+            .await
+    }
+
+    /// Sends `event` to every session of each of `fids`, except `except`. The sessions share
+    /// one copy of the event.
+    pub async fn publish_to_actors(
+        &self,
+        fids: &[Fid],
+        except: Option<&SessionId>,
+        event: &Envelope,
+    ) -> usize {
+        let entries: Vec<Arc<Entry>> = {
+            let sessions = read(&self.inner.sessions);
+            fids.iter()
+                .filter_map(|fid| sessions.get(fid))
+                .flat_map(HashMap::values)
+                .filter(|e| except != Some(&e.key.session))
+                .cloned()
+                .collect()
+        };
+        self.push_all(entries, event).await
+    }
+
+    async fn push_all(&self, entries: Vec<Arc<Entry>>, event: &Envelope) -> usize {
         let count = entries.len();
-        for entry in entries {
-            self.push(&entry, event.clone()).await;
+        if count > 0 {
+            let event = Sequenced::new(event.clone());
+            for entry in entries {
+                self.push(&entry, event.clone()).await;
+            }
         }
         count
     }
@@ -265,12 +338,8 @@ impl GatewayHub {
 
     /// Sends `event` to every session. Returns how many it was queued for.
     pub async fn broadcast(&self, event: &Envelope) -> usize {
-        let entries: Vec<Arc<Entry>> = read(&self.inner.sessions).values().cloned().collect();
-        let count = entries.len();
-        for entry in entries {
-            self.push(&entry, event.clone()).await;
-        }
-        count
+        let entries = all(&read(&self.inner.sessions));
+        self.push_all(entries, event).await
     }
 
     /// Dispatches the `SERVER_KEY_CHANGE` event (core §9.3, §10.7.8) to every
@@ -300,6 +369,7 @@ impl GatewayHub {
         let keys = write(&self.inner.services)
             .remove(service)
             .unwrap_or_default();
+        let closed = Sequenced::new(closed);
         for key in keys {
             if let Some(entry) = self.entry(&key) {
                 entry.core.lock().await.subscriptions.remove(service);
@@ -321,7 +391,7 @@ impl GatewayHub {
 
     /// Queues one sequenced event. Assigning the number, buffering and queueing
     /// happen under the session lock, so events reach the client in order.
-    async fn push(&self, entry: &Arc<Entry>, mut event: Envelope) {
+    async fn push(&self, entry: &Arc<Entry>, mut event: Sequenced) {
         let mut core = entry.core.lock().await;
         if core.dead {
             return;
@@ -343,7 +413,7 @@ impl GatewayHub {
         event.s = Some(seq);
         self.inner.store.append(&entry.key, event.clone()).await;
         if let Some(attachment) = &core.attached
-            && attachment.tx.try_send(Command::Event(event)).is_err()
+            && !attachment.queue(event, self.inner.config.replay_buffer_bytes)
         {
             // Slow or gone: drop the connection, the client resumes from the buffer.
             core.attached = None;
@@ -363,7 +433,7 @@ impl GatewayHub {
             core: Mutex::new(Core {
                 next_seq: 1,
                 acked: 0,
-                attached: Some(Attachment { id: attachment, tx }),
+                attached: Some(Attachment::new(attachment, tx)),
                 last_attachment: attachment,
                 hooks_pending: true,
                 detached_since: None,
@@ -371,7 +441,10 @@ impl GatewayHub {
                 dead: false,
             }),
         });
-        let old = write(&self.inner.sessions).insert(key.clone(), Arc::clone(&entry));
+        let old = write(&self.inner.sessions)
+            .entry(key.fid.clone())
+            .or_default()
+            .insert(key.session.clone(), Arc::clone(&entry));
         let mut replaced_live = false;
         if let Some(old) = old {
             {
@@ -426,11 +499,13 @@ impl GatewayHub {
                 .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
         }
         let (tx, rx) = mpsc::channel(self.inner.config.replay_buffer_events.max(16));
+        let events = events.iter().map(Sequenced::to_envelope).collect();
         let resumed = ServerPayload::Resumed(events).to_envelope(None);
-        tx.try_send(Command::Event(resumed))
+        // Not charged: it is what the buffer held, within its limit.
+        tx.try_send(Command::Event(Sequenced::new(resumed), None))
             .map_err(|_| NotResumable)?;
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
-        core.attached = Some(Attachment { id: attachment, tx });
+        core.attached = Some(Attachment::new(attachment, tx));
         core.last_attachment = attachment;
         // The new connection's end is a disconnect again.
         core.hooks_pending = true;
@@ -526,7 +601,7 @@ impl GatewayHub {
     /// Removes sessions that were disconnected for longer than the resume
     /// window (core §10.4). Returns how many were removed.
     pub async fn sweep(&self) -> usize {
-        let candidates: Vec<Arc<Entry>> = read(&self.inner.sessions).values().cloned().collect();
+        let candidates = all(&read(&self.inner.sessions));
         let mut removed = 0;
         for entry in candidates {
             let expired = entry.core.try_lock().is_ok_and(|core| {
@@ -546,11 +621,13 @@ impl GatewayHub {
     async fn remove_entry(&self, entry: &Arc<Entry>) {
         {
             let mut sessions = write(&self.inner.sessions);
-            if sessions
-                .get(&entry.key)
-                .is_some_and(|e| Arc::ptr_eq(e, entry))
+            if lookup(&sessions, &entry.key).is_some_and(|e| Arc::ptr_eq(e, entry))
+                && let Some(of_actor) = sessions.get_mut(&entry.key.fid)
             {
-                sessions.remove(&entry.key);
+                of_actor.remove(&entry.key.session);
+                if of_actor.is_empty() {
+                    sessions.remove(&entry.key.fid);
+                }
             }
         }
         self.retire(entry).await;
@@ -603,7 +680,7 @@ mod tests {
 
     async fn next_event(attached: &mut Attached) -> Envelope {
         match attached.rx.recv().await {
-            Some(Command::Event(event)) => event,
+            Some(Command::Event(event, _)) => event.to_envelope(),
             other => panic!("expected an event, got {other:?}"),
         }
     }
@@ -750,7 +827,7 @@ mod tests {
         hub.publish_to_session(&key("s1"), event(0)).await;
         let mut new = hub.attach_fresh(&key("s1")).await;
         assert!(
-            matches!(old.rx.recv().await, Some(Command::Event(_))),
+            matches!(old.rx.recv().await, Some(Command::Event(..))),
             "queued before the replacement"
         );
         assert!(matches!(
@@ -803,6 +880,102 @@ mod tests {
         // The buffer holds the last 16; the client had seen none.
         assert!(hub.attach_resume(&key("s1"), 0).await.is_err());
         assert!(hub.attach_resume(&key("s1"), 24).await.is_ok());
+    }
+
+    /// An event whose data is about `bytes` long.
+    fn large(bytes: usize) -> Envelope {
+        Envelope::extension(
+            "https://example.org/test".parse().unwrap(),
+            1,
+            &json!({ "text": "a".repeat(bytes) }),
+        )
+    }
+
+    fn small_buffer() -> GatewayHub {
+        GatewayHub::new(GatewayConfig {
+            replay_buffer_bytes: 10_000,
+            ..GatewayConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn the_replay_buffer_is_limited_in_bytes() {
+        let hub = small_buffer();
+        let a = hub.attach_fresh(&key("s1")).await;
+        hub.detach(&a.key, a.attachment).await;
+        for _ in 0..5 {
+            hub.publish_to_session(&key("s1"), large(3000)).await;
+        }
+        // Three fit: 1 and 2 are gone.
+        assert!(hub.attach_resume(&key("s1"), 1).await.is_err());
+        assert!(hub.attach_resume(&key("s1"), 2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_queue_over_the_byte_limit_detaches_the_connection() {
+        let hub = small_buffer();
+        let _a = hub.attach_fresh(&key("s1")).await;
+        for _ in 0..3 {
+            hub.publish_to_session(&key("s1"), large(3000)).await;
+        }
+        assert!(hub.is_connected(&key("s1")).await);
+        hub.publish_to_session(&key("s1"), large(3000)).await;
+        assert!(!hub.is_connected(&key("s1")).await);
+    }
+
+    #[tokio::test]
+    async fn a_reading_connection_is_not_detached_by_bytes() {
+        let hub = small_buffer();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        for _ in 0..20 {
+            hub.publish_to_session(&key("s1"), large(3000)).await;
+            next_event(&mut a).await;
+        }
+        assert!(hub.is_connected(&key("s1")).await);
+    }
+
+    #[tokio::test]
+    async fn the_actor_index_follows_every_change_of_the_sessions() {
+        let config = GatewayConfig {
+            resume_window: Duration::from_millis(30),
+            ..GatewayConfig::default()
+        };
+        let hub = GatewayHub::new(config);
+        let fid: Fid = "a@example.org".parse().unwrap();
+        let reached = async || hub.publish_to_actor(&fid, None, &event(0)).await;
+        let a = hub.attach_fresh(&key("s1")).await;
+        let _b = hub.attach_fresh(&key("s2")).await;
+        let _c = hub.attach_fresh(&key("s3")).await;
+        assert_eq!(reached().await, 3);
+        let _replaced = hub.attach_fresh(&key("s2")).await;
+        assert_eq!(reached().await, 3);
+        hub.terminate_session(&key("s3"), CloseCode::UnknownError, "test")
+            .await;
+        assert_eq!(reached().await, 2);
+        hub.detach(&a.key, a.attachment).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        hub.sweep().await;
+        assert_eq!(reached().await, 1);
+        hub.terminate_session(&key("s2"), CloseCode::UnknownError, "test")
+            .await;
+        assert_eq!(reached().await, 0);
+        assert_eq!(hub.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sessions_share_the_body_of_an_event() {
+        let hub = hub();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        let other = SessionKey::new("b@example.org".parse().unwrap(), "s1".parse().unwrap());
+        let mut b = hub.attach_fresh(&other).await;
+        let fids = [key("s1").fid, other.fid];
+        assert_eq!(hub.publish_to_actors(&fids, None, &event(1)).await, 2);
+        let (Some(Command::Event(x, _)), Some(Command::Event(y, _))) =
+            (a.rx.recv().await, b.rx.recv().await)
+        else {
+            panic!("two events");
+        };
+        assert!(x.shares_body_with(&y));
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 - Server: each person has 1 GiB of attachment storage (`HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_BYTES`, `0` for no limit; `QUOTA_EXCEEDED`), and upload slots and public images are rate limited. A person may store 200 public images, and the sweep deletes images that nothing refers to any more once they are a day old (migration 0248).
+- Server: the events kept for a gateway session to resume, and those waiting for a slow connection, are limited to 8 MiB (`HARMONY_GATEWAY_REPLAY_BUFFER_BYTES`), and sending an event no longer looks at every session once per recipient or copies it for each.
 - Server: changing a member that changes nothing does nothing, a nickname no longer recomputes who sees which channel, member changes are rate limited, and who sees the channels of a community is computed from one load of its members.
 - Server: a change of channel overwrites may only change permissions the caller holds in the channel, for roles and members below them (`ROLE_HIERARCHY`); the owner may do everything.
 - Server: a timeout stays when a member leaves; joining again does not end it (migration 0247).

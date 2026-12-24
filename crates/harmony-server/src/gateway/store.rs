@@ -6,9 +6,113 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use harmony_core::gateway::Envelope;
+use harmony_core::gateway::{Envelope, GatewayNamespace};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use serde_json::Value;
 
 use super::auth::{BoxFuture, SessionKey};
+
+/// An event without its sequence number, shared by all sessions it goes to.
+#[derive(Debug)]
+struct Body {
+    n: GatewayNamespace,
+    op: u16,
+    d: Option<Value>,
+    /// The length of `d` as JSON.
+    size: usize,
+}
+
+/// Counts what is written to it.
+struct Length(usize);
+
+impl std::io::Write for Length {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One event of one session: the shared body and the session's sequence number. Serializes as
+/// the [`Envelope`] it stands for. Cloning is cheap.
+#[derive(Debug, Clone)]
+pub struct Sequenced {
+    body: Arc<Body>,
+    /// The sequence number, if the event has one.
+    pub s: Option<u64>,
+}
+
+impl Sequenced {
+    /// Takes over `envelope`, its sequence number too.
+    #[must_use]
+    pub fn new(envelope: Envelope) -> Self {
+        let mut length = Length(0);
+        // A `Value` always serializes, and `Length` takes everything.
+        let _ = envelope
+            .d
+            .as_ref()
+            .map(|d| serde_json::to_writer(&mut length, d));
+        Self {
+            s: envelope.s,
+            body: Arc::new(Body {
+                n: envelope.n,
+                op: envelope.op,
+                d: envelope.d,
+                size: length.0,
+            }),
+        }
+    }
+
+    /// Roughly the bytes of the event as JSON.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        // Namespace, opcode, sequence number and punctuation.
+        self.body.size + 64
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_body_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.body, &other.body)
+    }
+
+    /// A copy of the event as an envelope.
+    #[must_use]
+    pub fn to_envelope(&self) -> Envelope {
+        Envelope {
+            n: self.body.n.clone(),
+            op: self.body.op,
+            d: self.body.d.clone(),
+            s: self.s,
+        }
+    }
+}
+
+impl PartialEq for Sequenced {
+    fn eq(&self, other: &Self) -> bool {
+        (self.s, &self.body.n, self.body.op, &self.body.d)
+            == (other.s, &other.body.n, other.body.op, &other.body.d)
+    }
+}
+
+/// The same fields as [`Envelope`], without copying the data.
+impl Serialize for Sequenced {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = 2 + usize::from(self.body.d.is_some()) + usize::from(self.s.is_some());
+        let mut out = serializer.serialize_struct("Envelope", fields)?;
+        out.serialize_field("n", &self.body.n)?;
+        out.serialize_field("op", &self.body.op)?;
+        if let Some(d) = &self.body.d {
+            out.serialize_field("d", d)?;
+        }
+        if let Some(s) = self.s {
+            out.serialize_field("s", &s)?;
+        }
+        out.end()
+    }
+}
 
 /// Events the buffer no longer holds were requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +126,7 @@ pub struct ReplayGap;
 /// store can implement this trait later.
 pub trait ReplayStore: Send + Sync + 'static {
     /// Appends an event. Sequence numbers of one session only increase.
-    fn append<'a>(&'a self, key: &'a SessionKey, event: Envelope) -> BoxFuture<'a, ()>;
+    fn append<'a>(&'a self, key: &'a SessionKey, event: Sequenced) -> BoxFuture<'a, ()>;
 
     /// Drops the events up to and including `through`, which the client has
     /// received.
@@ -34,7 +138,7 @@ pub trait ReplayStore: Send + Sync + 'static {
         &'a self,
         key: &'a SessionKey,
         after: u64,
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, ReplayGap>>;
+    ) -> BoxFuture<'a, Result<Vec<Sequenced>, ReplayGap>>;
 
     /// Forgets the session.
     fn remove<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()>;
@@ -42,7 +146,9 @@ pub trait ReplayStore: Send + Sync + 'static {
 
 #[derive(Debug, Default)]
 struct Buffer {
-    events: VecDeque<Envelope>,
+    events: VecDeque<Sequenced>,
+    /// The sum of their sizes.
+    bytes: usize,
     /// Highest sequence number that was dropped (acknowledged or evicted).
     dropped_through: u64,
 }
@@ -52,6 +158,7 @@ struct Buffer {
 #[derive(Debug)]
 pub struct InMemoryReplayStore {
     limit: usize,
+    byte_limit: usize,
     buffers: RwLock<HashMap<SessionKey, Arc<Mutex<Buffer>>>>,
 }
 
@@ -63,8 +170,16 @@ impl InMemoryReplayStore {
     pub fn new(limit: usize) -> Self {
         Self {
             limit: limit.max(1),
+            byte_limit: usize::MAX,
             buffers: RwLock::default(),
         }
+    }
+
+    /// Also evicts the oldest events while a session's take more than `bytes` as JSON.
+    #[must_use]
+    pub fn with_byte_limit(mut self, bytes: usize) -> Self {
+        self.byte_limit = bytes;
+        self
     }
 
     fn buffer(&self, key: &SessionKey) -> Option<Arc<Mutex<Buffer>>> {
@@ -84,16 +199,25 @@ impl InMemoryReplayStore {
     }
 }
 
+impl Buffer {
+    fn pop_front(&mut self) -> Option<Sequenced> {
+        let event = self.events.pop_front()?;
+        self.bytes -= event.size();
+        Some(event)
+    }
+}
+
 impl ReplayStore for InMemoryReplayStore {
-    fn append<'a>(&'a self, key: &'a SessionKey, event: Envelope) -> BoxFuture<'a, ()> {
+    fn append<'a>(&'a self, key: &'a SessionKey, event: Sequenced) -> BoxFuture<'a, ()> {
         let buffer = self.buffer_or_create(key);
         let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        if buffer.events.len() >= self.limit
-            && let Some(evicted) = buffer.events.pop_front()
+        buffer.bytes += event.size();
+        buffer.events.push_back(event);
+        while (buffer.events.len() > self.limit || buffer.bytes > self.byte_limit)
+            && let Some(evicted) = buffer.pop_front()
         {
             buffer.dropped_through = buffer.dropped_through.max(evicted.s.unwrap_or(0));
         }
-        buffer.events.push_back(event);
         Box::pin(async {})
     }
 
@@ -105,7 +229,7 @@ impl ReplayStore for InMemoryReplayStore {
                 .front()
                 .is_some_and(|e| e.s.unwrap_or(0) <= through)
             {
-                buffer.events.pop_front();
+                buffer.pop_front();
             }
             buffer.dropped_through = buffer.dropped_through.max(through);
         }
@@ -116,7 +240,7 @@ impl ReplayStore for InMemoryReplayStore {
         &'a self,
         key: &'a SessionKey,
         after: u64,
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, ReplayGap>> {
+    ) -> BoxFuture<'a, Result<Vec<Sequenced>, ReplayGap>> {
         let result = match self.buffer(key) {
             None if after == 0 => Ok(Vec::new()),
             None => Err(ReplayGap),
@@ -148,21 +272,19 @@ impl ReplayStore for InMemoryReplayStore {
 
 #[cfg(test)]
 mod tests {
-    use harmony_core::gateway::GatewayNamespace;
-
     use super::*;
 
     fn key() -> SessionKey {
         SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap())
     }
 
-    fn event(seq: u64) -> Envelope {
-        Envelope {
+    fn event(seq: u64) -> Sequenced {
+        Sequenced::new(Envelope {
             n: GatewayNamespace::Core,
             op: 3,
             d: None,
             s: Some(seq),
-        }
+        })
     }
 
     async fn fill(store: &InMemoryReplayStore, upto: u64) {
@@ -171,7 +293,24 @@ mod tests {
         }
     }
 
-    fn seqs(events: &[Envelope]) -> Vec<u64> {
+    #[test]
+    fn serializes_like_the_envelope_it_stands_for() {
+        let mut envelope = Envelope::new(
+            GatewayNamespace::Core,
+            3,
+            Some(serde_json::json!({ "a": null })),
+        );
+        for s in [None, Some(7)] {
+            envelope.s = s;
+            let shared = Sequenced::new(envelope.clone());
+            assert_eq!(
+                serde_json::to_string(&shared).unwrap(),
+                serde_json::to_string(&envelope).unwrap()
+            );
+        }
+    }
+
+    fn seqs(events: &[Sequenced]) -> Vec<u64> {
         events.iter().map(|e| e.s.unwrap()).collect()
     }
 

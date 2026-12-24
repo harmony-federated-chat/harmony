@@ -9,6 +9,7 @@ use harmony_core::gateway::{
     ChannelAction, ClientPayload, CloseCode, ContinuityProfile, DecodeError, Envelope, Hello,
     IdentifyAck, ServerPayload, ServiceChannel, ServiceChannelAck,
 };
+use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
 use super::GatewayState;
@@ -88,7 +89,7 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
     }
 }
 
-async fn send(socket: &mut WebSocket, envelope: &Envelope) -> Result<(), ()> {
+async fn send<T: Serialize + Sync>(socket: &mut WebSocket, envelope: &T) -> Result<(), ()> {
     let text = serde_json::to_string(envelope).map_err(|_| ())?;
     socket
         .send(Message::Text(text.into()))
@@ -117,7 +118,7 @@ impl Connection {
                     }
                 },
                 command = next_command(&mut self.attached) => match command {
-                    Some(Command::Event(event)) => {
+                    Some(Command::Event(event, _charge)) => {
                         if send(socket, &event).await.is_err() {
                             return Outcome::Gone;
                         }

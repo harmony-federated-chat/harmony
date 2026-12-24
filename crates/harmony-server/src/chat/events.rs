@@ -81,12 +81,10 @@ pub struct GatewayChatEvents(pub GatewayHub);
 impl ChatEvents for GatewayChatEvents {
     fn to_actors<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let envelope = event.envelope();
-            for fid in fids {
-                if let Ok(fid) = fid.parse::<Fid>() {
-                    self.0.publish_to_actor(&fid, None, &envelope).await;
-                }
-            }
+            let fids: Vec<Fid> = fids.iter().filter_map(|fid| fid.parse().ok()).collect();
+            self.0
+                .publish_to_actors(&fids, None, &event.envelope())
+                .await;
         })
     }
 

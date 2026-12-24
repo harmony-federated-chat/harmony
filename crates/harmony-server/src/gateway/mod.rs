@@ -37,7 +37,7 @@ pub use auth::{
     ServicePolicy, SessionAuthenticator, SessionKey, Silent, StaticServices,
 };
 pub use hub::{GatewayHub, service_event};
-pub use store::{InMemoryReplayStore, ReplayGap, ReplayStore};
+pub use store::{InMemoryReplayStore, ReplayGap, ReplayStore, Sequenced};
 pub use timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
 
 /// Path of the gateway endpoint. The spec (core §5.3, §10) names no path, so it
@@ -59,6 +59,9 @@ pub struct GatewayConfig {
     pub resume_window: Duration,
     /// Unacknowledged events kept per session for replay.
     pub replay_buffer_events: usize,
+    /// The bytes (as JSON) those events may take per session, and the events queued for a
+    /// connection that does not read.
+    pub replay_buffer_bytes: usize,
     /// Messages a client may send per `rate_limit_window`.
     pub rate_limit_messages: u32,
     /// The window of the message rate limit.
@@ -74,6 +77,7 @@ impl Default for GatewayConfig {
             identify_timeout: Duration::from_secs(15),
             resume_window: Duration::from_secs(120),
             replay_buffer_events: 1024,
+            replay_buffer_bytes: 8 * 1024 * 1024,
             rate_limit_messages: 120,
             rate_limit_window: Duration::from_secs(60),
         }

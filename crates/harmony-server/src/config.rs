@@ -437,6 +437,7 @@ struct FileConfig {
     gateway_heartbeat_interval_secs: Option<u64>,
     gateway_resume_window_secs: Option<u64>,
     gateway_replay_buffer_events: Option<u64>,
+    gateway_replay_buffer_bytes: Option<u64>,
     data_dir: Option<String>,
     server_key: Option<String>,
     server_key_file: Option<String>,
@@ -693,6 +694,11 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             self.file.gateway_resume_window_secs,
             defaults.resume_window.as_secs(),
         );
+        let replay_bytes = self.number(
+            "HARMONY_GATEWAY_REPLAY_BUFFER_BYTES",
+            self.file.gateway_replay_buffer_bytes,
+            defaults.replay_buffer_bytes as u64,
+        );
         let replay_events = self.number(
             "HARMONY_GATEWAY_REPLAY_BUFFER_EVENTS",
             self.file.gateway_replay_buffer_events,
@@ -702,6 +708,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             heartbeat_interval: Duration::from_secs(heartbeat_secs),
             resume_window: Duration::from_secs(resume_secs),
             replay_buffer_events: usize::try_from(replay_events).unwrap_or(usize::MAX),
+            replay_buffer_bytes: usize::try_from(replay_bytes).unwrap_or(usize::MAX),
             ..defaults
         };
 
