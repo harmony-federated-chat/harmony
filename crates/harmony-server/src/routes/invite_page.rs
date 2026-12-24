@@ -300,7 +300,12 @@ fn client(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> Client {
 
 /// The key to limit a caller's address by.
 pub(super) fn client_ip(state: &AppState, headers: &HeaderMap, extensions: &Extensions) -> String {
-    client(state.config.trusted_proxy_hops, headers, extensions).key
+    client_key(state.config.trusted_proxy_hops, headers, extensions)
+}
+
+/// [`client_ip`] behind `hops` proxies, for callers without the server's state.
+pub(crate) fn client_key(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> String {
+    client(hops, headers, extensions).key
 }
 
 /// Sign-ins and key trials one address may start in [`START_WINDOW`]. Each stores a row, and

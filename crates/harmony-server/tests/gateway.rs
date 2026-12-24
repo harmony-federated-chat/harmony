@@ -713,3 +713,79 @@ async fn a_greeter_tells_a_newly_identified_session_what_it_missed() {
     };
     assert_eq!(change.old_invalid_since, 7);
 }
+
+/// Accepts `once` a single time: a session that is revoked while it identifies.
+struct RevokedSoon(std::sync::atomic::AtomicBool);
+
+impl SessionAuthenticator for RevokedSoon {
+    fn authenticate<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<SessionKey, AuthError>> {
+        let first = !self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let result = first
+            .then(|| key("alice@example.org", "laptop"))
+            .ok_or(AuthError::Invalid);
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn a_session_revoked_while_it_identifies_is_not_connected() {
+    let state = GatewayState::new(
+        fast_config(),
+        Arc::new(RevokedSoon(false.into())),
+        Arc::new(StaticServices::default()),
+    );
+    let url = serve(gateway_router(state.clone())).await;
+    let mut raw = Raw::open(&url).await;
+    raw.send(&ClientPayload::Identify(Identify { token: "t".into() }))
+        .await;
+    assert_eq!(raw.recv().await.map(|e| e.op), Err(Some(4004)));
+    assert_eq!(state.hub().session_count(), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_dropped() {
+    let (url, state) = serve_gateway(GatewayConfig {
+        send_timeout: Duration::from_millis(500),
+        replay_buffer_bytes: 256 * 1024 * 1024,
+        ..fast_config()
+    })
+    .await;
+    let mut raw = Raw::open(&url).await;
+    raw.identify("a1").await;
+    let alice = key("alice@example.org", "laptop");
+    let mut big = test_event(1);
+    big.d = Some(serde_json::Value::String("x".repeat(64 * 1024)));
+    for _ in 0..500 {
+        state.hub().publish_to_session(&alice, big.clone()).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!state.hub().is_connected(&alice).await);
+}
+
+#[tokio::test]
+async fn a_huge_message_closes_the_connection() {
+    let (url, _state) = serve_gateway(fast_config()).await;
+    let mut raw = Raw::open(&url).await;
+    // The server may hang up while this is still being sent.
+    let _ = raw.0.send_text("x".repeat(2 * 1024 * 1024)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(1), raw.0.recv()).await;
+    assert!(
+        matches!(answer, Ok(Frame::Closed { code, .. }) if code != Some(4002)),
+        "read as a payload: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn one_address_may_hold_only_so_many_connections_that_have_not_identified() {
+    let (url, _state) = serve_gateway(GatewayConfig {
+        max_unidentified_per_address: 2,
+        ..fast_config()
+    })
+    .await;
+    let mut first = Raw::open(&url).await;
+    let _second = Raw::open(&url).await;
+    assert!(TungsteniteConnector.connect(&url).await.is_err());
+    // One that identified or left no longer counts.
+    first.identify("a1").await;
+    let _third = Raw::open(&url).await;
+}

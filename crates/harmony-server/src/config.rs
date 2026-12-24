@@ -714,6 +714,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             resume_window: Duration::from_secs(resume_secs),
             replay_buffer_events: usize::try_from(replay_events).unwrap_or(usize::MAX),
             replay_buffer_bytes: usize::try_from(replay_bytes).unwrap_or(usize::MAX),
+            trusted_proxy_hops: usize::try_from(trusted_proxy_hops).unwrap_or(usize::MAX),
             ..defaults
         };
 

@@ -12,7 +12,7 @@ use harmony_core::gateway::{
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
-use super::GatewayState;
+use super::{GatewayState, Slot};
 use super::auth::{AuthError, Handled, SessionKey};
 use super::hub::{Attached, Command};
 use super::timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
@@ -34,10 +34,12 @@ struct Connection {
     heartbeat: HeartbeatTracker,
     limiter: RateLimiter,
     identify_deadline: Instant,
+    /// Held until the connection identified.
+    unidentified: Option<Slot>,
 }
 
 /// Runs a connection to its end.
-pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
+pub(super) async fn run(state: GatewayState, mut socket: WebSocket, slot: Slot) {
     let config = state.config();
     let now = Instant::now();
     let interval_ms = u32::try_from(config.heartbeat_interval.as_millis()).unwrap_or(u32::MAX);
@@ -47,7 +49,7 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
         heartbeat_interval: interval_ms,
     })
     .to_envelope(Some(0));
-    if send(&mut socket, &hello).await.is_err() {
+    if send(&mut socket, &hello, config.send_timeout).await.is_err() {
         return;
     }
     let mut conn = Connection {
@@ -60,6 +62,7 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
         limiter: RateLimiter::new(config.rate_limit_messages, config.rate_limit_window, now),
         identify_deadline: now + config.identify_timeout,
         attached: None,
+        unidentified: Some(slot),
         state,
     };
     let outcome = conn.drive(&mut socket).await;
@@ -89,11 +92,16 @@ pub(crate) async fn run(state: GatewayState, mut socket: WebSocket) {
     }
 }
 
-async fn send<T: Serialize + Sync>(socket: &mut WebSocket, envelope: &T) -> Result<(), ()> {
+/// Sends one message, giving up on a peer that does not take it within `timeout`.
+async fn send<T: Serialize + Sync>(
+    socket: &mut WebSocket,
+    envelope: &T,
+    timeout: std::time::Duration,
+) -> Result<(), ()> {
     let text = serde_json::to_string(envelope).map_err(|_| ())?;
-    socket
-        .send(Message::Text(text.into()))
+    tokio::time::timeout(timeout, socket.send(Message::Text(text.into())))
         .await
+        .map_err(|_| ())?
         .map_err(|_| ())
 }
 
@@ -105,6 +113,14 @@ async fn next_command(attached: &mut Option<Attached>) -> Option<Command> {
 }
 
 impl Connection {
+    async fn send<T: Serialize + Sync>(
+        &self,
+        socket: &mut WebSocket,
+        envelope: &T,
+    ) -> Result<(), ()> {
+        send(socket, envelope, self.state.config().send_timeout).await
+    }
+
     async fn drive(&mut self, socket: &mut WebSocket) -> Outcome {
         loop {
             let identify_pending = self.attached.is_none();
@@ -119,7 +135,7 @@ impl Connection {
                 },
                 command = next_command(&mut self.attached) => match command {
                     Some(Command::Event(event, _charge)) => {
-                        if send(socket, &event).await.is_err() {
+                        if self.send(socket, &event).await.is_err() {
                             return Outcome::Gone;
                         }
                     }
@@ -131,7 +147,7 @@ impl Connection {
                         HeartbeatAction::None => {}
                         HeartbeatAction::SendRequest => {
                             let request = ServerPayload::HeartbeatRequest.to_envelope(None);
-                            if send(socket, &request).await.is_err() {
+                            if self.send(socket, &request).await.is_err() {
                                 return Outcome::Gone;
                             }
                         }
@@ -194,7 +210,7 @@ impl Connection {
                 }
                 self.heartbeat.beat(Instant::now());
                 let ack = ServerPayload::HeartbeatAck.to_envelope(None);
-                if send(socket, &ack).await.is_err() {
+                if self.send(socket, &ack).await.is_err() {
                     return Some(Outcome::Gone);
                 }
             }
@@ -212,6 +228,9 @@ impl Connection {
                 tracing::debug!(fid = %key.fid, session = %key.session, "gateway identify");
                 let order = hub.session_lock(&key).await;
                 let attached = hub.attach_fresh(&key).await;
+                if let Err(close) = self.still_valid(&identify.token, &key).await {
+                    return Some(close);
+                }
                 if attached.replaced_live
                     && let Some(hooks) = self.state.hooks()
                 {
@@ -221,6 +240,7 @@ impl Connection {
                 }
                 drop(order);
                 self.attached = Some(attached);
+                self.unidentified = None;
                 self.announce_profile(&key, continuity).await;
                 let ack = ServerPayload::IdentifyAck(IdentifyAck {
                     token: identify.token,
@@ -243,8 +263,12 @@ impl Connection {
                 let order = hub.session_lock(&key).await;
                 match hub.attach_resume(&key, resume.s).await {
                     Ok(attached) => {
+                        if let Err(close) = self.still_valid(&resume.token, &key).await {
+                            return Some(close);
+                        }
                         tracing::debug!(fid = %key.fid, session = %key.session, after = resume.s, "gateway resume");
                         self.attached = Some(attached);
+                        self.unidentified = None;
                         self.heartbeat.beat(Instant::now());
                         self.announce_profile(&key, continuity).await;
                         if let Some(hooks) = self.state.hooks() {
@@ -343,6 +367,20 @@ impl Connection {
                     CloseCode::UnknownError,
                     "authentication unavailable",
                 ))
+            }
+        }
+    }
+
+    /// Checks the token again once the connection is attached: a session revoked between the
+    /// two found no connection to close. Call it under the session lock.
+    async fn still_valid(&self, token: &str, key: &SessionKey) -> Result<(), Outcome> {
+        match self.authenticate(token).await {
+            Ok(_) => Ok(()),
+            Err(close) => {
+                (self.state.hub())
+                    .terminate_session(key, CloseCode::NotAuthenticated, "session revoked")
+                    .await;
+                Err(close)
             }
         }
     }

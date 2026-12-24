@@ -19,11 +19,15 @@ mod hub;
 mod store;
 mod timing;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::{
+    extract::{FromRequestParts, Request},
+    http::StatusCode,
+    response::IntoResponse,
     Router,
     extract::{State, WebSocketUpgrade},
     response::Response,
@@ -66,6 +70,12 @@ pub struct GatewayConfig {
     pub rate_limit_messages: u32,
     /// The window of the message rate limit.
     pub rate_limit_window: Duration,
+    /// How long one message may take to send before the connection is given up.
+    pub send_timeout: Duration,
+    /// Connections one client address may have open that have not identified yet.
+    pub max_unidentified_per_address: usize,
+    /// Reverse proxies in front of the server, to tell client addresses apart.
+    pub trusted_proxy_hops: usize,
 }
 
 impl Default for GatewayConfig {
@@ -80,6 +90,9 @@ impl Default for GatewayConfig {
             replay_buffer_bytes: 8 * 1024 * 1024,
             rate_limit_messages: 120,
             rate_limit_window: Duration::from_secs(60),
+            send_timeout: Duration::from_secs(30),
+            max_unidentified_per_address: 64,
+            trusted_proxy_hops: 0,
         }
     }
 }
@@ -92,6 +105,43 @@ struct StateInner {
     hooks: std::sync::RwLock<Vec<Arc<dyn ServiceHooks>>>,
     greeter: Arc<dyn Greeter>,
     sweeper_started: AtomicBool,
+    unidentified: Unidentified,
+}
+
+/// How many connections each client address has open that have not identified yet.
+type Unidentified = Arc<Mutex<HashMap<String, usize>>>;
+
+/// One such connection; dropping it gives the place back.
+struct Slot {
+    open: Unidentified,
+    address: String,
+}
+
+impl Slot {
+    fn take(open: &Unidentified, address: String, max: usize) -> Option<Self> {
+        let mut counts = open.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(address.clone()).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            open: Arc::clone(open),
+            address,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
 }
 
 /// Everything the gateway endpoint needs. Cheap to clone.
@@ -147,6 +197,7 @@ impl GatewayState {
                 hooks: std::sync::RwLock::new(Vec::new()),
                 greeter: Arc::new(Silent),
                 sweeper_started: AtomicBool::new(false),
+                unidentified: Arc::default(),
             }),
         }
     }
@@ -170,6 +221,7 @@ impl GatewayState {
                 ),
                 greeter,
                 sweeper_started: AtomicBool::new(old.sweeper_started.load(Ordering::Acquire)),
+                unidentified: Arc::clone(&old.unidentified),
             }),
         }
     }
@@ -289,9 +341,29 @@ where
         .with_state(state)
 }
 
-async fn upgrade(State(state): State<GatewayState>, ws: WebSocketUpgrade) -> Response {
+/// The largest message a client may send; what it sends is small.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+async fn upgrade(State(state): State<GatewayState>, request: Request) -> Response {
+    let config = state.config();
+    let address = crate::routes::client_key(
+        config.trusted_proxy_hops,
+        request.headers(),
+        request.extensions(),
+    );
+    let max = config.max_unidentified_per_address;
+    let Some(slot) = Slot::take(&state.inner.unidentified, address, max) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let (mut parts, _) = request.into_parts();
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
     state.ensure_sweeper();
-    ws.on_upgrade(move |socket| conn::run(state, socket))
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| conn::run(state, socket, slot))
 }
 
 /// Lists the gateway in the capabilities registry.
