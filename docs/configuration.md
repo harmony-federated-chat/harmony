@@ -117,6 +117,9 @@ allows it 1200 requests in 5 minutes instead of 60, and the log warns once. With
 a shared address the limit protects much less and one client can still use it up
 for all: pass the real addresses on where you can.
 
+One address may also have 64 gateway connections open that have not identified
+yet; a connection identifies within 15 seconds or is closed.
+
 ## HTTP behaviour
 
 - Responses are compressed with zstd when the client sends

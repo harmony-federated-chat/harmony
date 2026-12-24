@@ -53,6 +53,9 @@ const FOREIGN_APPROVED_RECHECK_MS: i64 = 600_000;
 /// How long after a certificate was invalidated: a client ends the session first and publishes
 /// the revocation after it.
 const INVALIDATED_RECHECK: Duration = Duration::from_secs(3);
+/// The most that the approvals of one actor since its newest root may take together. Twenty
+/// devices take a few dozen kilobytes. Revocations are not counted: taking away stays possible.
+const MAX_APPROVAL_BYTES: usize = 1024 * 1024;
 /// Statements per request.
 const MAX_PER_REQUEST: usize = 50;
 
@@ -405,7 +408,17 @@ impl<'a> Change<'a> {
             old,
             new,
         };
-        if !has_root && change.old.approvals.len() + change.new.approvals.len() > MAX_STATEMENTS {
+        let approvals = || change.old.approvals.iter().chain(&change.new.approvals);
+        let bytes = || {
+            approvals()
+                .filter_map(|s| serde_json::to_vec(s).ok())
+                .map(|s| s.len())
+                .sum::<usize>()
+        };
+        if !has_root
+            && !change.new.approvals.is_empty()
+            && (approvals().count() > MAX_STATEMENTS || bytes() > MAX_APPROVAL_BYTES)
+        {
             return Err(ChatError::limit("device approvals"));
         }
         change.check_roles()?;

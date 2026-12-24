@@ -1754,3 +1754,25 @@ async fn the_migration_keeps_the_vaults() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_statements_kept_for_one_person_are_limited_in_size() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    // Far below 500 of them, but over 1 MiB together.
+    let (alice, others) = devices(&w, 1).await;
+    let mut junk = others[0].1.clone();
+    junk["signer"] = json!(b64u(&[0; 6000]));
+    seed(&w, &alice.fid, "device", &junk, 140).await;
+    let new = w.device_of(&alice);
+    let one_more = approval(&alice, &new, "prompt");
+    let answer = publish_stepped(&w, &alice, json!([one_more])).await;
+    is(&answer, BAD, "LIMIT_REACHED");
+    let revoke = revocation(&alice, &alice, &[print(&others[0].0.key)], &[]);
+    let (status, body) = publish_stepped(&w, &alice, json!([revoke])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fresh = json!({ "statements": [root(&new)], "reset": true });
+    let (status, body) = post_stepped(&w, &new, fresh).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
