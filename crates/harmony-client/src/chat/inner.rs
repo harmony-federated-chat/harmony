@@ -260,6 +260,22 @@ fn plan_ask(
     })
 }
 
+/// A list may bring a message that waits for its key with an edit that was made while this device
+/// was away: the waiting one takes its place, or it would be shown with the old text.
+fn renew_parked(parked: &mut [Value], raw: &Value) {
+    let edited = |raw: &Value| raw["latest_edit"]["client_ts"].as_u64();
+    let same = |p: &&mut Value| {
+        ["id", "channel_id", "author"]
+            .iter()
+            .all(|key| p[key].is_string() && p[key] == raw[key])
+    };
+    if let Some(waiting) = parked.iter_mut().find(same)
+        && edited(waiting) < edited(raw)
+    {
+        *waiting = raw.clone();
+    }
+}
+
 /// Keeps `env` as the newest edit read of this message.
 fn remember_edit(seen: &mut HashMap<String, Envelope>, message_id: &str, env: &Envelope) {
     if seen
@@ -3405,6 +3421,7 @@ impl<S: ClientStorage> Inner<S> {
         raw: &Value,
         tried: &mut Vec<B64>,
     ) -> ChatResult<Message> {
+        renew_parked(&mut self.parked(), raw);
         let mut message = self.message_from(raw).await?;
         if message.content == MessageContent::Pending(Pending::Epoch) {
             // A failed catch-up must not lose the message or fail a whole page: it stays
@@ -3813,6 +3830,25 @@ mod history_round_tests {
             plan_ask(&mut due, "c", Some(start), later),
             HISTORY_PAUSE.checked_sub(Duration::from_secs(1))
         );
+    }
+
+    /// A message that waits for its key takes the edit that a list brings, and no older one.
+    #[test]
+    fn a_waiting_message_follows_the_list() {
+        let raw = |channel: &str, edit: Option<u64>| {
+            serde_json::json!({
+                "id": "m", "channel_id": channel, "author": "a@a.example",
+                "latest_edit": edit.map(|ts| serde_json::json!({ "client_ts": ts })),
+            })
+        };
+        let mut parked = vec![raw("c", None)];
+        renew_parked(&mut parked, &raw("other", Some(1)));
+        assert_eq!(parked, [raw("c", None)]);
+        renew_parked(&mut parked, &raw("c", Some(2)));
+        assert_eq!(parked, [raw("c", Some(2))]);
+        renew_parked(&mut parked, &raw("c", Some(1)));
+        renew_parked(&mut parked, &raw("c", None));
+        assert_eq!(parked, [raw("c", Some(2))]);
     }
 
     /// An older edit whose reading ended last does not take the place of a newer one.
