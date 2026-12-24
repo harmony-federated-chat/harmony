@@ -509,6 +509,7 @@ async fn a_forum_holds_posts_that_are_threads() {
     w.events.clear();
     let mut body = serde_json::to_value(w.envelope(&bob, &forum, &fgroup, 0)).unwrap();
     body["name"] = json!("Dark mode");
+    let first = body.clone();
     let (s, b) = w
         .post(&bob, &format!("/channels/{forum}/threads"), body)
         .await;
@@ -522,6 +523,15 @@ async fn a_forum_holds_posts_that_are_threads() {
     assert_eq!(b["message"]["thread_id"], tid);
     assert_eq!(w.events.for_actor(&alice.fid, "thread.create").len(), 1);
     assert_eq!(w.events.for_actor(&alice.fid, "message.create").len(), 1);
+
+    // The same post again, after a lost answer, is not made twice (§2.9.1).
+    let (s, second) = w
+        .post(&bob, &format!("/channels/{forum}/threads"), first)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    assert_eq!(second["thread"]["id"], tid.as_str());
+    assert_eq!(second["message"]["id"], b["message"]["id"]);
+    assert_eq!(w.events.for_actor(&alice.fid, "thread.create").len(), 1);
 
     // Replies go in the post; the forum's timeline stays empty.
     let (s, b) = say_in(&w, &c, &alice, &forum, &tid).await;

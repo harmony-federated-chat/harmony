@@ -422,7 +422,7 @@ fn rate_limit_send(state: &ChatState, caller: &Caller, cid: &str) -> ChatResult<
     )
 }
 
-async fn existing(
+pub(super) async fn existing(
     state: &ChatState,
     cid: &str,
     req: &EnvelopeRequest,

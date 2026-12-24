@@ -286,6 +286,23 @@ async fn create(
         ));
     }
     access.require(perms::CREATE_THREADS)?;
+    // The same post again, after a lost answer (§2.9.1).
+    if access.channel.kind == "forum"
+        && let Ok(req) = serde_json::from_value::<EnvelopeRequest>(body.clone())
+        && req.author == caller.fid
+        && let Some(row) = messages::existing(&state, &cid, &req).await?
+        && let Some(tid) = &row.thread_id
+    {
+        let thread = load_for(&state, &caller.fid, tid).await?;
+        let community = access.channel.community_id.as_deref();
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "thread": thread.json(community, state.host(), true),
+                "message": row.json(),
+            })),
+        ));
+    }
     // The name of a thread is text everybody sees (§2.14).
     if let Some(community) = &access.community {
         moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
