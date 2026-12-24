@@ -23,9 +23,9 @@ use std::time::Duration;
 use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
-    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatEvents, CustomStatus, Event,
-    HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate, WebhookPost,
-    post_webhook,
+    Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatEvents, CustomStatus,
+    Event, HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate,
+    WebhookPost, post_webhook,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -308,6 +308,129 @@ async fn wait_request(
     })
     .await
     .expect("the request never arrived")
+}
+
+/// A group with somebody who cannot be asked is not made (§3.3): the error says who and why.
+/// Somebody of the own server without a registered provider is asked there, and the persona
+/// is in the requests from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_is_made_only_when_everyone_has_a_provider() {
+    use harmony_client::personas::dm_cert;
+    use harmony_core::persona::PersonaProfile;
+
+    let Some(pair) = Box::pin(pair()).await else {
+        return;
+    };
+    let (a, b) = &pair.nodes;
+    // Frida and Emil are on b.test, only Frida with a registered provider; Dora (a.test) has
+    // signed in, but has none either.
+    let frida = b.actor("frida").await;
+    register_chat(&frida, &pair.urls["b.test"], b).await;
+    pair.directory.add(b, &frida);
+    b.actor("emil").await;
+    a.actor("dora").await;
+    let alice = &pair.alice.0;
+
+    for (who, unreachable) in [
+        ("emil@b.test", false),
+        ("nobody@a.test", false),
+        ("gina@nowhere.invalid", true),
+    ] {
+        let err = alice
+            .create_group(&["frida@b.test", who], Some("lunch"), None)
+            .await
+            .unwrap_err();
+        match err {
+            ChatError::PeerUnavailable {
+                fid,
+                unreachable: u,
+                ..
+            } => assert_eq!((fid.as_str(), u), (who, unreachable)),
+            other => panic!("{who}: {other}"),
+        }
+    }
+    assert!(
+        alice.all_dms().await.unwrap().is_empty(),
+        "nothing was made"
+    );
+
+    let alice_actor = &pair.actors.0;
+    let profile = PersonaProfile::new(Some("Alice (work)".into()), None, None, None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sign = |scope: &str| {
+        let id = scope.strip_prefix("dm:").unwrap_or_default();
+        dm_cert(
+            &alice_actor.key,
+            &alice_actor.fid,
+            &alice_actor.session_id,
+            alice_actor.cert.serial(),
+            &"work".parse().unwrap(),
+            profile.clone(),
+            id,
+            now,
+        )
+        .map_err(|e| e.to_string())
+    };
+    let group = alice
+        .create_group(&["bob@b.test", "dora@a.test"], Some("lunch"), Some(&sign))
+        .await
+        .unwrap();
+    assert!(group.not_asked.is_empty());
+    let request = wait_request(&pair.bob.0, &group.channel.id).await;
+    assert_eq!(request.display_name.as_deref(), Some("Alice (work)"));
+    pair.alice.0.close();
+    pair.bob.0.close();
+}
+
+/// A request that cannot be delivered after the group is made: the others are asked, the caller
+/// learns who was not, and adding that person again asks them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_request_that_fails_does_not_stop_the_others() {
+    let failing = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&failing);
+    let wrap = move |router: axum::Router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let flag = Arc::clone(&flag);
+                async move {
+                    if flag.load(Ordering::SeqCst)
+                        && request.method() == axum::http::Method::POST
+                        && request.uri().path().contains("/inbox/")
+                    {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    };
+    let Some(t) = Box::pin(trio_with(wrap)).await else {
+        return;
+    };
+    let group = t
+        .alice
+        .0
+        .create_group(&["bob@b.test", "carol@c.test"], None, None)
+        .await
+        .unwrap();
+    assert_eq!(group.not_asked, ["bob@b.test"]);
+    wait_request(&t.carol.0, &group.channel.id).await;
+
+    failing.store(false, Ordering::SeqCst);
+    t.alice
+        .0
+        .add_dm_recipient(&group.channel.id, "bob@b.test")
+        .await
+        .unwrap();
+    wait_request(&t.bob.0, &group.channel.id).await;
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
 }
 
 /// The item for somebody added to a group DM names the server the group is on, not the one of

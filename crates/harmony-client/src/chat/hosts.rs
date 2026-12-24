@@ -521,10 +521,15 @@ impl<S: ClientStorage> Registry<S> {
     ///
     /// # Errors
     ///
-    /// "cannot receive DMs" if the lookup fails, the actor offers no chat provider, or the
-    /// provider cannot be reached.
+    /// [`ChatError::PeerUnavailable`] if the lookup fails, the actor offers no chat provider,
+    /// or the provider cannot be reached.
     pub(crate) async fn chat_provider_of(self: &Arc<Self>, fid: &str) -> ChatResult<Arc<Inner<S>>> {
-        let cannot = |why: String| ChatError::protocol(format!("{fid} cannot receive DMs: {why}"));
+        let unavailable = |unreachable: bool, why: String| ChatError::PeerUnavailable {
+            fid: fid.to_owned(),
+            unreachable,
+            why,
+        };
+        let cannot = |why: String| unavailable(true, why);
         let domain = fid
             .rsplit_once('@')
             .map(|(_, d)| d)
@@ -545,9 +550,12 @@ impl<S: ClientStorage> Registry<S> {
                         super::SERVICE
                     ))
                 })?;
-        let provider = found
-            .first()
-            .ok_or_else(|| cannot(format!("no {} provider is registered", super::SERVICE)))?;
+        let provider = found.first().ok_or_else(|| {
+            unavailable(
+                false,
+                format!("no {} provider is registered", super::SERVICE),
+            )
+        })?;
         let (host, known) = self
             .domain_at(provider.url.as_str(), domain)
             .await
@@ -569,6 +577,24 @@ impl<S: ClientStorage> Registry<S> {
                 super::SERVICE
             ))
         })
+    }
+
+    /// Whether the home server of `fid` has an ID-Cert of theirs: they signed in once. It
+    /// answers 404 for a name it does not have.
+    pub(crate) async fn has_idcert(&self, fid: &str) -> bool {
+        let Some((_, domain)) = fid.rsplit_once('@') else {
+            return false;
+        };
+        let url = format!(
+            "{}/.p2/core/v1/idcert/actor/{}",
+            self.server_url(domain),
+            crate::path::seg(&fid)
+        );
+        self.http
+            .get(url)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
     }
 
     /// Sets the URL of the server of `domain`, for hosts that are not `https://<domain>`.

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Web bindings and core: a group (`create_group`, `createGroup`) is only made when everyone in it can be asked, and returns who could not be asked afterwards.
 - Client: joining a group again while somebody else changes it is tried again instead of failing with a commit conflict; a send waits longer for a group that keeps changing; a voice channel that was just made can be joined before its group is there.
 - Client library: a DM request key is taken only when its statement verifies and never deletes a published key; old encryption signing keys are deleted once unused for 90 days; the device approvals read and cached are bounded; accepting a message request also remembers the consent when the inbox is read meanwhile.
 - Server: a forum post sent again after a lost answer is not posted twice; an inbox item whose host is no address is deleted.

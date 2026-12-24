@@ -110,6 +110,15 @@ fn canonical_with<'a>(dms: &'a [Channel], me: &str, peer: &str) -> Option<&'a Ch
         .min_by(|a, b| a.id.cmp(&b.id))
 }
 
+/// A new group DM, and who in it could not be sent the request.
+#[derive(Debug, Clone)]
+pub struct NewGroup {
+    /// The group.
+    pub channel: Channel,
+    /// Who was not asked. [`ChatClient::add_dm_recipient`] with one of them asks again.
+    pub not_asked: Vec<String>,
+}
+
 impl<S: ClientStorage> Registry<S> {
     pub(crate) fn home_inner(&self) -> ChatResult<Arc<Inner<S>>> {
         self.connected(&self.home_domain)
@@ -343,14 +352,8 @@ impl<S: ClientStorage> ChatClient<S> {
         self.announce(channel, None).await
     }
 
-    /// [`Self::announce_pending`] with a first message. The name the request shows is the
-    /// persona's when the actor presents one in this DM, else the profile's.
-    pub(crate) async fn announce(&self, channel: &Channel, first: Option<&str>) -> ChatResult<()> {
-        let persona_name = channel
-            .personas
-            .get(&self.inner.me.fid)
-            .and_then(|c| c.statement().profile().display_name())
-            .map(str::to_owned);
+    /// [`Self::announce_pending`] with a first message.
+    async fn announce(&self, channel: &Channel, first: Option<&str>) -> ChatResult<()> {
         for peer in channel.pending() {
             // Where discovery knows nothing, an actor of this server has its provider here.
             let provider = match self.registry.chat_provider_of(peer).await {
@@ -358,30 +361,99 @@ impl<S: ClientStorage> ChatClient<S> {
                 Err(_) if domain_of(peer)? == self.registry.home_domain => Arc::clone(&self.inner),
                 Err(e) => return Err(e),
             };
-            // Where the DM is, which need not be this actor's server (a group someone else runs).
-            let host = self.on(&channel.id).host.clone();
-            let request = self
-                .registry
-                .seal_request(
-                    &provider,
-                    peer,
-                    &host,
-                    channel,
-                    first.unwrap_or_default(),
-                    persona_name.as_deref(),
-                )
-                .await;
-            self.post_inbox_item(
-                peer,
-                &host,
-                &channel.id,
-                &channel.kind,
-                request,
-                Some(provider),
-            )
-            .await?;
+            self.ask(channel, peer, provider, first).await?;
         }
         Ok(())
+    }
+
+    /// Sends `peer` the request for `channel` at their `provider`. The name it shows is the
+    /// persona's when the actor presents one in this DM, else the profile's.
+    async fn ask(
+        &self,
+        channel: &Channel,
+        peer: &str,
+        provider: Arc<Inner<S>>,
+        first: Option<&str>,
+    ) -> ChatResult<()> {
+        let persona_name = channel
+            .personas
+            .get(&self.inner.me.fid)
+            .and_then(|c| c.statement().profile().display_name())
+            .map(str::to_owned);
+        // Where the DM is, which need not be this actor's server (a group someone else runs).
+        let host = self.on(&channel.id).host.clone();
+        let request = self
+            .registry
+            .seal_request(
+                &provider,
+                peer,
+                &host,
+                channel,
+                first.unwrap_or_default(),
+                persona_name.as_deref(),
+            )
+            .await;
+        self.post_inbox_item(
+            peer,
+            &host,
+            &channel.id,
+            &channel.kind,
+            request,
+            Some(provider),
+        )
+        .await
+    }
+
+    /// Where the request for a new DM with `peer` goes. Somebody of this server without a
+    /// registered provider has it here; with `signed_in`, only if they signed in once.
+    async fn request_provider(&self, peer: &str, signed_in: bool) -> ChatResult<Arc<Inner<S>>> {
+        let home = domain_of(peer)? == self.registry.home_domain;
+        match self.registry.chat_provider_of(peer).await {
+            Ok(p) => Ok(p),
+            // Discovery answers the same for any name: only an account has an ID-Cert.
+            Err(_) if home && (!signed_in || self.registry.has_idcert(peer).await) => {
+                Ok(Arc::clone(&self.inner))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Makes a DM and asks everyone who is not in it yet. Every recipient's provider is found
+    /// first, so nothing is made if one cannot be asked. A request that fails afterwards does
+    /// not stop the others: those are returned with their errors.
+    pub(crate) async fn create_and_ask(
+        &self,
+        recipients: &[&str],
+        name: Option<&str>,
+        persona: Option<super::profiles::PersonaSigner<'_>>,
+        first: Option<&str>,
+        signed_in: bool,
+    ) -> ChatResult<(Channel, Vec<(String, ChatError)>)> {
+        let mut providers = BTreeMap::new();
+        for &peer in recipients {
+            if peer != self.inner.me.fid && !providers.contains_key(peer) {
+                let provider = self.request_provider(peer, signed_in).await?;
+                providers.insert(peer.to_owned(), provider);
+            }
+        }
+        let channel = match persona {
+            Some(sign) => self.create_dm_raw_as(recipients, name, sign).await?,
+            None => self.create_dm_raw(recipients, name).await?,
+        };
+        let mut failed = Vec::new();
+        for peer in channel.pending() {
+            let asked = async {
+                let provider = match providers.get(peer) {
+                    Some(p) => Arc::clone(p),
+                    None => self.request_provider(peer, false).await?,
+                };
+                self.ask(&channel, peer, provider, first).await
+            };
+            if let Err(e) = asked.await {
+                failed.push((peer.clone(), e));
+            }
+        }
+        Ok((channel, failed))
     }
 
     /// This actor's inbox, on the home server.

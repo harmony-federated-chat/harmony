@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::auth::TokenSource;
+use super::dm::NewGroup;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::{Event, HostEvent, ToApp};
 use super::hosts::Registry;
@@ -1445,7 +1446,8 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// On any API error.
+    /// [`ChatError::PeerUnavailable`] if somebody cannot be asked, and then nothing is made;
+    /// else on any API error, also the first failed request (see [`ChatClient::create_group`]).
     pub async fn create_dm_with(
         &self,
         recipients: &[&str],
@@ -1453,15 +1455,40 @@ impl<S: ClientStorage> ChatClient<S> {
         persona: Option<super::profiles::PersonaSigner<'_>>,
         first: Option<&str>,
     ) -> ChatResult<Channel> {
-        let c = match persona {
-            Some(sign) => self.create_dm_raw_as(recipients, name, sign).await?,
-            None => self.create_dm_raw(recipients, name).await?,
-        };
-        self.announce(&c, first).await?;
+        let (c, failed) = self
+            .create_and_ask(recipients, name, persona, first, false)
+            .await?;
+        if let Some((_, e)) = failed.into_iter().next() {
+            return Err(e);
+        }
         if let Some(text) = first {
             self.send_text(&c.id, text).await?;
         }
         Ok(c)
+    }
+
+    /// Starts a group DM, optionally presenting a persona from the first moment. Every
+    /// recipient's provider is found before anything is made; a request that fails after that
+    /// does not stop the others, and the group is returned with who was not asked. Somebody of
+    /// this server who never signed in (or a name it does not have) cannot be asked.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatError::PeerUnavailable`] if somebody cannot be asked, and then nothing is made;
+    /// else on any API error.
+    pub async fn create_group(
+        &self,
+        recipients: &[&str],
+        name: Option<&str>,
+        persona: Option<super::profiles::PersonaSigner<'_>>,
+    ) -> ChatResult<NewGroup> {
+        let (channel, failed) = self
+            .create_and_ask(recipients, name, persona, None, true)
+            .await?;
+        Ok(NewGroup {
+            channel,
+            not_asked: failed.into_iter().map(|(fid, _)| fid).collect(),
+        })
     }
 
     /// `POST /dms` without telling the recipients' providers.

@@ -125,6 +125,17 @@ pub enum ChatError {
     /// The server could not be reached.
     #[error("cannot reach the server: {0}")]
     Transport(String),
+    /// Somebody cannot be sent a DM (§3.3): they offer no chat provider (they never signed
+    /// in), or with `unreachable` their server could not be asked.
+    #[error("{fid} cannot receive DMs: {why}")]
+    PeerUnavailable {
+        /// Who.
+        fid: String,
+        /// Their server did not answer; else they have no chat provider.
+        unreachable: bool,
+        /// Why, for people who debug.
+        why: String,
+    },
     /// The server's answer was not what the protocol defines.
     #[error("unexpected answer: {0}")]
     Protocol(String),
