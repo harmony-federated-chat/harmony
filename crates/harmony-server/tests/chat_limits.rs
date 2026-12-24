@@ -186,6 +186,159 @@ async fn public_images_are_limited_per_owner() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
+/// Lets 31 days pass for the pictures of `owner` that are marked as unused.
+async fn age_unused(w: &World, owner: &str) {
+    run(
+        w,
+        "UPDATE chat_images SET unused_since = unused_since - 31 * 86400000::bigint \
+         WHERE owner = $1",
+        &[owner],
+    )
+    .await;
+}
+
+async fn kept(w: &World, id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+async fn set_avatar(w: &World, u: &User, id: &str) {
+    let (s, body) = w.patch(u, "/me/profile", json!({ "avatar": id })).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_picture_is_kept_for_a_month() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    let first = harmony_server::chat::ulid();
+    let second = harmony_server::chat::ulid();
+    for id in [&first, &second] {
+        stored_image(&w, id, &alice.fid, 2 * DAY).await;
+    }
+    set_avatar(&w, &alice, &first).await;
+    set_avatar(&w, &alice, &second).await;
+    // Replaced just now: stays.
+    w.handle.sweep_images().await.unwrap();
+    w.handle.sweep_images().await.unwrap();
+    assert!(kept(&w, &first).await);
+    // Used again after most of its month: it is in use at once, and when it is replaced
+    // again, the month starts anew.
+    age_unused(&w, &alice.fid).await;
+    set_avatar(&w, &alice, &first).await;
+    set_avatar(&w, &alice, &second).await;
+    w.handle.sweep_images().await.unwrap();
+    assert!(kept(&w, &first).await);
+    set_avatar(&w, &alice, &first).await;
+    age_unused(&w, &alice.fid).await;
+    w.handle.sweep_images().await.unwrap();
+    assert!(kept(&w, &first).await);
+    assert!(kept(&w, &second).await);
+    age_unused(&w, &alice.fid).await;
+    w.handle.sweep_images().await.unwrap();
+    assert!(!kept(&w, &second).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_of_pictures_runs_at_most_once_an_hour() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    w.handle.sweep().await.unwrap();
+    let id = harmony_server::chat::ulid();
+    stored_image(&w, &id, &alice.fid, 2 * DAY).await;
+    w.handle.sweep().await.unwrap();
+    let marked: Option<i64> =
+        sqlx::query_scalar("SELECT unused_since FROM chat_images WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_and_never_used_pictures_do_not_count_against_the_limit() {
+    let w = world!();
+    let bob = w.user();
+    for n in 0..200 {
+        stored_image(&w, &format!("OLD{}{n}", bob.session), &bob.fid, 2 * DAY).await;
+    }
+    run(
+        &w,
+        "UPDATE chat_images SET unused_since = 0 WHERE owner = $1",
+        &[&bob.fid],
+    )
+    .await;
+    let (s, body) = post_image(&w, &bob).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_has_a_limit_of_overwrites() {
+    let w = world!();
+    let alice = w.user();
+    let (community, general, _) = club(&w, &alice, &[]).await;
+    let many = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| overwrite("member", &format!("u{i}@example.org"), 0, 0))
+            .collect()
+    };
+    let path = format!("/communities/{community}/channels");
+    let body = json!({ "type": "text", "name": "full", "overwrites": many(101) });
+    let (s, answer) = w.post(&alice, &path, body).await;
+    assert_eq!(code(&answer), "VALIDATION_FAILED", "{s} {answer}");
+    let path = format!("/channels/{general}");
+    let set = async |n: usize| {
+        w.patch(&alice, &path, json!({ "overwrites": many(n) }))
+            .await
+    };
+    let (s, answer) = set(101).await;
+    assert_eq!(code(&answer), "VALIDATION_FAILED", "{s} {answer}");
+    let (s, answer) = set(100).await;
+    assert_eq!(s, StatusCode::OK, "{answer}");
+    // A channel from before the limit can be made smaller.
+    run(
+        &w,
+        "UPDATE chat_channels SET overwrites = $2::jsonb WHERE id = $1",
+        &[&general, &json!(many(130)).to_string()],
+    )
+    .await;
+    let (s, answer) = set(131).await;
+    assert_eq!(code(&answer), "VALIDATION_FAILED", "{s} {answer}");
+    let (s, answer) = set(120).await;
+    assert_eq!(s, StatusCode::OK, "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_empty_slot_neither_counts_nor_stays() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    let (_, general, _) = club(&w, &alice, &[]).await;
+    let (s, old) = slot(&w, &alice, &general, 25 * 1024 * 1024).await;
+    assert_eq!(s, StatusCode::CREATED, "{old}");
+    let id = old["id"].as_str().unwrap();
+    sqlx::query(
+        "UPDATE chat_attachments SET created_at = created_at - 3700000, size = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(1_i64 << 30)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (s, body) = slot(&w, &alice, &general, 1000).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    w.handle.sweep().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_attachments WHERE uploader = $1")
+        .bind(&alice.fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sweep_removes_only_old_images_nothing_refers_to() {
     let w = world_exclusive!();
@@ -295,7 +448,10 @@ async fn the_sweep_removes_only_old_images_nothing_refers_to() {
         .await;
     }
 
-    w.handle.sweep().await.unwrap();
+    // The first marks them as unused; a month later they go.
+    w.handle.sweep_images().await.unwrap();
+    age_unused(&w, fid).await;
+    w.handle.sweep_images().await.unwrap();
 
     let left: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_images WHERE id = ANY($1)")
         .bind(ids.values().cloned().collect::<Vec<_>>())
@@ -362,6 +518,13 @@ async fn member_changes_are_rate_limited() {
     }
     let (s, body) = w.patch(&bob, &path, json!({})).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    // Somebody who manages roles, as a bot that gives each who joins one, may do more.
+    for _ in 0..600 {
+        let (s, body) = w.patch(&alice, &path, json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+    }
+    let (s, body) = w.patch(&alice, &path, json!({})).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
 
 /// Computing all channels of a community at once gives what each channel alone gives.
@@ -414,6 +577,17 @@ async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
             .extend(extra.as_object().unwrap().clone());
         channel(&w, &alice, &community, body).await;
     }
+    let timeout = format!("/communities/{community}/members/{}/timeout", carol.fid);
+    let until = json!({ "until": harmony_server::chat::now_ms() + 3_600_000 });
+    let (s, body) = w.put(&alice, &timeout, until).await;
+    assert!(s.is_success(), "{body}");
+    // A channel whose category is gone.
+    run(
+        &w,
+        "UPDATE chat_channels SET parent_id = 'gone' WHERE community_id = $1 AND name = 'open'",
+        &[&community],
+    )
+    .await;
     let block = json!({ "federation_policy": { "mode": "blocklist", "domains": ["evil.test"] } });
     let (s, body) = w
         .patch(&alice, &format!("/communities/{community}"), block)
@@ -489,6 +663,22 @@ async fn a_message_keeps_a_limited_number_of_edits_read_in_pages() {
             .await
             .unwrap();
     assert_eq!(attached, mid, "the file stays with the message");
+
+    // Two at the same moment: both are taken and the number kept stays.
+    let two = [0, 1].map(|_| {
+        let mut e = w.envelope(&alice, &general, &group, 0);
+        e.kind = "edit".into();
+        e.target_id = Some(mid.to_owned());
+        w.sign(&alice, &general, &mut e);
+        serde_json::to_value(&e).unwrap()
+    });
+    let [a, b] = two;
+    let (a, b) = tokio::join!(w.post(&alice, &path, a), w.post(&alice, &path, b));
+    assert_eq!(a.0, StatusCode::CREATED, "{}", a.1);
+    assert_eq!(b.0, StatusCode::CREATED, "{}", b.1);
+    let (_, all) = w.get(&alice, &path).await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
 
     let mut seen = Vec::new();
     let mut query = "?limit=40".to_owned();

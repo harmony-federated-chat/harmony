@@ -31,8 +31,10 @@ use super::{
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Images one owner may have stored, emoji and stickers apart.
 const MAX_IMAGES: i64 = 200;
-/// How old an image that nothing refers to is before it is deleted.
-const UNUSED_IMAGE_MS: i64 = 24 * 3_600_000;
+const DAY_MS: i64 = 24 * 3_600_000;
+/// How long nothing must refer to an image before it is deleted: the longest life of a persona
+/// certificate, which another server may hold and show it by.
+const UNUSED_IMAGE_MS: i64 = 30 * DAY_MS;
 /// Entries in the space list (spec §5.2).
 const MAX_SPACES: i64 = 1000;
 /// Folders among the spaces (spec §5.2).
@@ -200,14 +202,19 @@ struct ProfileBody {
     banner: Option<Option<String>>,
 }
 
+/// Marks the image `id` as in use, at once, so that the sweep does not delete one that was
+/// unused for long. `false` if there is none.
+pub(crate) async fn use_image(pool: &sqlx::PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    let found = sqlx::query("UPDATE chat_images SET unused_since = NULL WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(found.rows_affected() > 0)
+}
+
 /// A public image of this provider must exist (spec §2.11.1).
 async fn check_image(state: &ChatState, field: &str, id: &str) -> ChatResult<()> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-            .bind(id)
-            .fetch_one(state.pool())
-            .await?;
-    if exists {
+    if use_image(state.pool(), id).await? {
         Ok(())
     } else {
         Err(ChatError::validation(field, "unknown image"))
@@ -702,8 +709,9 @@ async fn upload_image(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
-/// Refuses another image to an owner at [`MAX_IMAGES`]. Emoji and stickers have limits of
-/// their own (§2.16) and do not count. Unused images go away with [`sweep_images`].
+/// Refuses another image to an owner at [`MAX_IMAGES`]. It counts those in use, and for a day
+/// those not used yet; replaced ones are kept for a while ([`sweep_images`]) and do not count.
+/// Emoji and stickers have limits of their own (§2.16) and do not count either.
 async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("images:{owner}"))
@@ -711,10 +719,12 @@ async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()>
         .await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_images i WHERE owner = $1 \
+         AND (unused_since IS NULL OR created_at > $2) \
          AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
          AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)",
     )
     .bind(owner)
+    .bind(now_ms() - DAY_MS)
     .fetch_one(db)
     .await?;
     if count >= MAX_IMAGES {
@@ -723,16 +733,31 @@ async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()>
     Ok(())
 }
 
-/// Deletes the public images that nothing current refers to (§5.12), once they are a day old:
-/// a new one is set only after it was uploaded. Every column that can name an image of this
-/// server has to be listed here; in JSON and URLs every ID counts.
+/// The images whose use the sweep looks at: a day old, as a new one is set only after it was
+/// uploaded, and neither emoji nor sticker.
+const SWEPT_IMAGES: &str = "i.created_at < $1 \
+    AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
+    AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)";
+
+/// Notes since when nothing current refers to a public image (§5.12), and deletes those for
+/// which that is [`UNUSED_IMAGE_MS`]. Every column that can name an image of this server has to
+/// be listed here; in JSON and URLs every ID counts. It reads all messages: run it rarely.
 pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
-    sqlx::query(
-        "DELETE FROM chat_images i WHERE i.created_at < $1 \
-         AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
-         AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id) \
-         AND i.id NOT IN ( \
-             SELECT r.id FROM ( \
+    let now = now_ms();
+    let any: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM chat_images i WHERE {SWEPT_IMAGES})"
+    ))
+    .bind(now - DAY_MS)
+    .fetch_one(state.pool())
+    .await?;
+    if !any {
+        return Ok(());
+    }
+    // A join, not `NOT IN`: that goes through the whole list once per image.
+    sqlx::query(&format!(
+        "UPDATE chat_images t SET unused_since = CASE WHEN c.used THEN NULL ELSE $2::bigint END \
+         FROM (SELECT i.id, u.id IS NOT NULL AS used FROM chat_images i LEFT JOIN ( \
+             SELECT DISTINCT r.id FROM ( \
                  SELECT icon AS id FROM chat_communities \
                  UNION ALL SELECT banner FROM chat_communities \
                  UNION ALL SELECT icon FROM chat_channels \
@@ -747,15 +772,22 @@ pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
                      UNION ALL SELECT item::text FROM chat_dm_request_reports \
                      UNION ALL SELECT evidence::text FROM chat_reports \
                      UNION ALL SELECT avatar_url FROM chat_webhooks WHERE avatar_url IS NOT NULL \
-                     UNION ALL SELECT webhook->>'avatar_url' FROM chat_messages \
+                     UNION ALL SELECT DISTINCT webhook->>'avatar_url' FROM chat_messages \
                          WHERE webhook->>'avatar_url' IS NOT NULL \
-                 ) texts, regexp_matches(texts.t, '[0-9A-HJKMNP-TV-Z]{26}', 'g') AS m \
+                 ) texts, regexp_matches(texts.t, '[0-9A-HJKMNP-TV-Z]{{26}}', 'g') AS m \
              ) r WHERE r.id IS NOT NULL \
-         )",
-    )
-    .bind(now_ms() - UNUSED_IMAGE_MS)
+         ) u ON u.id = i.id WHERE {SWEPT_IMAGES}) c \
+         WHERE t.id = c.id AND (t.unused_since IS NOT NULL) = c.used"
+    ))
+    .bind(now - DAY_MS)
+    .bind(now)
     .execute(state.pool())
     .await?;
+    // Checked again on the row itself: one that was taken into use meanwhile stays.
+    sqlx::query("DELETE FROM chat_images WHERE unused_since < $1")
+        .bind(now - UNUSED_IMAGE_MS)
+        .execute(state.pool())
+        .await?;
     Ok(())
 }
 

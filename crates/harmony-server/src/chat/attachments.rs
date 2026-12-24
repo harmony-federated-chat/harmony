@@ -127,7 +127,7 @@ async fn create(
 }
 
 /// Refuses a slot that would take `uploader` over the storage quota (spec §5.11.1). Every row
-/// counts, uploaded or not, until it is deleted. Locks the uploader until `db`'s transaction
+/// counts until it is deleted, except a slot whose time passed without content. Locks the uploader until `db`'s transaction
 /// ends, so that requests made at the same moment are counted one after the other.
 async fn check_quota(
     state: &ChatState,
@@ -144,9 +144,11 @@ async fn check_quota(
         .execute(&mut *db)
         .await?;
     let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments WHERE uploader = $1",
+        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+         WHERE uploader = $1 AND (uploaded OR created_at >= $2)",
     )
     .bind(uploader)
+    .bind(now_ms() - SLOT_MS)
     .fetch_one(db)
     .await?;
     let needed = used.saturating_add(size).saturating_sub(limit);
@@ -386,14 +388,17 @@ async fn sweep_temporary(state: &ChatState) {
     }
 }
 
-/// Deletes uploads that were never attached to a message (spec §5.11).
+/// Deletes uploads that were never attached to a message (spec §5.11), and slots whose time
+/// passed without content.
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<u64> {
     sweep_temporary(state).await;
-    let cutoff = now_ms() - UNATTACHED_MS;
+    let now = now_ms();
     let ids: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM chat_attachments WHERE message_id IS NULL AND created_at < $1 RETURNING id",
+        "DELETE FROM chat_attachments WHERE message_id IS NULL \
+         AND (created_at < $1 OR (NOT uploaded AND created_at < $2)) RETURNING id",
     )
-    .bind(cutoff)
+    .bind(now - UNATTACHED_MS)
+    .bind(now - SLOT_MS)
     .fetch_all(state.pool())
     .await?;
     for id in &ids {

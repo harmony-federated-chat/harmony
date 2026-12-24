@@ -39,8 +39,8 @@ pub(crate) async fn roles(pool: &PgPool, community_id: &str) -> ChatResult<Vec<R
     .await?)
 }
 
-pub(crate) async fn member(
-    pool: &PgPool,
+pub(crate) async fn member<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     community_id: &str,
     fid: &str,
 ) -> ChatResult<Option<MemberRow>> {
@@ -49,7 +49,7 @@ pub(crate) async fn member(
     ))
     .bind(community_id)
     .bind(fid)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?)
 }
 

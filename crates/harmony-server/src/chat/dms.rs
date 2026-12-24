@@ -302,15 +302,10 @@ async fn update(
         name = util::optional_text("name", n.as_deref(), 100)?;
     }
     if let Some(i) = &body.icon {
-        if let Some(id) = i {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                    .bind(id)
-                    .fetch_one(state.pool())
-                    .await?;
-            if !exists {
-                return Err(ChatError::validation("icon", "unknown image"));
-            }
+        if let Some(id) = i
+            && !super::profile::use_image(state.pool(), id).await?
+        {
+            return Err(ChatError::validation("icon", "unknown image"));
         }
         icon.clone_from(i);
     }

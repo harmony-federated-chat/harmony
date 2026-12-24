@@ -57,15 +57,10 @@ pub(crate) async fn full_view(state: &ChatState, access: &CommunityAccess) -> Ch
 }
 
 async fn check_image(field: &str, state: &ChatState, image: Option<&str>) -> ChatResult<()> {
-    if let Some(icon) = image {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                .bind(icon)
-                .fetch_one(state.pool())
-                .await?;
-        if !exists {
-            return Err(ChatError::validation(field, "unknown image"));
-        }
+    if let Some(icon) = image
+        && !super::profile::use_image(state.pool(), icon).await?
+    {
+        return Err(ChatError::validation(field, "unknown image"));
     }
     Ok(())
 }

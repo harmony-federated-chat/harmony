@@ -87,12 +87,7 @@ fn profile_json(row: &PersonaRow) -> Value {
 async fn check_images(state: &AppState, profile: &PersonaProfile) -> Result<(), ApiError> {
     for (field, id) in [("avatar", profile.avatar()), ("banner", profile.banner())] {
         let Some(id) = id else { continue };
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_images WHERE id = $1)")
-                .bind(id)
-                .fetch_one(&state.pool)
-                .await?;
-        if !exists {
+        if !crate::chat::use_image(&state.pool, id).await? {
             return Err(invalid(field, "unknown image"));
         }
     }

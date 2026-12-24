@@ -145,6 +145,11 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
     .bind(new)
     .execute(&mut *tx)
     .await?;
+    // Or moving again would bring back one that was lifted meanwhile.
+    sqlx::query("DELETE FROM chat_member_timeouts WHERE fid = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(communities)
 }

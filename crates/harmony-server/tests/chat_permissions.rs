@@ -159,7 +159,7 @@ async fn overwrites_change_only_what_the_caller_holds_and_outranks() {
     }
     // A member who is not below the caller.
     for user in [&alice, &admin] {
-        let answer = set(&w, &junior, &cid, &[ow("member", &user.fid, view, 0)]).await;
+        let answer = set(&w, &junior, &cid, &[ow("member", &user.fid, 0, view)]).await;
         refused(&answer, "ROLE_HIERARCHY");
     }
     // Making a channel private, letting a lower role and oneself in.
@@ -234,14 +234,290 @@ async fn overwrites_change_only_what_the_caller_holds_and_outranks() {
         )
         .await;
     refused(&answer, "ROLE_HIERARCHY");
-    let answer = w
-        .patch(
-            &junior,
-            &format!("/communities/{}/channels/positions", c.id),
-            json!([{ "id": other, "position": 0, "parent_id": category }]),
+    let positions = format!("/communities/{}/channels/positions", c.id);
+    let moved = json!([{ "id": other, "position": 0, "parent_id": category }]);
+    refused(&w.put(&junior, &positions, moved).await, "ROLE_HIERARCHY");
+}
+
+/// Newly allowing, and taking a denial away, takes nothing from anybody: it needs the bits, not
+/// the rank. Denying and taking an allowance away need both.
+#[tokio::test]
+async fn a_moderator_lets_their_own_and_higher_ranks_into_a_private_channel() {
+    let w = world!();
+    let (alice, moderator, senior, alt) = (w.user(), w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&moderator, &senior, &alt]).await;
+    let high = w.role(&alice, &c.id, "High", 0).await;
+    let mods = w
+        .role(
+            &alice,
+            &c.id,
+            "Moderators",
+            perms::MANAGE_CHANNELS | perms::MANAGE_ROLES,
         )
         .await;
-    assert!(!answer.0.is_success(), "{}", answer.1);
+    ok(&w
+        .put(
+            &alice,
+            &format!("/communities/{}/roles/positions", c.id),
+            json!([{ "id": high, "position": 2 }, { "id": mods, "position": 1 }]),
+        )
+        .await);
+    w.give_role(&alice, &c.id, &moderator, &[&mods]).await;
+    w.give_role(&alice, &c.id, &senior, &[&high]).await;
+    let cid = channel(&w, &alice, &c, json!({ "type": "text", "name": "mods" })).await;
+    let (view, manage) = (perms::VIEW_CHANNEL, perms::MANAGE_MESSAGES);
+    let private = [
+        ow("role", &c.id, 0, view),
+        ow("role", &mods, view, 0),
+        ow("role", &high, view, 0),
+        ow("member", &senior.fid, view, 0),
+        ow("member", &alice.fid, view, 0),
+    ];
+    ok(&set(&w, &moderator, &cid, &private).await);
+
+    // Nobody gets a bit the caller does not hold: not the caller, their role or anybody else.
+    for o in [
+        ow("member", &moderator.fid, manage, 0),
+        ow("role", &mods, view | manage, 0),
+        ow("member", &alt.fid, manage, 0),
+    ] {
+        let mut list = private.to_vec();
+        list.retain(|p| p["id"] != o["id"]);
+        list.push(o);
+        refused(&set(&w, &moderator, &cid, &list).await, "ROLE_HIERARCHY");
+    }
+    // Taking an allowance of a higher role or person away needs the rank.
+    for gone in [2, 3] {
+        let mut list = private.to_vec();
+        list.remove(gone);
+        refused(&set(&w, &moderator, &cid, &list).await, "ROLE_HIERARCHY");
+    }
+    // A denial of a higher role can be lifted for a bit the caller holds, and only for one.
+    let mut list = private.to_vec();
+    list[2] = ow("role", &high, view, perms::SEND_MESSAGES | manage);
+    ok(&set(&w, &alice, &cid, &list).await);
+    let mut lifted = list.clone();
+    lifted[2] = ow("role", &high, view, manage);
+    ok(&set(&w, &moderator, &cid, &lifted).await);
+    lifted[2] = ow("role", &high, view, 0);
+    refused(&set(&w, &moderator, &cid, &lifted).await, "ROLE_HIERARCHY");
+
+    // Somebody whom the channel denies a bit cannot lift that denial.
+    let mut denied = private.to_vec();
+    denied.push(ow(
+        "member",
+        &moderator.fid,
+        0,
+        manage | perms::SEND_MESSAGES,
+    ));
+    ok(&set(&w, &alice, &cid, &denied).await);
+    refused(&set(&w, &moderator, &cid, &private).await, "ROLE_HIERARCHY");
+}
+
+/// What the overwrites in force become by syncing, or by a change of the category.
+#[tokio::test]
+async fn syncing_and_categories_are_checked_like_the_overwrites_themselves() {
+    let w = world!();
+    let (alice, junior) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&junior]).await;
+    let juniors = w
+        .role(
+            &alice,
+            &c.id,
+            "Juniors",
+            perms::MANAGE_CHANNELS | perms::MANAGE_ROLES,
+        )
+        .await;
+    w.give_role(&alice, &c.id, &junior, &[&juniors]).await;
+    let manage = perms::MANAGE_MESSAGES;
+    let category = channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "category", "name": "Mods" }),
+    )
+    .await;
+    ok(&set(&w, &alice, &category, &[ow("role", &c.id, 0, manage)]).await);
+    let own = channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "text", "name": "own", "parent_id": category, "inherit_overwrites": false }),
+    )
+    .await;
+    // Syncing alone brings the category's list into force.
+    let sync = json!({ "inherit_overwrites": true });
+    let path = format!("/channels/{own}");
+    refused(&w.patch(&junior, &path, sync).await, "ROLE_HIERARCHY");
+    // A change of the category is one of its synced channels.
+    channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "text", "name": "synced", "parent_id": category }),
+    )
+    .await;
+    let body = json!({ "overwrites": [] });
+    let path = format!("/channels/{category}");
+    refused(&w.patch(&junior, &path, body).await, "ROLE_HIERARCHY");
+    // A list that a synced channel only stores is checked all the same.
+    let synced = channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "text", "name": "stored", "parent_id": category }),
+    )
+    .await;
+    let body =
+        json!({ "overwrites": [ow("member", &junior.fid, manage | perms::SEND_MESSAGES, 0)] });
+    let path = format!("/channels/{synced}");
+    refused(&w.patch(&junior, &path, body).await, "ROLE_HIERARCHY");
+}
+
+/// The overwrite check reads the members it names on the connection that holds the locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn overwrite_changes_at_once_need_no_second_connection() {
+    let w = world!();
+    let (alice, junior, bob) = (w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&junior, &bob]).await;
+    let juniors = w
+        .role(
+            &alice,
+            &c.id,
+            "Juniors",
+            perms::MANAGE_CHANNELS | perms::MANAGE_ROLES,
+        )
+        .await;
+    w.give_role(&alice, &c.id, &junior, &[&juniors]).await;
+    let one = channel(&w, &alice, &c, json!({ "type": "text", "name": "one" })).await;
+    let two = channel(&w, &alice, &c, json!({ "type": "text", "name": "two" })).await;
+    // Leaves the pool two connections.
+    let mut held = Vec::new();
+    for _ in 2..w.pool.options().get_max_connections() {
+        held.push(w.pool.acquire().await.unwrap());
+    }
+    let list = [ow("member", &bob.fid, perms::VIEW_CHANNEL, 0)];
+    let both = async { tokio::join!(set(&w, &junior, &one, &list), set(&w, &junior, &two, &list)) };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the changes wait for each other");
+    ok(&a);
+    ok(&b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_category_and_changing_it_at_once_do_not_deadlock() {
+    let w = world!();
+    let alice = w.user();
+    let c = club(&w, &alice, &[]).await;
+    // A channel older than its category.
+    let cid = channel(&w, &alice, &c, json!({ "type": "text", "name": "old" })).await;
+    let category = channel(&w, &alice, &c, json!({ "type": "category", "name": "New" })).await;
+    let path = format!("/channels/{cid}");
+    ok(&w
+        .patch(&alice, &path, json!({ "parent_id": category }))
+        .await);
+    // What a change of the category's overwrites does: the scope lock, the category, then its
+    // channels.
+    let mut update = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("scopes:{}", c.id))
+        .execute(&mut *update)
+        .await
+        .unwrap();
+    let lock = "SELECT id FROM chat_channels WHERE id = $1 FOR UPDATE";
+    sqlx::query(lock)
+        .bind(&category)
+        .execute(&mut *update)
+        .await
+        .unwrap();
+    let path = format!("/channels/{category}");
+    let delete = w.delete(&alice, &path);
+    let rest = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sqlx::query(lock).bind(&cid).execute(&mut *update).await?;
+        update.commit().await
+    };
+    let (answer, rest) = tokio::join!(delete, rest);
+    rest.unwrap();
+    ok(&answer);
+}
+
+#[tokio::test]
+async fn a_dropped_deletion_of_a_category_is_carried_through() {
+    let w = world!();
+    let alice = w.user();
+    let c = club(&w, &alice, &[]).await;
+    let category = channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "category", "name": "Gone" }),
+    )
+    .await;
+    let mut hold = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_channels WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&c.general)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let path = format!("/channels/{category}");
+    let answer = tokio::time::timeout(Duration::from_millis(1500), w.delete(&alice, &path)).await;
+    assert!(answer.is_err(), "the request was not held up");
+    hold.rollback().await.unwrap();
+    for _ in 0..50 {
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_audit_log WHERE community_id = $1 AND action = 'channel.delete'",
+        )
+        .bind(&c.id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        if entries == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the deletion was left half done");
+}
+
+#[tokio::test]
+async fn a_timed_out_member_who_becomes_the_owner_can_write() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let timeout = format!("/communities/{}/members/{}/timeout", c.id, bob.fid);
+    ok(&w
+        .put(&alice, &timeout, json!({ "until": now_ms() + 3_600_000 }))
+        .await);
+    let owner = format!("/communities/{}/owner", c.id);
+    ok(&w.post(&alice, &owner, json!({ "fid": bob.fid })).await);
+    say(&w, &bob, &c.general, &c.group).await;
+}
+
+#[tokio::test]
+async fn a_lifted_timeout_stays_lifted_when_memberships_are_moved_again() {
+    let w = world!();
+    let (alice, bob, bob2) = (w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let timeout = |fid: &str| format!("/communities/{}/members/{fid}/timeout", c.id);
+    let until = json!({ "until": now_ms() + 3_600_000 });
+    ok(&w.put(&alice, &timeout(&bob.fid), until).await);
+    sqlx::query(
+        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+         VALUES ($1, $2, true, true)",
+    )
+    .bind(&bob.fid)
+    .bind(&bob2.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.join_roster(&c.group, &bob2, 0).await;
+    let from = json!({ "from": bob.fid });
+    ok(&w.post(&bob2, "/migration/memberships", from.clone()).await);
+    ok(&w.delete(&alice, &timeout(&bob2.fid)).await);
+    ok(&w.post(&bob2, "/migration/memberships", from).await);
+    say(&w, &bob2, &c.general, &c.group).await;
 }
 
 #[tokio::test]

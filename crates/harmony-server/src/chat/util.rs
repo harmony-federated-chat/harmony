@@ -79,6 +79,20 @@ pub fn bitset(field: &str, value: &str) -> ChatResult<u64> {
     }
 }
 
+/// Most overwrites of one channel or category: `ready` holds them all.
+const MAX_OVERWRITES: usize = 100;
+
+/// Refuses a new list that is over the limit and longer than the `had` entries it replaces.
+pub(crate) fn check_overwrite_count(new: usize, had: usize) -> ChatResult<()> {
+    if new > MAX_OVERWRITES.max(had) {
+        return Err(ChatError::validation(
+            "overwrites",
+            "a channel has at most 100 overwrites",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks a list of overwrites (spec §2.5.3) against the roles of a community.
 pub fn overwrites(raw: &[Overwrite], role_ids: &BTreeSet<String>) -> ChatResult<Vec<Overwrite>> {
     let mut out = Vec::with_capacity(raw.len());

@@ -49,6 +49,7 @@ pub mod migration;
 mod mls;
 mod mls_check;
 pub(crate) use mls::COMMIT_BODY_LIMIT;
+pub(crate) use profile::use_image;
 pub(crate) mod model;
 pub(crate) mod moderation;
 pub mod perms;

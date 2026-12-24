@@ -129,6 +129,12 @@ impl ChatHandle {
         self.state.command(fid, session, name, data).await
     }
 
+    /// The sweep of unused public images now, not once an hour; for tests.
+    #[doc(hidden)]
+    pub async fn sweep_images(&self) -> ChatResult<()> {
+        super::profile::sweep_images(&self.state).await
+    }
+
     /// Periodic housekeeping: expired leases, unattached uploads, old welcomes and requests.
     ///
     /// # Errors
@@ -139,7 +145,9 @@ impl ChatHandle {
         mls::sweep(&self.state).await?;
         super::moderation::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
-        super::profile::sweep_images(&self.state).await?;
+        if self.state.images_due() {
+            super::profile::sweep_images(&self.state).await?;
+        }
         super::audit::sweep(&self.state).await?;
         super::vault::sweep(&self.state).await?;
         self.state.sweep_status().await?;

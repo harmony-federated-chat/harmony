@@ -68,9 +68,10 @@ fn same_overwrites(a: &[Overwrite], b: &[Overwrite]) -> bool {
 }
 
 /// Spec §2.5.3: a permission that an overwrite newly allows or denies, or no longer does, must
-/// be one the caller holds in the channel (`held`), and the role or member must be below them.
+/// be one the caller holds in the channel (`held`). To deny it, or to take an allowance away,
+/// the role or member must also be below them. `db` holds the locks of the change.
 async fn check_overwrites(
-    state: &ChatState,
+    db: &mut sqlx::PgConnection,
     access: &access::CommunityAccess,
     held: u64,
     old: &[Overwrite],
@@ -104,13 +105,17 @@ async fn check_overwrites(
                 ChatError::hierarchy().with("reason", "cannot change permissions you do not hold")
             );
         }
+        // Newly allowing, and no longer denying, takes nothing from anybody.
+        if (b.1 & !a.1) | (a.0 & !b.0) == 0 {
+            continue;
+        }
         let (kind, id) = key;
         if kind == "role" {
             if let Some(role) = access.roles.iter().find(|r| &r.id == id) {
                 roles::check_below(access, role)?;
             }
         } else if *id != access.member.fid
-            && let Some(target) = access::member(state.pool(), &access.community.id, id).await?
+            && let Some(target) = access::member(&mut *db, &access.community.id, id).await?
         {
             members::check_target(access, &target)?;
         }
@@ -121,7 +126,6 @@ async fn check_overwrites(
 /// [`check_overwrites`] for a change of a channel from `old` to `new`: of what is in force, and,
 /// if the request names overwrites a synced channel only stores, of those too.
 async fn check_channel_overwrites(
-    state: &ChatState,
     tx: &mut sqlx::PgConnection,
     access: &access::CommunityAccess,
     old: &ChannelRow,
@@ -131,9 +135,9 @@ async fn check_channel_overwrites(
     let was = effective_in(tx, old).await?;
     let now = effective_in(tx, new).await?;
     let held = access::channel_permissions(&access.community, access.base, &access.member, &was);
-    check_overwrites(state, access, held, &was, &now).await?;
+    check_overwrites(tx, access, held, &was, &now).await?;
     if named && now != new.overwrites.0 {
-        check_overwrites(state, access, held, &old.overwrites.0, &new.overwrites.0).await?;
+        check_overwrites(tx, access, held, &old.overwrites.0, &new.overwrites.0).await?;
     }
     Ok(())
 }
@@ -227,7 +231,9 @@ async fn create(
     let overwrites = match &body.overwrites {
         Some(raw) if !raw.is_empty() => {
             access.require(perms::MANAGE_ROLES)?;
-            util::overwrites(raw, &role_ids(&access))?
+            let list = util::overwrites(raw, &role_ids(&access))?;
+            util::check_overwrite_count(list.len(), 0)?;
+            list
         }
         _ => Vec::new(),
     };
@@ -270,9 +276,9 @@ async fn create(
         let held =
             access::channel_permissions(&access.community, access.base, &access.member, &base);
         if body.parent_id.is_some() && body.inherit_overwrites.unwrap_or(true) {
-            check_overwrites(&state, &access, held, &[], &overwrites).await?;
+            check_overwrites(&mut tx, &access, held, &[], &overwrites).await?;
         } else {
-            check_overwrites(&state, &access, held, &base, &overwrites).await?;
+            check_overwrites(&mut tx, &access, held, &base, &overwrites).await?;
         }
     }
     sqlx::query(
@@ -409,6 +415,7 @@ async fn update(
     }
     let named = overwrites.is_some();
     if let Some(overwrites) = overwrites {
+        util::check_overwrite_count(overwrites.0.len(), old.overwrites.0.len())?;
         channel.overwrites = overwrites;
     }
     if let Some(inherit) = body.inherit_overwrites {
@@ -429,7 +436,7 @@ async fn update(
     {
         access.require(perms::MANAGE_ROLES)?;
     }
-    check_channel_overwrites(&state, &mut tx, community, &old, &channel, named).await?;
+    check_channel_overwrites(&mut tx, community, &old, &channel, named).await?;
     sqlx::query(
         "UPDATE chat_channels SET name = $2, topic = $3, parent_id = $4, overwrites = $5, \
          inherit_overwrites = $6, slowmode_seconds = $7 WHERE id = $1",
@@ -539,6 +546,7 @@ async fn delete(
     // One transaction: children that inherit take the category's overwrites with them, so
     // a private category does not make its channels public (spec §5.5).
     let mut tx = state.pool().begin().await?;
+    scope::lock_scopes(&mut tx, &community_id).await?;
     // The category first (or with) its channels, in the order of their IDs: what changes it
     // or puts a channel into it waits, and what was on its way is seen below.
     sqlx::query(
@@ -599,7 +607,6 @@ struct PositionBody {
 /// What an item of a reorder needs in the channel itself: `MANAGE_CHANNELS` if it changes the
 /// place, and `MANAGE_ROLES` if the move changes who can see it.
 async fn check_move(
-    state: &ChatState,
     tx: &mut sqlx::PgConnection,
     access: &access::CommunityAccess,
     channel: &ChannelRow,
@@ -631,7 +638,7 @@ async fn check_move(
                 perms::MANAGE_ROLES,
             )));
         }
-        check_channel_overwrites(state, tx, access, channel, &moved, false).await?;
+        check_channel_overwrites(tx, access, channel, &moved, false).await?;
     }
     Ok(())
 }
@@ -688,7 +695,7 @@ async fn reposition(
                 return Err(not_a_category());
             }
         }
-        check_move(&state, &mut tx, &access, channel, p).await?;
+        check_move(&mut tx, &access, channel, p).await?;
         // Only what the item names is written: a move made meanwhile stands.
         sqlx::query(
             "UPDATE chat_channels SET position = $2, \

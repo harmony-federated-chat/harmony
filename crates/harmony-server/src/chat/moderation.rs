@@ -54,14 +54,17 @@ pub(crate) fn routes() -> Router<ChatState> {
 
 // ---- timeouts (§2.14) ---------------------------------------------------------------------
 
-/// `MEMBER_TIMED_OUT` if `fid` is timed out in the community.
+/// `MEMBER_TIMED_OUT` if `fid` is timed out in the community. Its owner never is: one who was
+/// before they became the owner could not be helped by anybody.
 pub(crate) async fn check_not_timed_out(
     state: &ChatState,
     community_id: &str,
     fid: &str,
 ) -> ChatResult<()> {
     let until: Option<i64> = sqlx::query_scalar(
-        "SELECT until FROM chat_member_timeouts WHERE community_id = $1 AND fid = $2 AND until > $3",
+        "SELECT until FROM chat_member_timeouts t \
+         WHERE community_id = $1 AND fid = $2 AND until > $3 AND NOT EXISTS \
+           (SELECT 1 FROM chat_communities c WHERE c.id = $1 AND c.owner = $2)",
     )
     .bind(community_id)
     .bind(fid)

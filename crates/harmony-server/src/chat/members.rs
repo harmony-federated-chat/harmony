@@ -116,12 +116,18 @@ async fn update(
     Path((id, fid)): Path<(String, String)>,
     ChatJson(body): ChatJson<UpdateBody>,
 ) -> ChatResult<Json<Value>> {
+    let access = access::community_access(&state, &caller.fid, &id).await?;
+    // Who manages roles may do more: a bot that gives a role to each who joins.
+    let limit = if access.require(perms::MANAGE_ROLES).is_ok() {
+        600
+    } else {
+        60
+    };
     state.limiter().check(
         &format!("member-update:{}", caller.fid),
-        60,
+        limit,
         Duration::from_secs(60),
     )?;
-    let access = access::community_access(&state, &caller.fid, &id).await?;
     let target = access::member(state.pool(), &id, &fid)
         .await?
         .ok_or_else(ChatError::not_found)?;

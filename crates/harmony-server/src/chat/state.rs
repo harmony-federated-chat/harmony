@@ -177,6 +177,8 @@ struct Inner {
     settings: ChatConfig,
     admins: Arc<dyn super::creation::ServerAdmins>,
     limiter: RateLimiter,
+    /// When the unused public images were last looked for.
+    images_swept: std::sync::Mutex<Option<std::time::Instant>>,
     presence: super::presence::PresenceHub,
     receipts: super::receipts::ReceiptHub,
     push: super::push::PushHub,
@@ -211,6 +213,7 @@ impl ChatState {
                 settings: services.settings,
                 admins: services.admins,
                 limiter: RateLimiter::default(),
+                images_swept: std::sync::Mutex::default(),
                 presence: super::presence::PresenceHub::default(),
                 receipts: super::receipts::ReceiptHub::default(),
                 push: super::push::PushHub::default(),
@@ -283,6 +286,20 @@ impl ChatState {
     /// Whether device approval (spec §4.2.7) decides `D(g)`.
     pub(crate) fn approvals_enforced(&self) -> bool {
         self.inner.device_approval
+    }
+
+    /// Whether the sweep of unused public images is due: at once after a start, then hourly.
+    pub(crate) fn images_due(&self) -> bool {
+        let mut last = self
+            .inner
+            .images_swept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(3600));
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
     }
 
     pub(crate) fn limiter(&self) -> &RateLimiter {
