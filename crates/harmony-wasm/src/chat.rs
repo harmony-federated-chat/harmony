@@ -81,6 +81,8 @@ export interface ChatMessage {
     attachments: AttachmentRef[];
     /** The id of the community sticker this message is, if any. */
     sticker: string | null;
+    /** Set when a webhook posted the message. It is not encrypted. */
+    webhook?: { id: string; name: string };
   };
   /** One entry per emoji: how many reacted and whether this account did. `tag` is for
    * `listReactors`; `emoji` is null if it could not be read. */

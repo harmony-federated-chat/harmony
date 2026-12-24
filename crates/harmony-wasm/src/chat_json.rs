@@ -16,11 +16,12 @@ fn to_value(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// `{text, format, reply_to, silent, verification, attachments, sticker}` of a decrypted body.
+/// `{text, format, reply_to, silent, verification, attachments, sticker}` of a decrypted body,
+/// and `webhook` (`{id, name}`) for a message a webhook posted.
 #[must_use]
 pub fn body_json(body: &MessageBody) -> Value {
     let verification = verification_name(body.verification);
-    json!({
+    let mut out = json!({
         "text": body.text,
         "format": body.format,
         "reply_to": body.reply_to,
@@ -28,7 +29,12 @@ pub fn body_json(body: &MessageBody) -> Value {
         "verification": verification,
         "attachments": to_value(&body.attachments),
         "sticker": body.sticker,
-    })
+    });
+    // The picture's address is left out: the app fetches nothing from strangers' servers.
+    if let Some(hook) = &body.webhook {
+        out["webhook"] = json!({"id": hook.id, "name": hook.name});
+    }
+    out
 }
 
 /// `expressionsChanged`: an emoji or sticker of the community was added, renamed or deleted.
@@ -405,6 +411,29 @@ mod tests {
             thread_id: None,
             envelope,
         }
+    }
+
+    #[test]
+    fn a_webhook_message_says_who_posted_it_and_names_no_picture_address() {
+        let body = MessageBody {
+            text: "built".into(),
+            format: "markdown".into(),
+            reply_to: None,
+            attachments: Vec::new(),
+            mentions: harmony_client::chat::Mentions::default(),
+            silent: true,
+            verification: Verification::CurrentVerified,
+            sticker: None,
+            command: None,
+            webhook: Some(harmony_client::chat::WebhookSource {
+                id: "w1".into(),
+                name: "Builds".into(),
+                avatar_url: Some("https://elsewhere.example/a.png".into()),
+            }),
+        };
+        let json = body_json(&body);
+        assert_eq!(json["webhook"], json!({"id": "w1", "name": "Builds"}));
+        assert!(!json.to_string().contains("elsewhere.example"));
     }
 
     #[test]
