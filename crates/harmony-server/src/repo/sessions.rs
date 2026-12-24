@@ -79,8 +79,9 @@ pub enum CodeOutcome {
     Redeemed(RedeemedCode),
     /// Unknown or expired.
     Invalid,
-    /// Presented a second time; the session it created has been revoked.
-    Reused,
+    /// Presented a second time; the session it created has been revoked. The caller ends
+    /// what that session set up, if this presentation is the one that revoked it.
+    Reused(Option<RevokedSession>),
 }
 
 /// A session that presented a valid HSAT.
@@ -353,7 +354,7 @@ impl SessionRepo {
         let reused = sqlx::query(
             "UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL AND id = \
              (SELECT session_id FROM auth_codes WHERE code_hash = $1 AND used_at IS NOT NULL) \
-             RETURNING id",
+             RETURNING id, actor_fid, session_id",
         )
         .bind(code_hash)
         .fetch_optional(&self.pool)
@@ -365,7 +366,7 @@ impl SessionRepo {
         .fetch_one(&self.pool)
         .await?;
         Ok(if reused.is_some() || was_used {
-            CodeOutcome::Reused
+            CodeOutcome::Reused(reused.as_ref().map(revoked).transpose()?)
         } else {
             CodeOutcome::Invalid
         })

@@ -110,7 +110,10 @@ async fn code_is_single_use_and_reuse_revokes_the_session() {
     let token = uniq().into_bytes();
     assert!(repo.set_token(id, &token).await.unwrap().is_some());
     assert!(repo.authenticate(&token).await.unwrap().is_some());
-    assert_eq!(repo.redeem_code(&code).await.unwrap(), CodeOutcome::Reused);
+    assert!(matches!(
+        repo.redeem_code(&code).await.unwrap(),
+        CodeOutcome::Reused(Some(_))
+    ));
     assert!(repo.authenticate(&token).await.unwrap().is_none());
     assert_eq!(
         repo.redeem_code(b"unknown").await.unwrap(),

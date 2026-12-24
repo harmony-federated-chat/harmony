@@ -501,7 +501,11 @@ async fn token(
     let repo = SessionRepo::new(state.pool.clone());
     let redeemed = match repo.redeem_code(&hash_secret(&code)).await? {
         CodeOutcome::Redeemed(redeemed) => redeemed,
-        CodeOutcome::Invalid | CodeOutcome::Reused => return Err(grant()),
+        CodeOutcome::Invalid => return Err(grant()),
+        CodeOutcome::Reused(ended) => {
+            terminate_gateway_sessions(&state, ended.as_slice()).await;
+            return Err(grant());
+        }
     };
     // A wrong verifier or redirect URI burns the code and the pending session.
     if redeemed.redirect_uri != redirect_uri || !pkce::verify(&verifier, &redeemed.code_challenge) {

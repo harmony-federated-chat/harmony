@@ -613,6 +613,42 @@ async fn the_token_endpoint_enforces_pkce_and_single_use() {
 }
 
 #[tokio::test]
+async fn a_replayed_code_also_ends_what_the_session_set_up() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (code, verifier, redirect) = manual_code(&env).await;
+    assert_eq!(
+        redeem(&env, &code, &verifier, &redirect).await.status(),
+        200
+    );
+    // As after `/idcert/generate` and the device joining chat.
+    let fid: String = sqlx::query_scalar(
+        "UPDATE sessions SET session_id = 'laptop', \
+         id_cert_expires_at = now() + interval '1 day' WHERE oidc_iss = $1 RETURNING actor_fid",
+    )
+    .bind(&env.idp.base)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO chat_devices (fid, session_id, last_seen, created_at) VALUES ($1, 'laptop', 0, 0) \
+         ON CONFLICT (fid, session_id) DO UPDATE SET retired = false")
+        .bind(&fid)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        redeem(&env, &code, &verifier, &redirect).await.status(),
+        400
+    );
+    let retired: bool = sqlx::query_scalar("SELECT retired FROM chat_devices WHERE fid = $1 AND session_id = 'laptop'")
+        .bind(&fid)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert!(retired);
+}
+
+#[tokio::test]
 async fn authorize_rejects_bad_requests_without_redirecting() {
     let Some(env) = env().await else { return };
     harmony_server::tls::install_crypto_provider();
@@ -740,18 +776,21 @@ async fn a_logout_that_failed_can_be_tried_again() {
     let Some(env) = env().await else { return };
     env.set_user("alice");
     let (hsat, _) = env.login("one").await.unwrap();
-    sqlx::raw_sql(
-        "CREATE FUNCTION fail_revoke() RETURNS trigger LANGUAGE plpgsql AS \
+    // Other tests share the database: only this test's IdP, under a name of its own.
+    let name = format!("fail_revoke_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'no'; END $$; \
-         CREATE TRIGGER fail_revoke BEFORE UPDATE OF revoked_at ON sessions \
-         FOR EACH ROW EXECUTE FUNCTION fail_revoke()",
-    )
+         CREATE TRIGGER {name} BEFORE UPDATE OF revoked_at ON sessions \
+         FOR EACH ROW WHEN (OLD.oidc_iss = '{}') EXECUTE FUNCTION {name}()",
+        env.idp.base
+    ))
     .execute(&env.pool)
     .await
     .unwrap();
     let token = logout_token(&env, &json!({ "sub": "alice" }));
     assert_eq!(post_logout(&env, &token).await.status(), 500);
-    sqlx::raw_sql("DROP TRIGGER fail_revoke ON sessions")
+    sqlx::raw_sql(&format!("DROP TRIGGER {name} ON sessions; DROP FUNCTION {name}()"))
         .execute(&env.pool)
         .await
         .unwrap();
