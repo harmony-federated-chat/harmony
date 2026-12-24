@@ -654,6 +654,20 @@ async fn signing_out_another_device_cuts_off_no_device_that_is_only_away() {
     assert_eq!(w.approved().await, ids(&[&desktop, &offline, &expired]));
 }
 
+/// What logging out asks about: whether another approved device would stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn approved_elsewhere_counts_the_other_approved_devices() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    assert_eq!(desktop.client.approved_elsewhere().await.unwrap(), 0);
+    let laptop = w.approved_by(&desktop).await;
+    assert_eq!(desktop.client.approved_elsewhere().await.unwrap(), 1);
+    laptop.client.sign_out().await.unwrap();
+    assert_eq!(desktop.client.approved_elsewhere().await.unwrap(), 0);
+}
+
 /// The statement cannot be stored: the session ends all the same, and the key goes at the next
 /// start.
 #[tokio::test(flavor = "multi_thread")]

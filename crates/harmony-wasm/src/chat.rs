@@ -1304,6 +1304,10 @@ chat_methods! {
     "approvalStatus" fn approval_status() -> "Promise<\"approved\" | \"waiting\" | \"noRoot\">" =
         |c| Ok(approval_name(c.approval_status().await.map_err(chat_error)?).into());
 
+    /// How many other devices are signed in and approved.
+    "approvedElsewhere" fn approved_elsewhere() -> "Promise<number>" =
+        |c| json(&c.approved_elsewhere().await.map_err(chat_error)?);
+
     /// The other devices of the account that wait for approval, newest first.
     "devicesWaiting" fn devices_waiting() -> "Promise<SignIn[]>" =
         |c| json(&c.devices_waiting().await.map_err(chat_error)?);
@@ -1575,6 +1579,27 @@ chat_methods! {
     /// Sets the roles of a member (their ids, without `@everyone`).
     "setMemberRoles" fn set_member_roles(community: String, fid: String, roles: Vec<String>) -> "Promise<Member>" =
         |c| json(&c.update_member(&community, &fid, None, Some(&roles)).await.map_err(chat_error)?);
+
+    /// Leaves a community.
+    "leaveCommunity" fn leave_community(community: String) -> "Promise<void>" = |c| {
+        c.leave_community(&community).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// The fids this account blocked.
+    "listBlocks" fn list_blocks() -> "Promise<string[]>" = |c| json(&c.list_blocks().await.map_err(chat_error)?);
+
+    /// Blocks an actor.
+    "block" fn block(fid: String) -> "Promise<void>" = |c| {
+        c.block(&fid).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Unblocks an actor.
+    "unblock" fn unblock(fid: String) -> "Promise<void>" = |c| {
+        c.unblock(&fid).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
 
     /// Removes a member from the community.
     "kickMember" fn kick_member(community: String, fid: String) -> "Promise<void>" = |c| {

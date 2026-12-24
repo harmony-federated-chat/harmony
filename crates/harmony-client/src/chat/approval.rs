@@ -382,6 +382,24 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(status)
     }
 
+    /// How many other devices of this actor are signed in and approved.
+    ///
+    /// # Errors
+    ///
+    /// If the provider cannot be reached.
+    pub async fn approved_elsewhere(&self) -> ChatResult<usize> {
+        let list = self
+            .api()
+            .get(&api_path!("/mls/devices/{}", self.inner.me.fid))
+            .await?;
+        Ok(list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["approved"] == true && d["session_id"] != self.inner.me.session_id)
+            .count())
+    }
+
     /// The other sessions of this actor that wait for approval, newest first.
     ///
     /// # Errors
