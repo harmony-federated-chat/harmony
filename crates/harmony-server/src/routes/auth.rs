@@ -548,12 +548,16 @@ async fn backchannel_logout(
         })?;
     let repo = SessionRepo::new(state.pool.clone());
     let jti = claims.jti.as_deref().unwrap_or_default();
-    if !repo.remember_jti(&claims.iss, jti, JTI_TTL_SECS).await? {
-        return Err(bad("logout token was already used"));
-    }
     let revoked = repo
-        .revoke_by_oidc(&claims.iss, claims.sub.as_deref(), claims.sid.as_deref())
-        .await?;
+        .logout_once(
+            &claims.iss,
+            jti,
+            JTI_TTL_SECS,
+            claims.sub.as_deref(),
+            claims.sid.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| bad("logout token was already used"))?;
     tracing::info!(count = revoked.len(), "back-channel logout");
     terminate_gateway_sessions(&state, &revoked).await;
     Ok(no_store(StatusCode::OK.into_response()))

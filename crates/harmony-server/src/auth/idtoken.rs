@@ -34,6 +34,8 @@ const ALLOWED: [Algorithm; 9] = [
 
 /// Clock skew tolerated for `exp` and `iat`.
 pub const LEEWAY_SECS: u64 = 30;
+/// How old a logout token may be.
+const MAX_LOGOUT_AGE_SECS: u64 = 600;
 
 /// The back-channel logout event name.
 pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
@@ -328,7 +330,11 @@ impl IdTokenValidator {
         if exp.saturating_add(LEEWAY_SECS) <= now {
             return Err(TokenError::Claim("exp"));
         }
-        if claims.iat.is_none() {
+        // Bounded well below the time a used `jti` is remembered, also for tokens without `exp`.
+        if claims
+            .iat
+            .is_none_or(|iat| iat.saturating_add(MAX_LOGOUT_AGE_SECS) <= now)
+        {
             return Err(TokenError::Claim("iat"));
         }
         if let Some(nonce) = expect.nonce
@@ -357,7 +363,11 @@ impl IdTokenValidator {
     pub async fn validate_logout_token(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
         let claims = self.verified(token).await?;
         self.check_common(&claims, now)?;
-        if claims.iat.is_none() {
+        // Bounded well below the time a used `jti` is remembered, also for tokens without `exp`.
+        if claims
+            .iat
+            .is_none_or(|iat| iat.saturating_add(MAX_LOGOUT_AGE_SECS) <= now)
+        {
             return Err(TokenError::Claim("iat"));
         }
         if let Some(exp) = claims.exp
@@ -696,6 +706,15 @@ mod tests {
     async fn logout(claims: &Value) -> Result<Claims, TokenError> {
         let (v, _) = validator(Duration::ZERO).await;
         v.validate_logout_token(&keys::sign(claims), NOW).await
+    }
+
+    #[tokio::test]
+    async fn an_old_logout_token_is_refused() {
+        // Its `jti` may be forgotten by now, so it could be replayed.
+        let old = with(logout_claims(), "iat", json!(NOW - 700));
+        assert_eq!(logout(&old).await.unwrap_err(), TokenError::Claim("iat"));
+        let recent = with(logout_claims(), "iat", json!(NOW - 500));
+        assert!(logout(&recent).await.is_ok());
     }
 
     #[tokio::test]

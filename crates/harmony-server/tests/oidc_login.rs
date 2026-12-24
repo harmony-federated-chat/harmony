@@ -736,6 +736,30 @@ async fn backchannel_logout_revokes_the_matching_sessions() {
 }
 
 #[tokio::test]
+async fn a_logout_that_failed_can_be_tried_again() {
+    let Some(env) = env().await else { return };
+    env.set_user("alice");
+    let (hsat, _) = env.login("one").await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_revoke() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no'; END $$; \
+         CREATE TRIGGER fail_revoke BEFORE UPDATE OF revoked_at ON sessions \
+         FOR EACH ROW EXECUTE FUNCTION fail_revoke()",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let token = logout_token(&env, &json!({ "sub": "alice" }));
+    assert_eq!(post_logout(&env, &token).await.status(), 500);
+    sqlx::raw_sql("DROP TRIGGER fail_revoke ON sessions")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(post_logout(&env, &token).await.status(), 200);
+    assert!(env.sessions(&hsat).list().await.is_err());
+}
+
+#[tokio::test]
 async fn the_gateway_authenticator_accepts_only_active_sessions() {
     let Some(env) = env().await else { return };
     env.set_user("bob");

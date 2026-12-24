@@ -8,7 +8,7 @@
 mod admin;
 
 use harmony_core::auth::SessionRecord;
-use sqlx::{PgPool, Row, postgres::PgRow};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
 /// The most sign-ins, and the most key trials, that are open on the whole server.
@@ -152,6 +152,48 @@ fn revoked(row: &PgRow) -> Result<RevokedSession, sqlx::Error> {
         actor_fid: row.try_get("actor_fid")?,
         session_id: row.try_get("session_id")?,
     })
+}
+
+async fn insert_jti(
+    conn: &mut PgConnection,
+    iss: &str,
+    jti: &str,
+    ttl_secs: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("DELETE FROM backchannel_jtis WHERE expires_at < now()")
+        .execute(&mut *conn)
+        .await?;
+    let result = sqlx::query(
+        "INSERT INTO backchannel_jtis (iss, jti, expires_at) \
+         VALUES ($1, $2, now() + $3 * interval '1 second') ON CONFLICT DO NOTHING",
+    )
+    .bind(iss)
+    .bind(jti)
+    .bind(ttl_secs)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn revoke_oidc(
+    conn: &mut PgConnection,
+    iss: &str,
+    sub: Option<&str>,
+    sid: Option<&str>,
+) -> Result<Vec<RevokedSession>, sqlx::Error> {
+    let rows = sqlx::query(
+        "UPDATE sessions SET revoked_at = now() \
+         WHERE oidc_iss = $1 AND revoked_at IS NULL \
+           AND ($2::text IS NULL OR oidc_sub = $2) \
+           AND ($3::text IS NULL OR oidc_sid = $3) \
+         RETURNING id, actor_fid, session_id",
+    )
+    .bind(iss)
+    .bind(sub)
+    .bind(sid)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(revoked).collect()
 }
 
 impl SessionRepo {
@@ -495,19 +537,30 @@ impl SessionRepo {
         sub: Option<&str>,
         sid: Option<&str>,
     ) -> Result<Vec<RevokedSession>, sqlx::Error> {
-        let rows = sqlx::query(
-            "UPDATE sessions SET revoked_at = now() \
-             WHERE oidc_iss = $1 AND revoked_at IS NULL \
-               AND ($2::text IS NULL OR oidc_sub = $2) \
-               AND ($3::text IS NULL OR oidc_sid = $3) \
-             RETURNING id, actor_fid, session_id",
-        )
-        .bind(iss)
-        .bind(sub)
-        .bind(sid)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(revoked).collect()
+        revoke_oidc(&mut *self.pool.acquire().await?, iss, sub, sid).await
+    }
+
+    /// A back-channel logout as one step: remembers its `jti` and revokes the sessions, or
+    /// does neither, so that a failed logout can be sent again. `None` if the `jti` was used.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn logout_once(
+        &self,
+        iss: &str,
+        jti: &str,
+        ttl_secs: i64,
+        sub: Option<&str>,
+        sid: Option<&str>,
+    ) -> Result<Option<Vec<RevokedSession>>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        if !insert_jti(&mut tx, iss, jti, ttl_secs).await? {
+            return Ok(None);
+        }
+        let revoked = revoke_oidc(&mut tx, iss, sub, sid).await?;
+        tx.commit().await?;
+        Ok(Some(revoked))
     }
 
     /// Atomically consumes the one-time initial ID-Cert allowance and binds
@@ -620,18 +673,6 @@ impl SessionRepo {
         jti: &str,
         ttl_secs: i64,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query("DELETE FROM backchannel_jtis WHERE expires_at < now()")
-            .execute(&self.pool)
-            .await?;
-        let result = sqlx::query(
-            "INSERT INTO backchannel_jtis (iss, jti, expires_at) \
-             VALUES ($1, $2, now() + $3 * interval '1 second') ON CONFLICT DO NOTHING",
-        )
-        .bind(iss)
-        .bind(jti)
-        .bind(ttl_secs)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() == 1)
+        insert_jti(&mut *self.pool.acquire().await?, iss, jti, ttl_secs).await
     }
 }
