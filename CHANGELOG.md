@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Client library: a DM request key is taken only when its statement verifies and never deletes a published key; old encryption signing keys are deleted once unused for 90 days; the device approvals read and cached are bounded; accepting a message request also remembers the consent when the inbox is read meanwhile.
+- Server: a forum post sent again after a lost answer is not posted twice; an inbox item whose host is no address is deleted.
 - Server: on a server without its own identity provider, the passkey and one-time code addresses show a short page that says so, not a problem document.
 - Client library: somebody added to a group DM on another server is told the server the group is on.
 - Web client library: webhook messages carry the webhook's name; a refusal of the server is a sentence, with its `status` beside it; a store write that went in with an error is no longer taken for another tab's.
