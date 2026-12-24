@@ -8941,9 +8941,11 @@ async fn request_says(dev: &Dev, id: &str, text: &str) {
     eventually(&format!("a request saying {text}"), || {
         let (c, id) = (c.clone(), id.clone());
         async move {
-            c.list_dm_requests().await.unwrap().iter().any(|r| {
-                r.channel_id == id && r.message.as_ref().is_some_and(|m| m.text == text)
-            })
+            c.list_dm_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.channel_id == id && r.message.as_ref().is_some_and(|m| m.text == text))
         }
     })
     .await;
@@ -9000,7 +9002,11 @@ async fn a_request_that_failed_is_sent_again_with_the_next_message() {
         .unwrap_err();
     let other = alice.c().list_dms(Some(&carol_fid)).await.unwrap()[0].clone();
     count_requests(&faults);
-    alice.c().send_text(&other.id, "are you there").await.unwrap();
+    alice
+        .c()
+        .send_text(&other.id, "are you there")
+        .await
+        .unwrap();
     alice.c().send_text(&other.id, "hello").await.unwrap_err();
     assert_eq!(faults.used(), 1, "asked with the first of them only");
     request_says(&carol, &other.id, "are you there").await;
@@ -9024,11 +9030,7 @@ async fn writing_to_somebody_who_was_blocked_and_unblocked_accepts() {
     let dm = send_request(&bob, &alice_fid).await;
     preview_opens(&dm, &[&alice], "before the block").await;
     let request = alice.c().list_dm_requests().await.unwrap()[0].clone();
-    alice
-        .c()
-        .block_dm_request(&request.id, None)
-        .await
-        .unwrap();
+    alice.c().block_dm_request(&request.id, None).await.unwrap();
     alice.c().unblock(&bob_fid).await.unwrap();
     assert!(alice.c().list_dm_requests().await.unwrap().is_empty());
     // Looking it up accepts nothing.

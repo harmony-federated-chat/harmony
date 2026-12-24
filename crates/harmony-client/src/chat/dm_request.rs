@@ -466,12 +466,12 @@ impl<S: ClientStorage> Registry<S> {
         host: &str,
         channel: &Channel,
         text: &str,
-        persona: Option<Option<&str>>,
+        persona: Option<&harmony_core::persona::PersonaProfile>,
     ) -> Option<Value> {
         let statement = self.verified_request_key(provider, peer).await?;
         // A persona's name, or none, never the root profile's, when the actor presents one.
         let name = match persona {
-            Some(n) => n.map(str::to_owned),
+            Some(p) => p.display_name().map(str::to_owned),
             None => self
                 .home_inner()
                 .ok()?
