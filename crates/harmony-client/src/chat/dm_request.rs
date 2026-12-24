@@ -139,7 +139,10 @@ impl<S: ClientStorage> Inner<S> {
         };
         saved.await?;
         match self.publish_request_key(&statement, None).await {
-            Ok(()) => self.share_request_key().await,
+            Ok(()) => {
+                self.note_request_key_published(&statement).await?;
+                self.share_request_key().await
+            }
             // Another device published first: its key is the actor's.
             Err(e) if e.code() == Some(&ChatErrorCode::AlreadyExists) => {
                 match self.published_request_key().await? {
@@ -280,8 +283,7 @@ impl<S: ClientStorage> Inner<S> {
             }
             return Err(err);
         }
-        // This clock may be behind that of the device that made the old key.
-        self.keep_request_key(&statement).await?;
+        self.note_request_key_published(&statement).await?;
         self.share_request_key().await
     }
 
@@ -297,13 +299,35 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    /// Drops this device's keys that are newer than the published one: they were never
-    /// published, and the published one is to be the current key here.
+    /// Takes the published key as the current one here. Nothing changes while its statement
+    /// does not verify ([`Self::mend_request_key`] replaces such a key).
     async fn keep_request_key(&self, published: &RequestKeyStatement) -> ChatResult<()> {
+        for _ in 0..CERT_TRIES {
+            {
+                let engine = self.engine.lock().await;
+                match engine.keep_request_key(published, &*self.resolver) {
+                    Ok(()) => {
+                        Self::save(&engine);
+                        return Ok(());
+                    }
+                    Err(E2eeError::CertPending) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "the published DM request key is not taken");
+                        return Ok(());
+                    }
+                }
+            }
+            crate::rt::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+
+    async fn note_request_key_published(
+        &self,
+        statement: &RequestKeyStatement,
+    ) -> ChatResult<()> {
         let engine = self.engine.lock().await;
-        engine
-            .discard_request_keys_after(&published.key_id)
-            .map_err(ChatError::crypto)?;
+        engine.request_key_published(&statement.key_id)?;
         Self::save(&engine);
         Ok(())
     }

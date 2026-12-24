@@ -155,3 +155,40 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
             .is_err()
     );
 }
+
+/// E17: a statement of the home server drops no key unless it verifies, and never one that may
+/// have been published: a request in the inbox may be sealed to it.
+#[test]
+fn a_served_statement_drops_only_unpublished_keys() {
+    let mut w = World::new();
+    let b1 = w.add_device(BOB, "b1");
+    w.create_group(&b1, GroupKind::Personal, None, None);
+    let resolver = w.resolver.clone();
+    let first = w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    let k1 = first.pair.key_id.clone();
+    w.engine(&b1).request_key_published(&k1).unwrap();
+    w.clock.advance(5);
+    let second = w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    let k2 = second.pair.key_id.clone();
+
+    // Invented, older than everything, and not signed: nothing is deleted.
+    let mut invented = second.statement.clone();
+    invented.key_id = "00000000000000000000000000".into();
+    assert!(w.engine(&b1).keep_request_key(&invented, &resolver).is_err());
+    assert!(w.engine(&b1).holds_request_key(&k1).unwrap());
+    assert!(w.engine(&b1).holds_request_key(&k2).unwrap());
+
+    // K2 lost to K1 before it was published: it goes.
+    let engine = w.engine(&b1);
+    engine.keep_request_key(&first.statement, &resolver).unwrap();
+    assert!(!engine.holds_request_key(&k2).unwrap());
+
+    // A published newer key stays, whatever old statement is served again.
+    w.clock.advance(5);
+    let third = w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    let k3 = third.pair.key_id.clone();
+    let engine = w.engine(&b1);
+    engine.request_key_published(&k3).unwrap();
+    engine.keep_request_key(&first.statement, &resolver).unwrap();
+    assert!(engine.holds_request_key(&k3).unwrap());
+}

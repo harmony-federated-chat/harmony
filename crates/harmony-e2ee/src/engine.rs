@@ -85,6 +85,11 @@ use trust::{HeldLeaf, KNOWN_NOTED};
 
 /// Maximum key package lifetime (§4.2.5).
 const KEY_PACKAGE_LIFETIME_S: u64 = 30 * 24 * 3600;
+/// How long an MLS signer that no group uses is kept: its key packages run out after their
+/// lifetime, and a Welcome for one may be read much later.
+const SIGNER_KEPT_MS: u64 = (KEY_PACKAGE_LIFETIME_S + 60 * 24 * 3600) * 1000;
+/// Since when a signer is unused.
+const SIGNER_UNUSED_PREFIX: &str = "signer-unused/";
 /// Clock margin for `not_before` of leaf lifetimes.
 const LIFETIME_MARGIN_S: u64 = 3600;
 /// Entries per history request (§7).
@@ -93,6 +98,8 @@ const MAX_HISTORY_ENTRIES: usize = 1000;
 const DEVICE_KEY: &str = "device";
 const VAULT_KEY: &str = "vault";
 const REQUEST_KEY_PREFIX: &str = "reqkey/";
+/// The id of the current DM request key, if it is not just the newest.
+const CURRENT_REQUEST_KEY: &str = "reqkey-current";
 
 // ---------------------------------------------------------------------------
 // Public result types
@@ -420,6 +427,9 @@ struct StoredRequestKey {
     key_id: String,
     public: B64,
     private: B64,
+    /// Made here and not known to be published: nothing can be sealed to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unpublished: bool,
 }
 
 /// Result of [`E2eeEngine::vault_import_records`].
@@ -695,6 +705,7 @@ impl<S: Storage> E2eeEngine<S> {
         };
         engine.store_live_keys_once()?;
         engine.note_known_once()?;
+        engine.prune_signers()?;
         Ok(engine)
     }
 
@@ -803,7 +814,8 @@ impl<S: Storage> E2eeEngine<S> {
         self.device.credential =
             HarmonyCredential::issue(&self.identity, &self.cert, &public, self.now_ms())?;
         self.device.mls_key = B64(public);
-        self.save_device()
+        self.save_device()?;
+        self.prune_signers()
     }
 
     fn signer(&self, public: &B64) -> Result<MlsSigner, E2eeError> {
@@ -817,6 +829,42 @@ impl<S: Storage> E2eeEngine<S> {
             .try_into()
             .map_err(|_| E2eeError::malformed("MLS signer seed"))?;
         Ok(MlsSigner(Ed25519Key::from_seed(arr)))
+    }
+
+    /// Deletes old MLS signing keys (§4.4.7) that neither this device nor a group of it has
+    /// used for [`SIGNER_KEPT_MS`].
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn prune_signers(&self) -> Result<(), E2eeError> {
+        let mut used = BTreeSet::from([signer_key(self.device.mls_key.as_slice())]);
+        for (_, raw) in self.storage.scan(&group_key(&B64::default()))? {
+            // A record that cannot be read may use any of them.
+            let Ok(record) = serde_json::from_slice::<GroupRecord>(&raw) else {
+                return Ok(());
+            };
+            used.insert(signer_key(record.mls_key.as_slice()));
+        }
+        let now = self.now_ms();
+        for (key, _) in self.storage.scan(&signer_key(&[]))? {
+            let note = key.replacen("signer/", SIGNER_UNUSED_PREFIX, 1);
+            if used.contains(&key) {
+                self.storage.delete(&note)?;
+                continue;
+            }
+            let since = (self.storage.get(&note)?)
+                .and_then(|raw| std::str::from_utf8(&raw).ok()?.parse::<u64>().ok());
+            match since.filter(|at| *at <= now) {
+                Some(at) if now - at >= SIGNER_KEPT_MS => {
+                    self.storage.delete(&key)?;
+                    self.storage.delete(&note)?;
+                }
+                Some(_) => {}
+                None => self.storage.put(&note, now.to_string().as_bytes())?,
+            }
+        }
+        Ok(())
     }
 
     fn credential_with_key(&self) -> Result<CredentialWithKey, E2eeError> {
@@ -846,6 +894,7 @@ impl<S: Storage> E2eeEngine<S> {
         count: usize,
         last_resort: bool,
     ) -> Result<KeyPackageUpload, E2eeError> {
+        self.prune_signers()?;
         let mut key_packages = Vec::with_capacity(count);
         for _ in 0..count {
             key_packages.push(self.key_package(false)?);
@@ -1777,6 +1826,13 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let gives_way = self.gives_way(&item.group_id, &Home::of(&ext))?;
         let own = staged.own_leaf_index();
+        // Made for a key package older than the signer is kept: joined again from outside.
+        if let Some(me) = staged.members().find(|m| m.index == own)
+            && self.signer(&B64(me.signature_key.clone())).is_err()
+        {
+            self.set_rejoin(host, &item.group_id)?;
+            return Err(E2eeError::malformed("missing MLS signer"));
+        }
         let leaves = staged
             .members()
             .filter(|m| m.index != own)
@@ -2261,7 +2317,14 @@ impl<S: Storage> E2eeEngine<S> {
     ///
     /// If storage fails.
     pub fn request_key(&self) -> Result<Option<RequestKeyPair>, E2eeError> {
-        Ok(self.stored_request_keys()?.pop().map(Self::pair_of))
+        let current = self.current_request_key_id()?;
+        let mut keys = self.stored_request_keys()?;
+        let at = keys.iter().position(|k| Some(&k.key_id) == current.as_ref());
+        Ok(match at {
+            Some(at) => Some(keys.swap_remove(at)),
+            None => keys.pop(),
+        }
+        .map(Self::pair_of))
     }
 
     /// Whether this device has the private half of the DM request key `key_id`.
@@ -2284,8 +2347,11 @@ impl<S: Storage> E2eeEngine<S> {
             &format!("{REQUEST_KEY_PREFIX}{}", k.key_id),
             &serde_json::to_vec(k)?,
         )?;
+        let current = self.current_request_key_id()?;
         let keys = self.stored_request_keys()?;
-        for old in keys.iter().take(keys.len().saturating_sub(KEPT_KEYS)) {
+        for old in (keys.iter().take(keys.len().saturating_sub(KEPT_KEYS)))
+            .filter(|k| Some(&k.key_id) != current.as_ref())
+        {
             self.storage
                 .delete(&format!("{REQUEST_KEY_PREFIX}{}", old.key_id))?;
         }
@@ -2297,31 +2363,69 @@ impl<S: Storage> E2eeEngine<S> {
         if !crate::ulid::is_ulid(&share.key_id) || share.private.as_slice().is_empty() {
             return Err(E2eeError::malformed("request key"));
         }
-        let newest = self.stored_request_keys()?.pop().map(|k| k.key_id);
+        let newest = match self.current_request_key_id()? {
+            Some(id) => Some(id),
+            None => self.stored_request_keys()?.pop().map(|k| k.key_id),
+        };
         let adopted = newest.is_none_or(|n| n < share.key_id);
         self.save_request_key(&StoredRequestKey {
             key_id: share.key_id.clone(),
             public: share.public.clone(),
             private: share.private.clone(),
+            unpublished: false,
         })?;
+        if adopted {
+            self.storage
+                .put(CURRENT_REQUEST_KEY, share.key_id.as_bytes())?;
+        }
         Ok(adopted)
     }
 
-    /// Drops the DM request keys newer than the published one `key_id`: this device made them,
-    /// and another device published its key first (§4.3.8). The published key, once here, is
-    /// the current one again.
+    /// Takes the key the provider published as the current one (§4.3.8), once its statement
+    /// verifies, and drops the newer keys this device made that were never published: another
+    /// device published first. A key that may have been published stays.
     ///
     /// # Errors
     ///
-    /// If storage fails.
-    pub fn discard_request_keys_after(&self, key_id: &str) -> Result<(), E2eeError> {
+    /// If the statement does not verify, which leaves every key, or storage fails.
+    pub fn keep_request_key(
+        &self,
+        published: &RequestKeyStatement,
+        resolver: &dyn CertResolver,
+    ) -> Result<(), E2eeError> {
+        self.verify_request_key(published, &self.device.fid, resolver)?;
         for k in self.stored_request_keys()? {
-            if k.key_id.as_str() > key_id {
+            if k.unpublished && k.key_id > published.key_id {
                 self.storage
                     .delete(&format!("{REQUEST_KEY_PREFIX}{}", k.key_id))?;
             }
         }
+        self.request_key_published(&published.key_id)?;
+        self.storage
+            .put(CURRENT_REQUEST_KEY, published.key_id.as_bytes())?;
         Ok(())
+    }
+
+    /// Notes that the provider published the key `key_id`.
+    ///
+    /// # Errors
+    ///
+    /// If storage fails.
+    pub fn request_key_published(&self, key_id: &str) -> Result<(), E2eeError> {
+        for mut k in self.stored_request_keys()? {
+            if k.key_id == key_id && k.unpublished {
+                k.unpublished = false;
+                self.storage.put(
+                    &format!("{REQUEST_KEY_PREFIX}{}", k.key_id),
+                    &serde_json::to_vec(&k)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn current_request_key_id(&self) -> Result<Option<String>, E2eeError> {
+        Ok((self.storage.get(CURRENT_REQUEST_KEY)?).and_then(|raw| String::from_utf8(raw).ok()))
     }
 
     /// Makes a new DM request key, the current one from now on (the first one, or a rotation
@@ -2340,7 +2444,11 @@ impl<S: Storage> E2eeEngine<S> {
             key_id: pair.key_id.clone(),
             public: pair.public.clone(),
             private: B64(pair.private_bytes().to_vec()),
+            unpublished: true,
         })?;
+        // Also if a clock that is ahead dated an older key later.
+        self.storage
+            .put(CURRENT_REQUEST_KEY, pair.key_id.as_bytes())?;
         let statement = self.sign_request_key(&pair)?;
         let messages = self.request_key_share(resolver)?;
         Ok(RequestKeyUpdate {

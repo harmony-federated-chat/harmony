@@ -1225,3 +1225,41 @@ fn a_commit_on_top_of_an_unanswered_join_confirms_it() {
         assert!(w.engine(&d).history_key(GENERAL, &gid, joined_at).is_some());
     }
 }
+
+/// E18: an old MLS signing key is deleted once nothing can need it, and not before.
+#[test]
+fn old_signing_keys_go_when_nothing_uses_them() {
+    const DAY: u64 = 24 * 3600 * 1000;
+    let mut w = World::new();
+    let a1 = w.add_device("alice@a.example", "a1");
+    let b = w.add_device("bob@b.example", "b1");
+    let gid = w.create_group(&a1, GroupKind::Scope, Some(COMMUNITY), None);
+    w.bind_channel(GENERAL, &gid);
+    w.reconcile(&gid, &a1, std::slice::from_ref(&b), &[], false);
+    w.pump();
+    let other = w.create_group(&a1, GroupKind::Scope, Some("01JE7R5C000000000000000009"), None);
+    w.reconcile(&other, &a1, std::slice::from_ref(&b), &[], false);
+    w.pump();
+    let signers = |w: &mut World| {
+        use harmony_e2ee::storage::Storage as _;
+        let engine = w.engine(&b);
+        engine.prune_signers().unwrap();
+        engine.storage().scan("signer/").unwrap().len()
+    };
+
+    // A resync of one group: the other still signs with the old key.
+    w.engine(&b).forget_group(&gid).unwrap();
+    w.external_join(&b, &gid, CommitKind::Resync);
+    w.pump();
+    assert_eq!(signers(&mut w), 2);
+    w.clock.advance(100 * DAY);
+    assert_eq!(signers(&mut w), 2, "used by a group");
+
+    // Nothing holds it any more; key packages made with it may still be on their way.
+    w.engine(&b).forget_group(&other).unwrap();
+    assert_eq!(signers(&mut w), 2);
+    w.clock.advance(31 * DAY);
+    assert_eq!(signers(&mut w), 2);
+    w.clock.advance(60 * DAY);
+    assert_eq!(signers(&mut w), 1);
+}
