@@ -1750,6 +1750,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut client_ref: Option<B64> = None;
         let mut held = 0;
         let mut misfits = 0;
+        let mut joining = 0;
         let mut tries = 0;
         while tries < 12 {
             tries += 1;
@@ -1773,7 +1774,12 @@ impl<S: ClientStorage> ChatClient<S> {
             let envelope = match built {
                 Ok(e) => e,
                 Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
-                    // Not in the group yet: the welcome is on its way.
+                    // Not in the group yet: the welcome is on its way. On a slow server or phone
+                    // that takes a while, which does not count as trying for 10 seconds.
+                    if joining < 50 {
+                        joining += 1;
+                        tries -= 1;
+                    }
                     crate::rt::sleep(Duration::from_millis(200)).await;
                     continue;
                 }

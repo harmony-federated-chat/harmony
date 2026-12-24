@@ -266,6 +266,8 @@ struct Lies {
     unanswered: HashSet<String>,
     /// How often it was asked for a list or a member.
     asked: usize,
+    /// How long it takes for everything about encryption groups.
+    slow_groups: Option<Duration>,
     /// What it answers to a GET of a path that ends like this.
     answers: HashMap<String, serde_json::Value>,
 }
@@ -277,6 +279,12 @@ async fn lying(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let path = req.uri().path().replace("%40", "@");
+    let slow = lies.read().unwrap().slow_groups;
+    if let Some(slow) = slow
+        && path.contains("/mls/")
+    {
+        tokio::time::sleep(slow).await;
+    }
     let forged = (lies.read().unwrap().answers.iter())
         .find(|(end, _)| req.method() == "GET" && path.ends_with(end.as_str()))
         .map(|(_, answer)| answer.clone());
@@ -299,7 +307,8 @@ async fn lying(
         return (axum::http::StatusCode::NOT_FOUND, axum::Json(body)).into_response();
     }
     let answer = next.run(req).await;
-    if !who.is_empty() {
+    // Only a list is rewritten: an error keeps its status.
+    if !who.is_empty() || !answer.status().is_success() {
         return answer;
     }
     let raw = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
@@ -7751,6 +7760,23 @@ async fn members_come_and_go_while_others_write() {
     assert!(slowest < Duration::from_secs(8), "{slowest:?}");
     assert_eq!(refusals(&mut alice).await, [""; 0]);
     assert_eq!(refusals(&mut bob).await, [""; 0]);
+}
+
+/// On a slow server a newcomer is in the group only after a while: what they write at once
+/// waits for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomer_on_a_slow_server_can_write_at_once() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "here").await.unwrap();
+    w.lies.write().unwrap().slow_groups = Some(Duration::from_secs(2));
+    join(&alice, &community_id, &carol).await;
+    carol.c().send_text(&general, "hi").await.unwrap();
 }
 
 /// The server says that bob, who is in the group, is no member. A device that comes in sends
