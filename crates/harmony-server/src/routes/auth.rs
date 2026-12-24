@@ -118,7 +118,7 @@ fn no_store(mut response: Response) -> Response {
 }
 
 /// The identity provider's page where the user adds and renames passkeys.
-async fn passkeys_page(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn passkeys_page(State(state): State<AppState>) -> Response {
     identity_provider_page(&state, "settings/account")
 }
 
@@ -135,26 +135,26 @@ async fn one_time_code_page(
     if !is_code {
         return Err(ApiError::new(ErrorCode::NotFound));
     }
-    identity_provider_page(&state, &format!("lc/{code}"))
+    Ok(identity_provider_page(&state, &format!("lc/{code}")))
 }
 
 /// A redirect to `page` of the bundled identity provider, as browsers reach it.
-fn identity_provider_page(state: &AppState, page: &str) -> Result<Response, ApiError> {
+fn identity_provider_page(state: &AppState, page: &str) -> Response {
     let Some(pocket_id) = state.config.pocket_id.as_ref() else {
         // A browser shows this: the apps open these addresses in a tab.
-        return Ok(super::invite_page::html(
+        return super::invite_page::html(
             StatusCode::NOT_FOUND,
             "Not available on this server",
             "<p>This server has no passkey page or one-time codes of its own. Change passkeys \
              at the identity provider you sign in with.</p>",
-        ));
+        );
     };
     let url = format!("{}/{page}", pocket_id.public_url.trim_end_matches('/'));
     let headers = [
         (header::LOCATION, url),
         (header::REFERRER_POLICY, "no-referrer".to_owned()),
     ];
-    Ok(no_store((StatusCode::FOUND, headers).into_response()))
+    no_store((StatusCode::FOUND, headers).into_response())
 }
 
 #[derive(Deserialize)]

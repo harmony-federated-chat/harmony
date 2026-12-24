@@ -6,7 +6,7 @@
 //! objects the client passes through unchanged.
 
 use harmony_client::chat::{
-    ChatErrorCode, Event, HostEvent, Member, Message, MessageBody, MessageContent, Pending, Role,
+    Event, HostEvent, Member, Message, MessageBody, MessageContent, Pending, Role,
     SubscriptionKeys, Webhook,
 };
 use harmony_e2ee::{ApprovalStatus, Verification};
