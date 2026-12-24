@@ -331,12 +331,13 @@ async fn a_device_from_before_approvals_leaves_the_groups_once_its_actor_has_a_r
         .unwrap();
     // Somebody new gives the host a reason to compare the group with its members.
     let lease = async || {
+        // Cleared first: a lease given between the two would be lost with its event.
+        w.events.clear();
         sqlx::query("DELETE FROM chat_leases WHERE group_id = $1")
             .bind(&gid)
             .execute(&w.pool)
             .await
             .unwrap();
-        w.events.clear();
         let carol = w.user();
         w.get(&carol, "/mls/key-packages/count").await;
         publish(&w, &carol, json!([root(&carol)])).await;

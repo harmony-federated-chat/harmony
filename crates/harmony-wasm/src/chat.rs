@@ -1824,7 +1824,7 @@ chat_methods! {
         |c| json(&c.find_dm(&peer).await.map_err(chat_error)?);
 
     /// Starts a DM with `peer` whose first message is `first` (it becomes the message request
-    /// if they do not know the account yet); an existing DM is returned as it is.
+    /// if they do not know the account yet); in an existing DM it is sent too.
     "startDm" fn start_dm(peer: String, first: String) -> "Promise<Channel>" =
         |c| json(&c.start_dm_with(&peer, None, Some(&first)).await.map_err(chat_error)?);
 

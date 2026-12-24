@@ -204,7 +204,7 @@ step("messages in a community channel are sent and read decrypted on every devic
 
 // A DM, and its decrypted event on Bob's side.
 // Bob gets a message request first (spec §3.3.1) and joins the DM when he accepts it.
-const dm = await a1.chat.createDm([bob.fid]);
+const dm = await a1.chat.startDm(bob.fid, "hello bob");
 const request = await until("the DM request", () =>
   b.events.find((e) => e.type === "dmRequest" && e.request.channel_id === dm.id)?.request,
 );
