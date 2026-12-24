@@ -433,7 +433,7 @@ async fn questions_for_marks_stand_in_line() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap()).with_server(DOMAIN, &url);
     let updated = resolver.updated();
     let session: SessionId = "s1".parse().unwrap();
     let fid = |i: usize| format!("u{i}@example.org").parse::<Fid>().unwrap();
