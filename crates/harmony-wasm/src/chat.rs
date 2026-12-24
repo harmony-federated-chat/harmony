@@ -786,6 +786,14 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
             js
         }
         ChatError::SessionExpired => named_error("SessionExpired", &err.to_string()),
+        ChatError::PeerUnavailable {
+            fid, unreachable, ..
+        } => {
+            let js = named_error("PeerUnavailable", &err.to_string());
+            let _ = js_sys::Reflect::set(&js, &"fid".into(), &fid.into());
+            let _ = js_sys::Reflect::set(&js, &"unreachable".into(), &(*unreachable).into());
+            js
+        }
         ChatError::NoVault => named_error("NoVault", &err.to_string()),
         ChatError::ChannelOpened => named_error("ChannelOpened", &err.to_string()),
         ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
@@ -1001,12 +1009,6 @@ chat_methods! {
     /// desktop, via `all_dms`), one per pair of actors, without requests.
     "listDms" fn list_dms() -> "Promise<Channel[]>" =
         |c| json(&c.all_dms().await.map_err(chat_error)?);
-
-    /// Creates a DM with `recipients` (FIDs).
-    "createDm" fn create_dm(recipients: Vec<String>, name: Option<String>) -> "Promise<Channel>" = |c| {
-        let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
-        json(&c.create_dm(&recipients, name.as_deref()).await.map_err(chat_error)?)
-    };
 
     /// The message requests in the inbox (DMs from someone new).
     "listDmRequests" fn list_dm_requests() -> "Promise<DmRequest[]>" =

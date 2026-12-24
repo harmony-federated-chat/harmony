@@ -379,6 +379,59 @@ impl ChatClient {
         })
     }
 
+    /// Starts a group DM with `recipients`, presenting persona `pid` if one is given. Every
+    /// recipient's provider is found first (else a `PeerUnavailable` error and nothing is made);
+    /// `not_asked` are those whose request failed afterwards.
+    #[wasm_bindgen(
+        js_name = createGroup,
+        unchecked_return_type = "Promise<{ channel: Channel; not_asked: string[] }>"
+    )]
+    pub fn create_group(
+        &self,
+        recipients: Vec<String>,
+        name: Option<String>,
+        pid: Option<String>,
+    ) -> js_sys::Promise {
+        let this = self.clone_handle();
+        future_to_promise(async move {
+            let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
+            let group = match pid {
+                None => {
+                    this.client
+                        .create_group(&recipients, name.as_deref(), None)
+                        .await
+                }
+                Some(pid) => {
+                    let (fid, session) = this.me()?;
+                    let serial = this.cert().serial().clone();
+                    let (id, profile) = own_persona(&this.personas_client()?, &pid).await?;
+                    let now = now_secs();
+                    let sign = |scope: &str| {
+                        let dm = scope
+                            .strip_prefix("dm:")
+                            .ok_or("unexpected persona scope")?;
+                        personas::dm_cert(
+                            &this.key,
+                            &fid,
+                            &session,
+                            &serial,
+                            &id,
+                            profile.clone(),
+                            dm,
+                            now,
+                        )
+                        .map_err(|e| e.to_string())
+                    };
+                    this.client
+                        .create_group(&recipients, name.as_deref(), Some(&sign))
+                        .await
+                }
+            }
+            .map_err(chat_error)?;
+            json(&json!({ "channel": group.channel, "not_asked": group.not_asked }))
+        })
+    }
+
     /// Gives the places whose persona certificate is half spent a fresh one.
     #[wasm_bindgen(js_name = renewPersonas, unchecked_return_type = "Promise<void>")]
     pub fn renew_personas(&self) -> js_sys::Promise {
