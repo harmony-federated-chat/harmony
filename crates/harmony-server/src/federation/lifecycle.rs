@@ -151,6 +151,48 @@ pub async fn recheck_due(state: &AppState) -> usize {
     ended.len()
 }
 
+/// Closes the connections of local sessions whose ID-Cert ran out. Returns how many.
+pub async fn end_expired_local(state: &AppState) -> usize {
+    let hub = state.gateway.hub();
+    let (fids, sessions): (Vec<String>, Vec<String>) = hub
+        .session_keys()
+        .iter()
+        .map(|k| (k.fid.to_string(), k.session.to_string()))
+        .unzip();
+    if fids.is_empty() {
+        return 0;
+    }
+    // Foreign sessions have no row here: theirs are `recheck_due`'s.
+    let expired: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT actor_fid, session_id FROM sessions \
+         WHERE (actor_fid, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[])) \
+         GROUP BY actor_fid, session_id \
+         HAVING bool_and(revoked_at IS NOT NULL OR COALESCE(id_cert_expires_at <= now(), false))",
+    )
+    .bind(fids)
+    .bind(sessions)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(expired) => expired,
+        Err(err) => {
+            tracing::error!(error = %err, "could not look for expired certificates");
+            return 0;
+        }
+    };
+    for (fid, session) in &expired {
+        if let (Ok(fid), Ok(session)) = (fid.parse(), session.parse()) {
+            hub.terminate_session(
+                &SessionKey::new(fid, session),
+                CloseCode::NotAuthenticated,
+                "certificate expired",
+            )
+            .await;
+        }
+    }
+    expired.len()
+}
+
 /// Starts the task that re-checks foreign devices for the life of the process.
 #[must_use]
 pub fn spawn_recheck(state: &AppState) -> tokio::task::JoinHandle<()> {
@@ -162,6 +204,7 @@ pub fn spawn_recheck(state: &AppState) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             recheck_due(&state).await;
+            end_expired_local(&state).await;
         }
     })
 }

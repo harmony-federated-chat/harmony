@@ -649,3 +649,53 @@ async fn key_rotation_invalidates_the_old_cert_but_renewal_does_not() {
         rotated.serial()
     );
 }
+
+// A connection does not outlive the certificate it was authenticated with.
+#[tokio::test]
+async fn a_connection_ends_when_its_certificate_expires() {
+    use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};
+    use harmony_server::gateway::{GatewayConfig, GatewayState, StaticServices};
+
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let fid = unique_fid();
+    let gateway = GatewayState::new(
+        GatewayConfig::default(),
+        Arc::new(GatewayAuth(fid.clone())),
+        Arc::new(StaticServices::default()),
+    );
+    let state = common::state(common::config(&[]), pool.clone()).with_gateway(gateway.clone());
+    let router = harmony_server::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    sqlx::query(
+        "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, session_id, \
+         id_cert_expires_at) VALUES ($1, $2, 'i', 's', 'laptop', now() + interval '1 hour')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(fid.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let url = format!("ws://{addr}/.p2/core/v1/gateway");
+    let (_client, mut events) = GatewayClient::connect_native(GatewayClientConfig::new(&url, "gw"));
+    let wait = std::time::Duration::from_secs(5);
+    let first = tokio::time::timeout(wait, events.next_event())
+        .await
+        .unwrap();
+    assert_eq!(first, Some(GatewayEvent::Connected { resumed: false }));
+    let key = harmony_server::gateway::SessionKey::new(fid.clone(), common::session("laptop"));
+    harmony_server::federation::lifecycle::end_expired_local(&state).await;
+    assert!(gateway.hub().is_connected(&key).await, "still valid");
+
+    sqlx::query("UPDATE sessions SET id_cert_expires_at = now() WHERE actor_fid = $1")
+        .bind(fid.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    harmony_server::federation::lifecycle::end_expired_local(&state).await;
+    assert!(!gateway.hub().has_session(&key));
+}

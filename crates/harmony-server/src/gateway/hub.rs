@@ -241,6 +241,12 @@ impl GatewayHub {
         lookup(&read(&self.inner.sessions), key).cloned()
     }
 
+    /// The sessions that are connected or waiting for a resume.
+    pub(crate) fn session_keys(&self) -> Vec<SessionKey> {
+        let sessions = read(&self.inner.sessions);
+        all(&sessions).iter().map(|e| e.key.clone()).collect()
+    }
+
     /// Whether the session exists, connected or waiting for a resume.
     #[must_use]
     pub fn has_session(&self, key: &SessionKey) -> bool {
