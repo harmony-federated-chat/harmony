@@ -70,17 +70,26 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+/// How long fetched keys are used before they are fetched again, so that a key the `IdP`
+/// withdraws stops being trusted.
+const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
+/// How long beyond that the old keys stay in use while the `IdP` cannot be asked.
+const JWKS_KEEP: Duration = Duration::from_secs(23 * 3600);
+
 /// A cache of the `IdP`'s signing keys.
 pub struct JwksCache {
     url: String,
     http: reqwest::Client,
     min_refetch: Duration,
+    max_age: Duration,
+    keep: Duration,
     state: Mutex<CacheState>,
 }
 
 struct CacheState {
     keys: JwkSet,
     fetched_at: Option<Instant>,
+    tried_at: Option<Instant>,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
@@ -100,9 +109,12 @@ impl JwksCache {
             url: url.into(),
             http,
             min_refetch,
+            max_age: JWKS_MAX_AGE,
+            keep: JWKS_KEEP,
             state: Mutex::new(CacheState {
                 keys: JwkSet { keys: Vec::new() },
                 fetched_at: None,
+                tried_at: None,
             }),
         }
     }
@@ -136,21 +148,46 @@ impl JwksCache {
         }
     }
 
+    /// Keys are fetched again after `max_age`, and dropped `keep` later if that fails.
+    #[must_use]
+    pub fn max_age(mut self, max_age: Duration, keep: Duration) -> Self {
+        (self.max_age, self.keep) = (max_age, keep);
+        self
+    }
+
+    /// The key `kid`, from a set that is fetched again when it is old or does not have it.
     async fn key(&self, kid: Option<&str>) -> Result<Jwk, TokenError> {
         let mut state = self.state.lock().await;
-        if let Some(key) = Self::find(&state.keys, kid) {
+        let age = state.fetched_at.map(|at| at.elapsed());
+        let cached = Self::find(&state.keys, kid);
+        if age.is_some_and(|age| age < self.max_age)
+            && let Some(key) = cached.clone()
+        {
             return Ok(key);
         }
-        let may_fetch = state
-            .fetched_at
-            .is_none_or(|at| at.elapsed() >= self.min_refetch);
-        if !may_fetch {
-            return Err(TokenError::UnknownKey);
+        // What is still good enough if the provider cannot be asked now.
+        let kept = cached.filter(|_| {
+            age.is_some_and(|age| age < self.max_age.saturating_add(self.keep))
+        });
+        if state
+            .tried_at
+            .is_some_and(|at| at.elapsed() < self.min_refetch)
+        {
+            return kept.ok_or(TokenError::UnknownKey);
         }
-        let keys = self.fetch().await?;
-        state.keys = keys;
-        state.fetched_at = Some(Instant::now());
-        Self::find(&state.keys, kid).ok_or(TokenError::UnknownKey)
+        let fetched = self.fetch().await;
+        // A failed first fetch may be tried again at once.
+        if fetched.is_ok() || state.fetched_at.is_some() {
+            state.tried_at = Some(Instant::now());
+        }
+        match fetched {
+            Ok(keys) => {
+                state.keys = keys;
+                state.fetched_at = Some(Instant::now());
+                Self::find(&state.keys, kid).ok_or(TokenError::UnknownKey)
+            }
+            Err(err) => kept.ok_or(err),
+        }
     }
 }
 
@@ -609,6 +646,46 @@ mod tests {
             .validate_id_token(&keys::sign(&claims()), &Expect::default(), NOW)
             .await;
         assert!(matches!(err, Err(TokenError::Jwks(_))));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_key_is_refused_once_the_set_is_old() {
+        let (url, jwks) = serve(keys::jwks(&["key-a"])).await;
+        let cache = JwksCache::new(url, crate::tls::client(), Duration::ZERO)
+            .max_age(Duration::from_millis(200), Duration::from_secs(60));
+        let v = IdTokenValidator::new(ISS, CLIENT, cache);
+        let token = keys::sign(&claims());
+        let e = Expect::default();
+        assert!(v.validate_id_token(&token, &e, NOW).await.is_ok());
+
+        *jwks.body.lock().unwrap() = keys::jwks(&["key-b"]);
+        assert!(v.validate_id_token(&token, &e, NOW).await.is_ok(), "fresh set");
+        assert_eq!(jwks.hits.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            v.validate_id_token(&token, &e, NOW).await.unwrap_err(),
+            TokenError::UnknownKey
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_set_is_kept_for_a_while_when_it_cannot_be_fetched() {
+        let (url, jwks) = serve(keys::jwks(&["key-a"])).await;
+        let cache = JwksCache::new(url, crate::tls::client(), Duration::ZERO)
+            .max_age(Duration::from_millis(100), Duration::from_millis(600));
+        let v = IdTokenValidator::new(ISS, CLIENT, cache);
+        let token = keys::sign(&claims());
+        let e = Expect::default();
+        assert!(v.validate_id_token(&token, &e, NOW).await.is_ok());
+
+        *jwks.body.lock().unwrap() = json!("broken");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(v.validate_id_token(&token, &e, NOW).await.is_ok(), "kept");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(matches!(
+            v.validate_id_token(&token, &e, NOW).await,
+            Err(TokenError::Jwks(_))
+        ));
     }
 
     fn logout_claims() -> Value {
