@@ -322,10 +322,7 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    async fn note_request_key_published(
-        &self,
-        statement: &RequestKeyStatement,
-    ) -> ChatResult<()> {
+    async fn note_request_key_published(&self, statement: &RequestKeyStatement) -> ChatResult<()> {
         let engine = self.engine.lock().await;
         engine.request_key_published(&statement.key_id)?;
         Self::save(&engine);

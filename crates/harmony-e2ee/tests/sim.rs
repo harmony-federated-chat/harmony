@@ -1237,7 +1237,12 @@ fn old_signing_keys_go_when_nothing_uses_them() {
     w.bind_channel(GENERAL, &gid);
     w.reconcile(&gid, &a1, std::slice::from_ref(&b), &[], false);
     w.pump();
-    let other = w.create_group(&a1, GroupKind::Scope, Some("01JE7R5C000000000000000009"), None);
+    let other = w.create_group(
+        &a1,
+        GroupKind::Scope,
+        Some("01JE7R5C000000000000000009"),
+        None,
+    );
     w.reconcile(&other, &a1, std::slice::from_ref(&b), &[], false);
     w.pump();
     let signers = |w: &mut World| {

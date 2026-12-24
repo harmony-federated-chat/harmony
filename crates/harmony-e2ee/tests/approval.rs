@@ -6,8 +6,8 @@
 
 mod common;
 
-use harmony_e2ee::approval::Statements;
 use common::{Ev, World};
+use harmony_e2ee::approval::Statements;
 use harmony_e2ee::wire::{CommitKind, GroupKind};
 use harmony_e2ee::{ApprovalStatus, E2eeError};
 

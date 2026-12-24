@@ -2319,7 +2319,9 @@ impl<S: Storage> E2eeEngine<S> {
     pub fn request_key(&self) -> Result<Option<RequestKeyPair>, E2eeError> {
         let current = self.current_request_key_id()?;
         let mut keys = self.stored_request_keys()?;
-        let at = keys.iter().position(|k| Some(&k.key_id) == current.as_ref());
+        let at = keys
+            .iter()
+            .position(|k| Some(&k.key_id) == current.as_ref());
         Ok(match at {
             Some(at) => Some(keys.swap_remove(at)),
             None => keys.pop(),

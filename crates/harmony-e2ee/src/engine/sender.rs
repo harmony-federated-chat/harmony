@@ -272,7 +272,7 @@ impl<S: Storage> E2eeEngine<S> {
                     .unwrap_or(SenderState::Pending)
             })
             .collect();
-        let last = signers.last().map(Signer::author).unwrap_or_default();
+        let last = signers.last().map_or_default(Signer::author);
         actors.shed(MAX_KEPT_BYTES, &last);
         states
     }

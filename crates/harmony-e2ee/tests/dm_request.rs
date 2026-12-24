@@ -174,13 +174,19 @@ fn a_served_statement_drops_only_unpublished_keys() {
     // Invented, older than everything, and not signed: nothing is deleted.
     let mut invented = second.statement.clone();
     invented.key_id = "00000000000000000000000000".into();
-    assert!(w.engine(&b1).keep_request_key(&invented, &resolver).is_err());
+    assert!(
+        w.engine(&b1)
+            .keep_request_key(&invented, &resolver)
+            .is_err()
+    );
     assert!(w.engine(&b1).holds_request_key(&k1).unwrap());
     assert!(w.engine(&b1).holds_request_key(&k2).unwrap());
 
     // K2 lost to K1 before it was published: it goes.
     let engine = w.engine(&b1);
-    engine.keep_request_key(&first.statement, &resolver).unwrap();
+    engine
+        .keep_request_key(&first.statement, &resolver)
+        .unwrap();
     assert!(!engine.holds_request_key(&k2).unwrap());
 
     // A published newer key stays, whatever old statement is served again.
@@ -189,6 +195,8 @@ fn a_served_statement_drops_only_unpublished_keys() {
     let k3 = third.pair.key_id.clone();
     let engine = w.engine(&b1);
     engine.request_key_published(&k3).unwrap();
-    engine.keep_request_key(&first.statement, &resolver).unwrap();
+    engine
+        .keep_request_key(&first.statement, &resolver)
+        .unwrap();
     assert!(engine.holds_request_key(&k3).unwrap());
 }
