@@ -224,7 +224,8 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
         if self.backend.get(guard).await?.is_some() {
             return Ok(Put::Guarded);
         }
-        if let Some(stored) = self.backend.get(name).await?
+        if !unsure.is_empty()
+            && let Some(stored) = self.backend.get(name).await?
             && unsure.contains(&stored)
             && let Some(n) = counter_of(&stored)
         {
@@ -620,6 +621,7 @@ impl Storage for EngineStore {
 pub struct MemoryBackend {
     entries: std::cell::RefCell<std::collections::HashMap<String, String>>,
     key_dropped: std::cell::Cell<bool>,
+    reads: std::cell::Cell<usize>,
     /// The next counted write is stored and reports an error all the same.
     fail_after_write: std::cell::Cell<bool>,
 }
@@ -629,6 +631,12 @@ impl MemoryBackend {
     #[must_use]
     pub fn key_dropped(&self) -> bool {
         self.key_dropped.get()
+    }
+
+    /// How often a record was read.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        self.reads.get()
     }
 
     /// The raw value under `key`.
@@ -655,7 +663,10 @@ impl Backend for MemoryBackend {
         &'a self,
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<Option<String>, KeyStoreError>> {
-        Box::pin(async move { Ok(self.raw(key)) })
+        Box::pin(async move {
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.raw(key))
+        })
     }
 
     fn put<'a>(
@@ -853,6 +864,16 @@ pub(crate) mod tests {
         backend: &Rc<MemoryBackend>,
     ) -> EncryptedStore<SealCipher, Rc<MemoryBackend>> {
         EncryptedStore::new(SealCipher(key.clone()), Rc::clone(backend))
+    }
+
+    #[test]
+    fn a_write_reads_the_record_only_after_an_error() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = store(&SealKey::generate(), &backend);
+        let (mut last, mut unsure) = (0, Vec::new());
+        ready(s.put_next("gone", "a", b"one", &mut last, &mut unsure)).unwrap();
+        // The guard only.
+        assert_eq!(backend.reads(), 1);
     }
 
     #[test]

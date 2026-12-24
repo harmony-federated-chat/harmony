@@ -199,6 +199,11 @@ fn check_sealed(request: &Value) -> ChatResult<()> {
     Ok(())
 }
 
+/// Whether `host` is a domain with an optional port: it is shown to the recipient.
+fn is_address(host: &str) -> bool {
+    host.len() <= 253 && harmony_core::fid::split_host(&host.to_ascii_lowercase()).is_ok()
+}
+
 /// `POST /inbox/{fid}` (spec §5.13): somebody started a DM with `recipient`.
 pub(crate) async fn deliver(
     state: &ChatState,
@@ -208,7 +213,7 @@ pub(crate) async fn deliver(
 ) -> ChatResult<StatusCode> {
     if !matches!(body.kind.as_str(), "dm" | "dm.request")
         || !is_ulid(&body.channel_id)
-        || body.host.is_empty()
+        || !is_address(&body.host)
     {
         return Err(ChatError::validation(
             "kind",

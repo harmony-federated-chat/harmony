@@ -57,6 +57,11 @@ fn may_connect(item: &InboxItem, in_use: &[String]) -> bool {
     domain_of(&item.from).is_ok_and(|d| d == item.host) || in_use.contains(&item.host)
 }
 
+/// Whether `host` is a domain with an optional port: the only thing that is shown or contacted.
+fn is_address(host: &str) -> bool {
+    host.len() <= 253 && harmony_core::fid::split_host(&host.to_ascii_lowercase()).is_ok()
+}
+
 /// The domain of a FID.
 fn domain_of(fid: &str) -> ChatResult<&str> {
     fid.rsplit_once('@')
@@ -129,7 +134,8 @@ impl<S: ClientStorage> Registry<S> {
             let query: Vec<(&str, String)> = after.iter().map(|a| ("after", a.clone())).collect();
             let page: Paged<InboxItem> =
                 home.api.typed(Method::GET, "/inbox", &query, None).await?;
-            items.extend(page.items);
+            // An older server takes any text as a host.
+            items.extend(page.items.into_iter().filter(|i| is_address(&i.host)));
             match page.next.as_ref().and_then(Value::as_str) {
                 Some(next) => after = Some(next.to_owned()),
                 None => return Ok(items),
@@ -572,6 +578,15 @@ mod tests {
         assert!(may_connect(&item("e.test"), &in_use));
         assert!(may_connect(&item("a.test"), &in_use));
         assert!(!may_connect(&item("evil.test"), &in_use));
+    }
+
+    #[test]
+    fn the_host_of_an_item_is_an_address() {
+        assert!(is_address("a.test"));
+        assert!(is_address("127.0.0.1:8080"));
+        assert!(!is_address("a.test, call 123"));
+        assert!(!is_address("http://a.test"));
+        assert!(!is_address(&format!("{}test", "abcdefg.".repeat(32))));
     }
 
     #[test]
