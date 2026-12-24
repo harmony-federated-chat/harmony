@@ -183,16 +183,6 @@ async fn a_thread_starts_from_a_message_and_keeps_its_messages_out_of_the_channe
     assert_eq!(got["last_message_id"], in2["id"]);
     let (_, all) = w.get(&bob, &format!("/channels/{cid}/threads")).await;
     assert_eq!(all["items"].as_array().unwrap().len(), 1);
-    // The kept count follows messages that are removed.
-    let gone = in1["id"].as_str().unwrap();
-    sqlx::query("DELETE FROM chat_messages WHERE id = $1")
-        .bind(gone)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    let (_, got) = w.get(&bob, &format!("/threads/{tid}")).await;
-    assert_eq!(got["message_count"], 1);
-
     // A thread of another channel is not reachable through this one.
     let other = channel(&w, &alice, &c, "text", "other").await;
     let env = w.envelope(&alice, &other, &group_of(&w, &other).await, 0);
@@ -215,6 +205,16 @@ async fn a_thread_starts_from_a_message_and_keeps_its_messages_out_of_the_channe
     let eve = w.user();
     let (s, _) = w.get(&eve, &format!("/threads/{tid}")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // The kept count follows messages that are removed.
+    let gone = in1["id"].as_str().unwrap();
+    sqlx::query("DELETE FROM chat_messages WHERE id = $1")
+        .bind(gone)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (_, got) = w.get(&bob, &format!("/threads/{tid}")).await;
+    assert_eq!(got["message_count"], 1);
 }
 
 #[tokio::test]
