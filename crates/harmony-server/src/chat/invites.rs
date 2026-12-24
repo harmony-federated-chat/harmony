@@ -424,19 +424,6 @@ async fn accept(
             "member": member.json(&community_id), "channel_id": invite.channel_id,
         })));
     }
-    let banned: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM chat_bans WHERE community_id = $1 AND fid = $2)",
-    )
-    .bind(&community_id)
-    .bind(&caller.fid)
-    .fetch_one(pool)
-    .await?;
-    if banned {
-        return Err(ChatError::new(
-            ChatCode::Banned,
-            "you are banned from this community",
-        ));
-    }
     if !invite.usable(now) {
         return Err(invalid());
     }
@@ -450,6 +437,39 @@ async fn accept(
             cert,
         )
         .await?;
+    }
+    // One step from the ban check to the new member, with the community held as `ban` holds it.
+    let mut tx = pool.begin().await?;
+    super::members::hold_community(&mut tx, &community_id).await?;
+    let banned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_bans WHERE community_id = $1 AND fid = $2)",
+    )
+    .bind(&community_id)
+    .bind(&caller.fid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if banned {
+        return Err(ChatError::new(
+            ChatCode::Banned,
+            "you are banned from this community",
+        ));
+    }
+    // Another accept of the same person may have come first: it costs no second use.
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_members WHERE community_id = $1 AND fid = $2)",
+    )
+    .bind(&community_id)
+    .bind(&caller.fid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if member {
+        drop(tx);
+        let access = access::community_access(&state, &caller.fid, &community_id).await?;
+        let count = access::member_count(pool, &community_id).await?;
+        return Ok(Json(json!({
+            "community": access.community.json(state.host(), count),
+            "member": access.member.json(&community_id), "channel_id": invite.channel_id,
+        })));
     }
     if access::member_count(pool, &community_id).await? >= i64::from(state.settings().max_members) {
         return Err(ChatError::limit("members per community"));
@@ -467,7 +487,7 @@ async fn accept(
     )
     .bind(&code)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if claimed == 0 {
@@ -485,8 +505,9 @@ async fn accept(
             .as_ref()
             .and_then(|c| serde_json::to_value(c).ok()),
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let access = access::community_access(&state, &caller.fid, &community_id).await?;
     let view = full_view(&state, &access).await?;
     state

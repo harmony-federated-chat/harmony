@@ -1226,3 +1226,40 @@ async fn no_channel_is_left_in_a_deleted_category() {
             .unwrap();
     assert_eq!(orphans, 0);
 }
+
+#[tokio::test]
+async fn a_ban_that_comes_while_a_join_is_under_way_holds() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let (_, invite) = w
+        .post(&alice, &format!("/communities/{id}/invites"), json!({}))
+        .await;
+    let code_ = invite["code"].as_str().unwrap().to_owned();
+    // Holds the community as `ban` does while the join is under way.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("/invites/{code_}/accept");
+    let join = w.post(&bob, &path, json!({}));
+    let ban = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query(
+            "INSERT INTO chat_bans (community_id, fid, banned_by, created_at) \
+             VALUES ($1, $2, $3, 0)",
+        )
+        .bind(&id)
+        .bind(&bob.fid)
+        .bind(&alice.fid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(join, ban);
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

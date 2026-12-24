@@ -383,6 +383,19 @@ struct BanBody {
     delete_messages_seconds: Option<i64>,
 }
 
+/// Holds the community's row until the transaction ends, so that joins and bans come one
+/// after the other.
+pub(crate) async fn hold_community(
+    db: &mut sqlx::PgConnection,
+    community_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(community_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 async fn ban(
     State(state): State<ChatState>,
     caller: Caller,
@@ -411,6 +424,8 @@ async fn ban(
         check_target(&access, target)?;
     }
     let now = now_ms();
+    let mut tx = state.pool().begin().await?;
+    hold_community(&mut tx, &id).await?;
     sqlx::query(
         "INSERT INTO chat_bans (community_id, fid, reason, banned_by, created_at) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -421,8 +436,9 @@ async fn ban(
     .bind(&reason)
     .bind(&caller.fid)
     .bind(now)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     // A ban clears stored server mute and deafen (harmony-voice §2.2).
     sqlx::query("DELETE FROM voice_member_states WHERE community_id = $1 AND fid = $2")
         .bind(&id)
