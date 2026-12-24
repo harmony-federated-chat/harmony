@@ -53,9 +53,10 @@ const FOREIGN_APPROVED_RECHECK_MS: i64 = 600_000;
 /// How long after a certificate was invalidated: a client ends the session first and publishes
 /// the revocation after it.
 const INVALIDATED_RECHECK: Duration = Duration::from_secs(3);
-/// The most that the approvals of one actor since its newest root may take together. Twenty
-/// devices take a few dozen kilobytes. Revocations are not counted: taking away stays possible.
-const MAX_APPROVAL_BYTES: usize = 1024 * 1024;
+/// The most that the approvals of one actor since its newest root may take together. An
+/// ordinary one takes 10 KB, so about 600. Revocations are not counted: taking away stays
+/// possible.
+const MAX_APPROVAL_BYTES: usize = 6 * 1024 * 1024;
 /// Statements per request.
 const MAX_PER_REQUEST: usize = 50;
 

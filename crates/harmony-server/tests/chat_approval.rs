@@ -745,11 +745,14 @@ async fn neither_approvals_nor_revocations_can_push_the_others_out() {
     let Some(w) = World::approving().await else {
         return;
     };
-    // 500 approvals: another one is refused, a revocation is not, and neither is a new root.
+    // 700 approvals: another one is refused, a revocation is not, and neither is a new root.
     let (alice, others) = devices(&w, 2).await;
     let mut junk = others[0].1.clone();
     junk["signer"] = json!(b64u(&[0; 32]));
-    seed(&w, &alice.fid, "device", &junk, 497).await;
+    // Without the large fields, so that the number is reached before the size.
+    junk["subject_key"] = json!("");
+    junk["signature"] = json!("");
+    seed(&w, &alice.fid, "device", &junk, 697).await;
     let new = w.device_of(&alice);
     let one_more = approval(&alice, &new, "prompt");
     let answer = publish_stepped(&w, &alice, json!([one_more])).await;
@@ -1760,11 +1763,11 @@ async fn the_statements_kept_for_one_person_are_limited_in_size() {
     let Some(w) = World::approving().await else {
         return;
     };
-    // Far below 500 of them, but over 1 MiB together.
+    // Far below 700 of them, but over 6 MiB together.
     let (alice, others) = devices(&w, 1).await;
     let mut junk = others[0].1.clone();
     junk["signer"] = json!(b64u(&[0; 6000]));
-    seed(&w, &alice.fid, "device", &junk, 140).await;
+    seed(&w, &alice.fid, "device", &junk, 360).await;
     let new = w.device_of(&alice);
     let one_more = approval(&alice, &new, "prompt");
     let answer = publish_stepped(&w, &alice, json!([one_more])).await;
@@ -1774,5 +1777,18 @@ async fn the_statements_kept_for_one_person_are_limited_in_size() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let fresh = json!({ "statements": [root(&new)], "reset": true });
     let (status, body) = post_stepped(&w, &new, fresh).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn two_hundred_ordinary_approvals_leave_room_for_another() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let (alice, others) = devices(&w, 1).await;
+    seed(&w, &alice.fid, "device", &others[0].1, 200).await;
+    let new = w.device_of(&alice);
+    let one_more = approval(&alice, &new, "prompt");
+    let (status, body) = publish_stepped(&w, &alice, json!([one_more])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }

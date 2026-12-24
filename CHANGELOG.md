@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: requests to other servers no longer reach loopback, private, link-local, CGNAT or unique-local addresses. **A setup whose servers reach each other that way (one host, one home network, split DNS) needs `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true`.**
 - Server: withdrawn IdP keys stop being trusted; a replayed authorization code and an expired ID-Cert close the gateway connection; a session revoked while it identifies is not connected; stuck and oversized gateway connections are dropped; invalidation notices outlast a restart; a stranger's redirect confirmation no longer replaces a pending one; federation caches are bounded.
 - Server: webhook tokens, invite codes and login-link tokens are left out of the log.
-- Server: no presence after a ban, a join cannot overtake a ban, limits on refused messages, moderator alerts and reports, ownership passes to admitted members, and at most 1 MiB of device approvals is kept per actor.
+- Server: no presence after a ban, a join cannot overtake a ban, limits on refused messages, moderator alerts and reports, ownership passes to admitted members, and at most 6 MiB of device approvals (about 600) is kept per actor.
 - Server: the web client is served with a Content-Security-Policy, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 

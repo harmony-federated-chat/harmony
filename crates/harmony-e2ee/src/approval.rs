@@ -25,8 +25,9 @@ use crate::labels::{APPROVAL_VAULT_ED25519, APPROVAL_VAULT_ML_DSA, CTX_APPROVAL,
 use crate::signing::{sign_jcs, verify_jcs};
 use crate::{B64, E2eeError};
 
-/// Approvals per actor a verifier evaluates at most (§7).
-pub const MAX_STATEMENTS: usize = 500;
+/// Approvals per actor a verifier evaluates at most (§7): more than fit into the 6 MiB a
+/// provider takes.
+pub const MAX_STATEMENTS: usize = 700;
 /// Revocations per root that are kept at most (§7), not counting the first of each signer.
 pub const MAX_REVOCATIONS: usize = 50;
 /// Keys one revocation names at most.
@@ -1598,6 +1599,29 @@ mod tests {
             approve(&a, "s3", &c, 21),
         ];
         (a, b, c, st)
+    }
+
+    #[test]
+    fn everything_a_provider_serves_is_evaluated() {
+        const SERVED: usize = 6 * 1024 * 1024;
+        let (a, b) = (key(1), key(2));
+        let mut least = approve(&a, "", &b, 0);
+        (least.fid, least.via) = (String::new(), String::new());
+        let len = |st: &ApprovalStatement| serde_json::to_vec(st).unwrap().len();
+        assert!(MAX_STATEMENTS * len(&least) >= SERVED);
+        // As many ordinary ones as a provider takes, the root on top.
+        let n = SERVED / len(&approve(&a, "s000", &b, 20));
+        let mut items = vec![serde_json::to_value(root(&a, "s1", 10)).unwrap()];
+        for i in 0..n {
+            let st = approve(&a, &format!("s{:03}", i + 2), &b, 20);
+            items.push(serde_json::to_value(st).unwrap());
+        }
+        let statements = Statements::from_items(&items);
+        assert_eq!(statements.approvals.len(), n + 1);
+        let start = std::time::Instant::now();
+        let set = ApprovalSet::evaluate(FID, &statements, &View::at(NOW)).unwrap();
+        eprintln!("{} approvals evaluated in {:?}", n + 1, start.elapsed());
+        assert!(set.has_session(&format!("s{:03}", n + 1)));
     }
 
     #[test]
