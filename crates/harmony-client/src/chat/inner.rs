@@ -174,6 +174,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     told: StdMutex<HashMap<String, Told>>,
     group_changed: Notify,
     history_asked: StdMutex<HashMap<String, Instant>>,
+    /// The channels whose keys are about to be asked for.
+    history_due: StdMutex<HashSet<String>>,
     history_waiting: StdMutex<HistoryWaiting>,
     /// When a voice channel was last read again because its group did not fit it.
     pub(super) voice_misfit: StdMutex<Option<Instant>>,
@@ -235,6 +237,24 @@ const COMMIT_RETRY_PAUSES: [Duration; 3] = [
 
 /// How long a write of the key storage may take.
 const STORE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The shortest time between two requests for the keys of a channel.
+const HISTORY_PAUSE: Duration = Duration::from_secs(3);
+
+/// How long to wait before asking for the keys of `channel`, or `None` if that is planned
+/// already. `due` holds the channels with a plan, `last` when this one was asked for.
+fn plan_ask(
+    due: &mut HashSet<String>,
+    channel: &str,
+    last: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    due.insert(channel.to_owned()).then(|| {
+        last.map_or(Duration::ZERO, |last| {
+            HISTORY_PAUSE.saturating_sub(now.saturating_duration_since(last))
+        })
+    })
+}
 
 /// The edits kept for later, and the tries each gets.
 const MAX_QUEUED_EDITS: usize = 500;
@@ -362,6 +382,7 @@ impl<S: ClientStorage> Inner<S> {
             told: StdMutex::default(),
             group_changed: Notify::new(),
             history_asked: StdMutex::default(),
+            history_due: StdMutex::default(),
             history_waiting: StdMutex::default(),
             voice_misfit: StdMutex::default(),
             pending: StdMutex::default(),
@@ -448,12 +469,43 @@ impl<S: ClientStorage> Inner<S> {
         // The keys were not there when the request was made, or only some arrived: ask again
         // for what is still missing.
         for channel in without_key {
-            if let Err(err) = self.ensure_history(&channel, true).await {
-                tracing::debug!(%err, "history request failed");
-            }
+            self.ask_history_soon(channel);
         }
         // Last, because reading the waiting messages is what proves a shared key.
         self.upload_to_home_soon().await;
+    }
+
+    /// Asks for the keys of `channel` without holding up the caller, at most once in
+    /// [`HISTORY_PAUSE`]: a catch-up brings many rounds, one for each commit.
+    fn ask_history_soon(self: &Arc<Self>, channel: String) {
+        let last = (self
+            .history_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+            .get(&channel)
+            .copied();
+        let mut due = self.due_history();
+        let Some(wait) = plan_ask(&mut due, &channel, last, Instant::now()) else {
+            return;
+        };
+        drop(due);
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            if !wait.is_zero() {
+                crate::rt::sleep(wait).await;
+            }
+            this.due_history().remove(&channel);
+            // Forced: the pause is over, or only just.
+            if let Err(err) = this.ensure_history(&channel, true).await {
+                tracing::debug!(%err, "history request failed");
+            }
+        });
+    }
+
+    fn due_history(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.history_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn parked(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
@@ -945,6 +997,8 @@ impl<S: ClientStorage> Inner<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(channel_id);
+        self.parked().retain(|raw| raw["channel_id"] != channel_id);
+        self.late().retain(|d| d["channel_id"] != channel_id);
     }
 
     pub(super) fn cached(&self, channel_id: &str) -> Option<Channel> {
@@ -3131,7 +3185,7 @@ impl<S: ClientStorage> Inner<S> {
             if !force
                 && asked
                     .get(channel_id)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+                    .is_some_and(|t| t.elapsed() < HISTORY_PAUSE)
             {
                 return Ok(());
             }
@@ -3734,5 +3788,27 @@ mod tests {
         }
         assert!(waiting.add(asks("too", "one", "r")).is_none());
         assert_eq!(waiting.0.len(), HISTORY_WAITING);
+    }
+}
+
+#[cfg(test)]
+mod history_round_tests {
+    use super::*;
+
+    /// K15: however many rounds miss the keys of a channel, one request is on its way, and the
+    /// next one waits out the pause.
+    #[test]
+    fn many_rounds_ask_once_for_a_channel() {
+        let mut due = HashSet::new();
+        let start = Instant::now();
+        assert_eq!(plan_ask(&mut due, "c", None, start), Some(Duration::ZERO));
+        assert_eq!(plan_ask(&mut due, "c", None, start), None);
+        assert_eq!(plan_ask(&mut due, "d", None, start), Some(Duration::ZERO));
+        due.remove("c");
+        let later = start + Duration::from_secs(1);
+        assert_eq!(
+            plan_ask(&mut due, "c", Some(start), later),
+            Some(HISTORY_PAUSE - Duration::from_secs(1))
+        );
     }
 }
