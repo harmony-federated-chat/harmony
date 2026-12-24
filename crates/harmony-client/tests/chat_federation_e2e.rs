@@ -285,7 +285,10 @@ async fn group_with_carol(trio: &Trio) -> String {
 }
 
 /// The request for `dm_id` in the list of `client`, once it is there.
-async fn wait_request(client: &ChatClient<MemoryStore>, dm_id: &str) -> harmony_client::chat::DmRequest {
+async fn wait_request(
+    client: &ChatClient<MemoryStore>,
+    dm_id: &str,
+) -> harmony_client::chat::DmRequest {
     tokio::time::timeout(WAIT, async {
         loop {
             if let Ok(list) = client.list_dm_requests().await
@@ -304,7 +307,7 @@ async fn wait_request(client: &ChatClient<MemoryStore>, dm_id: &str) -> harmony_
 /// whoever added them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_dm_on_a_third_server_is_named_to_whoever_is_added() {
-    let Some(t) = trio().await else {
+    let Some(t) = Box::pin(trio()).await else {
         return;
     };
     let group = group_with_carol(&t).await;
@@ -327,7 +330,7 @@ async fn a_group_dm_on_a_third_server_is_named_to_whoever_is_added() {
 /// server is not contacted before the actor accepts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dm_item_naming_a_third_server_waits_to_be_accepted() {
-    let Some(t) = trio().await else {
+    let Some(t) = Box::pin(trio()).await else {
         return;
     };
     t.bob.0.set_dm_from("anyone").await.unwrap();

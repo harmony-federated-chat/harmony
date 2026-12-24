@@ -374,8 +374,7 @@ impl<S: ClientStorage> Registry<S> {
         let mut out = Vec::new();
         for item in &self.inbox().await? {
             // A `dm` item whose host is not followed unasked waits like a request (§3.3).
-            if item.kind == "dm.request"
-                || (item.kind == "dm" && !self.may_connect_for(item).await)
+            if item.kind == "dm.request" || (item.kind == "dm" && !self.may_connect_for(item).await)
             {
                 out.push(self.read_request(item).await);
             }

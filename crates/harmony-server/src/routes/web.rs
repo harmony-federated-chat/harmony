@@ -47,12 +47,13 @@ pub fn service(dir: &Path) -> Option<WebService> {
 fn policy(index: &str) -> HeaderValue {
     // Browsers hash the text with line ends made plain.
     let index = index.replace("\r\n", "\n");
-    let hashes: String = index
-        .split("<script>")
-        .skip(1)
-        .filter_map(|rest| rest.split_once("</script>"))
-        .map(|(script, _)| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script))))
-        .collect();
+    let mut hashes = String::new();
+    for rest in index.split("<script>").skip(1) {
+        if let Some((script, _)) = rest.split_once("</script>") {
+            let hash = STANDARD.encode(Sha256::digest(script));
+            hashes.extend([" 'sha256-", &hash, "'"]);
+        }
+    }
     let policy = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{hashes}; \
          style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src 'self' blob:; \
