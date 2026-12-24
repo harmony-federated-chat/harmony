@@ -2810,10 +2810,11 @@ impl<S: ClientStorage> Inner<S> {
 
     /// [`Self::external_join`] under the group's guard.
     async fn join_group(self: &Arc<Self>, gid: &B64, kind: CommitKind) -> ChatResult<()> {
-        for _ in 0..3 {
+        // Others may be changing the group all the time.
+        for tries in 1..=8 {
             match self.external_join_once(gid, kind).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => {}
+                Ok(false) => crate::rt::sleep(Duration::from_millis(50 * tries)).await,
                 Err(err) => {
                     // The host does not want this device in the group (any more); if that
                     // changes, it says so with `mls.join_needed` or `ready`.
@@ -2866,14 +2867,19 @@ impl<S: ClientStorage> Inner<S> {
                 self.keys_updated().await;
                 Ok(true)
             }
-            Err(err) if is_refusal(&err) => {
+            // A conflict is asked about below: another commit won, or this one did in an
+            // earlier request.
+            Err(err)
+                if is_refusal(&err)
+                    && !matches!(err.code(), Some(ChatErrorCode::CommitConflict)) =>
+            {
                 engine.external_join_rejected(gid, &req.commit)?;
                 Self::save(&engine);
                 Err(err)
             }
             Err(err) => {
                 drop(engine);
-                tracing::warn!(%err, "the answer to an external join is unknown; asking the host");
+                tracing::warn!(%err, "it is unknown who won with an external join; asking the host");
                 match self.settle_unanswered_join(gid).await {
                     Ok(joined) => Ok(joined),
                     Err(again) => {

@@ -1752,7 +1752,7 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut held = 0;
         let mut misfits = 0;
         let mut joining = 0;
-        let mut tries = 0;
+        let mut tries: u64 = 0;
         while tries < 12 {
             tries += 1;
             let gid = host.channel_group(channel_id).await?;
@@ -1852,7 +1852,9 @@ impl<S: ClientStorage> ChatClient<S> {
                         host.set_group(channel_id, g);
                     }
                     host.catch_up(&envelope.group_id).await?;
-                    crate::rt::sleep(Duration::from_millis(150)).await;
+                    // Longer each time, about 11 s in all: whoever is to change the group may
+                    // be slow, however fast this device is.
+                    crate::rt::sleep(Duration::from_millis(150 * tries)).await;
                 }
                 Err(e) => return Err(e),
             }

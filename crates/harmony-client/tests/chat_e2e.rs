@@ -4170,6 +4170,31 @@ async fn media_log_has(media: &Arc<ScriptedMedia>, what: &str) {
     .await;
 }
 
+/// Whoever makes a community and goes straight into its voice channel gets in, although the
+/// encryption group is not there yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_voice_channel_can_be_joined_before_its_group_is_there() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut alice = w.device(&fid).await;
+    w.via = None;
+    faults.delay_next("POST", "/mls/groups", 1, Duration::from_secs(2));
+    let (community, _) = community(&alice).await;
+    let room = voice_channel(&alice, &community, "lounge").await;
+    let media = ScriptedMedia::new();
+    let info = alice
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    assert_eq!(info.state.fid, fid);
+    alice.stop();
+}
+
 #[tokio::test]
 async fn a_scripted_client_joins_renegotiates_and_leaves_a_voice_channel() {
     let Some(mut w) = World::new().await else {
@@ -5946,7 +5971,8 @@ async fn a_failed_vault_upload_is_repeated() {
     let mut seen = before;
     for _ in 0..60 {
         seen = one.c().vault_status().await.unwrap().record_count;
-        if seen > before {
+        // An upload that was under way before the faults may bring a key as well.
+        if seen > before && faults.0.lock().unwrap().iter().all(|f| f.left < 2) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -6014,6 +6040,54 @@ async fn a_lost_answer_to_an_external_join_still_works() {
     );
     alice.stop();
     bob.stop();
+}
+
+/// Somebody else's commit wins against a device that joins again: it tries again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_join_that_meets_another_commit_is_tried_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut bob = w.device(&bob_fid).await;
+    w.via = None;
+    let mut carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    let group = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT group_id, epoch FROM chat_groups WHERE community_id = $1",
+        )
+        .bind(&community_id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    };
+    let (gid, before) = group().await;
+    // Bob's commit is on its way while the one that adds carol comes in.
+    faults.delay_next("POST", "/commits", 1, Duration::from_secs(6));
+    let rejoin = {
+        let (bob, gid) = (bob.c().clone(), gid.clone());
+        tokio::spawn(async move { bob.rejoin_group_for_tests(&gid).await })
+    };
+    eventually("bob's commit is under way", || async {
+        faults.0.lock().unwrap()[0].left == 0
+    })
+    .await;
+    join(&alice, &community_id, &carol).await;
+    eventually("carol is added", || async { group().await.1 > before }).await;
+    assert!(!rejoin.is_finished(), "carol came in first");
+    rejoin.await.unwrap().unwrap();
+    bob.c().send_text(&general, "to alice").await.unwrap();
+    alice.expect_text(&general, "to alice").await;
+    alice.stop();
+    bob.stop();
+    carol.stop();
 }
 
 /// K3: a renewed certificate, given to the client with `refresh_identity`, is the one it signs

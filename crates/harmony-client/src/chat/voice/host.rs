@@ -739,6 +739,7 @@ impl<S: ClientStorage> Inner<S> {
     /// (`None`). `options` carry the mute and deafen to join with; a change of the user's during
     /// the request is sent once the join is installed. `app` is a join of the app, which, once
     /// installed, ends any rejoin under way.
+    #[allow(clippy::too_many_lines)]
     async fn voice_join_unless_superseded(
         self: &Arc<Self>,
         channel_id: &str,
@@ -760,7 +761,23 @@ impl<S: ClientStorage> Inner<S> {
         });
         let api = self.voice_api();
         let path = api_path!("/channels/{}/voice", channel_id);
-        let info: JoinInfo = api.typed(Method::POST, &path, &[], Some(&body)).await?;
+        // The group of a channel that was just made comes a moment after it.
+        let mut tries = 0;
+        let info: JoinInfo = loop {
+            match api.typed(Method::POST, &path, &[], Some(&body)).await {
+                Err(err)
+                    if tries < 25
+                        && matches!(err.code(), Some(crate::chat::ChatErrorCode::GroupPending)) =>
+                {
+                    tries += 1;
+                    crate::rt::sleep(Duration::from_millis(200)).await;
+                    if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
+                        return Ok(None);
+                    }
+                }
+                other => break other?,
+            }
+        };
         // Superseded during the request: nothing is made or cached for it, only the host's
         // connection is given back.
         if intents.is_some_and(|i| i != self.voice.intents.load(Ordering::SeqCst)) {
