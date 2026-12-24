@@ -73,12 +73,13 @@ impl Attachment {
     }
 
     /// Queues `event`, unless the connection is gone or reads too slowly: the queue is full,
-    /// or what waits in it would take more than `limit` bytes.
+    /// or what waits in it would take more than `limit` bytes. An event counts for half the
+    /// limit at most, so that one of any size arrives with what is sent around it.
     fn queue(&self, event: Sequenced, limit: usize) -> bool {
-        let size = event.size();
+        let size = event.size().min(limit / 2);
         let before = self.queued.fetch_add(size, Ordering::Relaxed);
         let charge = Charge(Arc::clone(&self.queued), size);
-        (before == 0 || before.saturating_add(size) <= limit)
+        before.saturating_add(size) <= limit
             && self
                 .tx
                 .try_send(Command::Event(event, Some(charge)))
@@ -416,8 +417,9 @@ impl GatewayHub {
         core.next_seq = next;
         event.s = Some(seq);
         self.inner.store.append(&entry.key, event.clone()).await;
+        // Half of what the buffer holds, so that it still has all of a queue that ran over.
         if let Some(attachment) = &core.attached
-            && !attachment.queue(event, self.inner.config.replay_buffer_bytes)
+            && !attachment.queue(event, self.inner.config.replay_buffer_bytes / 2)
         {
             // Slow or gone: drop the connection, the client resumes from the buffer.
             core.attached = None;
@@ -919,12 +921,40 @@ mod tests {
     async fn a_queue_over_the_byte_limit_detaches_the_connection() {
         let hub = small_buffer();
         let _a = hub.attach_fresh(&key("s1")).await;
-        for _ in 0..3 {
+        for _ in 0..2 {
             hub.publish_to_session(&key("s1"), large(3000)).await;
         }
         assert!(hub.is_connected(&key("s1")).await);
         hub.publish_to_session(&key("s1"), large(3000)).await;
         assert!(!hub.is_connected(&key("s1")).await);
+    }
+
+    #[tokio::test]
+    async fn an_event_over_the_byte_limit_arrives_with_what_is_queued_around_it() {
+        let hub = small_buffer();
+        let mut a = hub.attach_fresh(&key("s1")).await;
+        // As when a device subscribes: the acknowledgement, `ready`, then more.
+        for bytes in [10, 30_000, 100] {
+            hub.publish_to_session(&key("s1"), large(bytes)).await;
+        }
+        assert!(hub.is_connected(&key("s1")).await);
+        for _ in 0..3 {
+            next_event(&mut a).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queue_that_ran_over_is_resumed_from_the_buffer() {
+        let hub = small_buffer();
+        let _a = hub.attach_fresh(&key("s1")).await;
+        let mut sent = 0;
+        while hub.is_connected(&key("s1")).await {
+            hub.publish_to_session(&key("s1"), large(1500)).await;
+            sent += 1;
+            assert!(sent < 100);
+        }
+        // The client had received none of them.
+        assert!(hub.attach_resume(&key("s1"), 0).await.is_ok());
     }
 
     #[tokio::test]
