@@ -482,8 +482,8 @@ impl<S: ClientStorage> Inner<S> {
             .history_asked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner))
-            .get(&channel)
-            .copied();
+        .get(&channel)
+        .copied();
         let mut due = self.due_history();
         let Some(wait) = plan_ask(&mut due, &channel, last, Instant::now()) else {
             return;
@@ -531,18 +531,15 @@ impl<S: ClientStorage> Inner<S> {
             "edit": edit,
         });
         let mut late = self.late();
-        match late.iter().position(|d| d["message_id"] == message_id) {
-            Some(at) => {
-                if late[at]["edit"]["client_ts"].as_u64() < Some(edit.client_ts) {
-                    late[at] = data;
-                }
+        if let Some(at) = late.iter().position(|d| d["message_id"] == message_id) {
+            if late[at]["edit"]["client_ts"].as_u64() < Some(edit.client_ts) {
+                late[at] = data;
             }
-            None => {
-                if late.len() >= MAX_QUEUED_EDITS {
-                    late.remove(0);
-                }
-                late.push(data);
+        } else {
+            if late.len() >= MAX_QUEUED_EDITS {
+                late.remove(0);
             }
+            late.push(data);
         }
     }
 
@@ -1660,10 +1657,7 @@ impl<S: ClientStorage> Inner<S> {
             });
         }
         // Edits that waited when the retries ran out are tried again.
-        if !self.queued_edits().is_empty()
-            || !self.parked().is_empty()
-            || !self.late().is_empty()
-        {
+        if !self.queued_edits().is_empty() || !self.parked().is_empty() || !self.late().is_empty() {
             self.retry_pending_soon();
         }
         // Ready waits a moment for the groups and no longer: what is not up to date by then (a
@@ -3262,6 +3256,45 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// The newest edit of the message `env` that can be read, of the one the host offers and
+    /// the one read before. A newer one that may become readable is kept to be shown later.
+    async fn read_edit(
+        &self,
+        raw: &Value,
+        env: &Envelope,
+        id: &str,
+    ) -> Option<(Envelope, Decrypted)> {
+        let offered = raw
+            .get("latest_edit")
+            .and_then(|v| serde_json::from_value::<Envelope>(v.clone()).ok());
+        let seen = self.seen_edits().get(id).cloned();
+        // An older one than was seen before, none, or one that is unreadable is not the latest.
+        let mut edits: Vec<Envelope> = offered.into_iter().chain(seen).collect();
+        edits.sort_by_key(|e| std::cmp::Reverse(e.client_ts));
+        let mut late = false;
+        for edit_env in edits {
+            if !is_for(&edit_env, EnvelopeKind::Edit, &env.channel_id, id)
+                || edit_env.author != env.author
+            {
+                continue;
+            }
+            let decrypted = self.decrypt(&edit_env).await;
+            if matches!(decrypted, Decrypted::Ready(_)) {
+                return Some((edit_env, decrypted));
+            }
+            if !late
+                && matches!(
+                    decrypted,
+                    Decrypted::PendingEpoch | Decrypted::PendingKey | Decrypted::PendingVerify
+                )
+            {
+                self.keep_late(&env.channel_id, id, &edit_env);
+                late = true;
+            }
+        }
+        None
+    }
+
     /// Builds a [`Message`] from a stored envelope with `latest_edit` and `reactions`.
     pub(crate) async fn message_from(&self, raw: &Value) -> ChatResult<Message> {
         if raw["kind"] == "webhook" {
@@ -3280,48 +3313,19 @@ impl<S: ClientStorage> Inner<S> {
             content = MessageContent::Rejected("not a message".into());
         }
         let id = env.id.clone().unwrap_or_default();
-        if let MessageContent::Ready(body) = &mut content {
-            let offered = raw
-                .get("latest_edit")
-                .and_then(|v| serde_json::from_value::<Envelope>(v.clone()).ok());
-            let seen = self.seen_edits().get(&id).cloned();
-            // An older one than was seen before, none, or one that is unreadable is not the latest.
-            let mut edits: Vec<&Envelope> = offered.iter().chain(&seen).collect();
-            edits.sort_by_key(|e| std::cmp::Reverse(e.client_ts));
-            let mut late = false;
-            for edit_env in edits {
-                if !is_for(edit_env, EnvelopeKind::Edit, &env.channel_id, &id)
-                    || edit_env.author != env.author
-                {
-                    continue;
-                }
-                let decrypted = self.decrypt(edit_env).await;
-                // The newest one that may still become readable is shown later.
-                if !late
-                    && matches!(
-                        decrypted,
-                        Decrypted::PendingEpoch
-                            | Decrypted::PendingKey
-                            | Decrypted::PendingVerify
-                    )
-                {
-                    self.keep_late(&env.channel_id, &id, edit_env);
-                    late = true;
-                }
-                if let Decrypted::Ready(r) = decrypted {
-                    self.note_edit(&id, edit_env);
-                    let edit = body_from(&r.payload.body, r.verification);
-                    body.text = edit.text;
-                    body.mentions = edit.mentions;
-                    body.verification = body.verification.with(edit.verification);
-                    if let Some((_, edit_signer, certificate)) = &mut signers {
-                        *edit_signer = Some((edit_env.client_ts, r.signer));
-                        *certificate = certificate.with(r.certificate);
-                    }
-                    edited = true;
-                    break;
-                }
+        if let MessageContent::Ready(body) = &mut content
+            && let Some((edit_env, Decrypted::Ready(r))) = self.read_edit(raw, &env, &id).await
+        {
+            self.note_edit(&id, &edit_env);
+            let edit = body_from(&r.payload.body, r.verification);
+            body.text = edit.text;
+            body.mentions = edit.mentions;
+            body.verification = body.verification.with(edit.verification);
+            if let Some((_, edit_signer, certificate)) = &mut signers {
+                *edit_signer = Some((edit_env.client_ts, r.signer));
+                *certificate = certificate.with(r.certificate);
             }
+            edited = true;
         }
         let mut kept = None;
         if let (MessageContent::Ready(body), Some((signer, edit, certificate))) =
@@ -3704,12 +3708,7 @@ impl<S: ClientStorage> Inner<S> {
 
     /// A live edit that cannot be read yet: its tries in the queue run out, so it is also kept
     /// until keys or commits arrive.
-    fn wait_for_edit(
-        self: &Arc<Self>,
-        original: &Value,
-        env: &Envelope,
-        decrypted: &Decrypted,
-    ) {
+    fn wait_for_edit(self: &Arc<Self>, original: &Value, env: &Envelope, decrypted: &Decrypted) {
         if original["author"] != env.author.as_str() {
             return;
         }
@@ -3808,7 +3807,7 @@ mod history_round_tests {
         let later = start + Duration::from_secs(1);
         assert_eq!(
             plan_ask(&mut due, "c", Some(start), later),
-            Some(HISTORY_PAUSE - Duration::from_secs(1))
+            HISTORY_PAUSE.checked_sub(Duration::from_secs(1))
         );
     }
 }

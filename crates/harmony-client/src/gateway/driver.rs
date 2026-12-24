@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use harmony_core::gateway::{
-    ChannelAction, ClientPayload, CloseCode, Envelope, Opcode, Identify, Resume, ServerPayload,
+    ChannelAction, ClientPayload, CloseCode, Envelope, Identify, Opcode, Resume, ServerPayload,
     ServiceChannel,
 };
 use tokio::sync::mpsc;
@@ -747,7 +747,11 @@ mod tests {
     #[tokio::test]
     async fn a_subscription_made_offline_reaches_a_resumed_session() {
         let server = Frames::default();
-        server.connections.lock().unwrap().extend([vec![ack()], vec![resumed(&[])], vec![]]);
+        server
+            .connections
+            .lock()
+            .unwrap()
+            .extend([vec![ack()], vec![resumed(&[])], vec![]]);
         let mut config = GatewayClientConfig::new("ws://x", "t");
         config.backoff_initial = 100 * MS;
         let (client, mut events) = GatewayClient::connect(server.clone(), config);
@@ -766,7 +770,9 @@ mod tests {
         client.close();
         let sent = server.sent.lock().unwrap();
         assert!(
-            sent[1].iter().any(|p| matches!(p, ClientPayload::ServiceChannel(c) if c.service == "late")),
+            sent[1]
+                .iter()
+                .any(|p| matches!(p, ClientPayload::ServiceChannel(c) if c.service == "late")),
             "{:?}",
             sent[1]
         );

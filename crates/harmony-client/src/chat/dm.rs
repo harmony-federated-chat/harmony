@@ -181,7 +181,10 @@ impl<S: ClientStorage> Registry<S> {
             return true;
         }
         let listed = self.spaces().await.unwrap_or_default();
-        may_connect(item, &listed.into_iter().map(|s| s.host).collect::<Vec<_>>())
+        may_connect(
+            item,
+            &listed.into_iter().map(|s| s.host).collect::<Vec<_>>(),
+        )
     }
 
     /// Reads the inbox: for every item, checks the DM on the named host (with an FSAT), adds
