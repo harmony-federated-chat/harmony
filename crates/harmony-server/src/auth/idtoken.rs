@@ -329,11 +329,7 @@ impl IdTokenValidator {
         if exp.saturating_add(LEEWAY_SECS) <= now {
             return Err(TokenError::Claim("exp"));
         }
-        // Bounded well below the time a used `jti` is remembered, also for tokens without `exp`.
-        if claims
-            .iat
-            .is_none_or(|iat| iat.saturating_add(MAX_LOGOUT_AGE_SECS) <= now)
-        {
+        if claims.iat.is_none() {
             return Err(TokenError::Claim("iat"));
         }
         if let Some(nonce) = expect.nonce
@@ -524,6 +520,13 @@ mod tests {
             let bad = with(claims(), missing, Value::Null);
             assert!(id_token(&keys::sign(&bad), &e).await.is_err(), "{missing}");
         }
+    }
+
+    #[tokio::test]
+    async fn accepts_an_id_token_that_is_not_fresh_but_not_expired() {
+        let old = with(claims(), "iat", json!(NOW - 1200));
+        let got = id_token(&keys::sign(&old), &Expect::default()).await;
+        assert!(got.is_ok(), "{got:?}");
     }
 
     #[tokio::test]
