@@ -44,7 +44,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::chat_json::{approval_name, host_event_json, message_json, push_keys};
+use crate::chat_json::{api_error_text, approval_name, host_event_json, message_json, push_keys};
 use crate::localstore::{EngineStore, Flusher, engine_record};
 use crate::prf::{self, named_error};
 use crate::web::{Session, WebKeyStore, js_error, to_js};
@@ -792,6 +792,19 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
         ChatError::BackupReplaced => named_error("BackupReplaced", &err.to_string()),
         ChatError::BackupKeyMissing => named_error("BackupKeyMissing", &err.to_string()),
         ChatError::BackupForeign => named_error("BackupForeign", &err.to_string()),
+        ChatError::Api {
+            status,
+            code,
+            message,
+            retry_after,
+            ..
+        } => {
+            let js: JsValue =
+                js_sys::Error::new(&api_error_text(code, message, *retry_after)).into();
+            // For the app to tell what asking again does not change.
+            let _ = js_sys::Reflect::set(&js, &"status".into(), &(*status).into());
+            js
+        }
         _ => js_error(&err),
     }
 }
