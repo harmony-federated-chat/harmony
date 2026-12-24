@@ -1003,9 +1003,9 @@ chat_methods! {
         |c| json(&c.all_dms().await.map_err(chat_error)?);
 
     /// Creates a DM with `recipients` (FIDs).
-    "createDm" fn create_dm(recipients: Vec<String>) -> "Promise<Channel>" = |c| {
+    "createDm" fn create_dm(recipients: Vec<String>, name: Option<String>) -> "Promise<Channel>" = |c| {
         let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
-        json(&c.create_dm(&recipients, None).await.map_err(chat_error)?)
+        json(&c.create_dm(&recipients, name.as_deref()).await.map_err(chat_error)?)
     };
 
     /// The message requests in the inbox (DMs from someone new).

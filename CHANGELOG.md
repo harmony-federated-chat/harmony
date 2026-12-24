@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: webhook tokens, invite codes and login-link tokens are left out of the log.
 - Server: no presence after a ban, a join cannot overtake a ban, limits on refused messages, moderator alerts and reports, ownership passes to admitted members, and at most 6 MiB of device approvals (about 600) is kept per actor.
 - Server: the web client is served with a Content-Security-Policy, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- Web bindings: a group conversation can be given a name.
 - Client library and web bindings: leave a community, list, block and unblock people, and count the other approved devices (for the question before logging out).
 - Client library: a newcomer on a slow server or phone can write at once; the message waits up to about 12 seconds for the device to be in the group instead of failing after 2.
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
