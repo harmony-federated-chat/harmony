@@ -172,7 +172,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     /// [`may_connect`], with the hosts in use now.
-    async fn may_connect_for(self: &Arc<Self>, item: &InboxItem) -> bool {
+    pub(crate) async fn may_connect_for(self: &Arc<Self>, item: &InboxItem) -> bool {
         let mut in_use = vec![self.home_domain.clone()];
         if self.connected(&item.host).is_some() {
             in_use.push(item.host.clone());
@@ -197,7 +197,11 @@ impl<S: ClientStorage> Registry<S> {
         // Hosts that did not answer in this pass: waited for once, not once for each item.
         let mut silent = HashSet::new();
         for item in self.inbox().await? {
-            if item.kind == "dm.request" {
+            // Connecting shows the host our address and account, and an item only claims where
+            // its DM is (§3.3): the sender's server, or one already in use. Any other is shown
+            // as a request, so the actor decides.
+            let ask = item.kind == "dm" && !self.may_connect_for(&item).await;
+            if item.kind == "dm.request" || ask {
                 // A request waits in the inbox for the actor's answer. Nothing is fetched from
                 // the sender's host or server until it is accepted (spec §3.3.1).
                 let fresh = self
@@ -212,9 +216,7 @@ impl<S: ClientStorage> Registry<S> {
                 continue;
             }
             if item.kind == "dm" {
-                // Connecting shows the host our address and account, and an item only claims
-                // where its DM is (§3.3): the sender's server, or one already in use.
-                if silent.contains(&item.host) || !self.may_connect_for(&item).await {
+                if silent.contains(&item.host) {
                     continue;
                 }
                 let Ok(host) = self.host(&item.host).await else {
@@ -335,11 +337,14 @@ impl<S: ClientStorage> ChatClient<S> {
                 Err(_) if domain_of(peer)? == self.registry.home_domain => Arc::clone(&self.inner),
                 Err(e) => return Err(e),
             };
+            // Where the DM is, which need not be this actor's server (a group someone else runs).
+            let host = self.on(&channel.id).host.clone();
             let request = self
                 .registry
                 .seal_request(
                     &provider,
                     peer,
+                    &host,
                     channel,
                     first.unwrap_or_default(),
                     persona_name.as_deref(),
@@ -347,7 +352,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 .await;
             self.post_inbox_item(
                 peer,
-                &self.registry.home_domain,
+                &host,
                 &channel.id,
                 &channel.kind,
                 request,

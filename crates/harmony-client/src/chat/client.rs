@@ -372,7 +372,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// The connection that serves object `id` (community, channel, DM): the host it was
     /// seen on, else the home server.
-    fn on(&self, id: &str) -> Arc<Inner<S>> {
+    pub(crate) fn on(&self, id: &str) -> Arc<Inner<S>> {
         self.registry
             .for_id(id)
             .unwrap_or_else(|| Arc::clone(&self.inner))

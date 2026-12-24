@@ -370,25 +370,25 @@ impl<S: ClientStorage> Inner<S> {
 
 impl<S: ClientStorage> Registry<S> {
     /// The requests in the inbox, opened.
-    pub(crate) async fn list_requests(&self) -> ChatResult<Vec<DmRequest>> {
+    pub(crate) async fn list_requests(self: &Arc<Self>) -> ChatResult<Vec<DmRequest>> {
         let mut out = Vec::new();
-        for item in self
-            .inbox()
-            .await?
-            .iter()
-            .filter(|i| i.kind == "dm.request")
-        {
-            out.push(self.read_request(item).await);
+        for item in &self.inbox().await? {
+            // A `dm` item whose host is not followed unasked waits like a request (§3.3).
+            if item.kind == "dm.request"
+                || (item.kind == "dm" && !self.may_connect_for(item).await)
+            {
+                out.push(self.read_request(item).await);
+            }
         }
         Ok(out)
     }
 
-    /// The inbox item `id` of kind `dm.request`.
+    /// The inbox item `id` of a request.
     pub(crate) async fn request_item(&self, id: &str) -> ChatResult<InboxItem> {
         self.inbox()
             .await?
             .into_iter()
-            .find(|i| i.id == id && i.kind == "dm.request")
+            .find(|i| i.id == id && matches!(i.kind.as_str(), "dm.request" | "dm"))
             .ok_or_else(|| ChatError::Api {
                 status: 404,
                 code: ChatErrorCode::NotFound,
@@ -438,6 +438,7 @@ impl<S: ClientStorage> Registry<S> {
         &self,
         provider: &Arc<Inner<S>>,
         peer: &str,
+        host: &str,
         channel: &Channel,
         text: &str,
         persona_name: Option<&str>,
@@ -465,7 +466,7 @@ impl<S: ClientStorage> Registry<S> {
             engine
                 .sign_request(
                     peer,
-                    &self.home_domain,
+                    host,
                     &channel.id,
                     &channel.kind,
                     name.as_deref(),

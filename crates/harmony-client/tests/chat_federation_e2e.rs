@@ -233,6 +233,123 @@ async fn pair_knowing(
     })
 }
 
+/// Alice (a.test), Bob (b.test) and Carol (c.test), and Dave, a second actor on a.test.
+struct Trio {
+    alice: Client,
+    bob: Client,
+    carol: Client,
+    dave: Client,
+    _nodes: (Node, Node, Node),
+}
+
+async fn trio() -> Option<Trio> {
+    let mesh = Arc::new(Mesh::default());
+    let a = Node::new("a.test", &mesh, &[]).await?;
+    let b = Node::new("b.test", &mesh, &[]).await?;
+    let c = Node::new("c.test", &mesh, &[]).await?;
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+        ("c.test".to_owned(), serve(&c).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    let (carol, dave) = (c.actor("carol").await, a.actor("dave").await);
+    let actors = [(&a, &alice), (&b, &bob), (&c, &carol), (&a, &dave)];
+    for (node, actor) in actors {
+        register_chat(actor, &urls[&node.domain], node).await;
+    }
+    let directory = Directory::new(&urls);
+    for (node, actor) in actors {
+        directory.add(node, actor);
+    }
+    Some(Trio {
+        alice: start("a.test", &alice, &urls, &directory).await,
+        bob: start("b.test", &bob, &urls, &directory).await,
+        carol: start("c.test", &carol, &urls, &directory).await,
+        dave: start("a.test", &dave, &urls, &directory).await,
+        _nodes: (a, b, c),
+    })
+}
+
+/// A group DM of a.test with Carol and Dave in it.
+async fn group_with_carol(trio: &Trio) -> String {
+    let group = trio
+        .alice
+        .0
+        .create_dm(&["carol@c.test", "dave@a.test"], Some("trip"))
+        .await
+        .unwrap();
+    accept_request(&trio.carol.0, &group.id).await;
+    expect_dm(&trio.carol.0, &group.id).await;
+    group.id
+}
+
+/// The request for `dm_id` in the list of `client`, once it is there.
+async fn wait_request(client: &ChatClient<MemoryStore>, dm_id: &str) -> harmony_client::chat::DmRequest {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(list) = client.list_dm_requests().await
+                && let Some(r) = list.into_iter().find(|r| r.channel_id == dm_id)
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the request never arrived")
+}
+
+/// The item for somebody added to a group DM names the server the group is on, not the one of
+/// whoever added them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_dm_on_a_third_server_is_named_to_whoever_is_added() {
+    let Some(t) = trio().await else {
+        return;
+    };
+    let group = group_with_carol(&t).await;
+    t.carol
+        .0
+        .add_dm_recipient(&group, "bob@b.test")
+        .await
+        .unwrap();
+    let request = wait_request(&t.bob.0, &group).await;
+    assert_eq!(request.host, "a.test");
+    assert_eq!(request.from, "carol@c.test");
+    t.bob.0.accept_dm_request(&request.id).await.unwrap();
+    expect_dm(&t.bob.0, &group).await;
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
+/// An item that skips the request but names a third server is shown as a request, and that
+/// server is not contacted before the actor accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_item_naming_a_third_server_waits_to_be_accepted() {
+    let Some(t) = trio().await else {
+        return;
+    };
+    t.bob.0.set_dm_from("anyone").await.unwrap();
+    let group = group_with_carol(&t).await;
+    t.carol
+        .0
+        .add_dm_recipient(&group, "bob@b.test")
+        .await
+        .unwrap();
+    let request = wait_request(&t.bob.0, &group).await;
+    assert_eq!(request.host, "a.test");
+    assert_eq!(t.bob.0.list_inbox().await.unwrap()[0].kind, "dm");
+    assert!(t.bob.0.process_inbox().await.unwrap().is_empty());
+    assert!(!t.bob.0.connected_hosts().contains(&"a.test".to_owned()));
+    t.bob.0.accept_dm_request(&request.id).await.unwrap();
+    expect_dm(&t.bob.0, &group).await;
+    assert!(t.bob.0.list_inbox().await.unwrap().is_empty());
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
 /// Waits until `client` lists a DM with `id`.
 async fn expect_dm(client: &ChatClient<MemoryStore>, id: &str) {
     let found = tokio::time::timeout(WAIT, async {
