@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use harmony_core::gateway::{
-    ChannelAction, ClientPayload, CloseCode, Envelope, Identify, Resume, ServerPayload,
+    ChannelAction, ClientPayload, CloseCode, Envelope, Opcode, Identify, Resume, ServerPayload,
     ServiceChannel,
 };
 use tokio::sync::mpsc;
@@ -64,6 +64,8 @@ struct Driver<C: Connector> {
     events: mpsc::Sender<GatewayEvent>,
     /// Services the application wants, re-subscribed after a fresh identify.
     desired: BTreeSet<String>,
+    /// Subscribed while there was no connection, so a resumed session does not know of them.
+    unsent: BTreeSet<String>,
     /// Whether a session exists that can be resumed.
     established: bool,
     /// The last sequence number received on the session.
@@ -85,6 +87,7 @@ pub(crate) async fn run<C: Connector>(
         commands,
         events,
         desired,
+        unsent: BTreeSet::new(),
         established: false,
         last_seq: None,
         attempt: 0,
@@ -191,8 +194,14 @@ impl<C: Connector> Driver<C> {
                         let _ = self.emit(GatewayEvent::Closed { code: None, reason: "closed by client".into() }).await;
                         return true;
                     }
-                    Some(Command::Subscribe(s)) => { self.desired.insert(s); }
-                    Some(Command::Unsubscribe(s)) => { self.desired.remove(&s); }
+                    Some(Command::Subscribe(s)) => {
+                        self.unsent.insert(s.clone());
+                        self.desired.insert(s);
+                    }
+                    Some(Command::Unsubscribe(s)) => {
+                        self.unsent.remove(&s);
+                        self.desired.remove(&s);
+                    }
                     Some(Command::Send(_)) => {}
                 },
             }
@@ -314,7 +323,13 @@ impl<C: Connector> Driver<C> {
             return Err(lost(None, "invalid message from server"));
         };
         let seq = envelope.s;
+        let opcode = envelope.op;
         let Ok(payload) = ServerPayload::from_envelope(envelope) else {
+            // An event this version cannot read: the server would send it again after every
+            // resume, so it is counted and passed over.
+            if seq.is_some() && opcode != u16::from(Opcode::IdentifyAck) {
+                return self.sequenced(conn, seq).await.map(|_| ());
+            }
             conn.close(CloseCode::InvalidPayload.into(), "invalid payload")
                 .await;
             return Err(lost(None, "invalid message from server"));
@@ -339,27 +354,30 @@ impl<C: Connector> Driver<C> {
                 for event in events {
                     let seq = event.s;
                     let Ok(payload) = ServerPayload::from_envelope(event) else {
+                        self.sequenced(conn, seq).await?;
                         continue;
                     };
                     self.dispatch(conn, seq, payload).await?;
                 }
+                // Only what the session lacks: subscribing again would bring `ready` again.
+                let unsent = std::mem::take(&mut self.unsent);
+                send_subscriptions(conn, unsent).await?;
             }
             payload => self.dispatch(conn, seq, payload).await?,
         }
         Ok(())
     }
 
-    /// Handles one sequenced event: drops duplicates, detects gaps, emits it.
-    async fn dispatch<K: Connection>(
+    /// Counts an event with sequence number `seq`; `false` if it was here already.
+    async fn sequenced<K: Connection>(
         &mut self,
         conn: &mut K,
         seq: Option<u64>,
-        payload: ServerPayload,
-    ) -> Result<(), Ended> {
+    ) -> Result<bool, Ended> {
         if let Some(seq) = seq {
             let expected = self.last_seq.map_or(1, |s| s + 1);
             if seq < expected {
-                return Ok(()); // duplicate
+                return Ok(false); // duplicate
             }
             if seq > expected && self.established {
                 // Events are missing: reconnect and resume from `last_seq`.
@@ -372,24 +390,27 @@ impl<C: Connector> Driver<C> {
             }
             self.last_seq = Some(seq);
         }
+        Ok(true)
+    }
+
+    /// Handles one sequenced event: drops duplicates, detects gaps, emits it.
+    async fn dispatch<K: Connection>(
+        &mut self,
+        conn: &mut K,
+        seq: Option<u64>,
+        payload: ServerPayload,
+    ) -> Result<(), Ended> {
+        if !self.sequenced(conn, seq).await? {
+            return Ok(());
+        }
         if matches!(payload, ServerPayload::IdentifyAck(_)) {
             self.established = true;
             self.attempt = 0;
             if !self.emit(GatewayEvent::Connected { resumed: false }).await {
                 return Err(Ended::Shutdown);
             }
-            for service in self.desired.clone() {
-                if send_channel(conn, ChannelAction::Subscribe, service)
-                    .await
-                    .is_err()
-                {
-                    return Err(Ended::Lost {
-                        code: None,
-                        reason: "send failed".into(),
-                    });
-                }
-            }
-            return Ok(());
+            self.unsent.clear();
+            return send_subscriptions(conn, self.desired.clone()).await;
         }
         if self.emit(GatewayEvent::Event(payload)).await {
             Ok(())
@@ -397,6 +418,24 @@ impl<C: Connector> Driver<C> {
             Err(Ended::Shutdown)
         }
     }
+}
+
+async fn send_subscriptions<K: Connection>(
+    conn: &mut K,
+    services: BTreeSet<String>,
+) -> Result<(), Ended> {
+    for service in services {
+        if send_channel(conn, ChannelAction::Subscribe, service)
+            .await
+            .is_err()
+        {
+            return Err(Ended::Lost {
+                code: None,
+                reason: "send failed".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn send_channel<K: Connection>(
@@ -443,6 +482,9 @@ mod tests {
     }
 
     use std::sync::{Arc, Mutex};
+
+    use harmony_core::gateway::{IdentifyAck, Opcode};
+    use serde_json::{Value, json};
 
     use super::super::transport::{BoxFuture, TransportError};
     use super::super::{GatewayClient, TokenProvider};
@@ -613,5 +655,153 @@ mod tests {
         }
         assert_eq!(react_to_close(None), Reaction::Resume);
         assert_eq!(react_to_close(Some(1006)), Reaction::Resume);
+    }
+
+    use std::collections::VecDeque;
+
+    /// A server that says these frames on each connection in turn, after the client's first
+    /// message, and then closes; `sent` is what the client said, by connection.
+    #[derive(Clone, Default)]
+    struct Frames {
+        connections: Arc<Mutex<VecDeque<Vec<String>>>>,
+        sent: Arc<Mutex<Vec<Vec<ClientPayload>>>>,
+    }
+
+    struct FramesConn {
+        server: Frames,
+        say: VecDeque<String>,
+        number: usize,
+        hello_sent: bool,
+    }
+
+    impl Connection for FramesConn {
+        fn send_text(&mut self, text: String) -> BoxFuture<'_, Result<(), TransportError>> {
+            Box::pin(async move {
+                let env = serde_json::from_str::<Envelope>(&text).unwrap();
+                let payload = ClientPayload::from_envelope(env).unwrap();
+                self.server.sent.lock().unwrap()[self.number].push(payload);
+                Ok(())
+            })
+        }
+
+        fn recv(&mut self) -> BoxFuture<'_, Frame> {
+            Box::pin(async move {
+                if !self.hello_sent {
+                    self.hello_sent = true;
+                    let hello = ServerPayload::Hello(Hello {
+                        heartbeat_interval: 60_000,
+                    });
+                    return Frame::Text(serde_json::to_string(&hello.to_envelope(None)).unwrap());
+                }
+                tokio::time::sleep(30 * MS).await;
+                if let Some(frame) = self.say.pop_front() {
+                    return Frame::Text(frame);
+                }
+                if self.server.connections.lock().unwrap().is_empty() {
+                    return std::future::pending().await;
+                }
+                Frame::Closed {
+                    code: Some(1006),
+                    reason: "scripted".into(),
+                }
+            })
+        }
+
+        fn close(&mut self, _: u16, _: &str) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    impl Connector for Frames {
+        type Conn = FramesConn;
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<FramesConn, TransportError>> {
+            Box::pin(async move {
+                let say = self.connections.lock().unwrap().pop_front();
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(Vec::new());
+                Ok(FramesConn {
+                    server: self.clone(),
+                    say: say.unwrap_or_default().into(),
+                    number: sent.len() - 1,
+                    hello_sent: false,
+                })
+            })
+        }
+    }
+
+    fn resumed(events: &[&str]) -> String {
+        let events: Vec<Value> = (events.iter())
+            .map(|e| serde_json::from_str(e).unwrap())
+            .collect();
+        json!({ "n": "core", "op": Opcode::Resumed as u16, "d": events }).to_string()
+    }
+
+    fn ack() -> String {
+        let ack = ServerPayload::IdentifyAck(IdentifyAck {
+            token: "session".to_owned(),
+        });
+        serde_json::to_string(&ack.to_envelope(Some(1))).unwrap()
+    }
+
+    /// K23: what was subscribed while offline is asked for after a resume too.
+    #[tokio::test]
+    async fn a_subscription_made_offline_reaches_a_resumed_session() {
+        let server = Frames::default();
+        server.connections.lock().unwrap().extend([vec![ack()], vec![resumed(&[])], vec![]]);
+        let mut config = GatewayClientConfig::new("ws://x", "t");
+        config.backoff_initial = 100 * MS;
+        let (client, mut events) = GatewayClient::connect(server.clone(), config);
+        let mut connected = 0;
+        while connected < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.next_event()).await {
+                Ok(Some(GatewayEvent::Disconnected { .. })) if connected == 1 => {
+                    client.subscribe("late");
+                }
+                Ok(Some(GatewayEvent::Connected { .. })) => connected += 1,
+                Ok(Some(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        tokio::time::sleep(20 * MS).await;
+        client.close();
+        let sent = server.sent.lock().unwrap();
+        assert!(
+            sent[1].iter().any(|p| matches!(p, ClientPayload::ServiceChannel(c) if c.service == "late")),
+            "{:?}",
+            sent[1]
+        );
+    }
+
+    /// K23: an event this version cannot read is counted and passed over, live and in a resume.
+    #[tokio::test]
+    async fn an_unknown_event_does_not_end_the_connection() {
+        let unknown = r#"{"n":"core","op":200,"s":2,"d":{}}"#;
+        let next = r#"{"n":"ext","op":1,"s":3,"d":{}}"#.replace("ext", "harmony-chat");
+        let later = r#"{"n":"core","op":200,"s":4,"d":{}}"#;
+        let last = r#"{"n":"harmony-chat","op":1,"s":5,"d":{}}"#;
+        for second in [None, Some(resumed(&[later, last]))] {
+            let server = Frames::default();
+            let mut connections = vec![vec![ack(), unknown.to_owned(), next.clone()]];
+            if let Some(second) = &second {
+                connections.push(vec![second.clone()]);
+            } else {
+                connections[0].extend([later.to_owned(), last.to_owned()]);
+            }
+            server.connections.lock().unwrap().extend(connections);
+            let mut config = GatewayClientConfig::new("ws://x", "t");
+            config.backoff_initial = MS;
+            let (client, mut events) = GatewayClient::connect(server.clone(), config);
+            let mut got = 0;
+            while got < 2 {
+                match tokio::time::timeout(Duration::from_secs(5), events.next_event()).await {
+                    Ok(Some(GatewayEvent::Event(_))) => got += 1,
+                    Ok(Some(_)) => {}
+                    other => panic!("{got}: {other:?}"),
+                }
+            }
+            client.close();
+            let connections = server.sent.lock().unwrap().len();
+            assert_eq!(connections, 1 + usize::from(second.is_some()));
+        }
     }
 }
