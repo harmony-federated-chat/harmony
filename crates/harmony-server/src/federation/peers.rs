@@ -41,6 +41,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Largest accepted list of device statements: 500 approvals of 10 kB and 50 revocations (§7).
 const MAX_APPROVALS_BYTES: usize = 8 * 1024 * 1024;
+/// One certificate with its cache information.
+const MAX_CERT_BYTES: usize = 64 * 1024;
 /// Fetches running at once to one server, and to all of them together. Somebody's slow or
 /// hostile server then holds only its own few, not the fetches to the others.
 const MAX_PER_DOMAIN: usize = 4;
@@ -399,6 +401,10 @@ impl HttpPeers {
 /// [`PeerError::Invalid`] if the certificate or the information is malformed.
 pub fn parse_bundle(value: &Value) -> Result<CertBundle, PeerError> {
     let invalid = |why: String| PeerError::Invalid(why);
+    // Kept in memory: a padded answer must not fill it.
+    if value.to_string().len() > MAX_CERT_BYTES {
+        return Err(invalid("certificate too large".into()));
+    }
     let mut object = value
         .as_object()
         .cloned()
@@ -489,7 +495,16 @@ impl Peers for HttpPeers {
 mod tests {
     use std::time::Duration;
 
-    use super::Fetches;
+    use super::{Fetches, PeerError, parse_bundle};
+
+    #[test]
+    fn a_padded_certificate_is_refused() {
+        let padded = serde_json::json!({ "idCert": "x".repeat(70_000) });
+        let Err(PeerError::Invalid(why)) = parse_bundle(&padded) else {
+            panic!("taken");
+        };
+        assert!(why.contains("too large"), "{why}");
+    }
 
     async fn starts(fetches: &Fetches, domain: &str) -> bool {
         tokio::time::timeout(Duration::from_millis(20), fetches.start(domain))
