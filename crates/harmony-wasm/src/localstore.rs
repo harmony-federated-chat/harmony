@@ -211,19 +211,34 @@ impl<C: Cipher, B: Backend> EncryptedStore<C, B> {
     }
 
     /// Like [`Self::put_unless`] for a record with a counter, of which `last` is the one this
-    /// store read or wrote last: it writes the next one.
+    /// store read or wrote last: it writes the next one. `unsure` holds what was sent and
+    /// answered with an error; if one of those is what is stored, it went in and counts.
     async fn put_next(
         &self,
         guard: &str,
         name: &str,
         plain: &[u8],
-        last: u64,
+        last: &mut u64,
+        unsure: &mut Vec<String>,
     ) -> Result<Put, KeyStoreError> {
         if self.backend.get(guard).await?.is_some() {
             return Ok(Put::Guarded);
         }
-        let text = self.sealed(name, plain, Some(last + 1)).await?;
-        self.backend.put_if(guard, name, &text, last).await
+        if let Some(stored) = self.backend.get(name).await?
+            && unsure.contains(&stored)
+            && let Some(n) = counter_of(&stored)
+        {
+            *last = n;
+            unsure.clear();
+        }
+        let text = self.sealed(name, plain, Some(*last + 1)).await?;
+        let put = self.backend.put_if(guard, name, &text, *last).await;
+        if put.is_err() {
+            // The newest few are enough: each errored write is followed by such a look.
+            unsure.truncate(3);
+            unsure.insert(0, text);
+        }
+        put
     }
 
     /// Removes the session saved under `name` and everything kept for it. With `session_id`
@@ -490,6 +505,9 @@ impl EngineStore {
         let (done, written) = watch::channel(Written::default());
         let writer = async move {
             let mut written = Written::default();
+            // What was sent since the last write that succeeded: an error does not say that
+            // nothing was written.
+            let mut unsure = Vec::new();
             while let Some(mut bytes) = rx.recv().await {
                 written.count += 1;
                 // Only the newest state matters.
@@ -498,10 +516,13 @@ impl EngineStore {
                     written.count += 1;
                 }
                 if !written.refused {
-                    written.error = match store.put_next(&gone_of(&name), &name, &bytes, last).await
-                    {
+                    let put = store
+                        .put_next(&gone_of(&name), &name, &bytes, &mut last, &mut unsure)
+                        .await;
+                    written.error = match put {
                         Ok(Put::Stored) => {
                             last += 1;
+                            unsure.clear();
                             None
                         }
                         Ok(Put::Guarded) => Some("this device was signed out".to_owned()),
@@ -599,6 +620,8 @@ impl Storage for EngineStore {
 pub struct MemoryBackend {
     entries: std::cell::RefCell<std::collections::HashMap<String, String>>,
     key_dropped: std::cell::Cell<bool>,
+    /// The next counted write is stored and reports an error all the same.
+    fail_after_write: std::cell::Cell<bool>,
 }
 
 impl MemoryBackend {
@@ -612,6 +635,11 @@ impl MemoryBackend {
     #[must_use]
     pub fn raw(&self, key: &str) -> Option<String> {
         self.entries.borrow().get(key).cloned()
+    }
+
+    /// Makes the next counted write go in and report an error.
+    pub fn fail_after_next_write(&self) {
+        self.fail_after_write.set(true);
     }
 
     /// Sets the raw value under `key`.
@@ -678,6 +706,9 @@ impl Backend for MemoryBackend {
                 return Ok(Put::Newer);
             }
             self.set_raw(key, value);
+            if self.fail_after_write.take() {
+                return Err(KeyStoreError("the transaction failed".into()));
+            }
             Ok(Put::Stored)
         })
     }
@@ -1067,6 +1098,21 @@ pub(crate) mod tests {
 
     fn engine_of(session: &StoredSession) -> String {
         engine_record(&session.fid, &session.session_id)
+    }
+
+    /// U10: a write that went in although it reported an error is not another tab's.
+    #[test]
+    fn a_write_that_went_in_with_an_error_is_known_as_ones_own() {
+        let backend = Rc::new(MemoryBackend::default());
+        let key = SealKey::generate();
+        let (engine, mut writer) = signed_in(&key, &backend, "default", &session());
+        persist(&engine, &mut writer, b"one").unwrap();
+        backend.fail_after_next_write();
+        assert!(persist(&engine, &mut writer, b"two").is_err());
+        persist(&engine, &mut writer, b"three").unwrap();
+        let record = engine_record(&session().fid, &session().session_id);
+        let (again, _) = ready(EngineStore::open(Rc::new(store(&key, &backend)), record)).unwrap();
+        assert_eq!(again.get("device").unwrap().as_deref(), Some(&b"three"[..]));
     }
 
     #[test]
