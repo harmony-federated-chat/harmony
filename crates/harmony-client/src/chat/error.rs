@@ -369,3 +369,99 @@ mod tests {
         );
     }
 }
+
+/// What the server refused, as a sentence to show (not the code and the status).
+#[must_use]
+pub fn api_error_text(code: &ChatErrorCode, message: &str, retry_after: Option<u64>) -> String {
+    let again = || match retry_after {
+        Some(1) => "Try again in 1 second.".to_owned(),
+        Some(n) => format!("Try again in {n} seconds."),
+        None => "Try again in a moment.".to_owned(),
+    };
+    match code {
+        ChatErrorCode::RateLimited => return format!("Too many requests. {}", again()),
+        ChatErrorCode::SlowMode => return format!("Slow mode is on. {}", again()),
+        _ => {}
+    }
+    let words = |name: &str| name.to_lowercase().replace('_', " ");
+    if let Some(limit) = message.strip_prefix("limit reached: ") {
+        return format!("A limit was reached ({}).", words(limit));
+    }
+    if let Some(bit) = message.strip_prefix("missing permission ") {
+        return format!("You do not have the permission for this ({}).", words(bit));
+    }
+    if message.is_empty() {
+        return format!("The server refused this ({code:?}).");
+    }
+    // A name of a field stays as it is.
+    let first = message.split([' ', ':']).next().unwrap_or_default();
+    let mut text = message.to_owned();
+    if !first.contains('_')
+        && let Some(c) = text.get_mut(..1)
+    {
+        c.make_ascii_uppercase();
+    }
+    if !text.ends_with(['.', '!', '?']) {
+        text.push('.');
+    }
+    text
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::{ChatErrorCode, api_error_text};
+
+    #[test]
+    fn a_refusal_of_the_server_is_a_sentence() {
+        use ChatErrorCode as Code;
+        let full = "your attachment storage on this server is full (1024 of 1024 MiB used)";
+        for (code, message, retry, want) in [
+            (
+                Code::QuotaExceeded,
+                full,
+                None,
+                "Your attachment storage on this server is full (1024 of 1024 MiB used).",
+            ),
+            (
+                Code::LimitReached,
+                "limit reached: pinned_messages",
+                None,
+                "A limit was reached (pinned messages).",
+            ),
+            (
+                Code::RateLimited,
+                "rate limited",
+                Some(7),
+                "Too many requests. Try again in 7 seconds.",
+            ),
+            (
+                Code::RateLimited,
+                "rate limited",
+                None,
+                "Too many requests. Try again in a moment.",
+            ),
+            (
+                Code::SlowMode,
+                "slow mode: wait before sending again",
+                Some(1),
+                "Slow mode is on. Try again in 1 second.",
+            ),
+            (
+                Code::MissingPermission,
+                "missing permission MANAGE_ROLES",
+                None,
+                "You do not have the permission for this (manage roles).",
+            ),
+            (Code::NotFound, "not found", None, "Not found."),
+            (
+                Code::ValidationFailed,
+                "attachment_ids: unattached blob",
+                None,
+                "attachment_ids: unattached blob.",
+            ),
+            (Code::Banned, "", None, "The server refused this (Banned)."),
+        ] {
+            assert_eq!(api_error_text(&code, message, retry), want);
+        }
+    }
+}

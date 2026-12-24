@@ -44,7 +44,8 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::chat_json::{api_error_text, approval_name, host_event_json, message_json, push_keys};
+use harmony_client::chat::api_error_text;
+use crate::chat_json::{approval_name, host_event_json, message_json, push_keys};
 use crate::localstore::{EngineStore, Flusher, engine_record};
 use crate::prf::{self, named_error};
 use crate::web::{Session, WebKeyStore, js_error, to_js};

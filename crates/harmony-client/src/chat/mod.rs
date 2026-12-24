@@ -59,7 +59,7 @@ pub use client::{
 };
 pub use dm::{InboxItem, canonical_dms};
 pub use dm_request::{DmRequest, DmSettings, RequestMessage, set_request_key_wait};
-pub use error::{ChatError, ChatErrorCode, ChatResult};
+pub use error::{ChatError, ChatErrorCode, ChatResult, api_error_text};
 pub use events::{Event, HostEvent, SignIn, translate_plain};
 pub use expressions::{CustomEmoji, Pin, PinRef, Sticker};
 pub use http::BASE_PATH;
