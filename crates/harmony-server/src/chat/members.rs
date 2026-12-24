@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -114,6 +116,11 @@ async fn update(
     Path((id, fid)): Path<(String, String)>,
     ChatJson(body): ChatJson<UpdateBody>,
 ) -> ChatResult<Json<Value>> {
+    state.limiter().check(
+        &format!("member-update:{}", caller.fid),
+        60,
+        Duration::from_secs(60),
+    )?;
     let access = access::community_access(&state, &caller.fid, &id).await?;
     let target = access::member(state.pool(), &id, &fid)
         .await?
@@ -128,12 +135,26 @@ async fn update(
         }
         nick = util::optional_text("nick", new_nick.as_deref(), 32)?;
     }
-    let before = util::visibility(&state, &id).await?;
-    let mut role_change = None;
-    if let Some(new_roles) = &body.roles {
+    let had: BTreeSet<&String> = target.roles.iter().collect();
+    let new_roles = body
+        .roles
+        .as_ref()
+        .filter(|new| new.iter().collect::<BTreeSet<_>>() != had);
+    if body.roles.is_some() {
         access.require(perms::MANAGE_ROLES)?;
+    }
+    // Nothing to change: no work and no event.
+    if nick == target.nick && new_roles.is_none() {
+        return Ok(Json(target.json(&id)));
+    }
+    // Who sees which channel depends on the roles, not on the nickname.
+    let before = match new_roles {
+        Some(_) => Some(util::visibility(&state, &id).await?),
+        None => None,
+    };
+    let mut role_change = None;
+    if let Some(new_roles) = new_roles {
         let wanted: BTreeSet<&String> = new_roles.iter().collect();
-        let had: BTreeSet<&String> = target.roles.iter().collect();
         for rid in wanted.symmetric_difference(&had) {
             let role = access
                 .roles
@@ -173,10 +194,7 @@ async fn update(
         .bind(&nick)
         .execute(state.pool())
         .await?;
-    if let Some(changes) = role_change.filter(|c| {
-        !c["added"].as_array().is_some_and(Vec::is_empty)
-            || !c["removed"].as_array().is_some_and(Vec::is_empty)
-    }) {
+    if let Some(changes) = role_change {
         audit::record(
             &state,
             &id,
@@ -213,8 +231,10 @@ async fn update(
     state
         .publish(&members, "member.update", member.json(&id))
         .await;
-    util::emit_visibility_diff(&state, &id, &before, &BTreeSet::new()).await?;
-    scope::reconcile_community(&state, &id).await?;
+    if let Some(before) = before {
+        util::emit_visibility_diff(&state, &id, &before, &BTreeSet::new()).await?;
+        scope::reconcile_community(&state, &id).await?;
+    }
     Ok(Json(member.json(&id)))
 }
 

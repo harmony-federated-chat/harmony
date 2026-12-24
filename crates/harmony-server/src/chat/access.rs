@@ -512,16 +512,65 @@ pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatRes
     };
     let roles = roles(pool, community_id).await?;
     let overwrites = effective_overwrites(pool, channel).await?;
-    Ok(admitted_members(state, &community)
-        .await?
+    let members = admitted_members(state, &community).await?;
+    Ok(viewers_among(&community, &roles, &members, &overwrites))
+}
+
+/// The members with `VIEW_CHANNEL` under `overwrites`.
+fn viewers_among(
+    community: &CommunityRow,
+    roles: &[RoleRow],
+    members: &[MemberRow],
+    overwrites: &[Overwrite],
+) -> Vec<String> {
+    members
         .iter()
         .filter(|m| {
-            let base = base_permissions(&community, &roles, m);
+            let base = base_permissions(community, roles, m);
             perms::is_all(base)
-                || channel_permissions(&community, base, m, &overwrites) & perms::VIEW_CHANNEL != 0
+                || channel_permissions(community, base, m, overwrites) & perms::VIEW_CHANNEL != 0
         })
         .map(|m| m.fid.clone())
-        .collect())
+        .collect()
+}
+
+/// A community loaded once, to compute who views each of its channels: what [`channel_viewers`]
+/// answers for one, without loading the members again for every channel.
+pub(crate) struct Viewing {
+    community: Option<CommunityRow>,
+    roles: Vec<RoleRow>,
+    members: Vec<MemberRow>,
+    pub channels: Vec<ChannelRow>,
+}
+
+impl Viewing {
+    pub async fn load(state: &ChatState, community_id: &str) -> ChatResult<Self> {
+        let pool = state.pool();
+        let community = community(pool, community_id).await?;
+        let members = match &community {
+            Some(community) => admitted_members(state, community).await?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            roles: roles(pool, community_id).await?,
+            channels: channels(pool, community_id).await?,
+            community,
+            members,
+        })
+    }
+
+    pub fn viewers(&self, channel: &ChannelRow) -> Vec<String> {
+        let Some(community) = &self.community else {
+            return Vec::new();
+        };
+        let parent = channel
+            .parent_id
+            .as_ref()
+            .filter(|_| channel.inherit_overwrites)
+            .and_then(|parent| self.channels.iter().find(|c| c.id == *parent));
+        let overwrites = inherited_overwrites(channel, parent);
+        viewers_among(community, &self.roles, &self.members, &overwrites)
+    }
 }
 
 /// The FIDs of the members of a community whom the federation policies admit.

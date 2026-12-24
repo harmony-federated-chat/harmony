@@ -23,7 +23,7 @@ use crate::gateway::{BoxFuture, GatewayState, Handled, ServiceHooks, SessionKey}
 /// A handle on the chat extension for the rest of the server. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct ChatHandle {
-    state: ChatState,
+    pub(super) state: ChatState,
 }
 
 impl ChatHandle {

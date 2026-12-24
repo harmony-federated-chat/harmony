@@ -527,11 +527,12 @@ async fn announce_joined(
     access: &super::access::CommunityAccess,
 ) -> ChatResult<()> {
     let at = now_ms();
+    let viewing = access::Viewing::load(state, &access.community.id).await?;
     for channel in util::visible_channels(state, access).await? {
         if !channel.is_text() {
             continue;
         }
-        let viewers = access::channel_viewers(state, &channel).await?;
+        let viewers = viewing.viewers(&channel);
         state
             .publish(
                 &viewers,

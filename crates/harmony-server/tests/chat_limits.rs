@@ -304,3 +304,113 @@ async fn the_sweep_removes_only_old_images_nothing_refers_to() {
     gone.sort_unstable();
     assert_eq!(gone, ["orphan"]);
 }
+
+fn overwrite(kind: &str, id: &str, allow: u64, deny: u64) -> Value {
+    json!({ "type": kind, "id": id, "allow": allow.to_string(), "deny": deny.to_string() })
+}
+
+async fn channel(w: &World, owner: &User, community: &str, body: Value) -> String {
+    let path = format!("/communities/{community}/channels");
+    let (s, ch) = w.post(owner, &path, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{ch}");
+    ch["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_changes_nothing_does_nothing() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (community, _, _) = club(&w, &alice, &[&bob, &carol]).await;
+    let role = w.role(&alice, &community, "r", 0).await;
+    w.give_role(&alice, &community, &carol, &[&role]).await;
+    let path = format!("/communities/{community}/members/{}", carol.fid);
+    let before = w.events.all().len();
+    // Bob may change nothing of Carol's, and asks for nothing.
+    let (s, member) = w.patch(&bob, &path, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{member}");
+    assert_eq!(member["fid"], carol.fid.as_str());
+    let (s, body) = w
+        .patch(&alice, &path, json!({ "nick": null, "roles": [role] }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(w.events.all().len(), before, "no event");
+
+    // A nickname is told once, and says nothing about channels.
+    let seen = w.events.for_actor(&bob.fid, "channel.update").len();
+    let (s, body) = w.patch(&alice, &path, json!({ "nick": "Caz" })).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["nick"], "Caz");
+    assert_eq!(w.events.for_actor(&bob.fid, "member.update").len(), 2);
+    assert_eq!(w.events.for_actor(&bob.fid, "channel.update").len(), seen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_changes_are_rate_limited() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let (community, _, _) = club(&w, &alice, &[&bob]).await;
+    let path = format!("/communities/{community}/members/{}", bob.fid);
+    for _ in 0..60 {
+        let (s, body) = w.patch(&bob, &path, json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+    }
+    let (s, body) = w.patch(&bob, &path, json!({})).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// Computing all channels of a community at once gives what each channel alone gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
+    use harmony_server::chat::perms::{SEND_MESSAGES, VIEW_CHANNEL};
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (dave, mallory) = (w.user(), w.user_on("evil.test"));
+    let (community, _, _) = club(&w, &alice, &[&bob, &carol, &dave, &mallory]).await;
+    let mods = w.role(&alice, &community, "mods", 0).await;
+    let admins = w
+        .role(&alice, &community, "admins", harmony_server::chat::perms::ADMINISTRATOR)
+        .await;
+    w.give_role(&alice, &community, &bob, &[&mods]).await;
+    w.give_role(&alice, &community, &dave, &[&admins]).await;
+    let private = overwrite("role", &community, 0, VIEW_CHANNEL);
+    let category = channel(
+        &w,
+        &alice,
+        &community,
+        json!({ "type": "category", "name": "staff",
+                "overwrites": [private, overwrite("role", &mods, VIEW_CHANNEL, 0)] }),
+    )
+    .await;
+    for (name, extra) in [
+        ("inherits", json!({ "parent_id": category })),
+        (
+            "own",
+            json!({ "parent_id": category, "inherit_overwrites": false,
+                    "overwrites": [private, overwrite("member", &carol.fid, VIEW_CHANNEL, 0)] }),
+        ),
+        ("open", json!({ "parent_id": category, "inherit_overwrites": false })),
+        (
+            "not-carol",
+            json!({ "overwrites": [overwrite("member", &carol.fid, SEND_MESSAGES, VIEW_CHANNEL)] }),
+        ),
+    ] {
+        let mut body = json!({ "type": "text", "name": name });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        channel(&w, &alice, &community, body).await;
+    }
+    let block = json!({ "federation_policy": { "mode": "blocklist", "domains": ["evil.test"] } });
+    let (s, body) = w
+        .patch(&alice, &format!("/communities/{community}"), block)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    let (at_once, each) = harmony_server::chat::testing::visibility_both(&w.handle, &community)
+        .await
+        .unwrap();
+    assert_eq!(at_once, each);
+    let sizes: std::collections::BTreeSet<usize> = each.values().map(|v| v.len()).collect();
+    assert!(sizes.len() >= 2, "{sizes:?}");
+    assert!(each.values().all(|v| !v.contains(&mallory.fid)));
+}

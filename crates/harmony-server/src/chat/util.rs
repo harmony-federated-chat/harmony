@@ -149,9 +149,10 @@ pub type Visibility = BTreeMap<String, BTreeSet<String>>;
 /// Snapshot of the viewers of every channel and category of a community.
 pub async fn visibility(state: &ChatState, community_id: &str) -> ChatResult<Visibility> {
     let mut map = BTreeMap::new();
-    for channel in access::channels(state.pool(), community_id).await? {
-        let viewers = access::channel_viewers(state, &channel).await?;
-        map.insert(channel.id, viewers.into_iter().collect());
+    let viewing = access::Viewing::load(state, community_id).await?;
+    for channel in &viewing.channels {
+        let viewers = viewing.viewers(channel);
+        map.insert(channel.id.clone(), viewers.into_iter().collect());
     }
     Ok(map)
 }

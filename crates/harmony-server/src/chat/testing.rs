@@ -14,7 +14,26 @@ use crate::gateway::{
     AuthError, AuthenticatedSession, BoxFuture, SessionAuthenticator, SessionKey,
 };
 
-use super::{ChatHandle, error::ChatResult, scope};
+use super::{ChatHandle, access, error::ChatResult, scope, util};
+
+/// Who can view which channel of the community, computed in one pass as [`super::util`] does it
+/// for its diffs, and channel by channel. The two must agree.
+///
+/// # Errors
+///
+/// The database error.
+pub async fn visibility_both(
+    handle: &ChatHandle,
+    community_id: &str,
+) -> ChatResult<(util::Visibility, util::Visibility)> {
+    let state = &handle.state;
+    let mut each = util::Visibility::new();
+    for channel in access::channels(state.pool(), community_id).await? {
+        let viewers = access::channel_viewers(state, &channel).await?;
+        each.insert(channel.id, viewers.into_iter().collect());
+    }
+    Ok((util::visibility(state, community_id).await?, each))
+}
 
 /// Whether `fid` is served the group, asked both ways: for that one actor, and by looking it up
 /// among all who are served. The two must agree.
