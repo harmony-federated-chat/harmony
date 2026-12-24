@@ -37,6 +37,9 @@ const ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 /// Distinct reaction tags per message (spec §7).
 pub const MAX_REACTION_TAGS: i64 = 20;
 
+/// The most edits kept of one message.
+const MAX_EDITS: i64 = 100;
+
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route(
@@ -298,18 +301,51 @@ async fn edits(
     State(state): State<ChatState>,
     caller: Caller,
     Path((cid, mid)): Path<(String, String)>,
+    Query(page): Query<Page>,
 ) -> ChatResult<Json<Value>> {
+    // Without a query, everything a message keeps.
+    let limit = page.limit(MAX_EDITS, MAX_EDITS)?;
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     fetch_one(&state, &cid, &mid, access.history_floor()).await?;
-    let rows: Vec<MessageRow> = sqlx::query_as(&format!(
-        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE kind = 'edit' AND target_id = $1 ORDER BY id"
+    let mut rows: Vec<MessageRow> = sqlx::query_as(&format!(
+        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE kind = 'edit' AND target_id = $1 \
+         AND ($2::text IS NULL OR id > $2) ORDER BY id LIMIT $3"
     ))
     .bind(&mid)
+    .bind(&page.after)
+    .bind(limit + 1)
     .fetch_all(state.pool())
     .await?;
-    Ok(Json(
-        json!({ "items": rows.iter().map(MessageRow::json).collect::<Vec<_>>() }),
-    ))
+    let kept = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > kept;
+    rows.truncate(kept);
+    let next = rows.last().filter(|_| more).map(|r| r.id.clone());
+    Ok(Json(json!({
+        "items": rows.iter().map(MessageRow::json).collect::<Vec<_>>(),
+        "next": next,
+    })))
+}
+
+/// Keeps the first edit of a message and the latest ones, [`MAX_EDITS`] in all. What a dropped
+/// edit attached stays with the message.
+async fn cut_edits(state: &ChatState, mid: &str) -> ChatResult<()> {
+    sqlx::query(
+        "WITH gone AS ( \
+             SELECT id FROM ( \
+                 SELECT id, row_number() OVER (ORDER BY id) AS oldest, \
+                        row_number() OVER (ORDER BY id DESC) AS newest \
+                 FROM chat_messages WHERE kind = 'edit' AND target_id = $1 \
+             ) e WHERE oldest > 1 AND newest >= $2 \
+         ), moved AS ( \
+             UPDATE chat_attachments SET message_id = $1 WHERE message_id IN (SELECT id FROM gone) \
+         ) \
+         DELETE FROM chat_messages WHERE id IN (SELECT id FROM gone)",
+    )
+    .bind(mid)
+    .bind(MAX_EDITS)
+    .execute(state.pool())
+    .await?;
+    Ok(())
 }
 
 /// Spec §5.9.2 steps 2 and 3: group, epoch, roster and the outer signature.
@@ -774,6 +810,7 @@ async fn edit(
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
     let row = insert(&state, &cid, &req, &[], verified, &Placement::Channel).await?;
+    cut_edits(&state, &mid).await?;
     let viewers = access::channel_viewers(&state, &access.channel).await?;
     let json = row.json();
     state

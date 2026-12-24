@@ -117,8 +117,14 @@ pub(crate) async fn rescope(db: &mut PgConnection, community_id: &str) -> ChatRe
 /// Repairs what a change that failed half-way left: channels whose scope is not the one of their
 /// overwrites, and scope groups no channel uses.
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
+    // One channel of each kind that can differ (the same category or overwrites and the same
+    // stored scope give the same answer), and the categories they look up.
     let channels: Vec<ChannelRow> = sqlx::query_as(&format!(
-        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id IS NOT NULL"
+        "(SELECT DISTINCT ON (community_id, scope_id, parent_id, inherit_overwrites, overwrites) \
+          {CHANNEL_COLS} FROM chat_channels \
+          WHERE community_id IS NOT NULL AND type IN ('text', 'announcement', 'forum', 'voice')) \
+         UNION ALL SELECT {CHANNEL_COLS} FROM chat_channels \
+          WHERE community_id IS NOT NULL AND type = 'category'"
     ))
     .fetch_all(state.pool())
     .await?;

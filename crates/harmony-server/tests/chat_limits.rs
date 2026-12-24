@@ -414,3 +414,76 @@ async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
     assert!(sizes.len() >= 2, "{sizes:?}");
     assert!(each.values().all(|v| !v.contains(&mallory.fid)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_keeps_a_limited_number_of_edits_read_in_pages() {
+    let w = world!();
+    let alice = w.user();
+    let (_, general, group) = club(&w, &alice, &[]).await;
+    let env = w.envelope(&alice, &general, &group, 0);
+    let (s, message) = w.send_envelope(&alice, &general, &env).await;
+    assert_eq!(s, StatusCode::CREATED, "{message}");
+    let mid = message["id"].as_str().unwrap();
+    // Older than any ID the server gives out, and more than are kept.
+    let old = |n: usize| format!("000000000000000000{n:08}");
+    for n in 0..120 {
+        run(
+            &w,
+            "INSERT INTO chat_messages (id, channel_id, kind, target_id, author, session_id, \
+             cert_serial, group_id, epoch, nonce, ciphertext, client_ref, client_ts, signature, \
+             created_at) SELECT $1 || id, channel_id, 'edit', id, author, session_id, cert_serial, \
+             group_id, epoch, nonce, ciphertext, $1 || id, 0, signature, 0 \
+             FROM chat_messages WHERE id = $2",
+            &[&old(n), mid],
+        )
+        .await;
+    }
+    // A file the second edit added.
+    let dropped = format!("{}{mid}", old(1));
+    let file = harmony_server::chat::ulid();
+    run(
+        &w,
+        "INSERT INTO chat_attachments (id, channel_id, uploader, size, sha256, message_id, created_at) \
+         VALUES ($1, $2, $3, 1, '', $4, 0)",
+        &[&file, &general, &alice.fid, &dropped],
+    )
+    .await;
+
+    let mut edit = w.envelope(&alice, &general, &group, 0);
+    edit.kind = "edit".into();
+    edit.target_id = Some(mid.to_owned());
+    w.sign(&alice, &general, &mut edit);
+    let path = format!("/channels/{general}/messages/{mid}/edits");
+    let body = serde_json::to_value(&edit).unwrap();
+    let (s, latest) = w.post(&alice, &path, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{latest}");
+
+    // Without a query, as clients before paging ask, everything comes.
+    let (s, all) = w.get(&alice, &path).await;
+    assert_eq!(s, StatusCode::OK, "{all}");
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    assert_eq!(items[0]["id"], format!("{}{mid}", old(0)).as_str());
+    assert_eq!(items[1]["id"], format!("{}{mid}", old(22)).as_str());
+    assert_eq!(items[99]["id"], latest["id"]);
+    assert!(all["next"].is_null());
+    let attached: String = sqlx::query_scalar("SELECT message_id FROM chat_attachments WHERE id = $1")
+        .bind(&file)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(attached, mid, "the file stays with the message");
+
+    let mut seen = Vec::new();
+    let mut query = "?limit=40".to_owned();
+    loop {
+        let (s, page) = w.get(&alice, &format!("{path}{query}")).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        seen.extend(page["items"].as_array().unwrap().clone());
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        query = format!("?limit=40&after={next}");
+    }
+    assert_eq!(&seen, items);
+}
