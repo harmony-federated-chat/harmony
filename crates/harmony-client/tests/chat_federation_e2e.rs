@@ -2994,7 +2994,7 @@ async fn a_silent_server_holds_up_the_inbox_once() {
         }
     });
     let Some(Pair {
-        alice: (alice_c, _alice_ev),
+        alice: (alice_c, mut alice_ev),
         bob: (bob_c, _bob_ev),
         nodes,
         ..
@@ -3004,13 +3004,14 @@ async fn a_silent_server_holds_up_the_inbox_once() {
     };
     let dm = bob_c.create_dm(&["alice@a.test"], None).await.unwrap();
     let alice_fid = alice_c.device().fid.clone();
-    tokio::time::timeout(WAIT, async {
-        while alice_c.list_inbox().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    // Alice's client reads the inbox by itself once told of the item. That reading has to be
+    // over before the items below are put in, or it takes them.
+    expect_event(&mut alice_ev, |e| {
+        matches!(e, Event::DmRequest(_)).then_some(())
     })
-    .await
-    .expect("the request never arrived");
+    .await;
+    // Waits for it, as one reading runs at a time.
+    alice_c.process_inbox().await.unwrap();
     sqlx::query("DELETE FROM chat_inbox")
         .execute(&nodes.0.pool)
         .await
