@@ -269,3 +269,35 @@ async fn somebody_banned_hears_no_more_presence_of_the_community() {
         .unwrap();
     assert_eq!(w.events.for_actor(&bob.fid, "presence.update").len(), heard);
 }
+
+#[tokio::test]
+async fn a_moved_account_hears_no_more_presence_of_the_community() {
+    let w = world!();
+    let (alice, bob, new) = (w.user(), w.user(), w.user());
+    club(&w, &alice, &bob).await;
+    sqlx::query(
+        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+         VALUES ($1, $2, true, true)",
+    )
+    .bind(&bob.fid)
+    .bind(&new.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (s, body) = w
+        .post(&new, "/migration/memberships", json!({ "from": bob.fid }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"].as_array().unwrap().len(), 1);
+    let heard = w.events.for_actor(&bob.fid, "presence.update").len();
+    w.handle
+        .command(
+            &alice.fid,
+            &alice.session,
+            "presence.set",
+            &json!({ "status": "idle" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.events.for_actor(&bob.fid, "presence.update").len(), heard);
+}

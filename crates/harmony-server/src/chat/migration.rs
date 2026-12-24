@@ -165,6 +165,9 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    for community in &communities {
+        state.presence().unfocus(old, community);
+    }
     Ok(communities)
 }
 
