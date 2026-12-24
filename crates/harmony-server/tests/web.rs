@@ -85,3 +85,41 @@ async fn missing_web_dir_serves_api_only() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_web_client_is_served_with_a_content_security_policy() {
+    let dir = web_dir();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<html><script src=\"/a.js\"></script><script>start(\"a\");\n</script></html>",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a.js"), "1").unwrap();
+    for path in ["/", "/channels/x", "/a.js"] {
+        let response = common::with_web(dir.path())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let headers = response.headers();
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        // The one inline script, by its hash; no other inline script and no eval.
+        assert!(
+            policy.contains(
+                "script-src 'self' 'wasm-unsafe-eval' 'sha256-uM36vrqS4VKLIJY+Jivf6Q5+IgHez8med+zMVHY1n9g=';"
+            ),
+            "{path}: {policy}"
+        );
+        for part in [
+            "default-src 'self';",
+            "object-src 'none';",
+            "base-uri 'none';",
+            "frame-ancestors 'none';",
+            "form-action 'self';",
+            "connect-src 'self' https: wss:;",
+        ] {
+            assert!(policy.contains(part), "{path}: {part}");
+        }
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
+    }
+}

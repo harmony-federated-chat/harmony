@@ -8,8 +8,11 @@ use std::path::Path;
 use axum::{
     body::Body,
     extract::Request,
+    http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -19,16 +22,44 @@ use crate::error::{ApiError, ErrorCode};
 /// unknown protocol route is a real 404 and not an HTML page.
 const RESERVED_PREFIXES: [&str; 2] = ["/.p2/", "/.well-known/"];
 
-pub type WebService = ServeDir<ServeFile>;
+#[derive(Clone)]
+pub struct WebService {
+    files: ServeDir<ServeFile>,
+    policy: HeaderValue,
+}
 
 /// The web client service, or `None` (API only) if `dir` has no `index.html`.
 pub fn service(dir: &Path) -> Option<WebService> {
-    if dir.join("index.html").is_file() {
-        Some(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))))
-    } else {
+    // Read once: a web client put in place later needs a restart.
+    let Ok(index) = std::fs::read_to_string(dir.join("index.html")) else {
         tracing::warn!(dir = %dir.display(), "no web client found; serving the API only");
-        None
-    }
+        return None;
+    };
+    Some(WebService {
+        files: ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
+        policy: policy(&index),
+    })
+}
+
+/// The Content-Security-Policy of the web client. Scripts come from this server only; the inline
+/// ones of `index` (the one that starts the app) are allowed by their hashes. Other servers are
+/// reached over `https` and `wss`, and pictures and files are shown from `blob:` URLs.
+fn policy(index: &str) -> HeaderValue {
+    // Browsers hash the text with line ends made plain.
+    let index = index.replace("\r\n", "\n");
+    let hashes: String = index
+        .split("<script>")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("</script>"))
+        .map(|(script, _)| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script))))
+        .collect();
+    let policy = format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{hashes}; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src 'self' blob:; \
+         connect-src 'self' https: wss:; worker-src 'self'; object-src 'none'; \
+         base-uri 'none'; frame-ancestors 'none'; form-action 'self';"
+    );
+    HeaderValue::from_str(&policy).expect("the policy is plain ASCII")
 }
 
 pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
@@ -39,8 +70,21 @@ pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
         || path == "/.p2"
         || path == "/.well-known";
     match web {
-        Some(serve) if !reserved => match serve.oneshot(request).await {
-            Ok(response) => response.map(Body::new),
+        Some(web) if !reserved => match web.files.oneshot(request).await {
+            Ok(response) => {
+                let mut response = response.map(Body::new);
+                let headers = response.headers_mut();
+                headers.insert(header::CONTENT_SECURITY_POLICY, web.policy);
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                headers.insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                response
+            }
             Err(never) => match never {},
         },
         _ => ApiError::new(ErrorCode::NotFound)
