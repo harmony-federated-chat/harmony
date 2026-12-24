@@ -181,3 +181,45 @@ async fn one_with_a_new_key_has_not_ended() {
     let gone = (70 * DAY, 40 * 86400, Some(45 * DAY));
     assert!(ended(80 * DAY, &[old, gone]).await.0);
 }
+
+/// T6: a hostile server's answer is not read beyond the bound, also without a length.
+#[tokio::test]
+async fn an_answer_is_read_only_up_to_the_bound() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await;
+        let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+        stream.write_all(head).await.unwrap();
+        let chunk = format!("400\r\n{}\r\n", "1".repeat(1024));
+        // Never ends.
+        while stream.write_all(chunk.as_bytes()).await.is_ok() {}
+    });
+    let resolver = HttpCertResolver::new(crate::tls::http_client().unwrap());
+    let found = get_json(&resolver.shared, 4096, &url).await;
+    assert_eq!(found.unwrap_err(), "answer too large");
+}
+
+/// T6: all cached statements together stay within a budget; the oldest go.
+#[test]
+fn the_cache_of_approvals_drops_the_oldest() {
+    let now = Instant::now();
+    let entry = |age: u64, size: usize| {
+        let at = now.checked_sub(Duration::from_secs(age)).unwrap();
+        (Arc::new(Statements::default()), at, size)
+    };
+    let mut cache = HashMap::from([
+        ("old".to_owned(), entry(30, 40)),
+        ("mid".to_owned(), entry(20, 40)),
+        ("new".to_owned(), entry(10, 40)),
+    ]);
+    trim_approvals(&mut cache, 100, "new");
+    let mut left: Vec<&str> = cache.keys().map(String::as_str).collect();
+    left.sort_unstable();
+    assert_eq!(left, ["mid", "new"]);
+    // The one just fetched stays even if it alone is above the budget.
+    trim_approvals(&mut cache, 10, "new");
+    assert_eq!(cache.keys().collect::<Vec<_>>(), ["new"]);
+}

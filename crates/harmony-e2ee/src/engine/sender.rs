@@ -28,6 +28,8 @@ const SKEW_MS: u64 = 300_000;
 const MAX_LOOKS_BACK: u32 = 64;
 const MAX_ACTORS: usize = 4096;
 const MAX_SESSIONS: usize = 256;
+/// Most bytes of statements that are kept of all authors together.
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Who signed an envelope, and when: what [`E2eeEngine::sender_state`] judges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,7 @@ struct Last {
     statements: Arc<Statements>,
     /// Their [`hash_of`]: they may be many, so they are hashed once.
     hash: [u8; 32],
+    size: usize,
     /// Until when they count as a copy.
     until: u64,
 }
@@ -90,6 +93,8 @@ struct Actor {
     basis: Option<Basis>,
     /// How often it was looked back since when ([`MAX_LOOKS_BACK`]).
     looks_back: (u64, u32),
+    /// The call that looked at this actor last.
+    used: u64,
 }
 
 /// Up to which date an answer covers a session's messages: it must have been asked for after a
@@ -168,9 +173,11 @@ impl Actor {
             Some(last) if Arc::ptr_eq(&last.statements, &statements) => last.until = until,
             last => {
                 let hash = hash_of(&statements);
+                let statements_size = statements.size();
                 *last = Some(Last {
                     statements,
                     hash,
+                    size: statements_size,
                     until,
                 });
             }
@@ -194,6 +201,35 @@ impl Actor {
     }
 }
 
+impl Actors {
+    /// Forgets the statements of the actors looked at longest ago, but not of `keep`, until
+    /// those of all are within `budget`. The pins stay, and nothing is told of their messages
+    /// until their provider was asked again.
+    fn shed(&mut self, budget: usize, keep: &str) {
+        let size = |a: &Actor| a.last.as_ref().map_or(0, |l| l.size);
+        let mut total: usize = self.known.values().map(size).sum();
+        if total <= budget {
+            return;
+        }
+        let mut others: Vec<(&String, &mut Actor)> = (self.known.iter_mut())
+            .filter(|(fid, a)| *fid != keep && a.last.is_some())
+            .collect();
+        others.sort_by_key(|(_, a)| a.used);
+        for (_, actor) in others {
+            if total <= budget {
+                break;
+            }
+            total -= size(actor);
+            actor.last = None;
+            actor.basis = None;
+            actor.answered = 0;
+            for seen in actor.sessions.values_mut() {
+                seen.answered = None;
+            }
+        }
+    }
+}
+
 impl<S: Storage> E2eeEngine<S> {
     /// Whether the signer's device was approved when it signed. Asks the author's provider if
     /// that is needed, without waiting for it: ask again later while it is
@@ -214,9 +250,10 @@ impl<S: Storage> E2eeEngine<S> {
     ) -> Vec<SenderState> {
         let mut actors = (self.senders.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         actors.call += 1;
+        let current = actors.call;
         let Actors { known, call } = &mut *actors;
         let own = self.identity_key().fingerprint();
-        (signers.iter())
+        let states = (signers.iter())
             .map(|signer| {
                 if !self.checks() || signer.key == own {
                     return SenderState::Approved;
@@ -229,11 +266,15 @@ impl<S: Storage> E2eeEngine<S> {
                     known.remove(&any);
                 }
                 let actor = known.entry(fid.clone()).or_default();
+                actor.used = current;
                 // What cannot be read from the store says nothing about the message.
                 self.look_at_sender(signer, &fid, actor, *call, resolver)
                     .unwrap_or(SenderState::Pending)
             })
-            .collect()
+            .collect();
+        let last = signers.last().map(Signer::author).unwrap_or_default();
+        actors.shed(MAX_KEPT_BYTES, &last);
+        states
     }
 
     fn look_at_sender(
@@ -460,5 +501,30 @@ impl<S: Storage> E2eeEngine<S> {
         let judgement = weigh(fid, &statements, pin.as_ref(), now, &[]);
         basis.then.insert(left, judgement.clone());
         Some(judgement)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T6: the statements kept of authors stay within a budget, those used longest ago go.
+    #[test]
+    fn statements_of_authors_stay_within_a_budget() {
+        let mut actors = Actors::default();
+        for (call, fid) in [(1, "old"), (2, "mid"), (3, "new")] {
+            let actor = actors.known.entry(fid.to_owned()).or_default();
+            actor.used = call;
+            actor.take(Arc::new(Statements::default()), u64::MAX);
+            actor.last.as_mut().unwrap().size = 40;
+            actor.answered = 7;
+        }
+        actors.shed(100, "new");
+        assert!(actors.known["old"].last.is_none());
+        // Without them nothing counts as answered: a message is not marked for the lack.
+        assert_eq!(actors.known["old"].answered, 0);
+        assert!(actors.known["mid"].last.is_some() && actors.known["new"].last.is_some());
+        actors.shed(10, "new");
+        assert!(actors.known["mid"].last.is_none() && actors.known["new"].last.is_some());
     }
 }

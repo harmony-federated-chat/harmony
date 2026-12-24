@@ -6,6 +6,7 @@
 
 mod common;
 
+use harmony_e2ee::approval::Statements;
 use common::{Ev, World};
 use harmony_e2ee::wire::{CommitKind, GroupKind};
 use harmony_e2ee::{ApprovalStatus, E2eeError};
@@ -205,4 +206,30 @@ fn migration_approves_the_devices_of_the_personal_group() {
     for d in [&a1, &a2] {
         assert_eq!(w.status(d), ApprovalStatus::Approved);
     }
+}
+
+/// T6: everything a server within its limit of 6 MiB of approvals serves is read; of much more
+/// the approvals are left out, never a revocation.
+#[test]
+fn a_persons_approvals_are_kept_up_to_a_bound() {
+    let mut w = World::new();
+    w.add_device(ALICE, "a1");
+    let root = serde_json::to_value(&w.resolver.statements(ALICE).approvals[0]).unwrap();
+    let revocation = serde_json::json!({
+        "context": "harmony-chat.v0.device-revocation", "fid": ALICE, "root": "", "revoked": [], "keep": [],
+        "reason": "signed_out", "signer": "", "issued_at": 1, "signature": "",
+    });
+    let list = |count: usize, size: usize| {
+        let mut item = root.clone();
+        item["fid"] = "a".repeat(size).into();
+        let mut items = vec![item; count];
+        items.push(revocation.clone());
+        Statements::from_items(&items)
+    };
+    let within = list(400, 6 * 1024);
+    assert_eq!((within.approvals.len(), within.revocations.len()), (400, 1));
+    let beyond = list(400, 30 * 1024);
+    assert!(beyond.approvals.len() < 250, "{}", beyond.approvals.len());
+    assert!(beyond.approvals.len() > 150);
+    assert_eq!(beyond.revocations.len(), 1);
 }

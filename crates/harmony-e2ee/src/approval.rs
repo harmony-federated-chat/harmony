@@ -41,6 +41,9 @@ pub const MAX_PER_SIGNER: usize = 25;
 pub const MAX_CHAIN: usize = 32;
 /// Served revocations whose signature a verifier checks at most.
 const MAX_READ: usize = 500;
+/// Most bytes of approvals that are kept of an actor. A provider serves at most 6 MiB since the
+/// newest root (§7).
+const MAX_KEPT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A key's fingerprint, or the hash that names a statement.
 type Hash = [u8; 32];
@@ -391,11 +394,12 @@ impl From<Vec<ApprovalStatement>> for Statements {
 
 impl Statements {
     /// Reads the served list (§5.10.7). What it does not know is left out, and so are approvals
-    /// above the limit: who is named only there is not approved. Revocations are all kept, since
+    /// above the limits: who is named only there is not approved. Revocations are all kept, since
     /// leaving one out would trust a revoked key ([`ApprovalSet::evaluate`]).
     #[must_use]
     pub fn from_items(items: &[serde_json::Value]) -> Self {
         let mut out = Self::default();
+        let mut bytes = 0;
         for item in items {
             if item["context"] == CTX_REVOCATION {
                 if let Ok(st) = Revocation::deserialize(item) {
@@ -403,11 +407,22 @@ impl Statements {
                 }
             } else if out.approvals.len() < MAX_STATEMENTS
                 && let Ok(st) = ApprovalStatement::deserialize(item)
+                && bytes + item.to_string().len() <= MAX_KEPT_BYTES
             {
+                bytes += item.to_string().len();
                 out.approvals.push(st);
             }
         }
         out
+    }
+
+    /// How much room they take, about: what they are as JSON.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let len = |v: serde_json::Result<Vec<u8>>| v.map_or(0, |v| v.len());
+        (self.approvals.iter().map(|s| len(serde_json::to_vec(s))))
+            .chain(self.revocations.iter().map(|s| len(serde_json::to_vec(s))))
+            .sum()
     }
 
     /// Hashes them whole. A name or a signature alone does not say what a statement contains

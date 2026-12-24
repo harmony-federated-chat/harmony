@@ -42,8 +42,11 @@ const SKEW_SECS: u64 = 5;
 const MAX_RENEWALS: usize = 50;
 /// Largest answer that is read.
 const MAX_ANSWER: usize = 1024 * 1024;
-/// Largest list of approval statements: 500 of about 10 kB and 50 revocations of up to 32 kB.
-const MAX_APPROVALS: usize = 8 * 1024 * 1024;
+/// Largest list of approval statements that is read: a provider serves at most 6 MiB of approvals,
+/// and the revocations besides.
+const MAX_APPROVALS: usize = 16 * 1024 * 1024;
+/// Most bytes of approval statements that are cached of all actors together.
+const MAX_CACHED_APPROVALS: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How many sessions' certificates are fetched at a time.
 const FETCHES_AT_ONCE: usize = 32;
@@ -77,7 +80,7 @@ struct State {
     entries: HashMap<Key, Entry>,
     inflight: HashSet<Key>,
     /// Device approval statements by actor (harmony-chat §4.2.7), with when they were fetched.
-    approvals: HashMap<String, (Arc<Statements>, Instant)>,
+    approvals: HashMap<String, (Arc<Statements>, Instant, usize)>,
     /// The questions for them under way, by number: the answer to one that is not here any more
     /// is dropped.
     approvals_inflight: HashMap<String, Question>,
@@ -297,7 +300,7 @@ impl HttpCertResolver {
 
     fn cached_approvals(&self, fid: &str, session: &str) -> Option<Statements> {
         let state = lock(&self.shared.state);
-        let (statements, at) = state.approvals.get(fid)?;
+        let (statements, at, _) = state.approvals.get(fid)?;
         let age = at.elapsed();
         (age < MAX_AGE && (age < APPROVALS_FRESH || names_session(statements, session)))
             .then(|| (**statements).clone())
@@ -320,6 +323,26 @@ async fn resolve_approvals_in_turn(shared: Arc<Shared>, fid: Fid, question: u64)
 }
 
 /// Fetches an actor's approval statements from its provider and files them.
+/// Drops the statements fetched longest ago, but not those of `keep`, until all are within
+/// `budget`. They are fetched again when they are needed.
+fn trim_approvals(
+    cache: &mut HashMap<String, (Arc<Statements>, Instant, usize)>,
+    budget: usize,
+    keep: &str,
+) {
+    let mut total: usize = cache.values().map(|(_, _, size)| size).sum();
+    while total > budget {
+        let oldest = (cache.iter())
+            .filter(|(fid, _)| *fid != keep)
+            .min_by_key(|(_, (_, at, _))| *at)
+            .map(|(fid, _)| fid.clone());
+        let Some((_, _, size)) = oldest.and_then(|fid| cache.remove(&fid)) else {
+            return;
+        };
+        total -= size;
+    }
+}
+
 async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
     // The provider is reached at the actor's host, `domain` or `domain:port` (core §3.1).
     let host = fid.host();
@@ -347,15 +370,20 @@ async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
     let answered = state.approvals_inflight.remove(&fid.to_string());
     match found {
         Ok(value) => {
-            let statements = value
-                .as_ref()
-                .and_then(|v| v["items"].as_array())
-                .map_or_else(Statements::default, |a| Statements::from_items(a));
+            let items = value.as_ref().and_then(|v| v["items"].as_array());
+            let statements = items.map_or_else(Statements::default, |a| Statements::from_items(a));
+            let read = statements.approvals.len() + statements.revocations.len();
+            if items.is_some_and(|a| a.len() > read) {
+                tracing::warn!(%fid, "some device approvals are left out: unknown or too many");
+            }
+            let (key, size) = (fid.to_string(), statements.size());
             state
                 .approvals
-                .insert(fid.to_string(), (Arc::new(statements), Instant::now()));
+                .insert(key.clone(), (Arc::new(statements), Instant::now(), size));
+            trim_approvals(&mut state.approvals, MAX_CACHED_APPROVALS, &key);
         }
-        Err(why) => tracing::debug!(%fid, %why, "cannot fetch device approvals"),
+        // What was pinned from earlier answers stays.
+        Err(why) => tracing::warn!(%fid, %why, "cannot fetch device approvals"),
     }
     drop(state);
     if answered.is_some_and(|q| !q.in_background) {
@@ -427,7 +455,7 @@ impl CertResolver for HttpCertResolver {
                 return lock(&self.shared.state)
                     .approvals
                     .get(&key)
-                    .map_or(Lookup::Pending, |(s, _)| Lookup::Found((**s).clone()));
+                    .map_or(Lookup::Pending, |(s, ..)| Lookup::Found((**s).clone()));
             }
             self.spawn(task);
         }
@@ -436,7 +464,7 @@ impl CertResolver for HttpCertResolver {
 
     fn known_approvals(&self, fid: &Fid) -> Option<Arc<Statements>> {
         let state = lock(&self.shared.state);
-        let (statements, at) = state.approvals.get(&fid.to_string())?;
+        let (statements, at, _) = state.approvals.get(&fid.to_string())?;
         (at.elapsed() < MAX_AGE).then(|| Arc::clone(statements))
     }
 
@@ -673,16 +701,43 @@ async fn get_json(shared: &Shared, max: usize, url: &str) -> Result<Option<Value
     if !status.is_success() {
         return Err(format!("{url} answered {status}"));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
-    if bytes.len() > max {
-        return Err("answer too large".into());
-    }
+    let bytes = read_up_to(response, max).await?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| e.to_string())
+}
+
+/// The body of `response`, if it has at most `max` bytes. Natively no more than that is read.
+async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let too_large = || Err("answer too large".to_owned());
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return too_large();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if bytes.len() + chunk.len() > max {
+                return too_large();
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+    // The browser's answer can only be read whole here.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = (response.bytes().await).map_err(|e| e.without_url().to_string())?;
+        if bytes.len() > max {
+            return too_large();
+        }
+        Ok(bytes.to_vec())
+    }
 }
 
 async fn get_bundle(shared: &Shared, url: &str) -> Result<Option<Bundle>, String> {
