@@ -411,7 +411,9 @@ pub fn api_error_text(code: &ChatErrorCode, message: &str, retry_after: Option<u
             _ => None,
         };
         return match status {
-            Some(500_u16..) => "The server did not answer properly. Try again in a moment.".to_owned(),
+            Some(500_u16..) => {
+                "The server did not answer properly. Try again in a moment.".to_owned()
+            }
             Some(status) => format!("The server refused this ({status})."),
             None => format!("The server refused this ({code:?})."),
         };

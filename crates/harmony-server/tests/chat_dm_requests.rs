@@ -507,11 +507,22 @@ async fn the_host_of_an_item_is_a_domain_with_an_optional_port() {
         }
     };
     let long = format!("{}test", "abcdefg.".repeat(32));
-    for bad in ["far.example, call 123", "a b.test", "http://far.example", "far.example:x", &long] {
+    for bad in [
+        "far.example, call 123",
+        "a b.test",
+        "http://far.example",
+        "far.example:x",
+        &long,
+    ] {
         let (status, body) = post(bad.to_owned()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
-    for good in ["far.example", "far.example:8443", "127.0.0.1:8080", "Far.Example"] {
+    for good in [
+        "far.example",
+        "far.example:8443",
+        "127.0.0.1:8080",
+        "Far.Example",
+    ] {
         let (status, body) = post(good.to_owned()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{good}: {body}");
     }

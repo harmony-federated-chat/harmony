@@ -183,7 +183,7 @@ impl<S: ClientStorage> Registry<S> {
     pub(crate) async fn may_connect_for(
         self: &Arc<Self>,
         item: &InboxItem,
-        listed: &mut Option<Option<Vec<String>>>,
+        listed: &mut Option<Result<Vec<String>, ()>>,
     ) -> Option<bool> {
         let mut in_use = vec![self.home_domain.clone()];
         if self.connected(&item.host).is_some() {
@@ -193,10 +193,13 @@ impl<S: ClientStorage> Registry<S> {
             return Some(true);
         }
         if listed.is_none() {
-            let read = self.spaces().await.ok();
-            *listed = Some(read.map(|spaces| spaces.into_iter().map(|s| s.host).collect()));
+            let read = self.spaces().await;
+            *listed = Some(
+                read.map(|spaces| spaces.into_iter().map(|s| s.host).collect())
+                    .map_err(|err| tracing::warn!(%err, "reading the space list failed")),
+            );
         }
-        let hosts = listed.as_ref()?.as_ref()?;
+        let hosts = listed.as_ref()?.as_ref().ok()?;
         Some(may_connect(item, hosts))
     }
 

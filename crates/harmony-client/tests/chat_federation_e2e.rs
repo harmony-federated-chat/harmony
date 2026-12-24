@@ -244,7 +244,7 @@ struct Trio {
 }
 
 async fn trio() -> Option<Trio> {
-    trio_with(|router| router).await
+    Box::pin(trio_with(|router| router)).await
 }
 
 /// [`trio`], with Bob's server behind `wrap`.
@@ -370,7 +370,8 @@ async fn the_space_list_is_read_once_for_a_pass_over_the_inbox() {
     let watch = move |router: axum::Router| {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let list = request.method() == "GET" && request.uri().path().ends_with("/me/spaces");
+                let list =
+                    request.method() == "GET" && request.uri().path().ends_with("/me/spaces");
                 if list {
                     counted.fetch_add(1, Ordering::SeqCst);
                 }
@@ -394,7 +395,11 @@ async fn the_space_list_is_read_once_for_a_pass_over_the_inbox() {
     for i in 0..3 {
         t.carol
             .0
-            .post_inbox("bob@b.test", "a.test", &format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i}"))
+            .post_inbox(
+                "bob@b.test",
+                "a.test",
+                &format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i}"),
+            )
             .await
             .unwrap();
     }
@@ -445,7 +450,10 @@ async fn accepting_a_request_whose_item_just_went_works() {
         .await
         .unwrap();
     let request = wait_request(&t.bob.0, &group).await;
-    assert_eq!(t.bob.0.accept_dm_request(&request.id).await.unwrap().id, group);
+    assert_eq!(
+        t.bob.0.accept_dm_request(&request.id).await.unwrap().id,
+        group
+    );
     for c in [t.alice, t.bob, t.carol, t.dave] {
         c.0.close();
     }
