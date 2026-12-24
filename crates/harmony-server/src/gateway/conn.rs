@@ -95,14 +95,23 @@ pub(super) async fn run(state: GatewayState, mut socket: WebSocket, slot: Slot) 
     }
 }
 
-/// Sends one message, giving up on a peer that does not take it within `timeout`.
+/// The slowest line that still gets a large message: bytes per second on top of the timeout.
+const SLOWEST_LINE: u64 = 16 * 1024;
+
+/// How long a message of `bytes` may take.
+fn send_timeout(base: std::time::Duration, bytes: usize) -> std::time::Duration {
+    base + std::time::Duration::from_secs(bytes as u64 / SLOWEST_LINE)
+}
+
+/// Sends one message, giving up on a peer that does not take it within `timeout`, longer for a
+/// large one.
 async fn send<T: Serialize + Sync>(
     socket: &mut WebSocket,
     envelope: &T,
     timeout: std::time::Duration,
 ) -> Result<(), ()> {
     let text = serde_json::to_string(envelope).map_err(|_| ())?;
-    tokio::time::timeout(timeout, socket.send(Message::Text(text.into())))
+    tokio::time::timeout(send_timeout(timeout, text.len()), socket.send(Message::Text(text.into())))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
@@ -417,5 +426,17 @@ impl Connection {
                 ChannelAction::Unsubscribe => hooks.unsubscribed(key, &service).await,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_large_message_gets_more_time() {
+        let base = Duration::from_secs(30);
+        assert_eq!(super::send_timeout(base, 200), base);
+        assert_eq!(super::send_timeout(base, 4 << 20), base + Duration::from_secs(256));
     }
 }
