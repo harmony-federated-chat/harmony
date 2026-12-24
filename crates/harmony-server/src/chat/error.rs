@@ -35,6 +35,8 @@ pub enum ChatCode {
     VaultReplaced,
     InviteInvalid,
     PayloadTooLarge,
+    /// The caller's attachment storage on this server is full (§5.11.1).
+    QuotaExceeded,
     CertUnverifiable,
     RateLimited,
     Unsupported,
@@ -73,6 +75,7 @@ impl ChatCode {
             Self::VaultReplaced => "VAULT_REPLACED",
             Self::InviteInvalid => "INVITE_INVALID",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::CertUnverifiable => "CERT_UNVERIFIABLE",
             Self::RateLimited => "RATE_LIMITED",
             Self::Unsupported => "UNSUPPORTED",
@@ -114,7 +117,7 @@ impl ChatCode {
             | Self::DmRequestPending
             | Self::GatewayRequired => StatusCode::CONFLICT,
             Self::InviteInvalid => StatusCode::GONE,
-            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PayloadTooLarge | Self::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::CertUnverifiable => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited | Self::SlowMode => StatusCode::TOO_MANY_REQUESTS,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,

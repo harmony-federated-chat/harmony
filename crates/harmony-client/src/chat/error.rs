@@ -41,6 +41,8 @@ pub enum ChatErrorCode {
     AlreadyExists,
     /// `INVITE_INVALID`.
     InviteInvalid,
+    /// `QUOTA_EXCEEDED`: the attachment storage on that server is full (§5.11.1).
+    QuotaExceeded,
     /// `PAYLOAD_TOO_LARGE`.
     PayloadTooLarge,
     /// `CERT_UNVERIFIABLE`.
@@ -90,6 +92,7 @@ impl ChatErrorCode {
             "ALREADY_EXISTS" => Self::AlreadyExists,
             "INVITE_INVALID" => Self::InviteInvalid,
             "PAYLOAD_TOO_LARGE" => Self::PayloadTooLarge,
+            "QUOTA_EXCEEDED" => Self::QuotaExceeded,
             "CERT_UNVERIFIABLE" => Self::CertUnverifiable,
             "RATE_LIMITED" => Self::RateLimited,
             "UNSUPPORTED" => Self::Unsupported,

@@ -48,6 +48,8 @@ password are never printed.
 | `HARMONY_COMMUNITY_CREATION_LOCAL` | `community_creation_local` | `everyone` | Who of this server's own people may create communities here: `everyone`, or `admins` (only server administrators, as the identity provider says). |
 | `HARMONY_COMMUNITY_CREATION_FOREIGN` | `community_creation_foreign` | `nobody` | Whether people of other servers may create communities on this one (harmony-chat §3.1): `nobody`, `allowlist` (only servers in `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW`) or `everyone`. |
 | `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW` | `community_creation_foreign_allow` | empty | Comma-separated server domains (an array in the TOML file) that `allowlist` admits. |
+| `HARMONY_CHAT_MAX_ATTACHMENT_BYTES` | `chat_max_attachment_bytes` | `26214400` | The largest attachment, as ciphertext, in bytes. |
+| `HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_BYTES` | `chat_max_attachment_storage_bytes` | `1073741824` | Attachment storage one person, local or remote, may use on this server, in bytes (harmony-chat §5.11.1). `0` means no limit. Somebody above it keeps everything and gets no new upload until enough is deleted. |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_TRUSTED_PROXY_HOPS` | `trusted_proxy_hops` | `1` | Proxies in front of the server, for the limits per client address: see "Client addresses" below. `0` never reads `X-Forwarded-For`. |

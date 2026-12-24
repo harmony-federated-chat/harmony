@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Limits on what one actor can make the server keep or do (chat spec §5.11.1, §5.12, §7).
+//! Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(clippy::too_many_lines, clippy::similar_names, clippy::doc_markdown)]
+
+mod chat_support;
+
+use axum::http::StatusCode;
+use chat_support::{User, World, code};
+use harmony_server::chat::now_ms;
+use serde_json::{Value, json};
+
+const DAY: i64 = 86_400_000;
+
+/// A community of `owner` with `members`: its id, the general channel and its group.
+async fn club(w: &World, owner: &User, members: &[&User]) -> (String, String, String) {
+    let view = w.community(owner, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let general = World::general(&view);
+    let group = w.make_group(owner).await;
+    for m in members {
+        w.join(owner, &id, m).await;
+        w.join_roster(&group, m, 0).await;
+    }
+    (id, general, group)
+}
+
+async fn slot(w: &World, u: &User, cid: &str, size: usize) -> (StatusCode, Value) {
+    let body = json!({ "size": size, "sha256": "A".repeat(43) });
+    w.post(u, &format!("/channels/{cid}/attachments"), body)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachment_storage_has_a_quota_per_person() {
+    let w = world!(|c| c.max_attachment_storage_bytes = 1000);
+    let (alice, bob) = (w.user(), w.user());
+    let (_, general, group) = club(&w, &alice, &[&bob]).await;
+    let (s, first) = slot(&w, &alice, &general, 600).await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, over) = slot(&w, &alice, &general, 500).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{over}");
+    assert_eq!(code(&over), "QUOTA_EXCEEDED");
+    let details = &over["error"]["details"];
+    assert_eq!(
+        (&details["used"], &details["limit"], &details["needed"]),
+        (&json!(600), &json!(1000), &json!(100)),
+        "{over}"
+    );
+    assert_eq!(slot(&w, &alice, &general, 400).await.0, StatusCode::CREATED);
+    assert_eq!(slot(&w, &bob, &general, 600).await.0, StatusCode::CREATED);
+
+    // A deleted message's files stop counting at once.
+    let mut env = w.envelope(&alice, &general, &group, 0);
+    env.attachment_ids = vec![first["id"].as_str().unwrap().to_owned()];
+    w.sign(&alice, &general, &mut env);
+    sqlx::query("UPDATE chat_attachments SET uploaded = true WHERE id = $1")
+        .bind(&env.attachment_ids[0])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (s, message) = w.send_envelope(&alice, &general, &env).await;
+    assert_eq!(s, StatusCode::CREATED, "{message}");
+    assert_eq!(slot(&w, &alice, &general, 1).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let path = format!(
+        "/channels/{general}/messages/{}",
+        message["id"].as_str().unwrap()
+    );
+    let (s, body) = w.delete(&alice, &path).await;
+    assert!(s.is_success(), "{body}");
+    assert_eq!(slot(&w, &alice, &general, 600).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_requests_do_not_pass_the_quota() {
+    let w = world!(|c| c.max_attachment_storage_bytes = 1000);
+    let alice = w.user();
+    let (_, general, _) = club(&w, &alice, &[]).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let app = w.app.clone();
+        let request = axum::http::Request::post(format!(
+            "{}/channels/{general}/attachments",
+            harmony_server::chat::BASE_PATH
+        ))
+        .header("authorization", format!("Bearer {}", alice.token))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({ "size": 300, "sha256": "A".repeat(43) }).to_string(),
+        ))
+        .unwrap();
+        tasks.spawn(async move { tower::ServiceExt::oneshot(app, request).await.unwrap() });
+    }
+    let answers = tasks.join_all().await;
+    let created = answers
+        .iter()
+        .filter(|r| r.status() == StatusCode::CREATED)
+        .count();
+    assert_eq!(created, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quota_of_zero_is_none_and_slots_are_rate_limited() {
+    let w = world!(|c| c.max_attachment_storage_bytes = 0);
+    let alice = w.user();
+    let (_, general, _) = club(&w, &alice, &[]).await;
+    // Ten pictures and their thumbnails at once, and more than that, pass.
+    for _ in 0..60 {
+        let (s, body) = slot(&w, &alice, &general, 1024 * 1024).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, body) = slot(&w, &alice, &general, 1).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+fn png() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(4, 4)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+async fn post_image(w: &World, u: &User) -> (StatusCode, Value) {
+    let (status, _, bytes) = w
+        .raw(Some(u), "POST", "/images", Some("image/png"), png(), &[])
+        .await;
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn stored_image(w: &World, id: &str, owner: &str, age: i64) {
+    sqlx::query(
+        "INSERT INTO chat_images (id, owner, content_type, data, created_at) \
+         VALUES ($1, $2, 'image/webp', ''::bytea, $3)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(now_ms() - age)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+async fn run(w: &World, sql: &str, binds: &[&str]) {
+    let mut query = sqlx::query(sql);
+    for b in binds {
+        query = query.bind(*b);
+    }
+    query.execute(&w.pool).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_images_are_limited_per_owner() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    for _ in 0..20 {
+        let (s, body) = post_image(&w, &alice).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, body) = post_image(&w, &alice).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    for n in 0..200 {
+        stored_image(&w, &format!("LIMIT{}{n}", bob.session), &bob.fid, 0).await;
+    }
+    let (s, body) = post_image(&w, &bob).await;
+    assert_eq!(code(&body), "LIMIT_REACHED", "{s} {body}");
+    // Emoji pictures have their own limits and do not count.
+    let (community, _, _) = club(&w, &bob, &[]).await;
+    run(
+        &w,
+        "INSERT INTO chat_emoji (id, community_id, name, animated, mime, size, created_by, created_at) \
+         VALUES ($1, $2, 'one', false, 'image/png', 1, $3, 0)",
+        &[&format!("LIMIT{}0", bob.session), &community, &bob.fid],
+    )
+    .await;
+    let (s, body) = post_image(&w, &bob).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_removes_only_old_images_nothing_refers_to() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    let (community, general, _) = club(&w, &alice, &[]).await;
+    let fid = alice.fid.as_str();
+    let prefix = harmony_server::chat::ulid;
+    let names = [
+        "icon", "cbanner", "dmicon", "avatar", "banner", "pavatar", "pbanner", "member", "dm",
+        "inbox", "dmreport", "report", "hook", "post", "emoji", "sticker", "young", "orphan",
+    ];
+    let ids: std::collections::HashMap<&str, String> =
+        names.iter().map(|n| (*n, prefix())).collect();
+    for name in names {
+        let age = if name == "young" { DAY / 2 } else { 2 * DAY };
+        stored_image(&w, &ids[name], fid, age).await;
+    }
+    let id = |n: &str| ids[n].as_str();
+    let cert = |n: &str| json!({ "statement": { "profile": { "avatar": id(n) } } }).to_string();
+    let url = |n: &str| format!("https://chat.example/_harmony/images/{}", id(n));
+    run(
+        &w,
+        "UPDATE chat_communities SET icon = $2, banner = $3 WHERE id = $1",
+        &[&community, id("icon"), id("cbanner")],
+    )
+    .await;
+    run(
+        &w,
+        "UPDATE chat_channels SET icon = $2 WHERE id = $1",
+        &[&general, id("dmicon")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_profiles (fid, avatar, banner) VALUES ($1, $2, $3) \
+         ON CONFLICT (fid) DO UPDATE SET avatar = $2, banner = $3",
+        &[fid, id("avatar"), id("banner")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO personas (actor_fid, pid, avatar, banner, secret_hash) VALUES ($1, 'p', $2, $3, '')",
+        &[fid, id("pavatar"), id("pbanner")],
+    )
+    .await;
+    run(
+        &w,
+        "UPDATE chat_members SET persona = $3::jsonb WHERE community_id = $1 AND fid = $2",
+        &[&community, fid, &cert("member")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_dm_recipients (channel_id, fid, persona) VALUES ($1, $2, $3::jsonb)",
+        &[&general, fid, &cert("dm")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at, request) \
+         VALUES ($1, $2, $2, 'dm_request', 'h', 'c', 0, $3::jsonb)",
+        &[&prefix(), fid, &cert("inbox")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_dm_request_reports (id, reporter, from_fid, item, created_at) \
+         VALUES ($1, $2, $2, $3::jsonb, 0)",
+        &[&prefix(), fid, &cert("dmreport")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_reports (id, channel_id, reporter, reason, evidence, created_at) \
+         VALUES ($1, $2, $3, 'spam', $4::jsonb, 0)",
+        &[&prefix(), &general, fid, &cert("report")],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_webhooks (id, community_id, channel_id, name, avatar_url, token_hash, \
+         created_by, created_at) VALUES ($1, $2, $3, 'hook', $4, ''::bytea, $5, 0)",
+        &[&prefix(), &community, &general, &url("hook"), fid],
+    )
+    .await;
+    run(
+        &w,
+        "INSERT INTO chat_messages (id, channel_id, kind, author, session_id, cert_serial, \
+         group_id, epoch, nonce, ciphertext, client_ref, client_ts, signature, created_at, webhook) \
+         VALUES ($1, $2, 'message', 'hook', '', '', '', 0, '', '', $1, 0, '', 0, $3::jsonb)",
+        &[
+            &prefix(),
+            &general,
+            &json!({ "name": "hook", "avatar_url": url("post") }).to_string(),
+        ],
+    )
+    .await;
+    for (table, name) in [("chat_emoji", "emoji"), ("chat_stickers", "sticker")] {
+        run(
+            &w,
+            &format!(
+                "INSERT INTO {table} (id, community_id, name, animated, mime, size, created_by, \
+                 created_at) VALUES ($1, $2, 'x', false, 'image/png', 1, $3, 0)"
+            ),
+            &[id(name), &community, fid],
+        )
+        .await;
+    }
+
+    w.handle.sweep().await.unwrap();
+
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_images WHERE id = ANY($1)")
+        .bind(ids.values().cloned().collect::<Vec<_>>())
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    let mut gone: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !left.contains(&ids[n]))
+        .collect();
+    gone.sort_unstable();
+    assert_eq!(gone, ["orphan"]);
+}

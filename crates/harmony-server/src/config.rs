@@ -215,6 +215,9 @@ pub struct ChatConfig {
     pub storage_dir: PathBuf,
     /// Largest attachment (ciphertext) in bytes. Default 25 MiB.
     pub max_attachment_bytes: u64,
+    /// Attachment storage per actor on this server in bytes (spec §5.11.1); 0 means no limit.
+    /// Default 1 GiB.
+    pub max_attachment_storage_bytes: u64,
     /// Members per community. Default 10 000.
     pub max_members: u32,
     /// Whether only local actors may create communities (spec §5.3).
@@ -344,6 +347,7 @@ impl Default for ChatConfig {
         Self {
             storage_dir: PathBuf::from("/var/lib/harmony/chat"),
             max_attachment_bytes: 25 * 1024 * 1024,
+            max_attachment_storage_bytes: 1024 * 1024 * 1024,
             max_members: 10_000,
             local_communities_only: false,
             allow_invite_signups: true,
@@ -442,6 +446,7 @@ struct FileConfig {
     cache_ttl_secs: Option<u64>,
     chat_storage_dir: Option<String>,
     chat_max_attachment_bytes: Option<u64>,
+    chat_max_attachment_storage_bytes: Option<u64>,
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
@@ -963,6 +968,11 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             self.file.chat_max_attachment_bytes,
             defaults.max_attachment_bytes,
         );
+        let max_attachment_storage_bytes = self.whole_number(
+            "HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_BYTES",
+            self.file.chat_max_attachment_storage_bytes,
+            defaults.max_attachment_storage_bytes,
+        );
         let max_members = self.number(
             "HARMONY_CHAT_MAX_MEMBERS",
             self.file.chat_max_members.map(u64::from),
@@ -1065,6 +1075,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
+            max_attachment_storage_bytes,
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
             local_communities_only,
             allow_invite_signups,

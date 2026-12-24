@@ -21,6 +21,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use tokio::io::AsyncWriteExt;
 use tower_http::services::ServeFile;
 
@@ -75,6 +76,12 @@ async fn create(
     Path(cid): Path<String>,
     ChatJson(body): ChatJson<CreateBody>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
+    // Room for a message full of pictures and their thumbnails, several times over.
+    state.limiter().check(
+        &format!("slot:{}", caller.fid),
+        60,
+        Duration::from_secs(60),
+    )?;
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     access.require(perms::ATTACH_FILES)?;
     if !access.channel.is_text() {
@@ -97,6 +104,8 @@ async fn create(
     }
     let id = ulid();
     let now = now_ms();
+    let mut tx = state.pool().begin().await?;
+    check_quota(&state, &mut tx, &caller.fid, body.size).await?;
     sqlx::query(
         "INSERT INTO chat_attachments (id, channel_id, uploader, size, sha256, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -107,8 +116,9 @@ async fn create(
     .bind(body.size)
     .bind(&body.sha256)
     .bind(now)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -116,6 +126,47 @@ async fn create(
             "expires_at": now + SLOT_MS,
         })),
     ))
+}
+
+/// Refuses a slot that would take `uploader` over the storage quota (spec §5.11.1). Every row
+/// counts, uploaded or not, until it is deleted. Locks the uploader until `db`'s transaction
+/// ends, so that requests made at the same moment are counted one after the other.
+async fn check_quota(
+    state: &ChatState,
+    db: &mut PgConnection,
+    uploader: &str,
+    size: i64,
+) -> ChatResult<()> {
+    let limit = i64::try_from(state.settings().max_attachment_storage_bytes).unwrap_or(i64::MAX);
+    if limit == 0 {
+        return Ok(());
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("storage:{uploader}"))
+        .execute(&mut *db)
+        .await?;
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments WHERE uploader = $1",
+    )
+    .bind(uploader)
+    .fetch_one(db)
+    .await?;
+    let needed = used.saturating_add(size).saturating_sub(limit);
+    if needed <= 0 {
+        return Ok(());
+    }
+    let mib = |bytes: i64| bytes / (1024 * 1024);
+    Err(ChatError::new(
+        ChatCode::QuotaExceeded,
+        format!(
+            "your attachment storage on this server is full ({} of {} MiB used)",
+            mib(used),
+            mib(limit)
+        ),
+    )
+    .with("used", used)
+    .with("limit", limit)
+    .with("needed", needed))
 }
 
 #[derive(sqlx::FromRow)]

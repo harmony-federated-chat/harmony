@@ -4,6 +4,8 @@
 //! Provider-side data of an actor: profile, space list, blocks, public images and inbox
 //! (spec §5.2, §5.6, §5.12, §5.13).
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -15,6 +17,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use sqlx::PgConnection;
+
 use super::{
     auth::{Caller, ChatJson},
     error::{ChatCode, ChatError, ChatResult},
@@ -25,6 +29,10 @@ use super::{
 
 /// Public image limit (spec §7).
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Images one owner may have stored, emoji and stickers apart.
+const MAX_IMAGES: i64 = 200;
+/// How old an image that nothing refers to is before it is deleted.
+const UNUSED_IMAGE_MS: i64 = 24 * 3_600_000;
 /// Entries in the space list (spec §5.2).
 const MAX_SPACES: i64 = 1000;
 /// Folders among the spaces (spec §5.2).
@@ -653,6 +661,11 @@ async fn upload_image(
     headers: HeaderMap,
     body: Bytes,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
+    state.limiter().check(
+        &format!("image:{}", caller.fid),
+        20,
+        Duration::from_secs(60),
+    )?;
     if body.len() > MAX_IMAGE_BYTES {
         return Err(ChatError::new(
             ChatCode::PayloadTooLarge,
@@ -675,15 +688,75 @@ async fn upload_image(
         .await
         .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))??;
     let id = ulid();
+    let mut tx = state.pool().begin().await?;
+    check_image_count(&mut tx, &caller.fid).await?;
     sqlx::query("INSERT INTO chat_images (id, owner, content_type, data, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&id)
         .bind(&caller.fid)
         .bind("image/webp")
         .bind(clean)
         .bind(now_ms())
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
+}
+
+/// Refuses another image to an owner at [`MAX_IMAGES`]. Emoji and stickers have limits of
+/// their own (§2.16) and do not count. Unused images go away with [`sweep_images`].
+async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("images:{owner}"))
+        .execute(&mut *db)
+        .await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_images i WHERE owner = $1 \
+         AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
+         AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)",
+    )
+    .bind(owner)
+    .fetch_one(db)
+    .await?;
+    if count >= MAX_IMAGES {
+        return Err(ChatError::limit("images"));
+    }
+    Ok(())
+}
+
+/// Deletes the public images that nothing current refers to (§5.12), once they are a day old:
+/// a new one is set only after it was uploaded. Every column that can name an image of this
+/// server has to be listed here; in JSON and URLs every ID counts.
+pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
+    sqlx::query(
+        "DELETE FROM chat_images i WHERE i.created_at < $1 \
+         AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
+         AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id) \
+         AND i.id NOT IN ( \
+             SELECT r.id FROM ( \
+                 SELECT icon AS id FROM chat_communities \
+                 UNION ALL SELECT banner FROM chat_communities \
+                 UNION ALL SELECT icon FROM chat_channels \
+                 UNION ALL SELECT avatar FROM chat_profiles \
+                 UNION ALL SELECT banner FROM chat_profiles \
+                 UNION ALL SELECT avatar FROM personas \
+                 UNION ALL SELECT banner FROM personas \
+                 UNION ALL SELECT m[1] FROM ( \
+                     SELECT persona::text AS t FROM chat_members WHERE persona IS NOT NULL \
+                     UNION ALL SELECT persona::text FROM chat_dm_recipients WHERE persona IS NOT NULL \
+                     UNION ALL SELECT request::text FROM chat_inbox WHERE request IS NOT NULL \
+                     UNION ALL SELECT item::text FROM chat_dm_request_reports \
+                     UNION ALL SELECT evidence::text FROM chat_reports \
+                     UNION ALL SELECT avatar_url FROM chat_webhooks WHERE avatar_url IS NOT NULL \
+                     UNION ALL SELECT webhook->>'avatar_url' FROM chat_messages \
+                         WHERE webhook->>'avatar_url' IS NOT NULL \
+                 ) texts, regexp_matches(texts.t, '[0-9A-HJKMNP-TV-Z]{26}', 'g') AS m \
+             ) r WHERE r.id IS NOT NULL \
+         )",
+    )
+    .bind(now_ms() - UNUSED_IMAGE_MS)
+    .execute(state.pool())
+    .await?;
+    Ok(())
 }
 
 async fn image(State(state): State<ChatState>, Path(id): Path<String>) -> ChatResult<Response> {

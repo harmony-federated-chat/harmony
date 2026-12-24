@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
+- Server: each person has 1 GiB of attachment storage (`HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_BYTES`, `0` for no limit; `QUOTA_EXCEEDED`), and upload slots and public images are rate limited. A person may store 200 public images, and the sweep deletes images that nothing refers to any more once they are a day old (migration 0248).
 - Server: a change of channel overwrites may only change permissions the caller holds in the channel, for roles and members below them (`ROLE_HIERARCHY`); the owner may do everything.
 - Server: a timeout stays when a member leaves; joining again does not end it (migration 0247).
 - Server: edits obey the thread's permission and lock, the host rules on attachments and the limit of a pending DM request; a timed-out member can neither start nor rename a thread, and renames are rate limited.
