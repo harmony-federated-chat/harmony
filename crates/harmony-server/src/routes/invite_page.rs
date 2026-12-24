@@ -304,7 +304,7 @@ pub(super) fn client_ip(state: &AppState, headers: &HeaderMap, extensions: &Exte
 }
 
 /// [`client_ip`] behind `hops` proxies, for callers without the server's state.
-pub(crate) fn client_key(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> String {
+fn client_key(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> String {
     client(hops, headers, extensions).key
 }
 
