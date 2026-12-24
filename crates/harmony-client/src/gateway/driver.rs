@@ -344,6 +344,21 @@ impl<C: Connector> Driver<C> {
         Ok(())
     }
 
+    /// The server has carried out (or refused) `action`: nothing to repeat if that is what is
+    /// wanted now. Else a later change is still on its way.
+    fn answered(&mut self, service: &str, action: ChannelAction) {
+        let wanted = if self.desired.contains(service) {
+            ChannelAction::Subscribe
+        } else {
+            ChannelAction::Unsubscribe
+        };
+        if action == wanted {
+            self.unconfirmed.remove(service);
+        } else if !self.unconfirmed.contains_key(service) {
+            self.note_change(service, wanted, Some(self.beats));
+        }
+    }
+
     /// The server has answered one more heartbeat: it has what was written before that one.
     fn confirm(&mut self) {
         self.acks += 1;
@@ -488,6 +503,9 @@ impl<C: Connector> Driver<C> {
                 .collect();
             return self.send_changes(conn, changes).await;
         }
+        if let ServerPayload::ServiceChannelAck(ack) = &payload {
+            self.answered(&ack.service, ack.action);
+        }
         if self.emit(GatewayEvent::Event(payload)).await {
             Ok(())
         } else {
@@ -541,7 +559,7 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use harmony_core::gateway::{IdentifyAck, Opcode};
+    use harmony_core::gateway::{IdentifyAck, Opcode, ServiceChannelAck};
     use serde_json::{Value, json};
 
     use super::super::transport::{BoxFuture, TransportError};
@@ -923,6 +941,41 @@ mod tests {
             again.contains(&(ChannelAction::Unsubscribe, "dropped")),
             "{again:?}"
         );
+    }
+
+    /// A subscription the server has answered is not repeated after a resume: that would bring
+    /// `ready` again, and the application would load everything anew.
+    #[tokio::test]
+    async fn an_answered_subscription_is_not_sent_again() {
+        let answer = ServerPayload::ServiceChannelAck(ServiceChannelAck {
+            action: ChannelAction::Subscribe,
+            service: "answered".to_owned(),
+            success: true,
+            error: None,
+        });
+        let answer = serde_json::to_string(&answer.to_envelope(Some(2))).unwrap();
+        let server = Frames::default();
+        server.connections.lock().unwrap().extend([
+            vec![ack(), answer],
+            vec![resumed(&[])],
+            vec![],
+        ]);
+        let mut config = GatewayClientConfig::new("ws://x", "t");
+        config.backoff_initial = 200 * MS;
+        config.services = vec!["answered".to_owned(), "silent".to_owned()];
+        let (client, mut events) = GatewayClient::connect(server.clone(), config);
+        let mut connected = 0;
+        while connected < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.next_event()).await {
+                Ok(Some(GatewayEvent::Connected { .. })) => connected += 1,
+                Ok(Some(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        tokio::time::sleep(20 * MS).await;
+        client.close();
+        let sent = server.sent.lock().unwrap();
+        assert_eq!(channels(&sent[1]), [(ChannelAction::Subscribe, "silent")]);
     }
 
     /// K23: a frame with a code this version does not know and no number is passed over.
