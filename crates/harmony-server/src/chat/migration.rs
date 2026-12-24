@@ -18,9 +18,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    access,
     auth::{Caller, ChatJson},
     error::{ChatCode, ChatError, ChatResult},
     handle::ChatHandle,
+    model::CommunityRow,
     perms, scope,
     state::ChatState,
 };
@@ -92,6 +94,18 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
     .bind(new)
     .fetch_all(&mut *tx)
     .await?;
+    let mut moving = Vec::new();
+    for community in communities {
+        let row: CommunityRow =
+            sqlx::query_as("SELECT * FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(&community)
+                .fetch_one(&mut *tx)
+                .await?;
+        if row.owner != old || access::federation_allows(state, &row, new).is_ok() {
+            moving.push(community);
+        }
+    }
+    let communities = moving;
     for community in &communities {
         sqlx::query(
             "INSERT INTO chat_members (community_id, fid, nick, joined_at) \
@@ -173,6 +187,45 @@ fn internal(err: &sqlx::Error) -> ApiError {
     ApiError::new(crate::ErrorCode::Internal)
 }
 
+impl ChatMigration {
+    /// Gives each community `fid` owns to its oldest administrator, else its oldest member
+    /// (§3.5), passing over those whom the federation policy shuts out while there are others.
+    /// One with nobody left is deleted afterwards.
+    async fn hand_over(&self, db: &mut sqlx::PgConnection, fid: &str) -> Result<(), sqlx::Error> {
+        let owned: Vec<CommunityRow> =
+            sqlx::query_as("SELECT * FROM chat_communities WHERE owner = $1 FOR NO KEY UPDATE")
+                .bind(fid)
+                .fetch_all(&mut *db)
+                .await?;
+        for community in owned {
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT m.fid FROM chat_members m \
+                 WHERE m.community_id = $1 AND m.fid <> $2 \
+                 ORDER BY EXISTS (SELECT 1 FROM chat_member_roles mr \
+                     JOIN chat_roles r ON r.id = mr.role_id \
+                     WHERE mr.community_id = m.community_id AND mr.fid = m.fid \
+                     AND r.permissions & $3 <> 0) DESC, m.joined_at, m.fid",
+            )
+            .bind(&community.id)
+            .bind(fid)
+            .bind(i64::try_from(perms::ADMINISTRATOR).unwrap_or(i64::MAX))
+            .fetch_all(&mut *db)
+            .await?;
+            let admitted = candidates
+                .iter()
+                .find(|c| access::federation_allows(self.chat.state(), &community, c).is_ok());
+            if let Some(owner) = admitted.or(candidates.first()) {
+                sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
+                    .bind(&community.id)
+                    .bind(owner)
+                    .execute(&mut *db)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MigrationHooks for ChatMigration {
     /// Account deletion: the actor leaves every community on this host (one it owned goes to
     /// its oldest admin, else its oldest member, and is deleted if nobody is left), and its profile, spaces, blocks, inbox and vault go.
@@ -181,23 +234,7 @@ impl MigrationHooks for ChatMigration {
             let fid = owner.to_string();
             let run = async {
                 let mut tx = self.pool.begin().await?;
-                // A community the actor owns goes to its oldest administrator, else its oldest
-                // member (§3.5); one with nobody left is deleted below.
-                sqlx::query(
-                    "UPDATE chat_communities c SET owner = ( \
-                        SELECT m.fid FROM chat_members m \
-                        WHERE m.community_id = c.id AND m.fid <> $1 \
-                        ORDER BY EXISTS (SELECT 1 FROM chat_member_roles mr \
-                            JOIN chat_roles r ON r.id = mr.role_id \
-                            WHERE mr.community_id = m.community_id AND mr.fid = m.fid \
-                            AND r.permissions & $2 <> 0) DESC, m.joined_at, m.fid LIMIT 1) \
-                     WHERE c.owner = $1 AND EXISTS ( \
-                        SELECT 1 FROM chat_members m WHERE m.community_id = c.id AND m.fid <> $1)",
-                )
-                .bind(&fid)
-                .bind(i64::try_from(perms::ADMINISTRATOR).unwrap_or(i64::MAX))
-                .execute(&mut *tx)
-                .await?;
+                self.hand_over(&mut tx, &fid).await?;
                 sqlx::query("DELETE FROM chat_members WHERE fid = $1")
                     .bind(&fid)
                     .execute(&mut *tx)

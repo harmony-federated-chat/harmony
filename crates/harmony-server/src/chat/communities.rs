@@ -450,17 +450,24 @@ async fn transfer(
             "the new owner must be a member",
         ));
     }
-    access::check_owner_admitted(
-        &state,
-        "fid",
-        &access.community.federation_policy.0,
-        &new_owner,
-    )?;
+    // The policy is read with the row held, so that a change of it cannot pass this.
+    let mut tx = state.pool().begin().await?;
+    let policy: sqlx::types::Json<Value> = sqlx::query_scalar(
+        "SELECT federation_policy FROM chat_communities WHERE id = $1 AND owner = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(&id)
+    .bind(&caller.fid)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ChatError::missing_permission("OWNER"))?;
+    access::check_owner_admitted(&state, "fid", &policy.0, &new_owner)?;
     sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
         .bind(&id)
         .bind(&new_owner)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let mut community = access.community;
     let old_owner = std::mem::replace(&mut community.owner, new_owner.clone());
     let count = access::member_count(state.pool(), &id).await?;

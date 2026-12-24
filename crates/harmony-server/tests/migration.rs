@@ -1249,6 +1249,25 @@ async fn deleting_an_account_hands_owned_communities_to_the_oldest_admin_else_me
         ],
     )
     .await;
+    // The oldest admin's server is shut out: the community goes to somebody who is admitted.
+    seed_community(
+        &a,
+        "c-shut",
+        &me,
+        &[
+            (&me, 10, true),
+            ("zed@evil.test", 5, true),
+            ("hank@a.test", 30, false),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE chat_communities SET federation_policy = \
+         '{\"mode\": \"blocklist\", \"domains\": [\"evil.test\"]}' WHERE id = 'c-shut'",
+    )
+    .execute(&a.pool)
+    .await
+    .unwrap();
     // Nobody else: the community goes.
     seed_community(&a, "c-alone", &me, &[(&me, 10, true)]).await;
     // Owned by someone else: untouched, the actor only leaves.
@@ -1274,6 +1293,7 @@ async fn deleting_an_account_hands_owned_communities_to_the_oldest_admin_else_me
         owner_of(&a, "c-admin").await.as_deref(),
         Some("dave@a.test")
     );
+    assert_eq!(owner_of(&a, "c-shut").await.as_deref(), Some("hank@a.test"));
     assert_eq!(
         owner_of(&a, "c-member").await.as_deref(),
         Some("frank@b.test")
