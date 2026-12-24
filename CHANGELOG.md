@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: on a server without its own identity provider, the passkey and one-time code addresses show a short page that says so, not a problem document.
 - Client library: somebody added to a group DM on another server is told the server the group is on.
 - Web client library: webhook messages carry the webhook's name; a refusal of the server is a sentence, with its `status` beside it; a store write that went in with an error is no longer taken for another tab's.
+- Server: pending direct inbox items are capped like requests (`LIMIT_REACHED`), the host of an inbox item must be a domain with an optional port, and the protocol routes send `nosniff`.
+- Client library: the space list is read once per pass over the inbox, accepting a request works when its item has just gone, and an answer without a text (such as a proxy's 502) is a sentence.
 
 ### Changed
 - Client library: `ChatEvents::next_from_host` gives each event with the server it came from (`HostEvent`); in wasm every chat event has a `host`.
