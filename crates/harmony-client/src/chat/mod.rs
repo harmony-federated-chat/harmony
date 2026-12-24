@@ -97,7 +97,7 @@ pub use senders::{set_max_marks, set_sender_wait};
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]
-pub use storage::{FileStore, FileStoreStop};
+pub use storage::{FileStore, FileStoreStop, no_locks};
 pub use storage::{Persist, Saved};
 pub use threads::{Thread, ThreadPatch, ThreadReadPosition, ThreadReadState};
 pub use voice::{

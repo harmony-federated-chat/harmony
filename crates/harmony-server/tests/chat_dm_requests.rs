@@ -475,7 +475,20 @@ async fn pending_direct_items_are_capped() {
             .unwrap();
         }
     }
-    for sender in [&carol, &w.user()] {
+    let dave = w.user();
+    // What is too much is dropped quietly, as a request is.
+    for (sender, waiting) in [(&carol, 4), (&dave, 4), (&alice, 5)] {
+        if sender.fid == alice.fid {
+            // Bob knows Alice: strangers cannot fill his inbox for her.
+            sqlx::query(
+                "INSERT INTO chat_dm_consent (fid, peer, source, created_at) VALUES ($1, $2, 'accept', 0)",
+            )
+            .bind(&bob.fid)
+            .bind(&alice.fid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
         let dm = new_dm(&w, sender, &bob).await;
         let (status, body) = w
             .post(
@@ -484,10 +497,39 @@ async fn pending_direct_items_are_capped() {
                 json!({ "kind": "dm", "host": "example.org", "channel_id": dm["id"] }),
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["error"]["code"], "LIMIT_REACHED", "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(inbox(&w, &bob).await.len(), waiting);
     }
-    assert_eq!(inbox(&w, &bob).await.len(), 4);
+}
+
+/// Requests of strangers do not take the place of direct items.
+#[tokio::test]
+async fn an_inbox_full_of_requests_still_takes_a_direct_item() {
+    let w = world!(|c| c.dm_requests_pending_max = 2);
+    let (bob, alice) = (w.user(), w.user());
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at, channel_type) \
+             VALUES ($1, $2, 'x@far.example', 'dm.request', 'far.example', $1, 0, 'dm')",
+        )
+        .bind(ulid())
+        .bind(&bob.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    w.put(&bob, "/me/dm-settings", json!({ "dm_from": "anyone" }))
+        .await;
+    let dm = new_dm(&w, &alice, &bob).await;
+    let (status, body) = w
+        .post(
+            &alice,
+            &format!("/inbox/{}", bob.fid),
+            json!({ "kind": "dm", "host": "example.org", "channel_id": dm["id"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(inbox(&w, &bob).await.len(), 3);
 }
 
 /// The host is shown to the recipient, so it is an address and not any text.

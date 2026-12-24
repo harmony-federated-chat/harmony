@@ -274,25 +274,26 @@ pub(crate) async fn deliver(
         return Ok(StatusCode::ACCEPTED);
     }
     let direct = skips_request(state, recipient, &caller.fid).await?;
-    // Items of both kinds wait in the inbox until a client of the recipient answers them.
-    let (pending, from_sender): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE from_fid = $2 AND kind = 'dm') \
-         FROM chat_inbox WHERE fid = $1",
+    // The provider, not the sender, says which kind it is.
+    let kind = if direct { "dm" } else { "dm.request" };
+    // Each kind has its own places, or strangers' requests would shut out everybody else; and
+    // strangers cannot fill the direct ones for somebody the recipient knows.
+    let (waiting, from_sender, known): (i64, i64, bool) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE from_fid = $2), \
+             EXISTS (SELECT 1 FROM chat_dm_consent WHERE fid = $1 AND peer = $2) \
+         FROM chat_inbox WHERE fid = $1 AND kind = $3",
     )
     .bind(recipient)
     .bind(&caller.fid)
+    .bind(kind)
     .fetch_one(state.pool())
     .await?;
-    let full = pending >= i64::from(settings.dm_requests_pending_max);
-    if direct && (full || from_sender >= i64::from(settings.dm_request_per_sender_hour)) {
-        return Err(ChatError::limit("pending inbox items"));
-    }
-    if full {
-        // A request is dropped quietly (§3.3.1).
+    let full = waiting >= i64::from(settings.dm_requests_pending_max);
+    let too_many = from_sender >= i64::from(settings.dm_request_per_sender_hour);
+    if (full && !known) || (direct && too_many) {
+        // Dropped quietly (§3.3.1): the answer does not say what the recipient has waiting.
         return Ok(StatusCode::ACCEPTED);
     }
-    // The provider, not the sender, says which kind it is.
-    let kind = if direct { "dm" } else { "dm.request" };
     let request = (!direct).then_some(body.request).flatten();
     let id = ulid();
     let now = now_ms();

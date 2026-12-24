@@ -34,7 +34,7 @@ impl Persist for MemoryStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use file::{FileStore, FileStoreStop};
+pub use file::{FileStore, FileStoreStop, no_locks};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod file {
@@ -106,7 +106,8 @@ mod file {
     const CLOSED: &str = "the key storage is closed";
 
     /// Whether this says that the file system cannot lock, rather than that something is wrong.
-    fn no_locks(e: &std::io::Error) -> bool {
+    #[must_use]
+    pub fn no_locks(e: &std::io::Error) -> bool {
         // ENOLCK: an NFS mount without its lock service.
         let no_lock = if cfg!(any(target_os = "linux", target_os = "android")) {
             Some(37)
