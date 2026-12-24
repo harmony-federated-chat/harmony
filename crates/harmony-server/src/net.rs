@@ -32,6 +32,10 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = ip.to_ipv4_mapped() {
                 return public_ip(IpAddr::V4(mapped));
             }
+            // IPv4-translated (`::ffff:0:a.b.c.d`) and Teredo: both lead to an IPv4 address.
+            if seg[..6] == [0, 0, 0, 0, 0xffff, 0] || seg[..2] == [0x2001, 0] {
+                return false;
+            }
             // Addresses that carry an IPv4 address: NAT64, 6to4 and IPv4-compatible.
             if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 return v4(seg[6], seg[7]);
@@ -94,6 +98,8 @@ mod tests {
             "::ffff:127.0.0.1",
             "198.18.0.1",
             "240.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "2001::4136:e378:8000:63bf",
             "fd00:ec2::254",
             "fec0::1",
             "64:ff9b::a00:1",
