@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Security
 - Server: requests to other servers no longer reach loopback, private, link-local, CGNAT or unique-local addresses. **A setup whose servers reach each other that way (one host, one home network, split DNS) needs `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true`.**
+- Server: requests to other servers and push notifications no longer use an HTTP proxy from the environment (`HTTPS_PROXY`), with a warning at the start. **A server that needs one has to set `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true` (federation) and `HARMONY_CHAT_PUSH_ALLOW_LOCAL_ENDPOINTS=true` (push), which also drops the address check.**
 - Server: withdrawn IdP keys stop being trusted; a replayed authorization code and an expired ID-Cert close the gateway connection; a session revoked while it identifies is not connected; stuck and oversized gateway connections are dropped; invalidation notices outlast a restart; a stranger's redirect confirmation no longer replaces a pending one; federation caches are bounded.
 - Server: webhook tokens, invite codes and login-link tokens are left out of the log.
 - Server: no presence after a ban, a join cannot overtake a ban, limits on refused messages, moderator alerts and reports, ownership passes to admitted members, and at most 6 MiB of device approvals (about 600) is kept per actor.

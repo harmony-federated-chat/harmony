@@ -513,6 +513,27 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 }
 
 impl Config {
+    /// Says once at the start that a proxy in the environment is passed by: a proxy would
+    /// resolve the names itself, past the check of addresses.
+    pub fn warn_unused_proxy(&self) {
+        let set = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].iter().any(|name| {
+            [(*name).to_owned(), name.to_lowercase()]
+                .iter()
+                .any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()))
+        });
+        let federation = !self.federation.allow_private_addresses;
+        let push = !self.chat.push_allow_local_endpoints;
+        if set && (federation || push) {
+            tracing::warn!(
+                federation,
+                push,
+                "a proxy is set in the environment and not used for these requests; \
+                 HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES and \
+                 HARMONY_CHAT_PUSH_ALLOW_LOCAL_ENDPOINTS bring it back, without the address check"
+            );
+        }
+    }
+
     /// Loads the configuration from the process environment and the TOML file
     /// named by `HARMONY_CONFIG`, if set.
     ///

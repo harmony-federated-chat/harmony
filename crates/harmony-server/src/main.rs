@@ -60,6 +60,7 @@ async fn run() -> Result<(), String> {
         );
     }
 
+    config.warn_unused_proxy();
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|err| format!("bind {}: {err}", config.listen))?;
