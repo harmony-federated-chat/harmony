@@ -64,7 +64,10 @@ async fn attachment_storage_has_a_quota_per_person() {
         .unwrap();
     let (s, message) = w.send_envelope(&alice, &general, &env).await;
     assert_eq!(s, StatusCode::CREATED, "{message}");
-    assert_eq!(slot(&w, &alice, &general, 1).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        slot(&w, &alice, &general, 1).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
     let path = format!(
         "/channels/{general}/messages/{}",
         message["id"].as_str().unwrap()
@@ -128,7 +131,10 @@ async fn post_image(w: &World, u: &User) -> (StatusCode, Value) {
     let (status, _, bytes) = w
         .raw(Some(u), "POST", "/images", Some("image/png"), png(), &[])
         .await;
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn stored_image(w: &World, id: &str, owner: &str, age: i64) {
@@ -368,7 +374,12 @@ async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
     let (community, _, _) = club(&w, &alice, &[&bob, &carol, &dave, &mallory]).await;
     let mods = w.role(&alice, &community, "mods", 0).await;
     let admins = w
-        .role(&alice, &community, "admins", harmony_server::chat::perms::ADMINISTRATOR)
+        .role(
+            &alice,
+            &community,
+            "admins",
+            harmony_server::chat::perms::ADMINISTRATOR,
+        )
         .await;
     w.give_role(&alice, &community, &bob, &[&mods]).await;
     w.give_role(&alice, &community, &dave, &[&admins]).await;
@@ -388,7 +399,10 @@ async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
             json!({ "parent_id": category, "inherit_overwrites": false,
                     "overwrites": [private, overwrite("member", &carol.fid, VIEW_CHANNEL, 0)] }),
         ),
-        ("open", json!({ "parent_id": category, "inherit_overwrites": false })),
+        (
+            "open",
+            json!({ "parent_id": category, "inherit_overwrites": false }),
+        ),
         (
             "not-carol",
             json!({ "overwrites": [overwrite("member", &carol.fid, SEND_MESSAGES, VIEW_CHANNEL)] }),
@@ -410,7 +424,8 @@ async fn visibility_in_one_pass_is_the_same_as_channel_by_channel() {
         .await
         .unwrap();
     assert_eq!(at_once, each);
-    let sizes: std::collections::BTreeSet<usize> = each.values().map(|v| v.len()).collect();
+    let sizes: std::collections::BTreeSet<usize> =
+        each.values().map(std::collections::BTreeSet::len).collect();
     assert!(sizes.len() >= 2, "{sizes:?}");
     assert!(each.values().all(|v| !v.contains(&mallory.fid)));
 }
@@ -467,11 +482,12 @@ async fn a_message_keeps_a_limited_number_of_edits_read_in_pages() {
     assert_eq!(items[1]["id"], format!("{}{mid}", old(22)).as_str());
     assert_eq!(items[99]["id"], latest["id"]);
     assert!(all["next"].is_null());
-    let attached: String = sqlx::query_scalar("SELECT message_id FROM chat_attachments WHERE id = $1")
-        .bind(&file)
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
+    let attached: String =
+        sqlx::query_scalar("SELECT message_id FROM chat_attachments WHERE id = $1")
+            .bind(&file)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
     assert_eq!(attached, mid, "the file stays with the message");
 
     let mut seen = Vec::new();

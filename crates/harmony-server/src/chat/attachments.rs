@@ -77,11 +77,9 @@ async fn create(
     ChatJson(body): ChatJson<CreateBody>,
 ) -> ChatResult<(StatusCode, Json<Value>)> {
     // Room for a message full of pictures and their thumbnails, several times over.
-    state.limiter().check(
-        &format!("slot:{}", caller.fid),
-        60,
-        Duration::from_secs(60),
-    )?;
+    state
+        .limiter()
+        .check(&format!("slot:{}", caller.fid), 60, Duration::from_secs(60))?;
     let access = access::channel_access(&state, &caller.fid, &cid).await?;
     access.require(perms::ATTACH_FILES)?;
     if !access.channel.is_text() {

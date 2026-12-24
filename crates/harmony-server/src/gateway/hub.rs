@@ -127,7 +127,11 @@ fn lookup<'a>(sessions: &'a Sessions, key: &SessionKey) -> Option<&'a Arc<Entry>
 }
 
 fn all(sessions: &Sessions) -> Vec<Arc<Entry>> {
-    sessions.values().flat_map(HashMap::values).cloned().collect()
+    sessions
+        .values()
+        .flat_map(HashMap::values)
+        .cloned()
+        .collect()
 }
 
 /// The ordering lock of one session's lifecycle hooks (see [`GatewayHub::session_lock`]).
