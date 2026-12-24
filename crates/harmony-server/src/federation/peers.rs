@@ -160,7 +160,9 @@ pub struct HttpPeers {
 /// from anybody.
 fn refused(host: &str) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
         *last = Some(Instant::now());
         tracing::warn!(

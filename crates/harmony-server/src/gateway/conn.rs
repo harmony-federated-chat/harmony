@@ -12,10 +12,10 @@ use harmony_core::gateway::{
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
 
-use super::{GatewayState, Slot};
 use super::auth::{AuthError, Handled, SessionKey};
 use super::hub::{Attached, Command};
 use super::timing::{HeartbeatAction, HeartbeatTracker, RateLimiter};
+use super::{GatewayState, Slot};
 
 /// How long the close frame of a connection ending may take to send.
 const CLOSE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -49,7 +49,10 @@ pub(super) async fn run(state: GatewayState, mut socket: WebSocket, slot: Slot) 
         heartbeat_interval: interval_ms,
     })
     .to_envelope(Some(0));
-    if send(&mut socket, &hello, config.send_timeout).await.is_err() {
+    if send(&mut socket, &hello, config.send_timeout)
+        .await
+        .is_err()
+    {
         return;
     }
     let mut conn = Connection {

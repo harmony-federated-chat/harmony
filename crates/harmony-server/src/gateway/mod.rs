@@ -20,16 +20,16 @@ mod store;
 mod timing;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::{
+    Router,
     extract::{FromRequestParts, Request},
+    extract::{State, WebSocketUpgrade},
     http::StatusCode,
     response::IntoResponse,
-    Router,
-    extract::{State, WebSocketUpgrade},
     response::Response,
     routing::get,
 };

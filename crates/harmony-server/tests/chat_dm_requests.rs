@@ -933,7 +933,11 @@ async fn the_last_one_to_leave_a_group_takes_its_files_along() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
     let (_, group) = w
-        .post(&alice, "/dms", json!({ "recipients": [bob.fid, carol.fid] }))
+        .post(
+            &alice,
+            "/dms",
+            json!({ "recipients": [bob.fid, carol.fid] }),
+        )
         .await;
     let gid = group["id"].as_str().unwrap();
     let file = ulid();

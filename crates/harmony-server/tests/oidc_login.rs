@@ -640,11 +640,13 @@ async fn a_replayed_code_also_ends_what_the_session_set_up() {
         redeem(&env, &code, &verifier, &redirect).await.status(),
         400
     );
-    let retired: bool = sqlx::query_scalar("SELECT retired FROM chat_devices WHERE fid = $1 AND session_id = 'laptop'")
-        .bind(&fid)
-        .fetch_one(&env.pool)
-        .await
-        .unwrap();
+    let retired: bool = sqlx::query_scalar(
+        "SELECT retired FROM chat_devices WHERE fid = $1 AND session_id = 'laptop'",
+    )
+    .bind(&fid)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     assert!(retired);
 }
 
@@ -790,10 +792,12 @@ async fn a_logout_that_failed_can_be_tried_again() {
     .unwrap();
     let token = logout_token(&env, &json!({ "sub": "alice" }));
     assert_eq!(post_logout(&env, &token).await.status(), 500);
-    sqlx::raw_sql(&format!("DROP TRIGGER {name} ON sessions; DROP FUNCTION {name}()"))
-        .execute(&env.pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(&format!(
+        "DROP TRIGGER {name} ON sessions; DROP FUNCTION {name}()"
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
     assert_eq!(post_logout(&env, &token).await.status(), 200);
     assert!(env.sessions(&hsat).list().await.is_err());
 }

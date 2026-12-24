@@ -74,9 +74,9 @@ impl std::error::Error for TokenError {}
 
 /// How long fetched keys are used before they are fetched again, so that a key the `IdP`
 /// withdraws stops being trusted.
-const JWKS_MAX_AGE: Duration = Duration::from_secs(3600);
+const JWKS_MAX_AGE: Duration = Duration::from_hours(1);
 /// How long beyond that the old keys stay in use while the `IdP` cannot be asked.
-const JWKS_KEEP: Duration = Duration::from_secs(23 * 3600);
+const JWKS_KEEP: Duration = Duration::from_hours(23);
 
 /// A cache of the `IdP`'s signing keys.
 pub struct JwksCache {
@@ -168,9 +168,8 @@ impl JwksCache {
             return Ok(key);
         }
         // What is still good enough if the provider cannot be asked now.
-        let kept = cached.filter(|_| {
-            age.is_some_and(|age| age < self.max_age.saturating_add(self.keep))
-        });
+        let kept =
+            cached.filter(|_| age.is_some_and(|age| age < self.max_age.saturating_add(self.keep)));
         if state
             .tried_at
             .is_some_and(|at| at.elapsed() < self.min_refetch)
@@ -669,7 +668,10 @@ mod tests {
         assert!(v.validate_id_token(&token, &e, NOW).await.is_ok());
 
         *jwks.body.lock().unwrap() = keys::jwks(&["key-b"]);
-        assert!(v.validate_id_token(&token, &e, NOW).await.is_ok(), "fresh set");
+        assert!(
+            v.validate_id_token(&token, &e, NOW).await.is_ok(),
+            "fresh set"
+        );
         assert_eq!(jwks.hits.load(Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(
