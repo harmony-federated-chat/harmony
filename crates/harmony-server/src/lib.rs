@@ -20,6 +20,7 @@ pub mod gateway;
 mod http;
 pub mod identity;
 pub mod migration;
+mod net;
 pub mod repo;
 mod routes;
 pub mod scim;

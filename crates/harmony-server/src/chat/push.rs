@@ -5,6 +5,7 @@
 //! subscriptions, the host's VAPID key, per-community and per-channel settings, and a background
 //! sender. Payloads are content-free and encrypted for the subscription (RFC 8291).
 
+use crate::net::PublicOnly;
 use std::{
     collections::HashMap,
     sync::Mutex,
@@ -112,7 +113,9 @@ impl PushHub {
             let builder = if allow_local {
                 builder
             } else {
-                builder.dns_resolver(std::sync::Arc::new(PublicOnly))
+                builder
+                    .no_proxy()
+                    .dns_resolver(std::sync::Arc::new(PublicOnly { refused: |_| {} }))
             };
             builder.build().unwrap_or_default()
         })
@@ -147,56 +150,6 @@ impl PushHub {
 // ---- pure rules ----
 
 /// Checks a push endpoint (spec §2.21.1).
-/// Whether an address is on the public internet (not this machine, a private network,
-/// link-local, shared/CGNAT, multicast or unspecified).
-fn public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(ip) => {
-            let o = ip.octets();
-            !(ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || ip.is_documentation()
-                || o[0] == 0
-                || (o[0] == 100 && o[1] & 0xc0 == 64))
-        }
-        IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return public_ip(IpAddr::V4(v4));
-            }
-            let seg = ip.segments();
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || seg[0] & 0xfe00 == 0xfc00
-                || seg[0] & 0xffc0 == 0xfe80)
-        }
-    }
-}
-
-/// A resolver for push endpoints that drops every non-public address. The connection then
-/// goes to an address checked here, so a name cannot change its answer after the check.
-struct PublicOnly;
-
-impl reqwest::dns::Resolve for PublicOnly {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|a| public_ip(a.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err("the push endpoint has no public address".into());
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), &'static str> {
     if endpoint.len() > MAX_ENDPOINT {
         return Err("the endpoint is at most 2048 bytes");
@@ -1016,10 +969,10 @@ mod tests {
             "::ffff:127.0.0.1",
             "::",
         ] {
-            assert!(!super::public_ip(bad.parse::<IpAddr>().unwrap()), "{bad}");
+            assert!(!crate::net::public_ip(bad.parse::<IpAddr>().unwrap()), "{bad}");
         }
         for good in ["93.184.216.34", "2606:4700::1111"] {
-            assert!(super::public_ip(good.parse::<IpAddr>().unwrap()), "{good}");
+            assert!(crate::net::public_ip(good.parse::<IpAddr>().unwrap()), "{good}");
         }
     }
 

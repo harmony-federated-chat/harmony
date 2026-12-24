@@ -72,6 +72,7 @@ fn stub(
 fn peers(ca_file: std::path::PathBuf) -> HttpPeers {
     HttpPeers::new(&FederationConfig {
         ca_file: Some(ca_file),
+        allow_private_addresses: true,
         ..FederationConfig::default()
     })
     .unwrap()

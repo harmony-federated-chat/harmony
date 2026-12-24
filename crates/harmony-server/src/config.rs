@@ -166,6 +166,9 @@ pub struct FederationConfig {
     /// Extra trusted root certificate(s), PEM, for outbound HTTPS to other
     /// servers (a private test CA).
     pub ca_file: Option<PathBuf>,
+    /// Lets requests to other servers reach loopback, private, link-local and similar
+    /// addresses (development, or servers on one home network). Default off.
+    pub allow_private_addresses: bool,
     /// How often the status of foreign devices' ID-Certs is re-checked in the
     /// background (spec §3.2 asks for at most 24 hours).
     pub recheck_interval: Duration,
@@ -201,6 +204,7 @@ impl Default for FederationConfig {
             allow: Vec::new(),
             block: Vec::new(),
             ca_file: None,
+            allow_private_addresses: false,
             recheck_interval: Duration::from_secs(DEFAULT_FEDERATION_RECHECK_SECS),
             continuity: ContinuityConfig::default(),
         }
@@ -457,6 +461,7 @@ struct FileConfig {
     federation_allow: Option<Vec<String>>,
     federation_block: Option<Vec<String>>,
     federation_ca_file: Option<String>,
+    federation_allow_private_addresses: Option<bool>,
     federation_recheck_secs: Option<u64>,
     continuity_attempts: Option<u64>,
     continuity_attempt_gap_secs: Option<u64>,
@@ -1187,6 +1192,11 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
                 self.file.federation_ca_file.as_ref(),
             )
             .map(PathBuf::from);
+        let allow_private_addresses = self.flag(
+            "HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES",
+            self.file.federation_allow_private_addresses,
+            false,
+        );
         let recheck = self.number(
             "HARMONY_FEDERATION_RECHECK_SECS",
             self.file.federation_recheck_secs,
@@ -1201,6 +1211,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             allow,
             block,
             ca_file,
+            allow_private_addresses,
             recheck_interval: Duration::from_secs(recheck),
             continuity: self.continuity(),
         }

@@ -79,7 +79,8 @@ Everything that talks to `https://a.localhost` must trust `.fed/ca.pem`.
 - **curl.** `curl --cacert .fed/ca.pem https://a.localhost/readyz`
   (`*.localhost` resolves to 127.0.0.1 by itself; otherwise `--connect-to a.localhost:PORT:127.0.0.1:PORT`).
 - **The servers.** `HARMONY_FEDERATION_CA_FILE` (set to `/fed/ca.pem` in the
-  compose file); see `docs/configuration.md`.
+  compose file) adds the test CA, and `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true`
+  lets them reach each other on the private network of the stack; see `docs/configuration.md`.
 
 ## The smoke test
 

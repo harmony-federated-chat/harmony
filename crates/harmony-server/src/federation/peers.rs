@@ -24,7 +24,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{config::FederationConfig, gateway::BoxFuture};
+use crate::{
+    config::FederationConfig,
+    gateway::BoxFuture,
+    net::{PublicOnly, public_ip},
+};
 
 /// How long a discovered API base is reused.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
@@ -146,6 +150,32 @@ pub struct HttpPeers {
     client: reqwest::Client,
     discovered: Mutex<HashMap<String, (String, Instant)>>,
     fetches: Fetches,
+    allow_private: bool,
+}
+
+/// Says in the log why a server was not asked, at most once in ten seconds: the names come
+/// from anybody.
+fn refused(host: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+        *last = Some(Instant::now());
+        tracing::warn!(
+            host,
+            "did not contact a server with a private or local address; if it is meant to be \
+             reached (development, or a home network), set \
+             HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true"
+        );
+    }
+}
+
+/// Whether `url` names a non-public address as its host. A literal is never resolved, so the
+/// resolver does not see it.
+fn private_literal(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    let ip = host.trim_matches(['[', ']']).parse().ok()?;
+    (!public_ip(ip)).then(|| host.to_owned())
 }
 
 /// Permits for the fetches in progress.
@@ -248,11 +278,18 @@ impl HttpPeers {
                 builder = builder.add_root_certificate(cert);
             }
         }
+        if !config.allow_private_addresses {
+            // A proxy would resolve the names itself, past the check.
+            builder = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(PublicOnly { refused }));
+        }
         let client = builder.build().map_err(|err| err.to_string())?;
         Ok(Self {
             client,
             discovered: Mutex::new(HashMap::new()),
             fetches: Fetches::new(MAX_FETCHES, KEPT_FETCHES, MAX_PER_DOMAIN),
+            allow_private: config.allow_private_addresses,
         })
     }
 
@@ -302,6 +339,12 @@ impl HttpPeers {
         url: &str,
         limit: usize,
     ) -> Result<Value, PeerError> {
+        if !self.allow_private
+            && let Some(host) = private_literal(url)
+        {
+            refused(&host);
+            return Err(PeerError::Unreachable("error sending request".into()));
+        }
         let _permits = tokio::time::timeout(REQUEST_TIMEOUT, self.fetches.start(server))
             .await
             .ok()

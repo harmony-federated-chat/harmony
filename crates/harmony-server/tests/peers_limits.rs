@@ -63,6 +63,7 @@ fn peers(certificates: &[&str]) -> Arc<HttpPeers> {
     std::fs::write(&ca_file, certificates.concat()).unwrap();
     let config = FederationConfig {
         ca_file: Some(ca_file),
+        allow_private_addresses: true,
         ..FederationConfig::default()
     };
     Arc::new(HttpPeers::new(&config).unwrap())

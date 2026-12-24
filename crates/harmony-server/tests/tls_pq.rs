@@ -64,6 +64,7 @@ async fn federation_https_negotiates_x25519mlkem768() {
 
     let peers = HttpPeers::new(&FederationConfig {
         ca_file: Some(ca_file),
+        allow_private_addresses: true,
         ..FederationConfig::default()
     })
     .unwrap();
