@@ -200,7 +200,7 @@ fn check_sealed(request: &Value) -> ChatResult<()> {
 }
 
 /// Whether `host` is a domain with an optional port: it is shown to the recipient.
-fn is_address(host: &str) -> bool {
+pub(super) fn is_address(host: &str) -> bool {
     host.len() <= 253 && harmony_core::fid::split_host(&host.to_ascii_lowercase()).is_ok()
 }
 

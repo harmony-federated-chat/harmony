@@ -965,3 +965,27 @@ async fn the_last_one_to_leave_a_group_takes_its_files_along() {
     }
     assert!(!path.exists());
 }
+
+/// R7: an item whose host is no address can never be followed and no client shows it: it goes,
+/// so that it does not count against the limit.
+#[tokio::test]
+async fn an_item_with_a_host_that_is_no_address_is_deleted() {
+    let w = world!();
+    let bob = w.user();
+    sqlx::query(
+        "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at, channel_type) \
+         VALUES ($1, $2, 'x@far.example', 'dm', 'far.example, call 1', $1, 0, 'dm')",
+    )
+    .bind(ulid())
+    .bind(&bob.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(inbox(&w, &bob).await.is_empty());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_inbox WHERE fid = $1")
+        .bind(&bob.fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

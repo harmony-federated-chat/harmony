@@ -611,6 +611,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the request is unknown, or the host or the provider cannot be reached.
     pub async fn accept_dm_request(&self, request_id: &str) -> ChatResult<Channel> {
+        // No reading of the inbox meanwhile: once the DM's host is connected, one would follow
+        // the item and delete it before the consent is stored.
+        let _inbox = self.registry.inbox_lock.lock().await;
         let item = self.registry.request_item(request_id).await?;
         let host = self.registry.host(&item.host).await?;
         let channel: Channel = host
@@ -622,7 +625,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
-        self.registry.adopt(&host, &channel).await;
+        // Before the DM is listed: from then on other devices follow the item, too.
         let consent = self
             .inner
             .api
@@ -633,6 +636,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await;
+        self.registry.adopt(&host, &channel).await;
         // A reading of the inbox that just followed the item has deleted it: the DM is open.
         match consent {
             Err(ChatError::Api { status: 404, .. }) => {}

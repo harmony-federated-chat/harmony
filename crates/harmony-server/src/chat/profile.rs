@@ -857,7 +857,16 @@ async fn inbox(
     .await?;
     let more = i64::try_from(rows.len()).unwrap_or(0) > limit;
     let mut items: Vec<Value> = Vec::new();
-    for r in rows.iter().take(usize::try_from(limit).unwrap_or(50)) {
+    let page = &rows[..rows.len().min(usize::try_from(limit).unwrap_or(50))];
+    for r in page {
+        // Taken before hosts were checked: no client shows it, so nobody could delete it.
+        if !super::dm_requests::is_address(&r.host) {
+            sqlx::query("DELETE FROM chat_inbox WHERE id = $1")
+                .bind(&r.id)
+                .execute(state.pool())
+                .await?;
+            continue;
+        }
         items.push(
             super::dm_requests::item_json(
                 &state,
@@ -875,7 +884,7 @@ async fn inbox(
         );
     }
     let next = if more {
-        items.last().map(|i| i["id"].clone())
+        page.last().map(|r| r.id.clone())
     } else {
         None
     };
