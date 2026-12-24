@@ -16,7 +16,7 @@ use axum::{
 use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
 
-use crate::{Config, LogFormat, capabilities::CORE_BASE_PATH};
+use crate::{Config, LogFormat};
 
 /// Header carrying the request ID, in both directions.
 pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -43,12 +43,24 @@ fn acceptable(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// `path` as the logs may have it: a one-time sign-in code is a secret, and is left out.
-fn logged_path(path: &str) -> &str {
-    match path.strip_prefix(CORE_BASE_PATH) {
-        Some(rest) if rest.starts_with("/auth/code/") => "/.p2/core/v1/auth/code/{code}",
-        _ => path,
-    }
+/// `path` as the logs may have it: webhook tokens, invite codes, sign-in codes and login-link
+/// tokens are credentials and are left out. By the segments before them, so that it also holds
+/// for requests no route answers.
+fn logged_path(path: &str) -> String {
+    let mut before: [&str; 2] = ["", ""];
+    path.split('/')
+        .map(|segment| {
+            let secret = !segment.is_empty()
+                && (matches!(before[1], "invite" | "invites" | "login-link" | "code")
+                    // `/webhooks/{wid}/{token}`
+                    || before[0] == "webhooks");
+            if !segment.is_empty() {
+                before = [before[1], segment];
+            }
+            if secret { "{secret}" } else { segment }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Middleware: assigns a request ID, runs the request in a span with it,

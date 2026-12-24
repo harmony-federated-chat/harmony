@@ -136,6 +136,37 @@ async fn request_logs_do_not_have_one_time_codes() {
 
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("trace-code"), "{logs}");
-    assert!(logs.contains("/.p2/core/v1/auth/code/{code}"), "{logs}");
+    assert!(logs.contains("/.p2/core/v1/auth/code/{secret}"), "{logs}");
     assert!(!logs.contains("sekritCode"), "{logs}");
+}
+
+/// Webhook tokens, invite codes and login-link tokens are credentials, so requests that carry
+/// one in the path are logged without it, whether or not a route answers.
+#[tokio::test]
+async fn request_logs_do_not_have_tokens_or_invite_codes() {
+    let capture = capture();
+
+    for path in [
+        "/.p2/harmony-chat/v0/webhooks/01J0/sekritHook",
+        "/.p2/harmony-chat/v0/webhooks/01J0/sekritHook/",
+        "/.p2/harmony-chat/v0/invites/sekritCode",
+        "/.p2/harmony-chat/v0/invites/sekritCode/accept",
+        "/invite/sekritPage",
+        "/invite/sekritPage/signup",
+        "/.p2/harmony-chat/v0/me/login-link/sekritLink",
+        "/.p2/core/v1/auth/code/sekritSignIn/",
+    ] {
+        common::with_config(&[])
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+    }
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("/.p2/harmony-chat/v0/webhooks/01J0/"),
+        "{logs}"
+    );
+    assert!(logs.contains("/invite/{secret}/signup"), "{logs}");
+    assert!(!logs.contains("sekrit"), "{logs}");
 }
