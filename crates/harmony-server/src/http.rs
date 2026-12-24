@@ -204,6 +204,8 @@ async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
                 // The sensitive action challenge (core 6.6.1) has a body shape
                 // the spec fixes, so it is sent as plain JSON.
                 || v == HeaderValue::from_static("application/json")
+                // A page for a browser (the identity provider's addresses).
+                || v.as_bytes().starts_with(b"text/html")
         });
     let Some(code) = ErrorCode::from_status(response.status()).filter(|_| !is_problem) else {
         return response;

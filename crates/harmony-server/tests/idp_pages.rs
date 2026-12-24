@@ -67,5 +67,15 @@ async fn without_a_configured_identity_provider_there_is_no_redirect() {
     for path in [PASSKEYS.to_owned(), format!("{CODE}/BBmjB5")] {
         let response = common::get(&router, &path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        // A browser shows this: a sentence, not the problem document.
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 10_000)
+            .await
+            .unwrap();
+        let page = String::from_utf8_lossy(&body);
+        assert!(page.contains("no passkey page"), "{page}");
     }
 }

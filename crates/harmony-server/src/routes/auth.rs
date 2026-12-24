@@ -140,11 +140,15 @@ async fn one_time_code_page(
 
 /// A redirect to `page` of the bundled identity provider, as browsers reach it.
 fn identity_provider_page(state: &AppState, page: &str) -> Result<Response, ApiError> {
-    let pocket_id = state
-        .config
-        .pocket_id
-        .as_ref()
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    let Some(pocket_id) = state.config.pocket_id.as_ref() else {
+        // A browser shows this: the apps open these addresses in a tab.
+        return Ok(super::invite_page::html(
+            StatusCode::NOT_FOUND,
+            "Not available on this server",
+            "<p>This server has no passkey page or one-time codes of its own. Change passkeys \
+             at the identity provider you sign in with.</p>",
+        ));
+    };
     let url = format!("{}/{page}", pocket_id.public_url.trim_end_matches('/'));
     let headers = [
         (header::LOCATION, url),
