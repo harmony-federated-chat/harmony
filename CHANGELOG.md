@@ -265,6 +265,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Client library: `MessageDraft::client_ref` names a message, so that sending it again after a lost answer does not post it twice; `Message::client_ref` and the wasm `ChatMessage.client_ref` give the name back.
 - Client library: a gateway event this version cannot read is passed over instead of causing reconnects for ever, and a subscription made while offline is sent after a resume. Connecting that hangs is given up.
 - Client library: many waiting messages and commits no longer cause many requests for keys, and no longer hold up later messages.
 - Client library: a server that does not answer is given up (10 s to connect, 60 s for a request for data), and no longer blocks events, the inbox or other servers. A DM in the inbox is only followed to the sender's server or a server already in the space list.

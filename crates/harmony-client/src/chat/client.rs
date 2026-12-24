@@ -1866,6 +1866,15 @@ impl<S: ClientStorage> ChatClient<S> {
             everyone: draft.mentions.everyone,
         });
         let ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
+        let named = match &draft.client_ref {
+            Some(name) => Some(
+                B64::decode(name)
+                    .filter(|bytes| bytes.len() == 16)
+                    .map(B64)
+                    .ok_or_else(|| ChatError::protocol("client_ref: 16 bytes in base64url"))?,
+            ),
+            None => None,
+        };
         let raw = self
             .post_signed_with(
                 channel_id,
@@ -1876,7 +1885,7 @@ impl<S: ClientStorage> ChatClient<S> {
                     let mut d = EnvelopeDraft::message(channel_id, gid, body.clone());
                     d.mention_hints.clone_from(&hints);
                     d.attachment_ids.clone_from(&ids);
-                    d.client_ref = cref.cloned();
+                    d.client_ref = cref.cloned().or_else(|| named.clone());
                     engine.encrypt(d, expected)
                 },
             )

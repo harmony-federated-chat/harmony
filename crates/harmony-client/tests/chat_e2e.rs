@@ -6553,6 +6553,44 @@ async fn an_edit_that_could_not_be_read_follows_later() {
     bob.stop();
 }
 
+/// T11: sent again after a lost answer, a message is stored once: the caller names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_again_after_a_lost_answer_is_stored_once() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let mut alice = w.device(&alice_fid).await;
+    w.via = None;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    let draft = MessageDraft {
+        client_ref: Some("AAECAwQFBgcICQoLDA0ODw".to_owned()),
+        ..MessageDraft::text("once")
+    };
+    faults.fail_next("POST", "/messages", 1, true);
+    // The host takes it, but the answer never arrives.
+    assert!(alice.c().send_message(&general, &draft).await.is_err());
+    // The device's own event names it, so that an app can tell it is the waiting one.
+    let mine = alice
+        .expect(|e| match e {
+            Event::MessageCreated(m) if m.text() == Some("once") => Some(m.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(mine.client_ref().as_deref(), draft.client_ref.as_deref());
+    let again = alice.c().send_message(&general, &draft).await.unwrap();
+    assert_eq!(again.id, mine.id);
+    assert_eq!(bob.texts(&general).await, ["hello", "once"]);
+    alice.stop();
+    bob.stop();
+}
+
 /// R14: a page tries to catch up once for a group, not once for every message.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_tries_to_catch_up_once() {

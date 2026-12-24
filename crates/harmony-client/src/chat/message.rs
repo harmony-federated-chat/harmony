@@ -42,6 +42,10 @@ pub struct MessageDraft {
     pub sticker: Option<String>,
     /// A bot command to invoke (§2.20.4); [`CommandUse::draft`] makes the whole draft.
     pub command: Option<CommandUse>,
+    /// Names this message (16 random bytes, unpadded base64url), so that sending it again after
+    /// a lost answer does not post it twice (§2.9.1), and so that an app can tell its own
+    /// message among the events ([`Message::client_ref`]). `None`: the library picks one.
+    pub client_ref: Option<String>,
 }
 
 impl MessageDraft {
@@ -172,6 +176,13 @@ pub struct Message {
 }
 
 impl Message {
+    /// The name its sender gave it (see [`MessageDraft::client_ref`]); none for a webhook's.
+    #[must_use]
+    pub fn client_ref(&self) -> Option<String> {
+        let r = &self.envelope.client_ref;
+        (!r.0.is_empty()).then(|| r.to_b64u())
+    }
+
     /// The text, if the message is readable.
     #[must_use]
     pub fn text(&self) -> Option<&str> {

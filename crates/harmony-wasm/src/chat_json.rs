@@ -60,6 +60,9 @@ pub fn message_json(message: &Message) -> Value {
             "tag": r.tag, "emoji": r.emoji, "count": r.count, "me": r.me,
         })).collect::<Vec<_>>(),
     });
+    if let Some(client_ref) = message.client_ref() {
+        out["client_ref"] = json!(client_ref);
+    }
     let extra = match &message.content {
         MessageContent::Ready(body) => json!({"state": "ready", "body": body_json(body)}),
         MessageContent::Pending(why) => {

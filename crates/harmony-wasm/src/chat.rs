@@ -62,6 +62,8 @@ export type Verification =
  * (`epoch`, `key` or `verify`) can still become readable, after a `keysUpdated` event;
  * `rejected` must not be shown. */
 export interface ChatMessage {
+  /** The name its sender gave it (`sendMessage`'s `client_ref`); not on a webhook's. */
+  client_ref?: string;
   id: string;
   channel_id: string;
   author: string;
@@ -812,6 +814,7 @@ struct DraftArg {
     attachments: Vec<AttachmentRef>,
     mentions: harmony_client::chat::Mentions,
     sticker: Option<String>,
+    client_ref: Option<String>,
 }
 
 /// The `ThreadPatch` of JavaScript.
@@ -833,6 +836,7 @@ fn draft_of(draft: &JsValue) -> Result<MessageDraft, JsValue> {
         attachments: draft.attachments,
         mentions: draft.mentions,
         sticker: draft.sticker,
+        client_ref: draft.client_ref,
         ..MessageDraft::default()
     })
 }
@@ -1003,15 +1007,7 @@ chat_methods! {
     /// Sends a message (`draft`: `text`, `reply_to`, `attachments` as `uploadAttachment`
     /// returned them), encrypted, to the channel or DM `channel`.
     "sendMessage" fn send_message(channel: String, draft: JsValue) -> "Promise<ChatMessage>" = |c| {
-        let draft: DraftArg = arg(&draft)?;
-        let draft = MessageDraft {
-            text: draft.text,
-            reply_to: draft.reply_to,
-            attachments: draft.attachments,
-            mentions: draft.mentions,
-            sticker: draft.sticker,
-            ..MessageDraft::default()
-        };
+        let draft = draft_of(&draft)?;
         Ok(to_js(&message_json(&c.send_message(&channel, &draft).await.map_err(chat_error)?)))
     };
 
