@@ -10,6 +10,10 @@ UPDATE chat_threads t SET message_count = m.n
 
 CREATE FUNCTION chat_count_thread_messages() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    -- In the order of the ids: two purges at once must not lock threads crosswise.
+    PERFORM 1 FROM chat_threads
+        WHERE id IN (SELECT thread_id FROM changed WHERE kind = 'message')
+        ORDER BY id FOR NO KEY UPDATE;
     UPDATE chat_threads t
         SET message_count = t.message_count + CASE TG_OP WHEN 'INSERT' THEN m.n ELSE -m.n END
         FROM (SELECT thread_id, count(*) AS n FROM changed
