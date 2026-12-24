@@ -2350,10 +2350,13 @@ impl<S: Storage> E2eeEngine<S> {
             &serde_json::to_vec(k)?,
         )?;
         let current = self.current_request_key_id()?;
-        let keys = self.stored_request_keys()?;
-        for old in (keys.iter().take(keys.len().saturating_sub(KEPT_KEYS)))
-            .filter(|k| Some(&k.key_id) != current.as_ref())
-        {
+        let mut keys = self.stored_request_keys()?;
+        let surplus = keys.len().saturating_sub(KEPT_KEYS);
+        // Never the key just saved, whatever its date. Nothing is sealed to an unpublished
+        // key, so those go first.
+        keys.retain(|o| o.key_id != k.key_id && Some(&o.key_id) != current.as_ref());
+        keys.sort_by_key(|o| !o.unpublished);
+        for old in keys.iter().take(surplus) {
             self.storage
                 .delete(&format!("{REQUEST_KEY_PREFIX}{}", old.key_id))?;
         }
@@ -2508,6 +2511,22 @@ impl<S: Storage> E2eeEngine<S> {
         self.request_key()?
             .map(|k| self.sign_request_key(&k))
             .transpose()
+    }
+
+    /// The statement of the current key if it was made here and is not known to be published.
+    ///
+    /// # Errors
+    ///
+    /// If signing or storage fails.
+    pub fn unpublished_request_key(&self) -> Result<Option<RequestKeyStatement>, E2eeError> {
+        let Some(st) = self.request_key_statement()? else {
+            return Ok(None);
+        };
+        let unpublished = self
+            .stored_request_keys()?
+            .iter()
+            .any(|k| k.key_id == st.key_id && k.unpublished);
+        Ok(unpublished.then_some(st))
     }
 
     /// Signs the first message of a request to `to` (§4.3.8) with this session's identity key.

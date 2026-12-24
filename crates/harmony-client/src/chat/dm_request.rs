@@ -132,10 +132,12 @@ impl<S: ClientStorage> Inner<S> {
         }
         let (statement, saved) = {
             let mut engine = self.engine.lock().await;
-            let update = engine
-                .rotate_request_key(&*self.resolver)
-                .map_err(ChatError::crypto)?;
-            (update.statement, Self::save_for_good(&engine))
+            // One that could not be published is published again, not replaced.
+            let statement = match engine.unpublished_request_key()? {
+                Some(statement) => statement,
+                None => engine.rotate_request_key(&*self.resolver)?.statement,
+            };
+            (statement, Self::save_for_good(&engine))
         };
         saved.await?;
         match self.publish_request_key(&statement, None).await {

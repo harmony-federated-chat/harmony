@@ -147,7 +147,8 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     for _ in 0..6 {
         w.clock.advance(5);
         let resolver = w.resolver.clone();
-        w.engine(&b2).rotate_request_key(&resolver).unwrap();
+        let id = w.engine(&b2).rotate_request_key(&resolver).unwrap().pair.key_id;
+        w.engine(&b2).request_key_published(&id).unwrap();
     }
     assert!(
         w.engine(&b2)
@@ -199,4 +200,40 @@ fn a_served_statement_drops_only_unpublished_keys() {
         .keep_request_key(&first.statement, &resolver)
         .unwrap();
     assert!(engine.holds_request_key(&k3).unwrap());
+}
+
+/// The clock was a day ahead while four keys were made: the next one is still kept.
+#[test]
+fn a_new_key_is_kept_although_older_keys_have_later_dates() {
+    let mut w = World::new();
+    let b1 = w.add_device(BOB, "b1");
+    w.create_group(&b1, GroupKind::Personal, None, None);
+    let resolver = w.resolver.clone();
+    w.clock.advance(86_400_000);
+    for _ in 0..4 {
+        w.clock.advance(5);
+        w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    }
+    w.clock.back(86_400_000);
+    let new = w.engine(&b1).rotate_request_key(&resolver).unwrap().pair;
+    let engine = w.engine(&b1);
+    assert!(engine.holds_request_key(&new.key_id).unwrap());
+    assert_eq!(engine.request_key().unwrap().unwrap().key_id, new.key_id);
+}
+
+/// Keys that never got published do not push out one that was.
+#[test]
+fn unpublished_keys_go_before_a_published_one() {
+    let mut w = World::new();
+    let b1 = w.add_device(BOB, "b1");
+    w.create_group(&b1, GroupKind::Personal, None, None);
+    let resolver = w.resolver.clone();
+    let first = w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    let k1 = first.pair.key_id.clone();
+    w.engine(&b1).request_key_published(&k1).unwrap();
+    for _ in 0..5 {
+        w.clock.advance(5);
+        w.engine(&b1).rotate_request_key(&resolver).unwrap();
+    }
+    assert!(w.engine(&b1).holds_request_key(&k1).unwrap());
 }
