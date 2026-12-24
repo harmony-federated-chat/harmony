@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+- Server: the web client is served with a Content-Security-Policy, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
+
+### Fixed
+- Client library: somebody added to a group DM on another server is told the server the group is on.
+- Web client library: webhook messages carry the webhook's name; a refusal of the server is a sentence, with its `status` beside it; a store write that went in with an error is no longer taken for another tab's.
+
 ### Changed
 - Client library: `ChatEvents::next_from_host` gives each event with the server it came from (`HostEvent`); in wasm every chat event has a `host`.
 - Server: `GET /auth/passkeys` and `GET /auth/code/{code}` redirect a browser to the identity provider's passkey page and one-time sign-in. A web client could not find the provider itself (CORS), so "Add or rename passkeys" and pasting a code on the sign-in page did not work there. The request log leaves the code out.
