@@ -4,7 +4,6 @@
 //! The HTTP side: one authenticated call at a time, errors mapped to [`ChatError`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::Method;
@@ -19,19 +18,9 @@ use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
 
-/// The longest a request for data may take, in milliseconds; uploads and downloads have no limit
-/// but the one of the connection.
-static REQUEST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
-
-#[cfg(test)]
-fn set_request_timeout(limit: Duration) {
-    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-    REQUEST_TIMEOUT_MS.store(ms, Ordering::Relaxed);
-}
-
-pub(crate) fn request_timeout() -> Duration {
-    Duration::from_millis(REQUEST_TIMEOUT_MS.load(Ordering::Relaxed))
-}
+/// The longest a request for data may take, unless a client says otherwise; uploads and
+/// downloads have no limit but the one of the connection.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Raw access to the routes of one server.
 #[derive(Clone)]
@@ -41,6 +30,8 @@ pub(crate) struct Api {
     /// The server's URL without the extension's path.
     server: String,
     tokens: Arc<dyn TokenSource>,
+    /// How long a request for data may take.
+    pub(crate) limit: Duration,
 }
 
 impl Api {
@@ -100,6 +91,7 @@ impl Api {
             base: format!("{server}{BASE_PATH}"),
             server: server.to_owned(),
             tokens,
+            limit: REQUEST_TIMEOUT,
         })
     }
 
@@ -134,7 +126,7 @@ impl Api {
         // browser, the browser itself gives up.
         #[cfg(not(target_arch = "wasm32"))]
         if limited {
-            request = request.timeout(request_timeout());
+            request = request.timeout(self.limit);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = limited;
@@ -338,10 +330,9 @@ mod tests {
                 held.push(stream);
             }
         });
-        set_request_timeout(Duration::from_millis(300));
-        let api = Api::new(&url, Arc::new(Fixed)).unwrap();
+        let mut api = Api::new(&url, Arc::new(Fixed)).unwrap();
+        api.limit = Duration::from_millis(300);
         let answer = tokio::time::timeout(Duration::from_secs(5), api.get("/x")).await;
-        set_request_timeout(Duration::from_secs(60));
         assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
     }
 }

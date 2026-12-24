@@ -35,6 +35,8 @@ pub(crate) struct FsatSource {
     domain: String,
     home: Arc<dyn TokenSource>,
     cached: Mutex<Option<(String, u64)>>,
+    /// How long the key trial may take.
+    limit: std::time::Duration,
 }
 
 /// Seconds before expiry at which the token is renewed.
@@ -62,7 +64,7 @@ impl TokenSource for FsatSource {
                 &key,
                 now,
             );
-            let session = crate::rt::timeout(super::http::request_timeout(), trial)
+            let session = crate::rt::timeout(self.limit, trial)
                 .await
                 .map_err(|_| ChatError::Transport(format!("{} does not answer", self.domain)))?
                 .map_err(|e| ChatError::Transport(format!("key trial at {}: {e}", self.domain)))?;
@@ -300,6 +302,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) resolver: Arc<dyn CertResolver + Send + Sync>,
     pub(super) events: mpsc::UnboundedSender<ToApp>,
     http: reqwest::Client,
+    /// How long a request to a host opened from now on may take.
+    pub(crate) request_limit: StdMutex<std::time::Duration>,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<Routes>,
@@ -351,6 +355,7 @@ impl<S: ClientStorage> Registry<S> {
             resolver,
             events,
             http,
+            request_limit: StdMutex::new(super::http::REQUEST_TIMEOUT),
             space: super::spaces::SpaceState::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),
@@ -659,14 +664,20 @@ impl<S: ClientStorage> Registry<S> {
             return Ok(h);
         }
         let server_url = self.chat_url(domain);
+        let limit = *self
+            .request_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tokens: Arc<dyn TokenSource> = Arc::new(FsatSource {
             federation: FederationClient::new(self.http.clone()),
             server_url: server_url.clone(),
             domain: domain.to_owned(),
             home: Arc::clone(&self.home_tokens),
             cached: Mutex::new(None),
+            limit,
         });
-        let api = Api::new(&server_url, Arc::clone(&tokens))?;
+        let mut api = Api::new(&server_url, Arc::clone(&tokens))?;
+        api.limit = limit;
         let mut config = GatewayClientConfig::new(
             super::client::gateway_url(&server_url),
             tokens.token().await?,

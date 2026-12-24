@@ -5,7 +5,7 @@
 //! handling of every gateway event, including all of the MLS housekeeping.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -213,6 +213,10 @@ pub(crate) struct Inner<S: ClientStorage> {
     seen_edits: StdMutex<HashMap<String, Envelope>>,
     /// The edits that cannot be read yet (see [`Inner::late`]).
     late_edits: StdMutex<Vec<Value>>,
+    /// Counts the arrivals of keys, commits and edits that the application was told of.
+    arrived: AtomicU64,
+    /// A wait while a page is read, for tests ([`super::client::ChatClient::set_page_pause`]).
+    pub(super) page_pause: StdMutex<Option<Duration>>,
     /// Messages of devices that are not known to be approved.
     pub(super) senders: super::senders::Senders,
     /// Who is in the communities, as far as the application and the host were asked.
@@ -254,6 +258,23 @@ fn plan_ask(
             HISTORY_PAUSE.saturating_sub(now.saturating_duration_since(last))
         })
     })
+}
+
+/// Keeps `env` as the newest edit read of this message.
+fn remember_edit(seen: &mut HashMap<String, Envelope>, message_id: &str, env: &Envelope) {
+    if seen
+        .get(message_id)
+        .is_some_and(|newest| newest.client_ts > env.client_ts)
+    {
+        return;
+    }
+    if seen.len() >= MAX_SEEN_EDITS
+        && !seen.contains_key(message_id)
+        && let Some(any) = seen.keys().next().cloned()
+    {
+        seen.remove(&any);
+    }
+    seen.insert(message_id.to_owned(), env.clone());
 }
 
 /// The edits kept for later, and the tries each gets.
@@ -377,6 +398,8 @@ impl<S: ClientStorage> Inner<S> {
             gateway,
             channels: StdMutex::default(),
             seen_edits: StdMutex::default(),
+            arrived: AtomicU64::new(0),
+            page_pause: StdMutex::default(),
             late_edits: StdMutex::default(),
             senders: super::senders::Senders::default(),
             told: StdMutex::default(),
@@ -419,6 +442,7 @@ impl<S: ClientStorage> Inner<S> {
 
     /// New keys arrived: tell the application and retry the messages announced as pending.
     pub(crate) async fn keys_updated(self: &Arc<Self>) {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
         self.emit(Event::KeysUpdated);
         self.voice_push_keys().await;
         self.check_senders().await;
@@ -475,16 +499,24 @@ impl<S: ClientStorage> Inner<S> {
         self.upload_to_home_soon().await;
     }
 
+    /// Changes when something arrives that may make a message read before readable or newer.
+    pub(super) fn arrived(&self) -> u64 {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// Whether an edit of `message`, read from the host's `raw`, waits to be read.
+    pub(super) fn has_unread_edit(&self, message: &Message, raw: &Value) -> bool {
+        self.late_edit(&message.id).is_some()
+            || (!message.edited
+                && raw["latest_edit"].is_object()
+                && matches!(message.content, MessageContent::Ready(_)))
+    }
+
     /// Asks for the keys of `channel` without holding up the caller, at most once in
     /// [`HISTORY_PAUSE`]: a catch-up brings many rounds, one for each commit.
     fn ask_history_soon(self: &Arc<Self>, channel: String) {
-        let last = (self
-            .history_asked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
-        .get(&channel)
-        .copied();
         let mut due = self.due_history();
+        let last = self.history_asked().get(&channel).copied();
         let Some(wait) = plan_ask(&mut due, &channel, last, Instant::now()) else {
             return;
         };
@@ -494,12 +526,19 @@ impl<S: ClientStorage> Inner<S> {
             if !wait.is_zero() {
                 crate::rt::sleep(wait).await;
             }
+            // Noted before the plan is gone, so that nothing is planned without the pause.
+            this.history_asked().insert(channel.clone(), Instant::now());
             this.due_history().remove(&channel);
-            // Forced: the pause is over, or only just.
-            if let Err(err) = this.ensure_history(&channel, true).await {
+            if let Err(err) = this.ensure_history(&channel).await {
                 tracing::debug!(%err, "history request failed");
             }
         });
+    }
+
+    fn history_asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.history_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn due_history(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -515,7 +554,7 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// The edits that could not be read yet, at most one for each message, each in the shape of
-    /// a `message.update` event.
+    /// a `message.update` event, with the author of the message.
     fn late(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
         self.late_edits
             .lock()
@@ -523,11 +562,13 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Keeps an edit that cannot be read yet, to show it once keys or commits arrive (the
-    /// newest one of its message).
+    /// newest one of its message). The caller has checked that the edit's author wrote the
+    /// message.
     fn keep_late(&self, channel_id: &str, message_id: &str, edit: &Envelope) {
         let data = serde_json::json!({
             "channel_id": channel_id,
             "message_id": message_id,
+            "author": edit.author,
             "edit": edit,
         });
         let mut late = self.late();
@@ -570,18 +611,12 @@ impl<S: ClientStorage> Inner<S> {
                     if !self.late().contains(&data) {
                         continue;
                     }
-                    if matches!(decrypted, Decrypted::Ready(_)) {
-                        let message_id = data["message_id"].as_str().unwrap_or_default();
-                        let shown = match self.original(&env.channel_id, message_id).await {
-                            Ok(original) => self.show_edit(&original, env, decrypted).await,
-                            Err(err) => Err(err),
-                        };
-                        if let Err(err) = shown
-                            && !matches!(err.code(), Some(ChatErrorCode::NotFound))
-                        {
-                            tracing::debug!(%err, "showing a late edit failed");
-                            continue;
-                        }
+                    // The entry has what is needed of the message: no request.
+                    if matches!(decrypted, Decrypted::Ready(_))
+                        && let Err(err) = self.show_edit(&data, env, decrypted).await
+                    {
+                        tracing::debug!(%err, "showing a late edit failed");
+                        continue;
                     }
                     self.late().retain(|d| *d != data);
                 }
@@ -609,16 +644,9 @@ impl<S: ClientStorage> Inner<S> {
             .cloned()
     }
 
-    /// `env` is a verified edit of this message.
+    /// `env` is a verified edit of this message. An older one, read late, replaces none.
     fn note_edit(&self, message_id: &str, env: &Envelope) {
-        let mut seen = self.seen_edits();
-        if seen.len() >= MAX_SEEN_EDITS
-            && !seen.contains_key(message_id)
-            && let Some(any) = seen.keys().next().cloned()
-        {
-            seen.remove(&any);
-        }
-        seen.insert(message_id.to_owned(), env.clone());
+        remember_edit(&mut self.seen_edits(), message_id, env);
     }
 
     /// Whether the host's `raw` is a message of this channel, and not an edit or a reaction, or
@@ -3170,21 +3198,8 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// Asks other devices for the history keys of a channel this device lacks (§4.6.4).
-    pub(crate) async fn ensure_history(&self, channel_id: &str, force: bool) -> ChatResult<()> {
-        {
-            let mut asked = self
-                .history_asked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !force
-                && asked
-                    .get(channel_id)
-                    .is_some_and(|t| t.elapsed() < HISTORY_PAUSE)
-            {
-                return Ok(());
-            }
-            asked.insert(channel_id.to_owned(), Instant::now());
-        }
+    /// Call it through [`Inner::ask_history_soon`], which keeps the pause.
+    async fn ensure_history(&self, channel_id: &str) -> ChatResult<()> {
         let mut epochs: Vec<KeyEpoch> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -3427,13 +3442,7 @@ impl<S: ClientStorage> Inner<S> {
             }
         }
         if wants_key {
-            let this = Arc::clone(self);
-            let channel = message.channel_id.clone();
-            crate::rt::spawn(async move {
-                if let Err(err) = this.ensure_history(&channel, false).await {
-                    tracing::debug!(%err, "history request failed");
-                }
-            });
+            self.ask_history_soon(message.channel_id.clone());
         }
         self.check_senders_soon();
         Ok(message)
@@ -3679,6 +3688,7 @@ impl<S: ClientStorage> Inner<S> {
                     return Ok(());
                 }
                 self.note_edit(&message_id, &env);
+                self.arrived.fetch_add(1, Ordering::SeqCst);
                 let state = self
                     .note_edit_sender(
                         &channel_id,
@@ -3715,13 +3725,7 @@ impl<S: ClientStorage> Inner<S> {
         let message_id = env.target_id.as_deref().unwrap_or_default();
         self.keep_late(&env.channel_id, message_id, env);
         if matches!(decrypted, Decrypted::PendingKey) {
-            let this = Arc::clone(self);
-            let channel = env.channel_id.clone();
-            crate::rt::spawn(async move {
-                if let Err(err) = this.ensure_history(&channel, false).await {
-                    tracing::debug!(%err, "history request failed");
-                }
-            });
+            self.ask_history_soon(env.channel_id.clone());
         }
     }
 
@@ -3809,5 +3813,25 @@ mod history_round_tests {
             plan_ask(&mut due, "c", Some(start), later),
             HISTORY_PAUSE.checked_sub(Duration::from_secs(1))
         );
+    }
+
+    /// An older edit whose reading ended last does not take the place of a newer one.
+    #[test]
+    fn the_newest_edit_is_kept_in_whatever_order_edits_are_read() {
+        let edit = |client_ts: u64| -> Envelope {
+            serde_json::from_value(serde_json::json!({
+                "channel_id": "c", "kind": "edit", "target_id": "m", "author": "a@a.example",
+                "session_id": "s", "cert_serial": "1", "group_id": "AAAA", "epoch": 1,
+                "nonce": "AAAA", "ciphertext": "AAAA", "client_ref": "AAAA",
+                "client_ts": client_ts, "signature": "AAAA",
+            }))
+            .unwrap()
+        };
+        let mut seen = HashMap::new();
+        remember_edit(&mut seen, "m", &edit(2));
+        remember_edit(&mut seen, "m", &edit(1));
+        assert_eq!(seen["m"].client_ts, 2);
+        remember_edit(&mut seen, "m", &edit(3));
+        assert_eq!(seen["m"].client_ts, 3);
     }
 }

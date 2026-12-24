@@ -8553,3 +8553,274 @@ async fn leaving_a_group_dm_during_its_call_accuses_nobody() {
     let changes = alice.c().participant_changes(&dm).await.unwrap();
     assert_eq!(changes.len(), known + 1, "{changes:?}");
 }
+
+/// What becomes readable while a page is being read is in the page: the app does not have the
+/// messages yet, so it cannot take the news of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrives_while_a_page_is_read_is_in_the_page() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let edited = alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol.c().send_text(&general, "carol").await.unwrap();
+    bob.expect_text(&general, "carol").await;
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    alice
+        .c()
+        .edit_message(&general, &edited.id, "after")
+        .await
+        .unwrap();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    // The first message of the page is read, the commit arrives, then the rest is read.
+    bob.c().set_page_pause(Duration::from_secs(20));
+    let query = MessageQuery::default();
+    let (page, ()) = tokio::join!(bob.c().list_messages(&general, &query), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        faults.clear();
+    });
+    let page = page.unwrap();
+    let texts: Vec<Option<&str>> = page.items.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, [Some("after"), Some("carol")]);
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
+/// Late edits are shown without asking the host for their messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_edits_ask_for_no_message() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let mut sent = Vec::new();
+    for text in ["one", "two", "three"] {
+        sent.push(alice.c().send_text(&general, text).await.unwrap().id);
+        bob.expect_text(&general, text).await;
+    }
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol
+        .c()
+        .send_text(&general, "carol is here")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "carol is here").await;
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    for id in &sent {
+        // Within the server's rate limit.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        alice
+            .c()
+            .edit_message(&general, id, "edited")
+            .await
+            .unwrap();
+    }
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    bob.c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    faults.clear();
+    faults.delay_next("GET", "/messages/", usize::MAX, Duration::ZERO);
+    for _ in &sent {
+        bob.expect(|e| match e {
+            Event::MessageUpdated { edit: Some(b), .. } if b.text == "edited" => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert_eq!(faults.used(), 0, "requests for messages");
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
+/// A key missed shortly after keys were asked for is asked for after the pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_missed_during_the_pause_is_asked_for_later() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "first").await.unwrap();
+    join(&alice, &community_id, &carol).await;
+    alice.c().send_text(&general, "second").await.unwrap();
+    bob.stop();
+    let (url, faults) = fault_proxy(&w.url).await;
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    join(&alice, &community_id, &bob).await;
+    let mut first_of_bob = None;
+    for _ in 0..100 {
+        if let Ok(m) = bob.c().send_text(&general, "in").await {
+            first_of_bob = Some(m.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Nobody is there to answer.
+    alice.stop();
+    carol.c().close();
+    // Past the pause of whatever joining asked for.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    faults.delay_next("GET", "/key-epochs", usize::MAX, Duration::ZERO);
+    let mut query = MessageQuery {
+        limit: Some(1),
+        before: first_of_bob,
+        ..MessageQuery::default()
+    };
+    for text in ["second", "first"] {
+        let page = bob.c().list_messages(&general, &query).await.unwrap();
+        assert_eq!(page.items[0].text(), None, "{text} is readable");
+        query.before = Some(page.items[0].id.clone());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(faults.used(), 1, "within the pause");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(faults.used(), 2);
+    bob.stop();
+}
+
+/// An edit whose key this device lacks waits for it, and is not shown over a newer one that
+/// was read meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_lacks_its_key_is_not_shown_over_a_newer_one() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid, dave_fid) = (w.actor(), w.actor(), w.actor(), w.actor());
+    let (alice_url, alice_faults) = fault_proxy(&w.url).await;
+    w.via = Some(alice_url);
+    let mut alice = w.device(&alice_fid).await;
+    w.via = None;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let dave = w.device(&dave_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "before").await.unwrap();
+    bob.expect_text(&general, "before").await;
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol.c().send_text(&general, "carol").await.unwrap();
+    alice.expect_text(&general, "carol").await;
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "old")
+        .await
+        .unwrap();
+    join(&alice, &community_id, &dave).await;
+    dave.c().send_text(&general, "dave").await.unwrap();
+    alice.expect_text(&general, "dave").await;
+    // Nobody is there to share keys with bob.
+    alice.stop();
+    carol.c().close();
+    dave.c().close();
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    let group = sent.envelope.group_id.to_b64u();
+    // Joining anew skips the epochs in between, with their keys.
+    bob.c().rejoin_group_for_tests(&group).await.unwrap();
+    faults.clear();
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    let shown = page.items.iter().find(|m| m.id == sent.id).unwrap();
+    assert_eq!(shown.text(), Some("before"));
+    // Alice comes back; her share of the keys is slower than her next edit.
+    let answers = format!("/mls/groups/{group}/messages");
+    alice_faults.delay_next("POST", &answers, usize::MAX, Duration::from_secs(4));
+    alice.boot(&w).await;
+    alice
+        .c()
+        .edit_message(&general, &sent.id, "new")
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    let events = bob.events.as_mut().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(12);
+    while let Ok(Some(e)) = tokio::time::timeout_at(until, events.next_event()).await {
+        if let Event::MessageUpdated {
+            edit: Some(body), ..
+        } = e
+        {
+            texts.push(body.text);
+        }
+    }
+    assert_eq!(texts, ["new"]);
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    let shown = page.items.iter().find(|m| m.id == sent.id).unwrap();
+    assert_eq!(shown.text(), Some("new"));
+    alice.stop();
+    bob.stop();
+}
+
+/// K15: keys that arrive for a group ask for the keys a channel still misses once, however many
+/// messages wait for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_ask_for_their_keys_once() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (mut alice, mut bob, carol, general, faults) = bob_behind(&mut w).await;
+    let mut group = String::new();
+    for text in ["one", "two"] {
+        let sent = alice.c().send_text(&general, text).await.unwrap();
+        group = sent.envelope.group_id.to_b64u();
+        bob.expect(|e| match e {
+            Event::MessageCreated(m) if m.id == sent.id => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    // Nobody is there to answer.
+    alice.stop();
+    carol.c().close();
+    faults.clear();
+    faults.delay_next("GET", "/key-epochs", usize::MAX, Duration::ZERO);
+    // Joining anew skips the epochs of the two messages.
+    bob.c().rejoin_group_for_tests(&group).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(faults.used(), 1);
+    bob.stop();
+}

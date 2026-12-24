@@ -279,6 +279,26 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok((Self { inner, registry }, ChatEvents { rx }))
     }
 
+    /// Waits this long after the first message of the next page of this server; for tests only.
+    #[doc(hidden)]
+    pub fn set_page_pause(&self, pause: std::time::Duration) {
+        *self
+            .inner
+            .page_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    /// Changes how long a request to a host opened from now on may take; for tests only.
+    #[doc(hidden)]
+    pub fn set_request_limit(&self, limit: std::time::Duration) {
+        *self
+            .registry
+            .request_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
+    }
+
     /// Connects to another host: opens a gateway connection and, for a host that is not the
     /// home server, obtains an FSAT by key trial (core §6.8). Communities and DMs of that
     /// host are used with their IDs as before; the client routes by ID. Called automatically
@@ -1621,11 +1641,37 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut items = Vec::new();
         let mut kept = Vec::new();
         let mut tried = Vec::new();
+        let mut unread = Vec::new();
+        let arrived = host.arrived();
         for raw in page["items"].as_array().into_iter().flatten() {
             if Inner::<S>::is_message_of(channel_id, raw) {
                 let message = host.readable_in_page(raw, &mut tried).await?;
                 kept.push(host.senders.of(&message));
+                unread.push((raw, host.has_unread_edit(&message, raw)));
                 items.push(message);
+                let pause = host
+                    .page_pause
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(pause) = pause {
+                    crate::rt::sleep(pause).await;
+                }
+            }
+        }
+        // What arrived meanwhile was reported to an application that does not have these
+        // messages yet: read again, from what is here, the ones it may change.
+        if host.arrived() != arrived {
+            for ((message, kept), (raw, unread)) in items.iter_mut().zip(&mut kept).zip(unread) {
+                let offered = (raw.get("latest_edit"))
+                    .and_then(|v| serde_json::from_value::<Envelope>(v.clone()).ok());
+                if unread
+                    || matches!(message.content, MessageContent::Pending(_))
+                    || host.newer_than(&message.id, offered.as_ref()).is_some()
+                {
+                    *message = host.message_from(raw).await?;
+                    *kept = host.senders.of(message);
+                }
             }
         }
         // An answer may have come while the rest was read.

@@ -192,13 +192,27 @@ async fn pair_with(a_settings: &[(&str, &str)]) -> Option<Pair> {
 
 /// The same, with settings for both servers.
 async fn pair_full(a_settings: &[(&str, &str)], b_settings: &[(&str, &str)]) -> Option<Pair> {
+    pair_knowing(a_settings, b_settings, &[]).await
+}
+
+/// The same, with the addresses of further servers in the clients' address books.
+async fn pair_knowing(
+    a_settings: &[(&str, &str)],
+    b_settings: &[(&str, &str)],
+    others: &[(&str, &str)],
+) -> Option<Pair> {
     let mesh = Arc::new(Mesh::default());
     let a = Node::new("a.test", &mesh, a_settings).await?;
     let b = Node::new("b.test", &mesh, b_settings).await?;
-    let urls: HashMap<String, String> = HashMap::from([
+    let mut urls: HashMap<String, String> = HashMap::from([
         ("a.test".to_owned(), serve(&a).await),
         ("b.test".to_owned(), serve(&b).await),
     ]);
+    urls.extend(
+        others
+            .iter()
+            .map(|(domain, url)| ((*domain).to_owned(), (*url).to_owned())),
+    );
     let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
     // Each actor offers chat at its own server (core §7.2). The server does this itself for
     // accounts made through SCIM; these test actors are made without one.
@@ -2736,4 +2750,70 @@ async fn servers_cannot_touch_each_others_communities() {
     }
     alice_c.close();
     bob_c.close();
+}
+
+/// K6: a server that accepts and never answers holds up the inbox once, not once for each of its
+/// items, and they stay for later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_server_holds_up_the_inbox_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, _bob_ev),
+        nodes,
+        ..
+    }) = pair_knowing(&[], &[], &[("silent.test", &silent)]).await
+    else {
+        return;
+    };
+    let dm = bob_c.create_dm(&["alice@a.test"], None).await.unwrap();
+    let alice_fid = alice_c.device().fid.clone();
+    tokio::time::timeout(WAIT, async {
+        while alice_c.list_inbox().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the request never arrived");
+    sqlx::query("DELETE FROM chat_inbox")
+        .execute(&nodes.0.pool)
+        .await
+        .unwrap();
+    for (id, from, host, channel) in [
+        ("1", "carol@silent.test", "silent.test", "one"),
+        ("2", "dave@silent.test", "silent.test", "two"),
+        ("3", "bob@b.test", "b.test", dm.id.as_str()),
+    ] {
+        sqlx::query(
+            "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at) \
+             VALUES ($1, $2, $3, 'dm', $4, $5, 0)",
+        )
+        .bind(format!("0000000000000000000000000{id}"))
+        .bind(&alice_fid)
+        .bind(from)
+        .bind(host)
+        .bind(channel)
+        .execute(&nodes.0.pool)
+        .await
+        .unwrap();
+    }
+    alice_c.set_request_limit(Duration::from_secs(2));
+    let added = tokio::time::timeout(WAIT, alice_c.process_inbox())
+        .await
+        .expect("the inbox is held")
+        .unwrap();
+    assert!(added.iter().any(|c| c.id == dm.id), "{added:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let left = alice_c.list_inbox().await.unwrap();
+    assert_eq!(left.len(), 2, "{left:?}");
 }

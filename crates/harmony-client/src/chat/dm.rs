@@ -4,7 +4,7 @@
 //! Finding people and DMs across servers (spec §3.3): the provider's inbox, starting a DM with
 //! someone of another server, and picking the one DM of a pair when both hosts made one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use reqwest::Method;
@@ -194,6 +194,8 @@ impl<S: ClientStorage> Registry<S> {
         let _one_at_a_time = self.inbox_lock.lock().await;
         let home = self.home_inner()?;
         let mut added = Vec::new();
+        // Hosts that did not answer in this pass: waited for once, not once for each item.
+        let mut silent = HashSet::new();
         for item in self.inbox().await? {
             if item.kind == "dm.request" {
                 // A request waits in the inbox for the actor's answer. Nothing is fetched from
@@ -212,14 +214,21 @@ impl<S: ClientStorage> Registry<S> {
             if item.kind == "dm" {
                 // Connecting shows the host our address and account, and an item only claims
                 // where its DM is (§3.3): the sender's server, or one already in use.
-                if !self.may_connect_for(&item).await {
+                if silent.contains(&item.host) || !self.may_connect_for(&item).await {
                     continue;
                 }
                 let Ok(host) = self.host(&item.host).await else {
+                    silent.insert(item.host.clone());
                     continue;
                 };
-                let Ok(dms) = self.dms_on(&host, Some(&item.from)).await else {
-                    continue;
+                let dms = match self.dms_on(&host, Some(&item.from)).await {
+                    Ok(dms) => dms,
+                    Err(err) => {
+                        if matches!(err, ChatError::Transport(_)) {
+                            silent.insert(item.host.clone());
+                        }
+                        continue;
+                    }
                 };
                 if let Some(mut channel) = dms.into_iter().find(|c| c.id == item.channel_id) {
                     // The provider let this sender skip the request: accept it for the actor.

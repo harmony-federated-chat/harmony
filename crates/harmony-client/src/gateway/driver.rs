@@ -3,12 +3,12 @@
 
 //! The background task of a gateway client.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use harmony_core::gateway::{
-    ChannelAction, ClientPayload, CloseCode, Envelope, Identify, Opcode, Resume, ServerPayload,
-    ServiceChannel,
+    ChannelAction, ClientPayload, CloseCode, DecodeError, Envelope, Identify, Opcode, Resume,
+    ServerPayload, ServiceChannel,
 };
 use tokio::sync::mpsc;
 
@@ -57,6 +57,13 @@ enum Ended {
     },
 }
 
+/// A change of a subscription the server may not have.
+struct Change {
+    action: ChannelAction,
+    /// The heartbeats sent before it was written to the current connection, if it was.
+    written: Option<u64>,
+}
+
 struct Driver<C: Connector> {
     connector: C,
     config: GatewayClientConfig,
@@ -64,8 +71,12 @@ struct Driver<C: Connector> {
     events: mpsc::Sender<GatewayEvent>,
     /// Services the application wants, re-subscribed after a fresh identify.
     desired: BTreeSet<String>,
-    /// Subscribed while there was no connection, so a resumed session does not know of them.
-    unsent: BTreeSet<String>,
+    /// Changes a resumed session may not know of: made while there was no connection, or
+    /// written to one that was not heard from afterwards.
+    unconfirmed: BTreeMap<String, Change>,
+    /// The heartbeats sent and answered on the current connection.
+    beats: u64,
+    acks: u64,
     /// Whether a session exists that can be resumed.
     established: bool,
     /// The last sequence number received on the session.
@@ -87,7 +98,9 @@ pub(crate) async fn run<C: Connector>(
         commands,
         events,
         desired,
-        unsent: BTreeSet::new(),
+        unconfirmed: BTreeMap::new(),
+        beats: 0,
+        acks: 0,
         established: false,
         last_seq: None,
         attempt: 0,
@@ -195,11 +208,11 @@ impl<C: Connector> Driver<C> {
                         return true;
                     }
                     Some(Command::Subscribe(s)) => {
-                        self.unsent.insert(s.clone());
+                        self.note_change(&s, ChannelAction::Subscribe, None);
                         self.desired.insert(s);
                     }
                     Some(Command::Unsubscribe(s)) => {
-                        self.unsent.remove(&s);
+                        self.note_change(&s, ChannelAction::Unsubscribe, None);
                         self.desired.remove(&s);
                     }
                     Some(Command::Send(_)) => {}
@@ -210,6 +223,11 @@ impl<C: Connector> Driver<C> {
 
     async fn connection(&mut self) -> Ended {
         let lost = |reason: String| Ended::Lost { code: None, reason };
+        // What was written to the last connection and not answered may not have arrived.
+        for change in self.unconfirmed.values_mut() {
+            change.written = None;
+        }
+        (self.beats, self.acks) = (0, 0);
         self.refresh_token().await;
         let connect = self.connector.connect(&self.config.url);
         let mut conn = match crate::rt::timeout(self.config.hello_timeout, connect).await {
@@ -266,7 +284,7 @@ impl<C: Connector> Driver<C> {
                     }
                     Some(Command::Subscribe(s)) => {
                         self.desired.insert(s.clone());
-                        if self.established && send_channel(&mut conn, ChannelAction::Subscribe, s).await.is_err() {
+                        if self.established && self.change(&mut conn, ChannelAction::Subscribe, s).await.is_err() {
                             return lost("send failed".into());
                         }
                     }
@@ -279,7 +297,7 @@ impl<C: Connector> Driver<C> {
                     }
                     Some(Command::Unsubscribe(s)) => {
                         self.desired.remove(&s);
-                        if self.established && send_channel(&mut conn, ChannelAction::Unsubscribe, s).await.is_err() {
+                        if self.established && self.change(&mut conn, ChannelAction::Unsubscribe, s).await.is_err() {
                             return lost("send failed".into());
                         }
                     }
@@ -301,9 +319,53 @@ impl<C: Connector> Driver<C> {
         }
     }
 
-    async fn send_heartbeat<K: Connection>(&self, conn: &mut K) -> Result<(), ()> {
+    async fn send_heartbeat<K: Connection>(&mut self, conn: &mut K) -> Result<(), ()> {
         let beat = ClientPayload::Heartbeat(self.last_seq);
-        conn.send_text(encode(&beat)).await.map_err(|_| ())
+        conn.send_text(encode(&beat)).await.map_err(|_| ())?;
+        self.beats += 1;
+        Ok(())
+    }
+
+    fn note_change(&mut self, service: &str, action: ChannelAction, written: Option<u64>) {
+        self.unconfirmed
+            .insert(service.to_owned(), Change { action, written });
+    }
+
+    /// Sends a change of a subscription, which stays noted until a later heartbeat is answered.
+    async fn change<K: Connection>(
+        &mut self,
+        conn: &mut K,
+        action: ChannelAction,
+        service: String,
+    ) -> Result<(), ()> {
+        self.note_change(&service, action, None);
+        send_channel(conn, action, service.clone()).await?;
+        self.note_change(&service, action, Some(self.beats));
+        Ok(())
+    }
+
+    /// The server has answered one more heartbeat: it has what was written before that one.
+    fn confirm(&mut self) {
+        self.acks += 1;
+        let acks = self.acks;
+        self.unconfirmed
+            .retain(|_, c| c.written.is_none_or(|beats| beats >= acks));
+    }
+
+    async fn send_changes<K: Connection>(
+        &mut self,
+        conn: &mut K,
+        changes: Vec<(String, ChannelAction)>,
+    ) -> Result<(), Ended> {
+        for (service, action) in changes {
+            if self.change(conn, action, service).await.is_err() {
+                return Err(Ended::Lost {
+                    code: None,
+                    reason: "send failed".into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     async fn on_server_text<K: Connection>(
@@ -324,7 +386,12 @@ impl<C: Connector> Driver<C> {
         };
         let seq = envelope.s;
         let opcode = envelope.op;
-        let Ok(payload) = ServerPayload::from_envelope(envelope) else {
+        let payload = ServerPayload::from_envelope(envelope);
+        // A kind of frame this version does not know, outside the sequence, says nothing to it.
+        if seq.is_none() && matches!(payload, Err(DecodeError::UnknownOpcode(_))) {
+            return Ok(());
+        }
+        let Ok(payload) = payload else {
             // An event this version cannot read: the server would send it again after every
             // resume, so it is counted and passed over.
             if seq.is_some() && opcode != u16::from(Opcode::IdentifyAck) {
@@ -335,7 +402,10 @@ impl<C: Connector> Driver<C> {
             return Err(lost(None, "invalid message from server"));
         };
         match payload {
-            ServerPayload::HeartbeatAck => *awaiting_ack = false,
+            ServerPayload::HeartbeatAck => {
+                *awaiting_ack = false;
+                self.confirm();
+            }
             ServerPayload::HeartbeatRequest => {
                 if self.send_heartbeat(conn).await.is_err() {
                     return Err(lost(None, "send failed"));
@@ -359,9 +429,11 @@ impl<C: Connector> Driver<C> {
                     };
                     self.dispatch(conn, seq, payload).await?;
                 }
-                // Only what the session lacks: subscribing again would bring `ready` again.
-                let unsent = std::mem::take(&mut self.unsent);
-                send_subscriptions(conn, unsent).await?;
+                // Only what the session may lack: subscribing again brings `ready` again.
+                let changes = (self.unconfirmed.iter())
+                    .map(|(service, c)| (service.clone(), c.action))
+                    .collect();
+                self.send_changes(conn, changes).await?;
             }
             payload => self.dispatch(conn, seq, payload).await?,
         }
@@ -409,8 +481,12 @@ impl<C: Connector> Driver<C> {
             if !self.emit(GatewayEvent::Connected { resumed: false }).await {
                 return Err(Ended::Shutdown);
             }
-            self.unsent.clear();
-            return send_subscriptions(conn, self.desired.clone()).await;
+            // A fresh session has no subscriptions, so only the wanted ones matter.
+            self.unconfirmed.clear();
+            let changes = (self.desired.iter())
+                .map(|s| (s.clone(), ChannelAction::Subscribe))
+                .collect();
+            return self.send_changes(conn, changes).await;
         }
         if self.emit(GatewayEvent::Event(payload)).await {
             Ok(())
@@ -418,24 +494,6 @@ impl<C: Connector> Driver<C> {
             Err(Ended::Shutdown)
         }
     }
-}
-
-async fn send_subscriptions<K: Connection>(
-    conn: &mut K,
-    services: BTreeSet<String>,
-) -> Result<(), Ended> {
-    for service in services {
-        if send_channel(conn, ChannelAction::Subscribe, service)
-            .await
-            .is_err()
-        {
-            return Err(Ended::Lost {
-                code: None,
-                reason: "send failed".into(),
-            });
-        }
-    }
-    Ok(())
 }
 
 async fn send_channel<K: Connection>(
@@ -809,5 +867,85 @@ mod tests {
             let connections = server.sent.lock().unwrap().len();
             assert_eq!(connections, 1 + usize::from(second.is_some()));
         }
+    }
+
+    /// The changes of subscriptions among what the client said.
+    fn channels(sent: &[ClientPayload]) -> Vec<(ChannelAction, &str)> {
+        sent.iter()
+            .filter_map(|p| match p {
+                ClientPayload::ServiceChannel(c) => Some((c.action, c.service.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// K23: a change written to a connection that was already dead, or made without one, is
+    /// sent again after the resume.
+    #[tokio::test]
+    async fn changes_that_may_not_have_arrived_are_sent_again() {
+        // The first connection says nothing after the session is up, so no heartbeat of the
+        // client is answered; the resume finds the server without both changes.
+        let server = Frames::default();
+        server
+            .connections
+            .lock()
+            .unwrap()
+            .extend([vec![ack()], vec![resumed(&[])], vec![]]);
+        let mut config = GatewayClientConfig::new("ws://x", "t");
+        config.backoff_initial = 200 * MS;
+        config.services = vec!["kept".to_owned(), "dropped".to_owned()];
+        let (client, mut events) = GatewayClient::connect(server.clone(), config);
+        let mut connected = 0;
+        while connected < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.next_event()).await {
+                Ok(Some(GatewayEvent::Connected { .. })) => {
+                    connected += 1;
+                    if connected == 1 {
+                        client.subscribe("late");
+                    }
+                }
+                Ok(Some(GatewayEvent::Disconnected { .. })) if connected == 1 => {
+                    client.unsubscribe("dropped");
+                }
+                Ok(Some(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        tokio::time::sleep(20 * MS).await;
+        client.close();
+        let sent = server.sent.lock().unwrap();
+        let again = channels(&sent[1]);
+        assert!(
+            again.contains(&(ChannelAction::Subscribe, "late")),
+            "{again:?}"
+        );
+        assert!(
+            again.contains(&(ChannelAction::Unsubscribe, "dropped")),
+            "{again:?}"
+        );
+    }
+
+    /// K23: a frame with a code this version does not know and no number is passed over.
+    #[tokio::test]
+    async fn an_unknown_frame_without_a_number_does_not_end_the_connection() {
+        let unknown = r#"{"n":"core","op":200,"d":{}}"#;
+        let next = r#"{"n":"harmony-chat","op":1,"s":2,"d":{}}"#;
+        let server = Frames::default();
+        server.connections.lock().unwrap().push_back(vec![
+            ack(),
+            unknown.to_owned(),
+            next.to_owned(),
+        ]);
+        let (client, mut events) =
+            GatewayClient::connect(server.clone(), GatewayClientConfig::new("ws://x", "t"));
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), events.next_event()).await {
+                Ok(Some(GatewayEvent::Event(_))) => break,
+                Ok(Some(GatewayEvent::Connected { .. })) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        client.close();
+        assert_eq!(server.sent.lock().unwrap().len(), 1);
     }
 }
