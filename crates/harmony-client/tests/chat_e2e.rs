@@ -6480,6 +6480,79 @@ async fn a_deleted_message_that_waited_does_not_come_back() {
     bob.stop();
 }
 
+/// An edit from an epoch the device has not reached yet: the list has the old text, and the
+/// new one follows once the commit arrives. A deleted message gets none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_could_not_be_read_follows_later() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    // Bob is in the group before the two messages are written.
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    let kept = alice.c().send_text(&general, "before").await.unwrap();
+    let gone = alice.c().send_text(&general, "gone").await.unwrap();
+    bob.expect_text(&general, "gone").await;
+    let path = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let old_state = std::fs::read(&path).unwrap();
+    join(&alice, &community_id, &carol).await;
+    carol
+        .c()
+        .send_text(&general, "carol is here")
+        .await
+        .unwrap();
+    bob.expect_text(&general, "carol is here").await;
+    bob.stop();
+    std::fs::write(&path, old_state).unwrap();
+    for (id, text) in [(&kept.id, "after"), (&gone.id, "gone, edited")] {
+        alice.c().edit_message(&general, id, text).await.unwrap();
+    }
+    let (url, faults) = fault_proxy(&w.url).await;
+    faults.fail_next("GET", "/commits", usize::MAX, false);
+    bob.via = Some(url);
+    bob.boot(&w).await;
+    let page = bob
+        .c()
+        .list_messages(&general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().any(|m| m.text() == Some("before")));
+    alice.c().delete_message(&general, &gone.id).await.unwrap();
+    bob.expect(|e| match e {
+        Event::MessageDeleted { id, .. } if *id == gone.id => Some(()),
+        _ => None,
+    })
+    .await;
+    faults.clear();
+    let mut shown = Vec::new();
+    let events = bob.events.as_mut().unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Ok(Some(e)) = tokio::time::timeout_at(until, events.next_event()).await {
+        if let Event::MessageUpdated {
+            message_id,
+            edit: Some(body),
+            ..
+        } = e
+        {
+            shown.push((message_id, body.text));
+        }
+    }
+    assert!(
+        shown.contains(&(kept.id.clone(), "after".to_owned())),
+        "{shown:?}"
+    );
+    assert!(shown.iter().all(|(id, _)| *id != gone.id), "{shown:?}");
+    alice.c().close();
+    carol.c().close();
+    bob.stop();
+}
+
 /// R14: a page tries to catch up once for a group, not once for every message.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_tries_to_catch_up_once() {

@@ -262,3 +262,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
   update made in the same second as creation (disabled users now deactivate reliably).
 - Container image build with the harmony-desktop crate in the workspace.
+
+### Fixed
+
+- Client library: an edit whose key or epoch arrives late is read and reported (`MessageUpdated`) once it can be; the message kept its old text until a reload.
