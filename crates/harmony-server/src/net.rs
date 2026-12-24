@@ -71,3 +71,47 @@ impl reqwest::dns::Resolve for PublicOnly {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_may_be_reached() {
+        use std::net::IpAddr;
+        for bad in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "fd00:ec2::254",
+            "fec0::1",
+            "64:ff9b::a00:1",
+            "2002:7f00:1::",
+            "::127.0.0.1",
+            "::",
+        ] {
+            assert!(!public_ip(bad.parse::<IpAddr>().unwrap()), "{bad}");
+        }
+        for good in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(public_ip(good.parse::<IpAddr>().unwrap()), "{good}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_machine_is_refused() {
+        use reqwest::dns::Resolve as _;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(PublicOnly { refused: |_| {} }.resolve(name).await.is_err());
+    }
+}
