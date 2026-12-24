@@ -243,6 +243,27 @@ async fn a_replaced_picture_is_kept_for_a_month() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_picture_that_was_never_used_is_deleted_after_a_day() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    let [never, new, used] =
+        [2 * DAY, DAY / 2, 2 * DAY].map(|age| (harmony_server::chat::ulid(), age));
+    for (id, age) in [&never, &new, &used] {
+        stored_image(&w, id, &alice.fid, *age).await;
+    }
+    // Taken into use and replaced between two sweeps: no sweep ever sees it in use.
+    set_avatar(&w, &alice, &used.0).await;
+    let (s, body) = w
+        .patch(&alice, "/me/profile", json!({ "avatar": null }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    w.handle.sweep_images().await.unwrap();
+    assert!(!kept(&w, &never.0).await);
+    assert!(kept(&w, &new.0).await);
+    assert!(kept(&w, &used.0).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_sweep_of_pictures_runs_at_most_once_an_hour() {
     let w = world_exclusive!();
     let alice = w.user();

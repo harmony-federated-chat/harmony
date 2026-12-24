@@ -205,10 +205,11 @@ struct ProfileBody {
 /// Marks the image `id` as in use, at once, so that the sweep does not delete one that was
 /// unused for long. `false` if there is none.
 pub(crate) async fn use_image(pool: &sqlx::PgPool, id: &str) -> Result<bool, sqlx::Error> {
-    let found = sqlx::query("UPDATE chat_images SET unused_since = NULL WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    let found =
+        sqlx::query("UPDATE chat_images SET unused_since = NULL, was_used = true WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
     Ok(found.rows_affected() > 0)
 }
 
@@ -740,8 +741,9 @@ const SWEPT_IMAGES: &str = "i.created_at < $1 \
     AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)";
 
 /// Notes since when nothing current refers to a public image (§5.12), and deletes those for
-/// which that is [`UNUSED_IMAGE_MS`]. Every column that can name an image of this server has to
-/// be listed here; in JSON and URLs every ID counts. It reads all messages: run it rarely.
+/// which that is [`UNUSED_IMAGE_MS`], or a day after the upload if nothing ever did. Every
+/// column that can name an image of this server has to be listed here; in JSON and URLs every
+/// ID counts. It reads all messages: run it rarely.
 pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
     let now = now_ms();
     let any: bool = sqlx::query_scalar(&format!(
@@ -755,7 +757,8 @@ pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
     }
     // A join, not `NOT IN`: that goes through the whole list once per image.
     sqlx::query(&format!(
-        "UPDATE chat_images t SET unused_since = CASE WHEN c.used THEN NULL ELSE $2::bigint END \
+        "UPDATE chat_images t SET unused_since = CASE WHEN c.used THEN NULL ELSE $2::bigint END, \
+             was_used = t.was_used OR c.used \
          FROM (SELECT i.id, u.id IS NOT NULL AS used FROM chat_images i LEFT JOIN ( \
              SELECT DISTINCT r.id FROM ( \
                  SELECT icon AS id FROM chat_communities \
@@ -777,17 +780,21 @@ pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
                  ) texts, regexp_matches(texts.t, '[0-9A-HJKMNP-TV-Z]{{26}}', 'g') AS m \
              ) r WHERE r.id IS NOT NULL \
          ) u ON u.id = i.id WHERE {SWEPT_IMAGES}) c \
-         WHERE t.id = c.id AND (t.unused_since IS NOT NULL) = c.used"
+         WHERE t.id = c.id AND ((t.unused_since IS NOT NULL) = c.used OR (c.used AND NOT t.was_used))"
     ))
     .bind(now - DAY_MS)
     .bind(now)
     .execute(state.pool())
     .await?;
     // Checked again on the row itself: one that was taken into use meanwhile stays.
-    sqlx::query("DELETE FROM chat_images WHERE unused_since < $1")
-        .bind(now - UNUSED_IMAGE_MS)
-        .execute(state.pool())
-        .await?;
+    sqlx::query(
+        "DELETE FROM chat_images WHERE unused_since < $1 \
+         OR (unused_since IS NOT NULL AND NOT was_used AND created_at < $2)",
+    )
+    .bind(now - UNUSED_IMAGE_MS)
+    .bind(now - DAY_MS)
+    .execute(state.pool())
+    .await?;
     Ok(())
 }
 
