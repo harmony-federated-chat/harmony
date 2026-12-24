@@ -147,7 +147,12 @@ fn the_key_follows_the_actors_devices_and_rotation_reaches_them() {
     for _ in 0..6 {
         w.clock.advance(5);
         let resolver = w.resolver.clone();
-        let id = w.engine(&b2).rotate_request_key(&resolver).unwrap().pair.key_id;
+        let id = w
+            .engine(&b2)
+            .rotate_request_key(&resolver)
+            .unwrap()
+            .pair
+            .key_id;
         w.engine(&b2).request_key_published(&id).unwrap();
     }
     assert!(
