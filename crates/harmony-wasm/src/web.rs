@@ -285,6 +285,20 @@ impl Session {
 
 #[wasm_bindgen]
 impl Session {
+    /// Ends this session on the server: for one that is not going to be used.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn end(&self) -> js_sys::Promise {
+        let (server_url, hsat) = (self.stored.server_url.clone(), self.stored.hsat.clone());
+        future_to_promise(async move {
+            SessionsClient::new(http(), &server_url, Hsat::new(hsat))
+                .map_err(js_error)?
+                .logout()
+                .await
+                .map_err(js_error)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// The home server's URL.
     #[wasm_bindgen(getter, js_name = serverUrl)]
     #[must_use]
