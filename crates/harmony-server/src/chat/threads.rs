@@ -294,14 +294,17 @@ async fn create(
         && let Some(tid) = &row.thread_id
     {
         let thread = load_for(&state, &caller.fid, tid).await?;
-        let community = access.channel.community_id.as_deref();
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "thread": thread.json(community, state.host(), true),
-                "message": row.json(),
-            })),
-        ));
+        // The name may be that of a reply, which made no post.
+        if thread.first_message_id.as_ref() == Some(&row.id) {
+            let community = access.channel.community_id.as_deref();
+            return Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "thread": thread.json(community, state.host(), true),
+                    "message": row.json(),
+                })),
+            ));
+        }
     }
     // The name of a thread is text everybody sees (§2.14).
     if let Some(community) = &access.community {

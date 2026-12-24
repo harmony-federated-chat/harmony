@@ -526,7 +526,7 @@ async fn a_forum_holds_posts_that_are_threads() {
 
     // The same post again, after a lost answer, is not made twice (§2.9.1).
     let (s, second) = w
-        .post(&bob, &format!("/channels/{forum}/threads"), first)
+        .post(&bob, &format!("/channels/{forum}/threads"), first.clone())
         .await;
     assert_eq!(s, StatusCode::OK, "{second}");
     assert_eq!(second["thread"]["id"], tid.as_str());
@@ -565,6 +565,37 @@ async fn a_forum_holds_posts_that_are_threads() {
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let (_, list) = w.get(&bob, &format!("/channels/{forum}/threads")).await;
     assert_eq!(list["items"][0]["name"], "Dark mode");
+
+    // The name of a reply is not the name of a post.
+    let mut reply = serde_json::to_value(w.envelope(&bob, &forum, &fgroup, 0)).unwrap();
+    let url = format!("/channels/{forum}/messages?thread_id={tid}");
+    let (s, b) = w.post(&bob, &url, reply.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    reply["name"] = json!("A new post");
+    let (s, b) = w
+        .post(&bob, &format!("/channels/{forum}/threads"), reply)
+        .await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+
+    // Another author's post under the same name is its own.
+    let mut env = w.envelope(&alice, &forum, &fgroup, 0);
+    env.client_ref = first["client_ref"].as_str().unwrap().to_owned();
+    w.sign(&alice, &forum, &mut env);
+    let mut body = serde_json::to_value(env).unwrap();
+    body["name"] = json!("Mine");
+    let (s, b) = w
+        .post(&alice, &format!("/channels/{forum}/threads"), body)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    // After a deletion the post is made anew.
+    let (s, b) = w.delete(&alice, &format!("/threads/{tid}")).await;
+    assert!(s.is_success(), "{s} {b}");
+    let (s, b) = w
+        .post(&bob, &format!("/channels/{forum}/threads"), first.clone())
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_ne!(b["thread"]["id"], tid.as_str());
 
     // CREATE_THREADS is what lets members post.
     deny_for_everyone(&w, &alice, &c, &forum, perms::CREATE_THREADS).await;
