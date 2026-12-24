@@ -19,15 +19,12 @@ use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
 
-/// The longest a request for data may take; uploads and downloads have no limit but the one of
-/// the connection.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
+/// The longest a request for data may take, in milliseconds; uploads and downloads have no limit
+/// but the one of the connection.
 static REQUEST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
 
-/// Changes [`REQUEST_TIMEOUT`]; for tests only.
-#[doc(hidden)]
-pub fn set_request_timeout(limit: Duration) {
+#[cfg(test)]
+fn set_request_timeout(limit: Duration) {
     let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
     REQUEST_TIMEOUT_MS.store(ms, Ordering::Relaxed);
 }
@@ -344,7 +341,7 @@ mod tests {
         set_request_timeout(Duration::from_millis(300));
         let api = Api::new(&url, Arc::new(Fixed)).unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), api.get("/x")).await;
-        set_request_timeout(REQUEST_TIMEOUT);
+        set_request_timeout(Duration::from_secs(60));
         assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
     }
 }
