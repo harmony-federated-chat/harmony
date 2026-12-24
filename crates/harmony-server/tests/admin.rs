@@ -1082,7 +1082,11 @@ async fn two_administrators_cannot_disable_or_delete_each_other_at_once() {
         );
         let mut got = [first.0, second.0];
         got.sort_unstable();
-        assert_eq!(got, [done, 403], "{method}: {first:?} {second:?}");
+        // The loser is refused at the check, or with 401 if its session ended before that.
+        assert!(
+            got[0] == done && matches!(got[1], 401 | 403),
+            "{method}: {first:?} {second:?}"
+        );
     }
 }
 
