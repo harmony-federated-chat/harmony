@@ -4,6 +4,8 @@
 //! The HTTP side: one authenticated call at a time, errors mapped to [`ChatError`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -16,6 +18,23 @@ use harmony_core::auth::SENSITIVE_SOLUTION_HEADER;
 
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
+
+/// The longest a request for data may take; uploads and downloads have no limit but the one of
+/// the connection.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+static REQUEST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(60_000);
+
+/// Changes [`REQUEST_TIMEOUT`]; for tests only.
+#[doc(hidden)]
+pub fn set_request_timeout(limit: Duration) {
+    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    REQUEST_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+pub(crate) fn request_timeout() -> Duration {
+    Duration::from_millis(REQUEST_TIMEOUT_MS.load(Ordering::Relaxed))
+}
 
 /// Raw access to the routes of one server.
 #[derive(Clone)]
@@ -98,6 +117,7 @@ impl Api {
             return Err(ChatError::protocol(format!("not a request path: {path}")));
         }
         let token = self.tokens.token().await?;
+        let limited = matches!(body, Body::None | Body::Json(_));
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -106,13 +126,21 @@ impl Api {
             request = request.query(query);
         }
         request = match body {
-            Body::None => request,
+            Body::None | Body::Download => request,
             Body::Json(v) => request.json(v),
             Body::Bytes(b) => request
                 .header("content-type", "application/octet-stream")
                 .body(b),
             Body::Typed(b, content_type) => request.header("content-type", content_type).body(b),
         };
+        // A server that does not answer must not hold an event or a lock for ever. In a
+        // browser, the browser itself gives up.
+        #[cfg(not(target_arch = "wasm32"))]
+        if limited {
+            request = request.timeout(request_timeout());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = limited;
         let response = request.send().await?;
         if response.status().is_success() {
             return Ok(response);
@@ -256,13 +284,15 @@ impl Api {
     }
 
     pub(crate) async fn get_bytes(&self, path: &str) -> ChatResult<Vec<u8>> {
-        let response = self.send(Method::GET, path, &[], Body::None).await?;
+        let response = self.send(Method::GET, path, &[], Body::Download).await?;
         Ok(response.bytes().await?.to_vec())
     }
 }
 
 enum Body<'a> {
     None,
+    /// No body, and an answer that may take long to arrive.
+    Download,
     Json(&'a Value),
     Bytes(Vec<u8>),
     Typed(Vec<u8>, &'a str),
@@ -278,4 +308,43 @@ fn client() -> ChatResult<reqwest::Client> {
 #[allow(clippy::unnecessary_wraps)]
 fn client() -> ChatResult<reqwest::Client> {
     Ok(reqwest::Client::new())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    struct Fixed;
+
+    impl TokenSource for Fixed {
+        fn token(&self) -> crate::gateway::transport::BoxFuture<'_, ChatResult<String>> {
+            Box::pin(async { Ok("token".to_owned()) })
+        }
+
+        fn identity(
+            &self,
+        ) -> ChatResult<(harmony_core::keys::SigningKey, harmony_core::certs::IdCert)> {
+            Err(ChatError::protocol("no identity"))
+        }
+    }
+
+    /// K6: a server that accepts and never answers does not hold a caller for ever.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        set_request_timeout(Duration::from_millis(300));
+        let api = Api::new(&url, Arc::new(Fixed)).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), api.get("/x")).await;
+        set_request_timeout(REQUEST_TIMEOUT);
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+    }
 }

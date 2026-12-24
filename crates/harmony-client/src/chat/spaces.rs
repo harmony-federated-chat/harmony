@@ -76,7 +76,7 @@ fn named_on<'a>(spaces: &'a [Space], host: &'a str) -> impl Iterator<Item = &'a 
 }
 
 impl<S: ClientStorage> Registry<S> {
-    async fn spaces(self: &Arc<Self>) -> ChatResult<Vec<Space>> {
+    pub(super) async fn spaces(self: &Arc<Self>) -> ChatResult<Vec<Space>> {
         let page: Paged<Space> = self
             .home_inner()?
             .api

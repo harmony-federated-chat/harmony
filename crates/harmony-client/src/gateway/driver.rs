@@ -202,9 +202,11 @@ impl<C: Connector> Driver<C> {
     async fn connection(&mut self) -> Ended {
         let lost = |reason: String| Ended::Lost { code: None, reason };
         self.refresh_token().await;
-        let mut conn = match self.connector.connect(&self.config.url).await {
-            Ok(conn) => conn,
-            Err(err) => return lost(err.to_string()),
+        let connect = self.connector.connect(&self.config.url);
+        let mut conn = match crate::rt::timeout(self.config.hello_timeout, connect).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => return lost(err.to_string()),
+            Err(_) => return lost("timed out connecting".into()),
         };
 
         // Hello (core §10.7.2).

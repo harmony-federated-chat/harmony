@@ -52,6 +52,11 @@ fn default_channel_type() -> String {
     "dm".to_owned()
 }
 
+/// Whether the host an inbox item names is its sender's server or one in use.
+fn may_connect(item: &InboxItem, in_use: &[String]) -> bool {
+    domain_of(&item.from).is_ok_and(|d| d == item.host) || in_use.contains(&item.host)
+}
+
 /// The domain of a FID.
 fn domain_of(fid: &str) -> ChatResult<&str> {
     fid.rsplit_once('@')
@@ -166,6 +171,19 @@ impl<S: ClientStorage> Registry<S> {
             .await;
     }
 
+    /// [`may_connect`], with the hosts in use now.
+    async fn may_connect_for(self: &Arc<Self>, item: &InboxItem) -> bool {
+        let mut in_use = vec![self.home_domain.clone()];
+        if self.connected(&item.host).is_some() {
+            in_use.push(item.host.clone());
+        }
+        if may_connect(item, &in_use) {
+            return true;
+        }
+        let listed = self.spaces().await.unwrap_or_default();
+        may_connect(item, &listed.into_iter().map(|s| s.host).collect::<Vec<_>>())
+    }
+
     /// Reads the inbox: for every item, checks the DM on the named host (with an FSAT), adds
     /// it to the DM list and deletes the item (§5.13). An item whose host cannot be reached
     /// stays for the next time. Returns the DMs that were added.
@@ -189,6 +207,11 @@ impl<S: ClientStorage> Registry<S> {
                 continue;
             }
             if item.kind == "dm" {
+                // Connecting shows the host our address and account, and an item only claims
+                // where its DM is (§3.3): the sender's server, or one already in use.
+                if !self.may_connect_for(&item).await {
+                    continue;
+                }
                 let Ok(host) = self.host(&item.host).await else {
                     continue;
                 };
@@ -506,6 +529,20 @@ mod tests {
             "id": id, "type": "dm", "recipients": who, "last_message_id": last,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_inbox_item_connects_only_to_the_senders_server_or_one_in_use() {
+        let item = |host: &str| -> InboxItem {
+            serde_json::from_value(json!({
+                "id": "1", "from": "eve@e.test", "kind": "dm", "host": host, "channel_id": "2",
+            }))
+            .unwrap()
+        };
+        let in_use = ["a.test".to_owned()];
+        assert!(may_connect(&item("e.test"), &in_use));
+        assert!(may_connect(&item("a.test"), &in_use));
+        assert!(!may_connect(&item("evil.test"), &in_use));
     }
 
     #[test]

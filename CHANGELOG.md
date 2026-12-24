@@ -265,4 +265,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Client library: a server that does not answer is given up (10 s to connect, 60 s for a request for data), and no longer blocks events, the inbox or other servers. A DM in the inbox is only followed to the sender's server or a server already in the space list.
 - Client library: an edit whose key or epoch arrives late is read and reported (`MessageUpdated`) once it can be; the message kept its old text until a reload.

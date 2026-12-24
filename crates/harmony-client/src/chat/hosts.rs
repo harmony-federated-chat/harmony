@@ -54,17 +54,17 @@ impl TokenSource for FsatSource {
             let fid = cert
                 .fid()
                 .ok_or_else(|| ChatError::protocol("the certificate has no FID"))?;
-            let session = self
-                .federation
-                .acquire_fsat(
-                    &self.server_url,
-                    &self.domain,
-                    fid,
-                    cert.serial(),
-                    &key,
-                    now,
-                )
+            let trial = self.federation.acquire_fsat(
+                &self.server_url,
+                &self.domain,
+                fid,
+                cert.serial(),
+                &key,
+                now,
+            );
+            let session = crate::rt::timeout(super::http::request_timeout(), trial)
                 .await
+                .map_err(|_| ChatError::Transport(format!("{} does not answer", self.domain)))?
                 .map_err(|e| ChatError::Transport(format!("key trial at {}: {e}", self.domain)))?;
             if session.baseline {
                 return Err(ChatError::Transport(format!(
