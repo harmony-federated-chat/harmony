@@ -111,20 +111,52 @@ impl ChatServices {
     }
 }
 
-/// The most keys a [`RateLimiter`] counts at once.
+/// The most keys a [`RateLimiter`] counts at once for one length of window.
 const MAX_KEYS: usize = 50_000;
+/// How many keys at their limit a full table passes over to find one to forget.
+const SPARED: usize = 64;
 
 #[derive(Debug, Default)]
 struct Hits {
-    by_key: HashMap<String, VecDeque<Instant>>,
-    /// The keys, oldest first: a full table forgets that one, without looking at the others.
+    by_key: HashMap<String, Counted>,
+    /// The keys, oldest first: a full table forgets from here, without looking at all.
     order: VecDeque<String>,
 }
 
-/// A sliding-window rate limiter keyed by string (spec §7).
+#[derive(Debug, Default)]
+struct Counted {
+    hits: VecDeque<Instant>,
+    max: usize,
+}
+
+impl Hits {
+    /// Forgets the oldest key that is not at its limit, or else one that is.
+    fn forget_one(&mut self, now: Instant, window: Duration) {
+        for tries in 0..=SPARED {
+            let Some(key) = self.order.pop_front() else {
+                return;
+            };
+            let limiting = self.by_key.get(&key).is_some_and(|c| {
+                c.hits.len() >= c.max
+                    && c.hits
+                        .back()
+                        .is_some_and(|t| now.duration_since(*t) < window)
+            });
+            if limiting && tries < SPARED {
+                self.order.push_back(key);
+            } else {
+                self.by_key.remove(&key);
+                return;
+            }
+        }
+    }
+}
+
+/// A sliding-window rate limiter keyed by string (spec §7). Each length of window has its own
+/// table, so that many short-lived keys do not push out the hourly ones.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    hits: Mutex<Hits>,
+    hits: Mutex<HashMap<Duration, Hits>>,
 }
 
 impl RateLimiter {
@@ -135,20 +167,20 @@ impl RateLimiter {
     /// `RATE_LIMITED` with the seconds until the oldest hit leaves the window.
     pub fn check(&self, key: &str, max: usize, window: Duration) -> ChatResult<()> {
         let now = Instant::now();
-        let mut map = self
+        let mut tables = self
             .hits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Hits { by_key, order } = &mut *map;
-        if !by_key.contains_key(key) {
-            if by_key.len() >= MAX_KEYS
-                && let Some(oldest) = order.pop_front()
-            {
-                by_key.remove(&oldest);
+        let table = tables.entry(window).or_default();
+        if !table.by_key.contains_key(key) {
+            if table.by_key.len() >= MAX_KEYS {
+                table.forget_one(now, window);
             }
-            order.push_back(key.to_owned());
+            table.order.push_back(key.to_owned());
         }
-        let queue = by_key.entry(key.to_owned()).or_default();
+        let counted = table.by_key.entry(key.to_owned()).or_default();
+        counted.max = max;
+        let queue = &mut counted.hits;
         while queue
             .front()
             .is_some_and(|t| now.duration_since(*t) >= window)
@@ -387,9 +419,24 @@ mod limiter_tests {
         for i in 0..50_100 {
             limiter.check(&i.to_string(), 2, window).unwrap();
         }
-        assert!(limiter.hits.lock().unwrap().by_key.len() <= 50_000);
+        assert!(limiter.hits.lock().unwrap()[&window].by_key.len() <= 50_000);
         // The newest keys are still counted.
         limiter.check("50099", 2, window).unwrap();
         assert!(limiter.check("50099", 2, window).is_err());
+    }
+
+    #[test]
+    fn a_flood_of_keys_does_not_forget_a_limit_that_is_reached() {
+        let limiter = RateLimiter::default();
+        let (short, hour) = (Duration::from_secs(5), Duration::from_secs(3600));
+        limiter.check("hourly", 1, hour).unwrap();
+        for i in 0..50_001 {
+            limiter.check(&format!("m{i}"), 10, short).unwrap();
+        }
+        assert!(limiter.check("hourly", 1, hour).is_err(), "other window");
+        for i in 0..50_001 {
+            limiter.check(&format!("h{i}"), 10, hour).unwrap();
+        }
+        assert!(limiter.check("hourly", 1, hour).is_err(), "same window");
     }
 }

@@ -245,14 +245,15 @@ pub(crate) async fn deliver(
     }
     let settings = state.settings();
     let hour = Duration::from_secs(3600);
-    state
-        .limiter()
-        .check(&format!("inbox:{}:{recipient}", caller.fid), 20, hour)?;
+    // The sender's own limit first: who is over it makes no key for one more recipient.
     state.limiter().check(
         &format!("dmreq:{}", caller.fid),
         settings.dm_request_per_sender_hour as usize,
         hour,
     )?;
+    state
+        .limiter()
+        .check(&format!("inbox:{}:{recipient}", caller.fid), 20, hour)?;
     if !is_local(state, &caller.fid)
         && let Some((_, domain)) = caller.fid.rsplit_once('@')
     {
