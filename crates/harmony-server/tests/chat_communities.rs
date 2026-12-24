@@ -1263,3 +1263,81 @@ async fn a_ban_that_comes_while_a_join_is_under_way_holds() {
     let ((status, body), ()) = tokio::join!(join, ban);
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
+
+#[tokio::test]
+async fn more_joins_at_once_than_the_pool_has_connections_all_succeed() {
+    let w = world!();
+    let alice = w.user();
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let (_, invite) = w
+        .post(&alice, &format!("/communities/{id}/invites"), json!({}))
+        .await;
+    let path = format!("/invites/{}/accept", invite["code"].as_str().unwrap());
+    // The test pool has five connections.
+    let users: Vec<User> = (0..20).map(|_| w.user()).collect();
+    let mut joins: Vec<_> = users
+        .iter()
+        .map(|u| Some(Box::pin(w.post(u, &path, json!({})))))
+        .collect();
+    let mut answers = Vec::new();
+    std::future::poll_fn(|cx| {
+        for join in &mut joins {
+            if let Some(future) = join
+                && let std::task::Poll::Ready(answer) = std::future::Future::poll(future.as_mut(), cx)
+            {
+                answers.push(answer);
+                *join = None;
+            }
+        }
+        if answers.len() == users.len() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    for (status, body) in answers {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_ban_that_starts_while_a_join_is_under_way_removes_the_member() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    // Holds the community as a join does, and lets the member in only after the ban started.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("/communities/{id}/bans/{}", bob.fid);
+    let ban = w.put(&alice, &path, json!({}));
+    let join = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query(
+            "INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, 0)",
+        )
+        .bind(&id)
+        .bind(&bob.fid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(ban, join);
+    assert!(status.is_success(), "{body}");
+    let members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_members WHERE community_id = $1 AND fid = $2",
+    )
+    .bind(&id)
+    .bind(&bob.fid)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, 0, "banned and a member");
+}

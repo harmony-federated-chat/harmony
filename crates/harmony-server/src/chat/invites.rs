@@ -438,6 +438,12 @@ async fn accept(
         )
         .await?;
     }
+    // Counted before the transaction: whoever holds the community must not need a second
+    // connection, or waiting joins would use up the pool.
+    let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
+        .bind(&caller.fid)
+        .fetch_one(pool)
+        .await?;
     // One step from the ban check to the new member, with the community held as `ban` holds it.
     let mut tx = pool.begin().await?;
     super::members::hold_community(&mut tx, &community_id).await?;
@@ -471,13 +477,11 @@ async fn accept(
             "member": access.member.json(&community_id), "channel_id": invite.channel_id,
         })));
     }
-    if access::member_count(pool, &community_id).await? >= i64::from(state.settings().max_members) {
+    if access::member_count(&mut *tx, &community_id).await?
+        >= i64::from(state.settings().max_members)
+    {
         return Err(ChatError::limit("members per community"));
     }
-    let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
-        .bind(&caller.fid)
-        .fetch_one(pool)
-        .await?;
     if joined >= MAX_COMMUNITIES_PER_ACTOR {
         return Err(ChatError::limit("communities per actor"));
     }

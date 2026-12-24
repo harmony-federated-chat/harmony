@@ -414,13 +414,14 @@ async fn ban(
             "must be 0 to 604800",
         ));
     }
-    let target = access::member(state.pool(), &id, &fid).await?;
-    if let Some(target) = &target {
-        check_target(&access, target)?;
-    }
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
     hold_community(&mut tx, &id).await?;
+    // Read with the community held: a join under way has finished by now.
+    let target = access::member(&mut *tx, &id, &fid).await?;
+    if let Some(target) = &target {
+        check_target(&access, target)?;
+    }
     sqlx::query(
         "INSERT INTO chat_bans (community_id, fid, reason, banned_by, created_at) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -433,6 +434,12 @@ async fn ban(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    // With the ban, so that a failure below leaves no banned member.
+    sqlx::query("DELETE FROM chat_members WHERE community_id = $1 AND fid = $2")
+        .bind(&id)
+        .bind(&fid)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     // A ban clears stored server mute and deafen (harmony-voice §2.2).
     sqlx::query("DELETE FROM voice_member_states WHERE community_id = $1 AND fid = $2")
@@ -440,11 +447,12 @@ async fn ban(
         .bind(&fid)
         .execute(state.pool())
         .await?;
-    if delete_seconds > 0 {
-        super::messages::purge_author(&state, &id, &fid, now - delete_seconds * 1000).await?;
-    }
+    // Before the purge: the member is gone already, and everyone has to hear of it.
     if target.is_some() {
         remove_member(&state, &id, &fid, "banned").await?;
+    }
+    if delete_seconds > 0 {
+        super::messages::purge_author(&state, &id, &fid, now - delete_seconds * 1000).await?;
     }
     audit::record(
         &state,

@@ -80,11 +80,14 @@ pub(crate) async fn members_after(
     .await?)
 }
 
-pub(crate) async fn member_count(pool: &PgPool, community_id: &str) -> ChatResult<i64> {
+pub(crate) async fn member_count<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    community_id: &str,
+) -> ChatResult<i64> {
     Ok(
         sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")
             .bind(community_id)
-            .fetch_one(pool)
+            .fetch_one(db)
             .await?,
     )
 }
