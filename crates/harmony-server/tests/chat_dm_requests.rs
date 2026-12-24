@@ -447,6 +447,49 @@ async fn too_many_pending_requests_are_dropped_quietly() {
     assert_eq!(inbox(&w, &bob).await.len(), 2);
 }
 
+/// Items that skip the request are capped too: for each recipient, and for each sender of one.
+#[tokio::test]
+async fn pending_direct_items_are_capped() {
+    let w = world!(|c| {
+        c.dm_requests_pending_max = 4;
+        c.dm_request_per_sender_hour = 3;
+        c.dm_request_per_server_hour = 100;
+    });
+    let bob = w.user();
+    w.put(&bob, "/me/dm-settings", json!({ "dm_from": "anyone" }))
+        .await;
+    // Carol has three items waiting from an earlier hour.
+    let carol = w.user();
+    let alice = w.user();
+    for (from, n) in [(&carol, 3), (&alice, 1)] {
+        for _ in 0..n {
+            sqlx::query(
+                "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at, channel_type) \
+                 VALUES ($1, $2, $3, 'dm', 'far.example', $1, 0, 'dm')",
+            )
+            .bind(ulid())
+            .bind(&bob.fid)
+            .bind(&from.fid)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        }
+    }
+    for sender in [&carol, &w.user()] {
+        let dm = new_dm(&w, sender, &bob).await;
+        let (status, body) = w
+            .post(
+                sender,
+                &format!("/inbox/{}", bob.fid),
+                json!({ "kind": "dm", "host": "example.org", "channel_id": dm["id"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "LIMIT_REACHED", "{body}");
+    }
+    assert_eq!(inbox(&w, &bob).await.len(), 4);
+}
+
 #[tokio::test]
 async fn an_item_for_a_local_dm_must_name_a_real_conversation() {
     let w = world!();

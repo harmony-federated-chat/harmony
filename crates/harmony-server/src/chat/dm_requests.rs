@@ -269,16 +269,22 @@ pub(crate) async fn deliver(
         return Ok(StatusCode::ACCEPTED);
     }
     let direct = skips_request(state, recipient, &caller.fid).await?;
-    if !direct {
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM chat_inbox WHERE fid = $1 AND kind = 'dm.request'",
-        )
-        .bind(recipient)
-        .fetch_one(state.pool())
-        .await?;
-        if pending >= i64::from(settings.dm_requests_pending_max) {
-            return Ok(StatusCode::ACCEPTED);
-        }
+    // Items of both kinds wait in the inbox until a client of the recipient answers them.
+    let (pending, from_sender): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE from_fid = $2 AND kind = 'dm') \
+         FROM chat_inbox WHERE fid = $1",
+    )
+    .bind(recipient)
+    .bind(&caller.fid)
+    .fetch_one(state.pool())
+    .await?;
+    let full = pending >= i64::from(settings.dm_requests_pending_max);
+    if direct && (full || from_sender >= i64::from(settings.dm_request_per_sender_hour)) {
+        return Err(ChatError::limit("pending inbox items"));
+    }
+    if full {
+        // A request is dropped quietly (§3.3.1).
+        return Ok(StatusCode::ACCEPTED);
     }
     // The provider, not the sender, says which kind it is.
     let kind = if direct { "dm" } else { "dm.request" };

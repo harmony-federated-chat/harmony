@@ -372,9 +372,12 @@ impl<S: ClientStorage> Registry<S> {
     /// The requests in the inbox, opened.
     pub(crate) async fn list_requests(self: &Arc<Self>) -> ChatResult<Vec<DmRequest>> {
         let mut out = Vec::new();
+        let mut listed = None;
         for item in &self.inbox().await? {
             // A `dm` item whose host is not followed unasked waits like a request (§3.3).
-            if item.kind == "dm.request" || (item.kind == "dm" && !self.may_connect_for(item).await)
+            if item.kind == "dm.request"
+                || (item.kind == "dm"
+                    && self.may_connect_for(item, &mut listed).await == Some(false))
             {
                 out.push(self.read_request(item).await);
             }

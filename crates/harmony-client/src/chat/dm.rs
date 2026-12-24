@@ -171,20 +171,27 @@ impl<S: ClientStorage> Registry<S> {
             .await;
     }
 
-    /// [`may_connect`], with the hosts in use now.
-    pub(crate) async fn may_connect_for(self: &Arc<Self>, item: &InboxItem) -> bool {
+    /// [`may_connect`], with the hosts in use now. `listed` keeps the hosts of the space list
+    /// for a pass over the inbox: it is read once, when first needed. `None` if that failed:
+    /// then nothing is known about the item.
+    pub(crate) async fn may_connect_for(
+        self: &Arc<Self>,
+        item: &InboxItem,
+        listed: &mut Option<Option<Vec<String>>>,
+    ) -> Option<bool> {
         let mut in_use = vec![self.home_domain.clone()];
         if self.connected(&item.host).is_some() {
             in_use.push(item.host.clone());
         }
         if may_connect(item, &in_use) {
-            return true;
+            return Some(true);
         }
-        let listed = self.spaces().await.unwrap_or_default();
-        may_connect(
-            item,
-            &listed.into_iter().map(|s| s.host).collect::<Vec<_>>(),
-        )
+        if listed.is_none() {
+            let read = self.spaces().await.ok();
+            *listed = Some(read.map(|spaces| spaces.into_iter().map(|s| s.host).collect()));
+        }
+        let hosts = listed.as_ref()?.as_ref()?;
+        Some(may_connect(item, hosts))
     }
 
     /// Reads the inbox: for every item, checks the DM on the named host (with an FSAT), adds
@@ -196,11 +203,16 @@ impl<S: ClientStorage> Registry<S> {
         let mut added = Vec::new();
         // Hosts that did not answer in this pass: waited for once, not once for each item.
         let mut silent = HashSet::new();
+        let mut listed = None;
         for item in self.inbox().await? {
             // Connecting shows the host our address and account, and an item only claims where
             // its DM is (§3.3): the sender's server, or one already in use. Any other is shown
             // as a request, so the actor decides.
-            let ask = item.kind == "dm" && !self.may_connect_for(&item).await;
+            let ask = item.kind == "dm"
+                && match self.may_connect_for(&item, &mut listed).await {
+                    Some(follow) => !follow,
+                    None => continue,
+                };
             if item.kind == "dm.request" || ask {
                 // A request waits in the inbox for the actor's answer. Nothing is fetched from
                 // the sender's host or server until it is accepted (spec §3.3.1).

@@ -16,6 +16,7 @@
 mod fed_support;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -243,9 +244,15 @@ struct Trio {
 }
 
 async fn trio() -> Option<Trio> {
+    trio_with(|router| router).await
+}
+
+/// [`trio`], with Bob's server behind `wrap`.
+async fn trio_with(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Option<Trio> {
     let mesh = Arc::new(Mesh::default());
     let a = Node::new("a.test", &mesh, &[]).await?;
-    let b = Node::new("b.test", &mesh, &[]).await?;
+    let mut b = Node::new("b.test", &mesh, &[]).await?;
+    b.router = wrap(b.router.clone());
     let c = Node::new("c.test", &mesh, &[]).await?;
     let urls: HashMap<String, String> = HashMap::from([
         ("a.test".to_owned(), serve(&a).await),
@@ -348,6 +355,63 @@ async fn a_dm_item_naming_a_third_server_waits_to_be_accepted() {
     t.bob.0.accept_dm_request(&request.id).await.unwrap();
     expect_dm(&t.bob.0, &group).await;
     assert!(t.bob.0.list_inbox().await.unwrap().is_empty());
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
+/// Items naming a third host cost one reading of the space list for each pass over the inbox;
+/// without the list, none of them is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_space_list_is_read_once_for_a_pass_over_the_inbox() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let broken = Arc::new(AtomicBool::new(false));
+    let (counted, fail) = (Arc::clone(&reads), Arc::clone(&broken));
+    let watch = move |router: axum::Router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let list = request.method() == "GET" && request.uri().path().ends_with("/me/spaces");
+                if list {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                let fail = list && fail.load(Ordering::SeqCst);
+                async move {
+                    if fail {
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::BAD_GATEWAY,
+                        )
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        ))
+    };
+    let Some(t) = Box::pin(trio_with(watch)).await else {
+        return;
+    };
+    t.bob.0.set_dm_from("anyone").await.unwrap();
+    for i in 0..3 {
+        t.carol
+            .0
+            .post_inbox("bob@b.test", "a.test", &format!("01ARZ3NDEKTSV4RRFFQ69G5FA{i}"))
+            .await
+            .unwrap();
+    }
+    // The readings that the events started are over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    reads.store(0, Ordering::SeqCst);
+    assert!(t.bob.0.process_inbox().await.unwrap().is_empty());
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "process_inbox");
+    reads.store(0, Ordering::SeqCst);
+    assert_eq!(t.bob.0.list_dm_requests().await.unwrap().len(), 3);
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "list_dm_requests");
+
+    broken.store(true, Ordering::SeqCst);
+    assert!(t.bob.0.list_dm_requests().await.unwrap().is_empty());
+    assert!(t.bob.0.process_inbox().await.unwrap().is_empty());
+    assert_eq!(t.bob.0.list_inbox().await.unwrap().len(), 3);
     for c in [t.alice, t.bob, t.carol, t.dave] {
         c.0.close();
     }
