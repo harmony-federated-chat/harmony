@@ -20,6 +20,8 @@ use crate::{
 
 /// Longest pause between two runs of the re-check task.
 const MAX_TICK: Duration = Duration::from_secs(300);
+/// How often connections with an expired certificate of this server are closed.
+const EXPIRY_TICK: Duration = Duration::from_secs(60);
 
 /// Ends foreign sessions whose token was revoked in the database: the gateway
 /// connection is closed and the device is retired from chat, so it is removed
@@ -204,10 +206,17 @@ pub fn spawn_recheck(state: &AppState) -> tokio::task::JoinHandle<()> {
         let period =
             (state.federation.config.recheck_interval / 4).clamp(Duration::from_secs(1), MAX_TICK);
         let mut ticker = tokio::time::interval(period);
+        // Expiry has its own, short one: the query is cheap, and the re-check may be hours.
+        let mut expiry = tokio::time::interval(period.min(EXPIRY_TICK));
         loop {
-            ticker.tick().await;
-            recheck_due(&state).await;
-            end_expired_local(&state).await;
+            tokio::select! {
+                _ = ticker.tick() => {
+                    recheck_due(&state).await;
+                }
+                _ = expiry.tick() => {
+                    end_expired_local(&state).await;
+                }
+            }
         }
     })
 }
