@@ -97,13 +97,12 @@ pub(crate) struct ThreadRow {
 const SELECT: &str = "SELECT t.id, t.channel_id, t.name, t.owner, t.origin_message_id, \
     t.first_message_id, t.archived, t.locked, t.auto_archive_minutes, t.last_activity_at, \
     t.created_at, \
-    (SELECT count(*) FROM chat_messages m WHERE m.thread_id = t.id AND m.kind = 'message') \
-        AS message_count, \
+    t.message_count, \
     (SELECT max(m.id) FROM chat_messages m WHERE m.thread_id = t.id AND m.kind = 'message') \
         AS last_message_id, \
     r.last_read_id, \
     (SELECT count(*) FROM chat_messages m WHERE m.thread_id = t.id AND m.kind = 'message' \
-        AND $1 = ANY(m.mentioned) AND (r.last_read_id IS NULL OR m.id > r.last_read_id)) \
+        AND m.mentioned <> '{}' AND $1 = ANY(m.mentioned) AND (r.last_read_id IS NULL OR m.id > r.last_read_id)) \
         AS mention_count \
     FROM chat_threads t LEFT JOIN chat_thread_reads r ON r.thread_id = t.id AND r.fid = $1";
 

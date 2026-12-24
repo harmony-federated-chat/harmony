@@ -62,6 +62,24 @@ pub(crate) async fn members(pool: &PgPool, community_id: &str) -> ChatResult<Vec
     .await?)
 }
 
+/// Up to `limit` members whose FID comes after `after`.
+pub(crate) async fn members_after(
+    pool: &PgPool,
+    community_id: &str,
+    after: &str,
+    limit: i64,
+) -> ChatResult<Vec<MemberRow>> {
+    Ok(sqlx::query_as(&format!(
+        "{MEMBER_SELECT} WHERE m.community_id = $1 AND m.fid > $2 {MEMBER_GROUP} \
+         ORDER BY m.fid LIMIT $3"
+    ))
+    .bind(community_id)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub(crate) async fn member_count(pool: &PgPool, community_id: &str) -> ChatResult<i64> {
     Ok(
         sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")

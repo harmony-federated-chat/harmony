@@ -57,12 +57,7 @@ async fn list(
     access::community_access(&state, &caller.fid, &id).await?;
     let limit = page.limit(50, 100)?;
     let after = page.after.clone().unwrap_or_default();
-    let mut rows: Vec<_> = access::members(state.pool(), &id)
-        .await?
-        .into_iter()
-        .filter(|m| m.fid > after)
-        .take(usize::try_from(limit + 1).unwrap_or(101))
-        .collect();
+    let mut rows = access::members_after(state.pool(), &id, &after, limit + 1).await?;
     let next = (i64::try_from(rows.len()).unwrap_or(0) > limit).then(|| {
         rows.pop();
         rows.last().map(|m| m.fid.clone())
