@@ -419,6 +419,63 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
+    /// `POST /dms` with the ID in `body`. If the answer is lost, the DM may have been made all
+    /// the same: it is looked up by that ID, so a second one is never made for it.
+    pub(crate) async fn post_dm(&self, body: &Value, id: &str) -> ChatResult<Channel> {
+        let posted = self
+            .inner
+            .api
+            .typed(Method::POST, "/dms", &[], Some(body))
+            .await;
+        match posted {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                let listed = self.registry.dms_on(&self.inner, None).await;
+                let made = listed.ok().and_then(|l| l.into_iter().find(|c| c.id == id));
+                made.ok_or(e)
+            }
+        }
+    }
+
+    /// Remembers, or forgets, that the request for a one-to-one DM did not get out.
+    fn owe(&self, channel_id: &str, owed: bool) {
+        let mut unasked = self
+            .registry
+            .unasked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owed {
+            unasked.insert(channel_id.to_owned());
+        } else {
+            unasked.remove(channel_id);
+        }
+    }
+
+    fn owes(&self, channel_id: &str) -> bool {
+        self.registry
+            .unasked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(channel_id)
+    }
+
+    /// Before a message in a DM whose request did not get out: sends the request, with the
+    /// message in it.
+    pub(super) async fn ask_again_if_owed(&self, channel_id: &str, text: &str) -> ChatResult<()> {
+        if !self.owes(channel_id) {
+            return Ok(());
+        }
+        let dms = self.registry.dms_on(&self.on(channel_id), None).await?;
+        if let Some(channel) = dms.iter().find(|c| c.id == channel_id) {
+            for peer in channel.pending() {
+                let provider = self.request_provider(peer, false).await?;
+                self.ask(channel, peer, provider, Some(text)).await?;
+            }
+        }
+        self.owe(channel_id, false);
+        Ok(())
+    }
+
     /// Makes a DM and asks everyone who is not in it yet. Every recipient's provider is found
     /// first, so nothing is made if one cannot be asked. A request that fails afterwards does
     /// not stop the others: those are returned with their errors.
@@ -453,6 +510,9 @@ impl<S: ClientStorage> ChatClient<S> {
             if let Err(e) = asked.await {
                 failed.push((peer.clone(), e));
             }
+        }
+        if channel.kind == "dm" && !failed.is_empty() {
+            self.owe(&channel.id, true);
         }
         Ok((channel, failed))
     }
@@ -505,8 +565,10 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Like [`Self::start_dm`], with a first message and optionally a persona. A DM that is
-    /// created presents `persona` from the first moment (spec §2.11.5; a DM that exists already
-    /// is returned as it is: the caller sets the persona on it with `set_dm_persona`). The first
+    /// created presents `persona` from the first moment (spec §2.11.5). In a DM that exists
+    /// already the message is sent too; if the peer has not accepted it, they are asked again,
+    /// and if they asked, writing accepts (`persona` is set first in both cases, else the caller
+    /// sets it with `set_dm_persona`). The first
     /// message travels twice: sealed to the peer's DM request key inside the request (§4.3.8),
     /// where they read it before they accept, and as the first message of the DM, which they can
     /// read once they have joined. The request shows the persona's name, not the root profile.
@@ -531,15 +593,34 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         if let Some(found) = canonical_with(&known, &me, peer) {
             let mut found = found.clone();
-            if let Some(host) = &peer_host
-                && found.host == host.host
+            let theirs = peer_host.as_ref().filter(|h| found.host == h.host);
+            // Ours, and they have not accepted: what is written now goes with a new request.
+            let asking = !found.request
+                && found.pending().iter().any(|f| f == peer)
+                && (first.is_some() || self.owes(&found.id));
+            if (asking || found.request)
+                && !found.personas.contains_key(&me)
+                && let Some(sign) = persona
             {
-                // They asked first: starting a DM with them is accepting it.
-                if found.request {
-                    let path = api_path!("/dms/{}/accept", found.id);
-                    found = host.api.typed(Method::POST, &path, &[], None).await?;
-                }
+                let cert = sign(&format!("dm:{}", found.id)).map_err(ChatError::protocol)?;
+                let shown = self.set_dm_persona(&found.id, &cert).await?;
+                found.personas = shown.personas;
+            }
+            // They asked first: writing to them is accepting it.
+            if found.request && (theirs.is_some() || first.is_some()) {
+                let at = theirs.unwrap_or(&self.inner);
+                let path = api_path!("/dms/{}/accept", found.id);
+                found = at.api.typed(Method::POST, &path, &[], None).await?;
+                self.registry.adopt(at, &found).await;
+            } else if let Some(host) = theirs {
                 self.registry.adopt(host, &found).await;
+            }
+            if asking {
+                self.ask(&found, peer, provider, first).await?;
+                self.owe(&found.id, false);
+            }
+            if let Some(text) = first {
+                self.send_text(&found.id, text).await?;
             }
             return Ok(found);
         }

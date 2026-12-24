@@ -404,6 +404,14 @@ impl World {
         })
     }
 
+    /// `fid` offers chat at `url`, as every account does from its first sign-in.
+    async fn offers_chat(&self, fid: &str, url: &str) {
+        harmony_server::repo::ServiceRepo::new(self.pool.clone())
+            .add(fid, "harmony-chat", url, true)
+            .await
+            .unwrap();
+    }
+
     /// How often a user had to confirm something at the login page.
     fn step_ups(&self) -> usize {
         self.sensitive.0.load(std::sync::atomic::Ordering::SeqCst)
@@ -8923,4 +8931,159 @@ async fn waiting_messages_ask_for_their_keys_once() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(faults.used(), 1);
     bob.stop();
+}
+
+// ---- requests that did not get out ---------------------------------------------------
+
+/// The request for DM `id` in `dev`'s list, once it is there, with its first message `text`.
+async fn request_says(dev: &Dev, id: &str, text: &str) {
+    let (c, id) = (dev.c().clone(), id.to_owned());
+    eventually(&format!("a request saying {text}"), || {
+        let (c, id) = (c.clone(), id.clone());
+        async move {
+            c.list_dm_requests().await.unwrap().iter().any(|r| {
+                r.channel_id == id && r.message.as_ref().is_some_and(|m| m.text == text)
+            })
+        }
+    })
+    .await;
+}
+
+/// Counts the requests sent through `faults`, without holding any up.
+fn count_requests(faults: &Faults) {
+    faults.clear();
+    faults.delay_next("POST", "/inbox/", usize::MAX, Duration::ZERO);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_failed_is_sent_again_with_the_next_message() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (url, faults) = fault_proxy(&w.url).await;
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    for fid in [&bob_fid, &carol_fid] {
+        w.offers_chat(fid, &url).await;
+    }
+    let mut alice = w.unbooted_device_as(&alice_fid, "A".repeat(32));
+    alice.via = Some(url.clone());
+    alice.boot(&w).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+
+    // Writing again, as from the draft: the request and the message both go.
+    faults.fail_next("POST", "/inbox/", 1, false);
+    alice
+        .c()
+        .start_dm_with(&bob_fid, None, Some("hello"))
+        .await
+        .unwrap_err();
+    assert!(bob.c().list_dm_requests().await.unwrap().is_empty());
+    let dm = alice
+        .c()
+        .start_dm_with(&bob_fid, None, Some("hello again"))
+        .await
+        .unwrap();
+    request_says(&bob, &dm.id, "hello again").await;
+    count_requests(&faults);
+    // One message until they accept, and it asks nothing again.
+    alice.c().send_text(&dm.id, "and more").await.unwrap_err();
+    assert_eq!(faults.used(), 0, "asked once");
+    faults.clear();
+
+    // Writing in the conversation that was made all the same does it too.
+    faults.fail_next("POST", "/inbox/", 1, false);
+    alice
+        .c()
+        .start_dm_with(&carol_fid, None, Some("hi"))
+        .await
+        .unwrap_err();
+    let other = alice.c().list_dms(Some(&carol_fid)).await.unwrap()[0].clone();
+    count_requests(&faults);
+    alice.c().send_text(&other.id, "are you there").await.unwrap();
+    alice.c().send_text(&other.id, "hello").await.unwrap_err();
+    assert_eq!(faults.used(), 1, "asked with the first of them only");
+    request_says(&carol, &other.id, "are you there").await;
+
+    // The message of the second try is in the DM too.
+    assert_eq!(alice.texts(&dm.id).await, ["hello again"]);
+    alice.stop();
+    bob.stop();
+    carol.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writing_to_somebody_who_was_blocked_and_unblocked_accepts() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    w.offers_chat(&bob_fid, &w.url).await;
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let dm = send_request(&bob, &alice_fid).await;
+    preview_opens(&dm, &[&alice], "before the block").await;
+    let request = alice.c().list_dm_requests().await.unwrap()[0].clone();
+    alice
+        .c()
+        .block_dm_request(&request.id, None)
+        .await
+        .unwrap();
+    alice.c().unblock(&bob_fid).await.unwrap();
+    assert!(alice.c().list_dm_requests().await.unwrap().is_empty());
+    // Looking it up accepts nothing.
+    let found = alice.c().find_dm(&bob_fid).await.unwrap().unwrap();
+    assert!(found.request);
+    let written = alice
+        .c()
+        .start_dm_with(&bob_fid, None, Some("sorry"))
+        .await
+        .unwrap();
+    assert_eq!((written.id.as_str(), written.request), (dm.as_str(), false));
+    bob.expect_text(&dm, "sorry").await;
+    alice.stop();
+    bob.stop();
+}
+
+/// The server makes the group and the answer is lost: it is found again by its ID, everybody
+/// is asked, and there is no second group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_a_new_group_does_not_leave_it_unasked() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (url, faults) = fault_proxy(&w.url).await;
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    for fid in [&bob_fid, &carol_fid] {
+        w.offers_chat(fid, &url).await;
+    }
+    let mut alice = w.unbooted_device_as(&alice_fid, "A".repeat(32));
+    alice.via = Some(url.clone());
+    alice.boot(&w).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    faults.fail_next("POST", "/dms", 1, true);
+    let made = alice
+        .c()
+        .create_group(&[&bob_fid, &carol_fid], Some("lunch"), None)
+        .await
+        .unwrap();
+    assert!(made.not_asked.is_empty());
+    let all = alice.c().list_dms(None).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, made.channel.id);
+    for dev in [&bob, &carol] {
+        let (c, id) = (dev.c().clone(), made.channel.id.clone());
+        eventually("the request", || {
+            let (c, id) = (c.clone(), id.clone());
+            async move {
+                let list = c.list_dm_requests().await.unwrap();
+                list.iter().any(|r| r.channel_id == id)
+            }
+        })
+        .await;
+    }
+    alice.stop();
+    bob.stop();
+    carol.stop();
 }

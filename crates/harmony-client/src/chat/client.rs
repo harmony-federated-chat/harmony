@@ -1497,15 +1497,12 @@ impl<S: ClientStorage> ChatClient<S> {
         recipients: &[&str],
         name: Option<&str>,
     ) -> ChatResult<Channel> {
-        let mut body = json!({ "recipients": recipients });
+        let id = super::profiles::new_dm_id();
+        let mut body = json!({ "recipients": recipients, "id": id });
         if let Some(n) = name {
             body["name"] = json!(n);
         }
-        let c: Channel = self
-            .inner
-            .api
-            .typed(Method::POST, "/dms", &[], Some(&body))
-            .await?;
+        let c = self.post_dm(&body, &id).await?;
         self.inner.remember(&c)?;
         Ok(c)
     }
@@ -1902,6 +1899,7 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         draft: &MessageDraft,
     ) -> ChatResult<Message> {
+        self.ask_again_if_owed(channel_id, &draft.text).await?;
         self.send_message_in(channel_id, &SendTarget::Channel, draft)
             .await
             .map(|(m, _)| m)

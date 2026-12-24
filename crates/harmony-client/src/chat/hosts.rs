@@ -315,6 +315,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) inbox_lock: Mutex<()>,
     /// Requests already announced with [`Event::DmRequest`] (spec §3.3.1).
     pub(crate) requests_seen: StdMutex<std::collections::HashSet<String>>,
+    /// One-to-one DMs whose request did not get out: the next message asks again.
+    pub(super) unasked: StdMutex<std::collections::HashSet<String>>,
     /// Ends the background work of every connection.
     pub(crate) life: Arc<super::life::Life>,
 }
@@ -363,6 +365,7 @@ impl<S: ClientStorage> Registry<S> {
             connecting: StdMutex::default(),
             inbox_lock: Mutex::new(()),
             requests_seen: StdMutex::default(),
+            unasked: StdMutex::default(),
             life: Arc::default(),
         })
     }

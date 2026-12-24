@@ -49,7 +49,7 @@ const LOOKUP_WAIT: Duration = Duration::from_secs(4);
 pub type PersonaSigner<'a> = &'a (dyn Fn(&str) -> Result<PersonaCert, String> + Send + Sync);
 
 /// A fresh ULID for a DM the caller creates with a persona (the certificate is scoped to it).
-fn new_dm_id() -> String {
+pub(super) fn new_dm_id() -> String {
     const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let ms = u128::from(crate::rt::unix_ms());
     let value = (ms << 80) | (rand::random::<u128>() & ((1u128 << 80) - 1));
@@ -149,11 +149,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(n) = name {
             body["name"] = json!(n);
         }
-        let channel: Channel = self
-            .inner
-            .api
-            .typed(Method::POST, "/dms", &[], Some(&body))
-            .await?;
+        let channel = self.post_dm(&body, &id).await?;
         if channel.id != id {
             self.set_dm_persona(
                 &channel.id,
