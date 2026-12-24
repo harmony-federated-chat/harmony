@@ -789,7 +789,7 @@ async fn an_upload_is_checked_before_it_is_read_and_streams_to_a_temporary_file(
 
 #[tokio::test]
 async fn the_sweep_removes_temporary_files_a_crash_left() {
-    let w = world!();
+    let w = world_exclusive!();
     let dir = w.dir.path().join("attachments/tmp");
     std::fs::create_dir_all(&dir).unwrap();
     let old = std::fs::File::create(dir.join("old")).unwrap();

@@ -60,6 +60,12 @@ macro_rules! world_exclusive {
             None => return,
         }
     };
+    ($f:expr) => {
+        match $crate::chat_support::World::exclusive_with($f).await {
+            Some(w) => w,
+            None => return,
+        }
+    };
 }
 
 /// Skips the test (returns) when no database is configured.
@@ -158,6 +164,11 @@ impl World {
         Self::build(true, |_| {}).await
     }
 
+    /// Like `exclusive`, with a changed configuration.
+    pub async fn exclusive_with(adjust: impl FnOnce(&mut ChatConfig)) -> Option<Self> {
+        Self::build(true, adjust).await
+    }
+
     /// A world that validates MLS objects like production (`MlsPolicy::Strict`); its tests need
     /// real key packages, GroupInfos and commits.
     pub async fn strict() -> Option<Self> {
@@ -167,6 +178,11 @@ impl World {
     /// A world with opaque MLS objects that enforces device approval (§4.2.7) like production.
     pub async fn approving() -> Option<Self> {
         Self::build_full(false, MlsPolicy::Trusting, true, |_| {}).await
+    }
+
+    /// Like `approving`, for tests that run `ChatHandle::sweep`.
+    pub async fn approving_exclusive() -> Option<Self> {
+        Self::build_full(true, MlsPolicy::Trusting, true, |_| {}).await
     }
 
     /// A world whose voice extension uses `settings` (shorter timeouts).

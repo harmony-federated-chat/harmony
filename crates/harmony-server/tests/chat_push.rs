@@ -784,7 +784,7 @@ async fn a_webhook_post_wakes_a_member_with_a_content_free_message() {
 
 #[tokio::test]
 async fn a_failed_push_is_stored_and_sent_after_a_restart() {
-    let w = world!(local);
+    let w = world_exclusive!(local);
     let push = Push::start().await;
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
     let (_, general, group) = club(&w, &alice, &bob, &carol).await;
@@ -817,7 +817,7 @@ async fn a_failed_push_is_stored_and_sent_after_a_restart() {
 
 #[tokio::test]
 async fn an_expired_job_is_dropped_without_sending() {
-    let w = world!(local);
+    let w = world_exclusive!(local);
     let push = Push::start().await;
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
     club(&w, &alice, &bob, &carol).await;

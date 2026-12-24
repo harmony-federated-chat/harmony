@@ -331,13 +331,12 @@ async fn a_device_from_before_approvals_leaves_the_groups_once_its_actor_has_a_r
         .unwrap();
     // Somebody new gives the host a reason to compare the group with its members.
     let lease = async || {
-        // Cleared first: a lease given between the two would be lost with its event.
-        w.events.clear();
         sqlx::query("DELETE FROM chat_leases WHERE group_id = $1")
             .bind(&gid)
             .execute(&w.pool)
             .await
             .unwrap();
+        w.events.clear();
         let carol = w.user();
         w.get(&carol, "/mls/key-packages/count").await;
         publish(&w, &carol, json!([root(&carol)])).await;
@@ -1627,7 +1626,7 @@ async fn two_losses_at_once_leave_one_backup_key() {
 
 #[tokio::test]
 async fn a_frozen_vault_goes_thirty_days_after_its_replacement_is_finished() {
-    let Some(w) = World::approving().await else {
+    let Some(w) = World::approving_exclusive().await else {
         return;
     };
     let (alice, _) = devices(&w, 0).await;
