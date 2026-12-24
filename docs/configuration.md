@@ -17,7 +17,7 @@ password are never printed.
 | `HARMONY_DOMAIN` | `domain` | `localhost` | The visible domain name: the domain that appears on the ID-Certs this server issues. A bare name such as `example.org`, optionally with a port (`example.org:8443`), without scheme or path. See "Ported server names". |
 | `HARMONY_PUBLIC_URL` | `public_url` | `https://<domain>` | Where clients reach this server (the "actual domain name" of core §5.2), as `http(s)://host[:port]` without a path. Set it when the server is hosted under a different name than `HARMONY_DOMAIN`. |
 | `HARMONY_DATABASE_URL` | `database_url` | required | PostgreSQL URL, `postgres://user:password@host:5432/db`. |
-| `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. |
+| `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. It is served with a Content-Security-Policy made from its `index.html` at start: restart after putting another build in place. |
 | `HARMONY_OIDC_DISCOVERY_URL` | `oidc_discovery_url` | none | URL of the identity provider's OpenID configuration document (`.../.well-known/openid-configuration`). Core §5.2 requires it in `/.well-known/polyproto-core`; while unset, that route answers 503 `not_configured` and the server logs a warning. |
 | `HARMONY_POCKET_ID_URL` | `pocket_id_url` | none | Pocket ID as reached by the server, `http://pocket-id:1411` in compose. Without it the identity provider setup is skipped. See [architecture.md](architecture.md#identity-provider-setup). |
 | `HARMONY_POCKET_ID_API_KEY` | `pocket_id_api_key` | required with the URL | Pocket ID's `STATIC_API_KEY`. A secret, never logged. |
