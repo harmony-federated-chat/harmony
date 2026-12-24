@@ -417,6 +417,40 @@ async fn the_space_list_is_read_once_for_a_pass_over_the_inbox() {
     }
 }
 
+/// A reading of the inbox may follow and delete the item while it is accepted: the last step
+/// then has nothing to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_a_request_whose_item_just_went_works() {
+    let gone = |router: axum::Router| {
+        router.layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let path = request.uri().path();
+                if path.contains("/inbox/") && path.ends_with("/accept") {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::NOT_FOUND,
+                        r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#,
+                    ));
+                }
+                next.run(request).await
+            },
+        ))
+    };
+    let Some(t) = Box::pin(trio_with(gone)).await else {
+        return;
+    };
+    let group = group_with_carol(&t).await;
+    t.carol
+        .0
+        .add_dm_recipient(&group, "bob@b.test")
+        .await
+        .unwrap();
+    let request = wait_request(&t.bob.0, &group).await;
+    assert_eq!(t.bob.0.accept_dm_request(&request.id).await.unwrap().id, group);
+    for c in [t.alice, t.bob, t.carol, t.dave] {
+        c.0.close();
+    }
+}
+
 /// Waits until `client` lists a DM with `id`.
 async fn expect_dm(client: &ChatClient<MemoryStore>, id: &str) {
     let found = tokio::time::timeout(WAIT, async {

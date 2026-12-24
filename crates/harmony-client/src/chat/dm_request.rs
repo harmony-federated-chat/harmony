@@ -599,7 +599,8 @@ impl<S: ClientStorage> ChatClient<S> {
             )
             .await?;
         self.registry.adopt(&host, &channel).await;
-        self.inner
+        let consent = self
+            .inner
             .api
             .call(
                 Method::POST,
@@ -607,7 +608,14 @@ impl<S: ClientStorage> ChatClient<S> {
                 &[],
                 None,
             )
-            .await?;
+            .await;
+        // A reading of the inbox that just followed the item has deleted it: the DM is open.
+        match consent {
+            Err(ChatError::Api { status: 404, .. }) => {}
+            other => {
+                other?;
+            }
+        }
         host.emit(super::events::Event::DmCreated(channel.clone()));
         Ok(channel)
     }
