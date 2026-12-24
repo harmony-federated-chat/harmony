@@ -760,7 +760,8 @@ async fn a_client_that_stops_reading_is_dropped() {
     for _ in 0..500 {
         state.hub().publish_to_session(&alice, big.clone()).await;
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // A message of 64 KiB may take four seconds on top of the timeout.
+    tokio::time::sleep(Duration::from_secs(7)).await;
     assert!(!state.hub().is_connected(&alice).await);
 }
 
