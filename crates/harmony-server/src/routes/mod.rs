@@ -20,7 +20,7 @@ mod federation;
 mod health;
 mod idcert;
 mod invite_page;
-pub(crate) use invite_page::client_key;
+pub(crate) use invite_page::{client_key, client_key_private};
 mod keymaterial;
 mod migration;
 mod personas;

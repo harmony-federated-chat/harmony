@@ -106,6 +106,7 @@ struct StateInner {
     greeter: Arc<dyn Greeter>,
     sweeper_started: AtomicBool,
     unidentified: Unidentified,
+    warned_shared_address: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// How many connections each client address has open that have not identified yet.
@@ -115,6 +116,8 @@ type Unidentified = Arc<Mutex<HashMap<String, usize>>>;
 struct Slot {
     open: Unidentified,
     address: String,
+    /// How many the address held with this one.
+    held: usize,
 }
 
 impl Slot {
@@ -125,9 +128,11 @@ impl Slot {
             return None;
         }
         *count += 1;
+        let held = *count;
         Some(Self {
             open: Arc::clone(open),
             address,
+            held,
         })
     }
 }
@@ -198,6 +203,7 @@ impl GatewayState {
                 greeter: Arc::new(Silent),
                 sweeper_started: AtomicBool::new(false),
                 unidentified: Arc::default(),
+                warned_shared_address: Arc::default(),
             }),
         }
     }
@@ -222,6 +228,7 @@ impl GatewayState {
                 greeter,
                 sweeper_started: AtomicBool::new(old.sweeper_started.load(Ordering::Acquire)),
                 unidentified: Arc::clone(&old.unidentified),
+                warned_shared_address: Arc::clone(&old.warned_shared_address),
             }),
         }
     }
@@ -343,18 +350,28 @@ where
 
 /// The largest message a client may send; what it sends is small.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// A private address may be a proxy's that does not say who calls, and stand for all users.
+const PRIVATE_FACTOR: usize = 20;
 
 async fn upgrade(State(state): State<GatewayState>, request: Request) -> Response {
     let config = state.config();
-    let address = crate::routes::client_key(
+    let (address, private) = crate::routes::client_key_private(
         config.trusted_proxy_hops,
         request.headers(),
         request.extensions(),
     );
     let max = config.max_unidentified_per_address;
-    let Some(slot) = Slot::take(&state.inner.unidentified, address, max) else {
+    let limit = if private { PRIVATE_FACTOR * max } else { max };
+    let Some(slot) = Slot::take(&state.inner.unidentified, address, limit) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    if slot.held > max && !state.inner.warned_shared_address.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            address = %slot.address,
+            "many connections come from one private address; if it is a proxy's or a \
+             gateway's, set HARMONY_TRUSTED_PROXY_HOPS or have it send X-Forwarded-For"
+        );
+    }
     let (mut parts, _) = request.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(ws) => ws,

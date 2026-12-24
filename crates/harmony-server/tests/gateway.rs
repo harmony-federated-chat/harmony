@@ -82,6 +82,8 @@ fn gateway_state(config: GatewayConfig) -> GatewayState {
 async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    // With the peer's address, as the server serves.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("ws://{addr}/.p2/core/v1/gateway")
 }
@@ -782,10 +784,14 @@ async fn one_address_may_hold_only_so_many_connections_that_have_not_identified(
         ..fast_config()
     })
     .await;
-    let mut first = Raw::open(&url).await;
-    let _second = Raw::open(&url).await;
+    // The test connects from a private address, which may stand for all users behind a
+    // proxy: it gets 20 times as many.
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        held.push(Raw::open(&url).await);
+    }
     assert!(TungsteniteConnector.connect(&url).await.is_err());
     // One that identified or left no longer counts.
-    first.identify("a1").await;
-    let _third = Raw::open(&url).await;
+    held[0].identify("a1").await;
+    let _next = Raw::open(&url).await;
 }

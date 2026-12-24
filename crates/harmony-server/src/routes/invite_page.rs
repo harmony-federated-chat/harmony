@@ -308,6 +308,16 @@ pub(crate) fn client_key(hops: usize, headers: &HeaderMap, extensions: &Extensio
     client(hops, headers, extensions).key
 }
 
+/// [`client_key`], and whether the address is private.
+pub(crate) fn client_key_private(
+    hops: usize,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+) -> (String, bool) {
+    let client = client(hops, headers, extensions);
+    (client.key, client.private)
+}
+
 /// Sign-ins and key trials one address may start in [`START_WINDOW`]. Each stores a row, and
 /// anyone may ask.
 const MAX_STARTS: usize = 60;
