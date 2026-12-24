@@ -737,7 +737,16 @@ async fn edit(
     if target.author != caller.fid {
         return Err(ChatError::missing_permission("EDIT_OWN_MESSAGE"));
     }
-    access.require(perms::SEND_MESSAGES)?;
+    // An edit needs what posting at the same place needs (spec §2.18).
+    if let Some(tid) = &target.thread_id {
+        let thread = threads::load_in(&state, &cid, tid).await?;
+        access.require(perms::SEND_MESSAGES_IN_THREADS)?;
+        if thread.locked {
+            access.require(perms::MANAGE_THREADS)?;
+        }
+    } else {
+        access.require(perms::SEND_MESSAGES)?;
+    }
     if req.target_id.is_none() {
         req.target_id = Some(mid.clone());
     }
@@ -755,6 +764,12 @@ async fn edit(
     check_attachments(&state, &access, &caller, &req).await?;
     if let Some(community) = &access.community {
         moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
+    }
+    // Otherwise a pending request could be a stream of edits, and the host rules on
+    // attachments could be passed by adding them afterwards.
+    dm_requests::check_request_limit(&state, &access.channel, &caller.fid).await?;
+    if !req.attachment_ids.is_empty() {
+        moderation::check_message(&state, &access, &caller, &req, Some(&mid)).await?;
     }
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;

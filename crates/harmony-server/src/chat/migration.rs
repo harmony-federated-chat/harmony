@@ -134,6 +134,17 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
         .execute(&mut *tx)
         .await?;
     }
+    // Timeouts go with the person, also those of communities it has left (§2.14).
+    sqlx::query(
+        "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by, reason) \
+         SELECT community_id, $2, until, set_by, reason FROM chat_member_timeouts WHERE fid = $1 \
+         ON CONFLICT (community_id, fid) DO UPDATE \
+         SET until = GREATEST(chat_member_timeouts.until, EXCLUDED.until)",
+    )
+    .bind(old)
+    .bind(new)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(communities)
 }

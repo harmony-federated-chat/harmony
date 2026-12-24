@@ -1,0 +1,578 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Permission faults: who may change overwrites (chat spec §2.5.3), timeouts that outlast a
+//! membership (§2.14), the rules an edit obeys, and changes that must not be left half done.
+//! Needs `HARMONY_TEST_DATABASE_URL`.
+
+#![allow(clippy::too_many_lines, clippy::similar_names, clippy::doc_markdown)]
+
+mod chat_support;
+
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use chat_support::{User, World, code};
+use harmony_server::chat::{now_ms, perms};
+use serde_json::{Value, json};
+
+struct Club {
+    id: String,
+    general: String,
+    group: String,
+}
+
+async fn club(w: &World, owner: &User, members: &[&User]) -> Club {
+    let view = w.community(owner, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let general = World::general(&view);
+    let group = w.make_group(owner).await;
+    for m in members {
+        w.join(owner, &id, m).await;
+        w.join_roster(&group, m, 0).await;
+    }
+    Club { id, general, group }
+}
+
+async fn channel(w: &World, owner: &User, c: &Club, body: Value) -> String {
+    let path = format!("/communities/{}/channels", c.id);
+    let (s, ch) = w.post(owner, &path, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{ch}");
+    ch["id"].as_str().unwrap().to_owned()
+}
+
+fn ow(kind: &str, id: &str, allow: u64, deny: u64) -> Value {
+    json!({ "type": kind, "id": id, "allow": allow.to_string(), "deny": deny.to_string() })
+}
+
+async fn set(w: &World, u: &User, cid: &str, overwrites: &[Value]) -> (StatusCode, Value) {
+    let body = json!({ "overwrites": overwrites, "inherit_overwrites": false });
+    w.patch(u, &format!("/channels/{cid}"), body).await
+}
+
+#[track_caller]
+fn refused(answer: &(StatusCode, Value), expected: &str) {
+    assert_eq!(code(&answer.1), expected, "{} {}", answer.0, answer.1);
+}
+
+#[track_caller]
+fn ok(answer: &(StatusCode, Value)) {
+    assert!(answer.0.is_success(), "{} {}", answer.0, answer.1);
+}
+
+/// Sends a message and returns its ID.
+async fn say(w: &World, u: &User, cid: &str, group: &str) -> String {
+    let env = w.envelope(u, cid, group, 0);
+    let (s, body) = w.send_envelope(u, cid, &env).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+async fn edit(
+    w: &World,
+    u: &User,
+    cid: &str,
+    group: &str,
+    mid: &str,
+    attachments: &[String],
+) -> (StatusCode, Value) {
+    let mut e = w.envelope(u, cid, group, 0);
+    e.kind = "edit".into();
+    e.target_id = Some(mid.to_owned());
+    e.attachment_ids = attachments.to_vec();
+    w.sign(u, cid, &mut e);
+    let path = format!("/channels/{cid}/messages/{mid}/edits");
+    w.post(u, &path, serde_json::to_value(e).unwrap()).await
+}
+
+/// An uploaded, unattached blob, without the upload.
+async fn blob(w: &World, u: &User, cid: &str) -> String {
+    let id = harmony_server::chat::ulid();
+    sqlx::query(
+        "INSERT INTO chat_attachments (id, channel_id, uploader, size, sha256, uploaded, created_at) \
+         VALUES ($1, $2, $3, 100, 'x', true, $4)",
+    )
+    .bind(&id)
+    .bind(cid)
+    .bind(&u.fid)
+    .bind(now_ms())
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn scope_of(w: &World, cid: &str) -> String {
+    sqlx::query_scalar("SELECT scope_id FROM chat_channels WHERE id = $1")
+        .bind(cid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn overwrites_change_only_what_the_caller_holds_and_outranks() {
+    let w = world!();
+    let (alice, junior, admin) = (w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&junior, &admin]).await;
+    // Roles are created at the bottom: `low` ends up below `juniors`, `high` above.
+    let high = w.role(&alice, &c.id, "High", 0).await;
+    let admins = w.role(&alice, &c.id, "Admins", perms::ADMINISTRATOR).await;
+    let juniors = w
+        .role(
+            &alice,
+            &c.id,
+            "Juniors",
+            perms::MANAGE_CHANNELS | perms::MANAGE_ROLES,
+        )
+        .await;
+    let low = w.role(&alice, &c.id, "Low", 0).await;
+    let order = json!([
+        { "id": high, "position": 4 }, { "id": admins, "position": 3 },
+        { "id": juniors, "position": 2 }, { "id": low, "position": 1 },
+    ]);
+    ok(&w
+        .put(
+            &alice,
+            &format!("/communities/{}/roles/positions", c.id),
+            order,
+        )
+        .await);
+    w.give_role(&alice, &c.id, &junior, &[&juniors]).await;
+    w.give_role(&alice, &c.id, &admin, &[&admins]).await;
+    let cid = channel(&w, &alice, &c, json!({ "type": "text", "name": "plans" })).await;
+    let view = perms::VIEW_CHANNEL;
+    let manage = perms::MANAGE_MESSAGES;
+
+    // A bit the caller does not hold, for themselves or for a lower role.
+    for o in [
+        ow("member", &junior.fid, manage, 0),
+        ow("role", &low, manage, 0),
+        ow("role", &low, 0, manage),
+    ] {
+        refused(&set(&w, &junior, &cid, &[o]).await, "ROLE_HIERARCHY");
+    }
+    // A role that is not below the caller, their own included.
+    for role in [&high, &juniors] {
+        let answer = set(&w, &junior, &cid, &[ow("role", role, 0, view)]).await;
+        refused(&answer, "ROLE_HIERARCHY");
+    }
+    // A member who is not below the caller.
+    for user in [&alice, &admin] {
+        let answer = set(&w, &junior, &cid, &[ow("member", &user.fid, view, 0)]).await;
+        refused(&answer, "ROLE_HIERARCHY");
+    }
+    // Making a channel private, letting a lower role and oneself in.
+    let private = [
+        ow("role", &c.id, 0, view),
+        ow("role", &low, view, 0),
+        ow("member", &junior.fid, view, 0),
+    ];
+    ok(&set(&w, &junior, &cid, &private).await);
+
+    // The owner may do everything; what stays as it is needs nothing.
+    let mut list = private.to_vec();
+    list.push(ow("role", &high, manage, 0));
+    ok(&set(&w, &alice, &cid, &list).await);
+    ok(&set(&w, &junior, &cid, &list).await);
+    ok(&w
+        .patch(
+            &junior,
+            &format!("/channels/{cid}"),
+            json!({ "topic": "x" }),
+        )
+        .await);
+    // Taking an overwrite away changes its bits.
+    refused(&set(&w, &junior, &cid, &private).await, "ROLE_HIERARCHY");
+
+    // An administrator holds every bit, but not the rank: what is for a higher role stays.
+    refused(&set(&w, &admin, &cid, &private).await, "ROLE_HIERARCHY");
+    list.push(ow("member", &junior.fid, manage, 0));
+    list.remove(2);
+    ok(&set(&w, &admin, &cid, &list).await);
+
+    // A new channel.
+    let path = format!("/communities/{}/channels", c.id);
+    let answer = w
+        .post(
+            &junior,
+            &path,
+            json!({ "type": "text", "name": "mine", "overwrites": [ow("member", &junior.fid, manage, 0)] }),
+        )
+        .await;
+    refused(&answer, "ROLE_HIERARCHY");
+    ok(&w
+        .post(
+            &junior,
+            &path,
+            json!({ "type": "text", "name": "mine", "overwrites": private, "inherit_overwrites": false }),
+        )
+        .await);
+
+    // A move into a category that would give the channel such a bit, or take it away.
+    let category = channel(
+        &w,
+        &alice,
+        &c,
+        json!({ "type": "category", "name": "Mods" }),
+    )
+    .await;
+    ok(&set(&w, &alice, &category, &[ow("role", &juniors, manage, 0)]).await);
+    let other = channel(&w, &alice, &c, json!({ "type": "text", "name": "other" })).await;
+    ok(&w
+        .patch(
+            &alice,
+            &format!("/channels/{other}"),
+            json!({ "parent_id": null }),
+        )
+        .await);
+    let answer = w
+        .patch(
+            &junior,
+            &format!("/channels/{other}"),
+            json!({ "parent_id": category }),
+        )
+        .await;
+    refused(&answer, "ROLE_HIERARCHY");
+    let answer = w
+        .patch(
+            &junior,
+            &format!("/communities/{}/channels/positions", c.id),
+            json!([{ "id": other, "position": 0, "parent_id": category }]),
+        )
+        .await;
+    assert!(!answer.0.is_success(), "{}", answer.1);
+}
+
+#[tokio::test]
+async fn a_timeout_outlasts_leaving_and_joining_again() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let timeout = format!("/communities/{}/members/{}/timeout", c.id, bob.fid);
+    let leave = format!("/communities/{}/members/@me", c.id);
+    let until = now_ms() + 3_600_000;
+    ok(&w.put(&alice, &timeout, json!({ "until": until })).await);
+    ok(&w.delete(&bob, &leave).await);
+    w.join(&alice, &c.id, &bob).await;
+    let env = w.envelope(&bob, &c.general, &c.group, 0);
+    refused(
+        &w.send_envelope(&bob, &c.general, &env).await,
+        "MEMBER_TIMED_OUT",
+    );
+    // A moderator can lift it, also while the person is away.
+    ok(&w.delete(&bob, &leave).await);
+    ok(&w.delete(&alice, &timeout).await);
+    assert_eq!(w.delete(&alice, &timeout).await.0, StatusCode::NOT_FOUND);
+    w.join(&alice, &c.id, &bob).await;
+    say(&w, &bob, &c.general, &c.group).await;
+    // A deleted community takes its timeouts along.
+    ok(&w.put(&alice, &timeout, json!({ "until": until })).await);
+    ok(&w.delete(&alice, &format!("/communities/{}", c.id)).await);
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_member_timeouts WHERE community_id = $1")
+            .bind(&c.id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn an_edit_obeys_the_attachment_rules() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let rules = format!("/communities/{}/automod", c.id);
+    let new_member = json!({ "host_rules": { "enabled": true, "actions": ["block"],
+        "new_member": { "seconds": 3600, "block_attachments": true } } });
+    ok(&w.put(&alice, &rules, new_member).await);
+    let mid = say(&w, &bob, &c.general, &c.group).await;
+    let first = blob(&w, &bob, &c.general).await;
+    let answer = edit(
+        &w,
+        &bob,
+        &c.general,
+        &c.group,
+        &mid,
+        std::slice::from_ref(&first),
+    )
+    .await;
+    refused(&answer, "AUTOMOD_BLOCKED");
+    // The count is that of the message with all its edits.
+    let max = json!({ "host_rules": { "enabled": true, "actions": ["block"],
+        "attachments": { "max_count": 1 } } });
+    ok(&w.put(&alice, &rules, max).await);
+    ok(&edit(&w, &bob, &c.general, &c.group, &mid, &[first]).await);
+    let second = blob(&w, &bob, &c.general).await;
+    let answer = edit(&w, &bob, &c.general, &c.group, &mid, &[second]).await;
+    refused(&answer, "AUTOMOD_BLOCKED");
+    ok(&edit(&w, &bob, &c.general, &c.group, &mid, &[]).await);
+}
+
+#[tokio::test]
+async fn an_edit_counts_as_a_message_of_a_pending_dm_request() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await;
+    let (s, dm) = w
+        .post(&alice, "/dms", json!({ "recipients": [bob.fid] }))
+        .await;
+    assert!(s.is_success(), "{dm}");
+    let cid = dm["id"].as_str().unwrap();
+    let group = w.make_group(&alice).await;
+    let mid = say(&w, &alice, cid, &group).await;
+    let answer = edit(&w, &alice, cid, &group, &mid, &[]).await;
+    refused(&answer, "DM_REQUEST_PENDING");
+    ok(&w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await);
+    ok(&edit(&w, &alice, cid, &group, &mid, &[]).await);
+}
+
+#[tokio::test]
+async fn an_edit_in_a_thread_needs_what_a_post_in_it_needs() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let cid = &c.general;
+    let start = say(&w, &alice, cid, &c.group).await;
+    let (s, t) = w
+        .post(
+            &alice,
+            &format!("/channels/{cid}/threads"),
+            json!({ "name": "Plans", "message_id": start }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let tid = t["thread"]["id"].as_str().unwrap();
+    // Only threads are open to members.
+    let denied = ow("role", &c.id, 0, perms::SEND_MESSAGES);
+    ok(&set(&w, &alice, cid, &[denied]).await);
+    let env = w.envelope(&bob, cid, &c.group, 0);
+    let (s, posted) = w
+        .post(
+            &bob,
+            &format!("/channels/{cid}/messages?thread_id={tid}"),
+            serde_json::to_value(env).unwrap(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{posted}");
+    let mid = posted["id"].as_str().unwrap();
+    ok(&edit(&w, &bob, cid, &c.group, mid, &[]).await);
+    ok(&w
+        .patch(
+            &alice,
+            &format!("/threads/{tid}"),
+            json!({ "locked": true }),
+        )
+        .await);
+    refused(
+        &edit(&w, &bob, cid, &c.group, mid, &[]).await,
+        "MISSING_PERMISSION",
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_member_neither_starts_nor_renames_threads() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let cid = &c.general;
+    let first = say(&w, &alice, cid, &c.group).await;
+    let second = say(&w, &alice, cid, &c.group).await;
+    let threads = format!("/channels/{cid}/threads");
+    let (s, t) = w
+        .post(
+            &bob,
+            &threads,
+            json!({ "name": "Plans", "message_id": first }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let thread = format!("/threads/{}", t["thread"]["id"].as_str().unwrap());
+    // Renames are limited.
+    let mut limited = false;
+    for n in 0..6 {
+        let answer = w
+            .patch(&bob, &thread, json!({ "name": format!("n{n}") }))
+            .await;
+        limited = answer.0 == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited);
+    ok(&w.patch(&bob, &thread, json!({ "archived": false })).await);
+    let timeout = format!("/communities/{}/members/{}/timeout", c.id, bob.fid);
+    ok(&w
+        .put(&alice, &timeout, json!({ "until": now_ms() + 3_600_000 }))
+        .await);
+    let answer = w.patch(&bob, &thread, json!({ "name": "spam" })).await;
+    refused(&answer, "MEMBER_TIMED_OUT");
+    let answer = w
+        .post(
+            &bob,
+            &threads,
+            json!({ "name": "spam", "message_id": second }),
+        )
+        .await;
+    refused(&answer, "MEMBER_TIMED_OUT");
+}
+
+#[tokio::test]
+async fn a_policy_cannot_shut_out_the_owners_server() {
+    let w = world!();
+    let alice = w.user();
+    let owner = w.user_on("b.test");
+    let c = club(&w, &alice, &[&owner]).await;
+    let community = format!("/communities/{}", c.id);
+    let block = json!({ "federation_policy": { "mode": "blocklist", "domains": ["B.test"] } });
+    let allow = json!({ "federation_policy": { "mode": "allowlist", "domains": ["c.test"] } });
+    // The owner cannot be made one who is shut out either.
+    ok(&w.patch(&alice, &community, block.clone()).await);
+    let answer = w
+        .post(
+            &alice,
+            &format!("{community}/owner"),
+            json!({ "fid": owner.fid }),
+        )
+        .await;
+    refused(&answer, "VALIDATION_FAILED");
+    ok(&w
+        .patch(
+            &alice,
+            &community,
+            json!({ "federation_policy": { "mode": "open" } }),
+        )
+        .await);
+    ok(&w
+        .post(
+            &alice,
+            &format!("{community}/owner"),
+            json!({ "fid": owner.fid }),
+        )
+        .await);
+    for policy in [block, allow] {
+        refused(
+            &w.patch(&owner, &community, policy).await,
+            "VALIDATION_FAILED",
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlapping_edits_of_a_community_both_hold() {
+    let w = world!();
+    let alice = w.user();
+    let c = club(&w, &alice, &[]).await;
+    let community = format!("/communities/{}", c.id);
+    // Both requests are under way before either can write.
+    let mut hold = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&c.id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let block = json!({ "federation_policy": { "mode": "blocklist", "domains": ["b.test"] } });
+    let (a, b, ()) = tokio::join!(
+        w.patch(&alice, &community, block),
+        w.patch(&alice, &community, json!({ "description": "about" })),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hold.rollback().await.unwrap();
+        }
+    );
+    ok(&a);
+    ok(&b);
+    let (_, view) = w.get(&alice, &community).await;
+    assert_eq!(view["community"]["description"], "about", "{view}");
+    assert_eq!(
+        view["community"]["federation_policy"]["mode"], "blocklist",
+        "{view}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_permission_change_is_carried_through() {
+    let w = world!();
+    let alice = w.user();
+    let c = club(&w, &alice, &[]).await;
+    let cid = channel(&w, &alice, &c, json!({ "type": "text", "name": "plans" })).await;
+    let public = scope_of(&w, &cid).await;
+    // Holds the request up where it refreshes `general`, after the new overwrites are stored.
+    let mut hold = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_channels WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&c.general)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let private = [ow("role", &c.id, 0, perms::VIEW_CHANNEL)];
+    let answer =
+        tokio::time::timeout(Duration::from_millis(1500), set(&w, &alice, &cid, &private)).await;
+    assert!(answer.is_err(), "the request was not held up");
+    // The scope is never behind the overwrites.
+    assert_ne!(scope_of(&w, &cid).await, public);
+    hold.rollback().await.unwrap();
+    // The client has gone away; the rest of the change happens all the same.
+    for _ in 0..50 {
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_audit_log WHERE community_id = $1 AND action = 'channel.overwrite_update'",
+        )
+        .bind(&c.id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        if entries == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the change was left half done");
+}
+
+#[tokio::test]
+async fn the_sweep_repairs_scopes_and_forgets_ended_timeouts() {
+    let w = world_exclusive!();
+    let alice = w.user();
+    let c = club(&w, &alice, &[]).await;
+    let cid = channel(&w, &alice, &c, json!({ "type": "text", "name": "plans" })).await;
+    let public = scope_of(&w, &cid).await;
+    // As left by a change that failed half-way.
+    sqlx::query(
+        "UPDATE chat_channels SET overwrites = $2, inherit_overwrites = false WHERE id = $1",
+    )
+    .bind(&cid)
+    .bind(sqlx::types::Json(json!([ow(
+        "role",
+        &c.id,
+        0,
+        perms::VIEW_CHANNEL
+    )])))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    for (fid, until) in [
+        ("old@example.org", now_ms() - 1),
+        ("new@example.org", now_ms() + 60_000),
+    ] {
+        sqlx::query("INSERT INTO chat_member_timeouts (community_id, fid, until, set_by) VALUES ($1, $2, $3, 'system')")
+            .bind(&c.id)
+            .bind(fid)
+            .bind(until)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    w.handle.sweep().await.unwrap();
+    assert_ne!(scope_of(&w, &cid).await, public);
+    let group: Option<String> =
+        sqlx::query_scalar("SELECT group_id FROM chat_channels WHERE id = $1")
+            .bind(&cid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_ne!(group.as_deref(), Some(c.group.as_str()));
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT fid FROM chat_member_timeouts WHERE community_id = $1")
+            .bind(&c.id)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, ["new@example.org"]);
+}

@@ -9,6 +9,7 @@
 use sqlx::PgPool;
 
 use crate::federation::CommunityPolicy;
+use serde_json::Value;
 
 use super::{
     error::{ChatCode, ChatError, ChatResult},
@@ -287,6 +288,27 @@ pub fn channel_permissions(
         },
         overwrites,
     )
+}
+
+/// Refuses a community policy that shuts out the server of its owner, who could not undo it.
+pub(crate) fn check_owner_admitted(
+    state: &ChatState,
+    field: &str,
+    policy: &Value,
+    owner: &str,
+) -> ChatResult<()> {
+    match owner.rsplit_once('@') {
+        Some((_, domain))
+            if !domain.eq_ignore_ascii_case(state.host())
+                && !CommunityPolicy::from_json(policy).permits(state.host(), domain) =>
+        {
+            Err(ChatError::validation(
+                field,
+                "the owner's server must be able to take part",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether the federation policies let `fid` take part in `community` on this host (spec §10.1):

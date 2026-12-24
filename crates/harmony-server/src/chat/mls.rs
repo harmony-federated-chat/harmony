@@ -77,7 +77,7 @@ pub(crate) fn routes() -> Router<ChatState> {
 /// Runs a request that changes something in its own task and waits for it: a client that goes
 /// away (axum drops the handler's future) does not leave the change half done, for example a
 /// commit that is stored but that nobody, the added devices above all, is told about.
-async fn detached(req: Request, next: Next) -> Response {
+pub(crate) async fn detached(req: Request, next: Next) -> Response {
     if req.method().is_safe() {
         return next.run(req).await;
     }

@@ -20,6 +20,7 @@ use super::{
     auth::{Caller, ChatJson},
     error::{ChatError, ChatResult},
     ids::{now_ms, ulid},
+    model::CommunityRow,
     perms::{self, DEFAULT_EVERYONE},
     scope,
     state::ChatState,
@@ -245,22 +246,22 @@ async fn update(
 ) -> ChatResult<Json<Value>> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::MANAGE_COMMUNITY)?;
-    let mut community = access.community.clone();
-    let old = access.community.clone();
-    if let Some(name) = &body.name {
-        community.name = util::text("name", name, 1, 100)?;
-    }
-    if let Some(description) = &body.description {
-        community.description = util::optional_text("description", description.as_deref(), 1000)?;
-    }
+    let name = body
+        .name
+        .as_deref()
+        .map(|n| util::text("name", n, 1, 100))
+        .transpose()?;
+    let description = match &body.description {
+        Some(d) => Some(util::optional_text("description", d.as_deref(), 1000)?),
+        None => None,
+    };
     if let Some(icon) = &body.icon {
         check_image("icon", &state, icon.as_deref()).await?;
-        community.icon.clone_from(icon);
     }
     if let Some(banner) = &body.banner {
         check_image("banner", &state, banner.as_deref()).await?;
-        community.banner.clone_from(banner);
     }
+    let mut new_policy = None;
     if let Some(policy) = &body.federation_policy {
         if !matches!(policy.mode.as_str(), "open" | "blocklist" | "allowlist")
             || policy.domains.len() > 1000
@@ -275,11 +276,9 @@ async fn update(
             .iter()
             .map(|d| d.to_ascii_lowercase())
             .collect();
-        community.federation_policy =
-            sqlx::types::Json(json!({ "mode": policy.mode, "domains": domains }));
+        new_policy = Some(json!({ "mode": policy.mode, "domains": domains }));
     }
-    let policy_changed = community.federation_policy.0 != old.federation_policy.0;
-    let before = if policy_changed {
+    let before = if new_policy.is_some() {
         Some((
             util::visibility(&state, &id).await?,
             access::member_fids(&state, &id).await?,
@@ -287,6 +286,37 @@ async fn update(
     } else {
         None
     };
+    // The row is read again under a lock and only the fields of the body change, so two edits
+    // of different fields both hold: a block is not undone by an edit of the name.
+    let mut tx = state.pool().begin().await?;
+    let old: CommunityRow = sqlx::query_as(
+        "SELECT id, name, description, icon, banner, owner, created_at, federation_policy \
+         FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ChatError::not_found)?;
+    let mut community = old.clone();
+    if let Some(name) = name {
+        community.name = name;
+    }
+    if let Some(description) = description {
+        community.description = description;
+    }
+    if let Some(icon) = &body.icon {
+        community.icon.clone_from(icon);
+    }
+    if let Some(banner) = &body.banner {
+        community.banner.clone_from(banner);
+    }
+    if let Some(policy) = new_policy {
+        if policy != old.federation_policy.0 {
+            access::check_owner_admitted(&state, "federation_policy", &policy, &old.owner)?;
+        }
+        community.federation_policy = sqlx::types::Json(policy);
+    }
+    let before = before.filter(|_| community.federation_policy.0 != old.federation_policy.0);
     sqlx::query(
         "UPDATE chat_communities SET name = $2, description = $3, icon = $4, federation_policy = $5, banner = $6 WHERE id = $1",
     )
@@ -296,8 +326,9 @@ async fn update(
         .bind(&community.icon)
         .bind(&community.federation_policy)
         .bind(&community.banner)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let count = access::member_count(state.pool(), &id).await?;
     let json = community.json(state.host(), count);
     let members = access::member_fids(&state, &id).await?;
@@ -424,6 +455,12 @@ async fn transfer(
             "the new owner must be a member",
         ));
     }
+    access::check_owner_admitted(
+        &state,
+        "fid",
+        &access.community.federation_policy.0,
+        &new_owner,
+    )?;
     sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
         .bind(&id)
         .bind(&new_owner)

@@ -135,7 +135,9 @@ impl ChatHandle {
     ///
     /// The database error.
     pub async fn sweep(&self) -> ChatResult<()> {
+        super::scope::sweep(&self.state).await?;
         mls::sweep(&self.state).await?;
+        super::moderation::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
         super::audit::sweep(&self.state).await?;
         super::vault::sweep(&self.state).await?;

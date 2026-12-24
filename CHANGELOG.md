@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: listing the encryption groups (`GET /mls/groups`, `ready`) and serving one no longer loads every member of the community to check the one who asks.
 
 ### Security
+- Server: a change of channel overwrites may only change permissions the caller holds in the channel, for roles and members below them (`ROLE_HIERARCHY`); the owner may do everything.
+- Server: a timeout stays when a member leaves; joining again does not end it (migration 0247).
+- Server: edits obey the thread's permission and lock, the host rules on attachments and the limit of a pending DM request; a timed-out member can neither start nor rename a thread, and renames are rate limited.
+- Server: a change of channel or role permissions is carried through when the client goes away, scopes change together with the overwrites, and the sweep repairs what an error left.
+- Server: a community's federation policy can no longer shut out its owner's server, and two edits of a community at once no longer undo each other.
 - Web client library: the saved session and the encryption state could be stored empty, when the WebAssembly memory grew while a record was encrypted.
 - Client library: a `FileStore` locks its file while it lives and writes, so that a second program cannot overwrite the encryption state of the first (`FileStore::IN_USE`).
 - Web client library: a second browser tab can no longer overwrite the newer encryption state of the first. The engine record has a counter; a refused write stops the store and the app gets `storeTaken`. `ChatClient.close` now returns a promise that resolves once everything is stored.

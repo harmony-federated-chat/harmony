@@ -34,6 +34,8 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/communities/{id}/roles", get(list).post(create))
         .route("/communities/{id}/roles/positions", put(reposition))
         .route("/roles/{rid}", patch(update).delete(delete))
+        // A change of permissions and of the groups that follow from it is carried through.
+        .layer(axum::middleware::from_fn(super::mls::detached))
 }
 
 async fn list(
@@ -296,6 +298,7 @@ async fn delete(
     // Overwrites naming the role go with it.
     let mut changed = BTreeSet::new();
     let mut tx = state.pool().begin().await?;
+    scope::lock_scopes(&mut tx, &community_id).await?;
     for channel in sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE"
     ))
@@ -323,6 +326,7 @@ async fn delete(
         .bind(&rid)
         .execute(&mut *tx)
         .await?;
+    scope::rescope(&mut tx, &community_id).await?;
     tx.commit().await?;
     let members = access::member_fids(&state, &community_id).await?;
     state

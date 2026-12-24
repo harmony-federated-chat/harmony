@@ -545,6 +545,25 @@ async fn moving_a_channel_to_other_viewers_needs_manage_roles() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The move takes away what the category gave the helper's own role: only for a role above it
+    // (§2.5.3).
+    let (status, body) = o.patch(&o.mod_chat, json!({ "parent_id": null })).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "ROLE_HIERARCHY")
+    );
+    let lead = o.w.role(&o.owner, &o.id, "Lead", 0).await;
+    let order = json!([{ "id": lead, "position": 2 }, { "id": o.helpers, "position": 1 }]);
+    let (status, body) =
+        o.w.put(
+            &o.owner,
+            &format!("/communities/{}/roles/positions", o.id),
+            order,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    o.w.give_role(&o.owner, &o.id, &o.helper, &[&o.helpers, &lead])
+        .await;
     let (status, body) = o.patch(&o.mod_chat, json!({ "parent_id": null })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }

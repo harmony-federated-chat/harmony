@@ -25,7 +25,7 @@ use super::{
     error::{ChatCode, ChatError, ChatResult},
     ids::{is_ulid, now_ms, ulid},
     messages::{self, Placement},
-    perms,
+    moderation, perms,
     state::ChatState,
     util,
 };
@@ -287,6 +287,10 @@ async fn create(
         ));
     }
     access.require(perms::CREATE_THREADS)?;
+    // The name of a thread is text everybody sees (§2.14).
+    if let Some(community) = &access.community {
+        moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
+    }
     let name = util::text("name", body["name"].as_str().unwrap_or_default(), 1, 100)?;
     let auto_archive_minutes = auto_archive(body.get("auto_archive_minutes"))?;
     let active: i64 = sqlx::query_scalar(
@@ -420,6 +424,16 @@ async fn update(
         .map(|n| util::text("name", n, 1, 100))
         .transpose()?
         .unwrap_or_else(|| thread.name.clone());
+    if name != thread.name {
+        if let Some(community_id) = &access.channel.community_id {
+            moderation::check_not_timed_out(&state, community_id, &caller.fid).await?;
+        }
+        state.limiter().check(
+            &format!("thread-rename:{}", caller.fid),
+            5,
+            Duration::from_secs(60),
+        )?;
+    }
     let minutes = match body.auto_archive_minutes {
         Some(n) => auto_archive(Some(&json!(n)))?,
         None => thread.auto_archive_minutes,

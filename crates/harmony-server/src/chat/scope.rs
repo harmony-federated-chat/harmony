@@ -4,7 +4,7 @@
 //! Scopes and desired group membership (spec §4.3): which channels share an MLS group, who
 //! should be in it, and the leases that ask one device to create a group or to commit changes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -14,7 +14,7 @@ use super::{
     auth::Caller,
     error::{ChatCode, ChatResult},
     ids::{lease_id, now_ms},
-    model::ChannelRow,
+    model::{CHANNEL_COLS, ChannelRow},
     perms::Overwrite,
     state::ChatState,
 };
@@ -59,6 +59,95 @@ pub(crate) async fn lock_scopes(db: &mut PgConnection, community_id: &str) -> Ch
     Ok(())
 }
 
+/// Whether channels of this type hold messages and so have a scope.
+fn has_scope(kind: &str) -> bool {
+    matches!(kind, "text" | "announcement" | "forum" | "voice")
+}
+
+/// The scope that follows from the overwrites of `channel`, if it differs from the stored one.
+/// `all` holds the channels by ID, its category among them.
+fn new_scope(channel: &ChannelRow, all: &BTreeMap<&str, &ChannelRow>) -> Option<String> {
+    let community = channel.community_id.as_deref()?;
+    if !has_scope(&channel.kind) {
+        return None;
+    }
+    let parent = channel
+        .parent_id
+        .as_deref()
+        .filter(|_| channel.inherit_overwrites)
+        .and_then(|p| all.get(p).copied());
+    let scope = scope_id(community, &access::inherited_overwrites(channel, parent));
+    (channel.scope_id.as_ref() != Some(&scope)).then_some(scope)
+}
+
+fn by_id(channels: &[ChannelRow]) -> BTreeMap<&str, &ChannelRow> {
+    channels.iter().map(|c| (c.id.as_str(), c)).collect()
+}
+
+/// Writes the scopes and groups that follow from the overwrites, in the transaction that changes
+/// them and holds [`lock_scopes`]: they are never seen apart. A group that does not exist yet is
+/// asked for by [`refresh_channel`] afterwards.
+pub(crate) async fn rescope(db: &mut PgConnection, community_id: &str) -> ChatResult<()> {
+    let channels: Vec<ChannelRow> = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY id"
+    ))
+    .bind(community_id)
+    .fetch_all(&mut *db)
+    .await?;
+    let all = by_id(&channels);
+    for channel in &channels {
+        let Some(scope) = new_scope(channel, &all) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE chat_channels SET scope_id = $2, group_id = \
+               (SELECT group_id FROM chat_groups WHERE kind = 'scope' AND community_id = $3 \
+                AND scope_id = $2 AND NOT archived ORDER BY created_at LIMIT 1) \
+             WHERE id = $1",
+        )
+        .bind(&channel.id)
+        .bind(&scope)
+        .bind(community_id)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Repairs what a change that failed half-way left: channels whose scope is not the one of their
+/// overwrites, and scope groups no channel uses.
+pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
+    let channels: Vec<ChannelRow> = sqlx::query_as(&format!(
+        "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id IS NOT NULL"
+    ))
+    .fetch_all(state.pool())
+    .await?;
+    let all = by_id(&channels);
+    let mut broken: BTreeSet<String> = channels
+        .iter()
+        .filter(|c| new_scope(c, &all).is_some())
+        .filter_map(|c| c.community_id.clone())
+        .collect();
+    let unused: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT g.community_id FROM chat_groups g WHERE g.kind = 'scope' \
+         AND NOT g.archived AND g.community_id IS NOT NULL AND NOT EXISTS \
+           (SELECT 1 FROM chat_channels c WHERE c.community_id = g.community_id \
+            AND c.scope_id = g.scope_id)",
+    )
+    .fetch_all(state.pool())
+    .await?;
+    broken.extend(unused);
+    for community in broken {
+        let mut tx = state.pool().begin().await?;
+        lock_scopes(&mut tx, &community).await?;
+        rescope(&mut tx, &community).await?;
+        tx.commit().await?;
+        refresh_community(state, &community).await?;
+        reconcile_community(state, &community).await?;
+    }
+    Ok(())
+}
+
 /// Recomputes the scope of a text channel and points it at the active group of that scope, or
 /// asks a device to create one (spec §4.3.4, §4.3.6). `preferred` is the device that made the
 /// change.
@@ -74,10 +163,7 @@ pub async fn refresh_channel(
     let Some(community_id) = channel.community_id.clone() else {
         return Ok(());
     };
-    if !matches!(
-        channel.kind.as_str(),
-        "text" | "announcement" | "forum" | "voice"
-    ) {
+    if !has_scope(&channel.kind) {
         return Ok(());
     }
     // Everything the scope and the group depend on is read under the locks, on the one

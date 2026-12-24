@@ -78,6 +78,15 @@ pub(crate) async fn check_not_timed_out(
     }
 }
 
+/// Removes timeouts that have ended.
+pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
+    sqlx::query("DELETE FROM chat_member_timeouts WHERE until <= $1")
+        .bind(now_ms())
+        .execute(state.pool())
+        .await?;
+    Ok(())
+}
+
 /// Stores a timeout and tells the members; `by` is the actor, or `system`.
 async fn apply_timeout(
     state: &ChatState,
@@ -185,10 +194,15 @@ async fn clear_timeout(
 ) -> ChatResult<StatusCode> {
     let access = access::community_access(&state, &caller.fid, &id).await?;
     access.require(perms::KICK_MEMBERS)?;
-    let target = access::member(state.pool(), &id, &fid)
-        .await?
-        .ok_or_else(ChatError::not_found)?;
-    check_target(&access, &target)?;
+    match access::member(state.pool(), &id, &fid).await? {
+        Some(target) => check_target(&access, &target)?,
+        // A timeout stays when the person leaves (§2.14), and can still be lifted then.
+        None => check_not_timed_out(&state, &id, &fid)
+            .await
+            .err()
+            .map(|_| ())
+            .ok_or_else(ChatError::not_found)?,
+    }
     let reason = q.checked()?;
     apply_timeout(&state, &id, &fid, None, &caller.fid, reason.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -434,6 +448,7 @@ pub(crate) async fn check_message(
     access: &ChannelAccess,
     caller: &Caller,
     req: &EnvelopeRequest,
+    edited: Option<&str>,
 ) -> ChatResult<()> {
     let Some(community) = &access.community else {
         return Ok(());
@@ -461,7 +476,8 @@ pub(crate) async fn check_message(
     {
         return Ok(());
     }
-    let Some(violation) = evaluate(state, &rules, community, caller, req, &community_id).await?
+    let Some(violation) =
+        evaluate(state, &rules, community, caller, req, &community_id, edited).await?
     else {
         return Ok(());
     };
@@ -529,9 +545,14 @@ async fn evaluate(
     caller: &Caller,
     req: &EnvelopeRequest,
     community_id: &str,
+    edited: Option<&str>,
 ) -> ChatResult<Option<Violation>> {
     let hints = req.mention_hints.clone().unwrap_or_default();
-    if let Some(max) = rules["mention_limit"]["max"].as_i64() {
+    // An edit notifies nobody and is no new message: only the attachment rules apply to it.
+    if let Some(max) = rules["mention_limit"]["max"]
+        .as_i64()
+        .filter(|_| edited.is_none())
+    {
         let count = hints.users.len() + hints.roles.len() + usize::from(hints.everyone);
         if i64::try_from(count).unwrap_or(i64::MAX) > max {
             return Ok(Some(Violation {
@@ -540,8 +561,19 @@ async fn evaluate(
         }
     }
     if let Some(a) = rules.get("attachments").filter(|a| a.is_object()) {
+        // Those the edited message and its earlier edits already have count too.
+        let (old_count, old_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+             WHERE message_id = $1 OR message_id IN \
+               (SELECT id FROM chat_messages WHERE kind = 'edit' AND target_id = $1)",
+        )
+        .bind(edited)
+        .fetch_one(state.pool())
+        .await?;
         let count = i64::try_from(req.attachment_ids.len()).unwrap_or(i64::MAX);
-        let over_count = a["max_count"].as_i64().is_some_and(|m| count > m);
+        let over_count = a["max_count"]
+            .as_i64()
+            .is_some_and(|m| count.saturating_add(old_count) > m);
         let over_bytes = match a["max_bytes"].as_i64() {
             Some(max) if count > 0 => {
                 let total: i64 = sqlx::query_scalar(
@@ -550,7 +582,7 @@ async fn evaluate(
                 .bind(&req.attachment_ids)
                 .fetch_one(state.pool())
                 .await?;
-                total > max
+                total.saturating_add(old_bytes) > max
             }
             _ => false,
         };
@@ -564,7 +596,7 @@ async fn evaluate(
         let age = now_ms() - community.member.joined_at;
         if age < n["seconds"].as_i64().unwrap_or(0) * 1000
             && ((n["block_attachments"] == true && !req.attachment_ids.is_empty())
-                || (n["block_mention_everyone"] == true && hints.everyone))
+                || (n["block_mention_everyone"] == true && hints.everyone && edited.is_none()))
         {
             return Ok(Some(Violation { rule: "new_member" }));
         }
@@ -572,7 +604,8 @@ async fn evaluate(
     if let (Some(messages), Some(seconds)) = (
         rules["rate"]["messages"].as_i64(),
         rules["rate"]["seconds"].as_i64(),
-    ) {
+    ) && edited.is_none()
+    {
         let recent: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM chat_messages m JOIN chat_channels c ON c.id = m.channel_id \
              WHERE c.community_id = $1 AND m.author = $2 AND m.kind = 'message' AND m.created_at > $3",
@@ -604,7 +637,7 @@ pub(crate) async fn check_send(
     if let Some(wait) = slowmode_wait(state, access, &caller.fid).await? {
         return Err(ChatError::slow_mode(wait));
     }
-    check_message(state, access, caller, req).await
+    check_message(state, access, caller, req, None).await
 }
 
 /// Takes the member's slow-mode slot just before the envelope is stored.
