@@ -437,6 +437,22 @@ impl GatewayHub {
 
     /// Starts a fresh session for `key`, replacing any earlier one.
     pub(crate) async fn attach_fresh(&self, key: &SessionKey) -> Attached {
+        // The old session goes first: once it is dead, nothing more lands in the buffer that
+        // is then cleared for the new one.
+        let old = self.entry(key);
+        let mut replaced_live = false;
+        if let Some(old) = old {
+            {
+                let mut core = old.core.lock().await;
+                if let Some(attachment) = &core.attached {
+                    let _ = attachment
+                        .tx
+                        .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
+                }
+                replaced_live = std::mem::take(&mut core.hooks_pending);
+            }
+            self.remove_entry(&old).await;
+        }
         self.inner.store.remove(key).await;
         let (tx, rx) = mpsc::channel(self.inner.config.replay_buffer_events.max(16));
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
@@ -453,23 +469,10 @@ impl GatewayHub {
                 dead: false,
             }),
         });
-        let old = write(&self.inner.sessions)
+        write(&self.inner.sessions)
             .entry(key.fid.clone())
             .or_default()
-            .insert(key.session.clone(), Arc::clone(&entry));
-        let mut replaced_live = false;
-        if let Some(old) = old {
-            {
-                let mut core = old.core.lock().await;
-                if let Some(attachment) = &core.attached {
-                    let _ = attachment
-                        .tx
-                        .try_send(Command::Close(CloseCode::UnknownError, "superseded"));
-                }
-                replaced_live = std::mem::take(&mut core.hooks_pending);
-            }
-            self.retire(&old).await;
-        }
+            .insert(key.session.clone(), entry);
         Attached {
             key: key.clone(),
             attachment,
@@ -1030,5 +1033,58 @@ mod tests {
         assert!(!hub.detach(&a.key, a.attachment).await, "superseded");
         assert!(hub.detach(&b.key, b.attachment).await, "the current one");
         assert!(!hub.detach(&b.key, b.attachment).await, "only once");
+    }
+
+    use crate::gateway::auth::BoxFuture;
+
+    /// Sends the session one more event right after its buffer is cleared.
+    struct PushOnRemove {
+        inner: crate::gateway::store::InMemoryReplayStore,
+        hub: std::sync::OnceLock<GatewayHub>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReplayStore for PushOnRemove {
+        fn append<'a>(&'a self, key: &'a SessionKey, event: Sequenced) -> BoxFuture<'a, ()> {
+            self.inner.append(key, event)
+        }
+        fn acknowledge<'a>(&'a self, key: &'a SessionKey, through: u64) -> BoxFuture<'a, ()> {
+            self.inner.acknowledge(key, through)
+        }
+        fn events_after<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            after: u64,
+        ) -> BoxFuture<'a, Result<Vec<Sequenced>, crate::gateway::store::ReplayGap>> {
+            self.inner.events_after(key, after)
+        }
+        fn remove<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.inner.remove(key).await;
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    let hub = self.hub.get().unwrap();
+                    hub.publish_to_session(key, event(99)).await;
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_inherits_no_event_of_the_one_it_replaces() {
+        let store = Arc::new(PushOnRemove {
+            inner: crate::gateway::store::InMemoryReplayStore::new(100),
+            hub: std::sync::OnceLock::new(),
+            armed: false.into(),
+        });
+        let hub = GatewayHub::with_store(GatewayConfig::default(), store.clone());
+        assert!(store.hub.set(hub.clone()).is_ok());
+        let _old = hub.attach_fresh(&key("s1")).await;
+        for n in 0..3 {
+            hub.publish_to_session(&key("s1"), event(n)).await;
+        }
+        store.armed.store(true, Ordering::SeqCst);
+        let _new = hub.attach_fresh(&key("s1")).await;
+        let left = store.inner.events_after(&key("s1"), 0).await.unwrap();
+        assert!(left.is_empty(), "{} events of the old session", left.len());
     }
 }
