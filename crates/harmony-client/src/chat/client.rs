@@ -1731,6 +1731,7 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// Like [`ChatClient::post_signed`], with `extra` members added to the request body next to
     /// the envelope (a forum post's `name`, §5.17.1).
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn post_signed_with(
         &self,
         channel_id: &str,

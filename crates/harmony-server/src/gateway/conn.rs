@@ -111,10 +111,13 @@ async fn send<T: Serialize + Sync>(
     timeout: std::time::Duration,
 ) -> Result<(), ()> {
     let text = serde_json::to_string(envelope).map_err(|_| ())?;
-    tokio::time::timeout(send_timeout(timeout, text.len()), socket.send(Message::Text(text.into())))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
+    tokio::time::timeout(
+        send_timeout(timeout, text.len()),
+        socket.send(Message::Text(text.into())),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
 }
 
 async fn next_command(attached: &mut Option<Attached>) -> Option<Command> {
@@ -437,6 +440,9 @@ mod tests {
     fn a_large_message_gets_more_time() {
         let base = Duration::from_secs(30);
         assert_eq!(super::send_timeout(base, 200), base);
-        assert_eq!(super::send_timeout(base, 4 << 20), base + Duration::from_secs(256));
+        assert_eq!(
+            super::send_timeout(base, 4 << 20),
+            base + Duration::from_secs(256)
+        );
     }
 }

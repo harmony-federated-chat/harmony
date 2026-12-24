@@ -365,7 +365,12 @@ async fn upgrade(State(state): State<GatewayState>, request: Request) -> Respons
     let Some(slot) = Slot::take(&state.inner.unidentified, address, limit) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    if slot.held > max && !state.inner.warned_shared_address.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if slot.held > max
+        && !state
+            .inner
+            .warned_shared_address
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         tracing::warn!(
             address = %slot.address,
             "many connections come from one private address; if it is a proxy's or a \

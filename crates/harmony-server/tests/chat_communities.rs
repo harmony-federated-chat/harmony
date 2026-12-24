@@ -1284,7 +1284,8 @@ async fn more_joins_at_once_than_the_pool_has_connections_all_succeed() {
     std::future::poll_fn(|cx| {
         for join in &mut joins {
             if let Some(future) = join
-                && let std::task::Poll::Ready(answer) = std::future::Future::poll(future.as_mut(), cx)
+                && let std::task::Poll::Ready(answer) =
+                    std::future::Future::poll(future.as_mut(), cx)
             {
                 answers.push(answer);
                 *join = None;
@@ -1319,14 +1320,12 @@ async fn a_ban_that_starts_while_a_join_is_under_way_removes_the_member() {
     let ban = w.put(&alice, &path, json!({}));
     let join = async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        sqlx::query(
-            "INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, 0)",
-        )
-        .bind(&id)
-        .bind(&bob.fid)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, 0)")
+            .bind(&id)
+            .bind(&bob.fid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
     };
     let ((status, body), ()) = tokio::join!(ban, join);
