@@ -20,6 +20,22 @@
 //! - [`lifecycle`]: what happens when a certificate is invalidated, and the
 //!   periodic re-check of every foreign device.
 
+/// Makes room for `key` in a cache of at most `cap` entries: the stale ones go first, then any,
+/// down to nine tenths so that it is not done at every insert.
+fn make_room<K, V>(map: &mut HashMap<K, V>, key: &K, cap: usize, stale: impl Fn(&V) -> bool)
+where
+    K: Clone + Eq + Hash,
+{
+    if map.len() < cap || map.contains_key(key) {
+        return;
+    }
+    map.retain(|_, v| !stale(v));
+    let over = map.len().saturating_sub(cap - cap / 10);
+    for key in map.keys().take(over).cloned().collect::<Vec<_>>() {
+        map.remove(&key);
+    }
+}
+
 pub mod certs;
 pub mod continuity;
 pub mod fsat;
@@ -27,6 +43,8 @@ pub mod lifecycle;
 pub mod peers;
 pub mod policy;
 pub mod resolver;
+
+use std::{collections::HashMap, hash::Hash};
 
 use std::sync::Arc;
 
@@ -75,7 +93,7 @@ impl Federation {
             }
         };
         let policy = ServerPolicy::from_config(config);
-        let resolver = Arc::new(CertResolver::new(peers, policy.clone()));
+        let resolver = Arc::new(CertResolver::new(peers, policy.clone()).with_store(pool.clone()));
         resolver.set_unreachable_rule(
             config.continuity.attempts,
             config.continuity.attempt_gap.as_secs(),

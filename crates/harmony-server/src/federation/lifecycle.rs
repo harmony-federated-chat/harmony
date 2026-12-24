@@ -63,7 +63,10 @@ pub async fn certificate_invalidated(
     since: u64,
 ) -> usize {
     let federation = &state.federation;
-    federation.resolver.mark_invalidated(fid, serial, since);
+    federation
+        .resolver
+        .mark_invalidated(fid, serial, since)
+        .await;
     // A session in continuity mode is not ended by a revocation but downgraded to the baseline
     // profile (core §11.2.2): the actor keeps the ability to migrate its content.
     let mut downgraded = 0;

@@ -13,7 +13,8 @@ use axum::http::StatusCode;
 use fed_support::{Actor, BASE, Mesh, Node, fsat};
 use harmony_core::keys::SigningKey;
 use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement, Revocation};
-use harmony_server::federation::lifecycle;
+use harmony_server::config::FederationConfig;
+use harmony_server::federation::{CertResolver, CertStatus, NoPeers, ServerPolicy, lifecycle};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/.p2/harmony-chat/v0";
@@ -277,6 +278,18 @@ async fn a_signed_invalidation_at_the_foreign_server_ends_the_session_at_once() 
         .await
         .unwrap();
     assert!(retired);
+    // The notice is still known after a restart.
+    let restarted = CertResolver::new(
+        Arc::new(NoPeers),
+        ServerPolicy::from_config(&FederationConfig::default()),
+    )
+    .with_store(b.pool.clone());
+    let serial = alice.cert.serial();
+    assert!(restarted.is_marked_invalidated(&alice.fid, serial).await);
+    assert!(matches!(
+        restarted.actor_status(&alice.fid, serial, true).await,
+        CertStatus::Revoked
+    ));
     // Alice herself signed the notice, and this server held no session in continuity mode for
     // the certificate, so the revoked cert gets no baseline session either.
     let (status, body) = b.key_trial(&alice).await;

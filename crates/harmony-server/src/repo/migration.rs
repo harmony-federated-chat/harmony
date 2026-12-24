@@ -85,10 +85,13 @@ impl RedirectRepo {
     /// The database error.
     pub async fn request(&self, source: &str, target: &str) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO redirects (source_fid, target_fid) VALUES ($1, $2) \
+            "INSERT INTO redirects (source_fid, target_fid, target_confirmed) VALUES ($1, $2, \
+               EXISTS (SELECT 1 FROM redirect_confirmations \
+                       WHERE source_fid = $1 AND target_fid = $2)) \
              ON CONFLICT (source_fid) DO UPDATE SET \
                source_confirmed = redirects.source_confirmed AND redirects.target_fid = $2, \
-               target_confirmed = redirects.target_confirmed AND redirects.target_fid = $2, \
+               target_confirmed = redirects.target_confirmed AND redirects.target_fid = $2 OR EXISTS \
+                 (SELECT 1 FROM redirect_confirmations WHERE source_fid = $1 AND target_fid = $2), \
                target_fid = $2, updated_at = now()",
         )
         .bind(source)
@@ -109,9 +112,12 @@ impl RedirectRepo {
         target: &str,
     ) -> Result<Redirect, sqlx::Error> {
         let row = sqlx::query(
-            "INSERT INTO redirects (source_fid, target_fid, source_confirmed) VALUES ($1, $2, true) \
+            "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+             VALUES ($1, $2, true, EXISTS (SELECT 1 FROM redirect_confirmations \
+                                           WHERE source_fid = $1 AND target_fid = $2)) \
              ON CONFLICT (source_fid) DO UPDATE SET source_confirmed = true, \
-               target_confirmed = redirects.target_confirmed AND redirects.target_fid = $2, \
+               target_confirmed = redirects.target_confirmed AND redirects.target_fid = $2 OR EXISTS \
+                 (SELECT 1 FROM redirect_confirmations WHERE source_fid = $1 AND target_fid = $2), \
                target_fid = $2, updated_at = now() RETURNING *",
         )
         .bind(source)
@@ -121,7 +127,9 @@ impl RedirectRepo {
         redirect_of(&row)
     }
 
-    /// The target proved itself. `None` if the source already confirmed another target.
+    /// The target proved itself. A confirmation the source has not asked for is kept apart and
+    /// leaves the source's redirect alone. `None` if the source already confirmed another
+    /// target.
     ///
     /// # Errors
     ///
@@ -132,18 +140,34 @@ impl RedirectRepo {
         target: &str,
     ) -> Result<Option<Redirect>, sqlx::Error> {
         let row = sqlx::query(
-            "INSERT INTO redirects (source_fid, target_fid, target_confirmed) VALUES ($1, $2, true) \
-             ON CONFLICT (source_fid) DO UPDATE SET target_confirmed = true, \
-               target_fid = $2, source_confirmed = redirects.source_confirmed, \
-               updated_at = now() \
-             WHERE redirects.target_fid = $2 OR NOT redirects.source_confirmed \
-             RETURNING *",
+            "UPDATE redirects SET target_confirmed = true, updated_at = now() \
+             WHERE source_fid = $1 AND target_fid = $2 RETURNING *",
         )
         .bind(source)
         .bind(target)
         .fetch_optional(&self.pool)
         .await?;
-        row.as_ref().map(redirect_of).transpose()
+        if let Some(row) = row {
+            return redirect_of(&row).map(Some);
+        }
+        if self.get(source).await?.is_some_and(|r| r.source_confirmed) {
+            return Ok(None);
+        }
+        sqlx::query(
+            "INSERT INTO redirect_confirmations (target_fid, source_fid) VALUES ($2, $1) \
+             ON CONFLICT (target_fid) DO UPDATE SET source_fid = $1",
+        )
+        .bind(source)
+        .bind(target)
+        .execute(&self.pool)
+        .await?;
+        Ok(Some(Redirect {
+            source: source.to_owned(),
+            target: target.to_owned(),
+            source_confirmed: false,
+            target_confirmed: true,
+            permanent: false,
+        }))
     }
 
     /// Removes the redirect.
@@ -152,6 +176,10 @@ impl RedirectRepo {
     ///
     /// The database error.
     pub async fn delete(&self, source: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query("DELETE FROM redirect_confirmations WHERE source_fid = $1")
+            .bind(source)
+            .execute(&self.pool)
+            .await?;
         Ok(sqlx::query("DELETE FROM redirects WHERE source_fid = $1")
             .bind(source)
             .execute(&self.pool)
@@ -173,6 +201,10 @@ impl RedirectRepo {
         .bind(source)
         .execute(&self.pool)
         .await?;
+        sqlx::query("DELETE FROM redirect_confirmations WHERE source_fid = $1")
+            .bind(source)
+            .execute(&self.pool)
+            .await?;
         sqlx::query("DELETE FROM redirects WHERE source_fid = $1 AND NOT permanent")
             .bind(source)
             .execute(&self.pool)

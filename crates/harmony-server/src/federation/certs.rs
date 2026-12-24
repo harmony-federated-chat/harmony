@@ -127,7 +127,7 @@ impl FederatedCerts {
         serial: &Serial,
     ) -> Option<harmony_core::keys::VerifyingKey> {
         if fid.host().eq_ignore_ascii_case(&self.domain)
-            || self.resolver.is_marked_invalidated(fid, serial)
+            || self.resolver.is_marked_invalidated(fid, serial).await
         {
             return None;
         }

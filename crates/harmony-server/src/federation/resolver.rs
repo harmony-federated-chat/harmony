@@ -25,6 +25,7 @@ use harmony_core::{
     message::{CacheValidity, VerificationState, certificate_status},
 };
 
+use super::make_room;
 use super::{
     peers::{CertBundle, PeerError, Peers},
     policy::ServerPolicy,
@@ -67,6 +68,9 @@ struct ActorEntry {
     home: IdCert,
 }
 
+/// Entries each of the caches may hold.
+const CACHE_CAP: usize = 10_000;
+
 #[derive(Default)]
 struct Cache {
     actors: HashMap<(String, String), ActorEntry>,
@@ -85,23 +89,20 @@ struct Reach {
 
 impl Reach {
     fn failed(&self, domain: &str) {
-        self.servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(domain.to_owned())
+        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        let domain = domain.to_owned();
+        make_room(&mut servers, &domain, CACHE_CAP, |r| !r.is_unreachable());
+        servers
+            .entry(domain)
             .or_insert_with(|| Reachability::new(self.attempts, self.gap))
             .failed(now_secs());
     }
 
     fn reached(&self, domain: &str) {
-        if let Some(r) = self
-            .servers
+        self.servers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(domain)
-        {
-            r.reached();
-        }
+            .remove(domain);
     }
 
     fn unreachable(&self, domain: &str) -> bool {
@@ -197,6 +198,7 @@ pub struct CertResolver {
     policy: ServerPolicy,
     cache: Mutex<Cache>,
     reach: RwLock<Arc<Reach>>,
+    store: Option<sqlx::PgPool>,
 }
 
 impl std::fmt::Debug for CertResolver {
@@ -222,7 +224,15 @@ impl CertResolver {
                 gap: harmony_core::continuity::ATTEMPT_GAP_SECS,
                 servers: Mutex::default(),
             })),
+            store: None,
         }
+    }
+
+    /// Keeps the invalidation marks in the database, so that they outlast a restart.
+    #[must_use]
+    pub fn with_store(mut self, pool: sqlx::PgPool) -> Self {
+        self.store = Some(pool);
+        self
     }
 
     /// Sets when a home server counts as unreachable: after `attempts` failed requests at least
@@ -331,14 +341,64 @@ impl CertResolver {
 
     /// Records that `serial` of `fid` was invalidated at `at`, on proof
     /// the caller checked. The certificate is revoked here from now on.
-    pub fn mark_invalidated(&self, fid: &Fid, serial: &Serial, at: u64) {
-        self.cache().revoked.insert(key(fid, serial), at);
+    pub async fn mark_invalidated(&self, fid: &Fid, serial: &Serial, at: u64) {
+        let until = self
+            .cached_cert(fid, serial)
+            .map(|cert| cert.validity().not_after);
+        self.remember_mark(key(fid, serial), at);
+        let Some(pool) = &self.store else { return };
+        let (fid, serial) = key(fid, serial);
+        let saved = sqlx::query(
+            "WITH old AS (DELETE FROM foreign_revocations WHERE expires_at < $5) \
+             INSERT INTO foreign_revocations (fid, cert_serial, invalidated_at, expires_at) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(fid)
+        .bind(serial)
+        .bind(i64::try_from(at).unwrap_or(i64::MAX))
+        .bind(until.and_then(|t| i64::try_from(t).ok()))
+        .bind(i64::try_from(now_secs()).unwrap_or(0))
+        .execute(pool)
+        .await;
+        if let Err(err) = saved {
+            tracing::error!(error = %err, "could not save an invalidation notice");
+        }
     }
 
-    /// Whether this server was told that the certificate is invalidated.
-    #[must_use]
-    pub fn is_marked_invalidated(&self, fid: &Fid, serial: &Serial) -> bool {
-        self.cache().revoked.contains_key(&key(fid, serial))
+    fn remember_mark(&self, key: (String, String), at: u64) {
+        let mut cache = self.cache();
+        make_room(&mut cache.revoked, &key, CACHE_CAP, |_| false);
+        cache.revoked.insert(key, at);
+    }
+
+    async fn marked(&self, fid: &Fid, serial: &Serial) -> Result<bool, sqlx::Error> {
+        let key = key(fid, serial);
+        if self.cache().revoked.contains_key(&key) {
+            return Ok(true);
+        }
+        let Some(pool) = &self.store else {
+            return Ok(false);
+        };
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT invalidated_at FROM foreign_revocations WHERE fid = $1 AND cert_serial = $2",
+        )
+        .bind(&key.0)
+        .bind(&key.1)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(at) = at {
+            self.remember_mark(key, u64::try_from(at).unwrap_or(0));
+        }
+        Ok(at.is_some())
+    }
+
+    /// Whether this server was told that the certificate is invalidated. `true` if that cannot
+    /// be looked up: nothing is then trusted on the strength of an older answer.
+    pub async fn is_marked_invalidated(&self, fid: &Fid, serial: &Serial) -> bool {
+        self.marked(fid, serial).await.unwrap_or_else(|err| {
+            tracing::error!(error = %err, "could not look up invalidation notices");
+            true
+        })
     }
 
     /// The certificate as the cache has it, without asking anyone. Used to
@@ -403,8 +463,13 @@ impl CertResolver {
             return CertStatus::Rejected;
         }
         let now = now_secs();
-        if self.is_marked_invalidated(fid, serial) {
-            return CertStatus::Revoked;
+        match self.marked(fid, serial).await {
+            Ok(true) => return CertStatus::Revoked,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::error!(error = %err, "could not look up invalidation notices");
+                return CertStatus::Unavailable;
+            }
         }
         let cached = self.cache().actors.get(&key(fid, serial)).cloned();
         if let Some(entry) = &cached {
@@ -416,7 +481,12 @@ impl CertResolver {
         match self.fetch_actor(fid, serial, now).await {
             Ok(entry) => {
                 let status = judge(&entry, now_secs());
-                self.cache().actors.insert(key(fid, serial), entry);
+                let mut cache = self.cache();
+                let now = now_secs();
+                make_room(&mut cache.actors, &key(fid, serial), CACHE_CAP, |e| {
+                    !e.bundle.cache.covers(now)
+                });
+                cache.actors.insert(key(fid, serial), entry);
                 status
             }
             Err(PeerError::NotFound) => CertStatus::Rejected,
@@ -495,7 +565,12 @@ impl CertResolver {
             .collect();
         all.insert(0, bundle);
         all.truncate(SERVERS_PER_DOMAIN);
-        self.cache().servers.insert(domain.to_owned(), all.clone());
+        let mut cache = self.cache();
+        let domain = domain.to_owned();
+        make_room(&mut cache.servers, &domain, CACHE_CAP, |certs| {
+            !certs.first().is_some_and(|c| c.cache.covers(now))
+        });
+        cache.servers.insert(domain, all.clone());
         Ok(all)
     }
 }
@@ -567,5 +642,17 @@ mod tests {
         resolver.set_unreachable_rule(1, 0);
         assert!(!resolver.probe("b.test").await);
         assert!(!resolver.home_unreachable("b.test"));
+    }
+
+    #[test]
+    fn marks_and_reachability_are_bounded() {
+        let policy = ServerPolicy::from_config(&crate::config::FederationConfig::default());
+        let resolver = CertResolver::new(Arc::new(Full), policy);
+        resolver.set_unreachable_rule(1, 0);
+        let reach = resolver.reach();
+        for n in 0..CACHE_CAP + 100 {
+            reach.failed(&format!("h{n}.test"));
+        }
+        assert!(reach.servers.lock().unwrap().len() <= CACHE_CAP);
     }
 }

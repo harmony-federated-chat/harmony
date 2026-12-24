@@ -358,6 +358,7 @@ async fn baseline(
         .federation
         .resolver
         .is_marked_invalidated(&trial.federation_id, &trial.cert_serial)
+        .await
         && !sessions
             .was_downgraded(&trial.federation_id, &serial)
             .await?

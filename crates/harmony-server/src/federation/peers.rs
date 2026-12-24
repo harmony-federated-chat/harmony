@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::make_room;
 use crate::{
     config::FederationConfig,
     gateway::BoxFuture,
@@ -32,6 +33,8 @@ use crate::{
 
 /// How long a discovered API base is reused.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+/// Discovered API bases kept.
+const DISCOVERY_CAP: usize = 10_000;
 /// Longest wait for another server.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest accepted answer.
@@ -319,10 +322,15 @@ impl HttpPeers {
             Err(PeerError::NotFound) => format!("https://{domain}/.p2/core/v1"),
             Err(other) => return Err(other),
         };
-        self.discovered
+        let mut discovered = self
+            .discovered
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(domain.to_owned(), (base.clone(), Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let domain = domain.to_owned();
+        make_room(&mut discovered, &domain, DISCOVERY_CAP, |(_, at)| {
+            at.elapsed() >= DISCOVERY_TTL
+        });
+        discovered.insert(domain, (base.clone(), Instant::now()));
         Ok(base)
     }
 

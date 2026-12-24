@@ -198,6 +198,47 @@ async fn a_redirect_needs_the_source_and_the_target_and_then_answers_307() {
     );
 }
 
+// Anybody signed in may send a confirmation: it must not disturb what the source asked for.
+#[tokio::test]
+async fn a_strangers_confirmation_does_not_replace_the_target_the_source_asked_for() {
+    let mesh = Arc::new(Mesh::default());
+    let Some(a) = Node::with_header_sensitive("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let b = Node::with_header_sensitive("b.test", &mesh, &[])
+        .await
+        .unwrap();
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let other = b.actor("mallory").await;
+    let (token, stranger) = (fsat(&a, &new).await, fsat(&a, &other).await);
+    let (_, body) = post_json(
+        &a,
+        "/redirect",
+        &old.hsat,
+        json!({ "target": new.fid.to_string() }),
+    )
+    .await;
+    let challenge = body["challenge"].as_str().unwrap().to_owned();
+    let source = json!({ "source": old.fid.to_string() });
+    let (s, body) = post_json(&a, "/redirect/confirm", &stranger, source.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, body) = a
+        .call(
+            "PUT",
+            &format!("{BASE}/redirect"),
+            Some(&old.hsat),
+            Some(json!({
+                "target": new.fid.to_string(), "challenge": challenge,
+                "trials": trials(&old, &challenge, "a.test") })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "confirmedBySource");
+    let (_, body) = post_json(&a, "/redirect/confirm", &token, source).await;
+    assert_eq!(body["status"], "active");
+}
+
 #[tokio::test]
 async fn the_target_may_confirm_first_and_a_wrong_target_never_redirects() {
     let mesh = Arc::new(Mesh::default());
