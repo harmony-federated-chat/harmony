@@ -211,7 +211,9 @@ async fn transition(
     }
     if s.kind == TokenKind::Bsat && after == ContinuityState::Normal {
         // §11.2.1: a connection made with the BSAT is closed (4003) when the session ends.
-        hub.terminate_session(&key, CloseCode::NotAuthenticated, "baseline session ended")
+        state
+            .gateway
+            .drop_session(&key, CloseCode::NotAuthenticated, "baseline session ended")
             .await;
     }
     true

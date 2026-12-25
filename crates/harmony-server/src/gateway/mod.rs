@@ -33,6 +33,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use harmony_core::gateway::CloseCode;
 
 use crate::capabilities::{CORE_BASE_PATH, Capabilities, Endpoint};
 
@@ -295,12 +296,20 @@ impl GatewayState {
             hooks.device_retired(key).await;
         }
         self.hub()
-            .terminate_session(
-                key,
-                harmony_core::gateway::CloseCode::NotAuthenticated,
-                "session revoked",
-            )
+            .terminate_session(key, CloseCode::NotAuthenticated, "session revoked")
             .await;
+    }
+
+    /// Ends the session of `key` for good without retiring the device, as when a baseline
+    /// session ends: its connection is closed with `code` and it cannot be resumed.
+    pub async fn drop_session(&self, key: &SessionKey, code: CloseCode, reason: &'static str) {
+        let _order = self.hub().session_lock(key).await;
+        self.hub().terminate_session(key, code, reason).await;
+        // A connected session hears `disconnected` and then this once its connection ends;
+        // for one that lost it before, this is the only time.
+        if let Some(hooks) = self.hooks() {
+            hooks.expired(key).await;
+        }
     }
 
     pub(crate) fn config(&self) -> &GatewayConfig {

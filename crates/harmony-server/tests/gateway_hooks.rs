@@ -11,7 +11,7 @@ use std::time::Duration;
 use harmony_client::gateway::TungsteniteConnector;
 use harmony_client::gateway::transport::{Connection, Connector, Frame};
 use harmony_core::gateway::{
-    ChannelAction, ClientPayload, Envelope, GatewayNamespace, Identify, ServiceChannel,
+    ChannelAction, ClientPayload, CloseCode, Envelope, GatewayNamespace, Identify, ServiceChannel,
 };
 use harmony_server::gateway::{
     AuthError, BoxFuture, GatewayConfig, GatewayState, Handled, ServiceHooks, SessionAuthenticator,
@@ -99,6 +99,10 @@ impl ServiceHooks for Recorder {
     }
     fn resumed<'a>(&'a self, key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         self.push(format!("resumed {}", key.fid));
+        Box::pin(async {})
+    }
+    fn expired<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        self.push(format!("expired {}", key.fid));
         Box::pin(async {})
     }
 }
@@ -360,9 +364,14 @@ async fn a_resumed_baseline_session_is_announced_again() {
 }
 
 async fn serve_one_session() -> (Arc<Recorder>, String) {
+    let (rec, url, _) = serve_with(GatewayConfig::default()).await;
+    (rec, url)
+}
+
+async fn serve_with(config: GatewayConfig) -> (Arc<Recorder>, String, GatewayState) {
     let key = SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap());
     let state = GatewayState::new(
-        GatewayConfig::default(),
+        config,
         Arc::new(Tokens(HashMap::from([("t".to_owned(), key)]))),
         Arc::new(StaticServices::new(["chat"])),
     );
@@ -373,9 +382,9 @@ async fn serve_one_session() -> (Arc<Recorder>, String) {
         "ws://localhost:{}/.p2/core/v1/gateway",
         listener.local_addr().unwrap().port()
     );
-    let app = gateway_router::<()>(state);
+    let app = gateway_router::<()>(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (rec, url)
+    (rec, url, state)
 }
 
 async fn identify(url: &str) -> Raw {
@@ -512,4 +521,51 @@ async fn a_session_under_normal_rules_is_announced_as_such_on_identify_and_resum
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     panic!("no second announcement: {:?}", rec.lines());
+}
+
+fn one_key() -> SessionKey {
+    SessionKey::new("a@example.org".parse().unwrap(), "s1".parse().unwrap())
+}
+
+#[tokio::test]
+async fn a_resume_after_the_window_tells_that_the_session_expired() {
+    // The sweeper looks every half second from the first connection on, so the resume below
+    // comes after the window and before the sweep that would remove the session.
+    let (rec, url, _) = serve_with(GatewayConfig {
+        resume_window: Duration::from_secs(2),
+        ..GatewayConfig::default()
+    })
+    .await;
+    drop(identify(&url).await);
+    eventually(&rec, "disconnected a@example.org").await;
+    tokio::time::sleep(Duration::from_millis(2050)).await;
+    let mut raw = resume(&url, 0).await;
+    assert_eq!(raw.recv().await.unwrap_err(), Some(4010));
+    eventually(&rec, "expired a@example.org").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(count(&rec, "expired a@example.org"), 1);
+}
+
+/// A session that is ended without retiring the device (a baseline session) is not left
+/// behind as one that may resume.
+#[tokio::test]
+async fn a_dropped_session_expires_whether_or_not_it_is_connected() {
+    let (rec, url, state) = serve_with(GatewayConfig::default()).await;
+    let _raw = identify(&url).await;
+    state
+        .drop_session(&one_key(), CloseCode::NotAuthenticated, "over")
+        .await;
+    eventually(&rec, "disconnected a@example.org").await;
+    eventually(&rec, "expired a@example.org").await;
+    let lines = rec.lines();
+    let at = |l: &str| lines.iter().rposition(|x| x == l).unwrap();
+    assert!(at("disconnected a@example.org") < at("expired a@example.org"));
+
+    let (rec, url, state) = serve_with(GatewayConfig::default()).await;
+    drop(identify(&url).await);
+    eventually(&rec, "disconnected a@example.org").await;
+    state
+        .drop_session(&one_key(), CloseCode::NotAuthenticated, "over")
+        .await;
+    eventually(&rec, "expired a@example.org").await;
 }

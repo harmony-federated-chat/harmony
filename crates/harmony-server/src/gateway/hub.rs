@@ -54,7 +54,10 @@ pub(crate) struct InvalidSequence;
 
 /// Why a session cannot be resumed.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NotResumable;
+pub(crate) struct NotResumable {
+    /// The resume window had passed, and this call removed the session.
+    pub expired: bool,
+}
 
 struct Attachment {
     id: u64,
@@ -488,7 +491,8 @@ impl GatewayHub {
         key: &SessionKey,
         after: u64,
     ) -> Result<Attached, NotResumable> {
-        let entry = self.entry(key).ok_or(NotResumable)?;
+        const REFUSED: NotResumable = NotResumable { expired: false };
+        let entry = self.entry(key).ok_or(REFUSED)?;
         let mut core = entry.core.lock().await;
         let expired = core
             .detached_since
@@ -498,14 +502,14 @@ impl GatewayHub {
             if expired {
                 self.remove_entry(&entry).await;
             }
-            return Err(NotResumable);
+            return Err(NotResumable { expired });
         }
         let events = self
             .inner
             .store
             .events_after(key, after)
             .await
-            .map_err(|_| NotResumable)?;
+            .map_err(|_| REFUSED)?;
         self.inner.store.acknowledge(key, after).await;
         core.acked = core.acked.max(after);
         if let Some(old) = core.attached.take() {
@@ -518,7 +522,7 @@ impl GatewayHub {
         let resumed = ServerPayload::Resumed(events).to_envelope(None);
         // Not charged: it is what the buffer held, within its limit.
         tx.try_send(Command::Event(Sequenced::new(resumed), None))
-            .map_err(|_| NotResumable)?;
+            .map_err(|_| REFUSED)?;
         let attachment = self.inner.next_attachment.fetch_add(1, Ordering::Relaxed);
         core.attached = Some(Attachment::new(attachment, tx));
         core.last_attachment = attachment;

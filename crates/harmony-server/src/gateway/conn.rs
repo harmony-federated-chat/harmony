@@ -78,6 +78,10 @@ pub(super) async fn run(state: GatewayState, mut socket: WebSocket, slot: Slot) 
             && let Some(hooks) = conn.state.hooks()
         {
             hooks.disconnected(&attached.key).await;
+            // Removed while connected (see `GatewayState::drop_session`): nothing to resume.
+            if !hub.has_session(&attached.key) {
+                hooks.expired(&attached.key).await;
+            }
         }
     }
     if let Outcome::Close(code, reason) = outcome {
@@ -296,7 +300,13 @@ impl Connection {
                             hub.publish_to_session(&key, event).await;
                         }
                     }
-                    Err(_) => {
+                    Err(refused) => {
+                        // The sweeper has not seen it, and never will.
+                        if refused.expired
+                            && let Some(hooks) = self.state.hooks()
+                        {
+                            hooks.expired(&key).await;
+                        }
                         return Some(Outcome::Close(
                             CloseCode::Unresumeable,
                             "session cannot be resumed",
