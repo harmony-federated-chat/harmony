@@ -325,13 +325,20 @@ impl GatewayState {
             return;
         }
         let hub = self.inner.hub.clone();
+        let gateway = self.downgrade();
         let period = (self.inner.config.resume_window / 4).max(Duration::from_millis(50));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(period).await;
-                let removed = hub.sweep().await;
-                if removed > 0 {
-                    tracing::debug!(removed, "expired gateway sessions removed");
+                let removed = hub.sweep_expired().await;
+                if removed.is_empty() {
+                    continue;
+                }
+                tracing::debug!(removed = removed.len(), "expired gateway sessions removed");
+                if let Some(hooks) = gateway.get().and_then(|g| g.hooks()) {
+                    for key in &removed {
+                        hooks.expired(key).await;
+                    }
                 }
             }
         });

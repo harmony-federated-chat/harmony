@@ -616,8 +616,13 @@ impl GatewayHub {
     /// Removes sessions that were disconnected for longer than the resume
     /// window (core §10.4). Returns how many were removed.
     pub async fn sweep(&self) -> usize {
+        self.sweep_expired().await.len()
+    }
+
+    /// Like [`Self::sweep`], returning which sessions were removed.
+    pub(crate) async fn sweep_expired(&self) -> Vec<SessionKey> {
         let candidates = all(&read(&self.inner.sessions));
-        let mut removed = 0;
+        let mut removed = Vec::new();
         for entry in candidates {
             let expired = entry.core.try_lock().is_ok_and(|core| {
                 core.detached_since
@@ -625,7 +630,7 @@ impl GatewayHub {
             });
             if expired {
                 self.remove_entry(&entry).await;
-                removed += 1;
+                removed.push(entry.key.clone());
             }
         }
         removed

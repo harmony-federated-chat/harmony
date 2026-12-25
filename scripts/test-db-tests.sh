@@ -7,7 +7,7 @@
 set -e
 : "${HARMONY_TEST_DATABASE_URL:?set HARMONY_TEST_DATABASE_URL}"
 cargo test -p harmony-server --test readyz --test repo --test idp_store --test scim --test idcert --test server_identity \
-	--test bots --test chat_communities --test chat_messages --test chat_mls --test chat_mls_strict --test cleanup --test chat_disk_full --test chat_access --test chat_permissions --test chat_limits --test chat_approval --test chat_misc --test invite_signup --test chat_dm_invites --test chat_dm_requests --test chat_read_receipts --test chat_personas --test chat_moderation --test chat_profiles --test chat_expressions --test chat_threads --test chat_status --test chat_integrations --test chat_push \
+	--test bots --test chat_communities --test chat_messages --test chat_mls --test chat_mls_strict --test cleanup --test chat_disk_full --test chat_access --test chat_permissions --test chat_limits --test chat_approval --test chat_misc --test invite_signup --test chat_dm_invites --test chat_dm_requests --test chat_read_receipts --test chat_personas --test chat_moderation --test chat_profiles --test chat_expressions --test chat_threads --test chat_status --test chat_presence --test chat_integrations --test chat_push \
 	--test sessions_repo --test oidc_login --test federation --test federation_client --test continuity \
 	--test chat_federation --test admin --test services --test personas --test keymaterial --test migration --test voice --test voice_calls --test voice_media -- --nocapture
 # deactivation writes IdP credentials, so it runs after idp_store (which expects none).

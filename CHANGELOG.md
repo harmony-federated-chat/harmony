@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
-- Client library and web bindings: the client holds the wished presence status (`ChatClientConfig::status`, the fourth argument of `ChatClient.start`), and sends it to every host after each `ready` and resume.
-- Server: a connection has no status until its first `presence.set`, so an invisible person is no longer shown as online while a device connects; a resumed connection keeps its status. Bots count as online at once. **A client has to send `presence.set` after `ready`, also for `online`.**
+- Client library and web bindings: the client holds the wished presence status (`ChatClientConfig::status`, the fourth argument of `ChatClient.start`), and sends it to every host after each `ready` and resume. The community focused is sent again the same way; apps need not do it.
+- Server: a connection has no status until its first `presence.set`, so an invisible person is no longer shown as online while a device connects; the same holds after a resume, which now keeps the focus so that missed presence events are replayed. Bots count as online at once. **A client has to send `presence.set` after `ready` and after a resume, also for `online`.**
 - Web bindings and core: a group (`create_group`, `createGroup`) is only made when everyone in it can be asked, and returns who could not be asked afterwards.
 - Client: joining a group again while somebody else changes it is tried again instead of failing with a commit conflict; a send waits longer for a group that keeps changing; a voice channel that was just made can be joined before its group is there.
 - Client library: a DM request key is taken only when its statement verifies and never deletes a published key; old encryption signing keys are deleted once unused for 90 days; the device approvals read and cached are bounded; accepting a message request also remembers the consent when the inbox is read meanwhile.

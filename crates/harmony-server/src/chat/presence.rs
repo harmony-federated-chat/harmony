@@ -47,54 +47,68 @@ struct Conn {
     /// `None` until the connection's first `presence.set`: it does not count for others.
     status: Option<Status>,
     focus: Option<String>,
+    /// The connection was lost and the session may resume. Only the focus is kept (with no
+    /// status), so that what the community is told meanwhile is replayed.
+    gone: bool,
 }
 
 /// The live connections of actors to this server.
 #[derive(Debug, Default)]
 pub struct PresenceHub {
-    conns: Mutex<HashMap<(String, String), Conn>>,
-    /// The status of connections that ended, in case the session is resumed.
-    parked: Mutex<HashMap<(String, String), Status>>,
+    conns: Mutex<Conns>,
+}
+
+type Conns = HashMap<(String, String), Conn>;
+
+/// The most active status of the connections of `fid`, as others see it.
+fn effective_of(conns: &Conns, fid: &str) -> &'static str {
+    let best = conns
+        .iter()
+        .filter(|((f, _), _)| f == fid)
+        .filter_map(|(_, c)| c.status)
+        .max_by_key(|s| s.rank());
+    match best {
+        Some(Status::Online) => "online",
+        Some(Status::Dnd) => "dnd",
+        Some(Status::Idle) => "idle",
+        Some(Status::Invisible) | None => "offline",
+    }
 }
 
 impl PresenceHub {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Conn>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Conns> {
         self.conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn parked(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Status>> {
-        self.parked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Applies `change` to the connections. Whether that changed what others see of `fid`.
+    fn change(&self, fid: &str, change: impl FnOnce(&mut Conns)) -> bool {
+        let mut conns = self.lock();
+        let before = effective_of(&conns, fid);
+        change(&mut conns);
+        effective_of(&conns, fid) != before
     }
 
-    /// Drops what was kept for a session that cannot come back.
-    pub(crate) fn forget(&self, fid: &str, session: &str) {
-        self.parked().remove(&(fid.to_owned(), session.to_owned()));
+    /// Drops the focus kept for a session that can no longer be resumed.
+    pub(crate) fn expire(&self, fid: &str, session: &str) {
+        let key = (fid.to_owned(), session.to_owned());
+        let mut conns = self.lock();
+        if conns.get(&key).is_some_and(|c| c.gone) {
+            conns.remove(&key);
+        }
     }
 
     /// What others see for `fid`: the most active status of its connections.
     pub fn effective(&self, fid: &str) -> &'static str {
-        let best = self
-            .lock()
-            .iter()
-            .filter(|((f, _), _)| f == fid)
-            .filter_map(|(_, c)| c.status)
-            .max_by_key(|s| s.rank());
-        match best {
-            Some(Status::Online) => "online",
-            Some(Status::Dnd) => "dnd",
-            Some(Status::Idle) => "idle",
-            Some(Status::Invisible) | None => "offline",
-        }
+        effective_of(&self.lock(), fid)
     }
 
     /// Whether the device has a live connection to this host.
     pub fn is_connected(&self, fid: &str, session: &str) -> bool {
         self.lock()
-            .contains_key(&(fid.to_owned(), session.to_owned()))
+            .get(&(fid.to_owned(), session.to_owned()))
+            .is_some_and(|c| !c.gone)
     }
 
     /// Ends the focus of `fid`'s devices on a community it left.
@@ -106,7 +120,7 @@ impl PresenceHub {
         }
     }
 
-    /// Sessions that focus `community_id`.
+    /// Sessions that focus `community_id`, also those that may resume.
     pub fn focused_on(&self, community_id: &str) -> Vec<(String, String)> {
         self.lock()
             .iter()
@@ -121,49 +135,68 @@ impl ChatState {
     /// It has no status until `presence.set`, except a bot's, which counts as online at once.
     /// Subscribing again on a registered connection keeps its status.
     pub async fn connect(&self, fid: &str, session: &str) -> ChatResult<()> {
-        let key = (fid.to_owned(), session.to_owned());
-        self.presence().parked().remove(&key);
-        self.register(key, None).await
+        self.register((fid.to_owned(), session.to_owned()), false)
+            .await
     }
 
-    /// Registers a resumed connection, which keeps its status.
+    /// Registers a resumed connection. It has no status until `presence.set` either: the wish
+    /// may have changed while the line was down. It keeps its focus.
     pub async fn resume(&self, fid: &str, session: &str) -> ChatResult<()> {
-        let key = (fid.to_owned(), session.to_owned());
-        let parked = self.presence().parked().remove(&key);
-        self.register(key, parked).await
+        self.register((fid.to_owned(), session.to_owned()), true)
+            .await
     }
 
-    async fn register(&self, key: (String, String), parked: Option<Status>) -> ChatResult<()> {
+    async fn register(&self, key: (String, String), resumed: bool) -> ChatResult<()> {
         let fid = key.0.clone();
-        let bot = super::profile::is_bot(self, &fid)
-            .await?
-            .then_some(Status::Online);
         let before = self.presence().effective(&fid);
+        // First the connection: nothing that fails afterwards may leave the device without one.
         {
             let mut conns = self.presence().lock();
-            let status = conns.get(&key).and_then(|c| c.status).or(parked).or(bot);
-            conns.insert(
-                key,
-                Conn {
-                    status,
-                    focus: None,
-                },
-            );
+            let old = conns.get(&key);
+            let conn = Conn {
+                status: old.filter(|_| !resumed).and_then(|c| c.status),
+                focus: old.filter(|_| resumed).and_then(|c| c.focus.clone()),
+                gone: false,
+            };
+            conns.insert(key.clone(), conn);
+        }
+        match super::profile::is_bot(self, &fid).await {
+            Ok(true) => {
+                if let Some(conn) = self.presence().lock().get_mut(&key) {
+                    conn.status.get_or_insert(Status::Online);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                code = err.code().as_str(),
+                "cannot tell whether a connection is a bot's"
+            ),
         }
         if self.presence().effective(&fid) == before {
             return Ok(());
         }
-        self.broadcast_presence(&fid).await
+        self.broadcast_presence(&fid, true).await
     }
 
-    /// Removes a connection (the device unsubscribed or its session expired).
-    pub async fn disconnect(&self, fid: &str, session: &str) -> ChatResult<()> {
+    /// Removes a connection: the device unsubscribed or was retired, or (`resumable`) its
+    /// connection was lost.
+    pub async fn disconnect(&self, fid: &str, session: &str, resumable: bool) -> ChatResult<()> {
         let key = (fid.to_owned(), session.to_owned());
-        let removed = self.presence().lock().remove(&key);
-        if let Some(status) = removed.and_then(|c| c.status) {
-            self.presence().parked().insert(key, status);
+        let mut was_live = false;
+        let changed = self.presence().change(fid, |conns| {
+            if let Some(mut conn) = conns.remove(&key) {
+                was_live = !conn.gone;
+                if resumable && conn.focus.is_some() {
+                    conn.status = None;
+                    conn.gone = true;
+                    conns.insert(key, conn);
+                }
+            }
+        });
+        if !was_live {
+            return Ok(());
         }
-        self.broadcast_presence(fid).await
+        self.broadcast_presence(fid, changed).await
     }
 
     /// Handles the gateway commands of spec §6.5.
@@ -220,10 +253,12 @@ impl ChatState {
                     .ok_or_else(|| {
                         super::error::ChatError::validation("status", "unknown status")
                     })?;
-                if let Some(conn) = self.presence().lock().get_mut(&key) {
-                    conn.status = Some(status);
-                }
-                self.broadcast_presence(fid).await
+                let changed = self.presence().change(fid, |conns| {
+                    if let Some(conn) = conns.get_mut(&key) {
+                        conn.status = Some(status);
+                    }
+                });
+                self.broadcast_presence(fid, changed).await
             }
             other => Err(super::error::ChatError::unsupported(format!(
                 "unknown command {other}"
@@ -322,16 +357,20 @@ impl ChatState {
         .await?)
     }
 
-    /// Spec §6.3.4: `presence.update` goes to devices that share a focused community or a DM.
-    pub(crate) async fn broadcast_presence(&self, fid: &str) -> ChatResult<()> {
+    /// Spec §6.3.4: `presence.update` goes to devices that share a focused community or a DM
+    /// (`others`: only when what they see changed), and always to the actor's own.
+    pub(crate) async fn broadcast_presence(&self, fid: &str, others: bool) -> ChatResult<()> {
         let mut entry = [json!({ "fid": fid, "status": self.presence().effective(fid) })];
         self.decorate_presences(&mut entry).await?;
         let [data] = entry;
-        let communities: Vec<String> =
+        let communities: Vec<String> = if others {
             sqlx::query_scalar("SELECT community_id FROM chat_members WHERE fid = $1")
                 .bind(fid)
                 .fetch_all(self.pool())
-                .await?;
+                .await?
+        } else {
+            Vec::new()
+        };
         for community in communities {
             let focused = self.presence().focused_on(&community);
             if focused.is_empty() {
@@ -349,9 +388,11 @@ impl ChatState {
             }
         }
         // The actor's own devices hear it too, or a client would never see its own status.
-        let mut partners = self.dm_partners(fid).await?;
-        partners.push(fid.to_owned());
-        self.publish(&partners, "presence.update", data).await;
+        let mut to = vec![fid.to_owned()];
+        if others {
+            to.extend(self.dm_partners(fid).await?);
+        }
+        self.publish(&to, "presence.update", data).await;
         Ok(())
     }
 
@@ -397,6 +438,7 @@ mod tests {
                 Conn {
                     status,
                     focus: None,
+                    gone: false,
                 },
             );
         };

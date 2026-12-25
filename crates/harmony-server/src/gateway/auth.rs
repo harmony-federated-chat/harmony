@@ -180,6 +180,12 @@ pub trait ServiceHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// The session `key` was disconnected for longer than the resume window and is gone: the
+    /// extension drops what it kept for a resume.
+    fn expired<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// The device of `key` was retired because its session ended or its certificate stopped
     /// being valid: the extension should remove it from whatever it holds for it.
     fn device_retired<'a>(&'a self, _key: &'a SessionKey) -> BoxFuture<'a, ()> {
@@ -241,6 +247,14 @@ impl ServiceHooks for HookChain {
         Box::pin(async move {
             for hooks in &self.0 {
                 hooks.disconnected(key).await;
+            }
+        })
+    }
+
+    fn expired<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.expired(key).await;
             }
         })
     }

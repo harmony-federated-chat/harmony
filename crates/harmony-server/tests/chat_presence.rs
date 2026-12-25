@@ -125,42 +125,173 @@ async fn a_visible_person_shows_online_once_the_status_is_sent() {
     assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
 }
 
+async fn resume(w: &World, u: &User) {
+    let services = ["harmony-chat".to_owned()];
+    w.handle.resumed(&key(u), &services).await;
+}
+
+/// Invisible chosen while the line is down must not be preceded by the status from before.
 #[tokio::test]
-async fn a_resumed_connection_keeps_its_status() {
+async fn a_resumed_connection_has_no_status_until_it_sends_one() {
     let w = world!();
     let (alice, bob) = (w.user(), w.user());
     club(&w, &alice, &bob).await;
-    w.handle
-        .subscribe(&alice.fid, &alice.session)
-        .await
-        .unwrap();
-    let services = ["harmony-chat".to_owned()];
-    for (status, seen) in [("invisible", "offline"), ("dnd", "dnd")] {
-        set(&w, &alice, status).await;
-        w.handle.disconnected(&key(&alice)).await;
-        w.events.clear();
-        w.handle.resumed(&key(&alice), &services).await;
-        let heard = told(&w, &bob, &alice);
-        assert!(heard.iter().all(|s| s == seen), "{status}: {heard:?}");
-        if seen != "offline" {
-            assert_eq!(heard, [seen]);
-        }
-    }
+    w.online(&alice).await;
 
-    // A connection that resumed before the old one was seen to end keeps it too.
-    set(&w, &alice, "idle").await;
-    w.events.clear();
-    w.handle.resumed(&key(&alice), &services).await;
-    assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
-
-    // A new connection after a lost one has no status.
     w.handle.disconnected(&key(&alice)).await;
     w.events.clear();
-    w.handle
-        .subscribe(&alice.fid, &alice.session)
+    resume(&w, &alice).await;
+    set(&w, &alice, "invisible").await;
+    let heard = told(&w, &bob, &alice);
+    assert!(heard.iter().all(|s| s == "offline"), "{heard:?}");
+
+    // A visible person is back as soon as the status is there.
+    set(&w, &alice, "online").await;
+    w.handle.disconnected(&key(&alice)).await;
+    w.events.clear();
+    resume(&w, &alice).await;
+    assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
+    set(&w, &alice, "online").await;
+    assert_eq!(told(&w, &bob, &alice), ["online"]);
+
+    // The same when the old connection was not seen to end.
+    w.events.clear();
+    resume(&w, &alice).await;
+    assert_eq!(told(&w, &bob, &alice), ["offline"]);
+}
+
+#[tokio::test]
+async fn a_failing_bot_question_still_registers_the_connection() {
+    let w = world_exclusive!();
+    let (alice, bob) = (w.user(), w.user());
+    club(&w, &alice, &bob).await;
+    w.online(&alice).await;
+    w.handle.disconnected(&key(&alice)).await;
+
+    let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+    sqlx::query(&rename("chat_profiles", "chat_profiles_away"))
+        .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
+    resume(&w, &alice).await;
+    sqlx::query(&rename("chat_profiles_away", "chat_profiles"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    w.events.clear();
+    set(&w, &alice, "online").await;
+    assert_eq!(told(&w, &bob, &alice), ["online"]);
+}
+
+/// Others are told only when what they see changes; the person's devices always hear it.
+#[tokio::test]
+async fn an_invisible_person_coming_and_going_tells_others_nothing() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    club(&w, &alice, &bob).await;
+    for status in ["invisible", "online"] {
+        w.events.clear();
+        w.handle
+            .subscribe(&alice.fid, &alice.session)
+            .await
+            .unwrap();
+        set(&w, &alice, status).await;
+        assert_eq!(told(&w, &alice, &alice).len(), 1, "{status}");
+        let (code, _) = w
+            .put(
+                &alice,
+                "/me/status",
+                json!({ "custom": { "text": status } }),
+            )
+            .await;
+        assert!(code.is_success(), "{code}");
+        w.handle
+            .unsubscribe(&alice.fid, &alice.session)
+            .await
+            .unwrap();
+        let heard = told(&w, &bob, &alice);
+        if status == "invisible" {
+            assert_eq!(heard, Vec::<String>::new());
+        } else {
+            // Came, changed the custom status, went.
+            assert_eq!(heard, ["online", "online", "offline"]);
+        }
+    }
+}
+
+/// A connection that was lost for a while is told what it missed (it stays focused), so nobody
+/// stays online on its screen.
+#[tokio::test]
+async fn a_lost_connection_keeps_its_focus_until_it_resumes_or_expires() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.online(&alice).await;
+    w.handle
+        .command(
+            &alice.fid,
+            &alice.session,
+            "focus",
+            &json!({ "community_id": id }),
+        )
+        .await
+        .unwrap();
+
+    w.handle.disconnected(&key(&alice)).await;
+    w.events.clear();
+    set(&w, &bob, "invisible").await;
+    assert_eq!(told(&w, &alice, &bob), ["offline"]);
+    resume(&w, &alice).await;
+    w.events.clear();
+    set(&w, &bob, "online").await;
+    assert_eq!(told(&w, &alice, &bob), ["online"]);
+
+    // Gone for good: expired, or it left the service on purpose.
+    for expired in [true, false] {
+        w.handle.disconnected(&key(&alice)).await;
+        if expired {
+            w.handle.expired(&key(&alice)).await;
+        } else {
+            w.handle
+                .unsubscribe(&alice.fid, &alice.session)
+                .await
+                .unwrap();
+        }
+        w.events.clear();
+        set(&w, &bob, "invisible").await;
+        assert_eq!(told(&w, &alice, &bob), Vec::<String>::new(), "{expired}");
+        set(&w, &bob, "online").await;
+        w.online(&alice).await;
+        w.handle
+            .command(
+                &alice.fid,
+                &alice.session,
+                "focus",
+                &json!({ "community_id": id }),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_bot_account_is_online_as_soon_as_it_connects() {
+    let w = world!();
+    let (alice, bot) = (w.user(), w.user());
+    let localpart = bot.fid.rsplit_once('@').unwrap().0;
+    sqlx::query(
+        "INSERT INTO bots (id, owner_fid, localpart, name) \
+         VALUES (gen_random_uuid(), $1, $2, 'Bot')",
+    )
+    .bind(&alice.fid)
+    .bind(localpart)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    club(&w, &bot, &alice).await;
+    w.handle.subscribe(&bot.fid, &bot.session).await.unwrap();
+    assert_eq!(told(&w, &alice, &bot), ["online"]);
 }
 
 #[tokio::test]

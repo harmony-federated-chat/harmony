@@ -73,7 +73,7 @@ impl ChatHandle {
     ///
     /// The database error.
     pub async fn unsubscribe(&self, fid: &str, session: &str) -> ChatResult<()> {
-        self.state.disconnect(fid, session).await
+        self.state.disconnect(fid, session, false).await
     }
 
     /// Call when a device was retired (its session ended, or its certificate failed a re-check):
@@ -198,7 +198,8 @@ impl ChatHandle {
         .fetch_all(state.pool())
         .await?;
         let mut communities = Vec::new();
-        // The caller's own status first: it is online even with no community or DM yet.
+        // The caller's own status first, as its other connections give it: there may be no
+        // community or DM yet.
         let mut presences = Vec::new();
         let own = state.presence().effective(&caller.fid);
         if own != "offline" {
@@ -341,8 +342,17 @@ impl ServiceHooks for ChatHandle {
     fn disconnected<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _ = self
-                .unsubscribe(&key.fid.to_string(), key.session.as_ref())
+                .state
+                .disconnect(&key.fid.to_string(), key.session.as_ref(), true)
                 .await;
+        })
+    }
+
+    fn expired<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.state
+                .presence()
+                .expire(&key.fid.to_string(), key.session.as_ref());
         })
     }
 
@@ -362,11 +372,16 @@ impl ServiceHooks for ChatHandle {
 
     fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if services.iter().any(|s| s == super::SERVICE) {
-                let _ = self
+            if services.iter().any(|s| s == super::SERVICE)
+                && let Err(err) = self
                     .state
                     .resume(&key.fid.to_string(), key.session.as_ref())
-                    .await;
+                    .await
+            {
+                tracing::warn!(
+                    code = err.code().as_str(),
+                    "telling that a connection resumed failed"
+                );
             }
         })
     }

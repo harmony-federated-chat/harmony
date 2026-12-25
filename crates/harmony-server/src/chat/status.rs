@@ -202,7 +202,9 @@ async fn set(
 impl ChatState {
     /// Tells everybody who sees `fid`'s presence, and the actor's own devices, about a change.
     async fn announce_status(&self, fid: &str) -> ChatResult<()> {
-        self.broadcast_presence(fid).await?;
+        // Somebody who shows as offline has nothing of this to tell others.
+        let others = self.presence().effective(fid) != "offline";
+        self.broadcast_presence(fid, others).await?;
         let status = load(self, fid).await?;
         self.publish(&[fid.to_owned()], "status.update", status)
             .await;
