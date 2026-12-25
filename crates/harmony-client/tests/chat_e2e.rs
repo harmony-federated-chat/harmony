@@ -557,6 +557,7 @@ impl World {
             dir: self.data.path().to_path_buf(),
             via: self.via.clone(),
             directory: None,
+            status: None,
         }
     }
 }
@@ -574,6 +575,8 @@ struct Dev {
     via: Option<String>,
     /// A certificate resolver of its own, instead of the world's.
     directory: Option<Directory>,
+    /// The status it starts with, instead of `online`.
+    status: Option<&'static str>,
 }
 
 impl Dev {
@@ -587,6 +590,9 @@ impl Dev {
         self.saving = Some(store.stopper());
         let mut config = ChatClientConfig::new(&world.url).unwrap();
         config.host = DOMAIN.to_owned();
+        if let Some(status) = self.status {
+            status.clone_into(&mut config.status);
+        }
         if let Some(proxy) = &self.via {
             config.gateway_url = Some(harmony_client::gateway::gateway_url(&world.url));
             config.server_url.clone_from(proxy);
@@ -1797,6 +1803,46 @@ async fn focusing_a_community_tells_who_is_online() {
     };
     alice.expect(online(bob_fid.clone())).await;
     bob.expect(online(alice_fid.clone())).await;
+    alice.stop();
+    bob.stop();
+}
+
+/// The status a client starts with is what others see from its first moment (spec §2.10).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_starts_invisible_is_never_seen_online() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let mut alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, _general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    bob.c().focus(Some(&community_id));
+    let status_of = |fid: String| {
+        move |e: &Event| match e {
+            Event::Presence(p) if p.fid == fid => Some(p.status.clone()),
+            _ => None,
+        }
+    };
+    while bob.expect(status_of(alice_fid.clone())).await != "online" {}
+    alice.stop();
+    while bob.expect(status_of(alice_fid.clone())).await != "offline" {}
+
+    alice.status = Some("invisible");
+    alice.boot(&w).await;
+    alice.c().focus(Some(&community_id));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    alice.c().set_presence("dnd");
+    loop {
+        match bob.expect(status_of(alice_fid.clone())).await.as_str() {
+            "offline" => {}
+            seen => {
+                assert_eq!(seen, "dnd");
+                break;
+            }
+        }
+    }
     alice.stop();
     bob.stop();
 }

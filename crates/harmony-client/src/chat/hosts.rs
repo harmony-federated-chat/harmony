@@ -304,6 +304,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     http: reqwest::Client,
     /// How long a request to a host opened from now on may take.
     pub(crate) request_limit: StdMutex<std::time::Duration>,
+    /// The presence status the user wishes, told to every host (spec §2.10).
+    pub(crate) status: StdMutex<String>,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<Routes>,
@@ -346,6 +348,7 @@ impl<S: ClientStorage> Registry<S> {
         resolver: Arc<dyn CertResolver + Send + Sync>,
         events: mpsc::UnboundedSender<ToApp>,
         http: reqwest::Client,
+        status: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             home_domain,
@@ -358,6 +361,7 @@ impl<S: ClientStorage> Registry<S> {
             events,
             http,
             request_limit: StdMutex::new(super::http::REQUEST_TIMEOUT),
+            status: StdMutex::new(status),
             space: super::spaces::SpaceState::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),

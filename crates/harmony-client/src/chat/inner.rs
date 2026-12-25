@@ -1201,6 +1201,17 @@ impl<S: ClientStorage> Inner<S> {
 
     // ---- gateway ------------------------------------------------------------
 
+    /// Tells this host the wished status: a new connection has none (spec §2.10).
+    fn tell_status(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let wished = registry
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            super::client::send_status(&self.gateway, &wished);
+        }
+    }
+
     pub(crate) async fn run(self: Arc<Self>, mut gw: crate::gateway::GatewayEvents) {
         while let Some(event) = gw.next_event().await {
             match event {
@@ -1221,6 +1232,11 @@ impl<S: ClientStorage> Inner<S> {
                         super::life::spawn(&self.life, async move {
                             let _ = registry.write_spaces().await;
                         });
+                    }
+                    // The server kept the status, but it may have been changed since. A new
+                    // session is told after its `ready`.
+                    if resumed {
+                        self.tell_status();
                     }
                     self.voice_connected(resumed);
                 }
@@ -1653,6 +1669,8 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     async fn on_ready(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
+        // Before anything else that would show the person here.
+        self.tell_status();
         let data = &self.own_part(data);
         let mut ready: Ready = parse(data, "ready")?;
         if !self.home {

@@ -2655,6 +2655,76 @@ impl Way {
     }
 }
 
+/// Waits until `events` tells `status` of `fid`; it is never told as online on the way.
+async fn told_status(events: &mut ChatEvents, fid: &str, status: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.next_event())
+            .await
+            .unwrap_or_else(|_| panic!("{fid} never showed {status}"))
+            .expect("the client runs");
+        if let Event::Presence(p) = event
+            && p.fid == fid
+        {
+            if p.status == status {
+                return;
+            }
+            assert_ne!(p.status, "online");
+        }
+    }
+}
+
+/// The wished status goes to every host, also one connected later, and again after a lost
+/// connection (spec §2.10).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_is_sent_to_every_host_and_again_after_a_lost_connection() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    for (node, actor) in [(&a, &alice), (&b, &bob)] {
+        directory.add(node, actor);
+    }
+    let way = Way::to(&urls["b.test"]).await;
+    let mut alice_urls = urls.clone();
+    alice_urls.insert("b.test".to_owned(), way.url.clone());
+    let (alice_c, _alice_ev) = start("a.test", &alice, &alice_urls, &directory).await;
+    let (bob_c, mut bob_ev) = start("b.test", &bob, &urls, &directory).await;
+    // Set before b.test is connected.
+    alice_c.set_presence("dnd");
+
+    let view = bob_c.create_community("Over there").await.unwrap();
+    let invite = bob_c
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    bob_c.focus(Some(&view.community.id));
+    told_status(&mut bob_ev, "alice@a.test", "dnd").await;
+
+    way.set(false);
+    told_status(&mut bob_ev, "alice@a.test", "offline").await;
+    alice_c.set_presence("idle");
+    way.set(true);
+    told_status(&mut bob_ev, "alice@a.test", "idle").await;
+    alice_c.close();
+    bob_c.close();
+}
+
 async fn space_keys(client: &ChatClient<MemoryStore>) -> Vec<String> {
     let spaces = client.list_spaces().await.unwrap();
     spaces.into_iter().map(|s| s.key).collect()

@@ -581,13 +581,15 @@ fn session_event_json(event: &SessionEvent) -> serde_json::Value {
 impl ChatClient {
     /// Starts the chat client of `session`: loads its encryption state from `store` (or creates
     /// it), connects the gateway and calls `onEvent` with every event. A device that is not
-    /// approved yet asks for approval by itself.
+    /// approved yet asks for approval by itself. `status` is the presence status to start with,
+    /// as for `setPresence` (`online` when left out).
     #[wasm_bindgen(unchecked_return_type = "Promise<ChatClient>")]
     pub fn start(
         store: &WebKeyStore,
         session: &Session,
         #[wasm_bindgen(js_name = onEvent, unchecked_param_type = "(event: ChatEvent) => void")]
         on_event: js_sys::Function,
+        status: Option<String>,
     ) -> js_sys::Promise {
         let (store, stored) = (store.inner(), session.stored().clone());
         future_to_promise(async move {
@@ -619,7 +621,10 @@ impl ChatClient {
                 key.clone(),
                 cert.clone(),
             ));
-            let config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
+            let mut config = ChatClientConfig::new(&stored.server_url).map_err(js_error)?;
+            if let Some(status) = status {
+                config.status = status;
+            }
             let updated = resolver.updated();
             // Before the start, which may renew the certificate by itself.
             let renewals = tokens.subscribe();
@@ -1190,7 +1195,8 @@ chat_methods! {
     "listCommands" fn list_commands(community: String) -> "Promise<BotCommands[]>" =
         |c| json(&c.list_commands(&community).await.map_err(chat_error)?);
 
-    /// Sets the presence: `online`, `idle`, `dnd` or `offline` (invisible).
+    /// Sets the presence on every host: `online`, `idle`, `dnd` or `invisible`. The client
+    /// sends it again after every `ready` and resume.
     "setPresence" fn set_presence(status: String) -> "Promise<void>" = |c| {
         c.set_presence(&status);
         Ok(JsValue::UNDEFINED)

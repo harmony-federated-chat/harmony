@@ -51,6 +51,9 @@ pub struct ChatClientConfig {
     pub gateway_url: Option<String>,
     /// Server URLs of other hosts by domain, for those that are not `https://<domain>`.
     pub server_urls: std::collections::HashMap<String, String>,
+    /// The presence status to start with: `online` (the default), `idle`, `dnd` or
+    /// `invisible`. See [`ChatClient::set_presence`].
+    pub status: String,
 }
 
 impl ChatClientConfig {
@@ -71,6 +74,7 @@ impl ChatClientConfig {
             ),
             gateway_url: None,
             server_urls: std::collections::HashMap::new(),
+            status: "online".to_owned(),
         })
     }
 
@@ -82,6 +86,22 @@ impl ChatClientConfig {
 }
 
 pub(crate) use crate::gateway::gateway_url;
+
+/// A gateway command of the chat service (spec §6.5).
+fn command_envelope(name: &str, data: &Value) -> GwEnvelope {
+    GwEnvelope::new(
+        GatewayNamespace::Extension(chat_namespace()),
+        1,
+        Some(json!({ "t": name, "data": data })),
+    )
+}
+
+pub(super) fn send_status(gateway: &crate::gateway::GatewayClient, status: &str) {
+    gateway.send(command_envelope(
+        "presence.set",
+        &json!({ "status": status }),
+    ));
+}
 
 /// The stream of [`Event`]s of a [`ChatClient`].
 #[derive(Debug)]
@@ -271,6 +291,7 @@ impl<S: ClientStorage> ChatClient<S> {
             resolver,
             tx,
             http,
+            config.status,
         );
         for (id, host) in known {
             registry.route_own(&id, &host);
@@ -2250,18 +2271,24 @@ impl<S: ClientStorage> ChatClient<S> {
 
     fn command(&self, name: &str, data: &Value) {
         for host in self.registry.all() {
-            host.gateway.send(GwEnvelope::new(
-                GatewayNamespace::Extension(chat_namespace()),
-                1,
-                Some(json!({ "t": name, "data": data })),
-            ));
+            host.gateway.send(command_envelope(name, data));
         }
     }
 
-    /// Sets this connection's status: `online`, `idle`, `dnd` or `invisible`. Send it again
-    /// after [`Event::Connected`] if it is not `online`.
+    /// Sets the status on every host: `online`, `idle`, `dnd` or `invisible`. A connection has
+    /// none until it is told (spec §2.10), so the client sends this one after every `ready`
+    /// and resume, also to hosts connected later.
     pub fn set_presence(&self, status: &str) {
-        self.command("presence.set", &json!({ "status": status }));
+        // Held while sending, so that a `ready` cannot send the old one afterwards.
+        let mut wished = self
+            .registry
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.clone_into(&mut wished);
+        for host in self.registry.all() {
+            send_status(&host.gateway, status);
+        }
     }
 
     /// Focuses a community to receive its typing and presence events (`None` = none).
