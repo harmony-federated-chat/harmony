@@ -43,6 +43,7 @@ pub(crate) struct VoiceSession {
     neg: StdMutex<Negotiator>,
     tracks: StdMutex<Vec<TrackInfo>>,
     closed: AtomicBool,
+    media_closed: AtomicBool,
     /// The media group and epoch of the keys the media has last been given.
     /// What the media got last; without an own leaf while the call is held.
     keys: StdMutex<Option<KeyUpdate>>,
@@ -85,6 +86,7 @@ impl VoiceSession {
             neg: StdMutex::new(Negotiator::new()),
             tracks: StdMutex::default(),
             closed: AtomicBool::new(false),
+            media_closed: AtomicBool::new(false),
             keys: StdMutex::default(),
             private: AtomicBool::new(false),
             telling: AtomicBool::new(false),
@@ -527,9 +529,17 @@ impl VoiceSession {
         self.media.set_ice_servers(servers);
     }
 
+    /// Ends the signalling and stops sending; the connection stays open until [`Self::close`].
+    pub(crate) fn hang_up(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.media.stop_sending();
+        }
+    }
+
     /// Ends the session and closes the media. Idempotent.
     pub(crate) fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
+        self.closed.store(true, Ordering::SeqCst);
+        if !self.media_closed.swap(true, Ordering::SeqCst) {
             self.media.close();
         }
     }

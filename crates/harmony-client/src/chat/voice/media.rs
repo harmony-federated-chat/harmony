@@ -113,6 +113,10 @@ pub trait PeerMedia: MaybeSend + MaybeSync + 'static {
     /// as connecting (C-8).
     fn set_media_keys(&self, keys: KeyUpdate);
 
+    /// Stops sending at once (microphone, camera, screen) and leaves the `PeerConnection` open:
+    /// of a call that is being left, which is closed once the host has heard of it.
+    fn stop_sending(&self);
+
     /// Closes the `PeerConnection` and stops the media.
     fn close(&self);
 }

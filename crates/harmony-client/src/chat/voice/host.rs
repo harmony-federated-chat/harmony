@@ -33,6 +33,18 @@ use crate::gateway::GatewayClient;
 use crate::gateway::transport::{BoxFuture, MaybeSend, MaybeSync};
 use crate::rt::Instant;
 
+/// How long the media of a call being left stays open for the host's answer.
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(2);
+
+/// Closes its session when dropped.
+struct CloseOnDrop(Arc<VoiceSession>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// How long a join waits for `voice.ready` of the new service channel (§8.1).
 const READY_WAIT: Duration = Duration::from_secs(10);
 /// Renew ICE credentials this long before they expire.
@@ -1070,7 +1082,9 @@ impl<S: ClientStorage> Inner<S> {
         Ok(())
     }
 
-    /// Leaves the room: `DELETE .../voice`, and closes the media.
+    /// Leaves the room: stops sending, `DELETE .../voice`, and closes the media once the host
+    /// has answered, or after [`LEAVE_WAIT`]. Not before: the host takes a connection that
+    /// closes for a lost one.
     pub(crate) async fn voice_leave(&self, channel_id: &str) -> ChatResult<()> {
         {
             // Cancels every join, rejoin and move join under way, and ends the call.
@@ -1088,25 +1102,24 @@ impl<S: ClientStorage> Inner<S> {
             .voice_session()
             .filter(|s| s.channel_id == channel_id)
             .map(|s| s.connection_id.clone());
-        if ours.is_some() {
-            // The call is cleared above; nothing is kept for a rejoin.
-            if let Some(ended) =
-                self.voice_take(|a| a.session.channel_id == channel_id, |_| {}, false)
-            {
-                ended.session.close();
-            }
-        }
+        // The call is cleared above; nothing is kept for a rejoin. The session is out of the
+        // way of any later join, and closes when this is dropped, also with the whole future.
+        let ending = ours.as_ref().and_then(|_| {
+            let ended = self.voice_take(|a| a.session.channel_id == channel_id, |_| {}, false)?;
+            ended.session.hang_up();
+            Some(CloseOnDrop(ended.session))
+        });
         // Also during a rejoin's backoff: nothing to join again after a leave.
         *lock(&self.voice.rejoin) = None;
-        let left = self
-            .voice_api()
-            .call(
-                Method::DELETE,
-                &api_path!("/channels/{}/voice", channel_id),
-                &[],
-                None,
-            )
-            .await;
+        let api = self.voice_api();
+        let path = api_path!("/channels/{}/voice", channel_id);
+        let mut request = std::pin::pin!(api.call(Method::DELETE, &path, &[], None));
+        let answered = crate::rt::timeout(LEAVE_WAIT, request.as_mut()).await;
+        drop(ending);
+        let left = match answered {
+            Ok(left) => left,
+            Err(_) => request.await,
+        };
         // Without a connection (a rejoin's wait) the host has nothing to end; a join that
         // is under way gives its connection back itself.
         if ours.is_some() {

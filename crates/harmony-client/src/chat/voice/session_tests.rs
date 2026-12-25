@@ -86,6 +86,9 @@ impl PeerMedia for FakeMedia {
     fn set_media_keys(&self, keys: harmony_sframe::KeyUpdate) {
         self.note(format!("set_media_keys {}", keys.epoch));
     }
+    fn stop_sending(&self) {
+        self.note("stop_sending");
+    }
     fn close(&self) {
         self.note("close");
     }

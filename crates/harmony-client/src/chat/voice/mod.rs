@@ -25,7 +25,7 @@ pub use model::{
 };
 pub use sdp::rewrite_msid;
 
-pub(crate) use host::VoiceHost;
+pub(crate) use host::{LEAVE_WAIT, VoiceHost};
 
 /// Base path of the extension (spec §1.2).
 pub const BASE_PATH: &str = "/.p2/harmony-voice/v0";

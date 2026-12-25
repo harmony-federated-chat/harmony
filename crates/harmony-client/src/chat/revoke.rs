@@ -1272,6 +1272,13 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the session cannot be ended either, or the server does not answer.
     pub async fn sign_out(&self) -> ChatResult<KeyRemoval> {
+        // A call is left before the session ends, so that the others hear it was left.
+        if let Some(call) = self.voice_call() {
+            let leave = self.voice_leave(&call.channel_id);
+            if let Ok(Err(err)) = crate::rt::timeout(super::voice::LEAVE_WAIT, leave).await {
+                tracing::warn!(%err, "leaving the call before signing out failed");
+            }
+        }
         let inner = &self.inner;
         let target = Target {
             sessions: BTreeSet::from([inner.me.session_id.clone()]),

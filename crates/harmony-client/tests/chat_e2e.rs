@@ -4133,6 +4133,10 @@ impl PeerMedia for Media {
         self.0.keys.lock().unwrap().push(keys);
     }
 
+    fn stop_sending(&self) {
+        self.0.note("stop_sending");
+    }
+
     fn close(&self) {
         self.0.note("close");
         let hook = self.0.on_close.lock().unwrap().clone();
@@ -4352,6 +4356,140 @@ async fn a_scripted_client_joins_renegotiates_and_leaves_a_voice_channel() {
     assert!(alice.c().voice_own().is_none());
     assert!(!w.sfu.connections().contains(&alice_conn));
     bob.c().voice_leave(&room).await.unwrap();
+}
+
+/// The reason the host gave `who` for the end of `fid`'s connection.
+async fn heard_end(who: &mut Dev, fid: &str) -> String {
+    who.expect(|e| match e {
+        Event::Voice {
+            event: VoiceEvent::StateRemoved {
+                reason, fid: of, ..
+            },
+            ..
+        } if of == fid => Some(reason.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// Two people in a voice channel; the first one's media.
+async fn two_in_a_room(w: &mut World) -> (Dev, Dev, String, String, String, Arc<ScriptedMedia>) {
+    let (a, b) = (w.actor(), w.actor());
+    let alice = w.device(&a).await;
+    let bob = w.device(&b).await;
+    let (community, _) = community(&alice).await;
+    join(&alice, &community, &bob).await;
+    let room = voice_channel(&alice, &community, "lounge").await;
+    let media = ScriptedMedia::new();
+    alice
+        .c()
+        .voice_join(&room, JoinOptions::default(), factory_of(media.clone()))
+        .await
+        .unwrap();
+    bob.c()
+        .voice_join(
+            &room,
+            JoinOptions::default(),
+            factory_of(ScriptedMedia::new()),
+        )
+        .await
+        .unwrap();
+    (alice, bob, a, community, room, media)
+}
+
+/// The host hears of a leave before the media closes: a connection that closes first is a
+/// lost one to the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_reaches_the_host_before_the_media_closes() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, a, _, room, media) = two_in_a_room(&mut w).await;
+    let conn = alice.c().voice_own().unwrap().connection_id;
+    let had = Arc::new(std::sync::Mutex::new(None));
+    let (sfu, seen) = (w.sfu.clone(), had.clone());
+    *media.on_close.lock().unwrap() = Some(Arc::new(move || {
+        *seen.lock().unwrap() = Some(sfu.connections().contains(&conn));
+    }));
+    alice.c().voice_leave(&room).await.unwrap();
+    assert_eq!(
+        *had.lock().unwrap(),
+        Some(false),
+        "closed before the host heard"
+    );
+    let log = media.log();
+    let at = |what: &str| log.iter().position(|l| l == what);
+    assert!(
+        at("stop_sending").is_some() && at("stop_sending") < at("close"),
+        "{log:?}"
+    );
+    assert_eq!(heard_end(&mut bob, &a).await, "left");
+}
+
+/// A host that does not answer the leave does not keep the media open, and nothing is sent
+/// meanwhile. A join of another room in that time is left alone by the late close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_the_host_does_not_answer_closes_the_media_after_two_seconds() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, _bob, _, community, room, media) = two_in_a_room(&mut w).await;
+    let other = voice_channel(&alice, &community, "other").await;
+    let gate = w.voice.gate("end_removed");
+    let (client, target) = (alice.c().clone(), room.clone());
+    let leaving = tokio::spawn(async move { client.voice_leave(&target).await });
+    gate.reached().await;
+    let started = std::time::Instant::now();
+    let has = |what: &str| media.log().iter().any(|l| l == what);
+    assert!(has("stop_sending"), "{:?}", media.log());
+    assert!(!has("close"));
+    let second = ScriptedMedia::new();
+    alice
+        .c()
+        .voice_join(&other, JoinOptions::default(), factory_of(second.clone()))
+        .await
+        .unwrap();
+    media_log_has(&media, "close").await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(!leaving.is_finished());
+    gate.release();
+    leaving.await.unwrap().unwrap();
+    assert!(
+        !second
+            .log()
+            .iter()
+            .any(|l| l == "close" || l == "stop_sending")
+    );
+    assert_eq!(alice.c().voice_call().unwrap().channel_id, other);
+}
+
+/// A leave that is dropped halfway leaves nothing open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_that_is_dropped_closes_the_media() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, _bob, _, _, room, media) = two_in_a_room(&mut w).await;
+    let gate = w.voice.gate("end_removed");
+    let dropped = tokio::time::timeout(Duration::from_millis(500), alice.c().voice_leave(&room));
+    assert!(dropped.await.is_err());
+    assert!(
+        media.log().iter().any(|l| l == "close"),
+        "{:?}",
+        media.log()
+    );
+    gate.release();
+}
+
+/// Signing out in a call leaves it first: the others hear that, not a lost connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_leaves_the_call() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, a, _, _, _) = two_in_a_room(&mut w).await;
+    let _ = alice.c().sign_out().await;
+    assert_eq!(heard_end(&mut bob, &a).await, "left");
 }
 
 /// Joins `channel` (a DM) once its MLS group exists on the host.

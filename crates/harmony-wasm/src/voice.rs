@@ -257,6 +257,15 @@ impl PeerMedia for JsMedia {
         }
     }
 
+    fn stop_sending(&self) {
+        // The page stops its own tracks before it leaves; `stopSending` is for one that does not.
+        if let Ok(method) = js_sys::Reflect::get(&self.0, &"stopSending".into())
+            && let Ok(method) = method.dyn_into::<js_sys::Function>()
+        {
+            let _ = method.call0(&self.0);
+        }
+    }
+
     fn close(&self) {
         if let Ok(method) = js_sys::Reflect::get(&self.0, &"close".into())
             && let Ok(method) = method.dyn_into::<js_sys::Function>()
