@@ -20,7 +20,7 @@ use harmony_core::services::{Service, ServiceName, ServiceUrl};
 
 async fn serve(node: &Node) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let app = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url

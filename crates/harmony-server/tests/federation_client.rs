@@ -16,10 +16,10 @@ use tokio::net::TcpListener;
 
 async fn serve(node: &Node) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let router = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    format!("http://{addr}")
+    format!("http://localhost:{port}")
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! [`DeviceApprover`]: it looks the typed code up, shows what is being approved, and approves
 //! with the step-up of core §6.6, or denies.
 
+use crate::address::check_server_url;
 use std::time::Duration;
 
 use crate::rt::Instant;
@@ -71,6 +72,9 @@ impl DeviceLogin {
             .json()
             .await
             .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
+        // The person opens these.
+        check_server_url(codes.verification_uri.as_str())?;
+        check_server_url(codes.verification_uri_complete.as_str())?;
         Ok(Self {
             http: http.clone(),
             base,

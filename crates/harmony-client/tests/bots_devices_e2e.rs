@@ -108,7 +108,7 @@ impl CertResolver for Directory {
 
 async fn serve(node: &Node) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let app = node.router.clone();
     tokio::spawn(async move {
         axum::serve(
@@ -617,7 +617,10 @@ async fn a_new_device_shows_a_code_gets_approved_and_receives_a_session() {
 
     let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let idp = Idp {
-        base: format!("http://{}", idp_listener.local_addr().unwrap()),
+        base: format!(
+            "http://localhost:{}",
+            idp_listener.local_addr().unwrap().port()
+        ),
         sub: alice_name.clone(),
         server: Arc::new(Mutex::new(url.clone())),
         nonces: Arc::default(),
@@ -665,7 +668,8 @@ async fn a_new_device_shows_a_code_gets_approved_and_receives_a_session() {
     let approver = DeviceApprover::new(http.clone(), &url, Hsat::new(alice.hsat.clone())).unwrap();
     let preview = approver.preview(&device.codes.user_code).await.unwrap();
     assert_eq!(preview.client_hint.as_deref(), Some("Living room TV"));
-    let browser = http.clone();
+    // Its own client, as a browser is: the app's refuses the plain-text way back to it.
+    let browser = reqwest::Client::new();
     let prompt = StepUpPrompt::new(
         move |authorize_url: &str| {
             // The "browser": follows the identity provider's redirects back to the app.

@@ -39,8 +39,9 @@ pub fn install_crypto_provider() {
 pub fn client_with_roots(ca_file: Option<&Path>) -> Result<reqwest::Client, String> {
     install_crypto_provider();
     // A server that does not take the connection must not hold anyone up for ever.
-    let mut builder =
-        reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(crate::address::redirect_policy());
     if let Some(path) = ca_file {
         let pem =
             std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;

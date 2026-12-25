@@ -148,8 +148,8 @@ async fn hooks_see_subscriptions_commands_and_disconnects() {
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -216,8 +216,8 @@ async fn unsubscribing_reaches_the_hook() {
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -249,8 +249,8 @@ async fn hooks_of_several_extensions_all_hear_the_session() {
     state.add_hooks(second.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -306,8 +306,8 @@ async fn hooks_learn_the_profile_a_session_starts_with_before_it_subscribes() {
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -330,8 +330,8 @@ async fn a_resumed_baseline_session_is_announced_again() {
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -370,8 +370,8 @@ async fn serve_one_session() -> (Arc<Recorder>, String) {
     state.set_hooks(rec.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
-        "ws://{}/.p2/core/v1/gateway",
-        listener.local_addr().unwrap()
+        "ws://localhost:{}/.p2/core/v1/gateway",
+        listener.local_addr().unwrap().port()
     );
     let app = gateway_router::<()>(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

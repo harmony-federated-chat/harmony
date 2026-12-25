@@ -380,7 +380,7 @@ impl World {
         let app = harmony_server::router_with(state, vec![extension, voice_extension])
             .layer(axum::middleware::from_fn_with_state(lies.clone(), lying));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let directory = Directory::default();
         let _ = directory
@@ -1196,7 +1196,7 @@ impl Provider {
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
         let slot = std::sync::OnceLock::new();
@@ -6065,7 +6065,7 @@ async fn fault_proxy(target: &str) -> (String, Faults) {
         )
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -6492,7 +6492,7 @@ async fn renewal_stub(answer: Option<IdCert>) -> (String, Arc<std::sync::atomic:
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, calls)
 }

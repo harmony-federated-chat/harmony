@@ -21,7 +21,7 @@ async fn answer(status: u16, body: &'static str) -> SessionAnswer {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     client(&url).ask().await
 }
@@ -55,7 +55,7 @@ async fn only_the_servers_own_words_end_a_session() {
     ] {
         assert_eq!(answer(status, body).await, Unknown, "{status} {body}");
     }
-    assert_eq!(client("http://127.0.0.1:1").ask().await, Unknown);
+    assert_eq!(client("http://localhost:1").ask().await, Unknown);
 }
 
 #[test]

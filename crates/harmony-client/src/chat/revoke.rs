@@ -6,6 +6,7 @@
 //! another device of the actor (or by the device itself). After it is stored, every group this
 //! device is in is told (§4.6.5), so that a server cannot keep it from the others.
 
+use crate::address::check_server_url;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -302,6 +303,7 @@ async fn fetch_signed_out(server_url: &str, fid: &str) -> ChatResult<Statements>
         super::http::BASE_PATH,
         api_path!("/approvals/{}", fid)
     );
+    check_server_url(server_url)?;
     let http = super::http_client().map_err(ChatError::Transport)?;
     let response = http.get(url).send().await?;
     let status = response.status();

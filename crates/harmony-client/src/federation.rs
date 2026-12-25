@@ -15,6 +15,7 @@
 //!
 //! Time is a parameter: this crate never reads the clock for protocol decisions.
 
+use crate::address::{AddressError, check_server_url};
 use std::fmt;
 
 use harmony_core::{
@@ -71,9 +72,9 @@ pub struct ForeignSession {
 /// Why a federation call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum FederationError {
-    /// The server URL is unusable.
-    #[error("invalid URL: {0}")]
-    InvalidUrl(String),
+    /// The server's address is refused ([`crate::address`]).
+    #[error(transparent)]
+    Address(#[from] AddressError),
     /// The server could not be reached.
     #[error("cannot reach the server: {0}")]
     Http(String),
@@ -96,7 +97,10 @@ pub enum FederationError {
 
 impl From<reqwest::Error> for FederationError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Http(err.without_url().to_string())
+        match crate::address::refused_redirect(&err) {
+            Some(refused) => Self::Address(refused),
+            None => Self::Http(err.without_url().to_string()),
+        }
     }
 }
 
@@ -115,11 +119,7 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response, Federat
 }
 
 fn base(server_url: &str) -> Result<String, FederationError> {
-    let url =
-        url::Url::parse(server_url).map_err(|e| FederationError::InvalidUrl(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        return Err(FederationError::InvalidUrl(server_url.to_owned()));
-    }
+    check_server_url(server_url)?;
     Ok(server_url.trim_end_matches('/').to_owned())
 }
 

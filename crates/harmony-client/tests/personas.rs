@@ -24,7 +24,7 @@ async fn an_actor_manages_personas_and_others_read_them_with_the_secret() {
         return;
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let app = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let alice = node.actor("alice").await;

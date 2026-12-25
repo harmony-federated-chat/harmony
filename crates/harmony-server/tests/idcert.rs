@@ -542,11 +542,11 @@ async fn the_actors_other_sessions_are_told_of_a_new_session() {
             .with_gateway(gateway),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let served = router.clone();
     tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
 
-    let url = format!("ws://{addr}/.p2/core/v1/gateway");
+    let url = format!("ws://localhost:{port}/.p2/core/v1/gateway");
     let (_client, mut events) = GatewayClient::connect_native(GatewayClientConfig::new(&url, "gw"));
     let wait = std::time::Duration::from_secs(5);
     let first = tokio::time::timeout(wait, events.next_event())
@@ -668,7 +668,7 @@ async fn a_connection_ends_when_its_certificate_expires() {
     let state = common::state(common::config(&[]), pool.clone()).with_gateway(gateway.clone());
     let router = harmony_server::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     sqlx::query(
         "INSERT INTO sessions (id, actor_fid, oidc_iss, oidc_sub, session_id, \
@@ -680,7 +680,7 @@ async fn a_connection_ends_when_its_certificate_expires() {
     .await
     .unwrap();
 
-    let url = format!("ws://{addr}/.p2/core/v1/gateway");
+    let url = format!("ws://localhost:{port}/.p2/core/v1/gateway");
     let (_client, mut events) = GatewayClient::connect_native(GatewayClientConfig::new(&url, "gw"));
     let wait = std::time::Duration::from_secs(5);
     let first = tokio::time::timeout(wait, events.next_event())

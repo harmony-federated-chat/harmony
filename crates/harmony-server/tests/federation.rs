@@ -446,10 +446,10 @@ async fn next(
 
 async fn serve_gateway(node: &Node) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     let router = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    format!("ws://{addr}/.p2/core/v1/gateway")
+    format!("ws://localhost:{port}/.p2/core/v1/gateway")
 }
 
 #[tokio::test]

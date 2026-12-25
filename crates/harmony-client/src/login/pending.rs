@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::address::check_server_url;
 use harmony_core::{
     auth::{AUTHORIZE_PATH, CLIENT_HINT_MAX_CHARS, SessionRecord, TOKEN_PATH, TokenResponse},
     pkce,
@@ -169,7 +170,11 @@ impl PendingLogin {
     ///
     /// [`LoginError::Protocol`] if `saved` is not a saved login.
     pub fn from_saved(saved: &str) -> Result<Self, LoginError> {
-        serde_json::from_str(saved).map_err(|e| LoginError::Protocol(format!("saved login: {e}")))
+        let saved: Self = serde_json::from_str(saved)
+            .map_err(|e| LoginError::Protocol(format!("saved login: {e}")))?;
+        check_server_url(&saved.base)?;
+        check_server_url(&saved.authorize_url)?;
+        Ok(saved)
     }
 
     /// Redeems the code with the PKCE verifier for an HSAT.

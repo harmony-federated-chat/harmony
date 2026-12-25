@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Security
+- Client library and web bindings: unencrypted server addresses are refused (`http://` and `ws://`), unless the host is `localhost` or ends in `.localhost`; `127.0.0.1` and home network addresses need `https://` too. So are addresses with a user name or password. This also holds for addresses a server names and for redirects. **Anything that reached a server over plain HTTP by another name has to use `https://` or a `.localhost` name.**
 - Server: requests to other servers no longer reach loopback, private, link-local, CGNAT or unique-local addresses. **A setup whose servers reach each other that way (one host, one home network, split DNS) needs `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true`.**
 - Server: requests to other servers and push notifications no longer use an HTTP proxy from the environment (`HTTPS_PROXY`), with a warning at the start. **A server that needs one has to set `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true` (federation) and `HARMONY_CHAT_PUSH_ALLOW_LOCAL_ENDPOINTS=true` (push), which also drops the address check.**
 - Server: withdrawn IdP keys stop being trusted; a replayed authorization code and an expired ID-Cert close the gateway connection; a session revoked while it identifies is not connected; stuck and oversized gateway connections are dropped; invalidation notices outlast a restart; a stranger's redirect confirmation no longer replaces a pending one; federation caches are bounded.
@@ -296,8 +297,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
   update made in the same second as creation (disabled users now deactivate reliably).
 - Container image build with the harmony-desktop crate in the workspace.
-
-### Fixed
 
 - Client library: `MessageDraft::client_ref` names a message, so that sending it again after a lost answer does not post it twice; `Message::client_ref` and the wasm `ChatMessage.client_ref` give the name back.
 - Client library: a gateway event this version cannot read is passed over instead of causing reconnects for ever, and a subscription made while offline is sent after a resume. Connecting that hangs is given up.

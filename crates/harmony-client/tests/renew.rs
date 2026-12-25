@@ -125,7 +125,7 @@ async fn fixture(lifetime: u64) -> Fixture {
         .route("/.p2/core/v1/idcert/renew", post(renew))
         .with_state(Arc::clone(&home));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
@@ -294,7 +294,7 @@ async fn a_network_failure_is_retried_and_does_not_end_the_session() {
     let src = Arc::new(
         RenewingTokenSource::new(
             harmony_client::tls::http_client().unwrap(),
-            "http://127.0.0.1:1",
+            "http://localhost:1",
             Hsat::new("hsat_good"),
             f.key.clone(),
             f.cert.clone(),

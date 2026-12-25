@@ -127,7 +127,7 @@ async fn idp_token(
 
 async fn start_idp() -> Idp {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let idp = Idp {
         base,
         inner: Arc::new(Mutex::new(IdpInner {
@@ -216,7 +216,7 @@ async fn env_with(bundled: bool) -> Option<Env> {
     harmony_server::db::migrate(&pool).await.unwrap();
     let idp = start_idp().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let config = Config::from_sources(None, |name| match name {
         "HARMONY_POCKET_ID_URL" | "HARMONY_POCKET_ID_PUBLIC_URL" if bundled => {
             Some(idp.base.clone())

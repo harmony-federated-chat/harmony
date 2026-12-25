@@ -3,6 +3,7 @@
 
 //! Client library for polyproto home servers.
 
+pub mod address;
 #[macro_use]
 mod path;
 pub mod certs;

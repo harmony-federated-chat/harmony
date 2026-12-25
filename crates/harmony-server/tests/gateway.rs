@@ -81,11 +81,11 @@ fn gateway_state(config: GatewayConfig) -> GatewayState {
 
 async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let port = listener.local_addr().unwrap().port();
     // With the peer's address, as the server serves.
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("ws://{addr}/.p2/core/v1/gateway")
+    format!("ws://localhost:{port}/.p2/core/v1/gateway")
 }
 
 async fn serve_gateway(config: GatewayConfig) -> (String, GatewayState) {

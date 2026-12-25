@@ -55,6 +55,7 @@ pub use sessions::{END_APART, EndCheck, EndVerdict, SessionAnswer, SessionsClien
 pub use stepup::StepUpLogin;
 pub use stepup::{StepUpPrompt, StepUpRedirect, ensure_success, parse_challenge, run_sensitive};
 
+use crate::address::{AddressError, check_server_url};
 use std::fmt;
 
 /// A home server access token. Debug output hides it.
@@ -84,6 +85,9 @@ impl fmt::Debug for Hsat {
 /// Why a login or a session call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
+    /// The server's address, or one it names, is refused ([`crate::address`]).
+    #[error(transparent)]
+    Address(#[from] AddressError),
     /// The server URL or redirect URI is unusable.
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
@@ -159,7 +163,10 @@ impl LoginError {
 
 impl From<reqwest::Error> for LoginError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Http(err.without_url().to_string())
+        match crate::address::refused_redirect(&err) {
+            Some(refused) => Self::Address(refused),
+            None => Self::Http(err.without_url().to_string()),
+        }
     }
 }
 
@@ -173,11 +180,8 @@ pub(crate) async fn check(response: reqwest::Response) -> Result<reqwest::Respon
     Err(LoginError::from_answer(status, &body))
 }
 
-/// `server_url` without a trailing slash, checked to be http(s).
+/// `server_url` without a trailing slash, if it is an accepted address.
 pub(crate) fn base(server_url: &str) -> Result<String, LoginError> {
-    let url = url::Url::parse(server_url).map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        return Err(LoginError::InvalidUrl(server_url.to_owned()));
-    }
+    check_server_url(server_url)?;
     Ok(server_url.trim_end_matches('/').to_owned())
 }

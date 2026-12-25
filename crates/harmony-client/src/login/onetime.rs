@@ -7,6 +7,7 @@
 //! in at the identity provider (no passkey needed), then the normal login runs and finds that
 //! session. This module reads what the user typed and builds the link to open.
 
+use crate::address::check_server_url;
 use url::Url;
 
 use super::LoginError;
@@ -117,6 +118,8 @@ pub async fn idp_origin(http: &reqwest::Client, server_url: &str) -> Result<Stri
     let login = super::PendingLogin::new(server_url, "http://127.0.0.1:1/callback", None)?;
     let response = http.get(login.authorize_url()).send().await?;
     let url = response.url();
+    // The person's browser is sent there.
+    check_server_url(url.as_str())?;
     let server = Url::parse(server_url).map_err(|e| LoginError::InvalidUrl(e.to_string()))?;
     if url.origin() == server.origin() {
         return Err(LoginError::Protocol(

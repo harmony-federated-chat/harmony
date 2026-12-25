@@ -13,6 +13,7 @@
 //! [`MAX_AGE`]), then fetched again. [`HttpCertResolver::updated`] fires after every fetch, so
 //! the application can retry what was waiting.
 
+use crate::address::check_server_url;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -687,6 +688,8 @@ fn parse_bundle(value: &Value) -> Result<Bundle, String> {
 
 /// `Ok(None)` for a 404.
 async fn get_json(shared: &Shared, max: usize, url: &str) -> Result<Option<Value>, String> {
+    // The server may be one that another server named.
+    check_server_url(url).map_err(|e| e.to_string())?;
     let response = shared
         .http
         .get(url)

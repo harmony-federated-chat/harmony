@@ -97,7 +97,7 @@ async fn ended(since: u64, certs: &[(u64, i64, Option<u64>)]) -> (bool, usize) {
         )
         .with_state(Arc::clone(&stub));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let resolver =
         HttpCertResolver::new(crate::tls::http_client().unwrap()).with_server("example.org", &url);
@@ -187,7 +187,7 @@ async fn one_with_a_new_key_has_not_ended() {
 async fn an_answer_is_read_only_up_to_the_bound() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let _ = stream.read(&mut [0; 4096]).await;

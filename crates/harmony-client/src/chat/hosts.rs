@@ -6,6 +6,7 @@
 //! home server the actor holds an FSAT (core §6.8) obtained by a key trial, and a gateway
 //! connection of its own.
 
+use crate::address::check_server_url;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -482,6 +483,7 @@ impl<S: ClientStorage> Registry<S> {
     /// (its address book maps the domain, or `url` is just `https://<domain>`). A server that
     /// is not known that way is asked for its self-signed server certificate (core §5.2, §6.7).
     async fn domain_at(&self, url: &str, peer_domain: &str) -> ChatResult<(String, bool)> {
+        check_server_url(url)?;
         let wanted = url.trim_end_matches('/');
         let known: Vec<(String, String)> = {
             let book = self
@@ -595,9 +597,12 @@ impl<S: ClientStorage> Registry<S> {
         let Some((_, domain)) = fid.rsplit_once('@') else {
             return false;
         };
+        let server = self.server_url(domain);
+        if check_server_url(&server).is_err() {
+            return false;
+        }
         let url = format!(
-            "{}/.p2/core/v1/idcert/actor/{}",
-            self.server_url(domain),
+            "{server}/.p2/core/v1/idcert/actor/{}",
             crate::path::seg(&fid)
         );
         self.http
@@ -661,9 +666,11 @@ impl<S: ClientStorage> Registry<S> {
         domain: &str,
         path: &str,
     ) -> ChatResult<T> {
+        let server = self.chat_url(domain);
+        check_server_url(&server)?;
         let url = format!(
             "{}{}{path}",
-            self.chat_url(domain).trim_end_matches('/'),
+            server.trim_end_matches('/'),
             super::http::BASE_PATH
         );
         let response = self.http.get(url).send().await?;

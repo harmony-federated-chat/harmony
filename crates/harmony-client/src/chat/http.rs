@@ -3,6 +3,7 @@
 
 //! The HTTP side: one authenticated call at a time, errors mapped to [`ChatError`].
 
+use crate::address::check_server_url;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,11 +82,7 @@ impl Api {
 
     pub(crate) fn new(server_url: &str, tokens: Arc<dyn TokenSource>) -> ChatResult<Self> {
         let server = server_url.trim_end_matches('/');
-        let url = reqwest::Url::parse(server)
-            .map_err(|e| ChatError::protocol(format!("server URL: {e}")))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(ChatError::protocol("the server URL must be http(s)"));
-        }
+        check_server_url(server)?;
         Ok(Self {
             http: client()?,
             base: format!("{server}{BASE_PATH}"),
@@ -323,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_never_answers_is_given_up() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {

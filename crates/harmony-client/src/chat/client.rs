@@ -3,6 +3,7 @@
 
 //! The public chat client.
 
+use crate::address::{check_gateway_url, check_server_url};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -61,10 +62,9 @@ impl ChatClientConfig {
     ///
     /// # Errors
     ///
-    /// If the URL does not parse.
+    /// If the address is refused ([`crate::address`]).
     pub fn new(server_url: &str) -> ChatResult<Self> {
-        let url = reqwest::Url::parse(server_url)
-            .map_err(|e| ChatError::protocol(format!("server URL: {e}")))?;
+        let url = check_server_url(server_url)?;
         Ok(Self {
             server_url: server_url.trim_end_matches('/').to_owned(),
             // The name FIDs and communities use: with the port of an `https://` address.
@@ -231,6 +231,9 @@ impl<S: ClientStorage> ChatClient<S> {
         storage: S,
         resolver: Arc<dyn CertResolver + Send + Sync>,
     ) -> ChatResult<(Self, ChatEvents)> {
+        // Before anything is read, made or sent.
+        check_server_url(&config.server_url)?;
+        check_gateway_url(&config.gateway())?;
         // Refuse a server without a compatible harmony-chat before touching any credentials.
         let http = super::http_client().map_err(ChatError::Transport)?;
         super::check_server(&http, &config.server_url).await?;

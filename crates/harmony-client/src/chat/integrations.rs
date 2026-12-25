@@ -8,6 +8,7 @@
 //! encrypted. A command is an ordinary encrypted message with
 //! [`MessageBody::command`](super::MessageBody) set; the bot reads it like any other message.
 
+use crate::address::check_server_url;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -86,6 +87,7 @@ pub async fn post_webhook(
     url: &str,
     post: &WebhookPost,
 ) -> ChatResult<Value> {
+    check_server_url(url)?;
     let response = http.post(url).json(post).send().await?;
     let status = response.status().as_u16();
     let retry = response

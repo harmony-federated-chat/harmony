@@ -117,7 +117,7 @@ async fn serve(stub: Stub) -> (String, Arc<Stub>) {
         )
         .with_state(Arc::clone(&stub));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, stub)
 }
@@ -240,7 +240,7 @@ async fn other_sessions_are_not_found_and_invalidated_ones_are_revoked() {
 #[tokio::test]
 async fn an_unreachable_server_stays_open_not_unknown() {
     let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
-        .with_server(DOMAIN, "http://127.0.0.1:1");
+        .with_server(DOMAIN, "http://localhost:1");
     let (fid, session): (Fid, SessionId) =
         ("ada@example.org".parse().unwrap(), "s1".parse().unwrap());
     assert!(matches!(
@@ -269,7 +269,7 @@ async fn an_actor_of_a_ported_server_is_fetched_from_that_port() {
     })
     .await;
     let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
-        .with_server(DOMAIN, "http://127.0.0.1:1")
+        .with_server(DOMAIN, "http://localhost:1")
         .with_server("example.org:8443", &url);
     let (fid, session) = (
         "ada@example.org:8443".parse().unwrap(),
@@ -286,7 +286,7 @@ async fn an_actor_of_a_ported_server_is_fetched_from_that_port() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_server_does_not_hold_up_a_blocking_resolver() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -313,7 +313,7 @@ async fn a_silent_server_does_not_hold_up_a_blocking_resolver() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_server_leaves_places_for_the_others() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let silent = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -328,7 +328,7 @@ async fn a_silent_server_leaves_places_for_the_others() {
         async { axum::http::StatusCode::NOT_FOUND }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let healthy = format!("http://{}", listener.local_addr().unwrap());
+    let healthy = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
         .with_server("silent.example", &silent)
@@ -384,9 +384,10 @@ async fn forgotten_approvals_are_asked_for_anew() {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let resolver = HttpCertResolver::new(reqwest::Client::new()).with_server(DOMAIN, &url);
+    let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
+        .with_server(DOMAIN, &url);
     let fid: Fid = "alice@example.org".parse().unwrap();
     let session: SessionId = "s1".parse().unwrap();
     let answer = async || {
@@ -431,7 +432,7 @@ async fn questions_for_marks_stand_in_line() {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let resolver = HttpCertResolver::new(harmony_client::tls::http_client().unwrap())
         .with_server(DOMAIN, &url);

@@ -104,7 +104,7 @@ impl CertResolver for Directory {
 
 async fn serve(node: &Node) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let app = node.router.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url
@@ -1514,7 +1514,7 @@ async fn discovery_only(node: &Node) -> String {
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url
 }
@@ -1541,7 +1541,7 @@ async fn a_dm_finds_the_peers_chat_provider_by_service_discovery() {
     register_chat(&bob, &b_url, &b).await;
     // Dave offers chat nowhere, erin's provider does not answer.
     let (dave, erin) = (b.actor("dave").await, b.actor("erin").await);
-    register_service(&erin, "harmony-chat", "http://127.0.0.1:1", &b).await;
+    register_service(&erin, "harmony-chat", "http://localhost:1", &b).await;
     register_service(&dave, "voice", &b_url, &b).await;
 
     let directory = Directory::new(&HashMap::from([
@@ -2493,7 +2493,7 @@ async fn a_member_of_another_server_receives_a_webhook_message() {
 /// connection, open ones included, like a server that went away.
 async fn switchable_proxy(target: &str) -> (String, tokio::sync::watch::Sender<bool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let target = target.trim_start_matches("http://").to_owned();
     let (down, watch) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -2629,7 +2629,7 @@ impl Way {
     async fn to(url: &str) -> Self {
         let target = url.trim_start_matches("http://").to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let way = format!("http://{}", listener.local_addr().unwrap());
+        let way = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         let (open, state) = tokio::sync::watch::channel(true);
         tokio::spawn(async move {
             loop {
@@ -3086,7 +3086,7 @@ async fn a_space_list_that_cannot_be_read_is_an_error_not_an_empty_list() {
     let mut through = urls.clone();
     through.insert(
         "b.test".to_owned(),
-        format!("http://{}", listener.local_addr().unwrap()),
+        format!("http://localhost:{}", listener.local_addr().unwrap().port()),
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (bob_c, _bob_ev) = start("b.test", &bob, &through, &directory).await;
@@ -3104,7 +3104,7 @@ async fn a_space_list_that_cannot_be_read_is_an_error_not_an_empty_list() {
 /// Takes connections and never answers.
 async fn silent_server() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         let mut held = Vec::new();
         loop {
@@ -3338,7 +3338,7 @@ async fn servers_cannot_touch_each_others_communities() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_server_holds_up_the_inbox_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let silent = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     tokio::spawn(async move {

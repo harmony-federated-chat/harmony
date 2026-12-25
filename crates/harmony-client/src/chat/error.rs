@@ -3,6 +3,7 @@
 
 //! Errors of the chat client. API errors carry the code of spec §5.1.
 
+use crate::address::AddressError;
 use serde_json::Value;
 
 use crate::login::LoginError;
@@ -125,6 +126,9 @@ pub enum ChatError {
     /// The server could not be reached.
     #[error("cannot reach the server: {0}")]
     Transport(String),
+    /// A server's address is refused ([`crate::address`]).
+    #[error(transparent)]
+    Address(#[from] AddressError),
     /// Somebody cannot be sent a DM (§3.3): they offer no chat provider (they never signed
     /// in), or with `unreachable` their server could not be asked.
     #[error("{fid} cannot receive DMs: {why}")]
@@ -257,7 +261,10 @@ impl ChatError {
 
 impl From<reqwest::Error> for ChatError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Transport(err.without_url().to_string())
+        match crate::address::refused_redirect(&err) {
+            Some(refused) => Self::Address(refused),
+            None => Self::Transport(err.without_url().to_string()),
+        }
     }
 }
 

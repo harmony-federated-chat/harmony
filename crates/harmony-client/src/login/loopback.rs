@@ -193,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn strays_are_ignored_and_the_right_callback_ends_the_wait() {
-        let login = LoopbackLogin::start("http://127.0.0.1:1", None)
+        let login = LoopbackLogin::start("http://localhost:1", None)
             .await
             .unwrap();
         let port = port_of(&login);

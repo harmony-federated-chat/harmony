@@ -113,6 +113,7 @@ pub use native::{RootedConnector, TungsteniteConnection, TungsteniteConnector};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use crate::address::check_gateway_url;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpStream;
     use tokio_tungstenite::tungstenite::Message;
@@ -214,6 +215,7 @@ mod native {
             url: &'a str,
         ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
             Box::pin(async move {
+                check_gateway_url(url).map_err(|e| TransportError(e.to_string()))?;
                 let tls = Some(tokio_tungstenite::Connector::Rustls(self.config.clone()));
                 let (socket, _) =
                     tokio_tungstenite::connect_async_tls_with_config(url, None, false, tls)
@@ -241,6 +243,7 @@ mod native {
             url: &'a str,
         ) -> BoxFuture<'a, Result<Self::Conn, TransportError>> {
             Box::pin(async move {
+                check_gateway_url(url).map_err(|e| TransportError(e.to_string()))?;
                 crate::tls::install_crypto_provider();
                 let (socket, _) = tokio_tungstenite::connect_async(url)
                     .await
@@ -348,6 +351,7 @@ pub use web::{WebSocketConnection, WebSocketConnector};
 /// The browser's `WebSocket` (also Node's global one), through `web-sys`.
 #[cfg(target_arch = "wasm32")]
 mod web {
+    use crate::address::check_gateway_url;
     use tokio::sync::{mpsc, oneshot};
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
@@ -394,6 +398,7 @@ mod web {
             url: &'a str,
         ) -> BoxFuture<'a, Result<WebSocketConnection, TransportError>> {
             Box::pin(async move {
+                check_gateway_url(url).map_err(|e| TransportError(e.to_string()))?;
                 let socket = WebSocket::new(url).map_err(|e| js_error(&e))?;
                 let (tx, frames) = mpsc::unbounded_channel();
                 let on_message = {

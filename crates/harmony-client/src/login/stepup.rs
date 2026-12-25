@@ -14,6 +14,7 @@
 //! browser to the identity provider and reads the proof from the URL it comes back to; and the
 //! call is made again with [`StepUpPrompt::with_proof`].
 
+use crate::address::check_server_url;
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -135,10 +136,12 @@ async fn request_step_up(
         .json()
         .await
         .map_err(|e| LoginError::Protocol(e.without_url().to_string()))?;
-    body["authorize_url"]
+    let url = body["authorize_url"]
         .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| LoginError::Protocol("no authorize_url in the answer".into()))
+        .ok_or_else(|| LoginError::Protocol("no authorize_url in the answer".into()))?;
+    // The person's browser is sent there.
+    check_server_url(url)?;
+    Ok(url.to_owned())
 }
 
 /// The ID token from the query of a step-up's callback.
@@ -354,7 +357,10 @@ impl StepUpRedirect {
     ///
     /// [`LoginError::Protocol`] if `saved` is not a saved step-up.
     pub fn from_saved(saved: &str) -> Result<Self, LoginError> {
-        serde_json::from_str(saved).map_err(|e| LoginError::Protocol(format!("saved step-up: {e}")))
+        let saved: Self = serde_json::from_str(saved)
+            .map_err(|e| LoginError::Protocol(format!("saved step-up: {e}")))?;
+        check_server_url(&saved.authorize_url)?;
+        Ok(saved)
     }
 }
 
@@ -481,7 +487,7 @@ mod tests {
         );
         let (status, body) = run_sensitive(
             &http,
-            "http://127.0.0.1:1",
+            "http://localhost:1",
             &Hsat::new("h"),
             &prompt,
             |_| async { Ok((200, b"fine".to_vec())) },
@@ -501,7 +507,7 @@ mod tests {
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let challenge = json!({ "type": "sensitive_action_required", "nonce": "n".repeat(43), "max_auth_age": 120 });
         for challenged in [true, false] {
@@ -550,7 +556,7 @@ mod tests {
         let http = reqwest::Client::new();
         let result = run_sensitive(
             &http,
-            "http://127.0.0.1:1",
+            "http://localhost:1",
             &Hsat::new("h"),
             prompt,
             |proof| {
