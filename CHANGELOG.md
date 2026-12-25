@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Server: the answer to `focus` names the members who are offline too, so someone who left while the community was not in view no longer shows as online.
 - Client library and web bindings: the client holds the wished presence status (`ChatClientConfig::status`, the fourth argument of `ChatClient.start`), and sends it to every host after each `ready` and resume. The community focused is sent again the same way; apps need not do it.
 - Server: a connection has no status until its first `presence.set`, so an invisible person is no longer shown as online while a device connects; the same holds after a resume, which now keeps the focus so that missed presence events are replayed. Bots count as online at once. **A client has to send `presence.set` after `ready` and after a resume, also for `online`.**
 - Web bindings and core: a group (`create_group`, `createGroup`) is only made when everyone in it can be asked, and returns who could not be asked afterwards.
@@ -297,6 +298,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - SCIM `meta.lastModified` is reported in whole seconds, so Pocket ID no longer drops a user
   update made in the same second as creation (disabled users now deactivate reliably).
 - Container image build with the harmony-desktop crate in the workspace.
+
+### Fixed
 
 - Client library: `MessageDraft::client_ref` names a message, so that sending it again after a lost answer does not post it twice; `Message::client_ref` and the wasm `ChatMessage.client_ref` give the name back.
 - Client library: a gateway event this version cannot read is passed over instead of causing reconnects for ever, and a subscription made while offline is sent after a resume. Connecting that hangs is given up.

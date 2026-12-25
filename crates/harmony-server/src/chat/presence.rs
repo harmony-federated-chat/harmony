@@ -267,9 +267,10 @@ impl ChatState {
     }
 
     /// Presence is pushed when it changes, and the `ready` snapshot only knows the communities
-    /// the device was in when it connected. So a device that focuses a community gets who is
-    /// online there (members of communities of up to 1000, like `ready`), and the members who
-    /// already focus it hear that this device's actor is.
+    /// the device was in when it connected. So a device that focuses a community gets every
+    /// other member's status there, `offline` included, as it may have missed someone leaving
+    /// (communities of up to 1000, like `ready`), and the members who already focus it hear that
+    /// this device's actor is online.
     async fn tell_presence_on_focus(
         &self,
         fid: &str,
@@ -281,8 +282,8 @@ impl ChatState {
         }
         let mut entries = Vec::new();
         for member in access::member_fids(self, community_id).await? {
-            let status = self.presence().effective(&member);
-            if member != fid && status != "offline" {
+            if member != fid {
+                let status = self.presence().effective(&member);
                 entries.push(json!({ "fid": member, "status": status }));
             }
         }

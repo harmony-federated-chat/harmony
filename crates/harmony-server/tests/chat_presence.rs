@@ -307,3 +307,36 @@ async fn a_bot_is_online_as_soon_as_it_connects() {
     w.handle.subscribe(&bot.fid, &bot.session).await.unwrap();
     assert_eq!(told(&w, &alice, &bot), ["online"]);
 }
+
+/// Presence is only pushed to those who focus, so who went away while nobody was looking is
+/// named as offline in the answer to the next `focus`.
+#[tokio::test]
+async fn focusing_names_the_members_who_are_offline_too() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.online(&alice).await;
+    let focus = async |u: &User, community: Option<&str>| {
+        w.handle
+            .command(
+                &u.fid,
+                &u.session,
+                "focus",
+                &json!({ "community_id": community }),
+            )
+            .await
+            .unwrap();
+    };
+
+    focus(&bob, None).await;
+    set(&w, &alice, "invisible").await;
+    w.events.clear();
+    focus(&bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &alice), ["offline"]);
+
+    // Nothing about oneself while invisible.
+    set(&w, &bob, "invisible").await;
+    w.events.clear();
+    focus(&bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &bob), Vec::<String>::new());
+}
