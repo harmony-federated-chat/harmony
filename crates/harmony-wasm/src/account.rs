@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use harmony_client::address::check_server_url;
 use harmony_client::chat::{Activity, CustomStatus, StatusUpdate};
 use harmony_client::login::{
     AccountClient, DeviceApprover, DeviceLogin, DevicePoll, Hsat, LoginError, SessionsClient,
@@ -336,12 +337,13 @@ pub fn export_file_name(fid: &str) -> Result<String, JsValue> {
 ///
 /// # Errors
 ///
-/// If `input` is neither.
+/// If `input` is neither, or nothing may be sent to `serverUrl`.
 #[wasm_bindgen(js_name = oneTimeLink)]
 pub fn one_time_link(
     #[wasm_bindgen(js_name = serverUrl)] server_url: &str,
     input: &str,
 ) -> Result<String, JsValue> {
+    check_server_url(server_url).map_err(js_error)?;
     let input = parse_one_time(input).map_err(js_error)?;
     Ok(one_time_page(server_url, &input))
 }
