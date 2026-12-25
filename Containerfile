@@ -4,9 +4,13 @@
 # Harmony server image: the home server binary plus the built web client.
 # Build with `podman build --format docker .` so that HEALTHCHECK is kept.
 
+# Every stage has the label org.harmony.build, so that what old builds leave can be found and
+# removed: `podman image prune --filter label=org.harmony.build`.
+
 # The client library for the web client: harmony-wasm and its JavaScript package. A web client
 # built without it refuses to start.
 FROM docker.io/library/rust:1.100.1-bookworm AS wasm
+LABEL org.harmony.build="server-image"
 # Must be the version of the wasm-bindgen crate in Cargo.lock.
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install wasm-bindgen-cli --version 0.2.130 --locked
@@ -27,6 +31,7 @@ RUN cargo build --release --locked -p harmony-wasm --target wasm32-unknown-unkno
         target/wasm32-unknown-unknown/release/harmony_sframe_wasm.wasm
 
 FROM docker.io/library/node:26-bookworm-slim AS web
+LABEL org.harmony.build="server-image"
 WORKDIR /web
 # The web client lives in the harmony-web repo: pass it as `--build-context websrc=../harmony-web`.
 COPY --from=websrc package.json package-lock.json ./
@@ -40,6 +45,7 @@ COPY --from=wasm /pkg-sframe src/lib/wasm-sframe
 RUN npm run build
 
 FROM docker.io/library/rust:1.100.1-bookworm AS server
+LABEL org.harmony.build="server-image"
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/harmony-core/Cargo.toml crates/harmony-core/
@@ -62,6 +68,7 @@ COPY crates/ crates/
 RUN touch crates/*/src/*.rs && cargo build --release --locked -p harmony-server
 
 FROM docker.io/library/debian:bookworm-slim
+LABEL org.harmony.build="server-image"
 LABEL org.opencontainers.image.title="Harmony server" \
       org.opencontainers.image.description="Harmony polyproto home server with the bundled web client" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
