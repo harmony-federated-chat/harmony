@@ -306,6 +306,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) request_limit: StdMutex<std::time::Duration>,
     /// The presence status the user wishes, told to every host (spec §2.10).
     pub(crate) status: StdMutex<String>,
+    /// The community in view, told to the hosts again after a lost connection.
+    pub(crate) focus: StdMutex<Option<String>>,
     pub(super) space: super::spaces::SpaceState,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<Routes>,
@@ -362,6 +364,7 @@ impl<S: ClientStorage> Registry<S> {
             http,
             request_limit: StdMutex::new(super::http::REQUEST_TIMEOUT),
             status: StdMutex::new(status),
+            focus: StdMutex::default(),
             space: super::spaces::SpaceState::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),

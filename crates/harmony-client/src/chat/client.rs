@@ -96,6 +96,13 @@ fn command_envelope(name: &str, data: &Value) -> GwEnvelope {
     )
 }
 
+pub(super) fn send_focus(gateway: &crate::gateway::GatewayClient, community_id: Option<&str>) {
+    gateway.send(command_envelope(
+        "focus",
+        &json!({ "community_id": community_id }),
+    ));
+}
+
 pub(super) fn send_status(gateway: &crate::gateway::GatewayClient, status: &str) {
     gateway.send(command_envelope(
         "presence.set",
@@ -2269,12 +2276,6 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
-    fn command(&self, name: &str, data: &Value) {
-        for host in self.registry.all() {
-            host.gateway.send(command_envelope(name, data));
-        }
-    }
-
     /// Sets the status on every host: `online`, `idle`, `dnd` or `invisible`. A connection has
     /// none until it is told (spec §2.10), so the client sends this one after every `ready`
     /// and resume, also to hosts connected later.
@@ -2291,27 +2292,23 @@ impl<S: ClientStorage> ChatClient<S> {
         }
     }
 
-    /// Focuses a community to receive its typing and presence events (`None` = none).
+    /// Focuses a community to receive its typing and presence events (`None` = none). The
+    /// client remembers it and sends it again after every `ready` and resume.
     ///
     /// Only the server that hosts the community hears of it; every other server is told no
     /// community is focused (it does not know the community and would answer "not found").
     pub fn focus(&self, community_id: Option<&str>) {
+        // Held while sending, so that a `ready` cannot send the old one afterwards.
+        let mut wished = self
+            .registry
+            .focus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *wished = community_id.map(str::to_owned);
         let owner = community_id.and_then(|id| self.registry.for_id(id));
-        let Some(owner) = owner else {
-            self.command("focus", &json!({ "community_id": community_id }));
-            return;
-        };
         for host in self.registry.all() {
-            let focus = if Arc::ptr_eq(&host, &owner) {
-                community_id
-            } else {
-                None
-            };
-            host.gateway.send(GwEnvelope::new(
-                GatewayNamespace::Extension(chat_namespace()),
-                1,
-                Some(json!({ "t": "focus", "data": { "community_id": focus } })),
-            ));
+            let theirs = owner.as_ref().is_none_or(|owner| Arc::ptr_eq(&host, owner));
+            send_focus(&host.gateway, community_id.filter(|_| theirs));
         }
     }
 

@@ -1212,6 +1212,26 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Tells this host the community in view, which a new session does not know and a resumed
+    /// one may have changed while the line was down.
+    fn tell_focus(&self, resumed: bool) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let wished = registry
+            .focus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let theirs = wished.as_deref().filter(|id| {
+            registry
+                .for_id(id)
+                .is_none_or(|owner| std::ptr::eq(Arc::as_ptr(&owner), self))
+        });
+        if resumed || theirs.is_some() {
+            super::client::send_focus(&self.gateway, theirs);
+        }
+    }
+
     pub(crate) async fn run(self: Arc<Self>, mut gw: crate::gateway::GatewayEvents) {
         while let Some(event) = gw.next_event().await {
             match event {
@@ -1233,10 +1253,11 @@ impl<S: ClientStorage> Inner<S> {
                             let _ = registry.write_spaces().await;
                         });
                     }
-                    // The server kept the status, but it may have been changed since. A new
-                    // session is told after its `ready`.
+                    // A resumed connection has no status, and what was chosen while the line
+                    // was down did not arrive. A new session is told after its `ready`.
                     if resumed {
                         self.tell_status();
+                        self.tell_focus(true);
                     }
                     self.voice_connected(resumed);
                 }
@@ -1748,6 +1769,8 @@ impl<S: ClientStorage> Inner<S> {
         for view in &ready.communities {
             self.note_told_view(view);
         }
+        // Before the app sees `ready`: what the server answers follows it.
+        self.tell_focus(false);
         self.emit(Event::Ready(Box::new(ready)));
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);

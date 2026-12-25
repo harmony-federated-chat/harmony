@@ -2699,7 +2699,7 @@ async fn the_status_is_sent_to_every_host_and_again_after_a_lost_connection() {
     let way = Way::to(&urls["b.test"]).await;
     let mut alice_urls = urls.clone();
     alice_urls.insert("b.test".to_owned(), way.url.clone());
-    let (alice_c, _alice_ev) = start("a.test", &alice, &alice_urls, &directory).await;
+    let (alice_c, mut alice_ev) = start("a.test", &alice, &alice_urls, &directory).await;
     let (bob_c, mut bob_ev) = start("b.test", &bob, &urls, &directory).await;
     // Set before b.test is connected.
     alice_c.set_presence("dnd");
@@ -2718,9 +2718,47 @@ async fn the_status_is_sent_to_every_host_and_again_after_a_lost_connection() {
 
     way.set(false);
     told_status(&mut bob_ev, "alice@a.test", "offline").await;
+    // Invisible chosen while the line is down: nothing but `offline` from the break on.
+    alice_c.set_presence("invisible");
+    way.set(true);
+    loop {
+        let event = alice_ev.next_event().await.expect("the client runs");
+        if matches!(&event, Event::Connected { host, resumed: true, .. } if host == "b.test") {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     alice_c.set_presence("idle");
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(60), bob_ev.next_event())
+            .await
+            .expect("alice shows again")
+            .expect("the client runs");
+        if let Event::Presence(p) = event
+            && p.fid == "alice@a.test"
+            && p.status != "offline"
+        {
+            assert_eq!(p.status, "idle");
+            break;
+        }
+    }
+    // A visible person is back after a lost connection.
+    way.set(false);
+    told_status(&mut bob_ev, "alice@a.test", "offline").await;
     way.set(true);
     told_status(&mut bob_ev, "alice@a.test", "idle").await;
+
+    // A focus chosen while the line was down is sent after the resume.
+    way.set(false);
+    told_status(&mut bob_ev, "alice@a.test", "offline").await;
+    let quiet = std::time::Duration::from_secs(1);
+    while tokio::time::timeout(quiet, alice_ev.next_event())
+        .await
+        .is_ok()
+    {}
+    alice_c.focus(Some(&view.community.id));
+    way.set(true);
+    told_status(&mut alice_ev, "bob@b.test", "online").await;
     alice_c.close();
     bob_c.close();
 }
