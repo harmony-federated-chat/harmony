@@ -3,7 +3,7 @@
 
 //! The HTTP side: one authenticated call at a time, errors mapped to [`ChatError`].
 
-use crate::address::check_server_url;
+use crate::address::server_address;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,12 +81,11 @@ impl Api {
     }
 
     pub(crate) fn new(server_url: &str, tokens: Arc<dyn TokenSource>) -> ChatResult<Self> {
-        let server = server_url.trim_end_matches('/');
-        check_server_url(server)?;
+        let server = server_address(server_url)?;
         Ok(Self {
             http: client()?,
             base: format!("{server}{BASE_PATH}"),
-            server: server.to_owned(),
+            server,
             tokens,
             limit: REQUEST_TIMEOUT,
         })

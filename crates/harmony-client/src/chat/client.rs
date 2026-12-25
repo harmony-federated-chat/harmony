@@ -3,7 +3,7 @@
 
 //! The public chat client.
 
-use crate::address::{check_gateway_url, check_server_url};
+use crate::address::{check_gateway_url, check_server_url, server_address};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -65,13 +65,14 @@ impl ChatClientConfig {
     /// If the address is refused ([`crate::address`]).
     pub fn new(server_url: &str) -> ChatResult<Self> {
         let url = check_server_url(server_url)?;
+        let server_url = server_address(server_url)?;
         Ok(Self {
-            server_url: server_url.trim_end_matches('/').to_owned(),
             // The name FIDs and communities use: with the port of an `https://` address.
             host: super::hosts::with_url_port(
                 url.host_str().unwrap_or_default().to_owned(),
-                server_url,
+                &server_url,
             ),
+            server_url,
             gateway_url: None,
             server_urls: std::collections::HashMap::new(),
             status: "online".to_owned(),

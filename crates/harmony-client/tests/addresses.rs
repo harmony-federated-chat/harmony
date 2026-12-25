@@ -98,3 +98,26 @@ async fn a_redirect_does_not_lead_to_an_insecure_address() {
     ));
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn the_address_that_is_kept_is_the_one_that_was_checked() {
+    for (typed, kept) in [
+        ("HTTPS://Chat.Example.org/", "https://chat.example.org"),
+        ("Https://http.example.org", "https://http.example.org"),
+        ("HTTP://LocalHost:8080", "http://localhost:8080"),
+    ] {
+        let login = PendingLogin::new(typed, CALLBACK, None).unwrap();
+        assert_eq!(login.server_url(), kept, "{typed}");
+        assert_eq!(ChatClientConfig::new(typed).unwrap().server_url, kept);
+        // And its gateway is one that is connected to.
+        let gateway = harmony_client::gateway::gateway_url(typed);
+        assert!(
+            harmony_client::address::check_gateway_url(&gateway).is_ok(),
+            "{gateway}"
+        );
+        let ws = kept.replacen("http", "ws", 1);
+        assert_eq!(gateway, format!("{ws}/.p2/core/v1/gateway"));
+    }
+    let config = ChatClientConfig::new("HTTPS://Chat.Example.org:8443").unwrap();
+    assert_eq!(config.host, "chat.example.org:8443");
+}

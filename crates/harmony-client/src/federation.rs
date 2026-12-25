@@ -15,7 +15,7 @@
 //!
 //! Time is a parameter: this crate never reads the clock for protocol decisions.
 
-use crate::address::{AddressError, check_server_url};
+use crate::address::{AddressError, server_address};
 use std::fmt;
 
 use harmony_core::{
@@ -119,8 +119,7 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response, Federat
 }
 
 fn base(server_url: &str) -> Result<String, FederationError> {
-    check_server_url(server_url)?;
-    Ok(server_url.trim_end_matches('/').to_owned())
+    Ok(server_address(server_url)?)
 }
 
 #[derive(Deserialize)]

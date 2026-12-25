@@ -32,8 +32,20 @@ pub use transport::{WebSocketConnection, WebSocketConnector};
 /// The gateway URL of the home server at `server_url` (`https://` becomes `wss://`).
 #[must_use]
 pub fn gateway_url(server_url: &str) -> String {
-    let base = server_url.trim_end_matches('/').replacen("http", "ws", 1);
-    format!("{base}/.p2/core/v1/gateway")
+    let base = match url::Url::parse(server_url) {
+        Ok(mut url) => {
+            // Between these schemes `set_scheme` cannot fail; any other is left as it is, and
+            // refused when connecting.
+            let _ = match url.scheme() {
+                "https" => url.set_scheme("wss"),
+                "http" => url.set_scheme("ws"),
+                _ => Ok(()),
+            };
+            url.to_string()
+        }
+        Err(_) => server_url.to_owned(),
+    };
+    format!("{}/.p2/core/v1/gateway", base.trim_end_matches('/'))
 }
 
 /// Supplies the token for each new connection, so a reconnect after the token was renewed

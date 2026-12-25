@@ -44,6 +44,19 @@ pub fn check_server_url(url: &str) -> Result<Url, AddressError> {
     check(url, "https", "http")
 }
 
+/// The form of the server address `url` to keep and to build addresses from: as it was checked
+/// (scheme and host in lower case), without a trailing slash.
+///
+/// # Errors
+///
+/// [`AddressError`] if it is refused.
+pub fn server_address(url: &str) -> Result<String, AddressError> {
+    Ok(check_server_url(url)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned())
+}
+
 /// As [`check_server_url`], for a gateway (`wss://` or `ws://`).
 ///
 /// # Errors

@@ -55,7 +55,7 @@ pub use sessions::{END_APART, EndCheck, EndVerdict, SessionAnswer, SessionsClien
 pub use stepup::StepUpLogin;
 pub use stepup::{StepUpPrompt, StepUpRedirect, ensure_success, parse_challenge, run_sensitive};
 
-use crate::address::{AddressError, check_server_url};
+use crate::address::{AddressError, server_address};
 use std::fmt;
 
 /// A home server access token. Debug output hides it.
@@ -180,8 +180,7 @@ pub(crate) async fn check(response: reqwest::Response) -> Result<reqwest::Respon
     Err(LoginError::from_answer(status, &body))
 }
 
-/// `server_url` without a trailing slash, if it is an accepted address.
+/// [`server_address`] of `server_url`.
 pub(crate) fn base(server_url: &str) -> Result<String, LoginError> {
-    check_server_url(server_url)?;
-    Ok(server_url.trim_end_matches('/').to_owned())
+    Ok(server_address(server_url)?)
 }
