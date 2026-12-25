@@ -372,6 +372,7 @@ impl ChatState {
     /// lease right away, so its leaf is removed and it can no longer read what follows.
     pub(crate) async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {
         self.inner.events.drop_session(fid, session).await;
+        self.presence().forget(fid, session);
         self.drop_push_subscription(fid, session).await?;
         super::scope::reconcile_actor(self, fid).await
     }

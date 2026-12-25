@@ -805,12 +805,21 @@ fn own_statuses(w: &World, fid: &str, name: &str) -> Vec<String> {
 async fn a_device_hears_its_own_presence() {
     let w = world!();
     let alice = w.user();
-    // A fresh account with no community or DM: `ready` still says it is online.
+    // A fresh account with no community or DM: once it sent its status, it hears it, and its
+    // next device finds it in `ready`.
+    w.online(&alice).await;
+    assert_eq!(own_statuses(&w, &alice.fid, "presence.update"), ["online"]);
+    let phone = w.device_of(&alice);
+    w.events.clear();
     w.handle
-        .subscribe(&alice.fid, &alice.session)
+        .subscribe(&phone.fid, &phone.session)
         .await
         .unwrap();
     assert_eq!(own_statuses(&w, &alice.fid, "ready"), ["online"]);
+    w.handle
+        .unsubscribe(&phone.fid, &phone.session)
+        .await
+        .unwrap();
 
     // A community created after connecting: focusing it tells the device about itself.
     let view = w.community(&alice, "Club").await;

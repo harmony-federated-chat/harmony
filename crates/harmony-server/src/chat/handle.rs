@@ -365,7 +365,7 @@ impl ServiceHooks for ChatHandle {
             if services.iter().any(|s| s == super::SERVICE) {
                 let _ = self
                     .state
-                    .connect(&key.fid.to_string(), key.session.as_ref())
+                    .resume(&key.fid.to_string(), key.session.as_ref())
                     .await;
             }
         })

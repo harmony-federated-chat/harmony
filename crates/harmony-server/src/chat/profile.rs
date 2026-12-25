@@ -112,6 +112,15 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
     Ok(stored)
 }
 
+/// Whether `fid` is a bot: marked as one, or a bot account of this server.
+pub(super) async fn is_bot(state: &ChatState, fid: &str) -> ChatResult<bool> {
+    let flagged: Option<bool> = sqlx::query_scalar("SELECT bot FROM chat_profiles WHERE fid = $1")
+        .bind(fid)
+        .fetch_optional(state.pool())
+        .await?;
+    Ok(flagged == Some(true) || is_bot_account(state, fid).await?)
+}
+
 /// Whether `fid` is a live bot account of this server.
 async fn is_bot_account(state: &ChatState, fid: &str) -> ChatResult<bool> {
     let Some((localpart, _)) = fid.rsplit_once('@').filter(|_| is_local(state, fid)) else {

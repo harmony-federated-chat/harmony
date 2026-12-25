@@ -522,25 +522,6 @@ fn command(raw: &Value) -> ChatResult<Value> {
     Ok(json!({ "name": name, "description": description, "options": options }))
 }
 
-async fn is_bot(state: &ChatState, caller: &Caller) -> ChatResult<bool> {
-    let flagged: Option<bool> = sqlx::query_scalar("SELECT bot FROM chat_profiles WHERE fid = $1")
-        .bind(&caller.fid)
-        .fetch_optional(state.pool())
-        .await?;
-    if flagged == Some(true) {
-        return Ok(true);
-    }
-    let Some((localpart, _)) = caller.fid.rsplit_once('@').filter(|_| caller.local) else {
-        return Ok(false);
-    };
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM bots WHERE localpart = $1 AND deleted_at IS NULL)",
-    )
-    .bind(localpart)
-    .fetch_one(state.pool())
-    .await?)
-}
-
 async fn put_commands(
     State(state): State<ChatState>,
     caller: Caller,
@@ -548,7 +529,7 @@ async fn put_commands(
     ChatJson(body): ChatJson<Commands>,
 ) -> ChatResult<Json<Value>> {
     access::community_access(&state, &caller.fid, &id).await?;
-    if !is_bot(&state, &caller).await? {
+    if !super::profile::is_bot(&state, &caller.fid).await? {
         return Err(ChatError::new(
             ChatCode::MissingPermission,
             "only bots register commands",

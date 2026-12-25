@@ -18,7 +18,7 @@ async fn club(w: &World, alice: &User, bob: &User) -> String {
     let id = view["community"]["id"].as_str().unwrap().to_owned();
     w.join(alice, &id, bob).await;
     for u in [alice, bob] {
-        w.handle.subscribe(&u.fid, &u.session).await.unwrap();
+        w.online(u).await;
     }
     w.handle
         .command(

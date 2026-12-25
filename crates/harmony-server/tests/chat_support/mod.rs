@@ -520,6 +520,21 @@ impl World {
     }
 
     /// Creates a community and returns the response body (`community`, `channels`, `roles`, `me`).
+    /// Connects the device to the service channel and sends its status, as clients do after
+    /// `ready` (spec §2.10).
+    pub async fn online(&self, u: &User) {
+        self.handle.subscribe(&u.fid, &u.session).await.unwrap();
+        self.handle
+            .command(
+                &u.fid,
+                &u.session,
+                "presence.set",
+                &json!({ "status": "online" }),
+            )
+            .await
+            .unwrap();
+    }
+
     pub async fn community(&self, owner: &User, name: &str) -> Value {
         let (status, body) = self
             .post(owner, "/communities", json!({ "name": name }))

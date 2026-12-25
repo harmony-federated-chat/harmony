@@ -44,7 +44,8 @@ impl Status {
 
 #[derive(Clone, Debug)]
 struct Conn {
-    status: Status,
+    /// `None` until the connection's first `presence.set`: it does not count for others.
+    status: Option<Status>,
     focus: Option<String>,
 }
 
@@ -52,6 +53,8 @@ struct Conn {
 #[derive(Debug, Default)]
 pub struct PresenceHub {
     conns: Mutex<HashMap<(String, String), Conn>>,
+    /// The status of connections that ended, in case the session is resumed.
+    parked: Mutex<HashMap<(String, String), Status>>,
 }
 
 impl PresenceHub {
@@ -61,13 +64,24 @@ impl PresenceHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn parked(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Status>> {
+        self.parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drops what was kept for a session that cannot come back.
+    pub(crate) fn forget(&self, fid: &str, session: &str) {
+        self.parked().remove(&(fid.to_owned(), session.to_owned()));
+    }
+
     /// What others see for `fid`: the most active status of its connections.
     pub fn effective(&self, fid: &str) -> &'static str {
         let best = self
             .lock()
             .iter()
             .filter(|((f, _), _)| f == fid)
-            .map(|(_, c)| c.status)
+            .filter_map(|(_, c)| c.status)
             .max_by_key(|s| s.rank());
         match best {
             Some(Status::Online) => "online",
@@ -103,23 +117,52 @@ impl PresenceHub {
 }
 
 impl ChatState {
-    /// Registers a connection (called when a device subscribes to the service channel).
+    /// Registers a new connection (called when a device subscribes to the service channel).
+    /// It has no status until `presence.set`, except a bot's, which counts as online at once.
+    /// Subscribing again on a registered connection keeps its status.
     pub async fn connect(&self, fid: &str, session: &str) -> ChatResult<()> {
-        self.presence().lock().insert(
-            (fid.to_owned(), session.to_owned()),
-            Conn {
-                status: Status::Online,
-                focus: None,
-            },
-        );
-        self.broadcast_presence(fid).await
+        let key = (fid.to_owned(), session.to_owned());
+        self.presence().parked().remove(&key);
+        self.register(key, None).await
+    }
+
+    /// Registers a resumed connection, which keeps its status.
+    pub async fn resume(&self, fid: &str, session: &str) -> ChatResult<()> {
+        let key = (fid.to_owned(), session.to_owned());
+        let parked = self.presence().parked().remove(&key);
+        self.register(key, parked).await
+    }
+
+    async fn register(&self, key: (String, String), parked: Option<Status>) -> ChatResult<()> {
+        let fid = key.0.clone();
+        let bot = super::profile::is_bot(self, &fid)
+            .await?
+            .then_some(Status::Online);
+        let before = self.presence().effective(&fid);
+        {
+            let mut conns = self.presence().lock();
+            let status = conns.get(&key).and_then(|c| c.status).or(parked).or(bot);
+            conns.insert(
+                key,
+                Conn {
+                    status,
+                    focus: None,
+                },
+            );
+        }
+        if self.presence().effective(&fid) == before {
+            return Ok(());
+        }
+        self.broadcast_presence(&fid).await
     }
 
     /// Removes a connection (the device unsubscribed or its session expired).
     pub async fn disconnect(&self, fid: &str, session: &str) -> ChatResult<()> {
-        self.presence()
-            .lock()
-            .remove(&(fid.to_owned(), session.to_owned()));
+        let key = (fid.to_owned(), session.to_owned());
+        let removed = self.presence().lock().remove(&key);
+        if let Some(status) = removed.and_then(|c| c.status) {
+            self.presence().parked().insert(key, status);
+        }
         self.broadcast_presence(fid).await
     }
 
@@ -178,7 +221,7 @@ impl ChatState {
                         super::error::ChatError::validation("status", "unknown status")
                     })?;
                 if let Some(conn) = self.presence().lock().get_mut(&key) {
-                    conn.status = status;
+                    conn.status = Some(status);
                 }
                 self.broadcast_presence(fid).await
             }
@@ -357,13 +400,15 @@ mod tests {
                 },
             );
         };
-        put("1", Status::Invisible);
+        put("0", None);
         assert_eq!(hub.effective("a@x.org"), "offline");
-        put("2", Status::Idle);
+        put("1", Some(Status::Invisible));
+        assert_eq!(hub.effective("a@x.org"), "offline");
+        put("2", Some(Status::Idle));
         assert_eq!(hub.effective("a@x.org"), "idle");
-        put("3", Status::Dnd);
+        put("3", Some(Status::Dnd));
         assert_eq!(hub.effective("a@x.org"), "dnd");
-        put("4", Status::Online);
+        put("4", Some(Status::Online));
         assert_eq!(hub.effective("a@x.org"), "online");
     }
 }

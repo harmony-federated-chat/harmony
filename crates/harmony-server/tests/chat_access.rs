@@ -199,7 +199,7 @@ async fn blocked_members_get_no_more_events_and_leave_the_groups() {
         .await
         .unwrap();
     for u in [&alice, &bob, &mallory] {
-        w.handle.subscribe(&u.fid, &u.session).await.unwrap();
+        w.online(u).await;
     }
     focus(&w, &bob, id).await;
     focus(&w, &mallory, id).await;
