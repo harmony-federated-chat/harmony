@@ -173,6 +173,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     /// `channels` where both are.
     told: StdMutex<HashMap<String, Told>>,
     group_changed: Notify,
+    /// Certificate lookups for personas that are not waited for any more.
+    pub(crate) slow_lookups: super::profiles::SlowLookups,
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// The channels whose keys are about to be asked for.
     history_due: StdMutex<HashSet<String>>,
@@ -420,6 +422,7 @@ impl<S: ClientStorage> Inner<S> {
             senders: super::senders::Senders::default(),
             told: StdMutex::default(),
             group_changed: Notify::new(),
+            slow_lookups: super::profiles::SlowLookups::default(),
             history_asked: StdMutex::default(),
             history_due: StdMutex::default(),
             history_waiting: StdMutex::default(),

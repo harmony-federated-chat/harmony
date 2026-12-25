@@ -4,11 +4,12 @@
 //! Profile pages and personas (spec §2.11): bio and banner, community banners, personas in DMs,
 //! and the check of a persona certificate that every reader makes.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use harmony_core::persona::{PersonaCert, PersonaError, PersonaProfile};
-use harmony_e2ee::Lookup;
+use harmony_e2ee::{CertResolver, Lookup};
 use reqwest::Method;
 use serde_json::json;
 
@@ -17,7 +18,9 @@ use super::error::ChatResult;
 use super::inner::ClientStorage;
 use super::model::{Channel, Community, CommunityView, JoinedCommunity, Profile};
 
-/// Why a persona certificate is not shown (§2.11.4). The reader shows the root identity then.
+/// Why a persona certificate is not shown (§2.11.4). Only where [`Self::shows_account`] says so
+/// may the reader show the root identity in its place; else there is a persona that could not be
+/// checked, and nothing of the account is to be shown for it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PersonaRejected {
@@ -38,6 +41,55 @@ pub enum PersonaRejected {
     /// The signature does not verify.
     #[error("the persona certificate's signature does not verify")]
     BadSignature,
+}
+
+impl PersonaRejected {
+    /// Whether the certificate is over, expired or longer-lived than allowed, so that the actor
+    /// shows as the root identity (§2.11.4).
+    #[must_use]
+    pub const fn shows_account(&self) -> bool {
+        matches!(
+            self,
+            Self::Time(PersonaError::Expired | PersonaError::LifetimeTooLong)
+        )
+    }
+}
+
+/// The sessions whose certificates did not come in time. They are not waited for again, so that
+/// a server that does not answer holds up other people only once; each further check asks the
+/// resolver anew and takes what it has.
+#[derive(Default)]
+pub(crate) struct SlowLookups(Mutex<HashSet<String>>);
+
+impl SlowLookups {
+    async fn session_certs(
+        &self,
+        resolver: &(dyn CertResolver + Send + Sync),
+        fid: &harmony_core::fid::Fid,
+        session: &harmony_core::session_id::SessionId,
+        wait: Duration,
+    ) -> Result<harmony_e2ee::SessionCerts, PersonaRejected> {
+        let key = format!("{fid} {session}");
+        let set = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = crate::rt::Instant::now() + wait;
+        loop {
+            match resolver.session_certs(fid, session) {
+                Lookup::Found(certs) => {
+                    set().remove(&key);
+                    return Ok(certs);
+                }
+                Lookup::NotFound => return Err(PersonaRejected::Unknown),
+                Lookup::Pending => {
+                    let given_up = set().contains(&key);
+                    if given_up || crate::rt::Instant::now() >= deadline {
+                        set().insert(key);
+                        return Err(PersonaRejected::Unknown);
+                    }
+                    crate::rt::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
 }
 
 /// The time a lookup that needs the network may take before it gives up (the resolver fetches
@@ -277,7 +329,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// # Errors
     ///
-    /// [`PersonaRejected`]; show the root identity.
+    /// [`PersonaRejected`]; see [`PersonaRejected::shows_account`].
     pub async fn verify_persona(
         &self,
         cert: &PersonaCert,
@@ -289,7 +341,11 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         let now = super::now_ms() / 1000;
         st.check_validity(now).map_err(PersonaRejected::Time)?;
-        let certs = self.session_certs(st.fid(), st.session_id()).await?;
+        let certs = self
+            .inner
+            .slow_lookups
+            .session_certs(self.resolver(), st.fid(), st.session_id(), LOOKUP_WAIT)
+            .await?;
         let id_cert = certs
             .certs
             .iter()
@@ -307,23 +363,57 @@ impl<S: ClientStorage> ChatClient<S> {
             .map_err(|_| PersonaRejected::BadSignature)?;
         Ok(st.profile().clone())
     }
+}
 
-    /// The certificates of a session, waiting a moment for a resolver that fetches them.
-    async fn session_certs(
-        &self,
-        fid: &harmony_core::fid::Fid,
-        session: &harmony_core::session_id::SessionId,
-    ) -> Result<harmony_e2ee::SessionCerts, PersonaRejected> {
-        let deadline = crate::rt::Instant::now() + LOOKUP_WAIT;
-        loop {
-            match self.resolver().session_certs(fid, session) {
-                Lookup::Found(certs) => return Ok(certs),
-                Lookup::NotFound => return Err(PersonaRejected::Unknown),
-                Lookup::Pending if crate::rt::Instant::now() >= deadline => {
-                    return Err(PersonaRejected::Unknown);
-                }
-                Lookup::Pending => crate::rt::sleep(Duration::from_millis(100)).await,
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harmony_core::fid::Fid;
+    use harmony_core::session_id::SessionId;
+
+    #[test]
+    fn only_a_certificate_past_its_time_shows_the_account() {
+        use PersonaRejected as R;
+        for over in [PersonaError::Expired, PersonaError::LifetimeTooLong] {
+            assert!(R::Time(over).shows_account());
+        }
+        for not_checked in [
+            R::Time(PersonaError::NotYetValid),
+            R::WrongScope,
+            R::Unknown,
+            R::Untrusted,
+            R::BadSignature,
+        ] {
+            assert!(!not_checked.shows_account(), "{not_checked:?}");
+        }
+    }
+
+    /// Answers `Pending` for ever, as for a server that does not answer.
+    struct Silent;
+
+    impl harmony_e2ee::CertResolver for Silent {
+        fn session_certs(&self, _: &Fid, _: &SessionId) -> Lookup<harmony_e2ee::SessionCerts> {
+            Lookup::Pending
+        }
+
+        fn approvals(&self, _: &Fid, _: &SessionId) -> Lookup<harmony_e2ee::approval::Statements> {
+            Lookup::Pending
+        }
+
+        fn forget_approvals(&self, _: &Fid) {}
+    }
+
+    #[tokio::test]
+    async fn a_session_that_never_answered_is_not_waited_for_again() {
+        let slow = SlowLookups::default();
+        let fid: Fid = "ada@example.org".parse().unwrap();
+        let session: SessionId = "s1".parse().unwrap();
+        let wait = Duration::from_millis(300);
+        for first in [true, false] {
+            let start = crate::rt::Instant::now();
+            let found = slow.session_certs(&Silent, &fid, &session, wait).await;
+            assert!(matches!(found, Err(PersonaRejected::Unknown)));
+            assert_eq!(start.elapsed() >= wait, first);
         }
     }
 }
