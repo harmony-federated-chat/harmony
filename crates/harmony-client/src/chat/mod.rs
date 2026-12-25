@@ -134,6 +134,7 @@ pub async fn check_server(
         .await
         .map_err(|e| match e {
             crate::login::LoginError::Protocol(m) => ChatError::protocol(m),
+            crate::login::LoginError::Address(a) => ChatError::Address(a),
             other => ChatError::Transport(other.to_string()),
         })?;
     let wanted = SUPPORTED_VERSIONS.parse()?;

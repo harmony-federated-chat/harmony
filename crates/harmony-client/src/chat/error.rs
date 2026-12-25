@@ -284,6 +284,7 @@ impl From<LoginError> for ChatError {
                 Self::protocol(format!("the confirmation was not completed: {err}"))
             }
             LoginError::StepUpRequired { nonce } => Self::StepUpRequired { nonce },
+            LoginError::Address(refused) => Self::Address(refused),
             LoginError::Server { status, detail, .. } => Self::Api {
                 status,
                 code: ChatErrorCode::Other(format!("HTTP_{status}")),
@@ -308,6 +309,15 @@ pub type ChatResult<T> = Result<T, ChatError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_address_is_no_transport_fault() {
+        let err = ChatError::from(LoginError::Address(AddressError::Insecure));
+        assert!(
+            matches!(err, ChatError::Address(AddressError::Insecure)),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn spec_error_bodies_become_typed_errors() {
