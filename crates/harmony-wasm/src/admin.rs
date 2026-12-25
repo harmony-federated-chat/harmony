@@ -7,6 +7,7 @@
 //! `proof`, as in `account`.
 
 use harmony_client::chat::CreationPolicy;
+use harmony_client::chat::PersonaRejected;
 use harmony_client::login::{AccountClient, StepUpPrompt};
 use harmony_client::migration::MigrationClient;
 use harmony_client::personas::{self, Persona, PersonasClient};
@@ -33,7 +34,10 @@ export interface PersonaRecord {
   banner: string | null;
 }
 /** What a verified persona certificate presents. */
-export interface PersonaShown { pid: string; display_name: string | null; bio: string | null; avatar: string | null }
+export interface PersonaShown { pid: string; display_name: string | null; bio: string | null; avatar: string | null; banner: string | null }
+/** A persona that could not be checked: nothing of the account is to be shown for it. `unknown`:
+ * the certificates are not known yet, so another check later may pass. */
+export interface PersonaUnchecked { unchecked: true; unknown: boolean }
 /** An API key of a bot, without its secret. */
 export interface BotKeyRecord { id: string; name: string; hint: string; created_at: number; last_used_at: number | null }
 /** An automated actor of the account. */
@@ -458,8 +462,12 @@ impl ChatClient {
     }
 
     /// Checks the persona certificate `cert` found in `scope` (`chat:<community>` or `dm:<channel>`)
-    /// and returns what it presents, or `null` when it does not verify.
-    #[wasm_bindgen(js_name = verifyPersona, unchecked_return_type = "Promise<PersonaShown | null>")]
+    /// and returns what it presents. `null` when it is over (expired or too long-lived, so that
+    /// the account shows), a `PersonaUnchecked` when it cannot be checked.
+    #[wasm_bindgen(
+        js_name = verifyPersona,
+        unchecked_return_type = "Promise<PersonaShown | PersonaUnchecked | null>"
+    )]
     pub fn verify_persona(&self, cert: JsValue, scope: String) -> js_sys::Promise {
         let client = self.client.clone();
         future_to_promise(async move {
@@ -473,8 +481,13 @@ impl ChatClient {
                     "display_name": profile.display_name(),
                     "bio": profile.bio(),
                     "avatar": profile.avatar(),
+                    "banner": profile.banner(),
                 })),
-                Err(_) => Ok(JsValue::NULL),
+                Err(why) if why.shows_account() => Ok(JsValue::NULL),
+                Err(why) => json(&json!({
+                    "unchecked": true,
+                    "unknown": why == PersonaRejected::Unknown,
+                })),
             }
         })
     }
