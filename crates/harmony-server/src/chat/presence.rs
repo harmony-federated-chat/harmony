@@ -50,12 +50,39 @@ struct Conn {
     /// The connection was lost and the session may resume. Only the focus is kept (with no
     /// status), so that what the community is told meanwhile is replayed.
     gone: bool,
+    /// When the session began (a [`Presences::tick`]). A resume keeps it.
+    since: u64,
 }
 
 /// The live connections of actors to this server.
 #[derive(Debug, Default)]
 pub struct PresenceHub {
-    conns: Mutex<Conns>,
+    inner: Mutex<Presences>,
+}
+
+#[derive(Debug, Default)]
+struct Presences {
+    conns: Conns,
+    /// When each actor who is shown as offline was last seen otherwise. Only kept while a
+    /// session is old enough to have seen that.
+    went_offline: HashMap<String, u64>,
+    /// Orders the starts of sessions and the leaving of actors.
+    tick: u64,
+}
+
+impl Presences {
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Drops what no live session can have seen.
+    fn prune(&mut self) {
+        match self.conns.values().map(|c| c.since).min() {
+            Some(oldest) => self.went_offline.retain(|_, t| *t > oldest),
+            None => self.went_offline.clear(),
+        }
+    }
 }
 
 type Conns = HashMap<(String, String), Conn>;
@@ -76,44 +103,62 @@ fn effective_of(conns: &Conns, fid: &str) -> &'static str {
 }
 
 impl PresenceHub {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Conns> {
-        self.conns
+    fn lock(&self) -> std::sync::MutexGuard<'_, Presences> {
+        self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Applies `change` to the connections. Whether that changed what others see of `fid`.
-    fn change(&self, fid: &str, change: impl FnOnce(&mut Conns)) -> bool {
-        let mut conns = self.lock();
-        let before = effective_of(&conns, fid);
-        change(&mut conns);
-        effective_of(&conns, fid) != before
+    /// Applies `change` to the connections, noting when `fid` stops being shown as online.
+    /// Whether that changed what others see of `fid`. Every change of a status goes here.
+    fn change(&self, fid: &str, change: impl FnOnce(&mut Presences)) -> bool {
+        let mut inner = self.lock();
+        let before = effective_of(&inner.conns, fid);
+        change(&mut inner);
+        let after = effective_of(&inner.conns, fid);
+        if after != "offline" {
+            inner.went_offline.remove(fid);
+        } else if before != "offline" {
+            let now = inner.next_tick();
+            inner.went_offline.insert(fid.to_owned(), now);
+        }
+        inner.prune();
+        after != before
+    }
+
+    /// Whether `fid` stopped being shown as online after the device's session began.
+    fn went_offline_during(&self, fid: &str, session: &(String, String)) -> bool {
+        let inner = self.lock();
+        let since = inner.conns.get(session).map(|c| c.since);
+        since.is_some_and(|since| inner.went_offline.get(fid).is_some_and(|t| *t > since))
     }
 
     /// Drops the focus kept for a session that can no longer be resumed.
     pub(crate) fn expire(&self, fid: &str, session: &str) {
         let key = (fid.to_owned(), session.to_owned());
-        let mut conns = self.lock();
-        if conns.get(&key).is_some_and(|c| c.gone) {
-            conns.remove(&key);
+        let mut inner = self.lock();
+        if inner.conns.get(&key).is_some_and(|c| c.gone) {
+            inner.conns.remove(&key);
+            inner.prune();
         }
     }
 
     /// What others see for `fid`: the most active status of its connections.
     pub fn effective(&self, fid: &str) -> &'static str {
-        effective_of(&self.lock(), fid)
+        effective_of(&self.lock().conns, fid)
     }
 
     /// Whether the device has a live connection to this host.
     pub fn is_connected(&self, fid: &str, session: &str) -> bool {
         self.lock()
+            .conns
             .get(&(fid.to_owned(), session.to_owned()))
             .is_some_and(|c| !c.gone)
     }
 
     /// Ends the focus of `fid`'s devices on a community it left.
     pub(crate) fn unfocus(&self, fid: &str, community_id: &str) {
-        for ((f, _), conn) in self.lock().iter_mut() {
+        for ((f, _), conn) in &mut self.lock().conns {
             if f == fid && conn.focus.as_deref() == Some(community_id) {
                 conn.focus = None;
             }
@@ -123,6 +168,7 @@ impl PresenceHub {
     /// Sessions that focus `community_id`, also those that may resume.
     pub fn focused_on(&self, community_id: &str) -> Vec<(String, String)> {
         self.lock()
+            .conns
             .iter()
             .filter(|(_, c)| c.focus.as_deref() == Some(community_id))
             .map(|(k, _)| k.clone())
@@ -150,21 +196,28 @@ impl ChatState {
         let fid = key.0.clone();
         let before = self.presence().effective(&fid);
         // First the connection: nothing that fails afterwards may leave the device without one.
-        {
-            let mut conns = self.presence().lock();
-            let old = conns.get(&key);
+        self.presence().change(&fid, |inner| {
+            let old = inner.conns.get(&key);
+            // A new session, unless it resumes or only subscribes again.
+            let since = old.filter(|c| resumed || !c.gone).map(|c| c.since);
+            let status = old.filter(|_| !resumed).and_then(|c| c.status);
+            let focus = old.filter(|_| resumed).and_then(|c| c.focus.clone());
+            let since = since.unwrap_or_else(|| inner.next_tick());
             let conn = Conn {
-                status: old.filter(|_| !resumed).and_then(|c| c.status),
-                focus: old.filter(|_| resumed).and_then(|c| c.focus.clone()),
+                status,
+                focus,
                 gone: false,
+                since,
             };
-            conns.insert(key.clone(), conn);
-        }
+            inner.conns.insert(key.clone(), conn);
+        });
         match super::profile::is_bot(self, &fid).await {
             Ok(true) => {
-                if let Some(conn) = self.presence().lock().get_mut(&key) {
-                    conn.status.get_or_insert(Status::Online);
-                }
+                self.presence().change(&fid, |inner| {
+                    if let Some(conn) = inner.conns.get_mut(&key) {
+                        conn.status.get_or_insert(Status::Online);
+                    }
+                });
             }
             Ok(false) => {}
             Err(err) => tracing::warn!(
@@ -183,13 +236,13 @@ impl ChatState {
     pub async fn disconnect(&self, fid: &str, session: &str, resumable: bool) -> ChatResult<()> {
         let key = (fid.to_owned(), session.to_owned());
         let mut was_live = false;
-        let changed = self.presence().change(fid, |conns| {
-            if let Some(mut conn) = conns.remove(&key) {
+        let changed = self.presence().change(fid, |inner| {
+            if let Some(mut conn) = inner.conns.remove(&key) {
                 was_live = !conn.gone;
-                if resumable && conn.focus.is_some() {
+                if resumable {
                     conn.status = None;
                     conn.gone = true;
-                    conns.insert(key, conn);
+                    inner.conns.insert(key, conn);
                 }
             }
         });
@@ -232,7 +285,7 @@ impl ChatState {
                         ));
                     }
                 };
-                let connected = match self.presence().lock().get_mut(&key) {
+                let connected = match self.presence().lock().conns.get_mut(&key) {
                     Some(conn) => {
                         conn.focus.clone_from(&focus);
                         true
@@ -253,8 +306,8 @@ impl ChatState {
                     .ok_or_else(|| {
                         super::error::ChatError::validation("status", "unknown status")
                     })?;
-                let changed = self.presence().change(fid, |conns| {
-                    if let Some(conn) = conns.get_mut(&key) {
+                let changed = self.presence().change(fid, |inner| {
+                    if let Some(conn) = inner.conns.get_mut(&key) {
                         conn.status = Some(status);
                     }
                 });
@@ -267,10 +320,10 @@ impl ChatState {
     }
 
     /// Presence is pushed when it changes, and the `ready` snapshot only knows the communities
-    /// the device was in when it connected. So a device that focuses a community gets every
-    /// other member's status there, `offline` included, as it may have missed someone leaving
-    /// (communities of up to 1000, like `ready`), and the members who already focus it hear that
-    /// this device's actor is online.
+    /// the device was in when it connected. So a device that focuses a community gets the status
+    /// of every member there who is online, and `offline` for those who left since its session
+    /// began, as it may have missed that (communities of up to 1000, like `ready`). The members
+    /// who already focus it hear that this device's actor is online.
     async fn tell_presence_on_focus(
         &self,
         fid: &str,
@@ -280,10 +333,14 @@ impl ChatState {
         if access::member_count(self.pool(), community_id).await? > 1000 {
             return Ok(());
         }
+        let key = (fid.to_owned(), session.to_owned());
         let mut entries = Vec::new();
         for member in access::member_fids(self, community_id).await? {
             if member != fid {
                 let status = self.presence().effective(&member);
+                if status == "offline" && !self.presence().went_offline_during(&member, &key) {
+                    continue;
+                }
                 entries.push(json!({ "fid": member, "status": status }));
             }
         }
@@ -434,12 +491,13 @@ mod tests {
         let hub = PresenceHub::default();
         assert_eq!(hub.effective("a@x.org"), "offline");
         let put = |s: &str, status| {
-            hub.lock().insert(
+            hub.lock().conns.insert(
                 ("a@x.org".into(), s.into()),
                 Conn {
                     status,
                     focus: None,
                     gone: false,
+                    since: 0,
                 },
             );
         };
@@ -453,5 +511,38 @@ mod tests {
         assert_eq!(hub.effective("a@x.org"), "dnd");
         put("4", Some(Status::Online));
         assert_eq!(hub.effective("a@x.org"), "online");
+    }
+
+    #[test]
+    fn who_left_is_forgotten_once_no_session_is_older() {
+        let hub = PresenceHub::default();
+        let key = |f: &str| (f.to_owned(), "s".to_owned());
+        let join = |f: &str| {
+            hub.change(f, |inner| {
+                let since = inner.next_tick();
+                let conn = Conn {
+                    status: Some(Status::Online),
+                    focus: None,
+                    gone: false,
+                    since,
+                };
+                inner.conns.insert(key(f), conn);
+            });
+        };
+        let leave = |f: &str| {
+            hub.change(f, |inner| {
+                inner.conns.remove(&key(f));
+            });
+        };
+        join("old");
+        join("a");
+        leave("a");
+        join("young");
+        assert!(hub.went_offline_during("a", &key("old")));
+        assert!(!hub.went_offline_during("a", &key("young")));
+        leave("old");
+        assert!(!hub.lock().went_offline.contains_key("a"));
+        leave("young");
+        assert!(hub.lock().went_offline.is_empty());
     }
 }

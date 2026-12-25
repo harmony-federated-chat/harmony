@@ -340,3 +340,93 @@ async fn focusing_names_the_members_who_are_offline_too() {
     focus(&bob, Some(&id)).await;
     assert_eq!(told(&w, &bob, &bob), Vec::<String>::new());
 }
+
+async fn focus(w: &World, u: &User, community: Option<&str>) {
+    w.handle
+        .command(
+            &u.fid,
+            &u.session,
+            "focus",
+            &json!({ "community_id": community }),
+        )
+        .await
+        .unwrap();
+}
+
+/// Only who went away during this session is named: nobody else can show as online here, and
+/// a large community must not answer every `focus` with all its members.
+#[tokio::test]
+async fn focusing_names_only_who_went_offline_during_the_session() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.join(&alice, &id, &carol).await;
+    // Carol came and left before Bob's session began; Alice never came.
+    w.handle.unsubscribe(&bob.fid, &bob.session).await.unwrap();
+    w.online(&carol).await;
+    w.handle
+        .unsubscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    w.online(&bob).await;
+
+    w.events.clear();
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &carol), Vec::<String>::new());
+    assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
+
+    // Coming and going invisibly changes nothing that could be noticed.
+    focus(&w, &bob, None).await;
+    w.handle
+        .subscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    set(&w, &carol, "invisible").await;
+    w.events.clear();
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &carol), Vec::<String>::new());
+    w.handle
+        .unsubscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &carol), Vec::<String>::new());
+}
+
+/// The session starts when the device connects, not when it resumes.
+#[tokio::test]
+async fn who_left_while_nobody_focused_is_named_offline_also_after_a_resume() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    focus(&w, &bob, None).await;
+
+    // Each way of going away, with Bob's line up or down meanwhile.
+    for (way, lost) in [
+        ("unsubscribe", false),
+        ("lost", true),
+        ("invisible", true),
+        ("unsubscribe", true),
+    ] {
+        w.online(&alice).await;
+        if lost {
+            w.handle.disconnected(&key(&bob)).await;
+        }
+        match way {
+            "unsubscribe" => w
+                .handle
+                .unsubscribe(&alice.fid, &alice.session)
+                .await
+                .unwrap(),
+            "lost" => w.handle.disconnected(&key(&alice)).await,
+            _ => set(&w, &alice, "invisible").await,
+        }
+        if lost {
+            resume(&w, &bob).await;
+        }
+        w.events.clear();
+        focus(&w, &bob, Some(&id)).await;
+        assert_eq!(told(&w, &bob, &alice), ["offline"], "{way} {lost}");
+        focus(&w, &bob, None).await;
+    }
+}
