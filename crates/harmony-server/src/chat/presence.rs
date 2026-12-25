@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{access, error::ChatResult, state::ChatState};
 
@@ -52,6 +52,29 @@ struct Conn {
     gone: bool,
     /// When the session began (a [`Presences::tick`]). A resume keeps it.
     since: u64,
+    /// When each community the session focused before was last heard of (at most
+    /// [`TOLD_MAX`]). Kept and lost together with `since`.
+    told: HashMap<String, u64>,
+}
+
+/// How many communities a session remembers hearing of. One that is forgotten is heard of from
+/// the start of the session again, which only says more than needed.
+const TOLD_MAX: usize = 256;
+
+impl Conn {
+    /// Changes the focus at `now`. What happened in the community focused until now was sent.
+    fn refocus(&mut self, focus: Option<String>, now: u64) {
+        let Some(old) = std::mem::replace(&mut self.focus, focus) else {
+            return;
+        };
+        self.told.insert(old, now);
+        if self.told.len() > TOLD_MAX {
+            let oldest = self.told.iter().min_by_key(|(_, t)| **t);
+            if let Some(oldest) = oldest.map(|(id, _)| id.clone()) {
+                self.told.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// The live connections of actors to this server.
@@ -126,11 +149,23 @@ impl PresenceHub {
         after != before
     }
 
-    /// Whether `fid` stopped being shown as online after the device's session began.
-    fn went_offline_during(&self, fid: &str, session: &(String, String)) -> bool {
-        let inner = self.lock();
-        let since = inner.conns.get(session).map(|c| c.since);
-        since.is_some_and(|since| inner.went_offline.get(fid).is_some_and(|t| *t > since))
+    /// Whether `fid` stopped being shown as online after `heard` (a [`Presences::tick`]).
+    fn went_offline_after(&self, fid: &str, heard: u64) -> bool {
+        self.lock()
+            .went_offline
+            .get(fid)
+            .is_some_and(|t| *t > heard)
+    }
+
+    /// Sets what the device focuses. For a community, when it was last told about it (when the
+    /// session began, if never). `None` for no community, or an unknown connection.
+    fn focus(&self, key: &(String, String), focus: Option<String>) -> Option<u64> {
+        let mut inner = self.lock();
+        let now = inner.next_tick();
+        let conn = inner.conns.get_mut(key)?;
+        conn.refocus(focus, now);
+        let community = conn.focus.as_ref()?;
+        Some(conn.told.get(community).copied().unwrap_or(conn.since))
     }
 
     /// Drops the focus kept for a session that can no longer be resumed.
@@ -158,9 +193,11 @@ impl PresenceHub {
 
     /// Ends the focus of `fid`'s devices on a community it left.
     pub(crate) fn unfocus(&self, fid: &str, community_id: &str) {
-        for ((f, _), conn) in &mut self.lock().conns {
+        let mut inner = self.lock();
+        let now = inner.next_tick();
+        for ((f, _), conn) in &mut inner.conns {
             if f == fid && conn.focus.as_deref() == Some(community_id) {
-                conn.focus = None;
+                conn.refocus(None, now);
             }
         }
     }
@@ -197,18 +234,22 @@ impl ChatState {
         let before = self.presence().effective(&fid);
         // First the connection: nothing that fails afterwards may leave the device without one.
         self.presence().change(&fid, |inner| {
+            let now = inner.next_tick();
             let old = inner.conns.get(&key);
-            // A new session, unless it resumes or only subscribes again.
-            let since = old.filter(|c| resumed || !c.gone).map(|c| c.since);
             let status = old.filter(|_| !resumed).and_then(|c| c.status);
-            let focus = old.filter(|_| resumed).and_then(|c| c.focus.clone());
-            let since = since.unwrap_or_else(|| inner.next_tick());
-            let conn = Conn {
-                status,
-                focus,
+            // A new session, unless it resumes or only subscribes again.
+            let mut conn = old.filter(|c| resumed || !c.gone).cloned().unwrap_or(Conn {
+                status: None,
+                focus: None,
                 gone: false,
-                since,
-            };
+                since: now,
+                told: HashMap::new(),
+            });
+            conn.status = status;
+            conn.gone = false;
+            if !resumed {
+                conn.refocus(None, now);
+            }
             inner.conns.insert(key.clone(), conn);
         });
         match super::profile::is_bot(self, &fid).await {
@@ -285,15 +326,9 @@ impl ChatState {
                         ));
                     }
                 };
-                let connected = match self.presence().lock().conns.get_mut(&key) {
-                    Some(conn) => {
-                        conn.focus.clone_from(&focus);
-                        true
-                    }
-                    None => false,
-                };
-                if let (true, Some(community)) = (connected, focus) {
-                    self.tell_presence_on_focus(fid, session, &community)
+                let heard = self.presence().focus(&key, focus.clone());
+                if let (Some(heard), Some(community)) = (heard, focus) {
+                    self.tell_presence_on_focus(fid, session, &community, heard)
                         .await?;
                 }
                 Ok(())
@@ -321,24 +356,24 @@ impl ChatState {
 
     /// Presence is pushed when it changes, and the `ready` snapshot only knows the communities
     /// the device was in when it connected. So a device that focuses a community gets the status
-    /// of every member there who is online, and `offline` for those who left since its session
-    /// began, as it may have missed that (communities of up to 1000, like `ready`). The members
-    /// who already focus it hear that this device's actor is online.
+    /// of every member there who is online, and `offline` for those who left after `heard`, as it
+    /// may have missed that (communities of up to 1000, like `ready`). The members who already
+    /// focus it hear that this device's actor is online.
     async fn tell_presence_on_focus(
         &self,
         fid: &str,
         session: &str,
         community_id: &str,
+        heard: u64,
     ) -> ChatResult<()> {
         if access::member_count(self.pool(), community_id).await? > 1000 {
             return Ok(());
         }
-        let key = (fid.to_owned(), session.to_owned());
         let mut entries = Vec::new();
         for member in access::member_fids(self, community_id).await? {
             if member != fid {
                 let status = self.presence().effective(&member);
-                if status == "offline" && !self.presence().went_offline_during(&member, &key) {
+                if status == "offline" && !self.presence().went_offline_after(&member, heard) {
                     continue;
                 }
                 entries.push(json!({ "fid": member, "status": status }));
@@ -354,18 +389,37 @@ impl ChatState {
             .position(|e| e["fid"] == fid)
             .map(|i| entries.remove(i));
         for data in entries {
-            self.publish_session(fid, session, "presence.update", data)
-                .await;
+            self.publish_current(fid, session, data).await?;
         }
         if let Some(data) = own {
-            self.publish_session(fid, session, "presence.update", data.clone())
-                .await;
+            self.publish_current(fid, session, data.clone()).await?;
             for (f, s) in self.presence().focused_on(community_id) {
                 if f != fid {
-                    self.publish_session(&f, &s, "presence.update", data.clone())
-                        .await;
+                    self.publish_current(&f, &s, data.clone()).await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Sends a presence entry read a moment ago to one device, unless the status changed since:
+    /// whoever changed it was told then. One that changes while it is sent is sent again, so
+    /// the older status does not arrive last.
+    async fn publish_current(&self, to: &str, session: &str, data: Value) -> ChatResult<()> {
+        let fid = data["fid"].as_str().unwrap_or_default().to_owned();
+        let status = self.presence().effective(&fid);
+        if data["status"] != status {
+            return Ok(());
+        }
+        self.publish_session(to, session, "presence.update", data)
+            .await;
+        let newer = self.presence().effective(&fid);
+        if newer != status {
+            let mut entry = [json!({ "fid": fid, "status": newer })];
+            self.decorate_presences(&mut entry).await?;
+            let [data] = entry;
+            self.publish_session(to, session, "presence.update", data)
+                .await;
         }
         Ok(())
     }
@@ -498,6 +552,7 @@ mod tests {
                     focus: None,
                     gone: false,
                     since: 0,
+                    told: HashMap::new(),
                 },
             );
         };
@@ -525,6 +580,7 @@ mod tests {
                     focus: None,
                     gone: false,
                     since,
+                    told: HashMap::new(),
                 };
                 inner.conns.insert(key(f), conn);
             });
@@ -534,12 +590,16 @@ mod tests {
                 inner.conns.remove(&key(f));
             });
         };
+        let during = |f: &str, session: &str| {
+            let since = hub.lock().conns[&key(session)].since;
+            hub.went_offline_after(f, since)
+        };
         join("old");
         join("a");
         leave("a");
         join("young");
-        assert!(hub.went_offline_during("a", &key("old")));
-        assert!(!hub.went_offline_during("a", &key("young")));
+        assert!(during("a", "old"));
+        assert!(!during("a", "young"));
         leave("old");
         assert!(!hub.lock().went_offline.contains_key("a"));
         leave("young");

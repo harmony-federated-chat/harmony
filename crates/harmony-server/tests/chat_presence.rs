@@ -430,3 +430,99 @@ async fn who_left_while_nobody_focused_is_named_offline_also_after_a_resume() {
         focus(&w, &bob, None).await;
     }
 }
+
+/// What a focus was answered with, or what was heard while focused, is not told again.
+#[tokio::test]
+async fn focusing_again_does_not_name_who_the_session_heard_of_already() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.join(&alice, &id, &carol).await;
+    w.online(&alice).await;
+    w.online(&carol).await;
+    focus(&w, &bob, None).await;
+    w.handle
+        .unsubscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    w.events.clear();
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &alice), ["offline"]);
+    // Carol leaves while Bob looks on, so he hears it then.
+    w.events.clear();
+    w.handle
+        .unsubscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    assert_eq!(told(&w, &bob, &carol), ["offline"]);
+
+    w.events.clear();
+    focus(&w, &bob, Some(&id)).await;
+    focus(&w, &bob, None).await;
+    focus(&w, &bob, Some(&id)).await;
+    w.handle.disconnected(&key(&bob)).await;
+    resume(&w, &bob).await;
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &alice), Vec::<String>::new());
+    assert_eq!(told(&w, &bob, &carol), Vec::<String>::new());
+}
+
+/// Nothing of a community is heard after leaving it, also when joining again.
+#[tokio::test]
+async fn who_left_while_out_of_the_community_is_named_offline_on_coming_back() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.join(&alice, &id, &carol).await;
+    w.online(&carol).await;
+    focus(&w, &bob, Some(&id)).await;
+    let (status, body) = w
+        .delete(&bob, &format!("/communities/{id}/members/@me"))
+        .await;
+    assert!(status.is_success(), "{body}");
+    w.handle
+        .unsubscribe(&carol.fid, &carol.session)
+        .await
+        .unwrap();
+    w.join(&alice, &id, &bob).await;
+    w.events.clear();
+    focus(&w, &bob, Some(&id)).await;
+    assert_eq!(told(&w, &bob, &carol), ["offline"]);
+}
+
+/// Somebody who comes back while the answer to a focus is being sent ends up as online.
+#[tokio::test]
+async fn coming_online_during_the_answer_to_a_focus_is_not_undone_by_it() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let id = club(&w, &alice, &bob).await;
+    w.join(&alice, &id, &carol).await;
+    focus(&w, &bob, None).await;
+    for u in [&alice, &carol] {
+        w.online(u).await;
+        w.handle.unsubscribe(&u.fid, &u.session).await.unwrap();
+        w.handle.subscribe(&u.fid, &u.session).await.unwrap();
+    }
+    w.events.clear();
+
+    // The first entry of the answer is held back while both come online.
+    w.events.hold(Some("presence.update"));
+    let release = async {
+        let held = async |n: usize| {
+            while w.events.waiting() < n {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        held(1).await;
+        let both = async { tokio::join!(set(&w, &alice, "online"), set(&w, &carol, "online")) };
+        tokio::join!(both, async {
+            held(3).await;
+            w.events.hold(None);
+        });
+    };
+    tokio::join!(focus(&w, &bob, Some(&id)), release);
+
+    for u in [&alice, &carol] {
+        assert_eq!(told(&w, &bob, u).last().unwrap(), "online");
+    }
+}
