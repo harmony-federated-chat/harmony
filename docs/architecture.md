@@ -248,6 +248,22 @@ writes what differs, so it is a no-op on later starts. It makes sure that:
   link (valid 7 days) to register a passkey. Find it with
   `podman compose logs harmony | grep "ADMIN SETUP"`.
 
+### Profile pictures
+
+The picture of an account's main profile is also its picture at the bundled Pocket ID, one way
+only (`idp::picture`): setting or changing it sends the stored WebP with
+`PUT /api/users/{id}/profile-picture` (Pocket ID crops and scales it), removing it resets the
+default there with `DELETE`. Pocket ID 3 has these routes below `/api/admin`, which is tried
+first. Pictures of personas, bots, communities and accounts of other servers are never sent.
+
+One background task sends, so no request waits for Pocket ID. It compares each account's picture
+with the one it last sent (table `idp_pictures`) when a picture changes, at the start and every
+six hours, so changes missed while either side was down arrive later, as do pictures set before
+this existed. An account that has no picture here and never got one from this server keeps what it
+has at Pocket ID. After a failure it tries again after 5 s, 30 s, 2 and 10 minutes, then logs one
+warning and waits for the next change or the six-hourly pass. A picture changed only at Pocket ID
+stays until it changes here again.
+
 ### Signup through an invite link
 
 A community invite or a personal DM link (`https://<host>/invite/<code>`) also creates accounts,

@@ -120,6 +120,8 @@ impl harmony_server::signup::SignupIssuer for FakeSignup {
 
 pub struct World {
     pub app: Router,
+    /// The server state behind `app`, to start background tasks on.
+    pub state: AppState,
     pub signup: Arc<FakeSignup>,
     pub events: Arc<RecordingEvents>,
     pub tokens: Arc<StaticTokens>,
@@ -319,9 +321,10 @@ impl World {
             extensions.push(extension);
             voice
         });
-        let app = harmony_server::router_with(state, extensions);
+        let app = harmony_server::router_with(state.clone(), extensions);
         Some(Self {
             app,
+            state,
             signup,
             events,
             tokens,

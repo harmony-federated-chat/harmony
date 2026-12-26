@@ -217,6 +217,7 @@ struct Inner {
     federation: Arc<crate::federation::Federation>,
     device_approval: bool,
     gateway: crate::gateway::WeakGateway,
+    picture_changed: Arc<tokio::sync::Notify>,
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -252,6 +253,7 @@ impl ChatState {
                 federation: Arc::clone(&state.federation),
                 device_approval: services.device_approval,
                 gateway: state.gateway.downgrade(),
+                picture_changed: Arc::clone(&state.picture_changed),
             }),
         }
     }
@@ -267,6 +269,11 @@ impl ChatState {
 
     pub(crate) fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    /// Has a changed main profile picture sent on to the bundled identity provider.
+    pub(crate) fn picture_changed(&self) {
+        self.inner.picture_changed.notify_one();
     }
 
     pub(crate) fn admins(&self) -> &Arc<dyn super::creation::ServerAdmins> {

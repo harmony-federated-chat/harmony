@@ -93,6 +93,10 @@ async fn run() -> Result<(), String> {
     }
     identity.spawn_renewal(pool, state.gateway.hub().clone());
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
+    let _pictures = harmony_server::idp::picture::spawn(
+        &state,
+        harmony_server::idp::picture::Policy::default(),
+    );
     if let Err(err) = state.federation.keep_known_servers().await {
         tracing::warn!(error = %err, "cannot read which other servers are known");
     }

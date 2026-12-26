@@ -49,6 +49,8 @@ pub struct AppState {
     pub(crate) warned_shared_address: Arc<std::sync::atomic::AtomicBool>,
     /// Held from the check that another administrator remains until one is removed.
     pub(crate) admin_removal: Arc<tokio::sync::Mutex<()>>,
+    /// Told when a main profile picture changed ([`crate::idp::picture`]).
+    pub(crate) picture_changed: Arc<tokio::sync::Notify>,
     /// The extensions that store messages, for migrations (core §12).
     pub migration: Arc<crate::migration::Migration>,
     /// The voice media server, when one is running (started by the binary from
@@ -128,6 +130,7 @@ impl AppState {
             start_limits: Arc::new(crate::chat::RateLimiter::default()),
             warned_shared_address: Arc::default(),
             admin_removal: Arc::default(),
+            picture_changed: Arc::default(),
             voice_sfu: None,
             migration,
         }

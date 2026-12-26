@@ -285,6 +285,9 @@ async fn update_profile(
     .bind(&stored.banner)
     .execute(state.pool())
     .await?;
+    if body.avatar.is_some() {
+        state.picture_changed();
+    }
     let profile = profile_value(&state, &caller.fid).await?;
     // The actor's other devices show the new name and picture without a restart.
     state
