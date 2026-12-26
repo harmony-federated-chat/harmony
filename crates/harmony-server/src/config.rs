@@ -231,6 +231,9 @@ pub struct ChatConfig {
     /// Whether accepting an invite without an account may start signup on this host (spec
     /// §10.1). The signup flow itself comes later. Default true.
     pub allow_invite_signups: bool,
+    /// Whether `/invite/<code>` carries the community's name and picture for link preview cards.
+    /// Default true.
+    pub invite_previews: bool,
     /// Who may create communities on this server. An administrator can change it at runtime;
     /// that override is kept in the database and wins over this value.
     pub creation: CreationPolicy,
@@ -357,6 +360,7 @@ impl Default for ChatConfig {
             max_members: 10_000,
             local_communities_only: false,
             allow_invite_signups: true,
+            invite_previews: true,
             creation: CreationPolicy::default(),
             dm_request_per_sender_hour: 30,
             dm_request_per_server_hour: 300,
@@ -458,6 +462,7 @@ struct FileConfig {
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
+    invite_previews: Option<bool>,
     community_creation_local: Option<String>,
     community_creation_foreign: Option<String>,
     community_creation_foreign_allow: Option<Vec<String>>,
@@ -1054,6 +1059,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             self.file.allow_invite_signups,
             true,
         );
+        let invite_previews = self.flag("HARMONY_INVITE_PREVIEWS", self.file.invite_previews, true);
         let local = match self.text(
             "HARMONY_COMMUNITY_CREATION_LOCAL",
             self.file.community_creation_local.as_ref(),
@@ -1145,6 +1151,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
             local_communities_only,
             allow_invite_signups,
+            invite_previews,
             creation,
             dm_request_per_sender_hour: u32::try_from(dm_request_per_sender_hour)
                 .unwrap_or(u32::MAX),

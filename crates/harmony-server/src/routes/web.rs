@@ -3,12 +3,12 @@
 
 //! The static web client and the fallback for unknown routes.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -25,7 +25,41 @@ const RESERVED_PREFIXES: [&str; 3] = ["/.p2/", "/.well-known/", "/download/"];
 #[derive(Clone)]
 pub struct WebService {
     files: ServeDir<ServeFile>,
+    index: Arc<str>,
     policy: HeaderValue,
+}
+
+impl WebService {
+    /// The text of `index.html`, as read at the start.
+    pub(super) fn index(&self) -> &str {
+        &self.index
+    }
+
+    /// `html`, made from [`Self::index`] for one request, with the headers of the web client.
+    pub(super) fn page(&self, html: String) -> Response {
+        let mut response = (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            html,
+        )
+            .into_response();
+        self.secure(response.headers_mut());
+        response
+    }
+
+    fn secure(&self, headers: &mut HeaderMap) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, self.policy.clone());
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
 }
 
 /// The web client service, or `None` (API only) if `dir` has no `index.html`.
@@ -38,6 +72,7 @@ pub fn service(dir: &Path) -> Option<WebService> {
     Some(WebService {
         files: ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
         policy: policy(&index),
+        index: index.into(),
     })
 }
 
@@ -71,19 +106,10 @@ pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
         || path == "/.p2"
         || path == "/.well-known";
     match web {
-        Some(web) if !reserved => match web.files.oneshot(request).await {
+        Some(web) if !reserved => match web.files.clone().oneshot(request).await {
             Ok(response) => {
                 let mut response = response.map(Body::new);
-                let headers = response.headers_mut();
-                headers.insert(header::CONTENT_SECURITY_POLICY, web.policy);
-                headers.insert(
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                headers.insert(
-                    header::REFERRER_POLICY,
-                    HeaderValue::from_static("no-referrer"),
-                );
+                web.secure(response.headers_mut());
                 response
             }
             Err(never) => match never {},

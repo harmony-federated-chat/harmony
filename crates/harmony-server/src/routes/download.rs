@@ -394,7 +394,7 @@ fn url(name: &str) -> String {
 }
 
 /// Everything but the unreserved characters of RFC 3986.
-fn percent_encode(text: &str) -> String {
+pub(super) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {

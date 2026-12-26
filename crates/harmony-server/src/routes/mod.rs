@@ -7,6 +7,7 @@
 //! - `/.well-known/`: discovery (§5.2), see [`discovery`].
 //! - `/.p2/core/v1/`: core routes, see [`core`].
 //! - `/download`: the desktop app, see [`download`].
+//! - `/invite/<code>`: the web client, with tags for link previews, see [`link_preview`].
 //! - `/.p2/<extension>/...`: extensions, mounted from [`builtin_extensions`].
 //! - everything else: the static web client, see [`web`].
 //!
@@ -24,6 +25,7 @@ mod idcert;
 mod invite_page;
 pub(crate) use invite_page::client_key_private;
 mod keymaterial;
+mod link_preview;
 mod migration;
 mod personas;
 mod rawr;
@@ -146,9 +148,10 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         ));
     // An invite link in a browser opens the web client, which joins for a signed-in person. A
     // server without one (API only) shows its own page there.
-    if web.is_none() {
-        app = app.route("/invite/{code}", get(invite_page::page));
-    }
+    app = match &web {
+        Some(web) => app.merge(link_preview::routes(web.clone())),
+        None => app.route("/invite/{code}", get(invite_page::page)),
+    };
     // Extensions are checked and mounted through the registry (core §13).
     let registry =
         ExtensionRegistry::new(extensions).unwrap_or_else(|e| panic!("invalid extension set: {e}"));
