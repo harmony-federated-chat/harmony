@@ -2616,6 +2616,17 @@ async fn a_community_listed_from_another_server_opens_there() {
     let opened = fresh.get_community(&view.community.id).await.unwrap();
     assert_eq!(opened.community.id, view.community.id);
     fresh.close();
+
+    // The desktop app shows it from the space list alone and opens it at once, before anything
+    // connected b.test: that connects it, and does not ask the home server.
+    let (fresh, _ev) = start("a.test", &alice, &urls, &directory).await;
+    let spaces = fresh.list_spaces().await.unwrap();
+    assert!(spaces.iter().any(|s| s.id == view.community.id));
+    let opened = fresh.get_community(&view.community.id).await.unwrap();
+    assert_eq!(opened.community.id, view.community.id);
+    let members = fresh.all_members(&view.community.id).await.unwrap();
+    assert_eq!(members.len(), 2);
+    fresh.close();
     bob_c.close();
 }
 

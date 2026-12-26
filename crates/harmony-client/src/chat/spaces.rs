@@ -234,6 +234,22 @@ impl<S: ClientStorage> Registry<S> {
         self.put(&entry(host, id, position)).await
     }
 
+    /// The connection of the server that object `id` is known to live on, opened when there is
+    /// none yet: the space list names communities before their servers are connected. `None`
+    /// for an ID nobody placed.
+    pub(crate) async fn reach(self: &Arc<Self>, id: &str) -> ChatResult<Option<Arc<Inner<S>>>> {
+        if let Some(host) = self.for_id(id) {
+            return Ok(Some(host));
+        }
+        let Some(domain) = self.host_of(id) else {
+            return Ok(None);
+        };
+        crate::rt::timeout(ANSWER, self.host(&domain))
+            .await
+            .unwrap_or_else(|_| Err(ChatError::Transport(format!("{domain} does not answer"))))
+            .map(Some)
+    }
+
     /// The communities `domain` says the actor is in, connecting to it first.
     async fn communities_of(self: &Arc<Self>, domain: &str) -> ChatResult<Vec<Community>> {
         let ask = async {

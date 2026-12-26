@@ -744,7 +744,6 @@ impl<S: ClientStorage> ChatClient<S> {
         // So that no other server can claim them.
         all.retain(|c| self.inner.route_own(&c.id));
         let spaces = self.list_spaces().await?;
-        self.registry.route_spaces(&spaces);
         let mut domains: std::collections::BTreeSet<String> = spaces
             .iter()
             .filter(|s| s.kind == "community" && s.host != self.registry.home_domain)
@@ -780,13 +779,15 @@ impl<S: ClientStorage> ChatClient<S> {
         self.registry.unavailable()
     }
 
-    /// A community with the channels the caller can view.
+    /// A community with the channels the caller can view. Connects its server when that is
+    /// known (from the space list) and not connected yet.
     ///
     /// # Errors
     ///
     /// On any API error.
     pub async fn get_community(&self, id: &str) -> ChatResult<CommunityView> {
-        let host = self.on(id);
+        let reached = self.registry.reach(id).await?;
+        let host = reached.unwrap_or_else(|| Arc::clone(&self.inner));
         let mut view: CommunityView = host
             .api
             .typed(Method::GET, &api_path!("/communities/{}", id), &[], None)
@@ -2509,6 +2510,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .typed(Method::GET, "/me/spaces", &[], None)
             .await?;
+        self.registry.route_spaces(&page.items);
         Ok(page.items)
     }
 

@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Client library: opening a community of another server right after the start connects that server, instead of asking the home server and failing with "not found".
 - Server: the answer to `focus` also names, as offline, the members who left since the device's session began, so someone who left while the community was not in view no longer shows as online.
 - Client library and web bindings: the client holds the wished presence status (`ChatClientConfig::status`, the fourth argument of `ChatClient.start`), and sends it to every host after each `ready` and resume. The community focused is sent again the same way; apps need not do it.
 - Server: a connection has no status until its first `presence.set`, so an invisible person is no longer shown as online while a device connects; the same holds after a resume, which now keeps the focus so that missed presence events are replayed. Bots count as online at once. **A client has to send `presence.set` after `ready` and after a resume, also for `online`.**
