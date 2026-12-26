@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
-use harmony_server::chat::{now_ms, perms};
+use harmony_server::chat::{b64u, now_ms, perms};
 use serde_json::{Value, json};
 
 struct Club {
@@ -851,4 +851,137 @@ async fn the_sweep_repairs_scopes_and_forgets_ended_timeouts() {
             .await
             .unwrap();
     assert_eq!(left, ["new@example.org"]);
+}
+
+/// Reacts to `mid` with `tag`, naming `attachments`.
+async fn react(
+    w: &World,
+    u: &User,
+    c: &Club,
+    mid: &str,
+    tag: u8,
+    attachments: &[&str],
+) -> (StatusCode, Value) {
+    let mut e = w.envelope(u, &c.general, &c.group, 0);
+    e.kind = "reaction".into();
+    e.target_id = Some(mid.to_owned());
+    e.reaction_tag = Some(b64u(&[tag; 16]));
+    e.attachment_ids = attachments.iter().map(|a| (*a).to_owned()).collect();
+    w.sign(u, &c.general, &mut e);
+    let path = format!("/channels/{}/messages/{mid}/reactions", c.general);
+    w.put(u, &path, serde_json::to_value(e).unwrap()).await
+}
+
+async fn unreact(w: &World, u: &User, c: &Club, mid: &str, tag: u8) {
+    let tag = b64u(&[tag; 16]);
+    let path = format!("/channels/{}/messages/{mid}/reactions/{tag}/@me", c.general);
+    ok(&w.delete(u, &path).await);
+}
+
+/// The message or reaction a blob belongs to; `None` if there is no such blob.
+async fn owner_of(w: &World, blob: &str) -> Option<Option<String>> {
+    sqlx::query_scalar("SELECT message_id FROM chat_attachments WHERE id = $1")
+        .bind(blob)
+        .fetch_optional(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// The picture of a reaction (spec §5.11) lives as long as somebody has that reaction, and
+/// nobody can take over the attachment of somebody else's message.
+#[tokio::test]
+async fn the_picture_of_a_reaction_is_shared_by_those_who_have_it() {
+    let w = world!();
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&bob, &carol]).await;
+    let mid = say(&w, &alice, &c.general, &c.group).await;
+
+    let picture = blob(&w, &bob, &c.general).await;
+    // Not of somebody else's upload, and not of more than one.
+    refused(
+        &react(&w, &carol, &c, &mid, 1, &[&picture]).await,
+        "VALIDATION_FAILED",
+    );
+    let more = blob(&w, &bob, &c.general).await;
+    refused(
+        &react(&w, &bob, &c, &mid, 1, &[&picture, &more]).await,
+        "VALIDATION_FAILED",
+    );
+    let first = react(&w, &bob, &c, &mid, 1, &[&picture]).await;
+    ok(&first);
+    let first = first.1["id"].as_str().unwrap().to_owned();
+    assert_eq!(owner_of(&w, &picture).await, Some(Some(first)));
+
+    // Others join with the same picture, but only the same reaction.
+    refused(
+        &react(&w, &carol, &c, &mid, 2, &[&picture]).await,
+        "VALIDATION_FAILED",
+    );
+    let second = react(&w, &carol, &c, &mid, 1, &[&picture]).await;
+    ok(&second);
+    let second = second.1["id"].as_str().unwrap().to_owned();
+
+    // The first one leaves: the picture stays for the other. Then it goes with the last.
+    unreact(&w, &bob, &c, &mid, 1).await;
+    assert_eq!(owner_of(&w, &picture).await, Some(Some(second)));
+    unreact(&w, &carol, &c, &mid, 1).await;
+    assert_eq!(owner_of(&w, &picture).await, None);
+
+    // An attachment of a message is not to be had by reacting with it.
+    let file = blob(&w, &alice, &c.general).await;
+    let mut env = w.envelope(&alice, &c.general, &c.group, 0);
+    env.attachment_ids = vec![file.clone()];
+    w.sign(&alice, &c.general, &mut env);
+    let sent = w.send_envelope(&alice, &c.general, &env).await;
+    ok(&sent);
+    let with_file = sent.1["id"].as_str().unwrap().to_owned();
+    for u in [&alice, &bob] {
+        refused(
+            &react(&w, u, &c, &with_file, 1, &[&file]).await,
+            "VALIDATION_FAILED",
+        );
+    }
+    assert_eq!(owner_of(&w, &file).await, Some(Some(with_file.clone())));
+
+    // It goes with the message too.
+    let picture = blob(&w, &bob, &c.general).await;
+    ok(&react(&w, &bob, &c, &with_file, 3, &[&picture]).await);
+    let path = format!("/channels/{}/messages/{with_file}", c.general);
+    ok(&w.delete(&alice, &path).await);
+    assert_eq!(owner_of(&w, &picture).await, None);
+}
+
+/// A picture with a reaction is an upload like any other: `ATTACH_FILES` and the host rules hold.
+/// Joining a reaction uploads nothing and needs neither.
+#[tokio::test]
+async fn a_picture_with_a_reaction_obeys_the_attachment_rules() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let mid = say(&w, &alice, &c.general, &c.group).await;
+    let theirs = blob(&w, &alice, &c.general).await;
+    ok(&react(&w, &alice, &c, &mid, 1, &[&theirs]).await);
+
+    let rules = format!("/communities/{}/automod", c.id);
+    let new_member = json!({ "host_rules": { "enabled": true, "actions": ["block"],
+        "new_member": { "seconds": 3600, "block_attachments": true } } });
+    ok(&w.put(&alice, &rules, new_member).await);
+    let picture = blob(&w, &bob, &c.general).await;
+    refused(
+        &react(&w, &bob, &c, &mid, 2, &[&picture]).await,
+        "AUTOMOD_BLOCKED",
+    );
+    ok(&react(&w, &bob, &c, &mid, 3, &[]).await);
+    ok(&react(&w, &bob, &c, &mid, 1, &[&theirs]).await);
+    unreact(&w, &bob, &c, &mid, 1).await;
+
+    let off = json!({ "host_rules": { "enabled": false } });
+    ok(&w.put(&alice, &rules, off).await);
+    let denied = ow("role", &c.id, 0, perms::ATTACH_FILES);
+    ok(&set(&w, &alice, &c.general, &[denied]).await);
+    refused(
+        &react(&w, &bob, &c, &mid, 2, &[&picture]).await,
+        "MISSING_PERMISSION",
+    );
+    ok(&react(&w, &bob, &c, &mid, 1, &[&theirs]).await);
 }

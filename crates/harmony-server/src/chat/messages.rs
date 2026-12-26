@@ -469,6 +469,88 @@ async fn check_attachments(
     Ok(())
 }
 
+/// Checks the picture that comes with a reaction: one of the caller's uploads, with the rules of
+/// any upload, or the one of those who already have the reaction `tag` on `mid`, which they
+/// share (spec §5.11).
+async fn check_reaction_picture(
+    state: &ChatState,
+    access: &ChannelAccess,
+    caller: &Caller,
+    req: &EnvelopeRequest,
+    mid: &str,
+    tag: &str,
+) -> ChatResult<()> {
+    if req.attachment_ids.is_empty() {
+        return Ok(());
+    }
+    if req.attachment_ids.len() > 1 {
+        return Err(ChatError::validation(
+            "attachment_ids",
+            "a reaction has at most one picture",
+        ));
+    }
+    let shared: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_attachments a JOIN chat_messages r ON r.id = a.message_id \
+         WHERE a.id = ANY($1) AND r.kind = 'reaction' AND r.target_id = $2 AND r.reaction_tag = $3)",
+    )
+    .bind(&req.attachment_ids)
+    .bind(mid)
+    .bind(tag)
+    .fetch_one(state.pool())
+    .await?;
+    if shared {
+        return Ok(());
+    }
+    check_attachments(state, access, caller, req).await?;
+    // Like an edit it is no new message, and what the message itself has is not the caller's.
+    moderation::check_message(state, access, caller, req, Some("")).await
+}
+
+/// Gives the attachments of `req` to its new row `id`. Fails if another message took one in the
+/// meantime, or if a shared picture went with the last reaction that had it.
+async fn attach(db: &mut sqlx::PgConnection, req: &EnvelopeRequest, id: &str) -> ChatResult<()> {
+    if req.attachment_ids.is_empty() {
+        return Ok(());
+    }
+    if req.kind == "reaction" {
+        lock_message(db, req.target_id.as_deref().unwrap_or_default()).await?;
+    }
+    sqlx::query(
+        "UPDATE chat_attachments SET message_id = $2 WHERE id = ANY($1) AND message_id IS NULL",
+    )
+    .bind(&req.attachment_ids)
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_attachments a JOIN chat_messages m ON m.id = a.message_id \
+         WHERE a.id = ANY($1) AND (m.id = $2 OR (m.kind = 'reaction' AND m.target_id = $3 \
+         AND m.reaction_tag = $4))",
+    )
+    .bind(&req.attachment_ids)
+    .bind(id)
+    .bind(&req.target_id)
+    .bind(&req.reaction_tag)
+    .fetch_one(db)
+    .await?;
+    if held != i64::try_from(req.attachment_ids.len()).unwrap_or(-1) {
+        return Err(ChatError::validation(
+            "attachment_ids",
+            "an attachment is not there any more",
+        ));
+    }
+    Ok(())
+}
+
+/// Lets one transaction at a time change who shares the pictures of a message's reactions.
+async fn lock_message(db: &mut sqlx::PgConnection, mid: &str) -> ChatResult<()> {
+    sqlx::query("SELECT id FROM chat_messages WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(mid)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Where a new message goes: the channel itself, an existing thread, or a thread that is
 /// created together with it (a forum post, spec §2.18.3).
 pub(crate) enum Placement<'a> {
@@ -545,13 +627,7 @@ async fn insert(
         .execute(&mut *tx)
         .await?;
     }
-    if !req.attachment_ids.is_empty() {
-        sqlx::query("UPDATE chat_attachments SET message_id = $2 WHERE id = ANY($1)")
-            .bind(&req.attachment_ids)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    attach(&mut tx, req, &id).await?;
     if req.kind == "message" {
         if let Some(tid) = &thread_id {
             // The thread is active again, and a forum post knows its first message.
@@ -886,6 +962,7 @@ async fn react(
     state
         .limiter()
         .check(&format!("react:{}", caller.fid), 10, Duration::from_secs(5))?;
+    check_reaction_picture(&state, &access, &caller, &req, &mid, &tag).await?;
     let verified = check_envelope(&state, &caller, &access, &req, false).await?;
     let row = insert(&state, &cid, &req, &[], verified, &Placement::Channel).await?;
     let count = tag_count(&state, &mid, &tag).await?;
@@ -911,18 +988,32 @@ async fn remove_reaction(
     tag: &str,
     fid: &str,
 ) -> ChatResult<StatusCode> {
-    let removed = sqlx::query(
-        "DELETE FROM chat_messages WHERE kind = 'reaction' AND target_id = $1 AND reaction_tag = $2 AND author = $3",
+    let mut tx = state.pool().begin().await?;
+    lock_message(&mut tx, mid).await?;
+    let removed: Option<String> = sqlx::query_scalar(
+        "DELETE FROM chat_messages WHERE kind = 'reaction' AND target_id = $1 AND reaction_tag = $2 \
+         AND author = $3 RETURNING id",
     )
     .bind(mid)
     .bind(tag)
     .bind(fid)
-    .execute(state.pool())
-    .await?
-    .rows_affected();
-    if removed == 0 {
-        return Err(ChatError::not_found());
-    }
+    .fetch_optional(&mut *tx)
+    .await?;
+    let removed = removed.ok_or_else(ChatError::not_found)?;
+    // Its picture passes to another reaction that has it, or goes.
+    sqlx::query(
+        "UPDATE chat_attachments a SET message_id = r.id FROM chat_messages r \
+         WHERE a.message_id = $1 AND r.id = (SELECT min(id) FROM chat_messages \
+           WHERE kind = 'reaction' AND target_id = $2 AND reaction_tag = $3 \
+           AND attachment_ids @> to_jsonb(a.id))",
+    )
+    .bind(&removed)
+    .bind(mid)
+    .bind(tag)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    super::attachments::remove_files_where(state, "message_id = $1", &removed).await?;
     let count = tag_count(state, mid, tag).await?;
     let viewers = access::channel_viewers(state, &access.channel).await?;
     state
