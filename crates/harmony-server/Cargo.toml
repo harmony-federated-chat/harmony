@@ -22,6 +22,8 @@ base64 = "0.22"
 sha2 = "0.10"
 # TURN REST credentials (harmony-voice §5.3).
 hmac = "0.12"
+# The size of a download passes through the wrapper that counts it (already in the tree, through axum).
+http-body = "1"
 sha1 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid", "json"] }
 rand = "0.8"

@@ -248,8 +248,8 @@ async fn previews_can_be_turned_off() {
     let (community_id, code) = community(&w, "Quiet", json!({})).await;
     let icon = set_icon(&w, &community_id, 32, 255).await;
     assert_eq!(page(&site, &code).await, INDEX);
-    let (_, _, data) = get(&site, &format!("/invite-image/{icon}")).await;
-    assert!(image::guess_format(&data).is_err());
+    let (status, _, _) = get(&site, &format!("/invite-image/{icon}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -257,4 +257,37 @@ async fn a_failing_lookup_gives_the_ordinary_page() {
     let web = web();
     let site = common::with_web(web.path());
     assert_eq!(page(&site, "abc123").await, INDEX);
+}
+
+#[tokio::test]
+async fn a_slow_picture_costs_only_the_picture() {
+    let Some(w) = World::new().await else { return };
+    let web = web();
+    let site = site(&w, &web, &[]);
+    let (community_id, code) = community(&w, "Slow picture", json!({})).await;
+    let icon = set_icon(&w, &community_id, 32, 255).await;
+
+    // Nobody can read the pictures for now.
+    let mut lock = w.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE chat_images IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let body = page(&site, &code).await;
+    assert_eq!(
+        meta(&body, "og:title"),
+        Some("Join Slow picture on Harmony")
+    );
+    assert_eq!(meta(&body, "og:image"), None);
+    lock.commit().await.unwrap();
+
+    // The picture was made all the same, and is kept: it needs no stored one any more.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    sqlx::query("DELETE FROM chat_images WHERE id = $1")
+        .bind(&icon)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, _, _) = get(&site, &format!("/invite-image/{icon}")).await;
+    assert_eq!(status, StatusCode::OK);
 }

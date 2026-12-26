@@ -24,7 +24,10 @@ use axum::{
 };
 use image::{DynamicImage, ImageFormat, imageops::FilterType};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
 
 use super::{download::percent_encode, invite_page::escape, web::WebService};
 use crate::{
@@ -54,12 +57,13 @@ struct Picture {
 struct Pictures {
     made: Mutex<HashMap<String, Arc<Picture>>>,
     /// One picture is converted at a time.
-    converting: Semaphore,
+    converting: Arc<Semaphore>,
 }
 
 impl Pictures {
-    /// The picture `id`, if it is a community's icon now.
-    async fn get(&self, pool: &PgPool, id: &str) -> Option<Arc<Picture>> {
+    /// The picture `id`, if it is a community's icon now. Once begun it is made and kept even if
+    /// the caller gives up.
+    async fn get(self: &Arc<Self>, pool: &PgPool, id: &str) -> Option<Arc<Picture>> {
         let used: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_communities WHERE icon = $1)")
                 .bind(id)
@@ -69,19 +73,31 @@ impl Pictures {
         if !used {
             return None;
         }
-        let cached = || {
-            let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-            made.get(id).cloned()
-        };
-        if let Some(picture) = cached() {
+        if let Some(picture) = self.cached(id) {
             return Some(picture);
         }
-        let _turn = self.converting.acquire().await.ok()?;
-        if let Some(picture) = cached() {
+        let turn = Arc::clone(&self.converting).acquire_owned().await.ok()?;
+        if let Some(picture) = self.cached(id) {
             return Some(picture);
         }
+        let (pictures, pool, id) = (Arc::clone(self), pool.clone(), id.to_owned());
+        tokio::spawn(async move {
+            // Held until the work ends.
+            let _turn = turn;
+            pictures.make(&pool, id).await
+        })
+        .await
+        .ok()?
+    }
+
+    fn cached(&self, id: &str) -> Option<Arc<Picture>> {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.get(id).cloned()
+    }
+
+    async fn make(&self, pool: &PgPool, id: String) -> Option<Arc<Picture>> {
         let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM chat_images WHERE id = $1")
-            .bind(id)
+            .bind(&id)
             .fetch_optional(pool)
             .await
             .ok()??;
@@ -94,7 +110,7 @@ impl Pictures {
         if made.len() >= CACHED_PICTURES {
             made.clear();
         }
-        made.insert(id.to_owned(), Arc::clone(&picture));
+        made.insert(id, Arc::clone(&picture));
         Some(picture)
     }
 }
@@ -169,9 +185,14 @@ impl Card {
     }
 }
 
-/// The card of the invite `code`.
-async fn card(pool: &PgPool, pictures: &Pictures, code: &str) -> Result<Card, sqlx::Error> {
-    let community: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+/// The card of the invite `code`. A picture that is not there by `deadline` is left out.
+async fn card(
+    pool: &PgPool,
+    pictures: &Arc<Pictures>,
+    code: &str,
+    deadline: Instant,
+) -> Option<Card> {
+    let lookup = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
         "SELECT c.name, c.description, c.icon FROM chat_invites i \
          JOIN chat_communities c ON c.id = i.community_id \
          WHERE i.code = $1 AND i.kind <> 'dm' \
@@ -180,17 +201,21 @@ async fn card(pool: &PgPool, pictures: &Pictures, code: &str) -> Result<Card, sq
     )
     .bind(code)
     .bind(now_ms())
-    .fetch_optional(pool)
-    .await?;
+    .fetch_optional(pool);
+    let community = timeout_at(deadline, lookup).await.ok()?.ok()?;
     let Some((name, description, icon)) = community else {
-        return Ok(Card::neutral());
+        return Some(Card::neutral());
     };
     let picture = match icon {
-        Some(id) => pictures.get(pool, &id).await.map(|p| (id, p)),
+        Some(id) => timeout_at(deadline, pictures.get(pool, &id))
+            .await
+            .ok()
+            .flatten()
+            .map(|p| (id, p)),
         None => None,
     };
     let description = clean(&description.unwrap_or_default(), DESCRIPTION_LENGTH);
-    Ok(Card {
+    Some(Card {
         title: format!("Join {} on Harmony", clean(&name, NAME_LENGTH)),
         description: if description.is_empty() {
             "You are invited to a community on Harmony.".to_owned()
@@ -245,7 +270,7 @@ fn with_head(index: &str, card: &Card, public_url: &str, code: &str) -> Option<S
 pub fn routes(web: WebService) -> Router<AppState> {
     let pictures = Arc::new(Pictures {
         made: Mutex::default(),
-        converting: Semaphore::new(1),
+        converting: Arc::new(Semaphore::new(1)),
     });
     let page = {
         let pictures = Arc::clone(&pictures);
@@ -253,10 +278,9 @@ pub fn routes(web: WebService) -> Router<AppState> {
             move |State(state): State<AppState>, Path(code): Path<String>| async move {
                 let public_url = state.config.public_url.trim_end_matches('/');
                 let with_tags = if state.config.chat.invite_previews {
-                    tokio::time::timeout(LOOKUP_TIME, card(&state.pool, &pictures, &code))
+                    let deadline = Instant::now() + LOOKUP_TIME;
+                    card(&state.pool, &pictures, &code, deadline)
                         .await
-                        .ok()
-                        .and_then(Result::ok)
                         .and_then(|card| with_head(web.index(), &card, public_url, &code))
                 } else {
                     None

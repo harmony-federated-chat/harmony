@@ -225,10 +225,24 @@ async fn files_are_attachments_that_can_be_resumed() {
         .await;
     assert_eq!((status, body.as_slice()), (StatusCode::OK, APP));
 
-    let (status, _, _) = server
-        .send(Method::GET, path, &[(header::RANGE, "bytes=100-")])
+    for if_range in [None, Some(modified.as_str())] {
+        let mut ask = vec![(header::RANGE, "bytes=100-")];
+        ask.extend(if_range.map(|v| (header::IF_RANGE, v)));
+        let (status, _, _) = server.send(Method::GET, path, &ask).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    // The new file is shorter than what was already fetched of the old one.
+    let (status, _, body) = server
+        .send(
+            Method::GET,
+            path,
+            &[
+                (header::RANGE, "bytes=100-"),
+                (header::IF_RANGE, "Mon, 01 Jan 2001 00:00:00 GMT"),
+            ],
+        )
         .await;
-    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, APP));
 
     let (status, headers, body) = server.send(Method::HEAD, path, &[]).await;
     assert_eq!((status, body.len()), (StatusCode::OK, 0));
@@ -387,4 +401,33 @@ async fn the_downloads_folder_can_be_elsewhere() {
         .await
         .unwrap();
     assert!(!common::body_string(response).await.contains("href=\"/\""));
+}
+
+#[tokio::test]
+async fn only_so_many_download_at_the_same_time() {
+    let server = server();
+    server.put("h.exe", APP);
+    let ask = || {
+        let request = Request::get("/download/files/h.exe").body(Body::empty());
+        server.router.clone().oneshot(request.unwrap())
+    };
+    let mut running = Vec::new();
+    for _ in 0..20 {
+        let response = ask().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        running.push(response);
+    }
+    let (status, headers, body) = server.get("/download/files/h.exe").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert!(String::from_utf8(body).unwrap().contains("Try again"));
+    // Asking about a file downloads nothing.
+    let (status, _, _) = server
+        .send(Method::HEAD, "/download/files/h.exe", &[])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    running.pop();
+    assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
 }

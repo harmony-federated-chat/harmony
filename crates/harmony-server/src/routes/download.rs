@@ -11,20 +11,23 @@ use std::{
     fs::File,
     io::Read as _,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll},
     time::SystemTime,
 };
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes, HttpBody},
     extract::{Path as UrlPath, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use http_body::{Frame, SizeHint};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
@@ -34,6 +37,9 @@ use crate::{
     error::{ApiError, ErrorCode},
     http::NoCompression,
 };
+
+/// The most files being sent at the same time, to anyone.
+const SENDING_AT_ONCE: usize = 20;
 
 /// The optional file that names the version on offer.
 const VERSION_FILE: &str = "version.txt";
@@ -195,6 +201,8 @@ struct Checksum {
     size: u64,
     modified: SystemTime,
     sha256: Option<String>,
+    /// The file could not be read: it is not offered until its size or time changes.
+    unreadable: bool,
 }
 
 struct Downloads {
@@ -203,6 +211,8 @@ struct Downloads {
     checksums: Mutex<HashMap<String, Checksum>>,
     /// One file is read for its checksum at a time.
     hashing: Semaphore,
+    /// Each file being sent holds one.
+    sending: Arc<Semaphore>,
 }
 
 /// The files on offer: regular files of the folder itself (no symlinks, no dot files) with a name
@@ -281,24 +291,25 @@ impl Downloads {
                 .unwrap_or_default();
         let mut checksums = self.lock();
         checksums.retain(|name, _| entries.iter().any(|e| e.name == *name));
-        for entry in &mut entries {
-            match checksums.get(&entry.name) {
-                Some(c) if c.size == entry.size && c.modified == entry.modified => {
-                    entry.sha256.clone_from(&c.sha256);
-                }
-                _ => {
-                    checksums.insert(
-                        entry.name.clone(),
-                        Checksum {
-                            size: entry.size,
-                            modified: entry.modified,
-                            sha256: None,
-                        },
-                    );
-                    self.hash(entry.name.clone(), entry.size, entry.modified);
-                }
+        entries.retain_mut(|entry| match checksums.get(&entry.name) {
+            Some(c) if c.size == entry.size && c.modified == entry.modified => {
+                entry.sha256.clone_from(&c.sha256);
+                !c.unreadable
             }
-        }
+            _ => {
+                checksums.insert(
+                    entry.name.clone(),
+                    Checksum {
+                        size: entry.size,
+                        modified: entry.modified,
+                        sha256: None,
+                        unreadable: false,
+                    },
+                );
+                self.hash(entry.name.clone(), entry.size, entry.modified);
+                true
+            }
+        });
         (entries, version)
     }
 
@@ -323,17 +334,14 @@ impl Downloads {
             let path = downloads.dir.join(&name);
             let sum = tokio::task::spawn_blocking(move || sha256_of(&path)).await;
             let mut checksums = downloads.lock();
-            if !checksums.get(&name).is_some_and(current) {
+            let Some(c) = checksums.get_mut(&name).filter(|c| current(c)) else {
                 return;
-            }
+            };
             if let Ok(Ok(sum)) = sum {
-                if let Some(c) = checksums.get_mut(&name) {
-                    c.sha256 = Some(sum);
-                }
+                c.sha256 = Some(sum);
             } else {
-                tracing::warn!(%name, "a download could not be read for its checksum");
-                // Tried again at the next look.
-                checksums.remove(&name);
+                tracing::warn!(%name, "a download cannot be read; it is not offered");
+                c.unreadable = true;
             }
         });
     }
@@ -345,6 +353,7 @@ pub fn routes(dir: &Path, domain: &str, web: bool) -> Router<AppState> {
         dir: dir.to_owned(),
         checksums: Mutex::default(),
         hashing: Semaphore::new(1),
+        sending: Arc::new(Semaphore::new(SENDING_AT_ONCE)),
     });
     // The checksums are ready before the first visitor. Some tests build the router outside a
     // runtime; the first look then starts them.
@@ -466,6 +475,15 @@ async fn file(downloads: &Downloads, name: &str, request: Request) -> Response {
             .detail("no such file")
             .into_response();
     };
+    // A `HEAD` sends no file.
+    let permit = if request.method() == Method::HEAD {
+        None
+    } else {
+        let Ok(permit) = Arc::clone(&downloads.sending).try_acquire_owned() else {
+            return busy();
+        };
+        Some(permit)
+    };
     let serve = ServeFile::new(downloads.dir.join(&entry.name));
     // The body of a GET is not needed, and held on it would keep the future on one thread.
     let (request, _) = request.into_parts();
@@ -478,17 +496,25 @@ async fn file(downloads: &Downloads, name: &str, request: Request) -> Response {
     let mut headers = request.headers.clone();
     let Ok(mut response) = send(headers.clone()).await;
     // `ServeFile` does not know `If-Range`: a part of a file that changed since the download
-    // began would be glued to the old start.
-    if response.status() == StatusCode::PARTIAL_CONTENT
-        && headers
-            .get(header::IF_RANGE)
-            .is_some_and(|v| response.headers().get(header::LAST_MODIFIED) != Some(v))
+    // began would be glued to the old start, or refused as past the end of the new one.
+    if matches!(
+        response.status(),
+        StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+    ) && let Some(since) = headers.remove(header::IF_RANGE)
     {
         headers.remove(header::RANGE);
         let Ok(whole) = send(headers).await;
-        response = whole;
+        if whole.headers().get(header::LAST_MODIFIED) != Some(&since) {
+            response = whole;
+        }
     }
-    let mut response = response.map(Body::new);
+    let mut response = response.map(|body| match permit {
+        Some(permit) => Body::new(Sending {
+            body: Body::new(body),
+            _permit: permit,
+        }),
+        None => Body::new(body),
+    });
     // Compressing would lose the length and the ranges, and these files are compressed already.
     response.extensions_mut().insert(NoCompression);
     let ok = response.status().is_success();
@@ -508,6 +534,44 @@ async fn file(downloads: &Downloads, name: &str, request: Request) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+/// The body of a file being sent, which holds its place until it is dropped.
+struct Sending {
+    body: Body,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl HttpBody for Sending {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+fn busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::RETRY_AFTER, "60"),
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        ],
+        "Too many downloads are running. Try again in a minute.\n",
+    )
+        .into_response()
 }
 
 fn size(bytes: u64) -> String {
@@ -640,4 +704,40 @@ fn page(
         page,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_left_out_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.exe");
+        std::fs::write(&path, "app").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let downloads = Arc::new(Downloads {
+            dir: dir.path().to_owned(),
+            checksums: Mutex::default(),
+            hashing: Semaphore::new(1),
+            sending: Arc::new(Semaphore::new(SENDING_AT_ONCE)),
+        });
+        // Its checksum waits for a turn; then there is nothing there that can be read.
+        let turn = downloads.hashing.acquire().await.unwrap();
+        assert_eq!(downloads.scan().await.0.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        drop(turn);
+        tokio::task::yield_now().await;
+        drop(downloads.hashing.acquire().await.unwrap());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "app").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert!(downloads.scan().await.0.is_empty());
+
+        std::fs::write(&path, "a new app").unwrap();
+        assert_eq!(downloads.scan().await.0.len(), 1);
+    }
 }
