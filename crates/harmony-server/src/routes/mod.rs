@@ -6,16 +6,18 @@
 //! - `/healthz`, `/readyz`: operations.
 //! - `/.well-known/`: discovery (§5.2), see [`discovery`].
 //! - `/.p2/core/v1/`: core routes, see [`core`].
+//! - `/download`: the desktop app, see [`download`].
 //! - `/.p2/<extension>/...`: extensions, mounted from [`builtin_extensions`].
 //! - everything else: the static web client, see [`web`].
 //!
-//! `/.p2/` and `/.well-known/` never fall back to the web client.
+//! `/.p2/`, `/.well-known/` and `/download/` never fall back to the web client.
 
 mod auth;
 mod bot_token;
 mod core;
 mod device;
 mod discovery;
+mod download;
 mod federation;
 mod health;
 mod idcert;
@@ -135,7 +137,13 @@ pub fn router_with(state: AppState, extensions: Vec<Extension>) -> Router {
         // RawR lives beside the versioned API: `<server_url>/.p2/core/resource/<id>` (§12.6).
         .nest(harmony_core::migration::RESOURCE_PATH, rawr::routes())
         // GATEWAY-MOUNT: the WebSocket gateway (core §10), at /.p2/core/v1/gateway.
-        .merge(gateway::gateway_router(state.gateway.clone()));
+        .merge(gateway::gateway_router(state.gateway.clone()))
+        // The desktop app, open to anyone like the web client.
+        .merge(download::routes(
+            &state.config.downloads_dir,
+            &state.config.domain,
+            web.is_some(),
+        ));
     // An invite link in a browser opens the web client, which joins for a signed-in person. A
     // server without one (API only) shows its own page there.
     if web.is_none() {

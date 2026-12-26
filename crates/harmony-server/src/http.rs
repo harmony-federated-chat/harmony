@@ -10,14 +10,19 @@ use axum::{
     Router,
     body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, Request},
-    http::{HeaderValue, StatusCode, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use tower::ServiceBuilder;
 use tower_http::{
-    compression::CompressionLayer, decompression::RequestDecompressionLayer,
-    limit::RequestBodyLimitLayer, timeout::TimeoutLayer,
+    compression::{
+        CompressionLayer,
+        predicate::{DefaultPredicate, Predicate},
+    },
+    decompression::RequestDecompressionLayer,
+    limit::RequestBodyLimitLayer,
+    timeout::TimeoutLayer,
 };
 
 use crate::{
@@ -101,6 +106,10 @@ async fn plain_import(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// In a response's extensions: it is sent as it is, not compressed.
+#[derive(Clone, Copy)]
+pub(crate) struct NoCompression;
+
 /// Wraps the router in the shared HTTP layers. From outside to inside:
 /// request ID and logging, response compression (zstd is offered, plain
 /// responses stay available), error normalisation, timeout, request
@@ -125,7 +134,13 @@ pub fn apply(router: Router, config: &Config) -> Router {
         .layer(
             ServiceBuilder::new()
                 .layer(middleware::from_fn(telemetry::request_context))
-                .layer(CompressionLayer::new())
+                .layer(
+                    CompressionLayer::new().compress_when(DefaultPredicate::new().and(
+                        |_: StatusCode, _: Version, _: &HeaderMap, extensions: &Extensions| {
+                            extensions.get::<NoCompression>().is_none()
+                        },
+                    )),
+                )
                 .layer(middleware::from_fn(problem_for_protocol_errors))
                 .layer(TimeoutLayer::with_status_code(
                     StatusCode::REQUEST_TIMEOUT,

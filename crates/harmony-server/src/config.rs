@@ -83,6 +83,8 @@ pub struct Config {
     pub database_url: Secret,
     /// Directory of the built web client.
     pub web_dir: PathBuf,
+    /// The files offered at `/download`.
+    pub downloads_dir: PathBuf,
     /// Log output format.
     pub log_format: LogFormat,
     /// Log filter directives (`info`, `harmony_server=debug,info`, ...).
@@ -425,6 +427,7 @@ struct FileConfig {
     public_url: Option<String>,
     database_url: Option<String>,
     web_dir: Option<String>,
+    downloads_dir: Option<String>,
     log_format: Option<String>,
     log_level: Option<String>,
     oidc_discovery_url: Option<String>,
@@ -742,6 +745,9 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         };
 
         let identity = self.identity();
+        let downloads_dir = self
+            .text("HARMONY_DOWNLOADS_DIR", self.file.downloads_dir.as_ref())
+            .map_or_else(|| identity.data_dir.join("downloads"), PathBuf::from);
         let chat = self.chat();
         let federation = self.federation();
         let migration = self.migration();
@@ -754,6 +760,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             public_url,
             database_url: Secret(database_url),
             web_dir,
+            downloads_dir,
             log_format,
             log_level,
             oidc_discovery_url,

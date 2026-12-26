@@ -18,6 +18,7 @@ password are never printed.
 | `HARMONY_PUBLIC_URL` | `public_url` | `https://<domain>` | Where clients reach this server (the "actual domain name" of core §5.2), as `http(s)://host[:port]` without a path. Set it when the server is hosted under a different name than `HARMONY_DOMAIN`. |
 | `HARMONY_DATABASE_URL` | `database_url` | required | PostgreSQL URL, `postgres://user:password@host:5432/db`. |
 | `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. It is served with a Content-Security-Policy made from its `index.html` at start: restart after putting another build in place. |
+| `HARMONY_DOWNLOADS_DIR` | `downloads_dir` | `<data_dir>/downloads` | Folder of the desktop app files offered at `/download`. See "Desktop app downloads". |
 | `HARMONY_OIDC_DISCOVERY_URL` | `oidc_discovery_url` | none | URL of the identity provider's OpenID configuration document (`.../.well-known/openid-configuration`). Core §5.2 requires it in `/.well-known/polyproto-core`; while unset, that route answers 503 `not_configured` and the server logs a warning. |
 | `HARMONY_POCKET_ID_URL` | `pocket_id_url` | none | Pocket ID as reached by the server, `http://pocket-id:1411` in compose. Without it the identity provider setup is skipped. See [architecture.md](architecture.md#identity-provider-setup). |
 | `HARMONY_POCKET_ID_API_KEY` | `pocket_id_api_key` | required with the URL | Pocket ID's `STATIC_API_KEY`. A secret, never logged. |
@@ -75,6 +76,15 @@ set, still forces `nobody` for other servers.
 Unknown keys in the TOML file are rejected, so typos are not silently ignored.
 The container health check (`harmony-server healthcheck`) reads only
 `HARMONY_LISTEN`.
+
+## Desktop app downloads
+
+`/download` is a page from which anyone, without signing in, can get the desktop app; `/download/index.json` is the same list for programs. Put the files in the downloads folder (`HARMONY_DOWNLOADS_DIR`); they are seen without a restart.
+
+- Offered by name: `*.exe` and `*.msi` (Windows), `*.AppImage`, `*.flatpak`, `*.deb` and `*.rpm` (Linux), `*.dmg` (macOS). Other files, names that start with a dot, symlinks and subfolders are ignored.
+- An optional `version.txt` gives the version shown on the page.
+- SHA-256 checksums are worked out in the background, again when a file's size or time changes.
+- Copy a new file under another ending or a dot name and rename it when it is complete, so that nobody gets half of it.
 
 ## Example file
 

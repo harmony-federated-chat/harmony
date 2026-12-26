@@ -18,9 +18,9 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::error::{ApiError, ErrorCode};
 
-/// Paths owned by the protocol. They never fall back to the web client, so an
-/// unknown protocol route is a real 404 and not an HTML page.
-const RESERVED_PREFIXES: [&str; 2] = ["/.p2/", "/.well-known/"];
+/// Paths owned by the protocol and by `/download`. They never fall back to the web client, so an
+/// unknown route or file is a real 404 and not an HTML page.
+const RESERVED_PREFIXES: [&str; 3] = ["/.p2/", "/.well-known/", "/download/"];
 
 #[derive(Clone)]
 pub struct WebService {
