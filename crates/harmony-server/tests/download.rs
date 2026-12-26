@@ -307,7 +307,7 @@ async fn nothing_else_can_be_reached() {
 #[tokio::test]
 async fn new_files_are_seen_and_their_checksums_follow() {
     let server = server();
-    assert!(names(&server.index().await).is_empty());
+    assert_eq!(names(&server.index().await), [""; 0]);
     server.put("h.AppImage", b"old");
     server.put("h.AppImage", APP);
     let mut sum = serde_json::Value::Null;
