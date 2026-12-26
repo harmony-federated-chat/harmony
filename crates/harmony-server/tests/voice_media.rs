@@ -11,14 +11,24 @@ mod chat_support;
 mod rtc_client;
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
 use chat_support::{User, World};
-use harmony_server::voice::{MediaConfig, MediaSfu};
+use harmony_server::{
+    gateway::BoxFuture,
+    voice::{
+        Enforcement, MediaConfig, MediaSfu, PublicAddress, Refresh, Resolve, Sfu, SfuError,
+        SfuParticipant,
+    },
+};
 use rtc_client::{RemoteView, RtcClient, Transport};
 use serde_json::{Value, json};
 
@@ -35,7 +45,7 @@ async fn media_world_timed(offer_timeout: Duration) -> Option<(World, Arc<MediaS
     media_world_with(MediaConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
-        public_ips: Vec::new(),
+        public: Vec::new(),
         initial_bitrate: 10_000_000,
         offer_timeout,
     })
@@ -1302,6 +1312,10 @@ async fn two_hear_each_other(
     (a.c, b.c)
 }
 
+fn literal(ips: &[IpAddr]) -> Vec<PublicAddress> {
+    ips.iter().copied().map(PublicAddress::Ip).collect()
+}
+
 fn loopbacks() -> Vec<IpAddr> {
     vec!["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()]
 }
@@ -1314,7 +1328,7 @@ async fn a_client_that_knows_only_the_second_of_two_local_addresses_connects() {
         let Some((w, sfu)) = media_world_with(MediaConfig {
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 0,
-            public_ips: loopbacks(),
+            public: literal(&loopbacks()),
             ..MediaConfig::default()
         })
         .await
@@ -1345,7 +1359,7 @@ async fn an_ipv4_address_with_a_specific_ipv6_bind_is_not_advertised() {
     let Some((_w, sfu)) = media_world_with(MediaConfig {
         bind: "::1".parse().unwrap(),
         port: 0,
-        public_ips: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+        public: literal(&["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()]),
         ..MediaConfig::default()
     })
     .await
@@ -1361,7 +1375,7 @@ async fn an_ipv6_address_with_an_ipv4_bind_is_not_advertised() {
     let Some((w, sfu)) = media_world_with(MediaConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
-        public_ips: vec!["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+        public: literal(&["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()]),
         ..MediaConfig::default()
     })
     .await
@@ -1395,7 +1409,7 @@ async fn two_addresses_that_are_not_local_fall_back_to_one_socket_and_connect() 
         let Some((w, sfu)) = media_world_with(MediaConfig {
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 0,
-            public_ips: public.clone(),
+            public: literal(&public),
             ..MediaConfig::default()
         })
         .await
@@ -1405,4 +1419,232 @@ async fn two_addresses_that_are_not_local_fall_back_to_one_socket_and_connect() 
         assert_eq!(sfu.public_ips(), public);
         two_hear_each_other(&w, transport, RemoteView::Rewrite(loopbacks()[0])).await;
     }
+}
+
+// ---- public addresses given as names ----
+
+/// Answers lookups with what the test set last; an unset name fails.
+#[derive(Default)]
+struct FakeDns {
+    answers: Mutex<HashMap<String, Vec<IpAddr>>>,
+    lookups: AtomicUsize,
+}
+
+impl FakeDns {
+    fn with(name: &str, answer: &[&str]) -> Arc<Self> {
+        let dns = Arc::new(Self::default());
+        dns.set(name, answer);
+        dns
+    }
+
+    fn set(&self, name: &str, answer: &[&str]) {
+        let answer = answer.iter().map(|a| a.parse().unwrap()).collect();
+        self.answers.lock().unwrap().insert(name.to_owned(), answer);
+    }
+
+    fn fail(&self, name: &str) {
+        self.answers.lock().unwrap().remove(name);
+    }
+
+    /// Waits until `n` more lookups were made.
+    async fn after(&self, n: usize) {
+        let end = self.lookups.load(Ordering::SeqCst) + n;
+        let start = Instant::now();
+        while self.lookups.load(Ordering::SeqCst) < end {
+            assert!(start.elapsed() < Duration::from_secs(5), "no new lookup");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl Resolve for FakeDns {
+    fn resolve<'a>(&'a self, name: &'a str) -> BoxFuture<'a, std::io::Result<Vec<IpAddr>>> {
+        Box::pin(async move {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            self.answers
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .ok_or_else(|| std::io::Error::other("no such name"))
+        })
+    }
+}
+
+const NAME: &str = "voice.example.org";
+
+async fn named_sfu(bind: &str, public: Vec<PublicAddress>, dns: Arc<FakeDns>) -> Arc<MediaSfu> {
+    let config = MediaConfig {
+        bind: bind.parse().unwrap(),
+        port: 0,
+        public,
+        initial_bitrate: 10_000_000,
+        ..MediaConfig::default()
+    };
+    let every = Refresh {
+        known: Duration::from_millis(30),
+        unknown: Duration::from_millis(30),
+    };
+    MediaSfu::start_with(config, dns, every)
+        .await
+        .expect("the SFU starts")
+}
+
+fn name() -> Vec<PublicAddress> {
+    vec![PublicAddress::Name(NAME.to_owned())]
+}
+
+fn addresses(list: &[&str]) -> Vec<IpAddr> {
+    list.iter().map(|a| a.parse().unwrap()).collect()
+}
+
+async fn wait_public(sfu: &MediaSfu, want: &[&str]) {
+    let start = Instant::now();
+    while sfu.public_ips() != addresses(want) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "still {:?}, not {want:?}",
+            sfu.public_ips()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The host's candidate addresses in an SDP.
+fn candidate_ips(sdp: &str) -> std::collections::BTreeSet<String> {
+    sdp.lines()
+        .filter(|l| l.starts_with("a=candidate:"))
+        .filter_map(|l| l.split_whitespace().nth(4).map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_name_that_changes_gives_new_calls_the_new_address_and_keeps_calls_under_way() {
+    let dns = FakeDns::with(NAME, &["192.0.2.10"]);
+    let sfu = named_sfu("127.0.0.1", name(), dns.clone()).await;
+    assert_eq!(sfu.public_ips(), addresses(&["192.0.2.10"]));
+    let Some(w) = World::voice_media(sfu.clone()).await else {
+        return;
+    };
+    let (owner, other, third) = (w.user(), w.user(), w.user());
+    let cid = lounge(&w, &owner, &[&other, &third]).await;
+    let view = Some(RemoteView::Rewrite(loopbacks()[0]));
+    let mut peers = Vec::new();
+    for u in [&owner, &other] {
+        let (peer, result) = try_join_seeing(&w, u, &cid, Transport::Udp, view, false, &[]).await;
+        result.expect("the offer is accepted");
+        peers.push(peer);
+    }
+    let mut b = peers.pop().unwrap();
+    let mut a = peers.pop().unwrap();
+    connect(&w, &mut [&mut a, &mut b]).await;
+    let a_conn = a.conn.clone();
+    let audio = wait_track(&w, &mut [&mut a, &mut b], 1, &a_conn, "audio").await;
+
+    dns.set(NAME, &["192.0.2.11"]);
+    wait_public(&sfu, &["192.0.2.11"]).await;
+
+    // The call under way goes on.
+    stream(&w, &mut [&mut a, &mut b], 0, 1000, false).await;
+    assert!(b.c.received_on(&audio).len() > 10, "audio flows");
+
+    // A new call gets the new address only.
+    let (mut c, result) = try_join_seeing(&w, &third, &cid, Transport::Udp, view, false, &[]).await;
+    result.expect("the offer is accepted");
+    let answer = events(&w, &third, "rtc.answer").pop().unwrap();
+    assert_eq!(
+        candidate_ips(answer["sdp"].as_str().unwrap()),
+        ["192.0.2.11".to_owned()].into()
+    );
+    // A new negotiation of an earlier participant has it too.
+    let start = Instant::now();
+    let offered = loop {
+        if let Some((_, sdp)) = host_offers(&w, &a).pop() {
+            break sdp;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no host offer");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(candidate_ips(&offered).contains("192.0.2.11"), "{offered}");
+    connect(&w, &mut [&mut a, &mut b, &mut c]).await;
+    let c_conn = c.conn.clone();
+    wait_track(&w, &mut [&mut a, &mut b, &mut c], 0, &c_conn, "audio").await;
+}
+
+#[tokio::test]
+async fn a_failed_lookup_keeps_the_last_known_address() {
+    let dns = FakeDns::with(NAME, &["192.0.2.10"]);
+    let sfu = named_sfu("127.0.0.1", name(), dns.clone()).await;
+    dns.fail(NAME);
+    dns.after(3).await;
+    assert_eq!(sfu.public_ips(), addresses(&["192.0.2.10"]));
+    // An answer with nothing the bind can serve keeps it too.
+    dns.set(NAME, &["2001:db8::1"]);
+    dns.after(3).await;
+    assert_eq!(sfu.public_ips(), addresses(&["192.0.2.10"]));
+}
+
+#[tokio::test]
+async fn with_nothing_known_voice_says_why_and_works_once_the_lookup_succeeds() {
+    let dns = Arc::new(FakeDns::default());
+    let sfu = named_sfu("127.0.0.1", name(), dns.clone()).await;
+    assert_eq!(sfu.public_ips(), addresses(&[]));
+    let participant = |n: &str| SfuParticipant {
+        room: "room".to_owned(),
+        connection_id: n.to_owned(),
+        fid: "fid".to_owned(),
+        session_id: "session".to_owned(),
+        enforcement: Enforcement {
+            send_audio: true,
+            video: true,
+            send_screen_audio: true,
+            receive_audio: true,
+        },
+    };
+    let refused = sfu.add(participant("one")).await;
+    let Err(SfuError::Unavailable(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains(NAME), "{why}");
+    // Tried again soon.
+    dns.set(NAME, &["192.0.2.10"]);
+    wait_public(&sfu, &["192.0.2.10"]).await;
+    sfu.add(participant("two")).await.expect("joins now");
+}
+
+#[tokio::test]
+async fn several_answers_keep_the_setting_order_with_ipv4_first_per_name() {
+    if std::net::UdpSocket::bind("[::]:0").is_err() {
+        return;
+    }
+    let dns = FakeDns::with(NAME, &["2001:db8::9", "192.0.2.21", "192.0.2.20"]);
+    let public = vec![
+        PublicAddress::Ip("2001:db8::1".parse().unwrap()),
+        PublicAddress::Name(NAME.to_owned()),
+        PublicAddress::Ip("192.0.2.20".parse().unwrap()),
+    ];
+    let sfu = named_sfu("::", public, dns.clone()).await;
+    let want = addresses(&["2001:db8::1", "192.0.2.20", "192.0.2.21", "2001:db8::9"]);
+    assert_eq!(sfu.public_ips(), want);
+    // The same answers in another order are no change.
+    dns.set(NAME, &["192.0.2.20", "2001:db8::9", "192.0.2.21"]);
+    dns.after(3).await;
+    assert_eq!(sfu.public_ips(), want);
+}
+
+/// Split DNS at home.
+#[tokio::test]
+async fn a_private_answer_is_used() {
+    let dns = FakeDns::with(NAME, &["10.0.0.5"]);
+    let sfu = named_sfu("0.0.0.0", name(), dns).await;
+    assert_eq!(sfu.public_ips(), addresses(&["10.0.0.5"]));
+}
+
+#[tokio::test]
+async fn addresses_alone_are_never_looked_up() {
+    let dns = Arc::new(FakeDns::default());
+    let sfu = named_sfu("127.0.0.1", literal(&loopbacks()[..1]), dns.clone()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sfu.public_ips(), loopbacks()[..1]);
+    assert_eq!(dns.lookups.load(Ordering::SeqCst), 0);
 }

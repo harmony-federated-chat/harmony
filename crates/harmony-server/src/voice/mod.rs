@@ -45,7 +45,7 @@ pub use events::{
     GatewayVoiceEvents, RecordingVoiceEvents, VoiceEventRecord, VoiceEvents, envelope,
 };
 pub use handle::VoiceHandle;
-pub use media::{MediaConfig, MediaSfu};
+pub use media::{MediaConfig, MediaSfu, PublicAddress, Refresh, Resolve};
 pub use sdp::{MAX_SDP, send_tracks};
 pub use sfu::{
     Enforcement, NoSfu, Sfu, SfuError, SfuEvent, SfuParticipant, SfuSink, TrackKind, TrackMapping,

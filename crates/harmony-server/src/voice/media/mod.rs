@@ -15,6 +15,7 @@
 //! feed it packets. Events for the voice module go through one ordered queue, so `rtc.tracks`
 //! always reaches a client before the offer that adds its tracks.
 
+mod addresses;
 mod engine;
 mod layers;
 mod net;
@@ -23,13 +24,18 @@ mod speaking;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
     time::Duration,
 };
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+};
 
+use addresses::Names;
+pub use addresses::{PublicAddress, Refresh, Resolve};
 pub use layers::Layer;
 
 use super::sfu::{Enforcement, Sfu, SfuError, SfuParticipant, SfuSink, TrackKind};
@@ -42,13 +48,15 @@ pub struct MediaConfig {
     pub bind: IpAddr,
     /// The UDP and TCP port. 0 picks free ports (tests); UDP and TCP may then differ.
     pub port: u16,
-    /// The addresses offered as host candidates: the server's public addresses when it runs
+    /// The addresses, or names of them, offered as host candidates: the server's public addresses when it runs
     /// behind NAT or in a container. Empty: the bind address, or when that is unspecified the
     /// address of the interface with the default route. An address of a family the bind
     /// cannot serve is dropped with a warning. With the unspecified bind and several
     /// addresses of one family that are all the machine's own, each gets its own UDP and TCP
-    /// socket (the port setting then applies to each); otherwise there is one socket.
-    pub public_ips: Vec<IpAddr>,
+    /// socket (the port setting then applies to each); otherwise there is one socket. With
+    /// names there is always one socket, and nothing replaces the addresses of a name that
+    /// has no answer yet.
+    pub public: Vec<PublicAddress>,
     /// The bandwidth estimate a receiver starts with, in bit/s (TWCC raises or lowers it).
     pub initial_bitrate: u64,
     /// A host offer the client has not answered within this is sent again, unchanged (§4.2
@@ -61,7 +69,7 @@ impl Default for MediaConfig {
         Self {
             bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 7882,
-            public_ips: Vec::new(),
+            public: Vec::new(),
             initial_bitrate: 1_000_000,
             offer_timeout: Duration::from_secs(10),
         }
@@ -74,7 +82,17 @@ pub struct MediaSfu {
     sink: Arc<OnceLock<SfuSink>>,
     udp: SocketAddr,
     tcp: SocketAddr,
-    public: Vec<IpAddr>,
+    public: Arc<RwLock<Vec<IpAddr>>>,
+    /// Looks the names up again; `None` without names.
+    refresher: Option<AbortHandle>,
+}
+
+impl Drop for MediaSfu {
+    fn drop(&mut self) {
+        if let Some(refresher) = &self.refresher {
+            refresher.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for MediaSfu {
@@ -93,20 +111,46 @@ impl MediaSfu {
     ///
     /// When a port cannot be bound or no address to advertise is found.
     pub async fn start(config: MediaConfig) -> std::io::Result<Arc<Self>> {
-        let sockets = net::bind(&config).await?;
+        Self::start_with(config, Arc::new(addresses::Dns), Refresh::default()).await
+    }
+
+    /// [`Self::start`] with another resolver for the public names, and other times.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`]. A name that cannot be looked up is no error.
+    pub async fn start_with(
+        config: MediaConfig,
+        resolver: Arc<dyn Resolve>,
+        every: Refresh,
+    ) -> std::io::Result<Arc<Self>> {
+        let mut names = Names::new(&config.public, config.bind, resolver);
+        let mut found = None;
+        if let Some(names) = &mut names {
+            names.look_up().await;
+            found = Some(names.list());
+        }
+        let sockets = net::bind(&config, found).await?;
         let (udp, tcp, public) = (
             sockets.listeners[0].udp_addr,
             sockets.listeners[0].tcp_addr,
             sockets.public.clone(),
         );
         let sink = Arc::new(OnceLock::new());
-        let commands = engine::spawn(&config, sockets, sink.clone());
+        let why_none = names.as_ref().map(Names::why_none);
+        let commands = engine::spawn(&config, sockets, why_none, sink.clone());
+        let public = Arc::new(RwLock::new(public));
+        let refresher = names.map(|names| {
+            let task = refresh(names, every, public.clone(), commands.clone());
+            tokio::spawn(task).abort_handle()
+        });
         Ok(Arc::new(Self {
             commands,
             sink,
             udp,
             tcp,
             public,
+            refresher,
         }))
     }
 
@@ -124,8 +168,11 @@ impl MediaSfu {
 
     /// The addresses offered as candidates.
     #[must_use]
-    pub fn public_ips(&self) -> &[IpAddr] {
-        &self.public
+    pub fn public_ips(&self) -> Vec<IpAddr> {
+        self.public
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Runs `command` in the engine and waits for its reply.
@@ -144,6 +191,38 @@ impl MediaSfu {
     /// Waits until every event queued so far reached the voice module.
     async fn flush(&self) {
         let _ = self.ask(engine::Command::Flush).await;
+    }
+}
+
+/// Looks the names up again and tells the engine when the addresses change.
+async fn refresh(
+    mut names: Names,
+    every: Refresh,
+    public: Arc<RwLock<Vec<IpAddr>>>,
+    commands: mpsc::UnboundedSender<engine::Command>,
+) {
+    names.report(&names.list(), false);
+    loop {
+        tokio::time::sleep(if names.unknown() {
+            every.unknown
+        } else {
+            every.known
+        })
+        .await;
+        names.look_up().await;
+        let now = names.list();
+        let mut current = public.write().unwrap_or_else(PoisonError::into_inner);
+        if *current != now {
+            names.report(&now, true);
+            // Before `public` shows it: a join that follows is queued after this.
+            if commands
+                .send(engine::Command::Addresses(now.clone()))
+                .is_err()
+            {
+                return;
+            }
+            *current = now;
+        }
     }
 }
 

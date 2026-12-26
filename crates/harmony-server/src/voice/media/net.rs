@@ -24,7 +24,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use super::MediaConfig;
+use super::{MediaConfig, PublicAddress};
 
 /// At most this many ICE-TCP connections at once.
 const MAX_TCP: usize = 1024;
@@ -127,9 +127,25 @@ pub(super) enum NetIn {
 
 /// Binds the UDP socket and the TCP listener, on the same port when possible: one pair, or
 /// one per public address (see [`Sockets::listeners`]).
-pub(super) async fn bind(config: &MediaConfig) -> io::Result<Sockets> {
-    let mut public = if !config.public_ips.is_empty() {
-        let mut ips = config.public_ips.clone();
+///
+/// `named` is the list found when the setting holds names: it is taken as it is, even empty,
+/// and served by one socket pair, since it may change.
+pub(super) async fn bind(config: &MediaConfig, named: Option<Vec<IpAddr>>) -> io::Result<Sockets> {
+    if let Some(public) = named {
+        let (udp, tcp) = bind_pair(config.bind, config.port).await?;
+        let listeners = vec![listener(udp, tcp, public.clone())?];
+        return Ok(Sockets { listeners, public });
+    }
+    let literal: Vec<IpAddr> = config
+        .public
+        .iter()
+        .filter_map(|a| match a {
+            PublicAddress::Ip(ip) => Some(*ip),
+            PublicAddress::Name(_) => None,
+        })
+        .collect();
+    let mut public = if !literal.is_empty() {
+        let mut ips = literal;
         let mut seen = std::collections::HashSet::new();
         ips.retain(|ip| seen.insert(*ip));
         ips
@@ -140,9 +156,7 @@ pub(super) async fn bind(config: &MediaConfig) -> io::Result<Sockets> {
     };
     // An address of a family the bind cannot serve would be a candidate nobody can reach.
     let before = public.len();
-    // An IPv4 address needs an IPv4 bind or the dual-stack `[::]`, not a specific IPv6 address.
-    let v4_ok = config.bind.is_ipv4() || config.bind.is_unspecified();
-    public.retain(|ip| ip.is_ipv6() == config.bind.is_ipv6() || (ip.is_ipv4() && v4_ok));
+    public.retain(|ip| serves(config.bind, *ip));
     if public.len() != before {
         tracing::warn!(
             bind = %config.bind,
@@ -171,6 +185,12 @@ pub(super) async fn bind(config: &MediaConfig) -> io::Result<Sockets> {
         listeners.push(listener(udp, tcp, public.clone())?);
     }
     Ok(Sockets { listeners, public })
+}
+
+/// Whether a socket bound to `bind` can be reached at an address of `ip`'s family. An IPv4
+/// address needs an IPv4 bind or the dual-stack `[::]`, not a specific IPv6 address.
+pub(super) fn serves(bind: IpAddr, ip: IpAddr) -> bool {
+    ip.is_ipv6() == bind.is_ipv6() || (ip.is_ipv4() && bind.is_unspecified())
 }
 
 fn listener(udp: UdpSocket, tcp: TcpListener, ips: Vec<IpAddr>) -> io::Result<Listener> {

@@ -775,8 +775,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
 
     /// `HARMONY_VOICE_MEDIA` (default true), `HARMONY_VOICE_MEDIA_BIND` (default 0.0.0.0),
     /// `HARMONY_VOICE_MEDIA_PORT` (UDP and TCP, default 7882) and `HARMONY_VOICE_PUBLIC_IPS`
-    /// (comma-separated addresses to advertise; default the bind address, or the address of
-    /// the default route).
+    /// (comma-separated addresses, or host names of them, to advertise; default the bind
+    /// address, or the address of the default route).
     fn voice_media(&mut self, voice: bool) -> Option<crate::voice::MediaConfig> {
         let defaults = crate::voice::MediaConfig::default();
         let enabled = self.flag("HARMONY_VOICE_MEDIA", None, true);
@@ -796,21 +796,25 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             ));
             defaults.port
         });
-        let mut public_ips = Vec::new();
+        let mut public = Vec::new();
         if let Some(raw) = self.text("HARMONY_VOICE_PUBLIC_IPS", None) {
             for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                match part.parse() {
-                    Ok(ip) => public_ips.push(ip),
-                    Err(_) => self.problems.push(format!(
-                        "HARMONY_VOICE_PUBLIC_IPS must list IP addresses, got {part:?}"
-                    )),
+                if let Ok(ip) = part.parse() {
+                    public.push(crate::voice::PublicAddress::Ip(ip));
+                } else if is_host_name(part) {
+                    public.push(crate::voice::PublicAddress::Name(part.to_owned()));
+                } else {
+                    self.problems.push(format!(
+                        "HARMONY_VOICE_PUBLIC_IPS must list IP addresses or host names, \
+                         got {part:?}"
+                    ));
                 }
             }
         }
         (voice && enabled).then_some(crate::voice::MediaConfig {
             bind,
             port,
-            public_ips,
+            public,
             ..defaults
         })
     }
@@ -957,6 +961,25 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             admin_email: self.text("ADMIN_EMAIL", self.file.admin_email.as_ref()),
         })
     }
+}
+
+/// Whether `name` can be looked up as a host: labels of letters, digits, `-` and `_`, with an
+/// optional final dot. A last label of digits only is a mistyped IPv4 address.
+fn is_host_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.len() <= 253
+        && name.split('.').all(label)
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|l| !l.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn valid_http_url(url: &str) -> bool {

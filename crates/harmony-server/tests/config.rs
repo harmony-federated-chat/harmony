@@ -3,6 +3,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use harmony_server::voice::PublicAddress;
 use harmony_server::{Config, LogFormat};
 
 fn load(file: Option<&str>, vars: &[(&str, &str)]) -> Result<Config, String> {
@@ -425,7 +426,7 @@ fn voice_media_defaults_and_settings() {
     let media = config.voice_media.expect("on by default");
     assert_eq!(media.port, 7882);
     assert!(media.bind.is_unspecified());
-    assert_eq!(media.public_ips, Vec::<std::net::IpAddr>::new());
+    assert_eq!(media.public, Vec::new());
 
     let config = load(
         None,
@@ -440,8 +441,7 @@ fn voice_media_defaults_and_settings() {
     let media = config.voice_media.unwrap();
     assert_eq!(media.port, 40000);
     assert_eq!(media.bind.to_string(), "127.0.0.1");
-    let ips: Vec<String> = media.public_ips.iter().map(ToString::to_string).collect();
-    assert_eq!(ips, ["203.0.113.7", "2001:db8::7"]);
+    assert_eq!(media.public, [ip("203.0.113.7"), ip("2001:db8::7")]);
 
     // Off with HARMONY_VOICE_MEDIA=false, and with voice itself off.
     assert!(
@@ -461,13 +461,49 @@ fn voice_media_defaults_and_settings() {
         None,
         &[
             db,
-            ("HARMONY_VOICE_PUBLIC_IPS", "example.org"),
+            ("HARMONY_VOICE_PUBLIC_IPS", "http://example.org"),
             ("HARMONY_VOICE_MEDIA_BIND", "x"),
         ],
     )
     .unwrap_err();
     assert!(err.contains("HARMONY_VOICE_PUBLIC_IPS"), "{err}");
     assert!(err.contains("HARMONY_VOICE_MEDIA_BIND"), "{err}");
+}
+
+fn ip(text: &str) -> PublicAddress {
+    PublicAddress::Ip(text.parse().unwrap())
+}
+
+#[test]
+fn voice_public_addresses_may_be_names() {
+    let load_public = |value: &str| load(None, &[DB, ("HARMONY_VOICE_PUBLIC_IPS", value)]);
+    let name = |n: &str| PublicAddress::Name(n.to_owned());
+    let config =
+        load_public("community.takset.net, 203.0.113.7,localhost,a-1.example.ORG.").unwrap();
+    assert_eq!(
+        config.voice_media.unwrap().public,
+        [
+            name("community.takset.net"),
+            ip("203.0.113.7"),
+            name("localhost"),
+            name("a-1.example.ORG."),
+        ]
+    );
+    for bad in [
+        "http://example.org",
+        "example.org:7882",
+        "example..org",
+        ".example.org",
+        "-a.example.org",
+        "two words",
+        "999.1.1.1",
+        "10.0.0",
+        "[2001:db8::7]",
+    ] {
+        let err = load_public(bad).unwrap_err();
+        assert!(err.contains("HARMONY_VOICE_PUBLIC_IPS"), "{bad}: {err}");
+        assert!(err.contains(bad), "{bad}: {err}");
+    }
 }
 
 #[test]

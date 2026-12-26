@@ -84,6 +84,8 @@ pub(super) enum Command {
     /// The `rtc.answer` to the client's offer was sent: the host's offer may follow.
     Answered(String, oneshot::Sender<()>),
     Flush(oneshot::Sender<()>),
+    /// The public addresses changed.
+    Addresses(Vec<IpAddr>),
 }
 
 /// An item of the ordered queue to the voice module.
@@ -96,6 +98,7 @@ pub(super) enum Emit {
 pub(super) fn spawn(
     config: &MediaConfig,
     sockets: Sockets,
+    why_none: Option<String>,
     sink: Arc<OnceLock<SfuSink>>,
 ) -> mpsc::UnboundedSender<Command> {
     let (commands, command_rx) = mpsc::unbounded_channel();
@@ -110,7 +113,7 @@ pub(super) fn spawn(
     }
     net::spawn(served, &net_tx);
     tokio::spawn(emit_all(sink, emit_rx));
-    let engine = Engine::new(config, ends, emit);
+    let engine = Engine::new(config, ends, why_none, emit);
     tokio::spawn(engine.run(command_rx, net_rx));
     commands
 }
@@ -227,6 +230,9 @@ struct Peer {
     room: String,
     enforcement: Enforcement,
     rtc: Rtc,
+    /// The host candidates `rtc` has: those of when it was added, and later ones from its
+    /// negotiations since.
+    candidates: Vec<Candidate>,
     next: Instant,
     /// Whether ICE and DTLS are up, as last reported to the voice module.
     connected: bool,
@@ -268,8 +274,12 @@ struct Engine {
     udp: Arc<UdpSocket>,
     /// With one socket per public address: the socket of each (see [`net::bind`]).
     udps: HashMap<IpAddr, Arc<UdpSocket>>,
-    /// The host candidates every PeerConnection offers.
+    /// The host candidates a PeerConnection offers from now on.
     candidates: Vec<Candidate>,
+    /// The UDP and TCP port of the first socket.
+    ports: (u16, u16),
+    /// What a join is told while there is no candidate (public names not found yet).
+    why_none: Option<String>,
     initial_bitrate: u64,
     /// [`MediaConfig::offer_timeout`].
     offer_timeout: Duration,
@@ -288,6 +298,7 @@ impl Engine {
     fn new(
         config: &MediaConfig,
         listeners: Vec<(Arc<UdpSocket>, u16, u16, Vec<IpAddr>)>,
+        why_none: Option<String>,
         emit: mpsc::UnboundedSender<Emit>,
     ) -> Self {
         let mut candidates = Vec::new();
@@ -298,19 +309,10 @@ impl Engine {
                 if several {
                     udps.insert(*ip, udp.clone());
                 }
-                if let Ok(c) = Candidate::host(SocketAddr::new(*ip, *udp_port), "udp") {
-                    candidates.push(c);
-                }
-                if let Ok(c) = Candidate::builder()
-                    .tcp()
-                    .host(SocketAddr::new(*ip, *tcp_port))
-                    .tcptype(TcpType::Passive)
-                    .build()
-                {
-                    candidates.push(c);
-                }
+                candidates.extend(host_candidates(*ip, *udp_port, *tcp_port));
             }
         }
+        let ports = (listeners[0].1, listeners[0].2);
         let udp = listeners
             .into_iter()
             .next()
@@ -320,6 +322,8 @@ impl Engine {
             udp,
             udps,
             candidates,
+            ports,
+            why_none,
             initial_bitrate: config.initial_bitrate,
             offer_timeout: config.offer_timeout,
             peers: HashMap::new(),
@@ -374,8 +378,16 @@ impl Engine {
     fn command(&mut self, command: Command) {
         match command {
             Command::Add(participant, reply) => {
-                self.add(participant);
-                let _ = reply.send(Ok(()));
+                let result = match &self.why_none {
+                    Some(why) if self.candidates.is_empty() => {
+                        Err(SfuError::Unavailable(why.clone()))
+                    }
+                    _ => {
+                        self.add(participant);
+                        Ok(())
+                    }
+                };
+                let _ = reply.send(result);
             }
             Command::Enforce(id, enforcement, reply) => {
                 self.enforce(&id, enforcement);
@@ -420,6 +432,14 @@ impl Engine {
             Command::Flush(reply) => {
                 let _ = self.emit.send(Emit::Flush(reply));
             }
+            // With names there is one socket pair, so its ports serve every address.
+            Command::Addresses(ips) => {
+                let (udp, tcp) = self.ports;
+                self.candidates = ips
+                    .into_iter()
+                    .flat_map(|ip| host_candidates(ip, udp, tcp))
+                    .collect();
+            }
         }
     }
 
@@ -439,6 +459,7 @@ impl Engine {
         for candidate in &self.candidates {
             rtc.add_local_candidate(candidate.clone());
         }
+        let candidates = self.candidates.clone();
         self.rooms
             .entry(p.room.clone())
             .or_default()
@@ -450,6 +471,7 @@ impl Engine {
                 room: p.room,
                 enforcement: p.enforcement,
                 rtc,
+                candidates,
                 next: now,
                 connected: false,
                 dtls: false,
@@ -533,6 +555,7 @@ impl Engine {
             offer::send_tracks(sdp, id, peer.enforcement.video).map_err(SfuError::Invalid)?;
         let parsed = SdpOffer::from_sdp_string(sdp)
             .map_err(|e| SfuError::Invalid(format!("the SDP cannot be read: {e}")))?;
+        offer_candidates(peer, &self.candidates);
         let answer = peer
             .rtc
             .sdp_api()
@@ -748,52 +771,31 @@ impl Engine {
 
     /// The local address str0m sees a packet arrive on: the host candidate it came to when
     /// that is known (`local` is a candidate), else the first matching one.
-    fn destination(
-        &self,
-        proto: Protocol,
-        source: SocketAddr,
-        local: SocketAddr,
-    ) -> Option<SocketAddr> {
-        if let Some(c) = self
-            .candidates
-            .iter()
-            .find(|c| c.proto() == proto && c.addr() == local)
-        {
-            return Some(c.addr());
-        }
-        let same_family = |c: &&Candidate| c.addr().is_ipv4() == source.is_ipv4();
-        let matching = |c: &&Candidate| c.proto() == proto;
-        self.candidates
-            .iter()
-            .filter(matching)
-            .find(same_family)
-            .or_else(|| self.candidates.iter().find(matching))
-            .map(Candidate::addr)
-    }
-
     fn packet(&mut self, proto: Protocol, source: SocketAddr, local: SocketAddr, data: &[u8]) {
-        let Some(destination) = self.destination(proto, source, local) else {
+        let now = Instant::now();
+        let input_for = |peer: &Peer| {
+            let destination = destination(&peer.candidates, proto, source, local)?;
+            let receive = Receive::new(proto, source, destination, data).ok()?;
+            let input = Input::Receive(now, receive);
+            peer.rtc.accepts(&input).then_some(destination)
+        };
+        let known = self.routes.get(&(proto, source)).and_then(|id| {
+            let destination = input_for(self.peers.get(id)?)?;
+            Some((id.clone(), destination))
+        });
+        let found = known.or_else(|| {
+            self.peers
+                .iter()
+                .filter(|(_, p)| !p.dead)
+                .find_map(|(id, p)| Some((id.clone(), input_for(p)?)))
+        });
+        let Some((id, destination)) = found else {
             return;
         };
         let Ok(receive) = Receive::new(proto, source, destination, data) else {
             return;
         };
-        let now = Instant::now();
         let input = Input::Receive(now, receive);
-        let known = self
-            .routes
-            .get(&(proto, source))
-            .filter(|id| self.peers.get(*id).is_some_and(|p| p.rtc.accepts(&input)))
-            .cloned();
-        let id = known.or_else(|| {
-            self.peers
-                .iter()
-                .find(|(_, p)| !p.dead && p.rtc.accepts(&input))
-                .map(|(id, _)| id.clone())
-        });
-        let Some(id) = id else {
-            return;
-        };
         self.routes.insert((proto, source), id.clone());
         if let Some(peer) = self.peers.get_mut(&id) {
             if peer.rtc.handle_input(input).is_err() {
@@ -1339,6 +1341,7 @@ impl Engine {
         if adds.is_empty() && stops.is_empty() {
             return;
         }
+        offer_candidates(peer, &self.candidates);
         let mut api = peer.rtc.sdp_api();
         for &i in &stops {
             api.stop_media(peer.outs[i].mid);
@@ -1400,6 +1403,52 @@ impl Engine {
             seq,
         });
     }
+}
+
+/// The UDP and passive TCP host candidate of `ip`.
+fn host_candidates(ip: IpAddr, udp_port: u16, tcp_port: u16) -> impl Iterator<Item = Candidate> {
+    let udp = Candidate::host(SocketAddr::new(ip, udp_port), "udp");
+    let tcp = Candidate::builder()
+        .tcp()
+        .host(SocketAddr::new(ip, tcp_port))
+        .tcptype(TcpType::Passive)
+        .build();
+    udp.into_iter().chain(tcp)
+}
+
+/// Gives `peer` the candidates that came after it joined, before an SDP is made for it. The
+/// ones it has stay, so a connection under way is not disturbed.
+fn offer_candidates(peer: &mut Peer, current: &[Candidate]) {
+    for c in current {
+        let has = |old: &Candidate| old.proto() == c.proto() && old.addr() == c.addr();
+        if !peer.candidates.iter().any(has) {
+            peer.rtc.add_local_candidate(c.clone());
+            peer.candidates.push(c.clone());
+        }
+    }
+}
+
+/// Which of a participant's candidates a packet was sent to.
+fn destination(
+    candidates: &[Candidate],
+    proto: Protocol,
+    source: SocketAddr,
+    local: SocketAddr,
+) -> Option<SocketAddr> {
+    if let Some(c) = candidates
+        .iter()
+        .find(|c| c.proto() == proto && c.addr() == local)
+    {
+        return Some(c.addr());
+    }
+    let same_family = |c: &&Candidate| c.addr().is_ipv4() == source.is_ipv4();
+    let matching = |c: &&Candidate| c.proto() == proto;
+    candidates
+        .iter()
+        .filter(matching)
+        .find(same_family)
+        .or_else(|| candidates.iter().find(matching))
+        .map(Candidate::addr)
 }
 
 /// The `a=mid` of each m-line of an SDP, in order.
