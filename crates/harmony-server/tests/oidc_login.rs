@@ -718,7 +718,14 @@ async fn the_callback_rejects_unknown_and_replayed_state() {
         "{}/.p2/core/v1/auth/oidc/callback?code=x&state=unknown",
         env.url
     );
-    assert_eq!(env.http.get(&url).send().await.unwrap().status(), 400);
+    let client = env.http.get(&url).send().await.unwrap();
+    assert_eq!(client.status(), 400);
+    assert_eq!(
+        client.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let page = in_a_browser(&env.http, &url).await;
+    assert_expired(page).await;
 }
 
 fn logout_token(env: &Env, claims: &Value) -> String {
@@ -1178,6 +1185,22 @@ impl Env {
         self.idp.inner.lock().unwrap().passkeys = count;
     }
 
+    /// How long the login attempt behind this `IdP` URL still waits.
+    async fn seconds_left(&self, idp_url: &url::Url) -> i64 {
+        let (_, state) = idp_url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap();
+        sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM expires_at - now())::bigint FROM login_attempts \
+             WHERE state_hash = $1",
+        )
+        .bind(harmony_server::auth::hash_secret(&state))
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
     /// Pending or active sessions that were started with this client hint.
     async fn sessions_with_hint(&self, hint: &str) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM sessions WHERE client_hint = $1")
@@ -1280,9 +1303,12 @@ async fn without_a_passkey_a_sign_in_waits_until_there_is_one() {
     assert_eq!(reloaded.text().await.unwrap(), page);
     let mut unknown = address;
     unknown.set_query(Some("state=nothing"));
-    let unknown = stepping_browser().get(unknown).send().await.unwrap();
-    assert_eq!(unknown.status(), 400);
+    assert_expired(in_a_browser(&stepping_browser(), unknown.as_str()).await).await;
     assert!(page.contains("<h1>Add a passkey</h1>"), "{page}");
+    // Making a passkey takes a while: this attempt waits half an hour.
+    let waiting = url::Url::parse(&link(&page, "Continue")).unwrap();
+    let seconds = env.seconds_left(&waiting).await;
+    assert!((1700..=1800).contains(&seconds), "{seconds}");
     assert!(!page.contains("<script"), "{page}");
     assert_eq!(env.sessions_with_hint(&hint).await, 0);
     assert_eq!(
@@ -1375,4 +1401,64 @@ async fn the_client_is_told_when_a_passkey_is_needed_and_missing() {
             "{extra:?}"
         );
     }
+}
+
+/// `url` as a browser asks for it.
+async fn in_a_browser(http: &reqwest::Client, url: &str) -> reqwest::Response {
+    http.get(url)
+        .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn assert_expired(response: reqwest::Response) {
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let page = response.text().await.unwrap();
+    assert!(page.contains("<h1>This sign-in has expired</h1>"), "{page}");
+    assert!(
+        page.contains("Go back to the app and sign in again."),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_sign_in_waits_ten_minutes_and_a_step_up_has_no_passkey_page() {
+    let Some(env) = env_with(true).await else {
+        return;
+    };
+    let (hsat, _) = env.login("laptop").await.unwrap();
+    let url = format!(
+        "{}/.p2/core/v1/auth/authorize?response_type=code&redirect_uri={CLIENT_REDIRECT}\
+         &code_challenge={}&code_challenge_method=S256",
+        env.url,
+        pkce::challenge_s256(&pkce::verifier_from_random(&[13; 32]))
+    );
+    let response = stepping_browser().get(url).send().await.unwrap();
+    let to_idp = url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let seconds = env.seconds_left(&to_idp).await;
+    assert!((500..=600).contains(&seconds), "{seconds}");
+
+    let started: Value = env
+        .http
+        .post(format!("{}/.p2/core/v1/auth/step-up", env.url))
+        .bearer_auth(hsat.expose())
+        .json(&json!({ "nonce": challenge(&env, &hsat).await, "redirect_uri": CLIENT_REDIRECT }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let step_up = url::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+    let (_, state) = step_up
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .unwrap();
+    let page = format!("{}/.p2/core/v1/auth/add-passkey?state={state}", env.url);
+    assert_expired(in_a_browser(&stepping_browser(), &page).await).await;
 }

@@ -60,6 +60,8 @@ use crate::{
 
 /// Lifetime of a started login, between authorize and callback.
 pub const LOGIN_TTL_SECS: i64 = 600;
+/// Lifetime of a login that waits for the person to add their first passkey.
+pub const PASSKEY_WAIT_TTL_SECS: i64 = 1800;
 /// Lifetime of an authorization code handed to a client.
 pub const CODE_TTL_SECS: i64 = 60;
 /// Lifetime of a sensitive action challenge nonce.

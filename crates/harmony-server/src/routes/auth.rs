@@ -7,7 +7,7 @@
 use axum::{
     Form, Json, Router,
     extract::{FromRequest, Path, Query, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
@@ -22,7 +22,8 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::{
-        AuthSession, CODE_TTL_SECS, LOGIN_TTL_SECS, external_id, hash_secret, new_hsat,
+        AuthSession, CODE_TTL_SECS, LOGIN_TTL_SECS, PASSKEY_WAIT_TTL_SECS, external_id,
+        hash_secret, new_hsat,
         oidc::{AuthorizationRequest, OidcError},
         random_string,
         redirect::{self, RedirectError},
@@ -233,6 +234,7 @@ async fn authorize(
             code_challenge: challenge,
             client_hint: params.client_hint.filter(|h| !h.is_empty()),
         },
+        LOGIN_TTL_SECS,
     )
     .await?;
     Ok(no_store(Redirect::to(&url).into_response()))
@@ -263,6 +265,7 @@ impl From<LoginAttempt> for ClientLogin {
 async fn start_sign_in(
     state: &AppState,
     client: ClientLogin,
+    ttl_secs: i64,
 ) -> Result<(String, String), ApiError> {
     let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let (idp_state, nonce) = (random_string(32), random_string(32));
@@ -276,7 +279,7 @@ async fn start_sign_in(
         client_hint: client.client_hint,
     };
     SessionRepo::new(state.pool.clone())
-        .create_login_attempt(&hash_secret(&idp_state), &attempt, LOGIN_TTL_SECS)
+        .create_login_attempt(&hash_secret(&idp_state), &attempt, ttl_secs)
         .await?;
     let url = oidc.authorization_url(&AuthorizationRequest {
         redirect_uri: &callback_url(state),
@@ -425,7 +428,7 @@ async fn lacks_passkey(state: &AppState, sub: &str) -> bool {
 /// a new login for the same client behind its "Continue". The page has its own address, so that
 /// it survives a reload, which the callback's single-use state would not.
 async fn wait_for_passkey(state: &AppState, client: ClientLogin) -> Result<Response, ApiError> {
-    let (idp_state, _) = start_sign_in(state, client).await?;
+    let (idp_state, _) = start_sign_in(state, client, PASSKEY_WAIT_TTL_SECS).await?;
     let url = format!(
         "{}{CORE_BASE_PATH}{ADD_PASSKEY}?state={idp_state}",
         state.config.public_url.trim_end_matches('/')
@@ -443,11 +446,16 @@ struct AddPasskeyParams {
 async fn add_passkey_page(
     State(state): State<AppState>,
     Query(params): Query<AddPasskeyParams>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let attempt = SessionRepo::new(state.pool.clone())
         .login_attempt(&hash_secret(&params.state))
         .await?
-        .ok_or_else(unknown_login)?;
+        // A step-up is not a sign-in that waits here.
+        .filter(|a| !a.code_challenge.starts_with(STEP_UP_MARK));
+    let Some(attempt) = attempt else {
+        return unknown_login(&headers);
+    };
     let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let continue_url = oidc.authorization_url(&AuthorizationRequest {
         redirect_uri: &callback_url(&state),
@@ -482,8 +490,33 @@ fn is_bundled(state: &AppState, issuer: &str) -> bool {
         .is_some_and(|p| p.is_issuer(issuer))
 }
 
-fn unknown_login() -> ApiError {
-    ApiError::new(ErrorCode::BadRequest).detail("this login is unknown or has expired, start again")
+/// The answer for a login attempt that is not there: a page for a browser, the problem document
+/// for anything else.
+fn unknown_login(headers: &HeaderMap) -> Result<Response, ApiError> {
+    let browser = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    if browser {
+        return Ok(html(
+            StatusCode::BAD_REQUEST,
+            "This sign-in has expired",
+            "<p>Go back to the app and sign in again.</p>",
+        ));
+    }
+    Err(ApiError::new(ErrorCode::BadRequest)
+        .detail("this login is unknown or has expired, start again"))
+}
+
+/// Takes the login attempt that the `IdP`'s `state` names, if it is still waiting.
+async fn take_attempt(
+    repo: &SessionRepo,
+    idp_state: Option<&str>,
+) -> Result<Option<LoginAttempt>, ApiError> {
+    Ok(match idp_state {
+        Some(s) => repo.take_login_attempt(&hash_secret(s)).await?,
+        None => None,
+    })
 }
 
 /// Step 2: the `IdP` sends the browser back. The server, not the client,
@@ -492,13 +525,12 @@ fn unknown_login() -> ApiError {
 async fn callback(
     State(state): State<AppState>,
     Query(params): Query<CallbackParams>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let idp_state = params.state.ok_or_else(unknown_login)?;
     let repo = SessionRepo::new(state.pool.clone());
-    let attempt = repo
-        .take_login_attempt(&hash_secret(&idp_state))
-        .await?
-        .ok_or_else(unknown_login)?;
+    let Some(attempt) = take_attempt(&repo, params.state.as_deref()).await? else {
+        return unknown_login(&headers);
+    };
     let client_state = attempt.client_state.as_deref();
     let deny = |error: &str| {
         let mut pairs = vec![("error", error)];
