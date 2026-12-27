@@ -161,7 +161,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
     /// Whether this is the connection to the actor's home server (the provider, §3.1).
     pub(crate) home: bool,
-    /// The largest attachment this server takes, as its last `ready` said.
+    /// The largest attachment this server takes, as its last `ready` said; the ceiling until
+    /// there was one, so that the server decides.
     pub(crate) attachment_bytes: AtomicU64,
     pub(crate) registry: std::sync::Weak<super::hosts::Registry<S>>,
     pub(crate) life: Arc<super::life::Life>,
@@ -412,7 +413,7 @@ impl<S: ClientStorage> Inner<S> {
             api,
             host,
             home,
-            attachment_bytes: AtomicU64::new(super::model::Limits::DEFAULT),
+            attachment_bytes: AtomicU64::new(super::model::Limits::CEILING),
             registry,
             life,
             engine,

@@ -186,15 +186,19 @@ impl FileDecryptor {
     pub fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, E2eeError> {
         self.hash.update(data);
         self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+        // Room for the last chunk too, which `finish` adds.
+        let mut out = Vec::with_capacity(self.buf.len());
+        let mut done = 0;
         // Keep at least one full chunk back: it may be the last one.
-        while self.buf.len() > self.ct_chunk {
-            let rest = self.buf.split_off(self.ct_chunk);
-            let chunk = std::mem::replace(&mut self.buf, rest);
+        while self.buf.len() - done > self.ct_chunk {
+            let chunk = &self.buf[done..done + self.ct_chunk];
             let nonce = chunk_nonce(&self.prefix, self.index, false);
-            out.extend(xchacha_open(&self.key, &nonce, b"", &chunk)?);
+            out.extend(xchacha_open(&self.key, &nonce, b"", chunk)?);
             self.index += 1;
+            done += self.ct_chunk;
         }
+        // Once: what stays is not moved for every chunk.
+        self.buf.drain(..done);
         Ok(out)
     }
 
@@ -282,6 +286,47 @@ mod tests {
         let (file, mut blob) = encrypt_file([4; 32], [5; 15], b"secret").unwrap();
         blob[0] ^= 1;
         assert!(decrypt_file(&file, &blob).is_err());
+    }
+
+    /// A whole blob given at once costs as much as one given chunk by chunk, not the square of
+    /// its chunks.
+    #[test]
+    fn a_blob_given_at_once_is_not_copied_for_every_chunk() {
+        // Small chunks make many of them: a rest copied per chunk would be 270 GB.
+        let (key, prefix, chunk) = ([3; 32], [4; 15], 512);
+        let plain: Vec<u8> = (0..16_u32 << 20).map(|i| i.to_le_bytes()[0]).collect();
+        let n = plain.len() / chunk;
+        let mut blob = Vec::new();
+        for (i, piece) in plain.chunks(chunk).enumerate() {
+            let nonce = chunk_nonce(&prefix, i as u64, i + 1 == n);
+            blob.extend(xchacha_seal(&key, &nonce, b"", piece).unwrap());
+        }
+        let file = FileKey {
+            key: B64(key.to_vec()),
+            nonce_prefix: B64(prefix.to_vec()),
+            chunk_size: 512,
+            sha256: B64(Sha256::digest(&blob).to_vec()),
+        };
+        let decrypt = |step: usize| {
+            let start = std::time::Instant::now();
+            let mut decryptor = FileDecryptor::new(&file).unwrap();
+            let mut out = Vec::new();
+            for piece in blob.chunks(step) {
+                out.extend(decryptor.update(piece).unwrap());
+            }
+            out.extend(decryptor.finish().unwrap());
+            assert!(out == plain, "step {step}");
+            start.elapsed()
+        };
+        let pieces = decrypt(chunk + TAG);
+        // Other splits give the same file.
+        decrypt(1000);
+        decrypt(5000);
+        let whole = decrypt(blob.len());
+        assert!(
+            whole < pieces * 3,
+            "{whole:?} at once, {pieces:?} in pieces"
+        );
     }
 
     #[test]

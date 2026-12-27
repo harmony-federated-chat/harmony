@@ -111,6 +111,8 @@ pub(crate) struct NoCompression;
 
 /// The slowest connection an attachment upload is waited for, in bytes per second.
 const SLOWEST_UPLOAD: u64 = 32 * 1024;
+/// And the longest one is waited for: below the hour a slot lives, after which it is swept.
+const LONGEST_UPLOAD: Duration = Duration::from_mins(50);
 
 /// How long a request may take: `request_timeout`, and for the upload of an attachment (which
 /// arrives while the handler runs) also the time the largest one needs on a slow line.
@@ -126,7 +128,8 @@ fn time_for(
             .strip_prefix(crate::chat::BASE_PATH)
             .is_some_and(|p| p.starts_with("/attachments/"));
     if upload {
-        request_timeout + Duration::from_secs(max_attachment_bytes / SLOWEST_UPLOAD)
+        let slow = Duration::from_secs(max_attachment_bytes / SLOWEST_UPLOAD);
+        request_timeout.saturating_add(slow).min(LONGEST_UPLOAD)
     } else {
         request_timeout
     }
@@ -293,5 +296,8 @@ mod timeout_tests {
         assert_eq!(time(Method::PUT, upload), short + Duration::from_secs(1600));
         assert_eq!(time(Method::GET, upload), short);
         assert_eq!(time(Method::PUT, "/.p2/harmony-chat/v0/channels/x"), short);
+        // A slot lives an hour: an upload that outlived it would be thrown away.
+        let huge = time_for(&Method::PUT, upload, short, 1 << 40);
+        assert_eq!(huge, Duration::from_mins(50));
     }
 }

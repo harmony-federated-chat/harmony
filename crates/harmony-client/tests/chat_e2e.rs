@@ -26,11 +26,11 @@ use tokio::sync::Notify;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents,
-    CustomStatus, Event, FileStore, FileStoreStop, IceServer, JoinOptions, KeyUpdate, LocalOffer,
-    LocalTrack, MediaFactory, MediaState, Message, MessageContent, MessageDraft, MessageQuery,
-    ModerationPatch, NewChannel, NewInvite, NotificationLevel, NotificationUpdate, PeerMedia,
-    Pending, Renewals, RenewingTokenSource, SessionEvent, StaticTokenSource, StatusEmoji,
-    StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
+    CustomStatus, Event, FileStore, FileStoreStop, IceServer, JoinOptions, KeyUpdate, Limits,
+    LocalOffer, LocalTrack, MediaFactory, MediaState, Message, MessageContent, MessageDraft,
+    MessageQuery, ModerationPatch, NewChannel, NewInvite, NotificationLevel, NotificationUpdate,
+    PeerMedia, Pending, Renewals, RenewingTokenSource, SessionEvent, StaticTokenSource,
+    StatusEmoji, StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -1971,6 +1971,12 @@ async fn attachments_are_encrypted_and_round_trip() {
     let mut bob = w.device(&bob_fid).await;
     let (community_id, general) = community(&alice).await;
     join(&alice, &community_id, &bob).await;
+
+    // The channel's server has said its limit; of a channel nobody knows, nothing is known, and
+    // the server decides.
+    let limits = |channel: &str| alice.c().limits(channel).attachment_bytes;
+    assert_eq!(limits(&general), Limits::DEFAULT);
+    assert_eq!(limits("nowhere"), Limits::CEILING);
 
     let file: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let att = alice

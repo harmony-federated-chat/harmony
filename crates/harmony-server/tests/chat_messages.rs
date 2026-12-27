@@ -16,6 +16,7 @@ use chat_support::{BASE, User, World, code};
 use harmony_server::chat::{b64u, envelope::MentionHints, perms};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tower::ServiceExt as _;
 
 /// A community with a registered group, `alice` as the only device in it, and general's id.
 async fn setup(w: &World, alice: &User) -> (String, String, String) {
@@ -767,6 +768,97 @@ async fn slot(w: &World, user: &User, channel: &str, size: usize, hash: &str) ->
         "{BASE}/attachments/{}/content",
         body["id"].as_str().unwrap()
     )
+}
+
+/// A body of which nothing ever arrives.
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// An upload to `url` that sends nothing: the status it is answered with in the end.
+fn stalled_upload(w: &World, user: &User, url: &str) -> tokio::task::JoinHandle<StatusCode> {
+    let request = axum::http::Request::put(url)
+        .header("authorization", format!("Bearer {}", user.token))
+        .header("content-type", "application/octet-stream")
+        .body(axum::body::Body::new(Stalled))
+        .unwrap();
+    let app = w.app.clone();
+    tokio::spawn(async move { app.oneshot(request).await.unwrap().status() })
+}
+
+/// Uploads `blob` to `url`: the status.
+async fn put(w: &World, user: &User, url: &str, blob: &[u8]) -> StatusCode {
+    let octets = Some("application/octet-stream");
+    let path = url.strip_prefix(BASE).unwrap();
+    w.raw(Some(user), "PUT", path, octets, blob.to_vec(), &[])
+        .await
+        .0
+}
+
+async fn temporary_count(w: &World, n: usize) {
+    for _ in 0..200 {
+        if temporary_files(w).len() == n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{:?}", temporary_files(w));
+}
+
+#[tokio::test]
+async fn uploads_run_once_per_slot_a_few_per_person_and_end_when_they_stall() {
+    let w = world!(|c| c.upload_idle_timeout = std::time::Duration::from_secs(3));
+    let (alice, bob) = (w.user(), w.user());
+    let (id, general, _) = setup(&w, &alice).await;
+    w.join(&alice, &id, &bob).await;
+    let blob = b"abc".to_vec();
+    let hash = b64u(&Sha256::digest(&blob));
+    let mut urls = Vec::new();
+    for _ in 0..5 {
+        urls.push(slot(&w, &alice, &general, blob.len(), &hash).await);
+    }
+    let first = stalled_upload(&w, &alice, &urls[0]);
+    temporary_count(&w, 1).await;
+    // The same slot a second time.
+    assert_eq!(
+        put(&w, &alice, &urls[0], &blob).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let others: Vec<_> = urls[1..4]
+        .iter()
+        .map(|url| stalled_upload(&w, &alice, url))
+        .collect();
+    temporary_count(&w, 4).await;
+    // A fifth of the same person, and somebody else's first.
+    assert_eq!(
+        put(&w, &alice, &urls[4], &blob).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let theirs = slot(&w, &bob, &general, blob.len(), &hash).await;
+    assert_eq!(put(&w, &bob, &theirs, &blob).await, StatusCode::NO_CONTENT);
+    // Nothing arrives: they end, and leave nothing behind.
+    for upload in std::iter::once(first).chain(others) {
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), upload)
+            .await
+            .expect("a stalled upload ends")
+            .unwrap();
+        assert!(status.is_client_error(), "{status}");
+    }
+    temporary_count(&w, 0).await;
+    assert_eq!(
+        put(&w, &alice, &urls[0], &blob).await,
+        StatusCode::NO_CONTENT
+    );
 }
 
 /// The names of the unfinished uploads.

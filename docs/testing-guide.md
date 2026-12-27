@@ -52,7 +52,7 @@ See `docs/testing-guide.md` in the harmony-desktop repository (`make desktop` th
   click it): the mention is highlighted for everyone and raises the badge of the mentioned
   member. `@everyone` mentions the whole community.
 - Pictures show as thumbnails; click one to see it full size. Other files have **Save** (into
-  your Downloads folder) and, once saved, **Open**. A message can have 10 files of up to 25 MB.
+  your Downloads folder) and, once saved, **Open**. A message can have 10 files, each up to the size the server takes (25 MB unless it was raised).
 - If you leave or are removed from a community, it disappears from the left rail at once.
 - Encryption is invisible. You never type a key or verify anything. The only trace is a notice
   on a message that cannot be read yet ("waiting for the keys") or whose sender could not be

@@ -4,6 +4,7 @@
 //! The HTTP side: one authenticated call at a time, errors mapped to [`ChatError`].
 
 use crate::address::server_address;
+use futures_util::StreamExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -280,20 +281,18 @@ async fn download(response: reqwest::Response, limit: u64) -> ChatResult<Vec<u8>
     if response.content_length().is_some_and(|n| n > limit) {
         return Err(too_large());
     }
-    // A browser has no pieces to count: it goes by the announced length.
-    #[cfg(target_arch = "wasm32")]
-    return Ok(response.bytes().await?.to_vec());
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let (mut response, mut all) = (response, Vec::new());
-        while let Some(piece) = response.chunk().await? {
-            if (all.len() + piece.len()) as u64 > limit {
-                return Err(too_large());
-            }
-            all.extend_from_slice(&piece);
+    // Counted as it arrives, in a browser too: the length need not be announced.
+    let announced = response.content_length().unwrap_or(0);
+    let mut all = Vec::with_capacity(usize::try_from(announced).unwrap_or(0));
+    let mut pieces = std::pin::pin!(response.bytes_stream());
+    while let Some(piece) = pieces.next().await {
+        let piece = piece?;
+        if (all.len() + piece.len()) as u64 > limit {
+            return Err(too_large());
         }
-        Ok(all)
+        all.extend_from_slice(&piece);
     }
+    Ok(all)
 }
 
 enum Body<'a> {
@@ -335,6 +334,29 @@ mod tests {
         ) -> ChatResult<(harmony_core::keys::SigningKey, harmony_core::certs::IdCert)> {
             Err(ChatError::protocol("no identity"))
         }
+    }
+
+    /// A download stops at its limit, also when the server names no length.
+    #[tokio::test]
+    async fn a_download_without_a_length_is_counted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://localhost:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let head = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(head).await;
+                let _ = stream.write_all(&[7; 10_000]).await;
+            }
+        });
+        let http = client().unwrap();
+        let get = || async { http.get(&url).send().await.unwrap() };
+        assert_eq!(download(get().await, 10_000).await.unwrap(), [7; 10_000]);
+        assert!(download(get().await, 9_999).await.is_err());
     }
 
     /// K6: a server that accepts and never answers does not hold a caller for ever.

@@ -221,6 +221,8 @@ pub struct ChatConfig {
     pub storage_dir: PathBuf,
     /// Largest attachment (ciphertext) in bytes. Default 25 MiB.
     pub max_attachment_bytes: u64,
+    /// How long an attachment upload may send nothing before it is given up. Default 30 s.
+    pub upload_idle_timeout: Duration,
     /// Attachment storage per actor on this server in bytes (spec §5.11.1); 0 means no limit.
     /// Default 1 GiB.
     pub max_attachment_storage_bytes: u64,
@@ -356,6 +358,7 @@ impl Default for ChatConfig {
         Self {
             storage_dir: PathBuf::from("/var/lib/harmony/chat"),
             max_attachment_bytes: 25 * 1024 * 1024,
+            upload_idle_timeout: Duration::from_secs(30),
             max_attachment_storage_bytes: 1024 * 1024 * 1024,
             max_members: 10_000,
             local_communities_only: false,
@@ -1147,6 +1150,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
         ChatConfig {
             storage_dir,
             max_attachment_bytes,
+            upload_idle_timeout: defaults.upload_idle_timeout,
             max_attachment_storage_bytes,
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
             local_communities_only,

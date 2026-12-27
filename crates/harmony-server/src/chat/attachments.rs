@@ -191,6 +191,45 @@ async fn find(state: &ChatState, id: &str) -> ChatResult<AttachmentRow> {
     .ok_or_else(ChatError::not_found)
 }
 
+/// The uploads one person, local or remote, may have running at once.
+const UPLOADS_AT_ONCE: usize = 4;
+
+/// A running upload: one per slot, a few per person, so that nobody fills the disk with files
+/// that are still arriving.
+struct Uploading {
+    state: ChatState,
+    slot: String,
+}
+
+impl Uploading {
+    fn claim(state: &ChatState, fid: &str, slot: &str) -> ChatResult<Self> {
+        let mut running = state
+            .uploads()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running.contains_key(slot)
+            || running.values().filter(|who| *who == fid).count() >= UPLOADS_AT_ONCE
+        {
+            return Err(ChatError::rate_limited(5));
+        }
+        running.insert(slot.to_owned(), fid.to_owned());
+        Ok(Self {
+            state: state.clone(),
+            slot: slot.to_owned(),
+        })
+    }
+}
+
+impl Drop for Uploading {
+    fn drop(&mut self) {
+        self.state
+            .uploads()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.slot);
+    }
+}
+
 async fn upload(
     State(state): State<ChatState>,
     caller: Caller,
@@ -202,6 +241,14 @@ async fn upload(
         return Err(ChatError::not_found());
     }
     if row.uploaded {
+        return Err(ChatError::new(
+            ChatCode::AlreadyExists,
+            "the content was already uploaded",
+        ));
+    }
+    let _uploading = Uploading::claim(&state, &caller.fid, &id)?;
+    // Another upload of this slot may have finished since it was read.
+    if find(&state, &id).await?.uploaded {
         return Err(ChatError::new(
             ChatCode::AlreadyExists,
             "the content was already uploaded",
@@ -232,8 +279,10 @@ async fn receive(state: &ChatState, mut body: Body, row: &AttachmentRow) -> Chat
     let temporary = Temporary(dir.join(ulid()));
     let mut file = tokio::fs::File::create(&temporary.0).await?;
     let (mut hash, mut read) = (Sha256::new(), 0);
-    while let Some(chunk) = next_chunk(&mut body, &mut read, size)
+    let idle = state.settings().upload_idle_timeout;
+    while let Some(chunk) = tokio::time::timeout(idle, next_chunk(&mut body, &mut read, size))
         .await
+        .map_err(|_| ChatError::validation("body", "no data arrived for too long"))?
         .map_err(|e| match e {
             BodyError::TooLarge => wrong_size(),
             BodyError::Broken => ChatError::validation("body", "the body could not be read"),

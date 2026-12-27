@@ -58,7 +58,7 @@ password are never printed.
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_TRUSTED_PROXY_HOPS` | `trusted_proxy_hops` | `1` | Proxies in front of the server, for the limits per client address: see "Client addresses" below. `0` never reads `X-Forwarded-For`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
-| `HARMONY_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` | `30` | Time a request may take before it gets 408. |
+| `HARMONY_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` | `30` | Time a request may take before it gets 408. The upload of an attachment has longer: this, plus the time the largest one needs at 32 KiB/s, 50 minutes at most. It ends after 30 s without data. |
 | `HARMONY_DATABASE_CONNECT_TIMEOUT_SECS` | `database_connect_timeout_secs` | `60` | How long startup waits for the database, retrying with backoff. |
 | `HARMONY_DATABASE_MAX_CONNECTIONS` | `database_max_connections` | `10` | Connection pool size. |
 | `HARMONY_GATEWAY_HEARTBEAT_INTERVAL_SECS` | `gateway_heartbeat_interval_secs` | `45` | Heartbeat interval announced to gateway clients in the Hello event (core §10.2 recommends 30 to 60 seconds). A client that stays silent for this interval plus a grace period is asked for a heartbeat, then disconnected. |

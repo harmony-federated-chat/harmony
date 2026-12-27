@@ -2205,13 +2205,17 @@ impl<S: ClientStorage> ChatClient<S> {
     // ---- attachments ---------------------------------------------------------------
 
     /// What the server that hosts `channel_id` takes, which may differ from what the home server
-    /// does. The defaults of the spec until it has said.
+    /// does. While that is not known (no `ready` from it yet, or nobody knows where the channel
+    /// is) the ceiling, so that the server decides.
     #[must_use]
     pub fn limits(&self, channel_id: &str) -> Limits {
-        let host = self.on(channel_id);
-        Limits {
-            attachment_bytes: host.attachment_bytes.load(Ordering::Relaxed),
-        }
+        let attachment_bytes = self
+            .registry
+            .for_id(channel_id)
+            .map_or(Limits::CEILING, |host| {
+                host.attachment_bytes.load(Ordering::Relaxed)
+            });
+        Limits { attachment_bytes }
     }
 
     /// Encrypts and uploads a file; put the result into a [`MessageDraft`].
