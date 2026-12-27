@@ -993,6 +993,79 @@ async fn stored(w: &World, channel: &str, kind: &str) -> Vec<serde_json::Value> 
     .unwrap()
 }
 
+/// Alice and Bob, Bob in the group, with a message of hers that he has read. Her certificates
+/// can then be held back, so that what she reacts with is unreadable to him for a while.
+async fn a_message_for_bob(w: &mut World) -> (Dev, Dev, String, String) {
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    let sent = alice.c().send_text(&general, "lunch?").await.unwrap();
+    bob.expect_text(&general, "lunch?").await;
+    bob.c().retry_pending_when(Arc::clone(&w.directory.3));
+    (alice, bob, general, sent.id)
+}
+
+/// The emoji, tag, person and count of a reaction that was announced.
+fn reaction_added(e: &Event) -> Option<(Option<String>, String, String, u64)> {
+    match e {
+        Event::ReactionAdded {
+            emoji,
+            tag,
+            fid,
+            count,
+            ..
+        } => Some((emoji.clone(), tag.clone(), fid.clone(), *count)),
+        _ => None,
+    }
+}
+
+/// A reaction announced before it can be read is announced again, with its emoji, once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaction_that_could_not_be_read_is_shown_once_it_can() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, general, id) = a_message_for_bob(&mut w).await;
+    let alice_fid = alice.c().device().fid.clone();
+    w.directory.hold(&alice_fid);
+    alice.c().add_reaction(&general, &id, "🦀").await.unwrap();
+    let (emoji, tag, fid, count) = bob.expect(reaction_added).await;
+    assert_eq!(emoji, None);
+
+    w.directory.release(&alice_fid);
+    let again = bob.expect(reaction_added).await;
+    assert_eq!(again, (Some("🦀".into()), tag, fid, count));
+    let more = tokio::time::timeout(Duration::from_secs(2), bob.expect(reaction_added)).await;
+    assert!(more.is_err(), "shown twice");
+}
+
+/// A reaction taken back before it could be read does not come up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaction_taken_back_while_unreadable_does_not_come_up() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, general, id) = a_message_for_bob(&mut w).await;
+    let alice_fid = alice.c().device().fid.clone();
+    w.directory.hold(&alice_fid);
+    alice.c().add_reaction(&general, &id, "🦀").await.unwrap();
+    let (emoji, ..) = bob.expect(reaction_added).await;
+    assert_eq!(emoji, None);
+    alice
+        .c()
+        .remove_reaction(&general, &id, "🦀")
+        .await
+        .unwrap();
+    bob.expect(|e| matches!(e, Event::ReactionRemoved { .. }).then_some(()))
+        .await;
+
+    w.directory.release(&alice_fid);
+    let back = tokio::time::timeout(Duration::from_secs(3), bob.expect(reaction_added)).await;
+    assert!(back.is_err(), "it came up again: {back:?}");
+}
+
 /// E9: a host cannot pass an envelope off as something else: not as the edit of another message,
 /// not as a message, not as a reaction to another message.
 #[tokio::test(flavor = "multi_thread")]

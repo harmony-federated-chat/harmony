@@ -188,6 +188,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     pub(super) voice_misfit: StdMutex<Option<Instant>>,
     /// Raw envelopes of messages announced while unreadable, retried when keys arrive.
     pending: StdMutex<Vec<Value>>,
+    /// `reaction.add` events announced while unreadable, retried like `pending`.
+    late_reactions: StdMutex<Vec<Value>>,
     /// Welcomes that waited in vain for a member's certificate, retried when one arrives.
     welcomes: StdMutex<Vec<Value>>,
     /// This device waits for approval (§4.2.7).
@@ -271,6 +273,39 @@ fn plan_ask(
 
 /// A list may bring a message that waits for its key with an edit that was made while this device
 /// was away: the waiting one takes its place, or it would be shown with the old text.
+/// The announced reactions that wait to be read, over all messages.
+const MAX_LATE_REACTIONS: usize = 500;
+
+/// Whether two `reaction.add` or `reaction.remove` events are about the same reaction of a
+/// message.
+fn same_reaction(a: &Value, b: &Value) -> bool {
+    ["channel_id", "message_id", "tag"]
+        .iter()
+        .all(|key| a[key] == b[key])
+}
+
+/// Keeps a `reaction.add` whose emoji cannot be read yet, once for each person, the newest
+/// [`MAX_LATE_REACTIONS`].
+fn keep_reaction(waiting: &mut Vec<Value>, data: &Value) {
+    forget_reaction(waiting, data);
+    if waiting.len() >= MAX_LATE_REACTIONS {
+        waiting.remove(0);
+    }
+    waiting.push(data.clone());
+}
+
+/// A later event says how many there are now: what waits is not shown with an older count.
+fn recount_reaction(waiting: &mut [Value], data: &Value) {
+    for other in waiting.iter_mut().filter(|w| same_reaction(w, data)) {
+        other["count"] = data["count"].clone();
+    }
+}
+
+/// Drops the waiting reaction of the person of `data`.
+fn forget_reaction(waiting: &mut Vec<Value>, data: &Value) {
+    waiting.retain(|w| !(same_reaction(w, data) && w["fid"] == data["fid"]));
+}
+
 fn renew_parked(parked: &mut [Value], raw: &Value) {
     let edited = |raw: &Value| raw["latest_edit"]["client_ts"].as_u64();
     let same = |p: &&mut Value| {
@@ -444,6 +479,7 @@ impl<S: ClientStorage> Inner<S> {
             history_waiting: StdMutex::default(),
             voice_misfit: StdMutex::default(),
             pending: StdMutex::default(),
+            late_reactions: StdMutex::default(),
             welcomes: StdMutex::default(),
             waiting: std::sync::atomic::AtomicBool::new(false),
             pairing: StdMutex::default(),
@@ -523,6 +559,7 @@ impl<S: ClientStorage> Inner<S> {
             }
         }
         self.show_late_edits(&mut without_key).await;
+        self.show_late_reactions(&mut without_key).await;
         // They may be the first ones of their author, and their mark comes later (§4.8.3).
         self.check_senders_soon();
         // The keys were not there when the request was made, or only some arrived: ask again
@@ -586,6 +623,55 @@ impl<S: ClientStorage> Inner<S> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn late_reactions(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+        self.late_reactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A reaction that was taken back is not shown late, and the others have the new count.
+    fn on_reaction_remove(&self, data: &Value) {
+        let mut late = self.late_reactions();
+        forget_reaction(&mut late, data);
+        recount_reaction(&mut late, data);
+    }
+
+    /// The session is over: nothing that waits is shown any more.
+    pub(super) fn drop_late_reactions(&self) {
+        self.late_reactions().clear();
+    }
+
+    /// Announces again, with their emoji, the reactions that can be read now.
+    async fn show_late_reactions(&self, without_key: &mut Vec<String>) {
+        // They stay in the list while they are read, so that a removal reaches them.
+        let waiting: Vec<Value> = self.late_reactions().clone();
+        for seen in waiting {
+            let Ok(env) = parse::<Envelope>(&seen["envelope"], "reaction") else {
+                continue;
+            };
+            let channel_id = seen["channel_id"].as_str().unwrap_or_default();
+            let message_id = seen["message_id"].as_str().unwrap_or_default();
+            match self.announced_emoji(channel_id, message_id, &env).await {
+                Err(missing) => {
+                    if missing == Pending::Key && !without_key.iter().any(|c| c == channel_id) {
+                        without_key.push(channel_id.to_owned());
+                    }
+                }
+                Ok(emoji) => {
+                    let mut late = self.late_reactions();
+                    let Some(at) = late.iter().position(|d| d["envelope"] == seen["envelope"])
+                    else {
+                        continue; // taken back, or shown by another pass
+                    };
+                    let data = late.remove(at);
+                    if let Some(emoji) = emoji {
+                        self.emit_reaction(&data, Some(&emoji));
+                    }
+                }
+            }
+        }
     }
 
     /// The edits that could not be read yet, at most one for each message, each in the shape of
@@ -702,6 +788,8 @@ impl<S: ClientStorage> Inner<S> {
         self.seen_edits().remove(message_id);
         self.senders.forget(channel_id, message_id);
         self.parked().retain(|raw| raw["id"] != message_id);
+        self.late_reactions()
+            .retain(|d| d["message_id"] != message_id);
         self.queued_edits()
             .retain(|e| e.data["message_id"] != message_id);
         self.late().retain(|d| d["message_id"] != message_id);
@@ -1058,6 +1146,8 @@ impl<S: ClientStorage> Inner<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(channel_id);
         self.parked().retain(|raw| raw["channel_id"] != channel_id);
+        self.late_reactions()
+            .retain(|d| d["channel_id"] != channel_id);
         self.late().retain(|d| d["channel_id"] != channel_id);
     }
 
@@ -1254,6 +1344,8 @@ impl<S: ClientStorage> Inner<S> {
                 GatewayEvent::Connected { resumed } => {
                     // §11.3: a connection that does not start with a mode change is normal.
                     if !resumed {
+                        // Removals may have been missed, and the counts with them.
+                        self.late_reactions().clear();
                         self.set_continuity(harmony_core::continuity::ContinuityState::Normal);
                     }
                     self.emit(Event::Connected {
@@ -1498,9 +1590,8 @@ impl<S: ClientStorage> Inner<S> {
             "history.update" => Ok(()),
             _ => {
                 match name {
-                    "message.delete" => {
-                        self.drop_waiting(data);
-                    }
+                    "message.delete" => self.drop_waiting(data),
+                    "reaction.remove" => self.on_reaction_remove(data),
                     "channel.create" | "channel.update" | "dm.create" | "dm.update" => {
                         if let Ok(c) = serde_json::from_value::<Channel>(data.clone()) {
                             self.remember(&c)?;
@@ -1764,7 +1855,11 @@ impl<S: ClientStorage> Inner<S> {
             });
         }
         // Edits that waited when the retries ran out are tried again.
-        if !self.queued_edits().is_empty() || !self.parked().is_empty() || !self.late().is_empty() {
+        if !self.queued_edits().is_empty()
+            || !self.parked().is_empty()
+            || !self.late().is_empty()
+            || !self.late_reactions().is_empty()
+        {
             self.retry_pending_soon();
         }
         // Ready waits a moment for the groups and no longer: what is not up to date by then (a
@@ -1971,7 +2066,10 @@ impl<S: ClientStorage> Inner<S> {
                         }
                         this.look_again_later(&gid);
                         // Messages announced while the group was busy can be read now.
-                        if !this.parked().is_empty() || !this.late().is_empty() {
+                        if !this.parked().is_empty()
+                            || !this.late().is_empty()
+                            || !this.late_reactions().is_empty()
+                        {
                             this.keys_updated().await;
                         }
                         {
@@ -3625,6 +3723,7 @@ impl<S: ClientStorage> Inner<S> {
                 delay = (delay * 2).min(Duration::from_millis(first.saturating_mul(60)));
                 let mut raws: Vec<Value> = this.parked().clone();
                 raws.extend(this.late().iter().map(|d| d["edit"].clone()));
+                raws.extend(this.late_reactions().iter().map(|d| d["envelope"].clone()));
                 let mut groups: Vec<B64> = Vec::new();
                 for raw in &raws {
                     let (Some(gid), Some(epoch)) =
@@ -3882,35 +3981,72 @@ impl<S: ClientStorage> Inner<S> {
         targets.insert(message_id.to_owned(), head);
     }
 
-    /// The emoji of a reaction that was announced. The tag is checked against the message, which
-    /// is fetched only for a picture if it is not known here: an app that does not have the
-    /// message shows nothing of it, and every client would ask.
+    /// The emoji of a reaction that was announced, `None` if it is not one. The tag is checked
+    /// against the message, which is fetched only for a picture if it is not known here: an app
+    /// that does not have the message shows nothing of it, and every client would ask.
+    ///
+    /// The error says what is missing to read it.
     async fn announced_emoji(
         &self,
         channel_id: &str,
         message_id: &str,
         reaction: &Envelope,
-    ) -> Option<Emoji> {
+    ) -> Result<Option<Emoji>, Pending> {
+        let ready = match self.decrypt(reaction).await {
+            Decrypted::Ready(ready) => ready,
+            Decrypted::PendingEpoch => return Err(Pending::Epoch),
+            Decrypted::PendingKey => return Err(Pending::Key),
+            Decrypted::PendingVerify => return Err(Pending::Verify),
+            Decrypted::Rejected(_) => return Ok(None),
+        };
+        let Some(emoji) = Emoji::from_body(&ready.payload.body["emoji"]) else {
+            return Ok(None);
+        };
         let known = self
             .targets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(message_id)
             .cloned();
-        if let Some(target) = known.filter(|t| t.channel_id == channel_id) {
-            return self.reaction_emoji(&target, reaction).await;
-        }
-        let Decrypted::Ready(ready) = self.decrypt(reaction).await else {
-            return None;
+        let target = match known.filter(|t| t.channel_id == channel_id) {
+            Some(target) => target,
+            None if emoji.picture().is_none() => return Ok(Some(emoji)),
+            None => {
+                let raw = self.original(channel_id, message_id).await;
+                let Ok(raw) = raw else {
+                    return Err(Pending::Verify);
+                };
+                let Ok(target) = serde_json::from_value::<Envelope>(raw) else {
+                    return Ok(None);
+                };
+                self.note_target(message_id, &target);
+                target
+            }
         };
-        let emoji = Emoji::from_body(&ready.payload.body["emoji"])?;
-        if emoji.picture().is_none() {
-            return Some(emoji);
+        let engine = self.engine.lock().await;
+        // The tag is made with the key of the message, which may be an older one.
+        if matches!(
+            engine.reaction_tag(&target, &emoji),
+            Err(E2eeError::KeyMissing)
+        ) {
+            return Err(Pending::Key);
         }
-        let raw = self.original(channel_id, message_id).await.ok()?;
-        let target: Envelope = serde_json::from_value(raw).ok()?;
-        self.note_target(message_id, &target);
-        self.reaction_emoji(&target, reaction).await
+        Ok(engine.reaction_emoji(&target, reaction, &ready.payload))
+    }
+
+    /// Tells the app of a `reaction.add`, with what could be read of it.
+    fn emit_reaction(&self, data: &Value, emoji: Option<&Emoji>) {
+        self.emit(Event::ReactionAdded {
+            channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
+            message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
+            tag: data["tag"].as_str().unwrap_or_default().to_owned(),
+            emoji: emoji.map(Emoji::token),
+            pictures: (emoji.and_then(Emoji::picture).cloned())
+                .into_iter()
+                .collect(),
+            fid: data["fid"].as_str().unwrap_or_default().to_owned(),
+            count: data["count"].as_u64().unwrap_or(0),
+        });
     }
 
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
@@ -3927,18 +4063,24 @@ impl<S: ClientStorage> Inner<S> {
             );
             return Ok(());
         }
-        let emoji = self.announced_emoji(channel_id, message_id, &env).await;
-        self.emit(Event::ReactionAdded {
-            channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
-            message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
-            tag: data["tag"].as_str().unwrap_or_default().to_owned(),
-            emoji: emoji.as_ref().map(Emoji::token),
-            pictures: (emoji.as_ref().and_then(Emoji::picture).cloned())
-                .into_iter()
-                .collect(),
-            fid: data["fid"].as_str().unwrap_or_default().to_owned(),
-            count: data["count"].as_u64().unwrap_or(0),
-        });
+        recount_reaction(&mut self.late_reactions(), data);
+        let arrived = self.arrived();
+        match self.announced_emoji(channel_id, message_id, &env).await {
+            Ok(emoji) => self.emit_reaction(data, emoji.as_ref()),
+            Err(missing) => {
+                self.emit_reaction(data, None);
+                keep_reaction(&mut self.late_reactions(), data);
+                match missing {
+                    Pending::Key => self.ask_history_soon(channel_id.to_owned()),
+                    Pending::Epoch => self.retry_pending_soon(),
+                    Pending::Verify => {}
+                }
+                // What was missing may have arrived meanwhile.
+                if self.arrived() != arrived {
+                    self.show_late_reactions(&mut Vec::new()).await;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -3956,6 +4098,34 @@ mod tests {
             "entries": [],
         }))
         .unwrap()
+    }
+
+    fn reaction(message: &str, fid: &str, count: u64) -> Value {
+        serde_json::json!({
+            "channel_id": "c", "message_id": message, "tag": "t", "fid": fid, "count": count,
+        })
+    }
+
+    /// A server can announce any number of reactions that nobody can read.
+    #[test]
+    fn waiting_reactions_are_bounded_and_follow_the_counts() {
+        let mut waiting = Vec::new();
+        for i in 0..MAX_LATE_REACTIONS + 10 {
+            keep_reaction(&mut waiting, &reaction(&format!("m{i}"), "a", 1));
+        }
+        assert_eq!(waiting.len(), MAX_LATE_REACTIONS);
+        assert_eq!(waiting[0]["message_id"], "m10", "the newest stay");
+
+        let mut waiting = Vec::new();
+        keep_reaction(&mut waiting, &reaction("m", "a", 1));
+        keep_reaction(&mut waiting, &reaction("m", "b", 2));
+        keep_reaction(&mut waiting, &reaction("m", "b", 2));
+        assert_eq!(waiting.len(), 2, "one for each person");
+        recount_reaction(&mut waiting, &reaction("m", "c", 3));
+        assert!(waiting.iter().all(|r| r["count"] == 3));
+        forget_reaction(&mut waiting, &reaction("m", "a", 2));
+        recount_reaction(&mut waiting, &reaction("m", "a", 2));
+        assert_eq!(waiting, [reaction("m", "b", 2)]);
     }
 
     /// H10: one task per channel and requester, and only so many of them.

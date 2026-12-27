@@ -441,6 +441,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.close_voice();
         for host in self.registry.all() {
             host.gateway.close();
+            host.drop_late_reactions();
         }
     }
 
