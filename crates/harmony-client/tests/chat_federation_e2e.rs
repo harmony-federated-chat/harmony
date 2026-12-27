@@ -1391,6 +1391,8 @@ async fn a_status_emoji_goes_to_its_host_and_as_text_to_the_others() {
         _ => None,
     })
     .await;
+    // As the apps do after a join; those who are there already hear of her then.
+    alice_c.focus(Some(&theirs));
     let mut seen = async |text: &str| {
         expect_event(&mut bob_ev, |e| match e {
             Event::Presence(p) if p.fid == alice_fid => p
