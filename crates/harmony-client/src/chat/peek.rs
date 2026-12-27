@@ -283,12 +283,11 @@ impl Peek {
             if raw["author"] == me.as_str() && raw["kind"] != "webhook" {
                 continue;
             }
-            if let Some((newest, _)) = told.first() {
-                if !within(raw["created_at"].as_u64(), newest.created_at)
-                    && since.is_none_or(|id| raw["id"].as_str() < Some(id))
-                {
-                    break;
-                }
+            if let Some((newest, _)) = told.first()
+                && !within(raw["created_at"].as_u64(), newest.created_at)
+                && since.is_none_or(|id| raw["id"].as_str() < Some(id))
+            {
+                break;
             }
             let until = match told.len() {
                 0 => deadline,
