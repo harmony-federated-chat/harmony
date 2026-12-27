@@ -89,6 +89,7 @@ implemented are listed in [spec-notes.md](spec-notes.md).
 | Chat §2.9.6 Markdown (v0.2) | Implemented in `harmony-markdown` and the desktop; web (F2) and Android rendering pending; role and channel mentions shown as `@role` / `#name` | `crates/harmony-markdown/tests`, `docs/spec/markdown-vectors.json`, desktop state tests |
 | Chat §2.10.1 read receipts (v0.2) | Implemented (server, SDK, desktop); not shared while a DM is a request once x3-dm-requests lands | `tests/chat_read_receipts.rs`, `chat_e2e`, `chat_federation_e2e` |
 | Chat §2.11 profile pages and personas (v0.2) | Implemented (server, SDK, desktop); persona hides the root profile, not the FID (core §8.1) | `tests/chat_profiles.rs`, `tests/chat_personas.rs`, `chat_federation_e2e` |
+| Chat §2.11.7 signed profiles, §2.11.8 pictures with a hash | Implemented (server, SDK, web bindings) | `tests/chat_signed_profiles.rs`, `signed_profiles_e2e` |
 | Chat §2.12–2.15 audit log, slow mode, timeouts, auto-moderation (v0.2) | Implemented (server, SDK, desktop); content rules are client-enforced; new-member rule counts community time only for foreign actors | `tests/chat_moderation.rs`, `chat_e2e`, `chat_federation_e2e`, desktop `real::tests` |
 | Chat §3.3.1 DM message requests, §4.3.8 DM request key (v0.2) | Implemented (server, e2ee, SDK, desktop); `friends` value of `dm_from` reserved, not implemented | `tests/chat_dm_requests.rs`, e2ee `tests/dm_request.rs`, `chat_e2e`, `chat_federation_e2e` |
 

@@ -35,7 +35,8 @@ use std::sync::Arc;
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     ChatClient as Client, ChatClientConfig, ChatError, MessageDraft, MessageQuery, NewInvite,
-    NotificationLevel, NotificationUpdate, RenewingTokenSource, SessionEvent, Space,
+    NotificationLevel, NotificationUpdate, ProfileEdit, RenewingTokenSource, SessionEvent,
+    ShownProfile, Space,
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::attachment::AttachmentRef;
@@ -210,7 +211,22 @@ export interface ReadState {
   mention_count: number;
 }
 
-/** An account's profile; `avatar` and `banner` are image IDs for `downloadActorImage`. */
+/** Whether a profile is the account's own word (harmony-chat §2.11.7). `verified`: signed by the
+ * account. `unsigned`: the server's word, as before signed profiles; nothing is wrong. `invalid`:
+ * the signature is not right; the fields are `null`, show only the FID. `unchecked`: could not be
+ * checked now; read it again later. */
+export type ProfileState = "unchecked" | "verified" | "unsigned" | "invalid";
+
+/** Why a profile is not verified. `signed_before` (unsigned): this device has seen a signed one.
+ * `no_answer`, `in_future`: unchecked. The others: invalid. */
+export type ProfileProblem =
+  | "signed_before" | "no_answer" | "in_future" | "malformed" | "other_actor" | "bad_signature"
+  | "untrusted" | "unapproved";
+
+export type ProfileField = "display_name" | "bio" | "avatar" | "banner";
+
+/** An account's profile; `avatar` and `banner` are for `downloadActorImage`, which checks the
+ * hash that a signed picture has in there. Compare pictures by the part before the first `.`. */
 export interface Profile {
   fid: string;
   display_name: string | null;
@@ -219,6 +235,35 @@ export interface Profile {
   bio: string | null;
   banner: string | null;
   created_at: number | null;
+  /** `display_name` is the name from the login service or an administrator, not a chosen one. */
+  name_from_account: boolean;
+  state: ProfileState;
+  problem: ProfileProblem | null;
+  /** Verified, but the server serves an older copy than the one that is shown here. */
+  outdated: boolean;
+  /** Whether `display_name` is signed. */
+  name_signed: boolean;
+}
+
+/** A change of the account's own profile: a field left out stays, `null` clears it. The pictures
+ * are IDs of `uploadPicture`. */
+export type ProfileEdit = Partial<Record<ProfileField, string | null>>;
+
+/** The values of the own profile that are on the screen, as `Profile` has them. A field left out:
+ * not on the screen. `""`: on the screen, visibly without a value (also for the display name if
+ * `name_from_account`). */
+export type ShownProfile = Partial<Record<ProfileField, string>>;
+
+/** The own profile. It is not signed until the fields in `not_shown` were on the screen. */
+export interface OwnProfile {
+  profile: Profile;
+  not_shown: ProfileField[];
+}
+
+/** An uploaded picture. `data` is what everybody gets (WebP): show it before it is used. */
+export interface UploadedPicture {
+  id: string;
+  data: Uint8Array;
 }
 
 /** A page of messages, oldest first. */
@@ -423,7 +468,8 @@ export type ChatErrorName =
   | "RootAlready"
   | "BackupReplaced"
   | "BackupKeyMissing"
-  | "BackupForeign";
+  | "BackupForeign"
+  | "WrongPicture";
 /** What `WebKeyStore.checkEnded` found out: the server accepts the session, did not say, said for
  * the first time that it is over (ask again after 30 seconds or more), or the session and its keys
  * are deleted. */
@@ -518,6 +564,8 @@ export type ChatEvent =
   | { type: "closed"; reason: string }
   | { type: "certRenewed"; cert_pem: string }
   | { type: "sessionEnded"; reason: string }
+  /** The own profile, checked: after each start and whenever a device of the account changed it. */
+  | { type: "profileUpdated"; profile: Profile }
   | { type: "messageCreated" | "messageDecrypted"; message: ChatMessage }
   | { type: "messageUpdated"; channel_id: string; message_id: string; author: string; body: ChatMessage["body"] | null }
   | { type: "senderChecked"; channel_id: string; message_id: string; verification: Verification }
@@ -850,6 +898,7 @@ pub(crate) fn chat_error(err: ChatError) -> JsValue {
             let _ = js_sys::Reflect::set(&js, &"unreachable".into(), &(*unreachable).into());
             js
         }
+        ChatError::WrongPicture => named_error("WrongPicture", &err.to_string()),
         ChatError::NoVault => named_error("NoVault", &err.to_string()),
         ChatError::ChannelOpened => named_error("ChannelOpened", &err.to_string()),
         ChatError::VaultKeyWrong => named_error("VaultKeyWrong", &err.to_string()),
@@ -882,6 +931,26 @@ pub(crate) fn arg<T: serde::de::DeserializeOwned + Default>(value: &JsValue) -> 
     }
     let text = js_sys::JSON::stringify(value).map_err(|_| js_error("an argument is not JSON"))?;
     serde_json::from_str(&String::from(text)).map_err(js_error)
+}
+
+/// What `editProfile` changes: a field that is `null` is there, one left out is not.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+#[allow(clippy::option_option)]
+struct EditArg {
+    #[serde(deserialize_with = "given")]
+    display_name: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    bio: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    avatar: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    banner: Option<Option<String>>,
+}
+
+#[allow(clippy::option_option)]
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
 }
 
 /// The message `sendMessage` sends: its text, the message it replies to and the attachments
@@ -1280,6 +1349,39 @@ chat_methods! {
     "uploadImage" fn upload_image(data: Vec<u8>, mime: String) -> "Promise<string>" =
         |c| Ok(JsValue::from_str(&c.upload_image(&data, &mime).await.map_err(chat_error)?));
 
+    /// Uploads a picture (PNG, JPEG or WebP, at most 2 MiB) and returns it as the server serves
+    /// it. Show the user `data` before it is used: that is what gets signed.
+    "uploadPicture" fn upload_picture(data: Vec<u8>, mime: String) -> "Promise<UploadedPicture>" =
+        |c| {
+            let picture = c.upload_picture(&data, &mime).await.map_err(chat_error)?;
+            let out = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&out, &"id".into(), &picture.id.into());
+            let _ = js_sys::Reflect::set(&out, &"data".into(), &bytes_js(&picture.data));
+            Ok(out.into())
+        };
+
+    /// Changes the account's own profile and signs it, if the user has seen all of it
+    /// (`ownProfileShown`); else it is `unsigned` until they have. `edit` is a `ProfileEdit`.
+    "editProfile" fn edit_profile(edit: JsValue) -> "Promise<Profile>" = |c| {
+        let edit: EditArg = arg(&edit)?;
+        let edit = ProfileEdit {
+            display_name: edit.display_name,
+            bio: edit.bio,
+            avatar: edit.avatar,
+            banner: edit.banner,
+        };
+        json(&c.edit_profile(edit).await.map_err(chat_error)?)
+    };
+
+    /// Tells which values of the own profile the user has on the screen as their own (a
+    /// `ShownProfile`): a profile from before signed profiles is signed once all were. Call it
+    /// whenever own values are drawn; without news it costs nothing. A picture counts once its
+    /// bytes came from `downloadActorImage` or `uploadPicture`.
+    "ownProfileShown" fn own_profile_shown(shown: JsValue) -> "Promise<OwnProfile>" = |c| {
+        let shown: ShownProfile = arg(&shown)?;
+        json(&c.own_profile_shown(&shown).await.map_err(chat_error)?)
+    };
+
     /// Uses the uploaded image as the account's avatar (`null`: removes it).
     "setAvatar" fn set_avatar(image: Option<String>) -> "Promise<void>" = |c| {
         c.set_avatar(image.as_deref()).await.map_err(chat_error)?;
@@ -1306,7 +1408,8 @@ chat_methods! {
     "getProfile" fn get_profile(fid: String) -> "Promise<Profile>" =
         |c| json(&c.get_profile(&fid).await.map_err(chat_error)?);
 
-    /// The bytes of an image of an account (avatar, banner), from its provider's server.
+    /// The bytes of an image of an account (avatar, banner), from its provider's server. Fails
+    /// with `WrongPicture` if they are not what the account signed.
     "downloadActorImage" fn download_actor_image(fid: String, id: String) -> "Promise<Uint8Array>" =
         |c| Ok(bytes_js(&c.download_actor_image(&fid, &id).await.map_err(chat_error)?));
 

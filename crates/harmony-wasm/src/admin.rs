@@ -8,7 +8,7 @@
 
 use harmony_client::chat::CreationPolicy;
 use harmony_client::chat::PersonaRejected;
-use harmony_client::login::{AccountClient, StepUpPrompt};
+use harmony_client::login::{AccountClient, LoginError, StepUpPrompt};
 use harmony_client::migration::MigrationClient;
 use harmony_client::personas::{self, Persona, PersonasClient};
 use harmony_core::fid::Fid;
@@ -187,6 +187,19 @@ impl ChatClient {
         Ok(())
     }
 
+    /// Gives the pictures of the personas their hash where the user has seen them (§2.11.8).
+    async fn pin_pictures(&self) {
+        let Ok(personas) = self.personas_client() else {
+            return;
+        };
+        let Ok(list) = personas.list().await else {
+            return;
+        };
+        for pid in self.client.pin_persona_pictures(&personas, &list).await {
+            self.reissue(Some(&pid), false).await;
+        }
+    }
+
     /// Gives every place that shows a persona a fresh certificate: those of `only` (after its
     /// profile changed), or those half spent. With `drop`, the places are cleared instead (the
     /// persona is about to be deleted), and so are those of a persona that is gone.
@@ -311,16 +324,29 @@ impl ChatClient {
         })
     }
 
-    /// Uses the uploaded image (`uploadImage`) as a persona's avatar, or its banner.
+    /// Uses the uploaded picture (`uploadPicture`; one of `uploadImage` gets no hash) as a persona's
+    /// avatar, or its banner.
     #[wasm_bindgen(js_name = setPersonaPicture, unchecked_return_type = "Promise<void>")]
     pub fn set_persona_picture(&self, pid: String, banner: bool, image: String) -> js_sys::Promise {
         let this = self.clone_handle();
         future_to_promise(async move {
             let field = if banner { "banner" } else { "avatar" };
-            this.personas_client()?
-                .update(&pid, &json!({ field: image }))
-                .await
-                .map_err(login_error)?;
+            let personas = this.personas_client()?;
+            let picture = this.client.picture_reference(&image);
+            let mut done = personas.update(&pid, &json!({ field: picture })).await;
+            if picture != image
+                && matches!(
+                    done,
+                    Err(LoginError::Server {
+                        status: 400..500,
+                        ..
+                    })
+                )
+            {
+                // A server that knows no pictures with a hash.
+                done = personas.update(&pid, &json!({ field: image })).await;
+            }
+            done.map_err(login_error)?;
             this.reissue(Some(&pid), false).await;
             undefined()
         })
@@ -451,11 +477,13 @@ impl ChatClient {
         })
     }
 
-    /// Gives the places whose persona certificate is half spent a fresh one.
+    /// Gives the places whose persona certificate is half spent a fresh one, and those of personas
+    /// whose pictures get their hash now, because the user has seen them.
     #[wasm_bindgen(js_name = renewPersonas, unchecked_return_type = "Promise<void>")]
     pub fn renew_personas(&self) -> js_sys::Promise {
         let this = self.clone_handle();
         future_to_promise(async move {
+            this.pin_pictures().await;
             this.reissue(None, false).await;
             undefined()
         })

@@ -369,6 +369,7 @@ pub fn chat_event_json(event: &Event) -> Value {
             })
         }
         Event::Voice { host, event } => crate::voice_json::voice_event_json(host, event),
+        Event::ProfileUpdated(profile) => json!({"type": "profileUpdated", "profile": profile}),
         other => json!({"type": "other", "name": variant_name(other)}),
     }
 }
