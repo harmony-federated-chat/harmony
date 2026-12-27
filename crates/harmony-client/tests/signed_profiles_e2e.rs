@@ -51,6 +51,8 @@ struct Lies {
     profile_once: Option<Value>,
     /// The bytes of every picture.
     picture: Option<Vec<u8>>,
+    /// The device approvals of whoever is asked for.
+    approvals: Option<Value>,
     /// Knows no signed profiles, like an older server.
     old: bool,
 }
@@ -73,6 +75,12 @@ async fn lying(
         let picture = lies.lock().unwrap().picture.clone();
         if let Some(bytes) = picture {
             return ([("content-type", "image/webp")], bytes).into_response();
+        }
+    }
+    if req.method() == "GET" && path.contains("/approvals/") {
+        let approvals = lies.lock().unwrap().approvals.clone();
+        if let Some(answer) = approvals {
+            return axum::Json(answer).into_response();
         }
     }
     if req.method() == "PUT" && path.ends_with("/me/profile") && lies.lock().unwrap().old {
@@ -134,6 +142,18 @@ impl Device {
         let own = self.client.own_profile_shown(&shown).await.unwrap();
         assert_eq!(own.not_shown, []);
         own.profile
+    }
+
+    /// Waits until the client asks about the values of a revoked device.
+    async fn asked(&self) -> ShownProfile {
+        let found = Mutex::new(None);
+        until("the user is asked", async || {
+            let now = self.client.get_profile(&self.fid()).await.unwrap();
+            *found.lock().unwrap() = now.to_confirm;
+            found.lock().unwrap().is_some()
+        })
+        .await;
+        found.into_inner().unwrap().unwrap()
     }
 
     fn fid(&self) -> String {
@@ -568,7 +588,7 @@ async fn an_older_profile_does_not_pass_as_the_current_one() {
 }
 
 /// A device that is signed out signs nothing more, not even with an old date and a high version,
-/// and the profile that it signed is signed again by the one that signed it out.
+/// and the profile that it signed is signed again by the one that signed it out, once its user agrees.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_device_cannot_change_the_profile() {
     let w = world!();
@@ -600,6 +620,8 @@ async fn a_revoked_device_cannot_change_the_profile() {
     let id = laptop.actor.session_id.to_string();
     let out = alice.client.sign_out_device(&id).await.unwrap();
     assert_eq!(out, KeyRemoval::Revoked);
+    let asked = alice.asked().await;
+    alice.client.confirm_profile(&asked).await.unwrap();
     until("the profile is signed again", async || {
         of(&w.served().await, "session_id") == json!(alice.actor.session_id)
     })
@@ -905,6 +927,8 @@ async fn a_hidden_sign_out_does_not_help_the_revoked_key() {
     let id = laptop.actor.session_id.to_string();
     let out = alice.client.sign_out_device(&id).await.unwrap();
     assert_eq!(out, KeyRemoval::Revoked);
+    let asked = alice.asked().await;
+    alice.client.confirm_profile(&asked).await.unwrap();
     until("the profile is signed again", async || {
         w.served().await["signed"]["statement"]["session_id"] == json!(alice.actor.session_id)
     })
@@ -993,6 +1017,260 @@ async fn a_backdated_sign_out_does_not_bring_an_old_profile_back() {
     let read = bob.client.get_profile(&fid).await.unwrap();
     assert_eq!(read.display_name.as_deref(), Some("New"), "{read:?}");
     assert_eq!((read.state, read.outdated), (ProfileState::Verified, true));
+}
+
+/// The server leaves out the approval of the device that signed the newest profile: nobody signed
+/// that it was revoked, so this makes room for no older profile either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_is_left_out_does_not_bring_an_old_profile_back() {
+    let w = world!();
+    let alice = w.alice().await;
+    let fid = alice.fid();
+    alice.client.edit_profile(edit("Old")).await.unwrap();
+    let old = w.served().await;
+    let laptop = w.approved_by(&alice).await;
+    laptop.client.edit_profile(edit("New")).await.unwrap();
+    let bob = w.bob().await;
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.display_name.as_deref(), Some("New"));
+
+    let path = format!("{CHAT}/approvals/alice%40a.test");
+    let (_, mut approvals) = w.a.call("GET", &path, None, None).await;
+    let items = approvals["items"].as_array_mut().unwrap();
+    let all = items.len();
+    let session = json!(laptop.actor.session_id).to_string();
+    items.retain(|i| !i.to_string().contains(&session));
+    assert_eq!(items.len(), all - 1, "{items:?}");
+    {
+        let mut lies = w.bobs_way.1.lock().unwrap();
+        lies.profile = Some(old);
+        lies.approvals = Some(approvals);
+    }
+    let same_run = bob.client.get_profile(&fid).await.unwrap();
+    let bob = w.again(bob).await;
+    for read in [same_run, bob.client.get_profile(&fid).await.unwrap()] {
+        assert_eq!(read.display_name.as_deref(), Some("New"), "{read:?}");
+        assert_eq!((read.state, read.outdated), (ProfileState::Verified, true));
+    }
+}
+
+/// What a device said that is signed out now is not signed again because it was on the screen: the
+/// user is asked, with the values.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_revoked_device_signed_needs_the_users_word() {
+    let w = world!();
+    let mut alice = w.alice().await;
+    let laptop = w.approved_by(&alice).await;
+    let fid = alice.fid();
+    let up = (laptop.client.upload_picture(PNG, "image/png").await).unwrap();
+    (laptop.client)
+        .edit_profile(ProfileEdit {
+            display_name: Some(Some("Thief".into())),
+            bio: Some(Some("Evil".into())),
+            avatar: Some(Some(up.id.clone())),
+            banner: None,
+        })
+        .await
+        .unwrap();
+    let seen = alice
+        .told("the bio", |p| p.bio.as_deref() == Some("Evil"))
+        .await;
+    assert_eq!(seen.to_confirm, None);
+    alice.sees_all().await;
+    let id = laptop.actor.session_id.to_string();
+    alice.client.sign_out_device(&id).await.unwrap();
+
+    let told = alice.told("a question", |p| p.to_confirm.is_some()).await;
+    let asked = ShownProfile {
+        display_name: Some("Thief".into()),
+        bio: Some("Evil".into()),
+        avatar: Some(picture::pin(&up.id, &up.data)),
+        banner: None,
+    };
+    assert_eq!(told.to_confirm.as_ref(), Some(&asked));
+    assert_eq!(told.display_name.as_deref(), Some("Thief"));
+    let still = async |what: &str| {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let by = w.served().await["signed"]["statement"]["session_id"].clone();
+        assert!(by.is_null() || by == json!(id), "{what}: signed by {by}");
+    };
+    let own = alice.sees_all().await;
+    assert_eq!(own.to_confirm.as_ref(), Some(&asked));
+    still("shown").await;
+    // Nobody else is asked.
+    let bob = w.bob().await;
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.to_confirm, None);
+
+    // Also after a restart. The certificates of an ended session are asked for as of five seconds
+    // ago.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let alice = w.again(alice).await;
+    let own = alice.sees_all().await;
+    assert_eq!(own.to_confirm.as_ref(), Some(&asked), "{own:?}");
+    still("shown after a restart").await;
+
+    // An edit speaks for the field that it names.
+    let own = alice.client.edit_profile(edit("Alice")).await.unwrap();
+    let rest = ShownProfile {
+        display_name: None,
+        ..asked
+    };
+    assert_eq!(own.display_name.as_deref(), Some("Alice"));
+    assert_eq!(own.to_confirm.as_ref(), Some(&rest));
+    let own = alice.sees_all().await;
+    assert_eq!(own.to_confirm.as_ref(), Some(&rest));
+    still("one field edited").await;
+
+    // Yes to something else is no yes.
+    let other = ShownProfile {
+        bio: Some("Good".into()),
+        ..rest.clone()
+    };
+    let own = alice.client.confirm_profile(&other).await.unwrap();
+    let left = own.to_confirm.expect("the bio is left");
+    assert_eq!((left.bio.as_deref(), left.avatar), (Some("Evil"), None));
+    still("another bio").await;
+
+    let own = alice.client.confirm_profile(&rest).await.unwrap();
+    assert_eq!((own.state, own.to_confirm), (ProfileState::Verified, None));
+    let statement = &w.served().await["signed"]["statement"];
+    assert_eq!(statement["session_id"], json!(alice.actor.session_id));
+    assert_eq!(statement["profile"]["display_name"], "Alice");
+    assert_eq!(statement["profile"]["bio"], "Evil");
+    assert_eq!(statement["profile"]["avatar"], json!(rest.avatar));
+}
+
+/// For a few seconds after a sign-out nobody can say who the signer was: that does not make its
+/// values the user's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_right_after_a_sign_out_does_not_sign_the_rest() {
+    let w = world!();
+    let mut alice = w.alice().await;
+    let laptop = w.approved_by(&alice).await;
+    let mut both = edit("Thief");
+    both.bio = Some(Some("Evil".into()));
+    laptop.client.edit_profile(both).await.unwrap();
+    let evil = |p: &Profile| p.bio.as_deref() == Some("Evil");
+    alice.told("the bio", evil).await;
+    let id = laptop.actor.session_id.to_string();
+    alice.client.sign_out_device(&id).await.unwrap();
+    let alice = w.again(alice).await;
+    alice.sees_all().await;
+    alice.client.edit_profile(edit("Alice")).await.unwrap();
+    let own = alice.sees_all().await;
+    let rest = own.to_confirm.expect("the bio is left");
+    assert_eq!(
+        (rest.display_name, rest.bio.as_deref()),
+        (None, Some("Evil"))
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(w.served().await["signed"].is_null());
+}
+
+/// An edit that leaves nothing of the revoked device signs at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_all_that_a_revoked_device_signed_is_signed() {
+    let w = world!();
+    let mut alice = w.alice().await;
+    let laptop = w.approved_by(&alice).await;
+    laptop.client.edit_profile(edit("Thief")).await.unwrap();
+    let named = |p: &Profile| p.display_name.as_deref() == Some("Thief");
+    alice.told("the name", named).await;
+    let id = laptop.actor.session_id.to_string();
+    alice.client.sign_out_device(&id).await.unwrap();
+    alice.asked().await;
+    let own = alice.client.edit_profile(edit("Alice")).await.unwrap();
+    assert_eq!((own.state, own.to_confirm), (ProfileState::Verified, None));
+}
+
+/// What a device in good standing signed is signed again without a question.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_own_profile_is_signed_again_after_a_sign_out() {
+    let w = world!();
+    let alice = w.alice().await;
+    let laptop = w.approved_by(&alice).await;
+    alice.client.edit_profile(edit("Alice")).await.unwrap();
+    let version = async || w.served().await["signed"]["statement"]["version"].as_u64();
+    let before = version().await;
+    let id = laptop.actor.session_id.to_string();
+    alice.client.sign_out_device(&id).await.unwrap();
+    until("it is signed again", async || version().await > before).await;
+    let own = alice.client.get_profile(&alice.fid()).await.unwrap();
+    assert_eq!((own.state, own.to_confirm), (ProfileState::Verified, None));
+}
+
+/// The only signature that there is comes from a revoked device and counts for nobody: its owner
+/// sees the values all the same, with the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_sees_the_only_profile_that_a_revoked_device_signed() {
+    let w = world!();
+    let alice = w.alice().await;
+    let laptop = w.approved_by(&alice).await;
+    let fid = alice.fid();
+    w.older_client(&alice, json!({ "display_name": "Alice" }))
+        .await;
+    let id = laptop.actor.session_id.to_string();
+    alice.client.sign_out_device(&id).await.unwrap();
+    // The clock of the first device was behind.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let text = |v: &str| Some(v.to_owned());
+    let profile = PersonaProfile::new(text("Alice"), text("Hello"), None, None).unwrap();
+    let late = signed(&laptop.actor, (now() * 1000, now()), &profile);
+    sqlx::query("UPDATE chat_profiles SET display_name = 'Alice', bio = 'Hello', signed = $1")
+        .bind(late.to_string())
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    // The certificates of an ended session are asked for as of five seconds ago.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let bob = w.bob().await;
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(
+        (read.state, read.display_name),
+        (ProfileState::Invalid, None)
+    );
+    assert_eq!(read.to_confirm, None);
+
+    let asked = ShownProfile {
+        display_name: text("Alice"),
+        bio: text("Hello"),
+        ..Default::default()
+    };
+    let same_run = alice.sees_all().await;
+    let alice = w.again(alice).await;
+    for own in [same_run, alice.sees_all().await] {
+        assert_eq!(own.state, ProfileState::Invalid, "{own:?}");
+        assert_eq!(own.display_name.as_deref(), Some("Alice"));
+        assert_eq!(own.bio.as_deref(), Some("Hello"));
+        assert_eq!(own.to_confirm.as_ref(), Some(&asked));
+    }
+
+    // The unsigned form of an edit does not launder the rest, nor does a restart after it.
+    let own = alice.client.edit_profile(edit("Alicia")).await.unwrap();
+    assert_eq!(own.state, ProfileState::Unsigned);
+    let alice = w.again(alice).await;
+    let own = alice.sees_all().await;
+    let rest = own.to_confirm.expect("the bio is left");
+    assert_eq!(
+        (rest.display_name.as_deref(), rest.bio),
+        (None, text("Hello"))
+    );
+    assert!(w.served().await["signed"].is_null());
+
+    let own = alice
+        .client
+        .confirm_profile(&ShownProfile {
+            bio: text("Hello"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((own.state, own.to_confirm), (ProfileState::Verified, None));
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.state, ProfileState::Verified, "{read:?}");
+    assert_eq!(read.display_name.as_deref(), Some("Alicia"));
+    assert_eq!(read.bio.as_deref(), Some("Hello"));
 }
 
 /// A signature that cannot be checked takes nothing away from what was verified before.

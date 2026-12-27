@@ -373,6 +373,12 @@ pub struct Profile {
     /// the name of the account.
     #[serde(skip_deserializing)]
     pub name_signed: bool,
+    /// Only of the actor's own profile: the values whose last signature is from a device that is
+    /// revoked now, or that cannot be checked any more. They are shown in the fields, but this client does not sign them by itself:
+    /// ask the user, and pass them to [`confirm_profile`](super::ChatClient::confirm_profile) if
+    /// they are right, or let the user edit them. `None`: there is nothing to ask.
+    #[serde(skip_deserializing)]
+    pub to_confirm: Option<super::ShownProfile>,
 }
 
 /// A space-list entry (§5.2).
