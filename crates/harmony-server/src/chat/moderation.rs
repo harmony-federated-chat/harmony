@@ -20,6 +20,7 @@ use super::{
     access::{self, ChannelAccess},
     audit::{self, Entry, ReasonQuery},
     auth::{Caller, ChatJson},
+    dm_requests,
     envelope::EnvelopeRequest,
     error::{ChatCode, ChatError, ChatResult},
     ids::now_ms,
@@ -41,6 +42,7 @@ pub(crate) fn routes() -> Router<ChatState> {
             put(set_timeout).delete(clear_timeout),
         )
         .route("/communities/{id}/timeouts", get(list_timeouts))
+        .route("/channels/{cid}/attachment-limits", get(attachment_limits))
         .route(
             "/communities/{id}/automod",
             get(get_host_rules).put(put_host_rules),
@@ -446,6 +448,77 @@ fn has_role(access: &access::CommunityAccess, ids: &[Value]) -> bool {
         .any(|r| access.member.roles.iter().any(|m| m == r))
 }
 
+/// Whether the host rules do not apply to this member here.
+fn exempt(rules: &Value, access: &ChannelAccess, community: &access::CommunityAccess) -> bool {
+    let list = |name: &str| rules[name].as_array().cloned().unwrap_or_default();
+    community.has(perms::MANAGE_MESSAGES)
+        || community.has(perms::MANAGE_COMMUNITY)
+        || access.has(perms::MANAGE_MESSAGES)
+        || has_role(community, &list("exempt_roles"))
+        || list("exempt_channels")
+            .iter()
+            .any(|c| c == &Value::from(access.channel.id.clone()))
+}
+
+/// How many attachments, of how many bytes, the message `mid` and its edits have.
+async fn attached_to(state: &ChatState, mid: Option<&str>) -> ChatResult<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT count(*), COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+         WHERE message_id = $1 OR message_id IN \
+           (SELECT id FROM chat_messages WHERE kind = 'edit' AND target_id = $1)",
+    )
+    .bind(mid)
+    .fetch_one(state.pool())
+    .await?)
+}
+
+/// Whether the member is new enough for `rule` to keep them from attaching files.
+fn too_new_to_attach(rule: &Value, community: &access::CommunityAccess) -> bool {
+    let age = now_ms() - community.member.joined_at;
+    rule["block_attachments"] == true && age < rule["seconds"].as_i64().unwrap_or(0) * 1000
+}
+
+#[derive(Deserialize)]
+struct LimitsQuery {
+    /// An own message that is being edited: what it has counts.
+    message: Option<String>,
+}
+
+/// What the caller may still attach to a message here, so that a client can leave out what
+/// would be refused, and what the auto-moderation would punish (spec §5.11.4). `null`: no limit.
+async fn attachment_limits(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Path(cid): Path<String>,
+    Query(q): Query<LimitsQuery>,
+) -> ChatResult<Json<Value>> {
+    let access = access::channel_access(&state, &caller.fid, &cid).await?;
+    let mut allowed = access.has(perms::ATTACH_FILES)
+        && !dm_requests::request_is_full(&state, &access.channel, &caller.fid).await?;
+    let (mut max_count, mut max_bytes) = (None, None);
+    if let Some(community) = &access.community {
+        let rules = load_host_rules(&state, &community.community.id).await?;
+        if rules["enabled"] == true && !exempt(&rules, &access, community) {
+            let own: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM chat_messages WHERE id = $1 AND channel_id = $2 AND author = $3",
+            )
+            .bind(&q.message)
+            .bind(&cid)
+            .bind(&caller.fid)
+            .fetch_optional(state.pool())
+            .await?;
+            let (count, bytes) = attached_to(&state, own.as_deref()).await?;
+            let a = &rules["attachments"];
+            max_count = a["max_count"].as_i64().map(|m| (m - count).max(0));
+            max_bytes = a["max_bytes"].as_i64().map(|m| (m - bytes).max(0));
+            allowed &= max_count != Some(0) && !too_new_to_attach(&rules["new_member"], community);
+        }
+    }
+    Ok(Json(json!({
+        "allowed": allowed, "max_count": max_count, "max_bytes": max_bytes,
+    })))
+}
+
 /// Checks a new `message` envelope against the community's host rules (spec §2.15a). Blocks with
 /// `AUTOMOD_BLOCKED`, and records and announces matches as the rules say.
 pub(crate) async fn check_message(
@@ -463,22 +536,7 @@ pub(crate) async fn check_message(
     if rules["enabled"] != true {
         return Ok(());
     }
-    let exempt_roles = rules["exempt_roles"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let exempt_channels = rules["exempt_channels"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if community.has(perms::MANAGE_MESSAGES)
-        || community.has(perms::MANAGE_COMMUNITY)
-        || access.has(perms::MANAGE_MESSAGES)
-        || has_role(community, &exempt_roles)
-        || exempt_channels
-            .iter()
-            .any(|c| c == &Value::from(access.channel.id.clone()))
-    {
+    if exempt(&rules, access, community) {
         return Ok(());
     }
     let Some(violation) =
@@ -584,14 +642,7 @@ async fn evaluate(
     }
     if let Some(a) = rules.get("attachments").filter(|a| a.is_object()) {
         // Those the edited message and its earlier edits already have count too.
-        let (old_count, old_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT count(*), COALESCE(sum(size), 0)::bigint FROM chat_attachments \
-             WHERE message_id = $1 OR message_id IN \
-               (SELECT id FROM chat_messages WHERE kind = 'edit' AND target_id = $1)",
-        )
-        .bind(edited)
-        .fetch_one(state.pool())
-        .await?;
+        let (old_count, old_bytes) = attached_to(state, edited).await?;
         let count = i64::try_from(req.attachment_ids.len()).unwrap_or(i64::MAX);
         let over_count = a["max_count"]
             .as_i64()
@@ -616,9 +667,11 @@ async fn evaluate(
     }
     if let Some(n) = rules.get("new_member").filter(|n| n.is_object()) {
         let age = now_ms() - community.member.joined_at;
-        if age < n["seconds"].as_i64().unwrap_or(0) * 1000
-            && ((n["block_attachments"] == true && !req.attachment_ids.is_empty())
-                || (n["block_mention_everyone"] == true && hints.everyone && edited.is_none()))
+        if (too_new_to_attach(n, community) && !req.attachment_ids.is_empty())
+            || (age < n["seconds"].as_i64().unwrap_or(0) * 1000
+                && n["block_mention_everyone"] == true
+                && hints.everyone
+                && edited.is_none())
         {
             return Ok(Some(Violation { rule: "new_member" }));
         }

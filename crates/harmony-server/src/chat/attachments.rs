@@ -390,6 +390,14 @@ async fn download(
         .map_err(|_| ChatError::new(ChatCode::Internal, "response error"))
 }
 
+/// Deletes the stored files of these attachments.
+pub(crate) async fn remove_files(state: &ChatState, ids: &[String]) {
+    for id in ids {
+        // A missing file is fine: the upload may never have happened.
+        let _ = tokio::fs::remove_file(file_path(state, id)).await;
+    }
+}
+
 /// Deletes the stored files of the attachments selected by `condition` (a SQL condition on
 /// `chat_attachments` with one bind), before their rows go. Used before cascading deletes.
 pub(crate) async fn remove_files_where<T>(
@@ -411,10 +419,7 @@ where
     .bind(bind.clone())
     .fetch_all(state.pool())
     .await?;
-    for id in &ids {
-        // A missing file is fine: the upload may never have happened.
-        let _ = tokio::fs::remove_file(file_path(state, id)).await;
-    }
+    remove_files(state, &ids).await;
     sqlx::query(&format!("DELETE FROM chat_attachments WHERE {condition}"))
         .bind(bind.clone())
         .execute(state.pool())

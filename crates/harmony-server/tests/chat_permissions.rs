@@ -985,3 +985,198 @@ async fn a_picture_with_a_reaction_obeys_the_attachment_rules() {
     );
     ok(&react(&w, &bob, &c, &mid, 1, &[&theirs]).await);
 }
+
+/// A picture that arrives while its message is being deleted is not kept: nothing would ever
+/// remove it, and it would count against its uploader for good.
+#[tokio::test]
+async fn a_reaction_to_a_message_that_is_being_deleted_fails() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let mid = say(&w, &alice, &c.general, &c.group).await;
+    let picture = blob(&w, &bob, &c.general).await;
+
+    // The deletion holds the message until the reaction is waiting for it.
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM chat_messages WHERE id = $1 FOR UPDATE")
+        .bind(&mid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let pictures = [picture.as_str()];
+    let (answer, ()) = tokio::join!(react(&w, &bob, &c, &mid, 1, &pictures), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sqlx::query("DELETE FROM chat_messages WHERE id = $1")
+            .bind(&mid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    refused(&answer, "NOT_FOUND");
+    assert_eq!(owner_of(&w, &picture).await, Some(None));
+}
+
+/// A request that is not accepted takes one message, and no pictures after it through reactions.
+#[tokio::test]
+async fn a_pending_dm_request_takes_no_picture_by_reaction() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let (s, dm) = w
+        .post(&alice, "/dms", json!({ "recipients": [bob.fid] }))
+        .await;
+    assert!(s.is_success(), "{dm}");
+    let cid = dm["id"].as_str().unwrap().to_owned();
+    let group = w.make_group(&alice).await;
+    let mid = say(&w, &alice, &cid, &group).await;
+    let c = Club {
+        id: String::new(),
+        general: cid.clone(),
+        group,
+    };
+    let picture = blob(&w, &alice, &cid).await;
+    refused(
+        &react(&w, &alice, &c, &mid, 1, &[&picture]).await,
+        "DM_REQUEST_PENDING",
+    );
+    ok(&react(&w, &alice, &c, &mid, 2, &[]).await);
+    let limits = format!("/channels/{cid}/attachment-limits");
+    let (s, body) = w.get(&alice, &limits).await;
+    assert_eq!(
+        (s, &body["allowed"]),
+        (StatusCode::OK, &json!(false)),
+        "{body}"
+    );
+    ok(&w.post(&bob, &format!("/dms/{cid}/accept"), json!({})).await);
+    ok(&react(&w, &alice, &c, &mid, 1, &[&picture]).await);
+    assert_eq!(w.get(&alice, &limits).await.1["allowed"], true);
+}
+
+/// A member can ask what may be attached, and so sends nothing the rules would punish.
+#[tokio::test]
+async fn members_are_told_what_they_may_attach() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let limits = format!("/channels/{}/attachment-limits", c.general);
+    let told = async |u: &User| {
+        let (s, body) = w.get(u, &limits).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        (
+            body["allowed"].as_bool().unwrap(),
+            body["max_count"].as_i64(),
+            body["max_bytes"].as_i64(),
+        )
+    };
+    assert_eq!(told(&bob).await, (true, None, None));
+
+    let rules = format!("/communities/{}/automod", c.id);
+    let set_rules = async |host_rules: Value| {
+        ok(&w
+            .put(&alice, &rules, json!({ "host_rules": host_rules }))
+            .await);
+    };
+    set_rules(json!({ "enabled": true, "actions": ["block"],
+        "attachments": { "max_count": 2, "max_bytes": 1000 } }))
+    .await;
+    assert_eq!(told(&bob).await, (true, Some(2), Some(1000)));
+    // The owner is exempt.
+    assert_eq!(told(&alice).await, (true, None, None));
+    set_rules(json!({ "enabled": true, "actions": ["block"], "attachments": { "max_count": 0 } }))
+        .await;
+    assert!(!told(&bob).await.0);
+    set_rules(json!({ "enabled": true, "actions": ["block"],
+        "new_member": { "seconds": 3600, "block_attachments": true } }))
+    .await;
+    assert!(!told(&bob).await.0);
+    set_rules(json!({ "enabled": false })).await;
+    assert!(told(&bob).await.0);
+    let denied = ow("role", &c.id, 0, perms::ATTACH_FILES);
+    ok(&set(&w, &alice, &c.general, &[denied]).await);
+    assert!(!told(&bob).await.0);
+}
+
+/// What an edit's message or earlier edits have, it may name again (§5.11.2): readers only open
+/// what the envelope names.
+#[tokio::test]
+async fn an_edit_names_the_attachments_it_keeps() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let c = club(&w, &alice, &[&bob]).await;
+    let mid = say(&w, &alice, &c.general, &c.group).await;
+    let first = blob(&w, &alice, &c.general).await;
+    ok(&edit(
+        &w,
+        &alice,
+        &c.general,
+        &c.group,
+        &mid,
+        std::slice::from_ref(&first),
+    )
+    .await);
+    ok(&edit(
+        &w,
+        &alice,
+        &c.general,
+        &c.group,
+        &mid,
+        std::slice::from_ref(&first),
+    )
+    .await);
+    let rules = format!("/communities/{}/automod", c.id);
+    ok(&w
+        .put(
+            &alice,
+            &rules,
+            json!({ "host_rules": { "enabled": false } }),
+        )
+        .await);
+    // Not what another message has.
+    let other = say(&w, &alice, &c.general, &c.group).await;
+    refused(
+        &edit(
+            &w,
+            &alice,
+            &c.general,
+            &c.group,
+            &other,
+            std::slice::from_ref(&first),
+        )
+        .await,
+        "VALIDATION_FAILED",
+    );
+}
+
+/// The samples of a reaction are one for each picture, three at most.
+#[tokio::test]
+async fn a_reaction_has_a_sample_for_each_picture_up_to_three() {
+    let w = world!();
+    let users: Vec<User> = (0..6).map(|_| w.user()).collect();
+    let others: Vec<&User> = users[1..].iter().collect();
+    let c = club(&w, &users[0], &others).await;
+    let mid = say(&w, &users[0], &c.general, &c.group).await;
+    let mut pictures = Vec::new();
+    for u in &users[..4] {
+        let picture = blob(&w, u, &c.general).await;
+        ok(&react(&w, u, &c, &mid, 1, &[&picture]).await);
+        pictures.push(picture);
+    }
+    ok(&react(&w, &users[4], &c, &mid, 1, &[&pictures[0]]).await);
+    ok(&react(&w, &users[4], &c, &mid, 2, &[]).await);
+    ok(&react(&w, &users[5], &c, &mid, 2, &[]).await);
+    let path = format!("/channels/{}/messages/{mid}", c.general);
+    let (_, body) = w.get(&users[0], &path).await;
+    let reactions = body["reactions"].as_array().unwrap();
+    let shown = |r: &Value| {
+        (r["samples"].as_array().unwrap().iter())
+            .map(|s| s["attachment_ids"][0].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let first_three: Vec<_> = pictures[..3].iter().map(|p| Some(p.clone())).collect();
+    assert_eq!(shown(&reactions[0]), first_three);
+    assert_eq!(reactions[0]["sample"], reactions[0]["samples"][0]);
+    assert_eq!(
+        (&reactions[0]["count"], shown(&reactions[1])),
+        (&json!(5), vec![None])
+    );
+}

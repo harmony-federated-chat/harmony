@@ -515,21 +515,12 @@ async fn remove(
     if thread.owner != caller.fid {
         access.require(perms::MANAGE_THREADS)?;
     }
-    super::attachments::remove_files_where(
-        &state,
-        "message_id IN (SELECT id FROM chat_messages WHERE thread_id = $1 \
-         OR target_id IN (SELECT id FROM chat_messages WHERE thread_id = $1))",
-        &tid,
-    )
-    .await?;
     // Edits and reactions follow their target, not a thread of their own.
-    sqlx::query(
-        "DELETE FROM chat_messages WHERE thread_id = $1 \
-         OR target_id IN (SELECT id FROM chat_messages WHERE thread_id = $1)",
-    )
-    .bind(&tid)
-    .execute(state.pool())
-    .await?;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_messages WHERE thread_id = $1")
+        .bind(&tid)
+        .fetch_all(state.pool())
+        .await?;
+    super::messages::delete_with_files(&state, &ids).await?;
     sqlx::query("DELETE FROM chat_threads WHERE id = $1")
         .bind(&tid)
         .execute(state.pool())

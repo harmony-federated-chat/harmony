@@ -36,6 +36,8 @@ use super::{
 const ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 /// Distinct reaction tags per message (spec §7).
 pub const MAX_REACTION_TAGS: i64 = 20;
+/// The reaction envelopes a message is served with for each tag.
+const MAX_SAMPLES: usize = 3;
 
 /// The most edits kept of one message.
 const MAX_EDITS: i64 = 100;
@@ -106,8 +108,8 @@ pub(crate) async fn decorate(
     .bind(&ids)
     .fetch_all(state.pool())
     .await?;
-    let summaries: Vec<(String, String, i64, bool, String)> = sqlx::query_as(
-        "SELECT target_id, reaction_tag, count(*), bool_or(author = $2), min(id) \
+    let summaries: Vec<(String, String, i64, bool)> = sqlx::query_as(
+        "SELECT target_id, reaction_tag, count(*), bool_or(author = $2) \
          FROM chat_messages WHERE kind = 'reaction' AND target_id = ANY($1) \
          GROUP BY target_id, reaction_tag ORDER BY min(id)",
     )
@@ -115,20 +117,35 @@ pub(crate) async fn decorate(
     .bind(me)
     .fetch_all(state.pool())
     .await?;
-    let sample_ids: Vec<String> = summaries.iter().map(|s| s.4.clone()).collect();
-    let samples: Vec<MessageRow> = sqlx::query_as(&format!(
-        "SELECT {MESSAGE_COLS} FROM chat_messages WHERE id = ANY($1)"
+    // Clients try the next sample if a picture cannot be opened: the oldest reaction for each
+    // one, `MAX_SAMPLES` for a tag (spec §5.9.1).
+    let pictured: Vec<MessageRow> = sqlx::query_as(&format!(
+        "SELECT DISTINCT ON (target_id, reaction_tag, attachment_ids) {MESSAGE_COLS} \
+         FROM chat_messages WHERE kind = 'reaction' AND target_id = ANY($1) \
+         ORDER BY target_id, reaction_tag, attachment_ids, id"
     ))
-    .bind(&sample_ids)
+    .bind(&ids)
     .fetch_all(state.pool())
     .await?;
-    let sample_by_id: BTreeMap<&str, &MessageRow> =
-        samples.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut samples: BTreeMap<(&str, &str), Vec<&MessageRow>> = BTreeMap::new();
+    for row in &pictured {
+        if let (Some(target), Some(tag)) = (&row.target_id, &row.reaction_tag) {
+            samples.entry((target, tag)).or_default().push(row);
+        }
+    }
+    for list in samples.values_mut() {
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.truncate(MAX_SAMPLES);
+    }
     let mut reactions: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for (target, tag, count, mine, sample) in &summaries {
+    for (target, tag, count, mine) in &summaries {
+        let list: Vec<Value> = (samples.get(&(target.as_str(), tag.as_str())).into_iter())
+            .flatten()
+            .map(|s| s.json())
+            .collect();
         reactions.entry(target.as_str()).or_default().push(json!({
             "tag": tag, "count": count, "me": mine,
-            "sample": sample_by_id.get(sample.as_str()).map(|s| s.json()),
+            "sample": list.first(), "samples": list,
         }));
     }
     Ok(rows
@@ -501,6 +518,8 @@ async fn check_reaction_picture(
     if shared {
         return Ok(());
     }
+    // Otherwise a request that takes one message would take pictures without end.
+    dm_requests::check_request_limit(state, &access.channel, &caller.fid).await?;
     check_attachments(state, access, caller, req).await?;
     // Like an edit it is no new message, and what the message itself has is not the caller's.
     moderation::check_message(state, access, caller, req, Some("")).await
@@ -509,11 +528,12 @@ async fn check_reaction_picture(
 /// Gives the attachments of `req` to its new row `id`. Fails if another message took one in the
 /// meantime, or if a shared picture went with the last reaction that had it.
 async fn attach(db: &mut sqlx::PgConnection, req: &EnvelopeRequest, id: &str) -> ChatResult<()> {
+    // A reaction or edit of a message that is being deleted would stay behind, with its files.
+    if req.kind == "reaction" || req.kind == "edit" {
+        lock_message(db, req.target_id.as_deref().unwrap_or_default()).await?;
+    }
     if req.attachment_ids.is_empty() {
         return Ok(());
-    }
-    if req.kind == "reaction" {
-        lock_message(db, req.target_id.as_deref().unwrap_or_default()).await?;
     }
     sqlx::query(
         "UPDATE chat_attachments SET message_id = $2 WHERE id = ANY($1) AND message_id IS NULL",
@@ -525,12 +545,14 @@ async fn attach(db: &mut sqlx::PgConnection, req: &EnvelopeRequest, id: &str) ->
     let held: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_attachments a JOIN chat_messages m ON m.id = a.message_id \
          WHERE a.id = ANY($1) AND (m.id = $2 OR (m.kind = 'reaction' AND m.target_id = $3 \
-         AND m.reaction_tag = $4))",
+         AND m.reaction_tag = $4) OR ($5 = 'edit' AND (m.id = $3 OR (m.kind = 'edit' \
+         AND m.target_id = $3))))",
     )
     .bind(&req.attachment_ids)
     .bind(id)
     .bind(&req.target_id)
     .bind(&req.reaction_tag)
+    .bind(&req.kind)
     .fetch_one(db)
     .await?;
     if held != i64::try_from(req.attachment_ids.len()).unwrap_or(-1) {
@@ -542,12 +564,57 @@ async fn attach(db: &mut sqlx::PgConnection, req: &EnvelopeRequest, id: &str) ->
     Ok(())
 }
 
-/// Lets one transaction at a time change who shares the pictures of a message's reactions.
+/// Holds the message against deletion, and lets one transaction at a time change who shares the
+/// pictures of its reactions. Fails if it is gone.
 async fn lock_message(db: &mut sqlx::PgConnection, mid: &str) -> ChatResult<()> {
     sqlx::query("SELECT id FROM chat_messages WHERE id = $1 FOR NO KEY UPDATE")
         .bind(mid)
-        .execute(db)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    Ok(())
+}
+
+/// What `req`, an edit of `mid`, attaches anew: not what the message or an earlier edit has.
+async fn without_attached(
+    state: &ChatState,
+    mid: &str,
+    req: &EnvelopeRequest,
+) -> ChatResult<EnvelopeRequest> {
+    let had: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM chat_attachments WHERE id = ANY($1) AND (message_id = $2 OR message_id IN \
+           (SELECT id FROM chat_messages WHERE kind = 'edit' AND target_id = $2))",
+    )
+    .bind(&req.attachment_ids)
+    .bind(mid)
+    .fetch_all(state.pool())
+    .await?;
+    let mut new = req.clone();
+    new.attachment_ids.retain(|a| !had.contains(a));
+    Ok(new)
+}
+
+/// Deletes messages with their edits, reactions, files and rows, in one transaction that a new
+/// reaction or edit waits for.
+pub(crate) async fn delete_with_files(state: &ChatState, ids: &[String]) -> ChatResult<()> {
+    let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT id FROM chat_messages WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(ids)
+        .execute(&mut *tx)
         .await?;
+    let files: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM chat_attachments WHERE message_id IN \
+           (SELECT id FROM chat_messages WHERE id = ANY($1) OR target_id = ANY($1)) RETURNING id",
+    )
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    super::attachments::remove_files(state, &files).await;
+    sqlx::query("DELETE FROM chat_messages WHERE id = ANY($1) OR target_id = ANY($1)")
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -873,15 +940,16 @@ async fn edit(
         return Ok((StatusCode::OK, Json(row.json())));
     }
     let verified = check_envelope(&state, &caller, &access, &req, false).await?;
-    check_attachments(&state, &access, &caller, &req).await?;
+    let new = without_attached(&state, &mid, &req).await?;
+    check_attachments(&state, &access, &caller, &new).await?;
     if let Some(community) = &access.community {
         moderation::check_not_timed_out(&state, &community.community.id, &caller.fid).await?;
     }
     // Otherwise a pending request could be a stream of edits, and the host rules on
     // attachments could be passed by adding them afterwards.
     dm_requests::check_request_limit(&state, &access.channel, &caller.fid).await?;
-    if !req.attachment_ids.is_empty() {
-        moderation::check_message(&state, &access, &caller, &req, Some(&mid)).await?;
+    if !new.attachment_ids.is_empty() {
+        moderation::check_message(&state, &access, &caller, &new, Some(&mid)).await?;
     }
     // Only accepted envelopes count towards the limit, so rejected retries do not lock senders out.
     rate_limit_send(&state, &caller, &cid)?;
@@ -1095,16 +1163,7 @@ pub(crate) async fn delete_messages(
     if ids.is_empty() {
         return Ok(());
     }
-    super::attachments::remove_files_where(
-        state,
-        "message_id IN (SELECT id FROM chat_messages WHERE id = ANY($1) OR target_id = ANY($1))",
-        &ids.to_vec(),
-    )
-    .await?;
-    sqlx::query("DELETE FROM chat_messages WHERE id = ANY($1) OR target_id = ANY($1)")
-        .bind(ids)
-        .execute(state.pool())
-        .await?;
+    delete_with_files(state, ids).await?;
     let last: Option<String> = sqlx::query_scalar(
         "SELECT max(id) FROM chat_messages WHERE channel_id = $1 AND kind = 'message' AND thread_id IS NULL",
     )

@@ -129,14 +129,14 @@ async fn skips_request(state: &ChatState, recipient: &str, sender: &str) -> Chat
 /// Messages the creator of a DM may send while nobody else has accepted it (spec §3.3.1).
 const MESSAGES_WHILE_PENDING: i64 = 1;
 
-/// A DM nobody but the sender has accepted takes one message, so a request cannot become a stream.
-pub(crate) async fn check_request_limit(
+/// Whether `sender` has sent what a DM takes while nobody else has accepted it.
+pub(crate) async fn request_is_full(
     state: &ChatState,
     channel: &super::model::ChannelRow,
     sender: &str,
-) -> ChatResult<()> {
+) -> ChatResult<bool> {
     if !channel.is_dm() {
-        return Ok(());
+        return Ok(false);
     }
     let others_accepted: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM chat_dm_recipients WHERE channel_id = $1 AND accepted AND fid <> $2)",
@@ -146,7 +146,7 @@ pub(crate) async fn check_request_limit(
     .fetch_one(state.pool())
     .await?;
     if others_accepted {
-        return Ok(());
+        return Ok(false);
     }
     let sent: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_messages WHERE channel_id = $1 AND author = $2 AND kind = 'message'",
@@ -155,7 +155,16 @@ pub(crate) async fn check_request_limit(
     .bind(sender)
     .fetch_one(state.pool())
     .await?;
-    if sent >= MESSAGES_WHILE_PENDING {
+    Ok(sent >= MESSAGES_WHILE_PENDING)
+}
+
+/// A DM nobody but the sender has accepted takes one message, so a request cannot become a stream.
+pub(crate) async fn check_request_limit(
+    state: &ChatState,
+    channel: &super::model::ChannelRow,
+    sender: &str,
+) -> ChatResult<()> {
+    if request_is_full(state, channel, sender).await? {
         return Err(ChatError::new(
             ChatCode::DmRequestPending,
             "the recipient has not accepted this conversation yet",
