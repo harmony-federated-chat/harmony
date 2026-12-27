@@ -213,13 +213,16 @@ export interface ReadState {
 
 /** Whether a profile is the account's own word (harmony-chat §2.11.7). `verified`: signed by the
  * account. `unsigned`: the server's word, as before signed profiles; nothing is wrong. `invalid`:
- * the signature is not right; the fields are `null`, show only the FID. `unchecked`: could not be
+ * the signature is not right; the fields are `null`, show only the FID (but see `to_confirm` for
+ * the own one). `unchecked`: could not be
  * checked now; read it again later. */
 export type ProfileState = "unchecked" | "verified" | "unsigned" | "invalid";
 
 /** Why a profile is not verified. `signed_before` (unsigned): this device has seen a signed one.
  * `no_answer`, `in_future`: unchecked, or verified: then the fields are those that were verified
- * last, because what the server sends now could not be checked. The others: invalid. */
+ * last, because what the server sends now could not be checked. Show this with `verified` too, for
+ * example "could not be checked now, this may be an older version": a server can keep a reader on
+ * an old profile like that for as long as it wants. The others: invalid. */
 export type ProfileProblem =
   | "signed_before" | "no_answer" | "in_future" | "malformed" | "other_actor" | "bad_signature"
   | "untrusted" | "unapproved";
@@ -244,6 +247,11 @@ export interface Profile {
   outdated: boolean;
   /** Whether `display_name` is signed. */
   name_signed: boolean;
+  /** Only of the own profile, else `null`: the values whose last signature is from a device that
+   * is revoked now, or that cannot be checked any more. The fields have them too, also if the
+   * state is `invalid`: show them, and ask the user whether they are right. They are not signed
+   * for being on the screen: pass them to `confirmProfile`, or let the user edit them. */
+  to_confirm: ShownProfile | null;
 }
 
 /** A change of the account's own profile: a field left out stays, `null` clears it. The pictures
@@ -565,7 +573,8 @@ export type ChatEvent =
   | { type: "closed"; reason: string }
   | { type: "certRenewed"; cert_pem: string }
   | { type: "sessionEnded"; reason: string }
-  /** The own profile, checked: after each start and whenever a device of the account changed it. */
+  /** The own profile, checked: after each start, whenever a device of the account changed it, and
+   * when there is something new in `to_confirm`. */
   | { type: "profileUpdated"; profile: Profile }
   | { type: "messageCreated" | "messageDecrypted"; message: ChatMessage }
   | { type: "messageUpdated"; channel_id: string; message_id: string; author: string; body: ChatMessage["body"] | null }
@@ -1362,7 +1371,8 @@ chat_methods! {
         };
 
     /// Changes the account's own profile and signs it, if the user has seen all of it
-    /// (`ownProfileShown`); else it is `unsigned` until they have. `edit` is a `ProfileEdit`.
+    /// (`ownProfileShown`); else it is `unsigned` until they have. `edit` is a `ProfileEdit`. Of
+    /// the values in `to_confirm` it confirms those of the fields it names, also unchanged ones.
     "editProfile" fn edit_profile(edit: JsValue) -> "Promise<Profile>" = |c| {
         let edit: EditArg = arg(&edit)?;
         let edit = ProfileEdit {
@@ -1372,6 +1382,14 @@ chat_methods! {
             banner: edit.banner,
         };
         json(&c.edit_profile(edit).await.map_err(chat_error)?)
+    };
+
+    /// The user says that the values of `Profile.to_confirm` are right: pass them as they were
+    /// shown. Signs the profile. If the answer still has `to_confirm`, the profile changed
+    /// meanwhile: ask again.
+    "confirmProfile" fn confirm_profile(values: JsValue) -> "Promise<Profile>" = |c| {
+        let values: ShownProfile = arg(&values)?;
+        json(&c.confirm_profile(&values).await.map_err(chat_error)?)
     };
 
     /// Tells which values of the own profile the user has on the screen as their own (a
