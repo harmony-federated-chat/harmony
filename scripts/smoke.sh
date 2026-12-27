@@ -72,8 +72,7 @@ compose down -v --remove-orphans >/dev/null 2>&1 || true
 watchdog=$!
 # The image bundles the web client from a harmony-web checkout (WEB_DIR); podman-compose cannot
 # pass the extra build context, so the image is built here.
-$PODMAN build --format docker --build-context websrc="${WEB_DIR:-../harmony-web}" \
-    -t "${HARMONY_IMAGE:-localhost/harmony-server:dev}" -f Containerfile .
+PODMAN="$PODMAN" scripts/server-image.sh "${HARMONY_IMAGE:-localhost/harmony-server:dev}" "${WEB_DIR:-../harmony-web}"
 compose up -d
 
 base=http://localhost:$HARMONY_PORT

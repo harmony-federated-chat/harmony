@@ -4,18 +4,21 @@
 # All targets run inside the dev container. Override with PODMAN=docker etc.
 PODMAN ?= $(shell command -v podman >/dev/null 2>&1 && echo podman || echo distrobox-host-exec podman)
 IMAGE  := localhost/harmony-dev
-# Separate target caches let parallel worktrees build without blocking each other: in a git worktree
-# the default is harmony-target-<branch>, in the main checkout the shared harmony-cargo-target. Override
-# with CARGO_TARGET_VOL=... `make prune-caches` (run first by `make check`) removes unused caches of
-# branches that no worktree has, and unused ones over CACHE_MAX_GB (default 50).
 # In a git worktree, .git points into the main repo's git dir. Mounting that dir at the same path
 # lets tools in the container (reuse) see the repository and its .gitignore. SELinux labelling is
 # disabled for those runs so the shared git dir is never relabelled.
 GIT_COMMON := $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 IN_WORKTREE := $(filter-out $(CURDIR)/.git,$(GIT_COMMON))
 GIT_MOUNT  := $(if $(IN_WORKTREE),--security-opt label=disable -v "$(GIT_COMMON)":"$(GIT_COMMON)":ro)
-BRANCH_VOL := $(shell git branch --show-current 2>/dev/null | tr / -)
-CARGO_TARGET_VOL ?= $(if $(and $(IN_WORKTREE),$(BRANCH_VOL)),harmony-target-$(BRANCH_VOL),harmony-cargo-target)
+
+# One cargo cache volume for every checkout and worktree. scripts/cargo-cache.sh (run before each
+# build) removes it at CACHE_MAX_GB and rebuilds what another checkout built. A queue that runs
+# builds side by side gives each place its own with HARMONY_CACHE. CARGO_TARGET_VOL is not taken from
+# outside: every new name would be another cache that nothing removes.
+override CARGO_TARGET_VOL := $(or $(HARMONY_CACHE),harmony-cargo-target)
+CACHE_MAX_GB ?= 30
+# No debug info and no incremental builds, as in CI: faster, and a much smaller cache.
+CARGO_ENV ?= -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0
 
 # The test databases are thrown away: nothing in them has to survive a crash.
 PG_FAST = -c fsync=off -c synchronous_commit=off -c full_page_writes=off
@@ -23,13 +26,19 @@ PG_FAST = -c fsync=off -c synchronous_commit=off -c full_page_writes=off
 RUN_NET = $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
-	-e CARGO_TARGET_DIR=/cache/target -w /src --network $$net
+	-e CARGO_TARGET_DIR=/cache/target $(CARGO_ENV) -w /src --network $$net
 RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:z $(GIT_MOUNT) \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
-	-e CARGO_TARGET_DIR=/cache/target -w /src $(IMAGE)
+	-e CARGO_TARGET_DIR=/cache/target $(CARGO_ENV) -w /src $(IMAGE)
 
-.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke prune-caches
+.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke cargo-cache
+
+cargo-cache:
+	@PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CACHE_MAX_GB="$(CACHE_MAX_GB)" \
+		scripts/cargo-cache.sh $(CARGO_TARGET_VOL) core="$(CURDIR)"
+
+lint test test-db test-db-only build check-windows wasm-pkg wasm-smoke fed-smoke interop: cargo-cache
 
 dev-image:
 	$(PODMAN) build -t $(IMAGE) -f containers/dev.Containerfile containers
@@ -59,6 +68,7 @@ test-db:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
+		--tmpfs /var/lib/postgresql/data \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
@@ -72,6 +82,7 @@ test-db-only:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
+		--tmpfs /var/lib/postgresql/data \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
@@ -81,7 +92,7 @@ test-db-only:
 # The image bundles the web client, built from a checkout of harmony-web (WEB_DIR).
 WEB_DIR ?= ../harmony-web
 image:
-	$(PODMAN) build --format docker --build-context websrc=$(WEB_DIR) -t localhost/harmony-server:dev -f Containerfile .
+	PODMAN="$(PODMAN)" scripts/server-image.sh localhost/harmony-server:dev $(WEB_DIR)
 
 # End-to-end test of the compose stack.
 smoke:
@@ -107,7 +118,7 @@ wasm-pkg:
 # End-to-end test of the WebAssembly client (sign-in, ID-Cert, gateway) under Node against the
 # compose stack, like the desktop smoke test.
 wasm-smoke:
-	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CARGO_TARGET_VOL="$(CARGO_TARGET_VOL)" WEB_DIR="$(WEB_DIR)" \
+	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" HARMONY_CACHE="$(CARGO_TARGET_VOL)" WEB_DIR="$(WEB_DIR)" \
 		scripts/wasm-smoke.sh
 
 # Two full stacks (a.localhost, b.localhost) with a private test CA, to try and test
@@ -134,7 +145,4 @@ interop:
 check-windows:
 	$(RUN) cargo check -p harmony-client --target x86_64-pc-windows-gnu
 
-prune-caches:
-	PODMAN="$(PODMAN)" scripts/prune-target-caches.sh
-
-check: prune-caches lint test test-db build check-windows
+check: lint test test-db build check-windows

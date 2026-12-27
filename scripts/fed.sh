@@ -114,8 +114,7 @@ case "${1:-}" in
         make_env
         # The image bundles the web client from a harmony-web checkout (WEB_DIR); podman-compose cannot
         # pass the extra build context, so the image is built here.
-        $PODMAN build --format docker --build-context websrc="${WEB_DIR:-../harmony-web}" \
-            -t "$FED_IMAGE" -f Containerfile .
+        PODMAN="$PODMAN" scripts/server-image.sh "$FED_IMAGE" "${WEB_DIR:-../harmony-web}"
         compose up -d
         cat <<EOT
 

@@ -9,6 +9,8 @@ services:
   coturn:
     image: ${COTURN_IMAGE:-docker.io/coturn/coturn:latest}
     network_mode: host
+    # The image declares a volume, which would stay behind nameless after every run.
+    tmpfs: [/var/lib/coturn]
     entrypoint: ["turnserver"]
     command:
       - --use-auth-secret

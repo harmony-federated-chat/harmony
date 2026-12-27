@@ -36,7 +36,7 @@ cred() { printf '%s' "$1" | openssl dgst -sha1 -hmac "$2" -binary | base64; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 $PODMAN network create --subnet 10.89.77.0/24 "$NET" >/dev/null
-$PODMAN run -d --name "$NAME" --network "$NET" --entrypoint turnserver "$IMAGE" \
+$PODMAN run -d --name "$NAME" --network "$NET" --tmpfs /var/lib/coturn --entrypoint turnserver "$IMAGE" \
     --use-auth-secret --static-auth-secret="$SECRET" --realm=harmony.test \
     --listening-port=3478 --min-port=49160 --max-port=49200 --fingerprint \
     --no-multicast-peers --no-tls \
@@ -53,7 +53,7 @@ server=$($PODMAN inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{
 [ -n "$server" ] || fail "no address for the TURN server"
 sleep 2
 
-uclient() { timeout 40 $PODMAN run --rm --network "$NET" --entrypoint turnutils_uclient "$IMAGE" "$@" 2>&1 || true; }
+uclient() { timeout 40 $PODMAN run --rm --network "$NET" --tmpfs /var/lib/coturn --entrypoint turnutils_uclient "$IMAGE" "$@" 2>&1 || true; }
 
 now=$(date +%s)
 user="$((now + 3600)):$(openssl rand -hex 8)"

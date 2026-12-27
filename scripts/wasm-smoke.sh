@@ -23,7 +23,7 @@ HARMONY_PORT=${SMOKE_HARMONY_PORT:-20010}
 POCKET_ID_PORT=${SMOKE_POCKET_ID_PORT:-20011}
 PROJECT=${SMOKE_PROJECT:-harmony-wasm-smoke}
 IMAGE=${IMAGE:-localhost/harmony-dev}
-TARGET_VOL=${CARGO_TARGET_VOL:-harmony-cargo-target}
+TARGET_VOL=${HARMONY_CACHE:-harmony-cargo-target}
 TIMEOUT=${SMOKE_TIMEOUT:-300}
 work=$(mktemp -d)
 envfile=$work/env
@@ -67,7 +67,8 @@ pid_api() { curl -fsS --max-time 5 -H "X-API-KEY: $api_key" "http://localhost:$P
 in_dev() {
     $PODMAN run --rm --network host --security-opt label=disable -v "$PWD":/src \
         -v harmony-cargo-registry:/usr/local/cargo/registry -v "$TARGET_VOL":/cache/target \
-        -v "$work":/work -e CARGO_TARGET_DIR=/cache/target -w /src "$@"
+        -v "$work":/work -e CARGO_TARGET_DIR=/cache/target -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_INCREMENTAL=0 \
+        -w /src "$@"
 }
 
 # The package first: a build error should not wait for the stack.
@@ -78,8 +79,7 @@ echo "ok: the nodejs package is built"
 
 compose down -v --remove-orphans >/dev/null 2>&1 || true
 # podman-compose cannot pass the web client as a build context, so the image is built here.
-$PODMAN build --format docker --build-context websrc="$WEB_DIR" \
-    -t localhost/harmony-server:wasm-smoke -f Containerfile .
+PODMAN="$PODMAN" scripts/server-image.sh localhost/harmony-server:wasm-smoke "$WEB_DIR"
 compose up -d
 deadline=$((SECONDS + TIMEOUT))
 until [ "$(fetch "$base/readyz" 2>/dev/null || true)" = ready ]; do
