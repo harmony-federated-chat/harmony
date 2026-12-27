@@ -3023,13 +3023,20 @@ impl<S: ClientStorage> Inner<S> {
             let this = Arc::clone(self);
             let id = data["id"].clone();
             super::life::spawn(&self.life, async move {
-                for _ in 0..40 {
-                    crate::rt::sleep(SETTLE_PAUSE).await;
+                // At short intervals for some seconds, then ever longer ones: the server that has
+                // the certificate may be away, and nothing says when it is back.
+                let mut pause = SETTLE_PAUSE;
+                for round in 0_u32.. {
+                    crate::rt::sleep(pause).await;
+                    if round >= 40 {
+                        pause = (pause * 2).min(Duration::from_secs(60));
+                    }
                     let Some(data) = this.welcomes().iter().find(|w| w["id"] == id).cloned() else {
                         break;
                     };
                     match this.take_welcome(&data).await {
                         Err(err) if is_cert_pending(&err) => {}
+                        Err(ChatError::Transport(_)) => {}
                         _ => break,
                     }
                 }

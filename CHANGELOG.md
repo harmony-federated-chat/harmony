@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Client library: a new member whose certificates of the others could not be fetched for more than about 8 seconds gets into the group by itself once their server answers again, instead of at the next connection.
 - A server says its attachment limit in `ready` (`limits.attachment_bytes`), and the client keeps it per server (`ChatClient::limits`, `fileLimit` in wasm). The upload of an attachment is no longer cut by the request timeout, and a download stops at 256 MiB.
 - Server: a device that signs out before it was added to its groups no longer delays the removal of other devices there by up to 40 seconds.
 - Client library: opening a community of another server right after the start connects that server, instead of asking the home server and failing with "not found".

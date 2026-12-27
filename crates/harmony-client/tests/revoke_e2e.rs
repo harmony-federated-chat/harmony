@@ -80,6 +80,8 @@ struct Knobs {
     mute: bool,
     /// How long it thinks about each question for the certificates of an actor.
     slow_certs: Duration,
+    /// Fails to answer them.
+    no_certs: bool,
     /// What was sent to the key backup: the path and the body.
     vault_writes: Vec<(String, Value)>,
     /// How many application messages each group was brought.
@@ -129,6 +131,9 @@ async fn turned(
     if path.contains("/idcert/actor/") {
         let pause = knobs.lock().unwrap().slow_certs;
         tokio::time::sleep(pause).await;
+        if knobs.lock().unwrap().no_certs {
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     if path.ends_with("/messages") && path.contains("/mls/") && knobs.lock().unwrap().mute {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2787,4 +2792,43 @@ async fn every_device_is_told_that_the_backup_changed() {
             _ => None,
         })
         .await;
+}
+
+/// The server of a member is away while somebody is added, longer than the newcomer asks at short
+/// intervals: once it is back the newcomer gets into the group by itself, without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomer_gets_in_once_the_server_with_the_certificates_is_back() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let alice = w.alice().await;
+    let view = alice.client.create_community("Home").await.unwrap();
+    let channel = (view.channels.iter())
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let invite = (alice.client)
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    let mut bob = w.first(&w.b, "bob").await;
+    w.bobs_way.1.lock().unwrap().no_certs = true;
+    (bob.client.accept_invite_on("a.test", &invite.code).await).unwrap();
+    let id = bob.id();
+    let waiting = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM chat_welcomes WHERE session_id = $1")
+            .bind(&id)
+            .fetch_one(&w.a.pool)
+            .await
+            .unwrap()
+    };
+    until("Bob is welcomed", async || waiting().await == 1).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(waiting().await, 1, "taken without the certificates");
+
+    w.bobs_way.1.lock().unwrap().no_certs = false;
+    until("the welcome is taken", async || waiting().await == 0).await;
+    alice.client.send_text(&channel, "hello Bob").await.unwrap();
+    bob.reads("hello Bob").await;
 }
