@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::admin::MAX_USERNAME;
+
 use super::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, SCIM_BASE_PATH};
 
 /// Fixed Pocket ID client ID of Harmony. Pocket ID accepts a caller-chosen ID,
@@ -245,6 +247,8 @@ pub struct Report {
     pub changed: bool,
     /// One-time setup link for an administrator who was just created.
     pub admin_link: Option<String>,
+    /// The username of the administrator for `ADMIN_EMAIL`, or why none was made for it.
+    pub admin: Option<Result<String, String>>,
     /// What the operator has to look at; also logged.
     pub warnings: Vec<String>,
 }
@@ -553,7 +557,43 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
         creds.admin_setup_done = true;
         store.save(&creds).await.map_err(Error::Store)?;
     }
+    if let (None, Some(email)) = (&report.admin, admin_email) {
+        report.admin = appointed_name(&api, store, email).await.map(Ok);
+    }
     Ok(report)
+}
+
+/// The username that the administrator appointed for `email` has now.
+async fn appointed_name<S: Store>(api: &Api, store: &S, email: &str) -> Option<String> {
+    let admin = store.load_admin().await.ok()??;
+    if !same_email(&admin.email, email) || admin.user_id.is_empty() {
+        return None;
+    }
+    let path = format!("/api/users/{}", admin.user_id);
+    let user = api.call(Method::GET, &path, None).await.ok()??;
+    user["username"].as_str().map(str::to_owned)
+}
+
+/// The one line of the log that says how it went with the administrator. `harmony-deploy` reads
+/// it, so its beginning stays as it is.
+pub async fn admin_line<S: Store>(
+    config: &Config,
+    store: &S,
+    outcome: &Result<Report, Error>,
+) -> Option<String> {
+    config.admin_email.as_deref().filter(|e| !e.is_empty())?;
+    match outcome {
+        Ok(report) => Some(match report.admin.as_ref()? {
+            Ok(name) => format!("ADMIN READY: username={name}"),
+            Err(why) => format!("ADMIN FAILED: {why}"),
+        }),
+        // Nothing to say when there is an administrator from before.
+        Err(err) => {
+            let creds = store.load().await.ok().flatten();
+            let done = creds.is_some_and(|c| c.admin_setup_done);
+            (!done).then(|| format!("ADMIN FAILED: {err}"))
+        }
+    }
 }
 
 async fn ensure_settings(api: &Api) -> Result<bool, Error> {
@@ -773,10 +813,9 @@ async fn handle_admin_email<S: Store>(
                 }
                 Err(err @ (Error::Unavailable(_) | Error::Store(_))) => return Err(err),
                 Err(err) => {
-                    warn(
-                        report,
-                        format!("cannot create the administrator for ADMIN_EMAIL: {err}"),
-                    );
+                    let why = format!("cannot create the administrator for ADMIN_EMAIL: {err}");
+                    report.admin = Some(Err(why.clone()));
+                    warn(report, why);
                     String::new()
                 }
             }
@@ -828,30 +867,38 @@ async fn users_with_email(api: &Api, email: &str) -> Result<Vec<Value>, Error> {
     Ok(users)
 }
 
-/// A username for a new administrator with `email`: its local part, numbered if that is taken.
+/// A username for a new administrator with `email`: its local part under the rule for a
+/// username, `admin` if nothing is left, numbered if that is taken.
 async fn free_username<S: Store>(api: &Api, store: &S, email: &str) -> Result<String, Error> {
-    let base: String = email
+    let edge = |c: char| !c.is_ascii_alphanumeric();
+    let local: String = email
         .split('@')
         .next()
         .unwrap_or_default()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(40)
         .collect();
-    let base = if base.is_empty() {
-        "admin".to_owned()
-    } else {
-        base
+    let cut = |length: usize| {
+        let name: String = local
+            .trim_start_matches(edge)
+            .chars()
+            .take(length)
+            .collect();
+        match name.trim_end_matches(edge) {
+            "" => "admin".to_owned(),
+            name => name.to_owned(),
+        }
     };
     let users = all_users(api).await?;
-    let mut name = base.clone();
+    let mut name = cut(MAX_USERNAME);
     let mut number = 1_u32;
     loop {
         if name_is_free(&users, store, &name).await? {
             return Ok(name);
         }
         number += 1;
-        name = format!("{base}{number}");
+        let suffix = number.to_string();
+        name = cut(MAX_USERNAME - suffix.len()) + &suffix;
     }
 }
 

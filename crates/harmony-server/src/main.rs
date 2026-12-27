@@ -134,8 +134,12 @@ fn start_idp_bootstrap(config: &Config, pool: &sqlx::PgPool) {
         admin_display_name: pid.admin_display_name.clone(),
     };
     let store = pocket_id::PgStore(pool.clone());
+    // `harmony-deploy` reads the lines about the administrator that come after this one.
+    tracing::warn!("identity provider setup starting");
     tokio::spawn(async move {
-        match pocket_id::bootstrap_with_retry(&setup, &store, IDP_TIMEOUT).await {
+        let outcome = pocket_id::bootstrap_with_retry(&setup, &store, IDP_TIMEOUT).await;
+        let admin = pocket_id::admin_line(&setup, &store, &outcome).await;
+        match outcome {
             Ok(report) => {
                 if let Some(link) = report.admin_link {
                     tracing::warn!(
@@ -152,6 +156,10 @@ fn start_idp_bootstrap(config: &Config, pool: &sqlx::PgPool) {
                 );
             }
             Err(err) => tracing::error!("identity provider setup failed: {err}"),
+        }
+        // After the link, at the same level: whoever sees the one sees the other.
+        if let Some(line) = admin {
+            tracing::warn!("{line}");
         }
     });
 }

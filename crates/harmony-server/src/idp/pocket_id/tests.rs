@@ -818,3 +818,86 @@ async fn a_signup_token_error_does_not_leak_the_key() {
         .unwrap_err();
     assert!(!err.to_string().contains("wrong-key"));
 }
+
+#[tokio::test]
+async fn the_line_says_who_the_administrator_is() {
+    let (_, url) = setup().await;
+    let store = MemoryStore::default();
+    let cfg = chosen(&url);
+    // At the first start, and at every later one.
+    for _ in 0..2 {
+        let outcome = bootstrap(&cfg, &store).await;
+        assert_eq!(
+            admin_line(&cfg, &store, &outcome).await.as_deref(),
+            Some("ADMIN READY: username=kim")
+        );
+    }
+    let mut none = cfg.clone();
+    none.admin_email = None;
+    let outcome = bootstrap(&none, &store).await;
+    assert_eq!(admin_line(&none, &store, &outcome).await, None);
+    let mut other = cfg.clone();
+    other.admin_email = Some("new@example.org".into());
+    let outcome = bootstrap(&other, &store).await;
+    assert_eq!(
+        admin_line(&other, &store, &outcome).await.as_deref(),
+        Some("ADMIN READY: username=new")
+    );
+}
+
+#[tokio::test]
+async fn the_line_says_why_there_is_no_administrator() {
+    let (state, url) = setup().await;
+    state
+        .lock()
+        .unwrap()
+        .users
+        .push(json!({"id": "other", "username": "kim", "email": "kim@example.org"}));
+    let store = MemoryStore::default();
+    let cfg = chosen(&url);
+    let outcome = bootstrap(&cfg, &store).await;
+    let line = admin_line(&cfg, &store, &outcome).await.unwrap();
+    assert!(line.starts_with("ADMIN FAILED: "), "{line}");
+    assert!(line.contains("taken or reserved"), "{line}");
+    assert!(!line.contains('\n') && !line.contains("admin@"), "{line}");
+    // With another name it works.
+    let mut again = cfg.clone();
+    again.admin_username = Some("kim2".into());
+    let outcome = bootstrap(&again, &store).await;
+    assert_eq!(
+        admin_line(&again, &store, &outcome).await.as_deref(),
+        Some("ADMIN READY: username=kim2")
+    );
+    // A later failure says nothing about an administrator who is there.
+    let failed = Err(Error::Unavailable("away".into()));
+    assert_eq!(admin_line(&again, &store, &failed).await, None);
+}
+
+#[tokio::test]
+async fn the_username_from_the_email_follows_the_rule() {
+    let (state, url) = setup().await;
+    let long = format!("{}.tail@example.org", "x".repeat(31));
+    for (email, name) in [
+        ("_kim_@example.org", "kim".to_owned()),
+        ("+.+@example.org", "admin".to_owned()),
+        ("Kim.X@example.org", "Kim.X".to_owned()),
+        (long.as_str(), "x".repeat(31)),
+    ] {
+        state.lock().unwrap().users.clear();
+        let mut cfg = config(&url);
+        cfg.admin_email = Some(email.into());
+        bootstrap(&cfg, &MemoryStore::default()).await.unwrap();
+        assert_eq!(state.lock().unwrap().users[0]["username"], name, "{email}");
+    }
+    // A number does not make it too long.
+    let taken = "y".repeat(32);
+    {
+        let mut fake = state.lock().unwrap();
+        fake.users = vec![json!({"id": "other", "username": taken, "email": "y@example.org"})];
+    }
+    let mut cfg = config(&url);
+    cfg.admin_email = Some(format!("{taken}@example.org"));
+    bootstrap(&cfg, &MemoryStore::default()).await.unwrap();
+    let name = state.lock().unwrap().users[1]["username"].clone();
+    assert_eq!(name, format!("{}2", "y".repeat(31)));
+}

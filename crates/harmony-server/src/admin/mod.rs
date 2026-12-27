@@ -424,13 +424,16 @@ fn check_email(value: &str) -> Result<(), ApiError> {
     }
 }
 
+/// The longest username.
+pub(crate) const MAX_USERNAME: usize = 32;
+
 /// What [`valid_username`] takes, in words.
 pub(crate) const USERNAME_RULE: &str = "1 to 32 letters, digits, dots, hyphens or underscores, \
      starting and ending with a letter or digit";
 
 /// Whether `value` can be the username of a new user, and so the local part of their address.
 pub(crate) fn valid_username(value: &str) -> bool {
-    (1..=32).contains(&value.len())
+    (1..=MAX_USERNAME).contains(&value.len())
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
