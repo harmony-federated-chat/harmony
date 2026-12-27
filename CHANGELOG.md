@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- The WebAssembly modules are built for size with the `wasm` cargo profile (about half as big; the cryptography stays optimised for speed).
+- Server: the web client's hashed files are sent as cacheable for good, its pages and service worker as `no-cache`; a hashed file that is not there is a 404.
+- Client library: the start asks for the key package count and the device approvals at once.
+
 ### Security
 - Client library and web bindings: unencrypted server addresses are refused (`http://` and `ws://`), unless the host is `localhost` or ends in `.localhost`; `127.0.0.1` and home network addresses need `https://` too. So are addresses with a user name or password. This also holds for addresses a server names and for redirects. **Anything that reached a server over plain HTTP by another name has to use `https://` or a `.localhost` name.**
 - Server: requests to other servers no longer reach loopback, private, link-local, CGNAT or unique-local addresses. **A setup whose servers reach each other that way (one host, one home network, split DNS) needs `HARMONY_FEDERATION_ALLOW_PRIVATE_ADDRESSES=true`.**

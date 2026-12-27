@@ -20,15 +20,15 @@ COPY crates/ crates/
 # The code highlighter is a module of its own, which the web client loads on the first code block;
 # so is the SFrame code of the media transform worker.
 # Built one after the other, so that the features of its dependencies don't change harmony-wasm.
-RUN cargo build --release --locked -p harmony-wasm --target wasm32-unknown-unknown \
-    && wasm-bindgen --target web --out-dir /pkg \
-        target/wasm32-unknown-unknown/release/harmony_wasm.wasm \
-    && cargo build --release --locked -p harmony-highlight-wasm --target wasm32-unknown-unknown \
-    && wasm-bindgen --target web --out-dir /pkg-highlight \
-        target/wasm32-unknown-unknown/release/harmony_highlight_wasm.wasm \
-    && cargo build --release --locked -p harmony-sframe-wasm --target wasm32-unknown-unknown \
-    && wasm-bindgen --target web --out-dir /pkg-sframe \
-        target/wasm32-unknown-unknown/release/harmony_sframe_wasm.wasm
+RUN cargo build --profile wasm --locked -p harmony-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg \
+        target/wasm32-unknown-unknown/wasm/harmony_wasm.wasm \
+    && cargo build --profile wasm --locked -p harmony-highlight-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg-highlight \
+        target/wasm32-unknown-unknown/wasm/harmony_highlight_wasm.wasm \
+    && cargo build --profile wasm --locked -p harmony-sframe-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg-sframe \
+        target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm
 
 FROM docker.io/library/node:26-bookworm-slim AS web
 LABEL org.harmony.build="server-image"

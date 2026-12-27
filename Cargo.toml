@@ -112,3 +112,107 @@ opt-level = 3
 
 [profile.dev.package.tls_codec]
 opt-level = 3
+
+# The wasm modules of the web client are fetched and compiled by phones: built for size, which
+# about halves them. The cryptography stays optimised for speed. The server is not built with this.
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.wasm.package.aes]
+opt-level = 3
+
+[profile.wasm.package.aes-gcm]
+opt-level = 3
+
+[profile.wasm.package.chacha20]
+opt-level = 3
+
+[profile.wasm.package.crypto-bigint]
+opt-level = 3
+
+[profile.wasm.package.curve25519-dalek]
+opt-level = 3
+
+[profile.wasm.package.ed25519-dalek]
+opt-level = 3
+
+[profile.wasm.package.elliptic-curve]
+opt-level = 3
+
+[profile.wasm.package.fiat-crypto]
+opt-level = 3
+
+[profile.wasm.package.ghash]
+opt-level = 3
+
+[profile.wasm.package.harmony-sframe]
+opt-level = 3
+
+[profile.wasm.package.libcrux-aes]
+opt-level = 3
+
+[profile.wasm.package.libcrux-chacha20poly1305]
+opt-level = 3
+
+[profile.wasm.package.libcrux-curve25519]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ed25519]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hacl-rs]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hkdf]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hmac]
+opt-level = 3
+
+[profile.wasm.package.libcrux-intrinsics]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ml-dsa]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.wasm.package.libcrux-p256]
+opt-level = 3
+
+[profile.wasm.package.libcrux-poly1305]
+opt-level = 3
+
+[profile.wasm.package.libcrux-sha2]
+opt-level = 3
+
+[profile.wasm.package.libcrux-sha3]
+opt-level = 3
+
+[profile.wasm.package.openmls]
+opt-level = 3
+
+[profile.wasm.package.p256]
+opt-level = 3
+
+[profile.wasm.package.poly1305]
+opt-level = 3
+
+[profile.wasm.package.polyval]
+opt-level = 3
+
+[profile.wasm.package.primeorder]
+opt-level = 3
+
+[profile.wasm.package.sha2]
+opt-level = 3
+
+[profile.wasm.package.subtle]
+opt-level = 3
+
+[profile.wasm.package.tls_codec]
+opt-level = 3

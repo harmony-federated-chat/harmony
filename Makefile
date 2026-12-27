@@ -94,15 +94,15 @@ smoke:
 # harmony-wasm.
 WASM_TARGET ?= web
 wasm-pkg:
-	$(RUN) sh -ec 'cargo build -p harmony-wasm --target wasm32-unknown-unknown --release; \
-		wasm-bindgen --target $(WASM_TARGET) --out-dir crates/harmony-wasm/pkg \
-			/cache/target/wasm32-unknown-unknown/release/harmony_wasm.wasm; \
-		cargo build -p harmony-highlight-wasm --target wasm32-unknown-unknown --release; \
-		wasm-bindgen --target $(WASM_TARGET) --out-dir crates/harmony-highlight-wasm/pkg \
-			/cache/target/wasm32-unknown-unknown/release/harmony_highlight_wasm.wasm; \
-		cargo build -p harmony-sframe-wasm --target wasm32-unknown-unknown --release; \
-		wasm-bindgen --target $(WASM_TARGET) --out-dir crates/harmony-sframe-wasm/pkg \
-			/cache/target/wasm32-unknown-unknown/release/harmony_sframe_wasm.wasm'
+	$(RUN) sh -ec 'cargo build -p harmony-wasm --target wasm32-unknown-unknown --profile wasm; \
+		wasm-bindgen --target $(WASM_TARGET) --remove-name-section --remove-producers-section --out-dir crates/harmony-wasm/pkg \
+			/cache/target/wasm32-unknown-unknown/wasm/harmony_wasm.wasm; \
+		cargo build -p harmony-highlight-wasm --target wasm32-unknown-unknown --profile wasm; \
+		wasm-bindgen --target $(WASM_TARGET) --remove-name-section --remove-producers-section --out-dir crates/harmony-highlight-wasm/pkg \
+			/cache/target/wasm32-unknown-unknown/wasm/harmony_highlight_wasm.wasm; \
+		cargo build -p harmony-sframe-wasm --target wasm32-unknown-unknown --profile wasm; \
+		wasm-bindgen --target $(WASM_TARGET) --remove-name-section --remove-producers-section --out-dir crates/harmony-sframe-wasm/pkg \
+			/cache/target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm'
 
 # End-to-end test of the WebAssembly client (sign-in, ID-Cert, gateway) under Node against the
 # compose stack, like the desktop smoke test.
