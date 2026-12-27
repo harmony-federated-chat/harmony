@@ -31,6 +31,8 @@ use harmony_e2ee::{CertResolver, Lookup, SessionCerts};
 use serde_json::Value;
 use tokio::sync::Notify;
 
+/// The answers about certificates of some time in the past that are kept.
+const MAX_PAST: usize = 512;
 const CORE: &str = "/.p2/core/v1";
 /// Longest time an answer is used without asking again, whatever the server allows.
 pub const MAX_AGE: Duration = Duration::from_secs(300);
@@ -262,6 +264,10 @@ async fn resolve(
     };
     let mut state = lock(&shared.state);
     state.inflight.remove(&key);
+    // Whoever serves a statement picks its time, so there may be any number of these.
+    if at.is_some() && state.entries.keys().filter(|k| k.1.contains(' ')).count() >= MAX_PAST {
+        state.entries.retain(|k, _| !k.1.contains(' '));
+    }
     state.entries.insert(key, entry);
     drop(state);
     shared.updated.notify_one();

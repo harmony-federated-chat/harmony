@@ -9,7 +9,7 @@
 //! sent it. Until all of a profile is known like that, it stays unsigned and changes go to the
 //! server in the plain form.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use harmony_core::certs::IdCert;
 use harmony_core::fid::Fid;
 use harmony_core::persona::PersonaProfile;
 use harmony_core::profile::{
-    ProfileStatement, SignedProfile, highest_version, next_version, picture as reference,
+    ProfileStatement, SignedProfile, VERSION_AHEAD_SECS, highest_version, next_version,
+    picture as reference,
 };
 use harmony_e2ee::{SenderState, Signer};
 use reqwest::Method;
@@ -31,16 +32,18 @@ use super::events::Event;
 use super::http::Api;
 use super::inner::{ClientStorage, Inner};
 use super::model::Profile;
-use super::profiles::{LOOKUP_WAIT, PersonaRejected};
+use super::profiles::{LOOKUP_WAIT, SignerCert};
 use crate::personas::{Persona, PersonasClient};
 use crate::rt::Instant;
 
 /// The newest verified statement of each actor, in the key storage.
 const NEWEST: &str = "profile-newest/";
+/// People whose newest statement is kept.
+const MAX_NEWEST: usize = 2000;
 /// Own pictures whose hash is remembered.
 const MAX_PICTURES: usize = 64;
-/// The device puts its profile right by itself at most this often, in case the server never
-/// takes it.
+/// After a try to put the profile right by itself the device waits this long for the next one, in
+/// case the server never takes it.
 const MEND_PAUSE: Duration = Duration::from_secs(600);
 /// How often a profile is signed again because another device was quicker.
 const TRIES: usize = 4;
@@ -60,7 +63,8 @@ pub enum ProfileState {
     Invalid,
 }
 
-/// What there is to say about a profile that is not verified.
+/// What there is to say about a profile that is not verified, or about what the server sent instead
+/// of a verified one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -68,9 +72,11 @@ pub enum ProfileProblem {
     /// Unsigned: this device has seen a signed one of the actor. An older client of theirs may
     /// have changed it, or the server took the signature away.
     SignedBefore,
-    /// Unchecked: the actor's certificates or device approvals did not come. Ask again later.
+    /// The actor's certificates or device approvals did not come. Ask again later. Unchecked, or
+    /// verified: then this is the profile that was verified last, and what the server sends now
+    /// could not be checked.
     NoAnswer,
-    /// Unchecked: it is dated in the future; a clock is wrong.
+    /// The same, because it is dated in the future; a clock is wrong.
     InFuture,
     /// Invalid: it does not have the form of a signed profile.
     Malformed,
@@ -217,6 +223,9 @@ pub(crate) struct Own {
     signing: Mutex<()>,
     /// One look at what the server sent at a time.
     checking: Mutex<()>,
+    /// Whose newest statements are stored, those looked at last at the end. Of those stored before
+    /// the start the order is not known.
+    order: StdMutex<Option<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -236,6 +245,8 @@ struct Known {
     /// Something changed since the last try to sign.
     news: bool,
     mended: Option<Instant>,
+    /// Something waits for the end of [`MEND_PAUSE`].
+    mend_waits: bool,
 }
 
 impl Known {
@@ -305,7 +316,7 @@ impl Own {
     }
 }
 
-/// A verified statement, and whether the device that signed it is revoked now.
+/// A verified statement, and whether the device that signed it is revoked or not approved now.
 struct Basis {
     statement: ProfileStatement,
     revoked: bool,
@@ -322,7 +333,35 @@ enum Attempt {
     No(Profile),
 }
 
+/// Which of `list` (actors, oldest first) is given up when there are too many: the oldest of the
+/// server with the most, so that one server cannot drive out what is known of the others' people.
+fn surplus(list: &[String], me: &str) -> Option<usize> {
+    fn host(fid: &str) -> &str {
+        fid.rsplit_once('@').map_or("", |(_, host)| host)
+    }
+    if list.len() <= MAX_NEWEST {
+        return None;
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for fid in list {
+        *counts.entry(host(fid)).or_default() += 1;
+    }
+    let most = counts.values().max().copied();
+    (list.iter()).position(|fid| fid != me && counts.get(host(fid)).copied() == most)
+}
+
 type Finding = (ProfileState, ProfileProblem);
+
+/// The version that a refusal names, if a statement of now can follow it: whoever names a higher one
+/// wants this device to sign for a time that has not come.
+fn stale_version(err: &ChatError) -> Option<u64> {
+    let ChatError::Api { details, .. } = err else {
+        return None;
+    };
+    let version = details.get("version")?.as_u64()?;
+    let (_, issued_at) = next_version(Some(version), super::now_ms());
+    (issued_at <= seconds().saturating_add(VERSION_AHEAD_SECS)).then_some(version)
+}
 
 fn seconds() -> u64 {
     super::now_ms() / 1000
@@ -383,6 +422,14 @@ impl<S: ClientStorage> Inner<S> {
             return (unverified(profile, ProfileState::Unsigned, problem), None);
         };
         match self.judge_profile(fid, &signed).await {
+            // What was verified before does not go away because this cannot be checked.
+            Err((ProfileState::Unchecked, problem))
+                if let Some(basis) = self.known_basis(fid).await =>
+            {
+                let mut profile = apply(profile, &basis.statement, false);
+                profile.problem = Some(problem);
+                (profile, Some(basis))
+            }
             Err((state, problem)) => (unverified(profile, state, Some(problem)), None),
             Ok(basis) => {
                 let (basis, outdated) = self.newer_of(fid, basis).await;
@@ -405,51 +452,59 @@ impl<S: ClientStorage> Inner<S> {
         statement
             .check_time(seconds())
             .map_err(|_| (Unchecked, ProfileProblem::InFuture))?;
-        let (cert, revoked) = self.judge_signer(statement).await?;
+        let signer = self.look_up_signer(statement).await?;
+        if !signer.good {
+            return Err((Invalid, ProfileProblem::Untrusted));
+        }
         signed
-            .verify_key(cert.public_key())
+            .verify_key(signer.cert.public_key())
             .map_err(|_| (Invalid, ProfileProblem::BadSignature))?;
+        let approved = self.judge_approval(statement, &signer.cert).await?;
         Ok(Basis {
+            revoked: signer.revoked || !approved || self.signed_out(statement),
             statement: statement.clone(),
-            revoked,
         })
     }
 
-    /// The certificate of the device that signed, and whether that is revoked now. It must have
-    /// been good, and approved by the actor, when it signed.
-    async fn judge_signer(&self, st: &ProfileStatement) -> Result<(IdCert, bool), Finding> {
-        use ProfileState::{Invalid, Unchecked};
-        let (fid, session, at) = (st.fid(), st.session_id(), st.issued_at());
-        let (cert, revoked) = self
-            .signer_cert(fid, session, st.cert_serial(), at)
+    /// The certificate of the device that signed.
+    async fn look_up_signer(&self, st: &ProfileStatement) -> Result<SignerCert, Finding> {
+        self.signer_cert(st.fid(), st.session_id(), st.cert_serial(), st.issued_at())
             .await
-            .map_err(|why| match why {
-                PersonaRejected::Unknown => (Unchecked, ProfileProblem::NoAnswer),
-                _ => (Invalid, ProfileProblem::Untrusted),
-            })?;
-        let revoked = revoked
-            || (fid.to_string() == self.me.fid
-                && self.own_profile.known().revoked.contains(session.as_str()));
+            .map_err(|_| (ProfileState::Unchecked, ProfileProblem::NoAnswer))
+    }
+
+    /// Whether this device signed out the one that signed: the resolver may not know yet.
+    fn signed_out(&self, st: &ProfileStatement) -> bool {
+        let (fid, session) = (st.fid().to_string(), st.session_id().as_str());
+        fid == self.me.fid && self.own_profile.known().revoked.contains(session)
+    }
+
+    /// The device must have been approved by the actor when it signed. Whether it is now.
+    async fn judge_approval(&self, st: &ProfileStatement, cert: &IdCert) -> Result<bool, Finding> {
+        let (fid, session, at) = (st.fid(), st.session_id(), st.issued_at());
         // The end of that second: the device may have been approved within it.
         let signed_ms = at.saturating_mul(1000).saturating_add(999);
-        let signer = Signer::new(fid.clone(), session.clone(), &cert, signed_ms);
+        let signer = Signer::new(fid.clone(), session.clone(), cert, signed_ms);
         let key = format!("{fid} {session} approved");
         let deadline = Instant::now() + LOOKUP_WAIT;
         loop {
-            let state = {
+            let (state, now) = {
                 let engine = self.engine.lock().await;
-                engine.sender_state(&signer, &*self.resolver)
+                let state = engine.sender_state(&signer, &*self.resolver);
+                (state, engine.is_approved_now(&signer))
             };
             match state {
                 SenderState::Approved => {
                     self.slow_lookups.note(key, false);
-                    return Ok((cert, revoked));
+                    return Ok(now);
                 }
-                SenderState::Unapproved => return Err((Invalid, ProfileProblem::Unapproved)),
+                SenderState::Unapproved => {
+                    return Err((ProfileState::Invalid, ProfileProblem::Unapproved));
+                }
                 SenderState::Pending => {
                     if self.slow_lookups.is_slow(&key) || Instant::now() >= deadline {
                         self.slow_lookups.note(key, true);
-                        return Err((Unchecked, ProfileProblem::NoAnswer));
+                        return Err((ProfileState::Unchecked, ProfileProblem::NoAnswer));
                     }
                     crate::rt::sleep_send(Duration::from_millis(100)).await;
                 }
@@ -457,11 +512,32 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// The stored statement of `fid`, unless the actor's own signed word is that its device was
+    /// not approved when it signed. That the server gave up its certificate is no reason: the
+    /// server alone says so, and could make room for an older profile with it.
+    async fn known_basis(&self, fid: &str) -> Option<Basis> {
+        let statement = self.newest_profile(fid).await?;
+        let revoked = match self.look_up_signer(&statement).await {
+            Err(_) => true,
+            Ok(signer) => match self.judge_approval(&statement, &signer.cert).await {
+                Err((ProfileState::Invalid, _)) => return None,
+                Err(_) => true,
+                Ok(approved) => {
+                    signer.revoked || !signer.good || !approved || self.signed_out(&statement)
+                }
+            },
+        };
+        Some(Basis { statement, revoked })
+    }
+
     /// The newest statement of `fid` that this device verified.
     async fn newest_profile(&self, fid: &str) -> Option<ProfileStatement> {
+        Self::stored_profile(self.engine.lock().await.storage(), fid)
+    }
+
+    fn stored_profile(storage: &S, fid: &str) -> Option<ProfileStatement> {
         let fid: Fid = fid.parse().ok()?;
-        let engine = self.engine.lock().await;
-        let raw = engine.storage().get(&format!("{NEWEST}{fid}")).ok()??;
+        let raw = storage.get(&format!("{NEWEST}{fid}")).ok()??;
         ProfileStatement::from_value(serde_json::from_slice(&raw).ok()?).ok()
     }
 
@@ -471,45 +547,58 @@ impl<S: ClientStorage> Inner<S> {
         statement: &ProfileStatement,
         instead_of: Option<&ProfileStatement>,
     ) {
-        let newest = self.newest_profile(&statement.fid().to_string()).await;
+        let fid = statement.fid().to_string();
+        // Held from the look to the change: another copy may come at the same time.
+        let engine = self.engine.lock().await;
+        let newest = Self::stored_profile(engine.storage(), &fid);
+        let gone = self.looked_at(engine.storage(), &fid);
         if newest.is_some_and(|n| n.version() >= statement.version() && Some(&n) != instead_of) {
             return;
         }
-        let engine = self.engine.lock().await;
-        let at = format!("{NEWEST}{}", statement.fid());
-        let stored = engine
-            .storage()
-            .put(&at, statement.as_value().to_string().as_bytes());
-        if let Err(err) = stored {
+        let stored = (engine.storage()).put(
+            &format!("{NEWEST}{fid}"),
+            statement.as_value().to_string().as_bytes(),
+        );
+        let dropped = gone.map_or(Ok(()), |old| {
+            engine.storage().delete(&format!("{NEWEST}{old}"))
+        });
+        if let Err(err) = stored.and(dropped) {
             tracing::warn!(%err, "cannot remember the version of a profile");
         }
         Self::save(&engine);
     }
 
+    /// `fid` was looked at last. Returns whose statement has to go for it, if there are too many.
+    fn looked_at(&self, storage: &S, fid: &str) -> Option<String> {
+        let mut order = (self.own_profile.order.lock()).unwrap_or_else(PoisonError::into_inner);
+        let list = order.get_or_insert_with(|| {
+            let stored = storage.scan(NEWEST).unwrap_or_default();
+            (stored.into_iter())
+                .filter_map(|(key, _)| key.strip_prefix(NEWEST).map(str::to_owned))
+                .collect()
+        });
+        list.retain(|other| other != fid);
+        list.push(fid.to_owned());
+        surplus(list, &self.me.fid).map(|at| list.remove(at))
+    }
+
     /// The newer of the served statement and the one verified before, and whether the server is
-    /// behind. The older one still wins if its signer turned out to be revoked by then.
+    /// behind. The older one still wins if the actor had revoked the newer one's signer by then.
     async fn newer_of(&self, fid: &str, served: Basis) -> (Basis, bool) {
         let stored = self.newest_profile(fid).await;
-        let Some(stored) = stored.filter(|s| s.version() >= served.statement.version()) else {
+        let Some(stored) = stored.filter(|s| {
+            s.version() >= served.statement.version() && s.digest() != served.statement.digest()
+        }) else {
             self.keep_profile(&served.statement, None).await;
             return (served, false);
         };
-        if stored.digest() == served.statement.digest() {
-            return (served, false);
+        if let Some(basis) = self.known_basis(fid).await
+            && basis.statement.version() >= served.statement.version()
+        {
+            return (basis, true);
         }
-        let revoked = match self.judge_signer(&stored).await {
-            Err((ProfileState::Invalid, _)) => {
-                self.keep_profile(&served.statement, Some(&stored)).await;
-                return (served, false);
-            }
-            Err(_) => false,
-            Ok((_, revoked)) => revoked,
-        };
-        let basis = Basis {
-            statement: stored,
-            revoked,
-        };
-        (basis, true)
+        self.keep_profile(&served.statement, Some(&stored)).await;
+        (served, false)
     }
 
     // ---- the actor's own ------------------------------------------------------------
@@ -545,7 +634,7 @@ impl<S: ClientStorage> Inner<S> {
                 }
                 this.emit(Event::ProfileUpdated(profile));
             }
-            this.mend_profile().await;
+            this.mend_profile();
         });
     }
 
@@ -557,23 +646,46 @@ impl<S: ClientStorage> Inner<S> {
             known.due = true;
             known.news = true;
         }
-        let this = Arc::clone(self);
-        super::life::spawn(&self.life, async move { this.mend_profile().await });
+        self.mend_profile();
     }
 
-    /// Signs the own profile without being asked to, where that is needed and possible.
-    async fn mend_profile(&self) {
+    /// The device does not wait for its approval any more: what was shown meanwhile can be signed.
+    pub(super) fn sign_profile_when_approved(self: &Arc<Self>) {
         {
             let mut known = self.own_profile.known();
-            let recently = known.mended.is_some_and(|t| t.elapsed() < MEND_PAUSE);
-            if recently && !known.due {
+            known.news = true;
+            known.mended = None;
+        }
+        self.mend_profile();
+    }
+
+    /// Signs the own profile without being asked to, where that is needed and possible: now, or
+    /// when the pause after the last try is over.
+    fn mend_profile(self: &Arc<Self>) {
+        let pause = {
+            let mut known = self.own_profile.known();
+            let since = known.mended.filter(|_| !known.due).map(|t| t.elapsed());
+            let pause = since.and_then(|t| MEND_PAUSE.checked_sub(t));
+            if pause.is_some() && std::mem::replace(&mut known.mend_waits, true) {
                 return;
             }
-            known.mended = Some(Instant::now());
-        }
-        if let Err(err) = self.try_to_sign(&ProfileEdit::default()).await {
-            tracing::debug!(%err, "the profile is not signed yet");
-        }
+            pause
+        };
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            if let Some(pause) = pause {
+                crate::rt::sleep_send(pause).await;
+                this.own_profile.known().mend_waits = false;
+            }
+            let attempt = this.try_to_sign(&ProfileEdit::default()).await;
+            if let Err(err) = &attempt {
+                tracing::debug!(%err, "the profile is not signed yet");
+            }
+            // To find that there is nothing to do, or nothing that may be done, was no try.
+            if !matches!(attempt, Ok(Attempt::Clean(_) | Attempt::NotShown(..))) {
+                this.own_profile.known().mended = Some(Instant::now());
+            }
+        });
     }
 
     /// Signs the own profile with `edit`, or as it is if that is needed.
@@ -601,18 +713,25 @@ impl<S: ClientStorage> Inner<S> {
     async fn sign_profile(&self, edit: &ProfileEdit) -> ChatResult<Attempt> {
         let by_itself = *edit == ProfileEdit::default();
         let mut last = None;
+        // The version that the server has seen, if it says so.
+        let mut taken = None;
         for _ in 0..TRIES {
             let sent = self.fetch_own_profile().await?;
             let (now, basis) = self.look_at_profile(&self.me.fid, sent.clone()).await;
             // A device that is not approved signs nothing that anybody believes.
-            if now.state == ProfileState::Unchecked || self.is_waiting() {
+            let unchecked = matches!(
+                now.problem,
+                Some(ProfileProblem::NoAnswer | ProfileProblem::InFuture)
+            );
+            if unchecked || self.is_waiting() {
                 self.own_profile.known().news |= !self.is_waiting();
                 return Ok(Attempt::No(now));
             }
             let verified = basis.is_some();
             let basis = match basis {
                 Some(basis) => Some(basis),
-                None => self.newest_own().await,
+                // What this device knows, for when the server has none that is right.
+                None => self.known_basis(&self.me.fid).await,
             };
             let revoked = basis.as_ref().is_some_and(|b| b.revoked);
             let due = self.own_profile.known().due;
@@ -640,7 +759,7 @@ impl<S: ClientStorage> Inner<S> {
             if by_itself && revoked && !unknown.is_empty() {
                 return Ok(Attempt::No(now));
             }
-            let known = basis.as_ref().map(|b| b.statement.version());
+            let known = (basis.as_ref().map(|b| b.statement.version())).max(taken);
             let Ok(signed) = self.signed_now(fields, unknown, known, revoked || due) else {
                 return Ok(Attempt::No(now));
             };
@@ -658,7 +777,9 @@ impl<S: ClientStorage> Inner<S> {
                     return Ok(Attempt::Signed(profile));
                 }
                 // Another device was quicker: what it signed is the basis of the next try.
-                Err(err) if err.code() == Some(&ChatErrorCode::StaleProfile) => {}
+                Err(err) if err.code() == Some(&ChatErrorCode::StaleProfile) => {
+                    taken = stale_version(&err);
+                }
                 // An older server, or one that does not take this: the plain form is left.
                 Err(ChatError::Api { status, .. }) if (400..500).contains(&status) => {
                     tracing::debug!(status, "the server does not take the signed profile");
@@ -715,16 +836,6 @@ impl<S: ClientStorage> Inner<S> {
         }
         drop(known);
         (fields, not_shown)
-    }
-
-    /// The newest own statement that this device knows, for when the server has none.
-    async fn newest_own(&self) -> Option<Basis> {
-        let statement = self.newest_profile(&self.me.fid).await?;
-        let revoked = match self.judge_signer(&statement).await {
-            Ok((_, revoked)) => revoked,
-            Err(_) => true,
-        };
-        Some(Basis { statement, revoked })
     }
 
     fn signed_now(
@@ -805,8 +916,9 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// Tells the client which values of the actor's own profile the user has on the screen, as
     /// their own. An existing profile is signed by itself once all its values were shown, not
-    /// necessarily at once: call this whenever own values are drawn (it costs nothing if there is
-    /// nothing new). A picture counts only if its bytes came from
+    /// necessarily at once: call this when the own values on the screen change, not for each frame
+    /// (without news it costs nothing, but a profile that could not be checked is asked for each
+    /// time). A picture counts only if its bytes came from
     /// [`Self::download_actor_image`] or [`Self::upload_picture`] of this client.
     ///
     /// # Errors
@@ -901,5 +1013,19 @@ impl<S: ClientStorage> ChatClient<S> {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crowd_from_one_server_drives_out_nobody_elses_people() {
+        let mut list = vec!["me@big.test".to_owned(), "friend@small.test".to_owned()];
+        list.extend((0..MAX_NEWEST - 2).map(|n| format!("u{n}@big.test")));
+        assert_eq!(surplus(&list, "me@big.test"), None);
+        list.push("last@big.test".into());
+        assert_eq!(surplus(&list, "me@big.test"), Some(2));
     }
 }

@@ -64,6 +64,8 @@ impl PersonaRejected {
 #[derive(Default)]
 pub(crate) struct SlowLookups(Mutex<HashSet<String>>);
 
+const MAX_SLOW: usize = 1024;
+
 impl SlowLookups {
     /// Whether nothing came in time for `key` before.
     pub(super) fn is_slow(&self, key: &str) -> bool {
@@ -73,6 +75,10 @@ impl SlowLookups {
     pub(super) fn note(&self, key: String, slow: bool) {
         let mut set = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if slow {
+            // The keys may name times that a server picks.
+            if set.len() >= MAX_SLOW {
+                set.clear();
+            }
             set.insert(key);
         } else {
             set.remove(&key);
@@ -113,7 +119,7 @@ impl SlowLookups {
                 Lookup::Pending => {
                     let given_up = set().contains(&key);
                     if given_up || crate::rt::Instant::now() >= deadline {
-                        set().insert(key);
+                        self.note(key, true);
                         return None;
                     }
                     crate::rt::sleep(Duration::from_millis(100)).await;
@@ -141,17 +147,25 @@ pub(super) fn new_dm_id() -> String {
         .collect()
 }
 
+/// The certificate of a device that signed something, by the word of its home server.
+pub(super) struct SignerCert {
+    pub(super) cert: IdCert,
+    /// Valid when it signed, as for a message sent then, and its session was not revoked by then.
+    pub(super) good: bool,
+    /// Its session is revoked now.
+    pub(super) revoked: bool,
+}
+
 impl<S: ClientStorage> Inner<S> {
     /// The ID-Cert `serial` with which `session` of `fid` signed at `issued_at` (seconds), also if
-    /// it ran out since: valid then, as for a message sent then, and of a session not revoked by
-    /// then. With it whether the session is revoked now.
+    /// it ran out since. [`PersonaRejected::Unknown`] if it did not come.
     pub(super) async fn signer_cert(
         &self,
         fid: &Fid,
         session: &SessionId,
         serial: &str,
         issued_at: u64,
-    ) -> Result<(IdCert, bool), PersonaRejected> {
+    ) -> Result<SignerCert, PersonaRejected> {
         let named = |certs: &harmony_e2ee::SessionCerts| {
             (certs.certs.iter())
                 .find(|c| c.serial().to_decimal() == serial)
@@ -173,10 +187,12 @@ impl<S: ClientStorage> Inner<S> {
         let (id_cert, certs) = found.ok_or(PersonaRejected::Unknown)?;
         let revoked_by_then =
             (certs.revoked_at).is_some_and(|r| r <= issued_at.saturating_mul(1000));
-        if id_cert.verify(&certs.home_server, issued_at).is_err() || revoked_by_then {
-            return Err(PersonaRejected::Untrusted);
-        }
-        Ok((id_cert, certs.revoked_at.is_some()))
+        let good = id_cert.verify(&certs.home_server, issued_at).is_ok() && !revoked_by_then;
+        Ok(SignerCert {
+            cert: id_cert,
+            good,
+            revoked: certs.revoked_at.is_some(),
+        })
     }
 }
 
@@ -408,11 +424,14 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         let now = super::now_ms() / 1000;
         st.check_validity(now).map_err(PersonaRejected::Time)?;
-        let (id_cert, _) = self
+        let signer = self
             .inner
             .signer_cert(st.fid(), st.session_id(), st.cert_serial(), st.issued_at())
             .await?;
-        cert.verify_key(id_cert.public_key())
+        if !signer.good {
+            return Err(PersonaRejected::Untrusted);
+        }
+        cert.verify_key(signer.cert.public_key())
             .map_err(|_| PersonaRejected::BadSignature)?;
         Ok(st.profile().clone())
     }

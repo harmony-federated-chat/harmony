@@ -324,6 +324,7 @@ impl<S: ClientStorage> Inner<S> {
             register_vault(&self.api, &engine, &current).await;
             drop(engine);
             self.finish_sign_outs_soon();
+            self.sign_profile_when_approved();
         }
         self.emit(Event::DeviceApproved {
             session_id: session.to_owned(),
@@ -378,6 +379,7 @@ impl<S: ClientStorage> ChatClient<S> {
         self.inner.set_waiting(status != ApprovalStatus::Approved);
         if waited && status == ApprovalStatus::Approved {
             self.inner.finish_sign_outs_soon();
+            self.inner.sign_profile_when_approved();
         }
         Ok(status)
     }
@@ -590,6 +592,7 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         self.inner.settle_backup_soon();
         self.inner.finish_sign_outs_soon();
+        self.inner.sign_profile_when_approved();
         Ok(())
     }
 
@@ -618,6 +621,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         self.inner.set_waiting(false);
         self.inner.finish_sign_outs_soon();
+        self.inner.sign_profile_when_approved();
         Ok(())
     }
 
