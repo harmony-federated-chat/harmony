@@ -472,7 +472,7 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Uploads `image` for one message of the channel.
-    async fn upload_picture(
+    async fn upload_emoji_picture(
         &self,
         channel_id: &str,
         image: &EmojiImage,
@@ -564,7 +564,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 continue;
             }
             match self
-                .upload_picture(channel_id, &image, emoji.animated)
+                .upload_emoji_picture(channel_id, &image, emoji.animated)
                 .await
             {
                 Ok(picture) => {
@@ -593,7 +593,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if !self.allowance(channel_id, None).await.has_room(size) {
             return None;
         }
-        self.upload_picture(channel_id, image, animated)
+        self.upload_emoji_picture(channel_id, image, animated)
             .await
             .inspect_err(|err| tracing::warn!(%err, "reacting without the picture"))
             .ok()
