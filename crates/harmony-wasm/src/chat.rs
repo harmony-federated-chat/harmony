@@ -248,7 +248,9 @@ export interface Profile {
   /** Whether `display_name` is signed. */
   name_signed: boolean;
   /** Only of the own profile, else `null`: the values whose last signature is from a device that
-   * is revoked now, or that cannot be checked any more. The fields have them too, also if the
+   * is revoked now, or that cannot be checked any more. `""`: that device left the field empty, or
+   * cleared it. Ask for all of them in one step: once some are answered and the profile is unsigned,
+   * other devices of the user may not ask about the rest. The fields have them too, also if the
    * state is `invalid`: show them, and ask the user whether they are right. They are not signed
    * for being on the screen: pass them to `confirmProfile`, or let the user edit them. */
   to_confirm: ShownProfile | null;

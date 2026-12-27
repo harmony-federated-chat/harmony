@@ -38,8 +38,9 @@ use crate::rt::Instant;
 
 /// The newest verified statement of each actor, in the key storage.
 const NEWEST: &str = "profile-newest/";
-/// The actor's own statement that counts for nobody because its device was revoked by then: its
-/// values are not signed without asking, also if the server has only the plain form of them left.
+/// The actor's own signed profile, as the server sent it, that counts for nobody because its device
+/// was revoked by then, or whose signer could not be checked: its values are not signed without
+/// asking, also if the server has only the plain form of them left.
 const DOUBTFUL: &str = "profile-doubtful";
 /// People whose newest statement is kept.
 const MAX_NEWEST: usize = 2000;
@@ -702,23 +703,33 @@ impl<S: ClientStorage> Inner<S> {
     // ---- the actor's own ------------------------------------------------------------
 
     /// [`Self::check_profile`] of the own one, with the statement to go on from: the one that was
-    /// verified, now (`true`) or before, or one that a revoked device signed. The user sees the
-    /// values of that one too, to confirm them or not.
+    /// verified, now (`true`) or before, or one of a device that is not in good standing. The user
+    /// sees the values of that one too, to confirm them or not.
     async fn look_at_own_profile(&self, sent: Profile) -> (Profile, bool, Option<Basis>) {
         let fid = &self.me.fid;
         let (mut now, basis) = self.look_at_profile(fid, sent.clone()).await;
         let verified = basis.is_some();
-        let basis = match basis {
-            Some(basis) => Some(basis),
-            None => match self.known_basis(fid).await {
+        if is_unchecked(&now) {
+            // An edit may drop the signature before it can be checked.
+            if let Some(signed) = &sent.signed {
+                self.remember_doubtful(signed).await;
+            }
+            return (now, verified, basis);
+        }
+        let basis = match (basis, now.state) {
+            (Some(basis), _) => Some(basis),
+            (None, ProfileState::Invalid) => match self.known_basis(fid).await {
                 Some(basis) => Some(basis),
-                None => self.doubtful_basis(&sent).await,
+                None => self.doubtful_basis(sent.signed.as_ref()).await,
             },
+            // The plain values may be from the later one.
+            (None, _) => {
+                let bases = [self.known_basis(fid).await, self.doubtful_basis(None).await];
+                (bases.into_iter().flatten()).max_by_key(|b| b.statement.version())
+            }
         };
         // Who cannot be looked up may be revoked too.
-        if !is_unchecked(&now)
-            && let Some(basis) = basis.as_ref().filter(|b| b.signer != Standing::Good)
-        {
+        if let Some(basis) = basis.as_ref().filter(|b| b.signer != Standing::Good) {
             if now.state == ProfileState::Invalid {
                 let (state, problem) = (now.state, now.problem);
                 now = apply(now, &basis.statement, false);
@@ -730,60 +741,84 @@ impl<S: ClientStorage> Inner<S> {
         (now, verified, basis)
     }
 
-    /// The own statement that counts for nobody because its device was revoked or not approved
-    /// when it signed: the one that the server sent, else the one it sent before.
-    async fn doubtful_basis(&self, sent: &Profile) -> Option<Basis> {
-        let served = match &sent.signed {
-            Some(signed) => self.doubtful(signed).await,
-            None => None,
-        };
+    async fn remember_doubtful(&self, signed: &Value) {
+        if SignedProfile::from_wire(signed).is_err() {
+            return;
+        }
+        let raw = signed.to_string();
         let engine = self.engine.lock().await;
-        let statement = if let Some(statement) = served {
-            let raw = statement.as_value().to_string();
-            match engine.storage().put(DOUBTFUL, raw.as_bytes()) {
-                Ok(()) => Self::save(&engine),
-                Err(err) => tracing::warn!(%err, "cannot remember what a revoked device signed"),
-            }
-            statement
-        } else {
-            let raw = engine.storage().get(DOUBTFUL).ok()??;
-            ProfileStatement::from_value(serde_json::from_slice(&raw).ok()?).ok()?
-        };
-        Some(Basis::new(statement, true))
+        if matches!(engine.storage().get(DOUBTFUL), Ok(Some(old)) if old == raw.as_bytes()) {
+            return;
+        }
+        match engine.storage().put(DOUBTFUL, raw.as_bytes()) {
+            Ok(()) => Self::save(&engine),
+            Err(err) => tracing::warn!(%err, "cannot remember a doubtful profile"),
+        }
     }
 
-    async fn doubtful(&self, signed: &Value) -> Option<ProfileStatement> {
+    /// What is to be made of an own statement that was not verified: the one that the server sent
+    /// (`served`), else the one it sent before. It is judged anew, as its signer may be known now.
+    async fn doubtful_basis(&self, served: Option<&Value>) -> Option<Basis> {
+        if let Some(signed) = served
+            && let Some(basis) = self.doubt(signed).await
+        {
+            self.remember_doubtful(signed).await;
+            return Some(basis);
+        }
+        let raw = self.engine.lock().await.storage().get(DOUBTFUL).ok()??;
+        self.doubt(&serde_json::from_slice(&raw).ok()?).await
+    }
+
+    /// The own statement `signed`, if it is what a device of the actor signed, or may be.
+    async fn doubt(&self, signed: &Value) -> Option<Basis> {
+        let finding = match self.judge_profile(&self.me.fid, signed).await {
+            Ok(basis) => return Some(basis),
+            Err((_, problem)) => problem,
+        };
         let signed = SignedProfile::from_wire(signed).ok()?;
         let st = signed.statement();
-        if st.fid().to_string() != self.me.fid || st.check_time(seconds()).is_err() {
-            return None;
-        }
-        let signer = self.look_up_signer(st).await.ok()?;
-        signed.verify_key(signer.cert.public_key()).ok()?;
-        let revoked = signer.revoked || self.signed_out(st) || {
-            let approval = self.judge_approval(st, &signer.cert).await;
-            matches!(approval, Err((ProfileState::Invalid, _)))
+        let signer = match finding {
+            ProfileProblem::NoAnswer | ProfileProblem::InFuture => Standing::Unknown,
+            // The signature was right.
+            ProfileProblem::Unapproved => Standing::Revoked,
+            ProfileProblem::Untrusted => {
+                let signer = self.look_up_signer(st).await.ok()?;
+                signed.verify_key(signer.cert.public_key()).ok()?;
+                let approval = self.judge_approval(st, &signer.cert).await;
+                let unapproved = matches!(approval, Err((ProfileState::Invalid, _)));
+                if !(signer.revoked || self.signed_out(st) || unapproved) {
+                    return None;
+                }
+                Standing::Revoked
+            }
+            _ => return None,
         };
-        revoked.then(|| st.clone())
+        Some(Basis {
+            statement: st.clone(),
+            signer,
+        })
     }
 
-    /// The values of `statement`, of a device that is not in good standing, that the user did not set or confirm here.
-    /// Of an unsigned profile (`plain`) those that it still has.
+    /// The values of `statement`, of a device that is not in good standing, that the user did not
+    /// set or confirm here. Of an unsigned profile (`sent`) those that it still has. A field
+    /// without a value is among them: that device may have cleared it.
     fn to_confirm(
         &self,
         statement: &ProfileStatement,
         sent: Option<&Profile>,
     ) -> Option<ShownProfile> {
+        let value = |field| get(statement.profile(), field).unwrap_or_default();
+        if FIELDS.into_iter().all(|field| value(field).is_empty()) {
+            return None; // nothing to decide on
+        }
         let mut list = ShownProfile::default();
         let mut known = self.own_profile.known();
         for field in FIELDS {
-            let Some(signed) = get(statement.profile(), field) else {
-                continue;
-            };
-            let there =
-                sent.is_none_or(|sent| plain(sent, field).is_some_and(|v| same(field, v, signed)));
-            if there && !known.is_confirmed(field, signed) {
-                *list.slot(field) = Some(signed.to_owned());
+            let there = sent.is_none_or(|sent| {
+                same(field, plain(sent, field).unwrap_or_default(), value(field))
+            });
+            if there && !known.is_confirmed(field, value(field)) {
+                *list.slot(field) = Some(value(field).to_owned());
             }
         }
         drop(known);
@@ -940,7 +975,10 @@ impl<S: ClientStorage> Inner<S> {
             let from_server = !verified && (now.state == ProfileState::Unsigned || basis.is_none());
             let plain = from_server.then_some(&sent);
             let (fields, not_shown) = self.may_sign(edit, plain, basis.as_ref());
-            let unknown = (basis.as_ref()).map_or_else(Map::new, |b| b.statement.unknown_fields());
+            // What a device that is not in good standing said in fields that this client cannot
+            // show goes: nobody can be asked about it.
+            let unknown = (basis.as_ref().filter(|_| !doubted))
+                .map_or_else(Map::new, |b| b.statement.unknown_fields());
             if by_itself
                 && basis.is_none()
                 && fields.iter().all(Option::is_none)
@@ -951,10 +989,9 @@ impl<S: ClientStorage> Inner<S> {
             if !not_shown.is_empty() {
                 return Ok(Attempt::NotShown(now, not_shown));
             }
-            // What a revoked device said in fields that this client cannot show is neither
-            // confirmed nor dropped unasked, nor that there is nothing.
+            // That there is nothing is not confirmed unasked either.
             let nothing = !from_server && fields.iter().all(Option::is_none);
-            if by_itself && !confirmed && doubted && (nothing || !unknown.is_empty()) {
+            if by_itself && !confirmed && doubted && nothing {
                 return Ok(Attempt::Clean(now));
             }
             let known = (basis.as_ref().map(|b| b.statement.version())).max(taken);
@@ -1072,7 +1109,8 @@ impl<S: ClientStorage> ChatClient<S> {
     /// ([`Self::own_profile_shown`]). Else it goes to the server unsigned, and is signed once it
     /// was shown. Of values that a revoked device signed ([`Profile::to_confirm`]) it confirms
     /// those of the fields it names, with the same value too: if others are left, the edit goes
-    /// out unsigned and the answer has them in `to_confirm`.
+    /// out unsigned and the answer has them in `to_confirm`. Better ask for all of them in one step
+    /// and pass them all.
     ///
     /// # Errors
     ///
