@@ -272,9 +272,15 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
         let mut engine = engine;
-        super::inner::top_up_key_packages(&api, &mut engine).await?;
-        let approval = super::approval::settle(&api, &engine, &*resolver).await?;
+        // Both are asked for at once: a start waits for one round trip, not two.
         let me = engine.device();
+        let (count, statements) = futures_util::future::join(
+            api.get(super::inner::KEY_PACKAGE_COUNT),
+            super::approval::statements(&api, &me.fid),
+        )
+        .await;
+        super::inner::top_up_key_packages(&api, &mut engine, count?).await?;
+        let approval = super::approval::settle(&api, &engine, &*resolver, statements?).await?;
         let token = tokens.token().await?;
         // Asking for the token may have renewed the certificate.
         engine.update_cert(tokens.identity()?.1)?;

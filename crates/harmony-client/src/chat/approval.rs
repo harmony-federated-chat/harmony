@@ -103,9 +103,9 @@ pub(crate) async fn settle<S: ClientStorage>(
     api: &Api,
     engine: &E2eeEngine<S>,
     resolver: &(dyn harmony_e2ee::CertResolver + Send + Sync),
+    mut current: Statements,
 ) -> ChatResult<ApprovalStatus> {
     let fid = engine.device().fid;
-    let mut current = statements(api, &fid).await?;
     if engine.own_approval(&current).map_err(e2ee)? == ApprovalStatus::NoRoot {
         let mut attempt = 0;
         let migration = loop {

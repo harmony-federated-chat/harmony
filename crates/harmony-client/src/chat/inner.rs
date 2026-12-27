@@ -367,14 +367,17 @@ pub(crate) fn chat_namespace() -> Namespace {
         .expect("the service name is a valid namespace")
 }
 
+/// Where the server says how many key packages of this device it holds.
+pub(crate) const KEY_PACKAGE_COUNT: &str = "/mls/key-packages/count";
+
 /// Uploads key packages when the device has fewer than [`KEY_PACKAGE_LOW`] or no last-resort one.
 /// A fresh device does this before it connects the gateway: the host adds a device to groups as
 /// soon as it knows it, and a lease that finds no key package is wasted for 30 s.
 pub(crate) async fn top_up_key_packages<S: ClientStorage>(
     api: &Api,
     engine: &mut E2eeEngine<S>,
+    count: Value,
 ) -> ChatResult<()> {
-    let count = api.get("/mls/key-packages/count").await?;
     let have = usize::try_from(count["count"].as_u64().unwrap_or(0)).unwrap_or(0);
     let last_resort = count["last_resort"].as_bool().unwrap_or(false);
     if have >= KEY_PACKAGE_LOW && last_resort {
@@ -2244,7 +2247,8 @@ impl<S: ClientStorage> Inner<S> {
 
     pub(crate) async fn ensure_key_packages(&self) -> ChatResult<()> {
         let mut engine = self.engine.lock().await;
-        top_up_key_packages(&self.api, &mut engine).await
+        let count = self.api.get(KEY_PACKAGE_COUNT).await?;
+        top_up_key_packages(&self.api, &mut engine, count).await
     }
 
     // ---- groups and leases (§4.3, §4.4) ---------------------------------------
