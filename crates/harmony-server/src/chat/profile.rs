@@ -373,10 +373,17 @@ async fn put_signed(
     .execute(state.pool())
     .await?;
     if stored.rows_affected() == 0 {
+        // The client may have no other way to know: `signed` is gone after a plain change.
+        let last: Option<i64> =
+            sqlx::query_scalar("SELECT signed_version FROM chat_profiles WHERE fid = $1")
+                .bind(&caller.fid)
+                .fetch_one(state.pool())
+                .await?;
         return Err(ChatError::new(
             ChatCode::StaleProfile,
             "there was a profile with this version or a higher one",
-        ));
+        )
+        .with("version", last));
     }
     state.picture_changed();
     announce_profile(&state, &caller.fid).await
