@@ -6885,8 +6885,8 @@ async fn a_page_tries_to_catch_up_once() {
             .send_text(&general, &format!("late {n}"))
             .await
             .unwrap();
-        // Within the server's rate limit.
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Within the server's rate limit, 5 messages in 5 s, also when sending takes no time.
+        tokio::time::sleep(Duration::from_millis(1050)).await;
     }
     let used = || {
         usize::MAX
