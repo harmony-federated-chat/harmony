@@ -2816,9 +2816,9 @@ impl<S: Storage> E2eeEngine<S> {
         reaction_tag(&ck, emoji)
     }
 
-    /// The emoji a decrypted reaction to `target` shows. `None` if it has none, or if its tag is
+    /// The emoji a decrypted reaction to `target` shows. `None` if it has none, if its tag is
     /// that of another one (§2.9.3): then one member would decide what the reactions of everybody
-    /// with that tag look like.
+    /// with that tag look like; or if its picture is not one of its attachments (§5.11.2).
     #[must_use]
     pub fn reaction_emoji(
         &self,
@@ -2827,6 +2827,11 @@ impl<S: Storage> E2eeEngine<S> {
         payload: &Payload,
     ) -> Option<Emoji> {
         let emoji = Emoji::from_body(&payload.body["emoji"])?;
+        if let Some(picture) = emoji.picture()
+            && !reaction.attachment_ids.contains(&picture.id)
+        {
+            return None;
+        }
         let tag = self.reaction_tag(target, &emoji).ok()?;
         (reaction.reaction_tag.as_ref()?.as_slice() == tag).then_some(emoji)
     }

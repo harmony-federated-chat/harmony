@@ -19,6 +19,9 @@ pub const MAX_PICTURE_BLOB: usize = MAX_PICTURE + 8 * 16;
 pub const MAX_PICTURE_SIDE: u32 = 256;
 /// The pictures one message or edit may have.
 pub const MAX_EXPRESSIONS: usize = 10;
+/// The frames a picture may have. With [`MAX_PICTURE_SIDE`] that bounds what decoding it takes:
+/// 2^25 pixels in all.
+pub const MAX_PICTURE_FRAMES: usize = 512;
 /// The smallest size a picture is padded to.
 const MIN_PADDED: usize = 16 * 1024;
 
@@ -76,6 +79,7 @@ impl Expression {
             }
             if let Ok(e) = Self::deserialize(value)
                 && e.kind == "emoji"
+                && crate::content::CustomEmoji::is_plain(&e.name, &e.id)
                 && out.iter().all(|known| known.id != e.id)
             {
                 out.push(e);
@@ -117,44 +121,223 @@ pub fn check_picture(bytes: &[u8]) -> Result<PictureKind, E2eeError> {
     if bytes.len() > MAX_PICTURE {
         return Err(E2eeError::malformed("the picture is too big"));
     }
-    let (kind, width, height) =
-        measure(bytes).ok_or_else(|| E2eeError::malformed("not a picture for an emoji"))?;
+    let head =
+        walk_picture(bytes).ok_or_else(|| E2eeError::malformed("not a picture for an emoji"))?;
     let sides = 1..=MAX_PICTURE_SIDE;
-    if !sides.contains(&width) || !sides.contains(&height) {
+    if !sides.contains(&head.width) || !sides.contains(&head.height) {
         return Err(E2eeError::malformed("the picture has too many pixels"));
     }
-    Ok(kind)
+    Ok(head.kind)
 }
 
-/// The kind, width and height in the head of a picture.
-fn measure(b: &[u8]) -> Option<(PictureKind, u32, u32)> {
-    let little = |from: usize, len: usize| {
-        let bytes = b.get(from..from + len)?;
-        Some(bytes.iter().rev().fold(0, |n, x| n << 8 | u32::from(*x)))
-    };
-    let big = |from: usize| Some(u32::from_be_bytes(b.get(from..from + 4)?.try_into().ok()?));
+/// What [`walk_picture`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureHead {
+    /// The kind of file.
+    pub kind: PictureKind,
+    /// The width of the whole picture, which no frame goes beyond.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+}
+
+/// Goes through all blocks of a PNG, GIF or WebP file without decoding anything. The size in the
+/// head alone says nothing: browsers make room for a GIF frame that is bigger than it. `None` if
+/// the file is not one of these, is cut off, has a frame outside the picture or more than
+/// [`MAX_PICTURE_FRAMES`]. The size of the file and of the picture are the caller's to limit.
+#[must_use]
+pub fn walk_picture(b: &[u8]) -> Option<PictureHead> {
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let head = b.get(12..16)? == b"IHDR";
-        return head.then_some((PictureKind::Png, big(16)?, big(20)?));
+        walk_png(b)
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        walk_gif(b)
+    } else if b.starts_with(b"RIFF") && b.get(8..12)? == b"WEBP" {
+        walk_webp(b)
+    } else {
+        None
     }
-    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
-        return Some((PictureKind::Gif, little(6, 2)?, little(8, 2)?));
-    }
-    if !b.starts_with(b"RIFF") || b.get(8..12)? != b"WEBP" {
-        return None;
-    }
-    let (width, height) = match b.get(12..16)? {
-        b"VP8X" => (little(24, 3)? + 1, little(27, 3)? + 1),
-        b"VP8L" if b.get(20)? == &0x2f => {
-            let bits = little(21, 4)?;
-            ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
+}
+
+/// The little-endian number of `len` bytes at `from`.
+fn little(b: &[u8], from: usize, len: usize) -> Option<u32> {
+    let bytes = b.get(from..from.checked_add(len)?)?;
+    Some(bytes.iter().rev().fold(0, |n, x| n << 8 | u32::from(*x)))
+}
+
+fn big(b: &[u8], from: usize) -> Option<u32> {
+    let bytes = b.get(from..from.checked_add(4)?)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// Whether a frame at `at` of `size` is within `canvas`.
+fn inside(at: (u32, u32), size: (u32, u32), canvas: (u32, u32)) -> bool {
+    let fits = |at: u32, size: u32, canvas: u32| {
+        size > 0 && at.checked_add(size).is_some_and(|end| end <= canvas)
+    };
+    fits(at.0, size.0, canvas.0) && fits(at.1, size.1, canvas.1)
+}
+
+fn walk_png(b: &[u8]) -> Option<PictureHead> {
+    let (mut pos, mut frames) = (8, 0);
+    let mut canvas = None;
+    loop {
+        let len = big(b, pos)? as usize;
+        let end = pos.checked_add(12)?.checked_add(len)?;
+        let chunk = b.get(pos..end)?;
+        let data = &chunk[8..8 + len];
+        match (&chunk[4..8], canvas) {
+            (b"IHDR", None) if len == 13 => canvas = Some((big(data, 0)?, big(data, 4)?)),
+            (b"IHDR", _) | (_, None) => return None,
+            (b"acTL", _) if big(data, 0)? as usize > MAX_PICTURE_FRAMES => return None,
+            (b"fcTL", Some(canvas)) => {
+                frames += 1;
+                let size = (big(data, 4)?, big(data, 8)?);
+                let at = (big(data, 12)?, big(data, 16)?);
+                if frames > MAX_PICTURE_FRAMES || !inside(at, size, canvas) {
+                    return None;
+                }
+            }
+            (b"IEND", Some((width, height))) => {
+                let kind = PictureKind::Png;
+                return Some(PictureHead {
+                    kind,
+                    width,
+                    height,
+                });
+            }
+            _ => {}
         }
-        b"VP8 " if b.get(23..26)? == b"\x9d\x01\x2a" => {
-            (little(26, 2)? & 0x3fff, little(28, 2)? & 0x3fff)
+        pos = end;
+    }
+}
+
+fn walk_gif(b: &[u8]) -> Option<PictureHead> {
+    let canvas = (little(b, 6, 2)?, little(b, 8, 2)?);
+    // The bytes of a colour table, if the flags announce one.
+    let table = |flags: u8| {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            6 << (flags & 7)
         }
+    };
+    // The position after the sub-blocks that start at `pos`.
+    let skip = |mut pos: usize| loop {
+        let len = usize::from(*b.get(pos)?);
+        pos += len + 1;
+        if len == 0 {
+            return Some(pos);
+        }
+    };
+    let mut pos = 13 + table(*b.get(10)?);
+    let mut frames = 0;
+    loop {
+        match b.get(pos) {
+            // The trailer; some files do without it.
+            None | Some(0x3b) => break,
+            Some(0) => pos += 1,
+            Some(0x21) => pos = skip(pos + 2)?,
+            Some(0x2c) => {
+                let at = (little(b, pos + 1, 2)?, little(b, pos + 3, 2)?);
+                let size = (little(b, pos + 5, 2)?, little(b, pos + 7, 2)?);
+                frames += 1;
+                if frames > MAX_PICTURE_FRAMES || !inside(at, size, canvas) {
+                    return None;
+                }
+                // Past the descriptor, the frame's colour table and the code size.
+                pos = skip(pos + 10 + table(*b.get(pos + 9)?) + 1)?;
+            }
+            Some(_) => return None,
+        }
+    }
+    (frames > 0).then_some(PictureHead {
+        kind: PictureKind::Gif,
+        width: canvas.0,
+        height: canvas.1,
+    })
+}
+
+/// The chunks of a RIFF list, as `(kind, data)`; `None` in the end if one is cut off.
+fn riff_chunks(b: &[u8]) -> impl Iterator<Item = Option<(&[u8], &[u8])>> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if pos >= b.len() {
+            return None;
+        }
+        let chunk = little(b, pos + 4, 4).and_then(|len| {
+            let end = (pos + 8).checked_add(len as usize)?;
+            let chunk = (b.get(pos..pos + 4)?, b.get(pos + 8..end)?);
+            // An odd length is followed by a byte of padding.
+            pos = end + (end & 1);
+            Some(chunk)
+        });
+        if chunk.is_none() {
+            pos = b.len();
+        }
+        Some(chunk)
+    })
+}
+
+/// The size in the head of a WebP bitstream.
+fn bitstream_size(kind: &[u8], data: &[u8]) -> Option<(u32, u32)> {
+    if kind == b"VP8L" {
+        let bits = little(data, 1, 4)?;
+        return (data.first() == Some(&0x2f))
+            .then_some(((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1));
+    }
+    let size = (little(data, 6, 2)? & 0x3fff, little(data, 8, 2)? & 0x3fff);
+    (data.get(3..6)? == b"\x9d\x01\x2a").then_some(size)
+}
+
+fn walk_webp(b: &[u8]) -> Option<PictureHead> {
+    let mut chunks = riff_chunks(b.get(12..)?).peekable();
+    let (kind, data) = (*chunks.peek()?)?;
+    let canvas = match kind {
+        b"VP8X" => {
+            chunks.next();
+            (little(data, 4, 3)? + 1, little(data, 7, 3)? + 1)
+        }
+        b"VP8L" | b"VP8 " => bitstream_size(kind, data)?,
         _ => return None,
     };
-    Some((PictureKind::Webp, width, height))
+    let fits = |size: (u32, u32), within| inside((0, 0), size, within);
+    let (mut images, mut frames) = (0, 0);
+    for chunk in chunks {
+        let (kind, data) = chunk?;
+        match kind {
+            b"VP8X" => return None,
+            b"VP8L" | b"VP8 " => {
+                images += 1;
+                if !fits(bitstream_size(kind, data)?, canvas) {
+                    return None;
+                }
+            }
+            b"ANMF" => {
+                frames += 1;
+                let at = (little(data, 0, 3)? * 2, little(data, 3, 3)? * 2);
+                let size = (little(data, 6, 3)? + 1, little(data, 9, 3)? + 1);
+                if frames > MAX_PICTURE_FRAMES || !inside(at, size, canvas) {
+                    return None;
+                }
+                for chunk in riff_chunks(data.get(16..)?) {
+                    let (kind, data) = chunk?;
+                    match kind {
+                        b"VP8X" | b"ANMF" => return None,
+                        b"VP8L" | b"VP8 " if !fits(bitstream_size(kind, data)?, size) => {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (images + frames > 0).then_some(PictureHead {
+        kind: PictureKind::Webp,
+        width: canvas.0,
+        height: canvas.1,
+    })
 }
 
 /// The picture followed by zero bytes, so that its size does not say which one it is.
@@ -222,16 +405,101 @@ mod tests {
     use super::*;
     use crate::attachment::encrypt_file;
 
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(data.len()).unwrap().to_be_bytes();
+        [&len[..], kind, data, b"crc."].concat()
+    }
+
+    /// A PNG of this size, with the chunks of `more` before its data.
+    fn png_with(width: u32, height: u32, more: &[Vec<u8>]) -> Vec<u8> {
+        let mut head = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        head.extend([8, 6, 0, 0, 0]);
+        [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &head),
+            more.concat(),
+            chunk(b"IDAT", b"the rest"),
+            chunk(b"IEND", b""),
+        ]
+        .concat()
+    }
+
     fn png(width: u32, height: u32) -> Vec<u8> {
-        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
-        b.extend(width.to_be_bytes());
-        b.extend(height.to_be_bytes());
-        b.extend(b"the rest");
+        png_with(width, height, &[])
+    }
+
+    /// A PNG padded with a text chunk to `size` bytes.
+    fn png_of(size: usize) -> Vec<u8> {
+        let empty = png_with(256, 256, &[chunk(b"tEXt", b"")]).len();
+        png_with(256, 256, &[chunk(b"tEXt", &vec![1; size - empty])])
+    }
+
+    /// An APNG frame at `x`, `y`.
+    fn fctl(width: u32, height: u32, x: u32, y: u32) -> Vec<u8> {
+        let n = [0, width, height, x, y].map(u32::to_be_bytes).concat();
+        chunk(b"fcTL", &[n, vec![0; 6]].concat())
+    }
+
+    /// A GIF frame: left, top, width, height.
+    fn frame(at: [u16; 4]) -> Vec<u8> {
+        let mut b = b"\x21\xf9\x04\0\0\0\0\0\x2c".to_vec();
+        b.extend(at.map(u16::to_le_bytes).concat());
+        // No colour table of its own, LZW code size 2, one block.
+        b.extend(b"\0\x02\x02\x44\x01\0");
         b
     }
 
-    fn webp(chunk: &[u8]) -> Vec<u8> {
-        [b"RIFF\0\0\0\0WEBP", chunk].concat()
+    fn gif(width: u16, height: u16, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend(width.to_le_bytes());
+        b.extend(height.to_le_bytes());
+        // A colour table of two colours.
+        b.extend(b"\x80\0\0\0\0\0\xff\xff\xff");
+        b.extend(frames.concat());
+        b.push(0x3b);
+        b
+    }
+
+    fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body = [b"WEBP".to_vec(), chunks.concat()].concat();
+        let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+        [&b"RIFF"[..], &len, &body].concat()
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn part(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(data.len()).unwrap().to_le_bytes();
+        let pad = vec![0; data.len() % 2];
+        [&kind[..], &len, data, &pad].concat()
+    }
+
+    fn u24(n: u32) -> [u8; 3] {
+        let [a, b, c, _] = n.to_le_bytes();
+        [a, b, c]
+    }
+
+    fn vp8x(width: u32, height: u32) -> Vec<u8> {
+        part(
+            b"VP8X",
+            &[&[2, 0, 0, 0][..], &u24(width - 1), &u24(height - 1)].concat(),
+        )
+    }
+
+    fn vp8l(width: u32, height: u32) -> Vec<u8> {
+        let bits = (width - 1) | (height - 1) << 14;
+        part(b"VP8L", &[&[0x2f][..], &bits.to_le_bytes()].concat())
+    }
+
+    fn vp8(width: u16, height: u16) -> Vec<u8> {
+        let size = [width.to_le_bytes(), height.to_le_bytes()].concat();
+        part(b"VP8 ", &[&b"\0\0\0\x9d\x01\x2a"[..], &size].concat())
+    }
+
+    /// A WebP frame of this size at `2x`, `2y`, holding `image`.
+    fn anmf(x: u32, y: u32, width: u32, height: u32, image: &[u8]) -> Vec<u8> {
+        let head = [u24(x), u24(y), u24(width - 1), u24(height - 1)].concat();
+        part(b"ANMF", &[&head[..], &[0, 0, 0, 0], image].concat())
     }
 
     /// What a sender makes of `file`, whether or not it is a good picture.
@@ -249,8 +517,7 @@ mod tests {
         assert_eq!(r.open(&blob).unwrap(), (picture, PictureKind::Png));
 
         for (size, wanted) in [(16, 16), (17, 32), (33, 64), (300, 512), (512, 512)] {
-            let mut big = png(256, 256);
-            big.resize(size * 1024, 1);
+            let big = png_of(size * 1024);
             let padded = pad_picture(&big).unwrap();
             assert_eq!(padded.len(), wanted * 1024);
             let (r, blob) = sent(&big, &padded);
@@ -275,8 +542,7 @@ mod tests {
         tiny.file.chunk_size = 1;
         assert!(tiny.open(&blob).is_err());
         // Too big, although everything else is right.
-        let mut big = png(8, 8);
-        big.resize(MAX_PICTURE + 1, 0);
+        let big = png_of(MAX_PICTURE + 1);
         let (r, blob) = sent(&big, &big);
         assert!(r.open(&blob).is_err());
         assert!(pad_picture(&big).is_err());
@@ -294,25 +560,85 @@ mod tests {
         }
     }
 
+    fn kind(b: &[u8]) -> Option<PictureKind> {
+        check_picture(b).ok()
+    }
+
     #[test]
     fn pictures_are_measured() {
-        let kind = |b: &[u8]| check_picture(b).ok();
-        assert_eq!(kind(b"GIF89a\x00\x01\x00\x01\0"), Some(PictureKind::Gif));
-        assert_eq!(kind(b"GIF89a\x01\x01\x01\x00\0"), None);
-        let x = |w: &[u8; 3]| webp(&[b"VP8X\x0a\0\0\0\x02\0\0\0", &w[..], b"\xff\0\0"].concat());
-        assert_eq!(kind(&x(b"\xff\0\0")), Some(PictureKind::Webp));
-        assert_eq!(kind(&x(b"\0\x01\0")), None);
-        // 256 x 256, then 257 x 1.
+        let whole = frame([0, 0, 256, 256]);
         assert_eq!(
-            kind(&webp(b"VP8L\0\0\0\0\x2f\xff\xc0\x3f\0")),
-            Some(PictureKind::Webp)
+            kind(&gif(256, 256, std::slice::from_ref(&whole))),
+            Some(PictureKind::Gif)
         );
-        assert_eq!(kind(&webp(b"VP8L\0\0\0\0\x2f\0\x01\0\0")), None);
+        assert_eq!(kind(&gif(257, 1, &[frame([0, 0, 1, 1])])), None);
+        for (side, wanted) in [(256, Some(PictureKind::Webp)), (257, None)] {
+            assert_eq!(kind(&riff(&[vp8l(side, 1)])), wanted);
+            assert_eq!(kind(&riff(&[vp8(u16::try_from(side).unwrap(), 1)])), wanted);
+            let moving = anmf(0, 0, 1, 1, &vp8l(1, 1));
+            assert_eq!(kind(&riff(&[vp8x(side, 1), moving])), wanted);
+        }
+        assert_eq!(kind(&riff(&[part(b"ALPH", b"")])), None);
+        assert_eq!(kind(&png(256, 256)), Some(PictureKind::Png));
+    }
+
+    /// A small screen says nothing: browsers make room for the biggest frame.
+    #[test]
+    fn a_frame_outside_the_picture_is_refused() {
+        let small = frame([0, 0, 8, 8]);
+        for bad in [[0, 0, 6000, 6000], [1, 0, 8, 8], [0, 8, 1, 1], [0, 0, 0, 1]] {
+            // The first frame or a later one.
+            assert_eq!(kind(&gif(8, 8, &[frame(bad)])), None, "{bad:?}");
+            let later = gif(8, 8, &[small.clone(), frame(bad)]);
+            assert_eq!(kind(&later), None, "{bad:?}");
+        }
         assert_eq!(
-            kind(&webp(b"VP8 \0\0\0\0\0\0\0\x9d\x01\x2a\0\x01\0\x01")),
-            Some(PictureKind::Webp)
+            kind(&png_with(8, 8, &[fctl(4, 4, 4, 4)])),
+            Some(PictureKind::Png)
         );
-        assert_eq!(kind(&webp(b"ALPH\0\0\0\0")), None);
+        for bad in [
+            fctl(6000, 6000, 0, 0),
+            fctl(4, 4, 5, 0),
+            fctl(1, 1, 0, u32::MAX),
+        ] {
+            assert_eq!(kind(&png_with(8, 8, &[bad])), None);
+        }
+        let webp = |frame: Vec<u8>| kind(&riff(&[vp8x(8, 8), frame]));
+        assert_eq!(webp(anmf(2, 2, 4, 4, &vp8l(4, 4))), Some(PictureKind::Webp));
+        assert_eq!(webp(anmf(3, 0, 4, 4, &vp8l(4, 4))), None);
+        assert_eq!(webp(anmf(0, 0, 6000, 6000, &vp8l(1, 1))), None);
+        // What is in a frame, or in a still picture, is measured too.
+        assert_eq!(webp(anmf(0, 0, 4, 4, &vp8l(6000, 6000))), None);
+        assert_eq!(webp(anmf(0, 0, 4, 4, &vp8(6000, 6000))), None);
+        assert_eq!(webp(vp8(6000, 6000)), None);
+        assert_eq!(kind(&riff(&[vp8l(1, 1), vp8(6000, 6000)])), None);
+    }
+
+    #[test]
+    fn a_picture_has_not_too_many_frames_and_is_whole() {
+        let frames = |n| vec![frame([0, 0, 1, 1]); n];
+        assert!(kind(&gif(8, 8, &frames(MAX_PICTURE_FRAMES))).is_some());
+        assert_eq!(kind(&gif(8, 8, &frames(MAX_PICTURE_FRAMES + 1))), None);
+        assert_eq!(kind(&gif(8, 8, &[])), None);
+        let many = |n| png_with(8, 8, &vec![fctl(1, 1, 0, 0); n]);
+        assert!(kind(&many(MAX_PICTURE_FRAMES)).is_some());
+        assert_eq!(kind(&many(MAX_PICTURE_FRAMES + 1)), None);
+        let many = |n| {
+            let mut chunks = vec![anmf(0, 0, 1, 1, &vp8l(1, 1)); n];
+            chunks.insert(0, vp8x(8, 8));
+            riff(&chunks)
+        };
+        assert!(kind(&many(MAX_PICTURE_FRAMES)).is_some());
+        assert_eq!(kind(&many(MAX_PICTURE_FRAMES + 1)), None);
+        // Cut off in a block, and another head after the first.
+        let cut = gif(8, 8, &[frame([0, 0, 8, 8])]);
+        assert_eq!(kind(&cut[..cut.len() - 4]), None);
+        let cut = png(8, 8);
+        assert_eq!(kind(&cut[..cut.len() - 4]), None);
+        let second = chunk(b"IHDR", &[0, 0, 23, 112, 0, 0, 23, 112, 8, 6, 0, 0, 0]);
+        assert_eq!(kind(&png_with(8, 8, &[second])), None);
+        let cut = riff(&[vp8l(8, 8)]);
+        assert_eq!(kind(&cut[..cut.len() - 2]), None);
     }
 
     #[test]

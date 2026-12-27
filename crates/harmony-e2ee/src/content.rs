@@ -151,6 +151,18 @@ pub struct CustomEmoji {
     pub picture: Option<Picture>,
 }
 
+impl CustomEmoji {
+    /// Whether these are a name and an id an emoji can have (§2.16.1). What another member sends
+    /// is not read otherwise: apps write both into texts.
+    #[must_use]
+    pub fn is_plain(name: &str, id: &str) -> bool {
+        (2..=32).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && (1..=64).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
 impl Emoji {
     /// An emoji from its text form: `<:name:id>` is a custom emoji, anything else is taken as
     /// Unicode.
@@ -181,15 +193,21 @@ impl Emoji {
         }
     }
 
-    /// The emoji of a decrypted reaction body's `emoji` member, if it is one. A picture that
-    /// makes no sense is left out.
+    /// The emoji of a decrypted reaction body's `emoji` member, if it is one with a name and id
+    /// that can be. A picture that makes no sense is left out.
     #[must_use]
     pub fn from_body(value: &serde_json::Value) -> Option<Self> {
-        Self::deserialize(value).ok().or_else(|| {
+        let emoji = Self::deserialize(value).ok().or_else(|| {
             let mut plain = value.clone();
             plain.get_mut("custom")?.as_object_mut()?.remove("picture");
             serde_json::from_value(plain).ok()
-        })
+        })?;
+        match &emoji {
+            // It must not pose as a custom one.
+            Self::Unicode(text) => !text.starts_with("<:"),
+            Self::Custom(c) => CustomEmoji::is_plain(&c.name, &c.id),
+        }
+        .then_some(emoji)
     }
 
     /// The picture that came with it.
@@ -651,6 +669,27 @@ mod tests {
         let mut odd = body;
         odd["custom"]["picture"]["digest"] = 5.into();
         assert_eq!(Emoji::from_body(&odd), Some(Emoji::parse("<:ab:X1>")));
+    }
+
+    #[test]
+    fn a_reaction_with_an_odd_name_or_id_is_not_read() {
+        let body =
+            |name: &str, id: &str| serde_json::json!({ "custom": { "id": id, "name": name } });
+        assert!(Emoji::from_body(&body("ab_1", "01JE9B10ABC")).is_some());
+        for (name, id) in [
+            ("a:b", "X1"),
+            ("a", "X1"),
+            ("a b", "X1"),
+            (&*"a".repeat(33), "X1"),
+            ("ab", ""),
+            ("ab", "X:1"),
+            ("ab", "X>"),
+            ("ab", &*"a".repeat(65)),
+        ] {
+            assert_eq!(Emoji::from_body(&body(name, id)), None, "{name} {id}");
+        }
+        let posing = serde_json::json!({ "unicode": "<:ab:X1>" });
+        assert_eq!(Emoji::from_body(&posing), None);
     }
 
     #[test]

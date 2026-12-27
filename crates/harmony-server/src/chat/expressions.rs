@@ -184,6 +184,14 @@ fn prepare(bytes: Vec<u8>, mime: &'static str, max_side: u32) -> ChatResult<Prep
             format!("animated images must be at most {max_side} px on each side"),
         )
     };
+    // Before anything decodes it: a frame may be bigger than the picture says (§2.16.6).
+    if (mime == "image/gif" || (mime == "image/webp" && webp_animation(&bytes)))
+        && harmony_e2ee::expression::walk_picture(&bytes).is_none()
+    {
+        return Err(bad(
+            "the image cannot be read, has too many frames or a frame outside of it",
+        ));
+    }
     match mime {
         "image/gif" => {
             use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
@@ -629,4 +637,33 @@ async fn delete_sticker(
     Path((id, sid)): Path<(String, String)>,
 ) -> ChatResult<StatusCode> {
     remove(&state, &caller, &id, Kind::Sticker, &sid).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GIF with an 8 x 8 screen and two frames of `side` pixels.
+    fn gif(side: u16) -> Vec<u8> {
+        let frame = [
+            &b"\x2c\0\0\0\0"[..],
+            &side.to_le_bytes(),
+            &side.to_le_bytes(),
+            b"\0\x02\x02\x44\x01\0",
+        ]
+        .concat();
+        [
+            &b"GIF89a\x08\0\x08\0\x80\0\0\0\0\0\xff\xff\xff"[..],
+            &frame,
+            &frame,
+            b";",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn an_upload_with_a_frame_outside_its_picture_is_refused() {
+        assert!(prepare(gif(1), "image/gif", 256).is_ok_and(|p| p.animated));
+        assert!(prepare(gif(6000), "image/gif", 256).is_err());
+    }
 }
