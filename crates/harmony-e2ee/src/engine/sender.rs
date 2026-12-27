@@ -40,7 +40,8 @@ pub struct Signer {
     /// When the host took it, else the sender's date (ms).
     pub(super) sent_ms: u64,
     /// Only an approval counts. Messages may be from before their author had approvals; a signed
-    /// profile is not, and its date is the signer's word, so an early one says nothing.
+    /// profile is not, and its date is the signer's word: an early one says nothing, there is no
+    /// grace after a revocation, and an approval counts only if it was asked for since.
     pub(super) strict: bool,
 }
 
@@ -60,6 +61,11 @@ impl Signer {
             sent_ms: signed_ms,
             strict: true,
         }
+    }
+
+    /// How long after a revocation the device still counts.
+    const fn grace(&self) -> u64 {
+        if self.strict { 0 } else { CLOCKS_MS }
     }
 
     /// Who signed it.
@@ -163,6 +169,18 @@ impl Basis {
         }
         (signer.sent_ms < pin.issued_at).then(|| pin.said_before(signer))
     }
+
+    /// Whether the device is approved now, by what is known.
+    fn counts_now(&self, signer: &Signer) -> bool {
+        let approved = match &self.judgement {
+            Some(Judgement::Approvals(set)) => {
+                set.is_fingerprint_approved(signer.device.session_id.as_ref(), &signer.key)
+            }
+            _ => (self.pin.as_ref().and_then(|p| p.devices.as_ref()))
+                .is_some_and(|d| d.contains(&signer.pinned())),
+        };
+        approved && !self.told.doubts(&signer.key)
+    }
 }
 
 impl Signer {
@@ -179,7 +197,8 @@ impl Pin {
     fn said_before(&self, signer: &Signer) -> SenderState {
         let ((session, key), sent_ms) = (&signer.pinned(), signer.sent_ms);
         let known = |e: &EarlierDevice| {
-            e.session == *session && e.key == *key && sent_ms < e.until.saturating_add(CLOCKS_MS)
+            let until = e.until.saturating_add(signer.grace());
+            e.session == *session && e.key == *key && sent_ms < until
         };
         let before_all = !signer.strict && sent_ms < self.first.unwrap_or(self.issued_at);
         if before_all || self.earlier.iter().any(known) {
@@ -217,6 +236,16 @@ impl Actor {
         for seen in self.sessions.values_mut() {
             seen.answered = Some(seen.asked);
         }
+    }
+
+    /// Whether `state` may change with an answer from after the signer's date.
+    fn is_open(&self, state: SenderState, id: &(String, [u8; 32]), signer: &Signer) -> bool {
+        let settled = match state {
+            SenderState::Unapproved => false,
+            SenderState::Approved => !signer.strict,
+            SenderState::Pending => true,
+        };
+        !settled && !self.covers(id, signer.sent_ms)
     }
 
     fn covers(&self, id: &(String, [u8; 32]), sent_ms: u64) -> bool {
@@ -263,6 +292,19 @@ impl<S: Storage> E2eeEngine<S> {
             .sender_states(std::slice::from_ref(signer), resolver)
             .pop())
         .unwrap_or(SenderState::Pending)
+    }
+
+    /// Whether the device of a signer that [`Self::sender_state`] just judged is approved now, not
+    /// only when it signed. It asks nobody.
+    #[must_use]
+    pub fn is_approved_now(&self, signer: &Signer) -> bool {
+        if !self.checks() || signer.key == self.identity_key().fingerprint() {
+            return true;
+        }
+        let actors = (self.senders.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        (actors.known.get(&signer.author()))
+            .and_then(|actor| actor.basis.as_ref())
+            .is_some_and(|basis| basis.counts_now(signer))
     }
 
     /// [`Self::sender_state`] of many, in the same order. It costs less if those of one author
@@ -320,17 +362,20 @@ impl<S: Storage> E2eeEngine<S> {
         }
         let fresh = actor.last.as_ref().is_some_and(|last| now < last.until);
         let basis = self.basis(fid, actor, fresh, call)?;
-        if !fresh && let Some(state) = basis.pin_says(signer) {
+        let says = (!fresh).then(|| basis.pin_says(signer)).flatten();
+        let id = (signer.device.session_id.to_string(), signer.key);
+        if let Some(state) = says
+            && !(signer.strict && actor.is_open(state, &id, signer))
+        {
             return Ok(state);
         }
-        let id = (signer.device.session_id.to_string(), signer.key);
         if actor.sessions.len() >= MAX_SESSIONS && !actor.sessions.contains_key(&id) {
             actor.sessions.clear();
         }
         let seen = actor.sessions.entry(id.clone()).or_default();
         seen.newest = seen.newest.max(signer.sent_ms);
         let mut state = self.weigh_sender(signer, fid, actor);
-        let uncovered = state == SenderState::Unapproved && !actor.covers(&id, signer.sent_ms);
+        let uncovered = state != SenderState::Pending && actor.is_open(state, &id, signer);
         if (!fresh || uncovered) && now >= actor.next && self.waits_for_turn(fid) == 0 {
             for seen in actor.sessions.values_mut() {
                 seen.asked = seen.newest;
@@ -355,7 +400,7 @@ impl<S: Storage> E2eeEngine<S> {
                 state = self.weigh_sender(signer, fid, actor);
             }
         }
-        if state == SenderState::Unapproved && !actor.covers(&id, signer.sent_ms) {
+        if actor.is_open(state, &id, signer) {
             state = SenderState::Pending;
         }
         Ok(state)
@@ -463,7 +508,7 @@ impl<S: Storage> E2eeEngine<S> {
             };
         }
         // Signed out later: as it was then.
-        let before = signer.sent_ms.saturating_sub(CLOCKS_MS);
+        let before = signer.sent_ms.saturating_sub(signer.grace());
         let looks_back = &mut actor.looks_back;
         let Some(then) = self.look_back(fid, &last.statements, before, basis, looks_back) else {
             return SenderState::Pending;
