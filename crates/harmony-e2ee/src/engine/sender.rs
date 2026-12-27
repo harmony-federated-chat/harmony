@@ -307,6 +307,29 @@ impl<S: Storage> E2eeEngine<S> {
             .is_some_and(|basis| basis.counts_now(signer))
     }
 
+    /// Whether a revocation in force, which the actor's devices signed, took the key of a signer that
+    /// [`Self::sender_state`] just judged by the date it signed at. A lacking approval is no such
+    /// thing: the provider can leave one out. It asks nobody.
+    #[must_use]
+    pub fn was_revoked(&self, signer: &Signer) -> bool {
+        let actors = (self.senders.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(actor) = actors.known.get(&signer.author()) else {
+            return false;
+        };
+        let Some(basis) = &actor.basis else {
+            return false;
+        };
+        let names = |r: &Revocation| r.revokes(&signer.key) && r.issued_at < signer.sent_ms;
+        if let Some(Judgement::Approvals(set)) = &basis.judgement {
+            // Also those that a later one makes superfluous: their date is the one that counts.
+            let served = actor.last.iter().flat_map(|l| &l.statements.revocations);
+            set.pins().iter().any(names) || served.into_iter().any(|r| names(r) && set.applies(r))
+        } else {
+            let pins = basis.pin.iter().flat_map(|p| &p.revocations);
+            pins.into_iter().any(names)
+        }
+    }
+
     /// [`Self::sender_state`] of many, in the same order. It costs less if those of one author
     /// come together.
     pub fn sender_states(
