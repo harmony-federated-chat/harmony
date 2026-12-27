@@ -473,11 +473,11 @@ impl Peek {
             Some(cert) => {
                 match by(until, self.persona_name(host, &cert, &place.scope(), fid)).await? {
                     Shown::Persona(name) => Some(name),
-                    Shown::Account => Some(self.account_name(fid, until).await),
+                    Shown::Account => Some(Box::pin(self.account_name(fid, until)).await),
                     Shown::Nothing => None,
                 }
             }
-            None => Some(self.account_name(fid, until).await),
+            None => Some(Box::pin(self.account_name(fid, until)).await),
         }
     }
 
@@ -522,7 +522,7 @@ impl Peek {
                 None => self.home.remembered_name(fid).await,
             }
         };
-        by(until, asked)
+        Box::pin(by(until, asked))
             .await
             .flatten()
             .filter(|n| !n.trim().is_empty())

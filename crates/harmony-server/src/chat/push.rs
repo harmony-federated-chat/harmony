@@ -117,8 +117,7 @@ struct HeldMessage {
 impl Held {
     fn and(mut self, later: Self) -> Self {
         for message in later.0 {
-            let alike =
-                |m: &HeldMessage| m.thread == message.thread && m.kind == message.kind;
+            let alike = |m: &HeldMessage| m.thread == message.thread && m.kind == message.kind;
             if self.0.iter().filter(|m| alike(m)).count() == HELD
                 && let Some(oldest) = self.0.iter().position(alike)
             {
@@ -1325,10 +1324,7 @@ mod tests {
         assert_eq!(admit(Kind::Mention, w), Admit::Held);
         assert_eq!(admit(Kind::Message, w), Admit::Held);
         let other = ("a".into(), "s".into(), "other".into());
-        assert_eq!(
-            hub.admit(other, held(Kind::Message, "1"), w),
-            Admit::Now
-        );
+        assert_eq!(hub.admit(other, held(Kind::Message, "1"), w), Admit::Now);
         // The mention that waits is more than a message tells of.
         assert_eq!(admit(Kind::Message, Duration::ZERO), Admit::Now);
         assert!(hub.windows()[&key()].held.is_some());

@@ -284,7 +284,10 @@ async fn lying(
     let path = req.uri().path().replace("%40", "@");
     let slow = {
         let lies = lies.read().unwrap();
-        let named = lies.slow.iter().find(|(end, _)| path.ends_with(end.as_str()));
+        let named = lies
+            .slow
+            .iter()
+            .find(|(end, _)| path.ends_with(end.as_str()));
         (named.map(|(_, wait)| *wait))
             .or_else(|| lies.slow_groups.filter(|_| path.contains("/mls/")))
     };
@@ -9749,9 +9752,13 @@ async fn a_push_in_a_community_catches_up_no_further_than_the_message_needs() {
 
     // A key change that Bob's app has not seen, and a message with the new key.
     let mut tablet = w.device(&alice_fid).await;
-    tablet.c().send_text(&general, "from the tablet").await.unwrap();
+    tablet
+        .c()
+        .send_text(&general, "from the tablet")
+        .await
+        .unwrap();
     tablet.expect_text(&general, "from the tablet").await;
-    let mut draft = MessageDraft::text(&format!("<@{bob_fid}> ahoy"));
+    let mut draft = MessageDraft::text(format!("<@{bob_fid}> ahoy"));
     draft.mentions.users = vec![bob_fid.clone()];
     alice.c().send_message(&general, &draft).await.unwrap();
     let message = stored(&w, &general, "message").await.pop().unwrap();
@@ -9771,7 +9778,10 @@ async fn a_push_in_a_community_catches_up_no_further_than_the_message_needs() {
     };
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while epoch().await <= needed {
-        assert!(std::time::Instant::now() < until, "carol did not join {group}");
+        assert!(
+            std::time::Instant::now() < until,
+            "carol did not join {group}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -9792,7 +9802,11 @@ async fn a_push_in_a_community_catches_up_no_further_than_the_message_needs() {
         .unwrap();
     assert_eq!(news.lines.len(), 1);
     assert!(news.lines[0].text.ends_with("ahoy"));
-    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
@@ -9809,14 +9823,15 @@ async fn a_push_keeps_the_newest_message_when_a_name_is_in_doubt_or_slow() {
     join(&alice, &community_id, &bob).await;
     join(&alice, &community_id, &carol).await;
     let mention = |text: &str| {
-        let mut draft = MessageDraft::text(&format!("<@{bob_fid}> {text}"));
+        let mut draft = MessageDraft::text(format!("<@{bob_fid}> {text}"));
         draft.mentions.users = vec![bob_fid.clone()];
         draft
     };
     alice.c().send_text(&general, "hello").await.unwrap();
     carol.expect_text(&general, "hello").await;
     (carol.c().send_message(&general, &mention("one")).await).unwrap();
-    bob.expect_text(&general, &format!("<@{bob_fid}> one")).await;
+    bob.expect_text(&general, &format!("<@{bob_fid}> one"))
+        .await;
     bob.stop();
     (alice.c().send_message(&general, &mention("two")).await).unwrap();
 
@@ -9834,11 +9849,17 @@ async fn a_push_keeps_the_newest_message_when_a_name_is_in_doubt_or_slow() {
     w.lies.write().unwrap().answers.clear();
 
     // A server that is slow to say what an account is called: the address names it.
-    (w.lies.write().unwrap().slow)
-        .insert(format!("/actors/{alice_fid}/profile"), Duration::from_secs(20));
+    (w.lies.write().unwrap().slow).insert(
+        format!("/actors/{alice_fid}/profile"),
+        Duration::from_secs(20),
+    );
     let asked = std::time::Instant::now();
     let news = peek(&w, &bob).read(&mentioned, None).await.unwrap();
     let name = alice_fid.split('@').next().unwrap();
     assert_eq!(news.lines.last().unwrap().by, name);
-    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
 }

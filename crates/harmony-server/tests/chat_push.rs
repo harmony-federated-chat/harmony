@@ -951,9 +951,7 @@ async fn mention(
     w.sign(from, channel, &mut m);
     let in_thread = thread.map_or_else(String::new, |t| format!("?thread_id={t}"));
     let path = format!("/channels/{channel}/messages{in_thread}");
-    let (s, b) = w
-        .post(from, &path, serde_json::to_value(&m).unwrap())
-        .await;
+    let (s, b) = w.post(from, &path, serde_json::to_value(&m).unwrap()).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     b["id"].as_str().unwrap().to_owned()
 }
