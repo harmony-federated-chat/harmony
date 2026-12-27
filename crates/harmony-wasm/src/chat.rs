@@ -218,7 +218,8 @@ export interface ReadState {
 export type ProfileState = "unchecked" | "verified" | "unsigned" | "invalid";
 
 /** Why a profile is not verified. `signed_before` (unsigned): this device has seen a signed one.
- * `no_answer`, `in_future`: unchecked. The others: invalid. */
+ * `no_answer`, `in_future`: unchecked, or verified: then the fields are those that were verified
+ * last, because what the server sends now could not be checked. The others: invalid. */
 export type ProfileProblem =
   | "signed_before" | "no_answer" | "in_future" | "malformed" | "other_actor" | "bad_signature"
   | "untrusted" | "unapproved";
@@ -1375,7 +1376,8 @@ chat_methods! {
 
     /// Tells which values of the own profile the user has on the screen as their own (a
     /// `ShownProfile`): a profile from before signed profiles is signed once all were. Call it
-    /// whenever own values are drawn; without news it costs nothing. A picture counts once its
+    /// when the values on the screen change, not for each frame: while the profile cannot be checked
+    /// each call asks the server. A picture counts once its
     /// bytes came from `downloadActorImage` or `uploadPicture`.
     "ownProfileShown" fn own_profile_shown(shown: JsValue) -> "Promise<OwnProfile>" = |c| {
         let shown: ShownProfile = arg(&shown)?;
@@ -1404,7 +1406,8 @@ chat_methods! {
     "getMember" fn get_member(community: String, fid: String) -> "Promise<Member>" =
         |c| json(&c.get_member(&community, &fid).await.map_err(chat_error)?);
 
-    /// The profile of an account (display name, avatar and banner image IDs).
+    /// The profile of an account (display name, avatar and banner image IDs), checked. That may
+    /// take several seconds if the account's server is slow.
     "getProfile" fn get_profile(fid: String) -> "Promise<Profile>" =
         |c| json(&c.get_profile(&fid).await.map_err(chat_error)?);
 
