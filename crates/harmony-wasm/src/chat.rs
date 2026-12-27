@@ -607,7 +607,7 @@ export type ChatEvent =
   | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; pictures?: EmojiPicture[]; fid: string; count: number }
   | { type: "reactionRemoved"; channel_id: string; message_id: string; tag: string; fid: string; count: number }
   | { type: "typing"; channel_id: string; fid: string; until: number }
-  | { type: "presence"; fid: string; status: string }
+  | { type: "presence"; fid: string; status: string; host: string }
   | { type: "pinsChanged"; channel_id: string }
   | { type: "threadChanged"; thread: ChatThread }
   | { type: "threadRemoved"; channel_id: string; thread_id: string }
@@ -616,7 +616,7 @@ export type ChatEvent =
   | { type: "expressionsChanged"; community_id: string }
   | { type: "webhooksChanged"; community_id: string }
   | { type: "commandsUpdated"; community_id: string; bot: string; commands: BotCommands["commands"] }
-  | { type: "ready"; host: string; home: boolean; resumed: boolean; presences: { fid: string; status: string }[] }
+  | { type: "ready"; host: string; home: boolean; resumed: boolean; presences: { fid: string; status: string; host: string }[] }
   | { type: "readStateUpdated"; state: ReadState }
   | { type: "verificationCode"; session_id: string; code: string }
   /** Another tab wrote the encryption state: this client stores and sends nothing more. Close it. */

@@ -522,7 +522,10 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
-    pub(crate) fn emit(&self, event: Event) {
+    pub(crate) fn emit(&self, mut event: Event) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.merge_statuses(&self.host, &mut event);
+        }
         let _ = self.events.send(ToApp::from(HostEvent {
             host: self.host.clone(),
             event,

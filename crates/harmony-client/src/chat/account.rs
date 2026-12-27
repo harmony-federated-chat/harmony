@@ -60,7 +60,7 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// The bytes of a public image kept by the server that serves `scope` (a community, channel
-    /// or DM ID); the home server for anything else. Community icons of other servers live there.
+    /// or DM ID) or by the server of that domain; the home server for anything else. Community icons of other servers live there.
     ///
     /// # Errors
     ///
@@ -69,7 +69,9 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(kept) = self.registry.emoji.image(scope, id) {
             return Ok(kept.bytes);
         }
-        let bytes = super::signed_profiles::picture(&self.on_id(scope).api, id).await?;
+        // A status emoji's community may not be seen: its host is named instead.
+        let host = (self.registry.connected(scope)).unwrap_or_else(|| self.on_id(scope));
+        let bytes = super::signed_profiles::picture(&host.api, id).await?;
         if self.registry.emoji.has(scope, id) {
             self.keep_emoji_image(scope, id, &bytes);
         }

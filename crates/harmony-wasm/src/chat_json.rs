@@ -296,7 +296,7 @@ pub fn chat_event_json(event: &Event) -> Value {
         } => json!({"type": "typing", "channel_id": channel_id, "fid": fid, "until": until}),
         Event::Presence(p) => json!({
             "type": "presence", "fid": p.fid, "status": p.status,
-            "custom_status": p.custom_status, "activity": p.activity,
+            "custom_status": p.custom_status, "activity": p.activity, "host": p.host,
         }),
         Event::StatusUpdated(status) => {
             json!({"type": "statusUpdated", "status": to_value(status)})
@@ -359,6 +359,7 @@ pub fn chat_event_json(event: &Event) -> Value {
                     json!({
                         "fid": p.fid, "status": p.status,
                         "custom_status": p.custom_status, "activity": p.activity,
+                        "host": p.host,
                     })
                 })
                 .collect();
@@ -639,7 +640,7 @@ mod tests {
         assert_eq!(
             chat_event_json(&Event::Ready(Box::new(ready))),
             json!({"type": "ready", "host": "", "home": false, "resumed": false, "presences": [
-                {"fid": "b@x", "status": "online", "custom_status": null, "activity": null}
+                {"fid": "b@x", "status": "online", "custom_status": null, "activity": null, "host": ""}
             ]})
         );
     }
@@ -659,12 +660,13 @@ mod tests {
             status: "idle".into(),
             custom_status: None,
             activity: None,
+            host: "a".into(),
         };
         assert_eq!(
             chat_event_json(&Event::Presence(presence)),
             json!({
                 "type": "presence", "fid": "f", "status": "idle",
-                "custom_status": null, "activity": null,
+                "custom_status": null, "activity": null, "host": "a",
             })
         );
         assert_eq!(

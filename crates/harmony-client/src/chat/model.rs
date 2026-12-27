@@ -423,6 +423,10 @@ pub struct Presence {
     /// The activity, if set and the actor is not offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<super::status::Activity>,
+    /// Set by the client library: the host the custom status is from, where a community
+    /// emoji's picture is fetched.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
 }
 
 /// A page of a cursor-paginated list (§5.1).

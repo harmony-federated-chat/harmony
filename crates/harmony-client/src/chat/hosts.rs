@@ -310,6 +310,7 @@ pub(crate) struct Registry<S: ClientStorage> {
     /// The community in view, told to the hosts again after a lost connection.
     pub(crate) focus: StdMutex<Option<String>>,
     pub(super) space: super::spaces::SpaceState,
+    pub(super) statuses: StdMutex<super::status::StatusBoard>,
     hosts: StdMutex<HashMap<String, Arc<Inner<S>>>>,
     routes: StdMutex<Routes>,
     /// The host of a role or category, for calls that name only it. The first to name one is
@@ -374,6 +375,7 @@ impl<S: ClientStorage> Registry<S> {
             status: StdMutex::new(status),
             focus: StdMutex::default(),
             space: super::spaces::SpaceState::default(),
+            statuses: StdMutex::default(),
             hosts: StdMutex::default(),
             routes: StdMutex::default(),
             parts: StdMutex::default(),

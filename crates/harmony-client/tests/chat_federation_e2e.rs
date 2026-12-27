@@ -1245,6 +1245,9 @@ async fn a_status_emoji_goes_to_its_host_and_as_text_to_the_others() {
     let Some(Pair {
         alice: (alice_c, mut alice_ev),
         bob: (bob_c, mut bob_ev),
+        directory,
+        urls,
+        actors: (alice, _),
         ..
     }) = pair().await
     else {
@@ -1313,14 +1316,18 @@ async fn a_status_emoji_goes_to_its_host_and_as_text_to_the_others() {
     };
     assert_eq!(seen(":cat:").await.emoji, None);
 
-    // Of the other host's community: that host has it, the home server the text.
+    // Of the other host's community: that host has it, the home server the text. What the
+    // person sees of themself keeps the emoji.
     let own = alice_c.set_status(&update(&dog, Some("Woof"))).await;
     let own = own.unwrap();
-    let custom = own.custom.unwrap();
-    assert_eq!((custom.emoji, custom.text.as_deref()), (None, Some("Woof")));
+    let custom = own.custom.clone().unwrap();
+    assert_eq!(
+        (custom.emoji, custom.text.as_deref()),
+        (Some(dog.clone()), Some("Woof"))
+    );
     assert_eq!(custom.expires_at, Some(expires_at));
-    assert_eq!(own.activity.unwrap().text, "Chess");
-    assert_eq!(seen("Woof").await.emoji, Some(dog));
+    assert_eq!(own.activity.as_ref().unwrap().text, "Chess");
+    assert_eq!(seen("Woof").await.emoji, Some(dog.clone()));
 
     // Of the home server's: the other host gets `:name:` where there is no text.
     let own = alice_c.set_status(&update(&cat, None)).await.unwrap();
@@ -1336,6 +1343,26 @@ async fn a_status_emoji_goes_to_its_host_and_as_text_to_the_others() {
         expires_at: None,
     }));
     assert!(alice_c.set_status(&bad).await.is_err());
+
+    // A second client that connects to the emoji's host afterwards does not overwrite its
+    // emoji with the home server's copy, and shows it.
+    let own = alice_c
+        .set_status(&update(&dog, Some("Woof")))
+        .await
+        .unwrap();
+    let (second, mut second_ev) = start("a.test", &alice, &urls, &directory).await;
+    second.connect_host("b.test").await.unwrap();
+    expect_event(&mut second_ev, |e| match e {
+        Event::StatusUpdated(s) => s
+            .custom
+            .as_ref()
+            .filter(|c| c.emoji.as_ref() == Some(&dog))
+            .map(|_| ()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(second.status().await.unwrap(), own);
+    second.close();
     alice_c.close();
     bob_c.close();
 }
