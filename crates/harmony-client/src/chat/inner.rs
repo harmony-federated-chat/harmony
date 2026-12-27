@@ -392,6 +392,21 @@ fn is_cert_pending(err: &ChatError) -> bool {
     matches!(err, ChatError::Crypto(m) if *m == E2eeError::CertPending.to_string())
 }
 
+/// A welcome is not to blame for this: a certificate is on its way, the host is busy (a 5xx, a
+/// 408 or 429), or the network is gone.
+fn can_be_taken_later(err: &ChatError) -> bool {
+    is_cert_pending(err)
+        || matches!(
+            err,
+            ChatError::Transport(_)
+                | ChatError::Timeout(_)
+                | ChatError::Api {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
+}
+
 /// A device without approval is in the group or is being added to it (§4.2.7).
 fn is_not_approved(err: &ChatError) -> bool {
     matches!(err, ChatError::Crypto(m) if m.starts_with("device not approved"))
@@ -3120,7 +3135,8 @@ impl<S: ClientStorage> Inner<S> {
         Ok(won)
     }
 
-    /// Takes a welcome. One that waits for a certificate is tried again in the background.
+    /// Takes a welcome. One that waits for a certificate, or for a host that did not help just
+    /// now, is tried again in the background.
     async fn on_welcome(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let gid = b64_of(&data["group_id"])?;
         let result = if self.is_settling(&gid) {
@@ -3129,7 +3145,7 @@ impl<S: ClientStorage> Inner<S> {
         } else {
             self.take_welcome(data).await
         };
-        if result.as_ref().is_err_and(is_cert_pending) && self.keep_welcome(data) {
+        if result.as_ref().is_err_and(can_be_taken_later) && self.keep_welcome(data) {
             let this = Arc::clone(self);
             let id = data["id"].clone();
             super::life::spawn(&self.life, async move {
@@ -3145,8 +3161,7 @@ impl<S: ClientStorage> Inner<S> {
                         break;
                     };
                     match this.take_welcome(&data).await {
-                        Err(err) if is_cert_pending(&err) => {}
-                        Err(ChatError::Transport(_)) => {}
+                        Err(err) if can_be_taken_later(&err) => {}
                         _ => break,
                     }
                 }

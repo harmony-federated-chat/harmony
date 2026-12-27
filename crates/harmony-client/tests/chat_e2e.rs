@@ -769,6 +769,37 @@ async fn a_welcome_waiting_for_a_certificate_is_taken_once_it_arrives() {
     eventually("the welcome taken", || welcomes(&w, &bob, 0)).await;
 }
 
+/// A host that is busy, or a network that is gone, when a welcome comes: it is taken later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_the_host_could_not_help_with_is_taken_later() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let (url, faults) = fault_proxy(&w.url).await;
+    w.via = Some(url);
+    let bob = w.device(&bob_fid).await;
+    w.via = None;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "first").await.unwrap();
+
+    faults.fail_next("GET", "/mls/groups/", 3, false);
+    join(&alice, &community_id, &bob).await;
+    eventually("the host failed", || async {
+        faults.0.lock().unwrap()[0].left == 0
+    })
+    .await;
+    eventually("the welcome taken", || welcomes(&w, &bob, 0)).await;
+    let gid = group_of(&w, &community_id).await;
+    assert!(
+        !commit_kinds(&w, &gid)
+            .await
+            .contains(&"external".to_owned()),
+        "by the welcome, not by joining on its own"
+    );
+}
+
 /// A device whose certificates do not come (its server is slow or away) holds up its own place
 /// in the group, not everything else the member who was asked to add it hears.
 #[tokio::test(flavor = "multi_thread")]
