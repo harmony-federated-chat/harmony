@@ -40,6 +40,8 @@ pub const MAX_AGE: Duration = Duration::from_secs(300);
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How far back the point-in-time query looks, so the server does not call it "in the future".
 const SKEW_SECS: u64 = 5;
+/// The longest pause before those who wait are told to ask again after failures in a row.
+const LONGEST_PAUSE: Duration = Duration::from_mins(10);
 
 /// Certificates of one session that are looked at to see whether it ended.
 const MAX_RENEWALS: usize = 50;
@@ -75,7 +77,15 @@ enum Entry {
     },
     Failed {
         at: Instant,
+        /// How often in a row.
+        times: u32,
     },
+}
+
+/// How long after the last of `times` failures in a row those who wait are told to ask again.
+fn pause_after(times: u32) -> Duration {
+    let factor = 2u32.saturating_pow(times.saturating_sub(1));
+    RETRY_AFTER.saturating_mul(factor).min(LONGEST_PAUSE)
 }
 
 #[derive(Default)]
@@ -259,7 +269,10 @@ async fn resolve(
         },
         Err(why) => {
             tracing::debug!(%fid, %why, "cannot fetch certificates");
-            Entry::Failed { at: Instant::now() }
+            Entry::Failed {
+                at: Instant::now(),
+                times: 1,
+            }
         }
     };
     let mut state = lock(&shared.state);
@@ -268,9 +281,26 @@ async fn resolve(
     if at.is_some() && state.entries.keys().filter(|k| k.1.contains(' ')).count() >= MAX_PAST {
         state.entries.retain(|k, _| !k.1.contains(' '));
     }
-    state.entries.insert(key, entry);
+    let before = state.entries.insert(key.clone(), entry);
+    let mut again = None;
+    if let Some(Entry::Failed { times, .. }) = state.entries.get_mut(&key) {
+        if let Some(Entry::Failed { times: earlier, .. }) = before {
+            *times = times.saturating_add(earlier);
+        }
+        again = Some(pause_after(*times));
+    }
     drop(state);
     shared.updated.notify_one();
+    // Nothing else may happen that makes those who wait ask again.
+    if let Some(pause) = again {
+        let updated = Arc::downgrade(&shared.updated);
+        crate::rt::spawn(async move {
+            crate::rt::sleep_send(pause).await;
+            if let Some(updated) = updated.upgrade() {
+                updated.notify_one();
+            }
+        });
+    }
 }
 
 pub(crate) fn names_session(statements: &Statements, session: &str) -> bool {
@@ -539,7 +569,7 @@ impl HttpCertResolver {
         let mut state = lock(&self.shared.state);
         let start = !matches!(
             state.entries.get(&key),
-            Some(Entry::Failed { at }) if at.elapsed() < RETRY_AFTER
+            Some(Entry::Failed { at, .. }) if at.elapsed() < RETRY_AFTER
         );
         if start && state.inflight.insert(key.clone()) {
             drop(state);
@@ -724,33 +754,56 @@ fn parse_bundle(value: &Value) -> Result<Bundle, String> {
     Ok(Bundle { cert, cache })
 }
 
-/// `Ok(None)` for a 404.
+/// Why there is no answer.
+enum NoAnswer {
+    /// The connection broke.
+    Broken(String),
+    Other(String),
+}
+
+impl NoAnswer {
+    fn of(error: reqwest::Error) -> Self {
+        let late = error.is_timeout();
+        let why = error.without_url().to_string();
+        if late {
+            Self::Other(why)
+        } else {
+            Self::Broken(why)
+        }
+    }
+}
+
+/// `Ok(None)` for a 404. A connection that breaks is tried once more: it may be one that was kept
+/// open and that somebody on the way has long forgotten.
 async fn get_json(shared: &Shared, max: usize, url: &str) -> Result<Option<Value>, String> {
     // The server may be one that another server named.
     check_server_url(url).map_err(|e| e.to_string())?;
-    let response = shared
-        .http
-        .get(url)
-        .timeout(TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
+    let mut found = get_json_once(shared, max, url).await;
+    if let Err(NoAnswer::Broken(why)) = &found {
+        tracing::debug!(%why, "the connection broke; asking once more");
+        found = get_json_once(shared, max, url).await;
+    }
+    found.map_err(|(NoAnswer::Broken(why) | NoAnswer::Other(why))| why)
+}
+
+async fn get_json_once(shared: &Shared, max: usize, url: &str) -> Result<Option<Value>, NoAnswer> {
+    let response = (shared.http.get(url).timeout(TIMEOUT).send().await).map_err(NoAnswer::of)?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("{url} answered {status}"));
+        return Err(NoAnswer::Other(format!("{url} answered {status}")));
     }
     let bytes = read_up_to(response, max).await?;
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| e.to_string())
+        .map_err(|e| NoAnswer::Other(e.to_string()))
 }
 
 /// The body of `response`, if it has at most `max` bytes. Natively no more than that is read.
-async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
-    let too_large = || Err("answer too large".to_owned());
+async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, NoAnswer> {
+    let too_large = || Err(NoAnswer::Other("answer too large".to_owned()));
     if response.content_length().is_some_and(|n| n > max as u64) {
         return too_large();
     }
@@ -758,11 +811,7 @@ async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, 
     {
         let mut response = response;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| e.without_url().to_string())?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(NoAnswer::of)? {
             if bytes.len() + chunk.len() > max {
                 return too_large();
             }
@@ -773,7 +822,7 @@ async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, 
     // The browser's answer can only be read whole here.
     #[cfg(target_arch = "wasm32")]
     {
-        let bytes = (response.bytes().await).map_err(|e| e.without_url().to_string())?;
+        let bytes = (response.bytes().await).map_err(NoAnswer::of)?;
         if bytes.len() > max {
             return too_large();
         }

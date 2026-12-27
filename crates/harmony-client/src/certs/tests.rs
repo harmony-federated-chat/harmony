@@ -223,3 +223,71 @@ fn the_cache_of_approvals_drops_the_oldest() {
     trim_approvals(&mut cache, 10, "new");
     assert_eq!(cache.keys().collect::<Vec<_>>(), ["new"]);
 }
+
+/// Answers the first request as `first` says, and all after it with `{}`; counts them.
+async fn stumbling(first: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let answer = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => first,
+                _ => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+            };
+            let _ = stream.write_all(answer).await;
+        }
+    });
+    (url, asked)
+}
+
+/// A connection that was kept open may be dead when it is used again after an hour.
+#[tokio::test]
+async fn a_connection_that_breaks_is_tried_once_more() {
+    for broken in [
+        &b""[..],
+        b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{",
+    ] {
+        let (url, asked) = stumbling(broken).await;
+        let resolver = HttpCertResolver::new(crate::tls::http_client().unwrap());
+        let found = get_json(&resolver.shared, 4096, &url).await;
+        assert_eq!(found, Ok(Some(json!({}))));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Whoever waits for certificates that could not be fetched is told when to ask again, also if
+/// nothing else happens in the application.
+#[tokio::test]
+async fn a_failed_fetch_wakes_those_who_wait_when_it_may_be_tried_again() {
+    let refused = b"HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let (url, asked) = stumbling(refused).await;
+    let resolver =
+        HttpCertResolver::new(crate::tls::http_client().unwrap()).with_server("example.org", &url);
+    let (fid, session): (Fid, SessionId) = (FID.parse().unwrap(), "s1".parse().unwrap());
+    let pending = |l| matches!(l, Lookup::Pending);
+    assert!(pending(resolver.session_certs(&fid, &session)));
+    let updated = resolver.updated();
+    updated.notified().await; // it failed
+    assert!(pending(resolver.session_certs(&fid, &session)));
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "it is left alone a while");
+    tokio::time::timeout(RETRY_AFTER * 2, updated.notified())
+        .await
+        .expect("nobody says that it may be asked again");
+    assert!(pending(resolver.session_certs(&fid, &session)));
+    updated.notified().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_pauses_after_failures_grow_up_to_a_limit() {
+    let pauses: Vec<u64> = [1, 2, 3, 9, 40]
+        .into_iter()
+        .map(|n| pause_after(n).as_secs())
+        .collect();
+    assert_eq!(pauses, [3, 6, 12, 600, 600]);
+}
