@@ -271,8 +271,6 @@ fn plan_ask(
     })
 }
 
-/// A list may bring a message that waits for its key with an edit that was made while this device
-/// was away: the waiting one takes its place, or it would be shown with the old text.
 /// The announced reactions that wait to be read, over all messages.
 const MAX_LATE_REACTIONS: usize = 500;
 
@@ -306,6 +304,8 @@ fn forget_reaction(waiting: &mut Vec<Value>, data: &Value) {
     waiting.retain(|w| !(same_reaction(w, data) && w["fid"] == data["fid"]));
 }
 
+/// A list may bring a message that waits for its key with an edit that was made while this device
+/// was away: the waiting one takes its place, or it would be shown with the old text.
 fn renew_parked(parked: &mut [Value], raw: &Value) {
     let edited = |raw: &Value| raw["latest_edit"]["client_ts"].as_u64();
     let same = |p: &&mut Value| {
