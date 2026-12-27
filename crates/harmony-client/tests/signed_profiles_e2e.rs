@@ -558,6 +558,17 @@ async fn a_revoked_device_cannot_change_the_profile() {
         .told("the name", |p| p.display_name.as_deref() == Some("Alice"))
         .await;
     alice.sees_all().await;
+    // Signed in the very second in which the first device became the root.
+    let path = format!("{CHAT}/approvals/alice%40a.test");
+    let (_, approvals) = w.a.call("GET", &path, None, None).await;
+    let dates = approvals["items"].as_array().unwrap().iter();
+    let root = dates
+        .map(|i| i["issued_at"].as_u64().unwrap())
+        .min()
+        .unwrap()
+        / 1000;
+    let cert = (w.issue(&laptop.actor, 7_000_003, (root - 5, now() + 900))).await;
+    let at_once = signed_with(&laptop.actor, &cert, (root * 1000, root), &named("Alice"));
     let early = now();
     tokio::time::sleep(Duration::from_millis(1100)).await;
 
@@ -578,6 +589,15 @@ async fn a_revoked_device_cannot_change_the_profile() {
     let read = bob.client.get_profile(&fid).await.unwrap();
     assert_eq!(read.state, ProfileState::Verified, "{read:?}");
     assert_eq!(read.display_name.as_deref(), Some("Alice"));
+
+    let dave = w.first(&w.b, &w.b_url.0, "dave").await;
+    lie(answer(&at_once));
+    let read = dave.client.get_profile(&fid).await.unwrap();
+    assert_eq!(
+        read.state,
+        ProfileState::Verified,
+        "in the root's second: {read:?}"
+    );
 
     // Signed after it was revoked.
     let late = signed(&laptop.actor, (now() * 1000, now()), &named("Thief"));

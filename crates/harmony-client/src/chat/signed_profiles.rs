@@ -430,7 +430,9 @@ impl<S: ClientStorage> Inner<S> {
         let revoked = revoked
             || (fid.to_string() == self.me.fid
                 && self.own_profile.known().revoked.contains(session.as_str()));
-        let signer = Signer::new(fid.clone(), session.clone(), &cert, at.saturating_mul(1000));
+        // The end of that second: the device may have been approved within it.
+        let signed_ms = at.saturating_mul(1000).saturating_add(999);
+        let signer = Signer::new(fid.clone(), session.clone(), &cert, signed_ms);
         let key = format!("{fid} {session} approved");
         let deadline = Instant::now() + LOOKUP_WAIT;
         loop {
