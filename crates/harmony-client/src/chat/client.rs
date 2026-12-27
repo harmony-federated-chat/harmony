@@ -6,6 +6,7 @@
 use crate::address::{check_gateway_url, check_server_url, server_address};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use super::http::Api;
 use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
-    Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Member,
+    Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Limits, Member,
     NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
     Role, ServerInfo, Space,
 };
@@ -2202,6 +2203,16 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     // ---- attachments ---------------------------------------------------------------
+
+    /// What the server that hosts `channel_id` takes, which may differ from what the home server
+    /// does. The defaults of the spec until it has said.
+    #[must_use]
+    pub fn limits(&self, channel_id: &str) -> Limits {
+        let host = self.on(channel_id);
+        Limits {
+            attachment_bytes: host.attachment_bytes.load(Ordering::Relaxed),
+        }
+    }
 
     /// Encrypts and uploads a file; put the result into a [`MessageDraft`].
     ///

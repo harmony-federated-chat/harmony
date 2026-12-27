@@ -713,6 +713,46 @@ async fn large_attachments_pass_the_global_body_limit() {
     assert_eq!(status, StatusCode::NO_CONTENT, "the default limit is 1 MiB");
 }
 
+#[tokio::test]
+async fn a_raised_limit_takes_a_file_above_25_mib_and_gives_it_back() {
+    let w = world!(|c| c.max_attachment_bytes = 50 * 1024 * 1024 + 64 * 1024);
+    let alice = w.user();
+    let (_, general, _) = setup(&w, &alice).await;
+    let blob: Vec<u8> = (0..30 * 1024 * 1024_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let url = slot(
+        &w,
+        &alice,
+        &general,
+        blob.len(),
+        &b64u(&Sha256::digest(&blob)),
+    )
+    .await;
+    let url = url.strip_prefix(BASE).unwrap();
+    let octets = Some("application/octet-stream");
+    let (status, _, _) = w
+        .raw(Some(&alice), "PUT", url, octets, blob.clone(), &[])
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, got) = w.raw(Some(&alice), "GET", url, None, Vec::new(), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got == blob, "{} of {} bytes", got.len(), blob.len());
+}
+
+#[tokio::test]
+async fn ready_says_the_attachment_limit() {
+    let w = world!(|c| c.max_attachment_bytes = 12345);
+    let alice = w.user();
+    w.events.clear();
+    w.handle
+        .subscribe(&alice.fid, &alice.session)
+        .await
+        .unwrap();
+    let ready = &w.events.for_actor(&alice.fid, "ready")[0].data;
+    assert_eq!(ready["limits"]["attachment_bytes"], 12345);
+}
+
 /// An upload slot of `size` bytes: the request path of its content.
 async fn slot(w: &World, user: &User, channel: &str, size: usize, hash: &str) -> String {
     let (status, body) = w

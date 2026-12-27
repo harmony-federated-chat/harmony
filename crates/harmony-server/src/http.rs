@@ -4,13 +4,13 @@
 //! HTTP conventions (§5.4-5.6): request context, error normalisation,
 //! zstd compression, body limit and timeout.
 
-use std::pin::Pin;
+use std::{pin::Pin, time::Duration};
 
 use axum::{
     Router,
     body::{Body, Bytes, HttpBody},
-    extract::{DefaultBodyLimit, Request},
-    http::{Extensions, HeaderMap, HeaderValue, StatusCode, Version, header},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -22,7 +22,6 @@ use tower_http::{
     },
     decompression::RequestDecompressionLayer,
     limit::RequestBodyLimitLayer,
-    timeout::TimeoutLayer,
 };
 
 use crate::{
@@ -110,6 +109,46 @@ async fn plain_import(request: Request, next: Next) -> Response {
 #[derive(Clone, Copy)]
 pub(crate) struct NoCompression;
 
+/// The slowest connection an attachment upload is waited for, in bytes per second.
+const SLOWEST_UPLOAD: u64 = 32 * 1024;
+
+/// How long a request may take: `request_timeout`, and for the upload of an attachment (which
+/// arrives while the handler runs) also the time the largest one needs on a slow line.
+fn time_for(
+    method: &Method,
+    path: &str,
+    request_timeout: Duration,
+    max_attachment_bytes: u64,
+) -> Duration {
+    let upload = *method == Method::PUT
+        && path.ends_with("/content")
+        && path
+            .strip_prefix(crate::chat::BASE_PATH)
+            .is_some_and(|p| p.starts_with("/attachments/"));
+    if upload {
+        request_timeout + Duration::from_secs(max_attachment_bytes / SLOWEST_UPLOAD)
+    } else {
+        request_timeout
+    }
+}
+
+async fn time_limit(
+    State((request_timeout, max_attachment_bytes)): State<(Duration, u64)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let time = time_for(
+        request.method(),
+        request.uri().path(),
+        request_timeout,
+        max_attachment_bytes,
+    );
+    match tokio::time::timeout(time, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
 /// Wraps the router in the shared HTTP layers. From outside to inside:
 /// request ID and logging, response compression (zstd is offered, plain
 /// responses stay available), error normalisation, timeout, request
@@ -142,9 +181,9 @@ pub fn apply(router: Router, config: &Config) -> Router {
                     )),
                 )
                 .layer(middleware::from_fn(problem_for_protocol_errors))
-                .layer(TimeoutLayer::with_status_code(
-                    StatusCode::REQUEST_TIMEOUT,
-                    config.request_timeout,
+                .layer(middleware::from_fn_with_state(
+                    (config.request_timeout, config.chat.max_attachment_bytes),
+                    time_limit,
                 ))
                 .layer(middleware::from_fn(plain_import))
                 .layer(RequestDecompressionLayer::new())
@@ -240,4 +279,19 @@ async fn problem_for_protocol_errors(request: Request, next: Next) -> Response {
         }
     }
     replacement
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn an_upload_of_an_attachment_has_longer_than_other_requests() {
+        let short = Duration::from_secs(30);
+        let time = |method: Method, path: &str| time_for(&method, path, short, 50 << 20);
+        let upload = "/.p2/harmony-chat/v0/attachments/01ABC/content";
+        assert_eq!(time(Method::PUT, upload), short + Duration::from_secs(1600));
+        assert_eq!(time(Method::GET, upload), short);
+        assert_eq!(time(Method::PUT, "/.p2/harmony-chat/v0/channels/x"), short);
+    }
 }

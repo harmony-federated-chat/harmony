@@ -92,6 +92,16 @@ fn chunk_nonce(prefix: &[u8; 15], index: u64, last: bool) -> [u8; 24] {
     n
 }
 
+/// The largest plaintext whose encrypted blob is at most `blob_limit` bytes: every chunk, the
+/// one of an empty file included, adds a tag.
+#[must_use]
+pub const fn max_plaintext(blob_limit: u64) -> u64 {
+    let chunk = CHUNK_SIZE as u64;
+    let tag = TAG as u64;
+    let rest = blob_limit % (chunk + tag);
+    blob_limit / (chunk + tag) * chunk + rest.saturating_sub(tag)
+}
+
 /// Encrypts `plaintext` with a fresh key and nonce prefix supplied by the
 /// caller (both random). Returns the key material and the blob.
 ///
@@ -272,5 +282,31 @@ mod tests {
         let (file, mut blob) = encrypt_file([4; 32], [5; 15], b"secret").unwrap();
         blob[0] ^= 1;
         assert!(decrypt_file(&file, &blob).is_err());
+    }
+
+    #[test]
+    fn the_largest_file_of_a_limit_is_exact() {
+        let blob = |n: u64| {
+            let plain = vec![0u8; usize::try_from(n).unwrap()];
+            encrypt_file([1; 32], [2; 15], &plain).unwrap().1.len() as u64
+        };
+        let chunk = CHUNK_SIZE as u64;
+        for limit in [
+            16,
+            17,
+            1000,
+            chunk + 16,
+            chunk + 17,
+            chunk + 32,
+            chunk + 33,
+            1 << 20,
+        ] {
+            let max = max_plaintext(limit);
+            assert!(blob(max) <= limit, "{limit}");
+            assert!(blob(max + 1) > limit, "{limit}");
+        }
+        assert_eq!(max_plaintext(0), 0);
+        // The default limit of a server (§7).
+        assert_eq!(max_plaintext(25 << 20), 26_208_000);
     }
 }

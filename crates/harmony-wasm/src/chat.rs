@@ -770,6 +770,24 @@ macro_rules! chat_methods {
     };
 }
 
+#[wasm_bindgen]
+impl ChatClient {
+    /// The largest file a message of `channel` can carry, by the server that hosts it: `bytes`
+    /// before encryption, `megabytes` to name the limit. Ask again for every file, as a changed
+    /// setting arrives with the next `ready`.
+    ///
+    /// # Errors
+    ///
+    /// If the answer cannot be made into a JavaScript object (not expected).
+    #[wasm_bindgen(js_name = fileLimit, unchecked_return_type = "{ bytes: number; megabytes: number }")]
+    pub fn file_limit(&self, channel: &str) -> Result<JsValue, JsValue> {
+        let limits = self.client.limits(channel);
+        json(&serde_json::json!({
+            "bytes": limits.max_file_bytes(), "megabytes": limits.megabytes(),
+        }))
+    }
+}
+
 /// Why the client did not start. `SessionRefused`: with a 401, which is not certain to come from
 /// the server itself; like `SessionExpired` a reason for `WebKeyStore.checkEnded`.
 fn start_error(err: ChatError) -> JsValue {

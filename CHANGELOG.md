@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- A server says its attachment limit in `ready` (`limits.attachment_bytes`), and the client keeps it per server (`ChatClient::limits`, `fileLimit` in wasm). The upload of an attachment is no longer cut by the request timeout, and a download stops at 256 MiB.
 - Client library: opening a community of another server right after the start connects that server, instead of asking the home server and failing with "not found".
 - Server: the answer to `focus` also names, as offline, the members who left since the device's session began, so someone who left while the community was not in view no longer shows as online.
 - Client library and web bindings: the client holds the wished presence status (`ChatClientConfig::status`, the fourth argument of `ChatClient.start`), and sends it to every host after each `ready` and resume. The community focused is sent again the same way; apps need not do it.

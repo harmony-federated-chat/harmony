@@ -404,6 +404,51 @@ pub struct Paged<T> {
     pub next: Option<Value>,
 }
 
+/// What a server takes, from the `limits` of its `ready` (§6.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Limits {
+    /// The largest attachment, as ciphertext, in bytes.
+    pub attachment_bytes: u64,
+}
+
+impl Limits {
+    /// The limit of a server that names none (§7).
+    pub const DEFAULT: u64 = 25 * 1024 * 1024;
+    /// The most that is believed, whatever a server says: files are held in memory whole, more
+    /// than once, and a browser has little of it.
+    pub const CEILING: u64 = 256 * 1024 * 1024;
+
+    /// The largest file that fits, before encryption.
+    #[must_use]
+    pub const fn max_file_bytes(self) -> u64 {
+        harmony_e2ee::attachment::max_plaintext(self.attachment_bytes)
+    }
+
+    /// The limit in whole megabytes, rounded down, to name it to a person.
+    #[must_use]
+    pub const fn megabytes(self) -> u64 {
+        self.attachment_bytes / (1024 * 1024)
+    }
+
+    /// Reads the `limits` of a `ready`. Nothing in them makes the `ready` unreadable.
+    fn lenient<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(from)?;
+        Ok(value["attachment_bytes"]
+            .as_u64()
+            .map_or_else(Self::default, |n| Self {
+                attachment_bytes: n.min(Self::CEILING),
+            }))
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            attachment_bytes: Self::DEFAULT,
+        }
+    }
+}
+
 /// The `ready` dispatch (§6.3.1).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Ready {
@@ -426,6 +471,9 @@ pub struct Ready {
     /// Own profile (provider only).
     #[serde(default)]
     pub profile: Option<Profile>,
+    /// What this server takes.
+    #[serde(default, deserialize_with = "Limits::lenient")]
+    pub limits: Limits,
     /// Whether this ready came from the account's home server, not from a community host on
     /// another server. Set by the client: a foreign session carries the home session id, so the
     /// fields above cannot tell them apart.
@@ -647,4 +695,36 @@ pub struct ServerInfo {
     /// Who may create communities.
     #[serde(default)]
     pub community_creation: CreationPolicy,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limits_of_a_ready() {
+        let limit = |limits: serde_json::Value| {
+            let mut data = serde_json::json!({ "fid": "a@b", "session_id": "s" });
+            if !limits.is_null() {
+                data["limits"] = limits;
+            }
+            serde_json::from_value::<Ready>(data).unwrap().limits
+        };
+        let n = |bytes: serde_json::Value| limit(serde_json::json!({ "attachment_bytes": bytes }));
+        // An older server says nothing: the default of the spec.
+        assert_eq!(limit(serde_json::Value::Null).attachment_bytes, 25 << 20);
+        assert_eq!(limit(serde_json::json!({})).attachment_bytes, 25 << 20);
+        assert_eq!(limit(serde_json::json!("lots")).attachment_bytes, 25 << 20);
+        for broken in [
+            serde_json::json!(-1),
+            serde_json::json!("50"),
+            serde_json::json!(1.5),
+        ] {
+            assert_eq!(n(broken).attachment_bytes, 25 << 20);
+        }
+        assert_eq!(n(52_494_336.into()).attachment_bytes, 52_494_336);
+        assert_eq!(n(52_494_336.into()).megabytes(), 50);
+        assert_eq!(limit(serde_json::Value::Null).megabytes(), 25);
+        assert_eq!(n(u64::MAX.into()).attachment_bytes, Limits::CEILING);
+    }
 }

@@ -252,6 +252,8 @@ impl ChatHandle {
                 "community_creation": super::creation::policy_json(&policy),
                 "can_create_community": can_create,
             },
+            // What this server takes of the conversations it hosts.
+            "limits": { "attachment_bytes": state.settings().max_attachment_bytes },
             "fid": caller.fid, "session_id": caller.session, "communities": communities,
             "dms": dms, "read_states": readstate::all_read_states(state, &caller.fid).await?,
             "groups": mls::entitled_groups(state, caller, None).await?, "presences": presences,

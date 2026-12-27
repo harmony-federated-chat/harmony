@@ -75,7 +75,7 @@ pub use message::{
 pub use model::EvidenceView;
 pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
-    Member, NewChannel, NewInvite, NewRole, OldBackup, Overwrite, Paged, Presence, Profile,
+    Limits, Member, NewChannel, NewInvite, NewRole, OldBackup, Overwrite, Paged, Presence, Profile,
     ReadPosition, ReadReceiptPrefs, ReadState, Ready, Report, Role, ServerInfo, Space, VaultStatus,
 };
 pub use moderation::{

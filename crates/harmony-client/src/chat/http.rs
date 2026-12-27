@@ -270,7 +270,29 @@ impl Api {
 
     pub(crate) async fn get_bytes(&self, path: &str) -> ChatResult<Vec<u8>> {
         let response = self.send(Method::GET, path, &[], Body::Download).await?;
-        Ok(response.bytes().await?.to_vec())
+        download(response, super::model::Limits::CEILING).await
+    }
+}
+
+/// The body of a download of at most `limit` bytes: no server makes this device hold more.
+async fn download(response: reqwest::Response, limit: u64) -> ChatResult<Vec<u8>> {
+    let too_large = || ChatError::protocol("the download is too large");
+    if response.content_length().is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    // A browser has no pieces to count: it goes by the announced length.
+    #[cfg(target_arch = "wasm32")]
+    return Ok(response.bytes().await?.to_vec());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (mut response, mut all) = (response, Vec::new());
+        while let Some(piece) = response.chunk().await? {
+            if (all.len() + piece.len()) as u64 > limit {
+                return Err(too_large());
+            }
+            all.extend_from_slice(&piece);
+        }
+        Ok(all)
     }
 }
 
