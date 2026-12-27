@@ -2305,11 +2305,14 @@ async fn public_images_become_avatars_and_community_icons() {
     assert_eq!(&stored[..4], b"RIFF");
     assert_eq!(&stored[8..12], b"WEBP");
     let profile = alice.c().set_avatar(Some(&id)).await.unwrap();
-    assert_eq!(profile.avatar.as_deref(), Some(id.as_str()));
+    // This client had the bytes, so it signed the picture with their hash.
+    let pinned = harmony_core::profile::picture::pin(&id, &stored);
+    assert_eq!(profile.avatar.as_deref(), Some(pinned.as_str()));
     assert_eq!(
         alice.c().get_profile(&fid).await.unwrap().avatar.as_deref(),
-        Some(id.as_str())
+        Some(pinned.as_str())
     );
+    assert_eq!(alice.c().download_image(&pinned).await.unwrap(), stored);
     let community = alice
         .c()
         .set_community_icon(&community_id, Some(&id))
