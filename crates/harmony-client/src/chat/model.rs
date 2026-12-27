@@ -327,6 +327,7 @@ pub struct ReadReceiptPrefs {
 }
 
 /// A profile (§2.8).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Profile {
     /// FID.
@@ -334,7 +335,8 @@ pub struct Profile {
     /// Display name.
     #[serde(default)]
     pub display_name: Option<String>,
-    /// Avatar image ID.
+    /// Avatar, for `ChatClient::download_actor_image`: an image ID, with the picture's hash if the
+    /// actor signed it (spec §2.11.8).
     #[serde(default)]
     pub avatar: Option<String>,
     /// Automated actor.
@@ -343,12 +345,34 @@ pub struct Profile {
     /// About text, plain (spec §2.11.1).
     #[serde(default)]
     pub bio: Option<String>,
-    /// Banner image ID (spec §2.11.1).
+    /// Banner (spec §2.11.1), like `avatar`.
     #[serde(default)]
     pub banner: Option<String>,
     /// When the account was made on its server (ms), if the server says (spec §2.11.1).
     #[serde(default)]
     pub created_at: Option<u64>,
+    /// `display_name` is the name of the account, from the login service or an administrator, not
+    /// one that the actor chose.
+    #[serde(default)]
+    pub name_from_account: bool,
+    /// The signed form as the server sent it, before this client checked it. The fields of a
+    /// checked profile are what counts.
+    #[serde(default, skip_serializing)]
+    pub signed: Option<Value>,
+    /// Whether the fields are the actor's own word (spec §2.11.7). This client's finding, never
+    /// the server's.
+    #[serde(skip_deserializing)]
+    pub state: super::ProfileState,
+    /// Why it is not verified, or what else there is to say.
+    #[serde(skip_deserializing)]
+    pub problem: Option<super::ProfileProblem>,
+    /// Verified, but the server serves an older copy than the one shown here.
+    #[serde(skip_deserializing)]
+    pub outdated: bool,
+    /// Whether `display_name` is signed: not if the state is another than verified, nor for
+    /// the name of the account.
+    #[serde(skip_deserializing)]
+    pub name_signed: bool,
 }
 
 /// A space-list entry (§5.2).

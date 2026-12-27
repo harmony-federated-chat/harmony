@@ -38,7 +38,8 @@ impl<S: ClientStorage> ChatClient<S> {
     // ---- images ------------------------------------------------------------------
 
     /// Uploads a public image (PNG, JPEG or WebP, at most 2 MiB) and returns its ID, to use as
-    /// an avatar or a community icon.
+    /// an avatar or a community icon. For a picture of the actor or a persona use
+    /// [`Self::upload_picture`], or it is not signed until it was shown.
     ///
     /// # Errors
     ///
@@ -53,7 +54,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the image does not exist.
     pub async fn download_image(&self, id: &str) -> ChatResult<Vec<u8>> {
-        self.api().get_bytes(&api_path!("/images/{}", id)).await
+        let bytes = super::signed_profiles::picture(self.api(), id).await?;
+        self.inner.own_profile.picture_shown(id, &bytes);
+        Ok(bytes)
     }
 
     /// The bytes of a public image kept by the server that serves `scope` (a community, channel
@@ -66,11 +69,7 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(kept) = self.registry.emoji.image(scope, id) {
             return Ok(kept.bytes);
         }
-        let bytes = self
-            .on_id(scope)
-            .api
-            .get_bytes(&api_path!("/images/{}", id))
-            .await?;
+        let bytes = super::signed_profiles::picture(&self.on_id(scope).api, id).await?;
         if self.registry.emoji.has(scope, id) {
             self.keep_emoji_image(scope, id, &bytes);
         }
@@ -83,14 +82,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn set_avatar(&self, image: Option<&str>) -> ChatResult<Profile> {
-        self.api()
-            .typed(
-                Method::PATCH,
-                "/me/profile",
-                &[],
-                Some(&json!({ "avatar": image })),
-            )
-            .await
+        self.edit_profile(super::ProfileEdit {
+            avatar: Some(image.map(str::to_owned)),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Sets a community's icon to an uploaded image, or removes it (`None`).

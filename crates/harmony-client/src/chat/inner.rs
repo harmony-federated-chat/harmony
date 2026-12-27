@@ -180,6 +180,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     group_changed: Notify,
     /// Certificate lookups for personas that are not waited for any more.
     pub(crate) slow_lookups: super::profiles::SlowLookups,
+    /// The actor's own profile: what may be signed of it, and how far that is.
+    pub(super) own_profile: super::signed_profiles::Own,
     history_asked: StdMutex<HashMap<String, Instant>>,
     /// The channels whose keys are about to be asked for.
     history_due: StdMutex<HashSet<String>>,
@@ -474,6 +476,7 @@ impl<S: ClientStorage> Inner<S> {
             told: StdMutex::default(),
             group_changed: Notify::new(),
             slow_lookups: super::profiles::SlowLookups::default(),
+            own_profile: super::signed_profiles::Own::default(),
             history_asked: StdMutex::default(),
             history_due: StdMutex::default(),
             history_waiting: StdMutex::default(),
@@ -1518,6 +1521,7 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn dispatch(self: &Arc<Self>, name: &str, data: &Value) -> ChatResult<()> {
         tracing::debug!(event = %name, fid = %self.me.fid, session = %self.me.session_id, "chat event");
         let own;
@@ -1588,6 +1592,10 @@ impl<S: ClientStorage> Inner<S> {
                 Ok(())
             }
             "history.update" => Ok(()),
+            "profile.update" if self.home => {
+                self.own_profile_soon(parse(data, "profile.update")?);
+                Ok(())
+            }
             _ => {
                 match name {
                     "message.delete" => self.drop_waiting(data),
@@ -1891,7 +1899,11 @@ impl<S: ClientStorage> Inner<S> {
         if let Some(registry) = self.registry.upgrade() {
             registry.emoji.forget_all();
         }
+        let own_profile = ready.profile.clone();
         self.emit(Event::Ready(Box::new(ready)));
+        if let Some(profile) = own_profile {
+            self.own_profile_soon(profile);
+        }
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);
             // Offer a commitment, so that an approved device can compare codes with this one.

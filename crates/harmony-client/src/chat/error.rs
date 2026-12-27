@@ -36,6 +36,8 @@ pub enum ChatErrorCode {
     GroupPending,
     /// `COMMIT_CONFLICT`.
     CommitConflict,
+    /// `STALE_PROFILE`: another device signed a newer profile (§2.11.7).
+    StaleProfile,
     /// `NOT_ENTITLED`.
     NotEntitled,
     /// `ALREADY_EXISTS`.
@@ -89,6 +91,7 @@ impl ChatErrorCode {
             "STALE_EPOCH" => Self::StaleEpoch,
             "GROUP_PENDING" => Self::GroupPending,
             "COMMIT_CONFLICT" => Self::CommitConflict,
+            "STALE_PROFILE" => Self::StaleProfile,
             "NOT_ENTITLED" => Self::NotEntitled,
             "ALREADY_EXISTS" => Self::AlreadyExists,
             "INVITE_INVALID" => Self::InviteInvalid,
@@ -146,6 +149,10 @@ pub enum ChatError {
     /// The end-to-end encryption engine refused something.
     #[error("encryption: {0}")]
     Crypto(String),
+    /// The server handed out another picture than the one whose hash was signed (§2.11.8). It must
+    /// not be shown.
+    #[error("the picture is not the one that was signed")]
+    WrongPicture,
     /// The local key storage failed.
     #[error("storage: {0}")]
     Storage(String),

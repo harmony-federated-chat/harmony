@@ -43,6 +43,7 @@ mod renew;
 mod revoke;
 mod scope;
 mod senders;
+mod signed_profiles;
 mod spaces;
 mod status;
 mod storage;
@@ -96,6 +97,10 @@ pub use revoke::{
     signed_out_by, signed_out_trace,
 };
 pub use senders::{set_max_marks, set_sender_wait};
+pub use signed_profiles::{
+    OwnProfile, ProfileEdit, ProfileField, ProfileProblem, ProfileState, ShownProfile,
+    UploadedPicture,
+};
 pub use spaces::UnavailableHost;
 pub use status::{Activity, ActivityKind, CustomStatus, StatusEmoji, StatusUpdate, UserStatus};
 #[cfg(not(target_arch = "wasm32"))]

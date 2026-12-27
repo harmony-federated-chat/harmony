@@ -48,7 +48,10 @@ const MAX_FOLDER_NAME: usize = 32;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/actors/{fid}/profile", get(profile))
-        .route("/me/profile", axum::routing::patch(update_profile).put(put_signed))
+        .route(
+            "/me/profile",
+            axum::routing::patch(update_profile).put(put_signed),
+        )
         .route("/me/spaces", get(spaces))
         .route("/me/spaces/{key}", put(put_space).delete(delete_space))
         .route("/me/blocks", get(blocks))
@@ -385,7 +388,11 @@ async fn announce_profile(state: &ChatState, fid: &str) -> ChatResult<Json<Value
     // The actor's other devices show the new name and picture without a restart.
     let fid = fid.to_owned();
     state
-        .publish(std::slice::from_ref(&fid), "profile.update", profile.clone())
+        .publish(
+            std::slice::from_ref(&fid),
+            "profile.update",
+            profile.clone(),
+        )
         .await;
     Ok(Json(profile))
 }

@@ -42,6 +42,21 @@ pub struct Signer {
 }
 
 impl Signer {
+    /// Who signed something that is no envelope, such as a profile, with the key of `cert`.
+    #[must_use]
+    pub fn new(
+        fid: harmony_core::fid::Fid,
+        session_id: harmony_core::session_id::SessionId,
+        cert: &harmony_core::certs::IdCert,
+        signed_ms: u64,
+    ) -> Self {
+        Self {
+            device: DeviceId { fid, session_id },
+            key: cert.public_key().fingerprint(),
+            sent_ms: signed_ms,
+        }
+    }
+
     /// Who signed it.
     #[must_use]
     pub fn author(&self) -> String {

@@ -41,12 +41,12 @@ fn now() -> u64 {
 
 fn signed_at(u: &User, name: &str, avatar: Option<String>, version: u64, at: u64) -> Value {
     let statement = ProfileStatement::new(
-        u.fid.parse().unwrap(),
-        u.session.parse().unwrap(),
+        &u.fid.parse().unwrap(),
+        &u.session.parse().unwrap(),
         &Serial::from_decimal(&u.serial).unwrap(),
         version,
         at,
-        PersonaProfile::new(Some(name.into()), None, avatar, None).unwrap(),
+        &PersonaProfile::new(Some(name.into()), None, avatar, None).unwrap(),
     )
     .unwrap();
     serde_json::to_value(SignedProfile::sign(&u.key, statement).unwrap()).unwrap()
@@ -191,7 +191,11 @@ async fn bad_profiles_are_refused() {
             signed_at(&alice, "Alice", None, 10, now() + 400),
             "VALIDATION_FAILED",
         ),
-        ("nonsense", json!({ "display_name": "A" }), "VALIDATION_FAILED"),
+        (
+            "nonsense",
+            json!({ "display_name": "A" }),
+            "VALIDATION_FAILED",
+        ),
     ] {
         let (status, answer) = w.put(&alice, "/me/profile", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");

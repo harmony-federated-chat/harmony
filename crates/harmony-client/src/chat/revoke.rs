@@ -1340,6 +1340,7 @@ impl<S: ClientStorage> ChatClient<S> {
         inner.owe_sign_out(&target.sessions, true).await?;
         let key = inner.after_sign_out(&target).await;
         inner.look_at_unsure_soon();
+        inner.sign_profile_again_soon(target.sessions);
         key
     }
 
@@ -1375,8 +1376,10 @@ impl<S: ClientStorage> ChatClient<S> {
             others: true,
             ..Target::default()
         };
-        let key = inner.after_sign_out(&target).await?;
+        let key = inner.after_sign_out(&target).await;
         inner.look_at_unsure_soon();
+        inner.sign_profile_again_soon(target.sessions);
+        let key = key?;
         Ok(OthersSignedOut { count, key })
     }
 
@@ -1439,6 +1442,7 @@ impl<S: ClientStorage> ChatClient<S> {
             self.inner.owe_sign_out(&taken.sessions, true).await?;
             self.inner.tell_pending(&*self.engine().lock().await)?;
         }
+        self.inner.sign_profile_again_soon(taken.sessions.clone());
         Ok(LostReport {
             key: taken.key,
             sessions: taken.sessions.into_iter().collect(),
@@ -1467,6 +1471,7 @@ impl<S: ClientStorage> ChatClient<S> {
             return Err(why);
         }
         self.inner.retire_elsewhere_soon(sessions.clone());
+        self.inner.sign_profile_again_soon(sessions.clone());
         let mut key = KeyRemoval::Pending;
         let mut backup = None;
         // Perhaps only the answer was lost.

@@ -370,10 +370,6 @@ impl<S: ClientStorage> ChatClient<S> {
         &self.inner.api
     }
 
-    pub(super) fn resolver(&self) -> &(dyn CertResolver + Send + Sync) {
-        &*self.inner.resolver
-    }
-
     pub(super) fn engine(&self) -> &tokio::sync::Mutex<E2eeEngine<S>> {
         &self.inner.engine
     }
@@ -2571,13 +2567,15 @@ impl<S: ClientStorage> ChatClient<S> {
 
     // ---- profile and spaces ----------------------------------------------------------
 
-    /// A profile; `fid` must be provided by the server.
+    /// A profile from the server of `fid`, checked against the actor's certificates
+    /// ([`Profile::state`], spec §2.11.7). It waits a few seconds for them at most.
     ///
     /// # Errors
     ///
     /// `NOT_FOUND` for unknown actors.
     pub async fn get_profile(&self, fid: &str) -> ChatResult<Profile> {
-        self.provider_api(fid)
+        let profile = self
+            .provider_api(fid)
             .await?
             .typed(
                 Method::GET,
@@ -2585,7 +2583,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 &[],
                 None,
             )
-            .await
+            .await?;
+        Ok(self.inner.check_profile(fid, profile).await)
     }
 
     /// The API of the server that provides `fid`: a profile and its public images live on the
@@ -2605,14 +2604,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn update_profile(&self, display_name: Option<Option<&str>>) -> ChatResult<Profile> {
-        let mut body = json!({});
-        if let Some(n) = display_name {
-            body["display_name"] = json!(n);
-        }
-        self.inner
-            .api
-            .typed(Method::PATCH, "/me/profile", &[], Some(&body))
-            .await
+        self.edit_profile(super::ProfileEdit {
+            display_name: display_name.map(|n| n.map(str::to_owned)),
+            ..Default::default()
+        })
+        .await
     }
 
     /// The space list (§5.2).

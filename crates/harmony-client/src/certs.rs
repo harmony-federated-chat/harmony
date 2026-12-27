@@ -223,17 +223,30 @@ impl Shared {
     }
 }
 
+/// What the certificates of a session are filed under: a session ID has no space in it.
+fn key_of(fid: &Fid, session: &SessionId, at: Option<u64>) -> Key {
+    let session = at.map_or_else(|| session.to_string(), |at| format!("{session} {at}"));
+    (fid.to_string(), session)
+}
+
 /// Fetches one session's certificates and files the answer.
 /// `queued` is set while the fetch waits for one of the places all domains share.
-async fn resolve(shared: Arc<Shared>, fid: Fid, session: SessionId, queued: Arc<AtomicBool>) {
+/// `at`: those of that time, instead of the present ones.
+async fn resolve(
+    shared: Arc<Shared>,
+    fid: Fid,
+    session: SessionId,
+    at: Option<u64>,
+    queued: Arc<AtomicBool>,
+) {
     // The domain's own place first, so that its queue takes none of the shared ones.
     let domain = shared.places_of(fid.domain());
     let _of_domain = domain.acquire().await;
     queued.store(true, Ordering::Relaxed);
     let _permit = shared.fetches.acquire().await;
     queued.store(false, Ordering::Relaxed);
-    let result = fetch(&shared, &fid, &session).await;
-    let key = (fid.to_string(), session.to_string());
+    let result = fetch(&shared, &fid, &session, at).await;
+    let key = key_of(&fid, &session, at);
     let entry = match result {
         Ok(Some((certs, ttl))) => Entry::Found {
             certs: Box::new(certs),
@@ -498,7 +511,22 @@ impl CertResolver for HttpCertResolver {
     }
 
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts> {
-        let key = (fid.to_string(), session_id.to_string());
+        self.look_up(fid, session_id, None)
+    }
+
+    fn session_certs_at(&self, fid: &Fid, session_id: &SessionId, at: u64) -> Lookup<SessionCerts> {
+        // The server answers for no time that it takes for the future.
+        let latest = now_secs().saturating_sub(SKEW_SECS);
+        if at > latest {
+            return self.session_certs(fid, session_id);
+        }
+        self.look_up(fid, session_id, Some(at))
+    }
+}
+
+impl HttpCertResolver {
+    fn look_up(&self, fid: &Fid, session_id: &SessionId, at: Option<u64>) -> Lookup<SessionCerts> {
+        let key = key_of(fid, session_id, at);
         if let Some(answer) = self.cached(&key) {
             return answer;
         }
@@ -514,6 +542,7 @@ impl CertResolver for HttpCertResolver {
                 Arc::clone(&self.shared),
                 fid.clone(),
                 session_id.clone(),
+                at,
                 Arc::clone(&queued),
             );
             #[cfg(not(target_arch = "wasm32"))]
@@ -532,6 +561,7 @@ async fn fetch(
     shared: &Shared,
     fid: &Fid,
     session: &SessionId,
+    past: Option<u64>,
 ) -> Result<Option<(SessionCerts, Duration)>, String> {
     // The server certificate names the bare domain; the server is reached at the actor's
     // host, `domain` or `domain:port` (core §3.1).
@@ -553,9 +583,9 @@ async fn fetch(
         .await?
         .ok_or("the server has no certificate")?;
     check_server_cert(domain, &home, now)?;
-    let mut bundles = actor_bundles(shared, &base, fid, None).await?;
+    let mut bundles = actor_bundles(shared, &base, fid, past).await?;
     bundles.retain(|b| b.cert.session_id() == Some(session));
-    if bundles.is_empty() {
+    if bundles.is_empty() && past.is_none() {
         // Invalidated certificates only show in a point-in-time query.
         bundles = actor_bundles(shared, &base, fid, Some(now.saturating_sub(SKEW_SECS))).await?;
         bundles.retain(|b| b.cert.session_id() == Some(session));
@@ -569,7 +599,7 @@ async fn fetch(
             continue;
         }
         // The home server's clock may be a little ahead of ours.
-        let at = now.max(b.cache.not_valid_before.min(now + SKEW_SECS));
+        let at = past.unwrap_or_else(|| now.max(b.cache.not_valid_before.min(now + SKEW_SECS)));
         if b.cert.verify(&home.cert, at).is_err() || b.cache.verify(&b.cert, &home.cert).is_err() {
             tracing::warn!(%fid, "ignoring a certificate that does not verify");
             continue;
@@ -577,7 +607,9 @@ async fn fetch(
         if let Some(t) = b.cache.invalidated_at {
             revoked = Some(revoked.map_or(t, |r| r.min(t)));
         }
-        until = until.min(b.cache.not_valid_after);
+        if past.is_none() {
+            until = until.min(b.cache.not_valid_after);
+        }
         certs.push(b.cert);
     }
     if certs.is_empty() {

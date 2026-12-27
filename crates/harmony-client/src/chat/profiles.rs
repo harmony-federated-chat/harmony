@@ -8,14 +8,17 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use harmony_core::certs::IdCert;
+use harmony_core::fid::Fid;
 use harmony_core::persona::{PersonaCert, PersonaError, PersonaProfile};
+use harmony_core::session_id::SessionId;
 use harmony_e2ee::{CertResolver, Lookup};
 use reqwest::Method;
 use serde_json::json;
 
 use super::client::ChatClient;
 use super::error::ChatResult;
-use super::inner::ClientStorage;
+use super::inner::{ClientStorage, Inner};
 use super::model::{Channel, Community, CommunityView, JoinedCommunity, Profile};
 
 /// Why a persona certificate is not shown (§2.11.4). Only where [`Self::shows_account`] says so
@@ -62,28 +65,56 @@ impl PersonaRejected {
 pub(crate) struct SlowLookups(Mutex<HashSet<String>>);
 
 impl SlowLookups {
+    /// Whether nothing came in time for `key` before.
+    pub(super) fn is_slow(&self, key: &str) -> bool {
+        (self.0.lock().unwrap_or_else(PoisonError::into_inner)).contains(key)
+    }
+
+    pub(super) fn note(&self, key: String, slow: bool) {
+        let mut set = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slow {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+
     async fn session_certs(
         &self,
         resolver: &(dyn CertResolver + Send + Sync),
-        fid: &harmony_core::fid::Fid,
-        session: &harmony_core::session_id::SessionId,
+        fid: &Fid,
+        session: &SessionId,
         wait: Duration,
     ) -> Result<harmony_e2ee::SessionCerts, PersonaRejected> {
-        let key = format!("{fid} {session}");
+        self.answer(format!("{fid} {session}"), wait, || {
+            resolver.session_certs(fid, session)
+        })
+        .await
+        .ok_or(PersonaRejected::Unknown)
+    }
+
+    /// Asks until there is an answer, for `wait` at most, and only once if there was none for
+    /// `key` before.
+    pub(super) async fn answer<T>(
+        &self,
+        key: String,
+        wait: Duration,
+        ask: impl Fn() -> Lookup<T>,
+    ) -> Option<T> {
         let set = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let deadline = crate::rt::Instant::now() + wait;
         loop {
-            match resolver.session_certs(fid, session) {
-                Lookup::Found(certs) => {
+            match ask() {
+                Lookup::Found(found) => {
                     set().remove(&key);
-                    return Ok(certs);
+                    return Some(found);
                 }
-                Lookup::NotFound => return Err(PersonaRejected::Unknown),
+                Lookup::NotFound => return None,
                 Lookup::Pending => {
                     let given_up = set().contains(&key);
                     if given_up || crate::rt::Instant::now() >= deadline {
                         set().insert(key);
-                        return Err(PersonaRejected::Unknown);
+                        return None;
                     }
                     crate::rt::sleep(Duration::from_millis(100)).await;
                 }
@@ -94,7 +125,7 @@ impl SlowLookups {
 
 /// The time a lookup that needs the network may take before it gives up (the resolver fetches
 /// in the background and answers `Pending` meanwhile).
-const LOOKUP_WAIT: Duration = Duration::from_secs(4);
+pub(super) const LOOKUP_WAIT: Duration = Duration::from_secs(4);
 
 /// Signs the persona certificate for a place named by its scope (`chat:<id>`, `dm:<id>`).
 /// An error is the reason it could not be signed.
@@ -108,6 +139,45 @@ pub(super) fn new_dm_id() -> String {
     (0..26)
         .map(|i| CROCKFORD[usize::try_from((value >> (5 * (25 - i))) & 31).unwrap_or(0)] as char)
         .collect()
+}
+
+impl<S: ClientStorage> Inner<S> {
+    /// The ID-Cert `serial` with which `session` of `fid` signed at `issued_at` (seconds), also if
+    /// it ran out since: valid then, as for a message sent then, and of a session not revoked by
+    /// then. With it whether the session is revoked now.
+    pub(super) async fn signer_cert(
+        &self,
+        fid: &Fid,
+        session: &SessionId,
+        serial: &str,
+        issued_at: u64,
+    ) -> Result<(IdCert, bool), PersonaRejected> {
+        let named = |certs: &harmony_e2ee::SessionCerts| {
+            (certs.certs.iter())
+                .find(|c| c.serial().to_decimal() == serial)
+                .cloned()
+        };
+        let (slow, resolver) = (&self.slow_lookups, &*self.resolver);
+        let deadline = crate::rt::Instant::now() + LOOKUP_WAIT;
+        let present = slow
+            .session_certs(resolver, fid, session, LOOKUP_WAIT)
+            .await;
+        let mut found = present.ok().and_then(|certs| Some((named(&certs)?, certs)));
+        if found.is_none() {
+            let rest = deadline.saturating_duration_since(crate::rt::Instant::now());
+            let key = format!("{fid} {session} {issued_at}");
+            let ask = || resolver.session_certs_at(fid, session, issued_at);
+            let past = slow.answer(key, rest, ask).await;
+            found = past.and_then(|certs| Some((named(&certs)?, certs)));
+        }
+        let (id_cert, certs) = found.ok_or(PersonaRejected::Unknown)?;
+        let revoked_by_then =
+            (certs.revoked_at).is_some_and(|r| r <= issued_at.saturating_mul(1000));
+        if id_cert.verify(&certs.home_server, issued_at).is_err() || revoked_by_then {
+            return Err(PersonaRejected::Untrusted);
+        }
+        Ok((id_cert, certs.revoked_at.is_some()))
+    }
 }
 
 impl<S: ClientStorage> ChatClient<S> {
@@ -215,16 +285,19 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// The bytes of a public image kept by the provider of `fid` (its avatar, banner or a
-    /// persona's), which may be another server.
+    /// persona's), which may be another server. If `id` has the picture's hash (§2.11.8), the
+    /// bytes are the ones that were signed. Of the actor's own pictures they count as shown to
+    /// the user.
     ///
     /// # Errors
     ///
-    /// If the provider cannot be reached or has no such image.
+    /// [`ChatError::WrongPicture`](super::ChatError::WrongPicture) if they are others, and if the provider cannot be reached or has no such image.
     pub async fn download_actor_image(&self, fid: &str, id: &str) -> ChatResult<Vec<u8>> {
-        self.provider_api(fid)
-            .await?
-            .get_bytes(&api_path!("/images/{}", id))
-            .await
+        let bytes = super::signed_profiles::picture(&self.provider_api(fid).await?, id).await?;
+        if fid == self.inner.me.fid {
+            self.inner.own_profile.picture_shown(id, &bytes);
+        }
+        Ok(bytes)
     }
 
     /// Sets this actor's bio (plain text, at most 256 characters), or clears it (`None`).
@@ -233,14 +306,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn set_bio(&self, bio: Option<&str>) -> ChatResult<Profile> {
-        self.api()
-            .typed(
-                Method::PATCH,
-                "/me/profile",
-                &[],
-                Some(&json!({ "bio": bio })),
-            )
-            .await
+        self.edit_profile(super::ProfileEdit {
+            bio: Some(bio.map(str::to_owned)),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Sets this actor's banner to an uploaded image, or removes it (`None`).
@@ -249,14 +319,11 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn set_banner(&self, image: Option<&str>) -> ChatResult<Profile> {
-        self.api()
-            .typed(
-                Method::PATCH,
-                "/me/profile",
-                &[],
-                Some(&json!({ "banner": image })),
-            )
-            .await
+        self.edit_profile(super::ProfileEdit {
+            banner: Some(image.map(str::to_owned)),
+            ..Default::default()
+        })
+        .await
     }
 
     /// Sets a community's banner to an uploaded image, or removes it (`None`).
@@ -341,24 +408,10 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         let now = super::now_ms() / 1000;
         st.check_validity(now).map_err(PersonaRejected::Time)?;
-        let certs = self
+        let (id_cert, _) = self
             .inner
-            .slow_lookups
-            .session_certs(self.resolver(), st.fid(), st.session_id(), LOOKUP_WAIT)
+            .signer_cert(st.fid(), st.session_id(), st.cert_serial(), st.issued_at())
             .await?;
-        let id_cert = certs
-            .certs
-            .iter()
-            .find(|c| c.serial().to_decimal() == st.cert_serial())
-            .ok_or(PersonaRejected::Unknown)?;
-        // Valid when the persona was issued, as for a message sent then.
-        if id_cert.verify(&certs.home_server, st.issued_at()).is_err()
-            || certs
-                .revoked_at
-                .is_some_and(|r| r <= st.issued_at().saturating_mul(1000))
-        {
-            return Err(PersonaRejected::Untrusted);
-        }
         cert.verify_key(id_cert.public_key())
             .map_err(|_| PersonaRejected::BadSignature)?;
         Ok(st.profile().clone())
@@ -368,8 +421,6 @@ impl<S: ClientStorage> ChatClient<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harmony_core::fid::Fid;
-    use harmony_core::session_id::SessionId;
 
     #[test]
     fn only_a_certificate_past_its_time_shows_the_account() {

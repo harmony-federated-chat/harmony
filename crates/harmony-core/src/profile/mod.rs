@@ -122,12 +122,12 @@ impl ProfileStatement {
     /// [`ProfileError::Malformed`] for a picture without a hash ([`picture::pin`]) or a version
     /// that is 0 or too high for `issued_at`.
     pub fn new(
-        fid: Fid,
-        session_id: SessionId,
+        fid: &Fid,
+        session_id: &SessionId,
         cert_serial: &Serial,
         version: u64,
         issued_at: u64,
-        profile: PersonaProfile,
+        profile: &PersonaProfile,
     ) -> Result<Self, ProfileError> {
         Self::from_value(json!({
             "context": STATEMENT_CONTEXT,

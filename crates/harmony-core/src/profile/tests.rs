@@ -20,12 +20,12 @@ fn fields(name: &str) -> PersonaProfile {
 
 fn statement(name: &str, version: u64) -> ProfileStatement {
     ProfileStatement::new(
-        "alice@example.org".parse().unwrap(),
-        "s1".parse().unwrap(),
+        &"alice@example.org".parse().unwrap(),
+        &"s1".parse().unwrap(),
         &Serial::from_decimal("7").unwrap(),
         version,
         NOW,
-        fields(name),
+        &fields(name),
     )
     .unwrap()
 }
@@ -125,12 +125,12 @@ fn the_future_is_refused() {
 fn a_statement_dated_back_cannot_have_a_high_version() {
     let build = |version, issued_at| {
         ProfileStatement::new(
-            "alice@example.org".parse().unwrap(),
-            "s1".parse().unwrap(),
+            &"alice@example.org".parse().unwrap(),
+            &"s1".parse().unwrap(),
             &Serial::from_decimal("7").unwrap(),
             version,
             issued_at,
-            fields("Alice"),
+            &fields("Alice"),
         )
     };
     assert!(build((NOW + 300) * 1000, NOW).is_ok());

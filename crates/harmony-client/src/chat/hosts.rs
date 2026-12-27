@@ -343,6 +343,11 @@ impl<S: ClientStorage> Drop for Registry<S> {
 }
 
 impl<S: ClientStorage> Registry<S> {
+    /// The session's identity key and its current ID-Cert.
+    pub(crate) fn identity(&self) -> ChatResult<(SigningKey, IdCert)> {
+        self.home_tokens.identity()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         home_domain: String,

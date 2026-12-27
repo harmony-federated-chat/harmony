@@ -47,6 +47,13 @@ pub trait CertResolver {
     /// The certificates of `(fid, session_id)`.
     fn session_certs(&self, fid: &Fid, session_id: &SessionId) -> Lookup<SessionCerts>;
 
+    /// The certificates that `(fid, session_id)` had at `at` (seconds), for what was signed with
+    /// one that has run out since. A resolver that knows only the present answers with that.
+    fn session_certs_at(&self, fid: &Fid, session_id: &SessionId, at: u64) -> Lookup<SessionCerts> {
+        let _ = at;
+        self.session_certs(fid, session_id)
+    }
+
     /// The device approval statements of `fid` (§4.2.7), from the actor's provider. Asked
     /// when `session_id` must be approved; an implementation that caches fetches again when
     /// its copy does not name `session_id` and is more than a few seconds old, so that a
