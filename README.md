@@ -97,6 +97,7 @@ Work happens in this order:
 | `harmony-client` | `crates/harmony-client` | Client library: sign-in, gateway, chat, federation | Apache-2.0 OR MIT |
 | `harmony-markdown` | `crates/harmony-markdown` | The chat Markdown subset, shared by the apps | Apache-2.0 OR MIT |
 | `harmony-wasm` | `crates/harmony-wasm` | WebAssembly build of the Markdown renderer (the web client uses it) | Apache-2.0 OR MIT |
+| `harmony-push-wasm` | `crates/harmony-push-wasm` | WebAssembly module for the web client's service worker: reads what a push is about | Apache-2.0 OR MIT |
 | `harmony-server` | `crates/harmony-server` | Home server and community host (axum, PostgreSQL) | AGPL-3.0-or-later |
 
 More reading:

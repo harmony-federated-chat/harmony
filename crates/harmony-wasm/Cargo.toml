@@ -16,6 +16,11 @@ workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["app"]
+# The JavaScript interface of the app. `harmony-push-wasm` uses only the rest.
+app = []
+
 [dependencies]
 harmony-markdown = { path = "../harmony-markdown" }
 harmony-client = { path = "../harmony-client" }

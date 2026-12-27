@@ -629,6 +629,12 @@ impl<S: ClientStorage> Inner<S> {
         })
     }
 
+    /// The name in the newest statement of `fid` that this device verified, if it still counts.
+    pub(super) async fn remembered_name(&self, fid: &str) -> Option<String> {
+        let basis = self.known_basis(fid).await?;
+        get(basis.statement.profile(), ProfileField::DisplayName).map(str::to_owned)
+    }
+
     /// The newest statement of `fid` that this device verified.
     async fn newest_profile(&self, fid: &str) -> Option<ProfileStatement> {
         Self::stored_profile(self.engine.lock().await.storage(), fid)

@@ -40,6 +40,24 @@ pub(crate) struct FsatSource {
     limit: std::time::Duration,
 }
 
+/// The credentials for the server of `domain` at `server_url`, by a key trial that may take `limit`.
+pub(super) fn key_trial_tokens(
+    domain: &str,
+    server_url: &str,
+    home: Arc<dyn TokenSource>,
+    limit: std::time::Duration,
+) -> ChatResult<Arc<dyn TokenSource>> {
+    let http = super::http_client().map_err(ChatError::Transport)?;
+    Ok(Arc::new(FsatSource {
+        federation: FederationClient::new(http),
+        server_url: server_url.to_owned(),
+        domain: domain.to_owned(),
+        home,
+        cached: Mutex::new(None),
+        limit,
+    }))
+}
+
 /// Seconds before expiry at which the token is renewed.
 const RENEW_MARGIN: u64 = 60;
 

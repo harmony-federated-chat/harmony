@@ -5,6 +5,7 @@ target/
 crates/harmony-wasm/pkg/
 crates/harmony-highlight-wasm/pkg/
 crates/harmony-sframe-wasm/pkg/
+crates/harmony-push-wasm/pkg/
 .env
 .fed/
 crates/harmony-wasm/tests/node_modules/

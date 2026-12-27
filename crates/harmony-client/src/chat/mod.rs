@@ -37,6 +37,7 @@ mod members;
 mod message;
 mod model;
 mod moderation;
+mod peek;
 mod profiles;
 mod push;
 mod renew;
@@ -85,6 +86,7 @@ pub use moderation::{
     AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
     MentionLimit, NewMemberRule, RateRule,
 };
+pub use peek::{NoPreview, Peek, PeekLine, PeekNews};
 pub use profiles::{PersonaRejected, PersonaSigner};
 pub use push::{
     NotificationLevel, NotificationSetting, NotificationSettingChange, NotificationSettings,

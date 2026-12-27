@@ -56,6 +56,7 @@ build:
 	$(RUN) sh -ec 'cargo build --workspace; \
 		cargo build -p harmony-wasm --target wasm32-unknown-unknown; \
 		cargo build -p harmony-e2ee --target wasm32-unknown-unknown; \
+		cargo build -p harmony-push-wasm --target wasm32-unknown-unknown; \
 		CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 			cargo test -p harmony-sframe -p harmony-sframe-wasm --target wasm32-unknown-unknown'
 
@@ -98,7 +99,8 @@ smoke:
 
 # The JavaScript packages of harmony-wasm in crates/harmony-wasm/pkg, of the lazy-loaded code
 # highlighter in crates/harmony-highlight-wasm/pkg and of the media transform worker's SFrame in
-# crates/harmony-sframe-wasm/pkg (WASM_TARGET: web, bundler or nodejs; see wasm-bindgen). Built one
+# crates/harmony-sframe-wasm/pkg, and of the service worker's reader of pushes in
+# crates/harmony-push-wasm/pkg (WASM_TARGET: web, bundler or nodejs; see wasm-bindgen). Built one
 # after the other, so that the features of the other modules' dependencies don't change
 # harmony-wasm.
 WASM_TARGET ?= web
@@ -111,7 +113,10 @@ wasm-pkg:
 			/cache/target/wasm32-unknown-unknown/wasm/harmony_highlight_wasm.wasm; \
 		cargo build -p harmony-sframe-wasm --target wasm32-unknown-unknown --profile wasm; \
 		wasm-bindgen --target $(WASM_TARGET) --remove-name-section --remove-producers-section --out-dir crates/harmony-sframe-wasm/pkg \
-			/cache/target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm'
+			/cache/target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm; \
+		cargo build -p harmony-push-wasm --target wasm32-unknown-unknown --profile wasm; \
+		wasm-bindgen --target $(WASM_TARGET) --remove-name-section --remove-producers-section --out-dir crates/harmony-push-wasm/pkg \
+			/cache/target/wasm32-unknown-unknown/wasm/harmony_push_wasm.wasm'
 
 # End-to-end test of the WebAssembly client (sign-in, ID-Cert, gateway) under Node against the
 # compose stack, like the desktop smoke test.

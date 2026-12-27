@@ -194,6 +194,29 @@ impl<S: ClientStorage> Inner<S> {
             revoked: certs.revoked_at.is_some(),
         })
     }
+
+    /// [`ChatClient::verify_persona`].
+    pub(super) async fn verify_persona(
+        &self,
+        cert: &PersonaCert,
+        scope: &str,
+    ) -> Result<PersonaProfile, PersonaRejected> {
+        let st = cert.statement();
+        if st.scope() != scope {
+            return Err(PersonaRejected::WrongScope);
+        }
+        let now = super::now_ms() / 1000;
+        st.check_validity(now).map_err(PersonaRejected::Time)?;
+        let signer = self
+            .signer_cert(st.fid(), st.session_id(), st.cert_serial(), st.issued_at())
+            .await?;
+        if !signer.good {
+            return Err(PersonaRejected::Untrusted);
+        }
+        cert.verify_key(signer.cert.public_key())
+            .map_err(|_| PersonaRejected::BadSignature)?;
+        Ok(st.profile().clone())
+    }
 }
 
 impl<S: ClientStorage> ChatClient<S> {
@@ -418,22 +441,7 @@ impl<S: ClientStorage> ChatClient<S> {
         cert: &PersonaCert,
         scope: &str,
     ) -> Result<PersonaProfile, PersonaRejected> {
-        let st = cert.statement();
-        if st.scope() != scope {
-            return Err(PersonaRejected::WrongScope);
-        }
-        let now = super::now_ms() / 1000;
-        st.check_validity(now).map_err(PersonaRejected::Time)?;
-        let signer = self
-            .inner
-            .signer_cert(st.fid(), st.session_id(), st.cert_serial(), st.issued_at())
-            .await?;
-        if !signer.good {
-            return Err(PersonaRejected::Untrusted);
-        }
-        cert.verify_key(signer.cert.public_key())
-            .map_err(|_| PersonaRejected::BadSignature)?;
-        Ok(st.profile().clone())
+        self.inner.verify_persona(cert, scope).await
     }
 }
 

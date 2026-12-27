@@ -812,6 +812,73 @@ async fn a_push_subscription_anchored_on_a_dm_of_another_server_lands_at_that_se
     bob_c.close();
 }
 
+/// A push of another server is read there after a key trial. The app that starts later has a
+/// session of its own again, and what was read with then is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_of_another_server_is_read_at_that_server() {
+    let Some(pair) = pair().await else {
+        return;
+    };
+    let alice_c = &pair.alice.0;
+    // Carol's phone at b.test, whose state can be copied.
+    let carol = pair.nodes.1.actor("carol").await;
+    register_chat(&carol, &pair.urls["b.test"], &pair.nodes.1).await;
+    pair.directory.add(&pair.nodes.1, &carol);
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("state");
+    let copy = || MemoryStore::import(&std::fs::read(&path).unwrap()).unwrap();
+    let source = Arc::new(StaticTokenSource::new(
+        carol.hsat.clone(),
+        carol.key.clone(),
+        carol.cert.clone(),
+    ));
+    let mut config = ChatClientConfig::new(&pair.urls["b.test"]).unwrap();
+    config.host = "b.test".to_owned();
+    config.server_urls = pair.urls.clone();
+    let store = harmony_client::chat::FileStore::open(&path).unwrap();
+    let start = ChatClient::start(
+        config,
+        source.clone(),
+        store,
+        Arc::new(pair.directory.clone()),
+    );
+    let (phone, mut events) = start.await.unwrap();
+    let dm = alice_c.start_dm("carol@b.test").await.unwrap();
+    let request = expect_event(&mut events, |e| match e {
+        Event::DmRequest(r) => Some(r.id.clone()),
+        _ => None,
+    });
+    let request = request.await;
+    phone.accept_dm_request(&request).await.unwrap();
+    alice_c.send_text(&dm.id, "one").await.unwrap();
+    expect_text(&mut events, "one").await;
+
+    let push = harmony_client::chat::PushPayload {
+        v: 1,
+        kind: "dm".into(),
+        community_id: None,
+        channel_id: Some(dm.id.clone()),
+    };
+    let mut peek = harmony_client::chat::Peek::new(
+        &pair.urls["b.test"],
+        "b.test",
+        source,
+        copy(),
+        Arc::new(pair.directory.clone()),
+    )
+    .unwrap();
+    // The home server does not have the conversation.
+    assert!(peek.read(&push, None).await.is_err());
+    peek.connect_at("a.test", &pair.urls["a.test"])
+        .await
+        .unwrap();
+    let news = peek.read(&push, None).await.unwrap();
+    let last = news.lines.last().unwrap();
+    assert_eq!((last.by.as_str(), last.text.as_str()), ("alice", "one"));
+    phone.close();
+    alice_c.close();
+}
+
 /// Read receipts across servers (spec §2.10.1): Bob (b.test) reads in a DM and in a community
 /// hosted on a.test; Alice sees his positions, and Bob's opt-out is enforced by a.test.
 #[tokio::test(flavor = "multi_thread")]

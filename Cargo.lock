@@ -1428,6 +1428,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-push-wasm"
+version = "0.0.0"
+dependencies = [
+ "harmony-client",
+ "harmony-e2ee",
+ "harmony-wasm",
+ "js-sys",
+ "reqwest",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "harmony-server"
 version = "0.0.0"
 dependencies = [

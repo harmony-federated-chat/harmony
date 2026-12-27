@@ -117,7 +117,7 @@ impl Subscriber for ConsoleSubscriber {
 }
 
 /// The browser console as sink, and the JavaScript `setLogLevel`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 mod js {
     use tracing::Level;
     use wasm_bindgen::prelude::wasm_bindgen;

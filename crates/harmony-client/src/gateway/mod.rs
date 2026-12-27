@@ -182,6 +182,13 @@ pub struct GatewayClient {
 }
 
 impl GatewayClient {
+    /// A client without a connection, for a reader that needs none: commands go nowhere.
+    pub(crate) fn nowhere() -> Self {
+        Self {
+            commands: mpsc::unbounded_channel().0,
+        }
+    }
+
     /// Starts a client on `connector`. Natively it must run inside a Tokio runtime; on wasm32
     /// it runs on the browser's event loop.
     pub fn connect<C: Connector>(

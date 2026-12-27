@@ -1,27 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Harmony contributors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod account;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod admin;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod chat;
 pub mod chat_json;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", feature = "app"), test))]
 mod ended;
 pub mod events;
 pub mod keystore;
 pub mod localstore;
 pub mod logger;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod prf;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod voice;
 pub mod voice_json;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod web;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 pub mod webstore;
 
 /// The crate version, as set in `Cargo.toml`.
@@ -92,7 +92,7 @@ pub fn flagging_rule(rules_json: &str, text: &str) -> Option<String> {
 
 /// The JavaScript names of the functions above (`parseMarkdown`, `markdownPlainText`,
 /// `blockingRule`, `flaggingRule`).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "app"))]
 mod js {
     use wasm_bindgen::prelude::wasm_bindgen;
 

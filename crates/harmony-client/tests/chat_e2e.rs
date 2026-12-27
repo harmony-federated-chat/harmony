@@ -28,9 +28,10 @@ use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatErrorCode, ChatEvents,
     CustomStatus, Event, FileStore, FileStoreStop, IceServer, JoinOptions, KeyUpdate, Limits,
     LocalOffer, LocalTrack, MediaFactory, MediaState, Message, MessageContent, MessageDraft,
-    MessageQuery, ModerationPatch, NewChannel, NewInvite, NotificationLevel, NotificationUpdate,
-    PeerMedia, Pending, Renewals, RenewingTokenSource, SessionEvent, StaticTokenSource,
-    StatusEmoji, StatusUpdate, TokenSource, VoiceEvent, generate_push_keys,
+    MessageQuery, ModerationPatch, NewChannel, NewInvite, NoPreview, NotificationLevel,
+    NotificationUpdate, Peek, PeekNews, PeerMedia, Pending, PushPayload, Renewals,
+    RenewingTokenSource, SessionEvent, StaticTokenSource, StatusEmoji, StatusUpdate, TokenSource,
+    VoiceEvent, generate_push_keys,
 };
 use harmony_client::login::StepUpPrompt;
 use harmony_core::certs::{IdCert, IdCsr, Serial, ValidityPeriod};
@@ -9404,4 +9405,267 @@ async fn a_lost_answer_to_a_new_group_does_not_leave_it_unasked() {
     alice.stop();
     bob.stop();
     carol.stop();
+}
+
+// ---- what a push is about, read while the app is closed ------------------------------
+
+/// A reader on a copy of what `dev` has stored, as a service worker makes one.
+fn peek(w: &World, dev: &Dev) -> Peek {
+    let file = std::fs::read(FileStore::path_for(&dev.dir, &dev.fid, &dev.session)).unwrap();
+    Peek::new(
+        &w.url,
+        DOMAIN,
+        dev.source.clone(),
+        harmony_e2ee::MemoryStore::import(&file).unwrap(),
+        Arc::new(w.directory.clone()),
+    )
+    .unwrap()
+}
+
+fn push(kind: &str, community: Option<&str>, channel: &str) -> PushPayload {
+    PushPayload {
+        v: 1,
+        kind: kind.to_owned(),
+        community_id: community.map(str::to_owned),
+        channel_id: Some(channel.to_owned()),
+    }
+}
+
+fn said(news: &PeekNews) -> Vec<(&str, &str)> {
+    (news.lines.iter())
+        .map(|l| (l.by.as_str(), l.text.as_str()))
+        .collect()
+}
+
+async fn history_requests(w: &World, dev: &Dev) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM chat_history_requests WHERE requester_fid = $1")
+        .bind(&dev.fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// Alice and Bob in a DM that Bob has accepted; Bob's app is closed.
+async fn dm_of_a_closed_app(w: &mut World) -> (Dev, Dev, String) {
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let c = alice.c();
+    c.update_profile(Some(Some("Ada"))).await.unwrap();
+    let dm = c.create_dm(&[&bob_fid], None).await.unwrap().id;
+    accept_request(&mut bob).await;
+    let first = c.send_text(&dm, "old").await.unwrap();
+    bob.expect_text(&dm, "old").await;
+    bob.c().mark_read(&dm, &first.id).await.unwrap();
+    bob.stop();
+    (alice, bob, dm)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_is_read_with_the_stored_keys_and_changes_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, bob, dm) = dm_of_a_closed_app(&mut w).await;
+    let file = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let before = std::fs::read(&file).unwrap();
+    let asked = history_requests(&w, &bob).await;
+    let dm_push = push("dm", None, &dm);
+    let nothing = peek(&w, &bob).read(&dm_push, None).await;
+    assert_eq!(nothing, Err(NoPreview::NothingNew), "all is read");
+
+    let one = alice.c().send_text(&dm, "one").await.unwrap();
+    let news = peek(&w, &bob).read(&dm_push, None).await.unwrap();
+    assert_eq!(said(&news), [("Ada", "one")]);
+    assert_eq!(
+        (news.group, news.community, news.channel),
+        (false, None, None)
+    );
+    alice.c().edit_message(&dm, &one.id, "won").await.unwrap();
+    let two = alice.c().send_text(&dm, "two").await.unwrap();
+    let news = peek(&w, &bob).read(&dm_push, Some(&one.id)).await.unwrap();
+    assert_eq!(said(&news), [("Ada", "won"), ("Ada", "two")]);
+    alice.c().delete_message(&dm, &two.id).await.unwrap();
+    let news = peek(&w, &bob).read(&dm_push, None).await.unwrap();
+    assert_eq!(said(&news), [("Ada", "won")]);
+
+    // Neither the device's state nor the read marker, and no request for keys.
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(history_requests(&w, &bob).await, asked);
+    let mut bob = bob;
+    bob.boot(&w).await;
+    let read = bob.c().list_read_states().await.unwrap();
+    let mark = read.iter().find(|r| r.channel_id == dm).unwrap();
+    assert!(mark.last_read_id.as_deref().unwrap() < one.id.as_str());
+    bob.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_from_somebody_blocked_or_muted_tells_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, dm) = dm_of_a_closed_app(&mut w).await;
+    alice.c().send_text(&dm, "psst").await.unwrap();
+    let dm_push = push("dm", None, &dm);
+    bob.boot(&w).await;
+    let muted = NotificationUpdate::default().level(Some(NotificationLevel::None));
+    let c = bob.c().clone();
+    c.set_channel_notifications(&dm, &muted).await.unwrap();
+    bob.stop();
+    let read = peek(&w, &bob).read(&dm_push, None).await;
+    assert_eq!(read, Err(NoPreview::Muted));
+    let on = NotificationUpdate::default().level(None);
+    c.set_channel_notifications(&dm, &on).await.unwrap();
+    assert!(peek(&w, &bob).read(&dm_push, None).await.is_ok());
+    c.block(&alice.fid).await.unwrap();
+    let read = peek(&w, &bob).read(&dm_push, None).await;
+    assert_eq!(read, Err(NoPreview::Blocked));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_of_a_message_request_tells_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let dm = alice.c().create_dm(&[&bob_fid], None).await.unwrap().id;
+    let _ = alice.c().send_text(&dm, "buy this").await;
+    bob.stop();
+    let read = peek(&w, &bob).read(&push("dm", None, &dm), None).await;
+    assert_eq!(read, Err(NoPreview::Request));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_cannot_be_read_or_checked_tells_nothing() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, bob, dm) = dm_of_a_closed_app(&mut w).await;
+    alice.c().send_text(&dm, "true").await.unwrap();
+    let dm_push = push("dm", None, &dm);
+    assert!(peek(&w, &bob).read(&dm_push, None).await.is_ok());
+    let good = (stored(&w, &dm, "message").await.into_iter())
+        .max_by_key(|m| m["created_at"].as_u64())
+        .unwrap();
+    let messages = format!("/channels/{dm}/messages");
+
+    // Changed on the way.
+    let mut forged = good.clone();
+    forged["client_ts"] = serde_json::json!(good["client_ts"].as_u64().unwrap() + 1);
+    lie(&w, messages.clone(), page_of(&[forged]));
+    let read = peek(&w, &bob).read(&dm_push, None).await;
+    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    // Signed by a device that Alice never approved.
+    let intruder = w.unbooted_device_as(&alice.fid.clone(), format!("s{}", hex(6)));
+    let mut open = bob;
+    open.boot(&w).await;
+    let at = good["created_at"].as_u64().unwrap();
+    let forged = signed_anew(&good, &open, &intruder, at).await;
+    open.stop();
+    lie(&w, messages.clone(), page_of(&[forged]));
+    let read = peek(&w, &open).read(&dm_push, None).await;
+    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    // Of another channel.
+    let mut other = good.clone();
+    other["channel_id"] = serde_json::json!("01JE7R5C0000000000000000ZZ");
+    lie(&w, messages.clone(), page_of(&[other]));
+    let read = peek(&w, &open).read(&dm_push, None).await;
+    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    // With a key that this device does not have yet.
+    let mut newer = good;
+    newer["epoch"] = serde_json::json!(newer["epoch"].as_u64().unwrap() + 1);
+    lie(&w, messages, page_of(&[newer]));
+    let read = peek(&w, &open).read(&dm_push, None).await;
+    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_shows_a_persona_and_never_its_account() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, bob, dm) = dm_of_a_closed_app(&mut w).await;
+    let (key, cert) = alice.source.identity().unwrap();
+    let profile =
+        harmony_core::persona::PersonaProfile::new(Some("Night Owl".into()), None, None, None);
+    let persona = |channel: &str| {
+        harmony_client::personas::dm_cert(
+            &key,
+            &alice.fid.parse().unwrap(),
+            &alice.session.parse().unwrap(),
+            cert.serial(),
+            &"owl".parse().unwrap(),
+            profile.clone().unwrap(),
+            channel,
+            now_s(),
+        )
+        .unwrap()
+    };
+    alice.c().set_dm_persona(&dm, &persona(&dm)).await.unwrap();
+    alice.c().send_text(&dm, "hoot").await.unwrap();
+    let dm_push = push("dm", None, &dm);
+    let news = peek(&w, &bob).read(&dm_push, None).await.unwrap();
+    assert_eq!(said(&news), [("Night Owl", "hoot")]);
+
+    // One that was made for another place is not right, and the account is not told instead.
+    let mut listed = serde_json::to_value(alice.c().list_dms(None).await.unwrap()).unwrap();
+    let elsewhere = persona("01JE7R5C0000000000000000ZZ");
+    listed[0]["personas"][&alice.fid] = serde_json::to_value(elsewhere).unwrap();
+    lie(&w, "/dms".into(), serde_json::json!({ "items": listed }));
+    let read = peek(&w, &bob).read(&dm_push, None).await;
+    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_of_a_mention_shows_the_mention_with_names() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    let nick = |name: &'static str| Some(Some(name));
+    let c = alice.c();
+    c.update_member(&community_id, &alice_fid, nick("Captain"), None)
+        .await
+        .unwrap();
+    c.update_member(&community_id, &bob_fid, nick("Sailor"), None)
+        .await
+        .unwrap();
+    bob.stop();
+    let text = format!("<@{bob_fid}> all hands");
+    let mut draft = MessageDraft::text(&text);
+    draft.mentions.users = vec![bob_fid.clone()];
+    c.send_message(&general, &draft).await.unwrap();
+    c.send_text(&general, "never mind").await.unwrap();
+
+    let there = Some(community_id.as_str());
+    let news = (peek(&w, &bob).read(&push("mention", there, &general), None))
+        .await
+        .unwrap();
+    assert_eq!(said(&news), [("Captain", text.as_str())]);
+    assert_eq!(news.lines[0].names[&bob_fid], "Sailor");
+    assert_eq!(news.community.as_deref(), Some("Rustaceans"));
+    assert_eq!(news.channel.as_deref(), Some("general"));
+
+    // With all messages wanted the rest is told too.
+    let all = NotificationUpdate::default().level(Some(NotificationLevel::All));
+    bob.boot(&w).await;
+    bob.c()
+        .set_channel_notifications(&general, &all)
+        .await
+        .unwrap();
+    bob.stop();
+    let news = (peek(&w, &bob).read(&push("message", there, &general), None))
+        .await
+        .unwrap();
+    let texts: Vec<_> = said(&news).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts, ["hello", &text, "never mind"]);
 }

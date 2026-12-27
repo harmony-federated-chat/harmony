@@ -89,6 +89,14 @@ impl ChatClientConfig {
 
 pub(crate) use crate::gateway::gateway_url;
 
+/// The people in the answer of `GET /me/blocks`.
+pub(super) fn blocked_fids(answer: &Value) -> Vec<String> {
+    (answer["items"].as_array().into_iter().flatten())
+        .filter_map(|i| i.as_str().or_else(|| i["fid"].as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A gateway command of the chat service (spec §6.5).
 fn command_envelope(name: &str, data: &Value) -> GwEnvelope {
     GwEnvelope::new(
@@ -1622,17 +1630,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_blocks(&self) -> ChatResult<Vec<String>> {
-        let v = self.inner.api.get("/me/blocks").await?;
-        Ok(v["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|i| {
-                i.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| i["fid"].as_str().map(str::to_owned))
-            })
-            .collect())
+        Ok(blocked_fids(&self.inner.api.get("/me/blocks").await?))
     }
 
     /// Blocks an actor.

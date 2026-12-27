@@ -34,9 +34,19 @@ pub(crate) struct Api {
     tokens: Arc<dyn TokenSource>,
     /// How long a request for data may take.
     pub(crate) limit: Duration,
+    /// Only GET requests are sent.
+    read_only: bool,
 }
 
 impl Api {
+    /// The same, but it refuses everything that could change something on the server.
+    pub(crate) fn read_only(self) -> Self {
+        Self {
+            read_only: true,
+            ..self
+        }
+    }
+
     /// Asks the host (whose domain is `host_domain`) to upgrade this session to the availability
     /// profile (core §11.2.3) with a key trial.
     pub(crate) async fn upgrade_availability(&self, host_domain: &str) -> ChatResult<()> {
@@ -89,6 +99,7 @@ impl Api {
             server,
             tokens,
             limit: REQUEST_TIMEOUT,
+            read_only: false,
         })
     }
 
@@ -101,6 +112,9 @@ impl Api {
     ) -> ChatResult<reqwest::Response> {
         if !crate::path::unchanged(&self.base, path) {
             return Err(ChatError::protocol(format!("not a request path: {path}")));
+        }
+        if self.read_only && method != Method::GET {
+            return Err(ChatError::protocol("only reading is allowed here"));
         }
         let token = self.tokens.token().await?;
         let limited = matches!(body, Body::None | Body::Json(_));

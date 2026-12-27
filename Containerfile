@@ -18,7 +18,7 @@ WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 # The code highlighter is a module of its own, which the web client loads on the first code block;
-# so is the SFrame code of the media transform worker.
+# so are the SFrame code of the media transform worker and the service worker's reader of pushes.
 # Built one after the other, so that the features of its dependencies don't change harmony-wasm.
 RUN cargo build --profile wasm --locked -p harmony-wasm --target wasm32-unknown-unknown \
     && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg \
@@ -28,7 +28,10 @@ RUN cargo build --profile wasm --locked -p harmony-wasm --target wasm32-unknown-
         target/wasm32-unknown-unknown/wasm/harmony_highlight_wasm.wasm \
     && cargo build --profile wasm --locked -p harmony-sframe-wasm --target wasm32-unknown-unknown \
     && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg-sframe \
-        target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm
+        target/wasm32-unknown-unknown/wasm/harmony_sframe_wasm.wasm \
+    && cargo build --profile wasm --locked -p harmony-push-wasm --target wasm32-unknown-unknown \
+    && wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir /pkg-push \
+        target/wasm32-unknown-unknown/wasm/harmony_push_wasm.wasm
 
 FROM docker.io/library/node:26-bookworm-slim AS web
 LABEL org.harmony.build="server-image"
@@ -38,10 +41,11 @@ COPY --from=websrc package.json package-lock.json ./
 RUN npm ci
 COPY --from=websrc . ./
 # This image's harmony-wasm, in place of any package the checkout has.
-RUN rm -rf src/lib/wasm src/lib/wasm-highlight src/lib/wasm-sframe
+RUN rm -rf src/lib/wasm src/lib/wasm-highlight src/lib/wasm-sframe src/lib/wasm-push
 COPY --from=wasm /pkg src/lib/wasm
 COPY --from=wasm /pkg-highlight src/lib/wasm-highlight
 COPY --from=wasm /pkg-sframe src/lib/wasm-sframe
+COPY --from=wasm /pkg-push src/lib/wasm-push
 RUN npm run build
 
 FROM docker.io/library/rust:1.100.1-bookworm AS server
@@ -55,11 +59,12 @@ COPY crates/harmony-highlight-wasm/Cargo.toml crates/harmony-highlight-wasm/
 COPY crates/harmony-e2ee/Cargo.toml crates/harmony-e2ee/
 COPY crates/harmony-sframe/Cargo.toml crates/harmony-sframe/
 COPY crates/harmony-sframe-wasm/Cargo.toml crates/harmony-sframe-wasm/
+COPY crates/harmony-push-wasm/Cargo.toml crates/harmony-push-wasm/
 COPY crates/harmony-markdown/Cargo.toml crates/harmony-markdown/
 COPY crates/harmony-server/Cargo.toml crates/harmony-server/
 # Build the dependencies first, against empty crates, so this layer is cached
 # until a manifest changes.
-RUN for c in core client wasm highlight-wasm e2ee sframe sframe-wasm markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
+RUN for c in core client wasm highlight-wasm e2ee sframe sframe-wasm push-wasm markdown; do mkdir -p crates/harmony-$c/src && touch crates/harmony-$c/src/lib.rs; done \
     && mkdir -p crates/harmony-server/src \
     && touch crates/harmony-server/src/lib.rs \
     && echo 'fn main() {}' > crates/harmony-server/src/main.rs \
