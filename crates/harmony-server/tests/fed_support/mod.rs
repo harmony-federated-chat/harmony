@@ -254,6 +254,8 @@ pub struct Node {
     pub router: Router,
     pub pool: PgPool,
     pub identity: Arc<ServerIdentity>,
+    /// The key of `identity`, for certificates that the server would not issue.
+    pub identity_key: SigningKey,
 }
 
 fn config(domain: &str, extra: &[(&str, &str)]) -> Config {
@@ -358,7 +360,7 @@ impl Node {
         )
         .unwrap();
         let identity = Arc::new(ServerIdentity::new(
-            key,
+            key.clone(),
             cert,
             domain,
             config.identity.clone(),
@@ -380,6 +382,7 @@ impl Node {
             router,
             pool,
             identity,
+            identity_key: key,
         })
     }
 
