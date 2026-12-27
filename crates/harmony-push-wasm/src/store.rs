@@ -26,7 +26,11 @@ export function open_existing(name) {
       missing = true;
       request.transaction.abort();
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      // An app that needs a newer version of it waits for nobody here.
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
     request.onerror = () => (missing ? resolve(undefined) : reject(request.error));
   });
 }

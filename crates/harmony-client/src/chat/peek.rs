@@ -5,8 +5,8 @@
 //! has a few seconds to write a notification while the app is closed.
 //!
 //! [`Peek`] works on a copy of the device's encryption state in memory and only asks servers for
-//! things: it changes no encryption state, no read marker and no session, and requests no keys. What
-//! it says passed the same checks as in the app. Where anything is in doubt it says nothing
+//! things: it changes no encryption state, no read marker and no session, and requests no keys (a
+//! server does note that the device was seen, as with any request). What it says passed the same checks as in the app. Where anything is in doubt it says nothing
 //! ([`NoPreview`]), and the notification only tells that something came.
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,13 +34,16 @@ use crate::rt::Instant;
 const LOOK_AT: usize = 20;
 /// The most messages in one notification.
 const MAX_LINES: usize = 5;
-/// Messages this long before the newest one are told with it: the host sends one push for all
-/// messages of half a minute (§2.21.4).
+/// Messages this long before the newest one are told with it: the host sends at most two pushes for
+/// all messages of half a minute (§2.21.4). A mention older than this is not what a push is about.
 const TOGETHER_MS: u64 = 120_000;
 /// How long certificates and approvals are waited for.
 const WAIT: Duration = Duration::from_secs(4);
 /// How long the key trial at another server may take.
-const TRIAL: Duration = Duration::from_secs(2);
+/// The caller holds the lock of the app, and a tab that waits for it for a second says so.
+const TRIAL: Duration = Duration::from_millis(900);
+/// How long a message before the newest one is waited for: it must not cost the newest.
+const WAIT_OLDER: Duration = Duration::from_secs(1);
 /// The most people of one message whose names are looked up.
 const MAX_NAMES: usize = 8;
 /// Somebody whose persona cannot be checked: nothing of the account is told.
@@ -82,8 +85,10 @@ fn doubt(why: &str) -> NoPreview {
 pub struct PeekLine {
     /// The message.
     pub id: String,
-    /// The author as shown where the message stands: nick, persona or account.
+    /// The author as shown where the message stands: nick, persona or account; a webhook's own name.
     pub by: String,
+    /// It is from a webhook, which can call itself anything: to be marked.
+    pub webhook: bool,
     /// The text (Markdown).
     pub text: String,
     /// The names of the people that the text mentions, by FID.
@@ -189,7 +194,7 @@ impl Peek {
     ///
     /// # Errors
     ///
-    /// If the server does not take the key trial in two seconds.
+    /// If the server does not take the key trial in 0.9 seconds.
     pub async fn connect(&mut self, domain: &str) -> ChatResult<()> {
         self.connect_at(domain, &format!("https://{domain}")).await
     }
@@ -260,7 +265,15 @@ impl Peek {
             _ => return Err(doubt("no messages")),
         };
         raws.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+        // Not shown, and reading them asks the servers of everybody who reacted.
+        for raw in &mut raws {
+            if let Some(raw) = raw.as_object_mut() {
+                raw.remove("reactions");
+            }
+        }
         let deadline = Instant::now() + WAIT;
+        // What cannot be caught up with has no key, and says so below.
+        let _ = self.catch_up(host, &raws, deadline).await;
         let me = &self.home.me.fid;
         let mut told: Vec<(Message, MessageBody)> = Vec::new();
         for raw in &raws {
@@ -271,13 +284,17 @@ impl Peek {
                 continue;
             }
             if let Some((newest, _)) = told.first() {
-                let until = raw["created_at"].as_u64().unwrap_or(0) + TOGETHER_MS;
-                if until < newest.created_at && since.is_none_or(|id| raw["id"].as_str() < Some(id))
+                if !within(raw["created_at"].as_u64(), newest.created_at)
+                    && since.is_none_or(|id| raw["id"].as_str() < Some(id))
                 {
                     break;
                 }
             }
-            let found = match self.readable(host, &channel, raw, &blocked, deadline).await {
+            let until = match told.len() {
+                0 => deadline,
+                _ => deadline.min(Instant::now() + WAIT_OLDER),
+            };
+            let found = match self.readable(host, &channel, raw, &blocked, until).await {
                 Ok(found) => found,
                 // What is told is only what is certain; of the newest one nothing is made up.
                 Err(why) if told.is_empty() => return Err(why),
@@ -287,7 +304,11 @@ impl Peek {
                 told.push(found);
             }
         }
-        if told.is_empty() {
+        let Some((newest, _)) = told.first() else {
+            return Err(NoPreview::NothingNew);
+        };
+        // The push does not say where the mention is; in a thread, it is not among these.
+        if payload.kind == "mention" && !within(Some(newest.created_at), super::now_ms()) {
             return Err(NoPreview::NothingNew);
         }
         told.reverse();
@@ -305,6 +326,24 @@ impl Peek {
             channel: channel.name.filter(|n| !n.is_empty()),
             lines,
         })
+    }
+
+    /// Follows the commits that the app has not seen yet, on the copy only: the app follows them
+    /// itself later. One page, in the time that is left, and no further than the first problem.
+    async fn catch_up(
+        &self,
+        host: &Inner<MemoryStore>,
+        raws: &[Value],
+        deadline: Instant,
+    ) -> ChatResult<()> {
+        let newest = (raws.iter())
+            .filter(|raw| raw["kind"] != "webhook")
+            .find_map(|raw| Some((&raw["group_id"], raw["epoch"].as_u64()?)));
+        let Some((gid, epoch)) = newest else {
+            return Ok(());
+        };
+        host.follow_commits(&super::inner::b64_of(gid)?, epoch, deadline)
+            .await
     }
 
     /// The message `raw`, if it passed every check.
@@ -375,7 +414,7 @@ impl Peek {
         let found: Vec<_> = wanted.into_iter().map(str::to_owned).zip(found).collect();
         known.extend(found);
         let by = match (&body.webhook, writer) {
-            (Some(hook), _) => format!("{} (webhook)", hook.name),
+            (Some(hook), _) => hook.name.clone(),
             (None, Some(fid)) => (known.get(fid).cloned().flatten())
                 .ok_or(doubt("the author's name cannot be checked"))?,
             (None, None) => return Err(doubt("no author")),
@@ -389,6 +428,7 @@ impl Peek {
         Ok(PeekLine {
             id: message.id,
             by,
+            webhook: body.webhook.is_some(),
             text: body.text,
             names,
             sticker: body.sticker.is_some(),
@@ -487,6 +527,11 @@ async fn typed<T: serde::de::DeserializeOwned>(
     path: &str,
 ) -> ChatResult<T> {
     host.api.typed(Method::GET, path, &[], None).await
+}
+
+/// Whether something of `then` belongs with something of `later`.
+fn within(then: Option<u64>, later: u64) -> bool {
+    then.unwrap_or(0).saturating_add(TOGETHER_MS) >= later
 }
 
 /// The conversation `channel_id`, which must be where the push said.
@@ -594,6 +639,14 @@ mod tests {
         let both = settings(&quiet, &all);
         assert_eq!(level_of(&both, "c", Some("g")), Err(NoPreview::Muted));
         assert_eq!(level_of(&settings(&other, &all), "c", Some("g")), Ok(All));
+    }
+
+    #[test]
+    fn what_is_two_minutes_older_does_not_belong_with_it() {
+        assert!(within(Some(1_000), 1_000 + TOGETHER_MS));
+        assert!(!within(Some(1_000), 1_001 + TOGETHER_MS));
+        assert!(!within(None, 1_001 + TOGETHER_MS));
+        assert!(within(Some(u64::MAX), 5), "a server may say any number");
     }
 
     #[test]

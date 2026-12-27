@@ -9431,6 +9431,10 @@ fn push(kind: &str, community: Option<&str>, channel: &str) -> PushPayload {
     }
 }
 
+fn in_doubt(why: &str) -> Result<PeekNews, NoPreview> {
+    Err(NoPreview::Doubt(why.to_owned()))
+}
+
 fn said(news: &PeekNews) -> Vec<(&str, &str)> {
     (news.lines.iter())
         .map(|l| (l.by.as_str(), l.text.as_str()))
@@ -9500,6 +9504,42 @@ async fn a_push_is_read_with_the_stored_keys_and_changes_nothing() {
     bob.stop();
 }
 
+/// A device joins while Bob's app is closed: the messages have a key that his app does not have
+/// yet. It is found on the copy, and the app finds it itself afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_after_a_key_change_is_read_and_the_app_reads_it_too() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice, mut bob, dm) = dm_of_a_closed_app(&mut w).await;
+    let file = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let before = std::fs::read(&file).unwrap();
+    let mut tablet = w.device(&alice.fid).await;
+    tablet.c().send_text(&dm, "from the tablet").await.unwrap();
+    tablet.expect_text(&dm, "from the tablet").await;
+    alice.c().send_text(&dm, "from the phone").await.unwrap();
+    let epochs: Vec<u64> = (stored(&w, &dm, "message").await.iter())
+        .map(|m| m["epoch"].as_u64().unwrap())
+        .collect();
+    assert!(epochs.iter().max() > epochs.iter().min(), "{epochs:?}");
+
+    let dm_push = push("dm", None, &dm);
+    // Twice, as two pushes read at once.
+    let reader = peek(&w, &bob);
+    let (one, two) = tokio::join!(reader.read(&dm_push, None), reader.read(&dm_push, None));
+    let expected = [("Ada", "from the tablet"), ("Ada", "from the phone")];
+    assert_eq!(said(&one.unwrap()), expected);
+    assert_eq!(said(&two.unwrap()), expected);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    bob.boot(&w).await;
+    assert_eq!(
+        bob.texts(&dm).await,
+        ["old", "from the tablet", "from the phone"]
+    );
+    bob.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_from_somebody_blocked_or_muted_tells_nothing() {
     let Some(mut w) = World::new().await else {
@@ -9557,7 +9597,10 @@ async fn a_push_that_cannot_be_read_or_checked_tells_nothing() {
     forged["client_ts"] = serde_json::json!(good["client_ts"].as_u64().unwrap() + 1);
     lie(&w, messages.clone(), page_of(&[forged]));
     let read = peek(&w, &bob).read(&dm_push, None).await;
-    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    assert_eq!(
+        read,
+        in_doubt("verification failed: payload differs from envelope")
+    );
     // Signed by a device that Alice never approved.
     let intruder = w.unbooted_device_as(&alice.fid.clone(), format!("s{}", hex(6)));
     let mut open = bob;
@@ -9567,19 +9610,19 @@ async fn a_push_that_cannot_be_read_or_checked_tells_nothing() {
     open.stop();
     lie(&w, messages.clone(), page_of(&[forged]));
     let read = peek(&w, &open).read(&dm_push, None).await;
-    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    assert_eq!(read, in_doubt("the author's device is in doubt"));
     // Of another channel.
     let mut other = good.clone();
     other["channel_id"] = serde_json::json!("01JE7R5C0000000000000000ZZ");
     lie(&w, messages.clone(), page_of(&[other]));
     let read = peek(&w, &open).read(&dm_push, None).await;
-    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    assert_eq!(read, in_doubt("not a message of the channel"));
     // With a key that this device does not have yet.
     let mut newer = good;
     newer["epoch"] = serde_json::json!(newer["epoch"].as_u64().unwrap() + 1);
     lie(&w, messages, page_of(&[newer]));
     let read = peek(&w, &open).read(&dm_push, None).await;
-    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    assert_eq!(read, in_doubt("no key for the message"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9616,7 +9659,7 @@ async fn a_push_shows_a_persona_and_never_its_account() {
     listed[0]["personas"][&alice.fid] = serde_json::to_value(elsewhere).unwrap();
     lie(&w, "/dms".into(), serde_json::json!({ "items": listed }));
     let read = peek(&w, &bob).read(&dm_push, None).await;
-    assert!(matches!(read, Err(NoPreview::Doubt(_))), "{read:?}");
+    assert_eq!(read, in_doubt("the author's name cannot be checked"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

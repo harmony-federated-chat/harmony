@@ -832,17 +832,17 @@ async fn a_push_of_another_server_is_read_at_that_server() {
         carol.key.clone(),
         carol.cert.clone(),
     ));
-    let mut config = ChatClientConfig::new(&pair.urls["b.test"]).unwrap();
-    config.host = "b.test".to_owned();
-    config.server_urls = pair.urls.clone();
-    let store = harmony_client::chat::FileStore::open(&path).unwrap();
-    let start = ChatClient::start(
-        config,
-        source.clone(),
-        store,
-        Arc::new(pair.directory.clone()),
-    );
-    let (phone, mut events) = start.await.unwrap();
+    let open_app = async || {
+        let mut config = ChatClientConfig::new(&pair.urls["b.test"]).unwrap();
+        config.host = "b.test".to_owned();
+        config.server_urls = pair.urls.clone();
+        let store = harmony_client::chat::FileStore::open(&path).unwrap();
+        let directory = Arc::new(pair.directory.clone());
+        ChatClient::start(config, source.clone(), store, directory)
+            .await
+            .unwrap()
+    };
+    let (phone, mut events) = open_app().await;
     let dm = alice_c.start_dm("carol@b.test").await.unwrap();
     let request = expect_event(&mut events, |e| match e {
         Event::DmRequest(r) => Some(r.id.clone()),
@@ -852,6 +852,8 @@ async fn a_push_of_another_server_is_read_at_that_server() {
     phone.accept_dm_request(&request).await.unwrap();
     alice_c.send_text(&dm.id, "one").await.unwrap();
     expect_text(&mut events, "one").await;
+    phone.close();
+    drop((phone, events));
 
     let push = harmony_client::chat::PushPayload {
         v: 1,
@@ -862,7 +864,7 @@ async fn a_push_of_another_server_is_read_at_that_server() {
     let mut peek = harmony_client::chat::Peek::new(
         &pair.urls["b.test"],
         "b.test",
-        source,
+        source.clone(),
         copy(),
         Arc::new(pair.directory.clone()),
     )
@@ -875,6 +877,24 @@ async fn a_push_of_another_server_is_read_at_that_server() {
     let news = peek.read(&push, None).await.unwrap();
     let last = news.lines.last().unwrap();
     assert_eq!((last.by.as_str(), last.text.as_str()), ("alice", "one"));
+
+    // The app that starts later signs in at a.test itself, and the reader's session there is over.
+    let (phone, _events) = open_app().await;
+    alice_c.send_text(&dm.id, "two").await.unwrap();
+    let there = tokio::time::timeout(WAIT, async {
+        loop {
+            let query = harmony_client::chat::MessageQuery::default();
+            // Learns which server the DM is at.
+            let _ = phone.all_dms().await;
+            let page = phone.list_messages(&dm.id, &query).await;
+            if page.is_ok_and(|p| p.items.iter().any(|m| m.text() == Some("two"))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    there.await.expect("the app reads on");
+    assert!(peek.read(&push, None).await.is_err());
     phone.close();
     alice_c.close();
 }

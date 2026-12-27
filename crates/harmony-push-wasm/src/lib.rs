@@ -21,6 +21,7 @@ pub fn news_json(news: &PeekNews) -> Value {
             json!({
                 "id": line.id,
                 "by": line.by,
+                "webhook": line.webhook,
                 "text": harmony_wasm::markdown_to_plain_text_with(&line.text, &name_of),
                 "sticker": line.sticker,
                 "files": line.files,
@@ -37,6 +38,7 @@ pub fn news_json(news: &PeekNews) -> Value {
 
 #[cfg(target_arch = "wasm32")]
 mod js {
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     use harmony_client::certs::HttpCertResolver;
@@ -59,9 +61,31 @@ export interface PushNews {
   channel: string | null;
   group: boolean;
   /** Text without formatting; `files`: the MIME types of the attachments. */
-  lines: { id: string; by: string; text: string; sticker: boolean; files: string[] }[];
+  lines: { id: string; by: string; webhook: boolean; text: string; sticker: boolean; files: string[] }[];
 }
 "#;
+
+    /// Who a push makes this device ask: the *author's* home server, for the certificates and the
+    /// approval of their devices, as the app does while it is open. That server so learns this
+    /// device's address and that the push came, with the app closed too (spec §2.21.5). To change
+    /// that, change this function: it is the only place where the reader gets its resolver.
+    ///
+    /// The answers are kept while the worker lives (by the resolver, which also knows how long each
+    /// is good for), so not every push asks again.
+    fn resolver_for(domain: &str, server_url: &str) -> HttpCertResolver {
+        thread_local! {
+            static KEPT: RefCell<Option<(String, HttpCertResolver)>> = const { RefCell::new(None) };
+        }
+        KEPT.with_borrow_mut(|kept| match kept {
+            Some((of, resolver)) if of == server_url => resolver.clone(),
+            _ => {
+                let new =
+                    HttpCertResolver::new(reqwest::Client::new()).with_server(domain, server_url);
+                *kept = Some((server_url.to_owned(), new.clone()));
+                new
+            }
+        })
+    }
 
     fn error(err: impl std::fmt::Display) -> JsError {
         JsError::new(&err.to_string())
@@ -97,8 +121,7 @@ export interface PushNews {
             let domain = (cert.fid())
                 .ok_or_else(|| JsError::new("the certificate names no FID"))?
                 .host();
-            let resolver = HttpCertResolver::new(reqwest::Client::new())
-                .with_server(&domain, &session.server_url);
+            let resolver = resolver_for(&domain, &session.server_url);
             let tokens = StaticTokenSource::from_hsat(
                 &Hsat::new(session.hsat.clone()),
                 session.signing_key().map_err(error)?,
@@ -164,6 +187,7 @@ mod tests {
         let line = PeekLine {
             id: "m".into(),
             by: "Ada".into(),
+            webhook: false,
             text: "**hi** <@bob@b.test>, ||he dies||".into(),
             names: [("bob@b.test".to_owned(), "Bob".to_owned())].into(),
             sticker: false,

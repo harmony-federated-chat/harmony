@@ -412,7 +412,7 @@ fn is_not_approved(err: &ChatError) -> bool {
     matches!(err, ChatError::Crypto(m) if m.starts_with("device not approved"))
 }
 
-fn b64_of(value: &Value) -> ChatResult<B64> {
+pub(crate) fn b64_of(value: &Value) -> ChatResult<B64> {
     value
         .as_str()
         .and_then(B64::decode)
@@ -2979,6 +2979,54 @@ impl<S: ClientStorage> Inner<S> {
                 return Ok(());
             }
         }
+    }
+
+    /// For a [`super::Peek`]: brings a group whose messages are at `epoch` there, with one page of
+    /// commits, until `deadline`. Stops at the first problem; nothing is sent, repaired or joined.
+    pub(crate) async fn follow_commits(
+        &self,
+        gid: &B64,
+        epoch: u64,
+        deadline: crate::rt::Instant,
+    ) -> ChatResult<()> {
+        let _one = self.group_guard(gid).await;
+        let Some(have) = self.engine.lock().await.group_epoch(gid) else {
+            return Ok(());
+        };
+        if have >= epoch {
+            return Ok(());
+        }
+        let path = api_path!("/mls/groups/{}/commits?after_epoch={}&limit=100", gid, have);
+        let page = self.api.get(&path).await?;
+        for item in page["items"].as_array().into_iter().flatten() {
+            let ev = CommitEvent {
+                group_id: gid.clone(),
+                epoch: item["epoch"].as_u64().unwrap_or(0),
+                commit: b64_of(&item["commit"])?,
+                sender: serde_json::from_value(item["sender"].clone()).ok(),
+                kind: None,
+            };
+            let outcome = loop {
+                let result = {
+                    let mut engine = self.engine.lock().await;
+                    self.note_dm_of(&engine, engine.dm_of(gid).as_ref());
+                    engine.process_commit(&ev, &*self.resolver)
+                };
+                match result {
+                    Err(E2eeError::CertPending) if crate::rt::Instant::now() < deadline => {
+                        crate::rt::sleep_send(Duration::from_millis(50)).await;
+                    }
+                    other => break other?,
+                }
+            };
+            match outcome {
+                CommitOutcome::Applied { removed: false, .. }
+                | CommitOutcome::ProposalStored
+                | CommitOutcome::Duplicate => {}
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
     }
 
     /// Joins a group by external commit (§4.4.5) or rejoins it after lost state (§4.4.7).
