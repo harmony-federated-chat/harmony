@@ -27,6 +27,8 @@ pub enum ChatCode {
     StaleEpoch,
     /// A device statement was made from an old list of them (spec §5.10.7).
     StaleApprovals,
+    /// The signed profile is not newer than the last one (spec §2.11.7).
+    StaleProfile,
     GroupPending,
     CommitConflict,
     NotEntitled,
@@ -68,6 +70,7 @@ impl ChatCode {
             Self::NotFound => "NOT_FOUND",
             Self::StaleEpoch => "STALE_EPOCH",
             Self::StaleApprovals => "STALE_APPROVALS",
+            Self::StaleProfile => "STALE_PROFILE",
             Self::GroupPending => "GROUP_PENDING",
             Self::CommitConflict => "COMMIT_CONFLICT",
             Self::NotEntitled => "NOT_ENTITLED",
@@ -109,6 +112,7 @@ impl ChatCode {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::StaleEpoch
             | Self::StaleApprovals
+            | Self::StaleProfile
             | Self::GroupPending
             | Self::CommitConflict
             | Self::NotEntitled

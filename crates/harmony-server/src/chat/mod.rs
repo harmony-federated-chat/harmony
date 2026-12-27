@@ -102,6 +102,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/migration/memberships"),
     ("GET", "/actors/{fid}/profile"),
     ("PATCH", "/me/profile"),
+    ("PUT", "/me/profile"),
     ("GET", "/me/spaces"),
     ("PUT", "/me/spaces/{key}"),
     ("DELETE", "/me/spaces/{key}"),

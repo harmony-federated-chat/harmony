@@ -14,6 +14,7 @@ use axum::{
     response::Response,
     routing::{get, post, put},
 };
+use harmony_core::profile::{SignedProfile, picture};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -47,7 +48,7 @@ const MAX_FOLDER_NAME: usize = 32;
 pub(crate) fn routes() -> Router<ChatState> {
     Router::new()
         .route("/actors/{fid}/profile", get(profile))
-        .route("/me/profile", axum::routing::patch(update_profile))
+        .route("/me/profile", axum::routing::patch(update_profile).put(put_signed))
         .route("/me/spaces", get(spaces))
         .route("/me/spaces/{key}", put(put_space).delete(delete_space))
         .route("/me/blocks", get(blocks))
@@ -64,7 +65,8 @@ pub(crate) fn routes() -> Router<ChatState> {
 /// Longest `bio`, in characters (spec §2.11.1).
 const MAX_BIO: usize = 256;
 
-/// The stored chat profile: its own name (not the account's), picture, bio, banner and bot flag.
+/// The stored chat profile: its own name (not the account's), picture, bio, banner and bot flag,
+/// and the signed form of it, if the actor's client made one (§2.11.7).
 #[derive(Default)]
 struct Stored {
     display_name: Option<String>,
@@ -72,6 +74,7 @@ struct Stored {
     bio: Option<String>,
     banner: Option<String>,
     bot: bool,
+    signed: Option<String>,
 }
 
 async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
@@ -81,20 +84,22 @@ async fn stored_profile(state: &ChatState, fid: &str) -> ChatResult<Stored> {
         Option<String>,
         Option<String>,
         bool,
+        Option<String>,
     )> = sqlx::query_as(
-        "SELECT display_name, avatar, bio, banner, bot FROM chat_profiles WHERE fid = $1",
+        "SELECT display_name, avatar, bio, banner, bot, signed FROM chat_profiles WHERE fid = $1",
     )
     .bind(fid)
     .fetch_optional(state.pool())
     .await?;
     let mut stored = row.map_or_else(
         Stored::default,
-        |(display_name, avatar, bio, banner, bot)| Stored {
+        |(display_name, avatar, bio, banner, bot, signed)| Stored {
             display_name,
             avatar,
             bio,
             banner,
             bot,
+            signed,
         },
     );
     // Nothing else sets the flag: a bot account (made by its owner, not by signing up) is
@@ -172,15 +177,25 @@ pub(crate) async fn display_name(state: &ChatState, fid: &str) -> ChatResult<Opt
 
 pub(crate) async fn profile_value(state: &ChatState, fid: &str) -> ChatResult<Value> {
     let stored = stored_profile(state, fid).await?;
+    let own_name = stored.display_name.is_some();
     let display_name = match stored.display_name {
         Some(name) => Some(name),
         None => account_name(state, fid).await?,
     };
-    Ok(json!({
+    let from_account = !own_name && display_name.is_some();
+    let mut value = json!({
         "fid": fid, "display_name": display_name, "avatar": stored.avatar, "bot": stored.bot,
         "bio": stored.bio, "banner": stored.banner,
         "created_at": account_created(state, fid).await?,
-    }))
+    });
+    if from_account {
+        value["name_from_account"] = json!(true);
+    }
+    if let Some(signed) = stored.signed {
+        value["signed"] = serde_json::from_str(&signed)
+            .map_err(|_| ChatError::new(ChatCode::Internal, "stored profile error"))?;
+    }
+    Ok(value)
 }
 
 fn is_local(state: &ChatState, fid: &str) -> bool {
@@ -258,25 +273,31 @@ async fn update_profile(
         stored.display_name = util::optional_text("display_name", name.as_deref(), 32)?;
     }
     if let Some(a) = &body.avatar {
+        let a = a.as_deref().map(picture::id);
         if let Some(id) = a {
             check_image(&state, "avatar", id).await?;
         }
-        stored.avatar.clone_from(a);
+        stored.avatar = a.map(str::to_owned);
     }
     if let Some(b) = &body.banner {
+        let b = b.as_deref().map(picture::id);
         if let Some(id) = b {
             check_image(&state, "banner", id).await?;
         }
-        stored.banner.clone_from(b);
+        stored.banner = b.map(str::to_owned);
     }
     if let Some(bio) = &body.bio {
         stored.bio = check_bio(bio.as_deref())?;
     }
+    // What the actor signed is not the profile any more once a field is another.
     sqlx::query(
-        "INSERT INTO chat_profiles (fid, display_name, avatar, bio, banner) \
+        "INSERT INTO chat_profiles AS p (fid, display_name, avatar, bio, banner) \
          VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (fid) DO UPDATE SET display_name = EXCLUDED.display_name, \
-         avatar = EXCLUDED.avatar, bio = EXCLUDED.bio, banner = EXCLUDED.banner",
+         avatar = EXCLUDED.avatar, bio = EXCLUDED.bio, banner = EXCLUDED.banner, \
+         signed = CASE WHEN (p.display_name, p.avatar, p.bio, p.banner) IS NOT DISTINCT FROM \
+         (EXCLUDED.display_name, EXCLUDED.avatar, EXCLUDED.bio, EXCLUDED.banner) \
+         THEN p.signed END",
     )
     .bind(&caller.fid)
     .bind(&stored.display_name)
@@ -288,14 +309,83 @@ async fn update_profile(
     if body.avatar.is_some() {
         state.picture_changed();
     }
-    let profile = profile_value(&state, &caller.fid).await?;
+    announce_profile(&state, &caller.fid).await
+}
+
+/// `PUT /me/profile` (spec §2.11.7): the profile signed by the caller's client. It is kept as it
+/// was sent, and the plain fields are set from it for the clients that do not read it.
+async fn put_signed(
+    State(state): State<ChatState>,
+    caller: Caller,
+    ChatJson(body): ChatJson<Value>,
+) -> ChatResult<Json<Value>> {
+    caller.own()?;
+    let bad = |e: String| ChatError::validation("statement", e);
+    let signed = SignedProfile::from_wire(&body).map_err(|e| bad(e.to_string()))?;
+    let st = signed.statement();
+    if st.fid().to_string() != caller.fid {
+        return Err(bad("fid is not the caller".into()));
+    }
+    st.check_time(u64::try_from(now_ms() / 1000).unwrap_or(0))
+        .map_err(|e| bad(e.to_string()))?;
+    let key = super::members::signer_key(
+        &state,
+        &caller.fid,
+        st.session_id().as_str(),
+        st.cert_serial(),
+    )
+    .await?;
+    signed
+        .verify_key(&key)
+        .map_err(|e| ChatError::new(ChatCode::SignatureInvalid, e.to_string()))?;
+    let fields = st.profile();
+    let (avatar, banner) = (
+        fields.avatar().map(picture::id),
+        fields.banner().map(picture::id),
+    );
+    for (field, id) in [("avatar", avatar), ("banner", banner)] {
+        if let Some(id) = id {
+            check_image(&state, field, id).await?;
+        }
+    }
+    let version = i64::try_from(st.version()).map_err(|e| bad(e.to_string()))?;
+    let text = serde_json::to_string(&signed)
+        .map_err(|_| ChatError::new(ChatCode::Internal, "cannot store the profile"))?;
+    let stored = sqlx::query(
+        "INSERT INTO chat_profiles AS p \
+         (fid, display_name, avatar, bio, banner, signed, signed_version) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (fid) DO UPDATE SET display_name = EXCLUDED.display_name, \
+         avatar = EXCLUDED.avatar, bio = EXCLUDED.bio, banner = EXCLUDED.banner, \
+         signed = EXCLUDED.signed, signed_version = EXCLUDED.signed_version \
+         WHERE p.signed_version IS NULL OR p.signed_version < EXCLUDED.signed_version",
+    )
+    .bind(&caller.fid)
+    .bind(fields.display_name())
+    .bind(avatar)
+    .bind(fields.bio())
+    .bind(banner)
+    .bind(text)
+    .bind(version)
+    .execute(state.pool())
+    .await?;
+    if stored.rows_affected() == 0 {
+        return Err(ChatError::new(
+            ChatCode::StaleProfile,
+            "there was a profile with this version or a higher one",
+        ));
+    }
+    state.picture_changed();
+    announce_profile(&state, &caller.fid).await
+}
+
+/// Tells the actor's devices of the changed profile, and returns it.
+async fn announce_profile(state: &ChatState, fid: &str) -> ChatResult<Json<Value>> {
+    let profile = profile_value(state, fid).await?;
     // The actor's other devices show the new name and picture without a restart.
+    let fid = fid.to_owned();
     state
-        .publish(
-            std::slice::from_ref(&caller.fid),
-            "profile.update",
-            profile.clone(),
-        )
+        .publish(std::slice::from_ref(&fid), "profile.update", profile.clone())
         .await;
     Ok(Json(profile))
 }
@@ -778,8 +868,8 @@ pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
                  UNION ALL SELECT icon FROM chat_channels \
                  UNION ALL SELECT avatar FROM chat_profiles \
                  UNION ALL SELECT banner FROM chat_profiles \
-                 UNION ALL SELECT avatar FROM personas \
-                 UNION ALL SELECT banner FROM personas \
+                 UNION ALL SELECT split_part(avatar, '.', 1) FROM personas \
+                 UNION ALL SELECT split_part(banner, '.', 1) FROM personas \
                  UNION ALL SELECT m[1] FROM ( \
                      SELECT persona::text AS t FROM chat_members WHERE persona IS NOT NULL \
                      UNION ALL SELECT persona::text FROM chat_dm_recipients WHERE persona IS NOT NULL \
@@ -811,9 +901,11 @@ pub(crate) async fn sweep_images(state: &ChatState) -> ChatResult<()> {
 }
 
 async fn image(State(state): State<ChatState>, Path(id): Path<String>) -> ChatResult<Response> {
+    // A reader that does not know references with a hash (§2.11.8) asks for the whole of one.
+    let id = picture::id(&id);
     let row: (String, Vec<u8>) =
         sqlx::query_as("SELECT content_type, data FROM chat_images WHERE id = $1")
-            .bind(&id)
+            .bind(id)
             .fetch_optional(state.pool())
             .await?
             .ok_or_else(ChatError::not_found)?;

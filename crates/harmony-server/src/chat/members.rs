@@ -543,31 +543,39 @@ pub(super) async fn check_persona_cert(
     let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
     st.check_validity(now)
         .map_err(|e| ChatError::validation("statement", e.to_string()))?;
-    let key = match state
-        .certs()
-        .lookup(caller_fid, st.session_id().as_str(), st.cert_serial())
-        .await
-    {
-        super::certs::CertLookup::Verified(key) => key,
-        super::certs::CertLookup::Unverifiable => {
-            return Err(ChatError::new(
-                super::error::ChatCode::CertUnverifiable,
-                "the certificate cannot be verified right now",
-            ));
-        }
-        super::certs::CertLookup::Rejected => {
-            return Err(ChatError::new(
-                super::error::ChatCode::SignatureInvalid,
-                "unknown or revoked certificate",
-            ));
-        }
-    };
+    let key = signer_key(
+        state,
+        caller_fid,
+        st.session_id().as_str(),
+        st.cert_serial(),
+    )
+    .await?;
     cert.verify_key(&key).map_err(|_| {
         ChatError::new(
             super::error::ChatCode::SignatureInvalid,
             "the signature does not verify",
         )
     })
+}
+
+/// The key of the certificate `serial` of a session, which must be valid now.
+pub(super) async fn signer_key(
+    state: &ChatState,
+    fid: &str,
+    session: &str,
+    serial: &str,
+) -> ChatResult<harmony_core::keys::VerifyingKey> {
+    match state.certs().lookup(fid, session, serial).await {
+        super::certs::CertLookup::Verified(key) => Ok(key),
+        super::certs::CertLookup::Unverifiable => Err(ChatError::new(
+            super::error::ChatCode::CertUnverifiable,
+            "the certificate cannot be verified right now",
+        )),
+        super::certs::CertLookup::Rejected => Err(ChatError::new(
+            super::error::ChatCode::SignatureInvalid,
+            "unknown or revoked certificate",
+        )),
+    }
 }
 
 /// The member set or cleared a persona (spec §2.11).

@@ -21,6 +21,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use harmony_core::persona::{PersonaId, PersonaProfile, PersonaSecret};
+use harmony_core::profile::picture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -83,11 +84,15 @@ fn profile_json(row: &PersonaRow) -> Value {
 }
 
 /// An avatar or banner of a persona is a public image of the chat provider (chat spec §2.11.3):
-/// it must exist there.
+/// it must exist there. It may be a reference with the picture's hash (§2.11.8), which is for the
+/// readers of the persona's certificates and is kept as it is.
 async fn check_images(state: &AppState, profile: &PersonaProfile) -> Result<(), ApiError> {
     for (field, id) in [("avatar", profile.avatar()), ("banner", profile.banner())] {
         let Some(id) = id else { continue };
-        if !crate::chat::use_image(&state.pool, id).await? {
+        if id.contains('.') && !picture::is_pinned(id) {
+            return Err(invalid(field, "malformed picture hash"));
+        }
+        if !crate::chat::use_image(&state.pool, picture::id(id)).await? {
             return Err(invalid(field, "unknown image"));
         }
     }

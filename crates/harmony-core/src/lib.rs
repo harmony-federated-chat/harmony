@@ -20,6 +20,7 @@ pub mod migration;
 pub mod namespace;
 pub mod persona;
 pub mod pkce;
+pub mod profile;
 pub mod services;
 pub mod session_id;
 #[cfg(any(test, feature = "test-utils"))]

@@ -253,6 +253,12 @@ async fn a_persona_has_a_banner_and_its_pictures_must_exist_as_chat_images() {
     .await
     .unwrap();
 
+    // The hash of the picture is kept for the certificates; a broken one is refused.
+    let pinned = harmony_core::profile::picture::pin(&image, &[1, 2, 3]);
+    let body = json!({ "pid": "work", "avatar": format!("{image}.abc") });
+    let (status, _) = env.call("POST", ME, Some("t-p9"), false, Some(body)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // An avatar or banner that is no chat image is refused, on create and on edit.
     let unknown = harmony_server::chat::ulid();
     for field in ["avatar", "banner"] {
@@ -260,7 +266,7 @@ async fn a_persona_has_a_banner_and_its_pictures_must_exist_as_chat_images() {
         let (status, _) = env.call("POST", ME, Some("t-p9"), false, Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
     }
-    let body = json!({ "pid": "work", "display_name": "Work", "bio": "a\nb", "avatar": image, "banner": image });
+    let body = json!({ "pid": "work", "display_name": "Work", "bio": "a\nb", "avatar": pinned, "banner": image });
     let (status, made) = env.call("POST", ME, Some("t-p9"), false, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["banner"], image.as_str());
@@ -287,9 +293,9 @@ async fn a_persona_has_a_banner_and_its_pictures_must_exist_as_chat_images() {
         .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert!(edited["banner"].is_null());
-    assert_eq!(edited["avatar"], image.as_str());
+    assert_eq!(edited["avatar"], pinned.as_str());
     assert_eq!(edited["bio"], "a\nb");
     let (_, shown) = env.show(&fid, "work", Some(&secret)).await;
     assert!(shown["banner"].is_null());
-    assert_eq!(shown["avatar"], image.as_str());
+    assert_eq!(shown["avatar"], pinned.as_str());
 }

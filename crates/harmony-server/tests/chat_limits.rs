@@ -402,7 +402,12 @@ async fn the_sweep_removes_only_old_images_nothing_refers_to() {
     run(
         &w,
         "INSERT INTO personas (actor_fid, pid, avatar, banner, secret_hash) VALUES ($1, 'p', $2, $3, '')",
-        &[fid, id("pavatar"), id("pbanner")],
+        // One with its hash (§2.11.8).
+        &[
+            fid,
+            &harmony_core::profile::picture::pin(id("pavatar"), b"x"),
+            id("pbanner"),
+        ],
     )
     .await;
     run(
