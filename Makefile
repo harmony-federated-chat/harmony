@@ -22,9 +22,10 @@ CACHE = PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CACHE_MAX_GB="$(CACHE_MAX_GB)" \
 # No debug info and no incremental builds, as in CI: faster, and a much smaller cache.
 CARGO_ENV ?= -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0
 
-# The test databases are thrown away: nothing in them has to survive a crash. They live in memory,
-# with a limit; the image declares a volume there, which would otherwise stay behind.
-PG_TMPFS = --tmpfs /var/lib/postgresql/data:size=2g
+# The test databases are thrown away: nothing in them has to survive a crash. Their files are in the
+# container and go with it; the volume that the image declares, and that would stay behind, is a
+# tmpfs nobody uses.
+PG_DATA = --tmpfs /var/lib/postgresql/data:size=1m -e PGDATA=/var/lib/pgdata
 PG_FAST = -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_wal_size=128MB
 
 RUN_NET = $(CACHE) $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
@@ -67,7 +68,7 @@ test-db:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		$(PG_TMPFS) \
+		$(PG_DATA) \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
@@ -81,7 +82,7 @@ test-db-only:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		$(PG_TMPFS) \
+		$(PG_DATA) \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
