@@ -553,6 +553,140 @@ async fn signing_out_leaves_what_the_device_approved_and_shows_contacts_nothing(
     bob.reads("me too").await;
 }
 
+/// How long a member that is online may take to commit what the server asks of it.
+const MOMENTS: Duration = Duration::from_secs(10);
+
+/// The same if the server asked a device first whose app was closed a moment ago, which it cannot
+/// tell from a lost connection: the lease (30 s) has to expire and the sweep (10 s) to find that.
+const LEASE_OVER: Duration = Duration::from_secs(45);
+
+/// In how many groups of the server of `pool` the device `id` is a member.
+async fn groups_with(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM chat_group_members WHERE session_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+impl World {
+    /// Waits until the device `id` is a member of `a` groups on a.test and `b` on b.test.
+    async fn in_groups(&self, id: &str, a: i64, b: i64) {
+        until("the device is in its groups", async || {
+            (
+                groups_with(&self.a.pool, id).await,
+                groups_with(&self.b.pool, id).await,
+            ) == (a, b)
+        })
+        .await;
+    }
+
+    /// Fails unless the device `id` is out of every group on both servers within `limit`.
+    async fn leaves_every_group(&self, id: &str, limit: Duration) {
+        let since = std::time::Instant::now();
+        loop {
+            let left = (
+                groups_with(&self.a.pool, id).await,
+                groups_with(&self.b.pool, id).await,
+            );
+            if left == (0, 0) {
+                break;
+            }
+            assert!(since.elapsed() < limit, "still in {left:?} groups");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!("out of every group after {:?}", since.elapsed());
+    }
+}
+
+/// A device that signs out, and one that is signed out from another, is a member of nothing any
+/// more: not of the user's own group, a community at home, a DM or a community elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_out_device_leaves_every_group_within_moments() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    let mut phone = w.approved_by(&desktop).await;
+    desktop.client.create_community("Home").await.unwrap();
+    let (_bob, _) = (w.community(&mut [&mut desktop, &mut laptop, &mut phone])).await;
+    (desktop.client.create_dm(&["bob@b.test"], None).await).unwrap();
+    // The user's own group, the community and the DM on a.test; Bob's community on b.test.
+    for device in [&laptop, &phone] {
+        w.in_groups(&device.id(), 3, 1).await;
+    }
+
+    assert_eq!(laptop.client.sign_out().await.unwrap(), KeyRemoval::Revoked);
+    w.leaves_every_group(&laptop.id(), MOMENTS).await;
+    desktop.client.sign_out_device(&phone.id()).await.unwrap();
+    w.leaves_every_group(&phone.id(), MOMENTS).await;
+    w.in_groups(&desktop.id(), 3, 1).await;
+}
+
+/// A device that signs out right after it was approved may be in no group yet: it reads the
+/// history from the backup before. The lease to add it must not hold up what comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_signs_out_before_it_was_added_holds_nobody_up() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let desktop = w.alice().await;
+    let laptop = w.approved_by(&desktop).await;
+    desktop.client.create_community("Home").await.unwrap();
+    w.in_groups(&laptop.id(), 2, 0).await;
+    let code = desktop.client.vault_create_recovery_code().await.unwrap();
+
+    let brief = w.stranger().await;
+    brief
+        .client
+        .approve_with_recovery_code(&code)
+        .await
+        .unwrap();
+    brief.client.sign_out().await.unwrap();
+    desktop.client.sign_out_device(&laptop.id()).await.unwrap();
+    w.leaves_every_group(&laptop.id(), MOMENTS).await;
+    w.leaves_every_group(&brief.id(), MOMENTS).await;
+}
+
+/// Nobody can commit when a device signs out: its leaf stays, but the server gives it nothing
+/// any more, and the first member to come back removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_signs_out_alone_is_removed_by_the_next_member_that_comes() {
+    let Some(w) = World::new(false).await else {
+        return;
+    };
+    let mut desktop = w.alice().await;
+    let mut laptop = w.approved_by(&desktop).await;
+    let (bob, _) = w.community(&mut [&mut desktop, &mut laptop]).await;
+    w.in_groups(&laptop.id(), 1, 1).await;
+    desktop.client.close();
+    bob.client.close();
+    laptop.client.sign_out().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    w.in_groups(&laptop.id(), 1, 1).await;
+    for (node, home) in [(&w.a, &w.home.0), (&w.b, &w.b_url.0)] {
+        let answer = reqwest::Client::new()
+            .get(format!("{home}/.p2/harmony-chat/v0/mls/welcomes"))
+            .bearer_auth(&laptop.actor.hsat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 401);
+        let retired: bool =
+            sqlx::query_scalar("SELECT retired FROM chat_devices WHERE session_id = $1")
+                .bind(laptop.id())
+                .fetch_one(&node.pool)
+                .await
+                .unwrap();
+        assert!(retired);
+    }
+
+    let desktop = w.restart(desktop).await;
+    desktop.client.connect_host("b.test").await.unwrap();
+    w.leaves_every_group(&laptop.id(), LEASE_OVER).await;
+}
+
 /// The server does not answer: signing out does not hang, and the session ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_out_waits_three_seconds_for_the_statement() {
