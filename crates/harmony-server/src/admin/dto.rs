@@ -80,6 +80,8 @@ impl From<&PocketPasskey> for PasskeyDto {
 #[derive(Serialize)]
 pub struct PasskeyList {
     pub passkeys: Vec<PasskeyDto>,
+    /// Whether the server wants the caller to have one.
+    pub required: bool,
 }
 
 #[derive(Serialize)]

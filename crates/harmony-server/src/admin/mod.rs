@@ -641,6 +641,10 @@ async fn my_passkeys(
     let passkeys = pocket.passkeys(&session.oidc_sub).await?;
     Ok(Json(PasskeyList {
         passkeys: passkeys.iter().map(PasskeyDto::from).collect(),
+        required: state.config.pocket_id.as_ref().is_some_and(|p| {
+            // The issuer of the caller's sign-in: not for another login service.
+            p.require_passkey && p.is_issuer(&session.oidc_iss)
+        }),
     }))
 }
 

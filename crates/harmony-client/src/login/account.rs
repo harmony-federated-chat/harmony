@@ -121,6 +121,9 @@ pub struct ServerSettings {
 #[derive(Deserialize)]
 struct Passkeys {
     passkeys: Vec<Passkey>,
+    /// Missing on older servers.
+    #[serde(default)]
+    required: bool,
 }
 
 #[derive(Deserialize)]
@@ -308,6 +311,16 @@ impl AccountClient {
     pub async fn passkeys(&self) -> Result<Vec<Passkey>, LoginError> {
         let list: Passkeys = self.plain(Method::GET, "/me/passkeys", None).await?;
         Ok(list.passkeys)
+    }
+
+    /// Whether this server wants the account to have a passkey and it has none.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server refuses or is unreachable.
+    pub async fn needs_passkey(&self) -> Result<bool, LoginError> {
+        let list: Passkeys = self.plain(Method::GET, "/me/passkeys", None).await?;
+        Ok(list.required && list.passkeys.is_empty())
     }
 
     /// Removes an own passkey (a sensitive action). The last one stays.

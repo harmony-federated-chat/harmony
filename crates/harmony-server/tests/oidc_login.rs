@@ -24,7 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use harmony_client::login::{Hsat, LoginError, LoopbackLogin, SessionsClient};
+use harmony_client::login::{AccountClient, Hsat, LoginError, LoopbackLogin, SessionsClient};
 use harmony_core::{fid::Fid, pkce};
 use harmony_server::{
     ApiError, AppState, Capability, Config, Extension,
@@ -275,7 +275,10 @@ async fn env_configured(bundled: bool, extra: &[(&str, &str)]) -> Option<Env> {
         Capability::new("urn:test", ["1"]),
         Router::new().route("/sensitive", post(sensitive_handler)),
     );
-    let app = harmony_server::router_with(state.clone(), vec![test_ext]);
+    let app = harmony_server::router_with(
+        state.clone(),
+        vec![test_ext, harmony_server::admin::extension()],
+    );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Some(Env {
         url,
@@ -1262,7 +1265,23 @@ async fn without_a_passkey_a_sign_in_waits_until_there_is_one() {
         response.headers()[header::CONTENT_TYPE],
         "text/html; charset=utf-8"
     );
+    // The page has an address of its own, which says nothing about the client, and a reload
+    // shows it again.
+    let address = response.url().clone();
+    assert_eq!(address.path(), "/.p2/core/v1/auth/add-passkey");
+    assert!(!address.as_str().contains("alert"), "{address}");
     let page = response.text().await.unwrap();
+    let reloaded = stepping_browser()
+        .get(address.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reloaded.status(), 200);
+    assert_eq!(reloaded.text().await.unwrap(), page);
+    let mut unknown = address;
+    unknown.set_query(Some("state=nothing"));
+    let unknown = stepping_browser().get(unknown).send().await.unwrap();
+    assert_eq!(unknown.status(), 400);
     assert!(page.contains("<h1>Add a passkey</h1>"), "{page}");
     assert!(!page.contains("<script"), "{page}");
     assert_eq!(env.sessions_with_hint(&hint).await, 0);
@@ -1330,4 +1349,30 @@ async fn a_step_up_does_not_ask_for_passkeys() {
         .unwrap();
     assert_eq!(status, 200);
     assert_eq!(opened.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_client_is_told_when_a_passkey_is_needed_and_missing() {
+    for (extra, required) in [
+        (&[][..], true),
+        (&[("HARMONY_REQUIRE_PASSKEY", "false")][..], false),
+        // Another login service than the bundled Pocket ID.
+        (
+            &[("HARMONY_POCKET_ID_PUBLIC_URL", "http://id.example.org")][..],
+            false,
+        ),
+    ] {
+        let Some(env) = env_configured(true, extra).await else {
+            return;
+        };
+        let (hsat, _) = env.login("laptop").await.unwrap();
+        let account = AccountClient::new(env.http.clone(), &env.url, hsat).unwrap();
+        assert!(!account.needs_passkey().await.unwrap(), "{extra:?}");
+        env.set_passkeys(Some(0));
+        assert_eq!(
+            account.needs_passkey().await.unwrap(),
+            required,
+            "{extra:?}"
+        );
+    }
 }

@@ -233,6 +233,35 @@ impl SessionRepo {
         Ok(())
     }
 
+    /// A login attempt that is still waiting, left in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn login_attempt(
+        &self,
+        state_hash: &[u8],
+    ) -> Result<Option<LoginAttempt>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT nonce, idp_code_verifier, redirect_uri, client_state, code_challenge, \
+             client_hint FROM login_attempts WHERE state_hash = $1 AND expires_at > now()",
+        )
+        .bind(state_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(LoginAttempt {
+                nonce: row.try_get("nonce")?,
+                idp_code_verifier: row.try_get("idp_code_verifier")?,
+                redirect_uri: row.try_get("redirect_uri")?,
+                client_state: row.try_get("client_state")?,
+                code_challenge: row.try_get("code_challenge")?,
+                client_hint: row.try_get("client_hint")?,
+            })
+        })
+        .transpose()
+    }
+
     /// Consumes a login attempt (each state is single-use). Expired attempts
     /// are deleted and not returned.
     ///

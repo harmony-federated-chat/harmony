@@ -209,6 +209,16 @@ impl ChatClient {
         })
     }
 
+    /// Whether this server wants the account to have a passkey and it has none.
+    #[wasm_bindgen(js_name = needsPasskey, unchecked_return_type = "Promise<boolean>")]
+    pub fn needs_passkey(&self) -> js_sys::Promise {
+        let account = self.account();
+        future_to_promise(async move {
+            let needs = account?.needs_passkey().await.map_err(login_error)?;
+            Ok(JsValue::from_bool(needs))
+        })
+    }
+
     /// Removes a passkey of the account. A sensitive action.
     #[wasm_bindgen(js_name = removePasskey, unchecked_return_type = "Promise<void>")]
     pub fn remove_passkey(&self, id: String, proof: Option<String>) -> js_sys::Promise {

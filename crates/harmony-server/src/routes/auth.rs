@@ -43,6 +43,8 @@ const STEP_UP: &str = "/auth/step-up";
 /// browser does not let it follow [`AUTHORIZE`] to another origin.
 const PASSKEYS: &str = "/auth/passkeys";
 const ONE_TIME_CODE: &str = "/auth/code/{code}";
+/// Where a sign-in waits for the person's first passkey.
+const ADD_PASSKEY: &str = "/auth/add-passkey";
 /// Marks a login attempt that is a step-up (core §6.6.2): in `code_challenge`, followed by the
 /// session's record ID. A login's own challenge never contains a colon.
 const STEP_UP_MARK: &str = "step-up:";
@@ -88,6 +90,7 @@ pub fn routes() -> Router<AppState> {
         .route(LOGOUT, post(logout))
         .route(STEP_UP, post(step_up))
         .route(PASSKEYS, get(passkeys_page))
+        .route(ADD_PASSKEY, get(add_passkey_page))
         .route(ONE_TIME_CODE, get(one_time_code_page))
         .route(SESSIONS, get(list_sessions).delete(revoke_all))
         .route("/sessions/{id}", delete(revoke_one))
@@ -222,7 +225,7 @@ async fn authorize(
         return Err(ApiError::validation(errors));
     }
 
-    let url = start_sign_in(
+    let (_, url) = start_sign_in(
         &state,
         ClientLogin {
             redirect_uri,
@@ -255,8 +258,12 @@ impl From<LoginAttempt> for ClientLogin {
     }
 }
 
-/// Stores a new login attempt and returns the `IdP` URL the browser goes to for it.
-async fn start_sign_in(state: &AppState, client: ClientLogin) -> Result<String, ApiError> {
+/// Stores a new login attempt and returns its `IdP` state and the `IdP` URL the browser goes to
+/// for it.
+async fn start_sign_in(
+    state: &AppState,
+    client: ClientLogin,
+) -> Result<(String, String), ApiError> {
     let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let (idp_state, nonce) = (random_string(32), random_string(32));
     let verifier = pkce::verifier_from_random(&random_bytes());
@@ -271,13 +278,14 @@ async fn start_sign_in(state: &AppState, client: ClientLogin) -> Result<String, 
     SessionRepo::new(state.pool.clone())
         .create_login_attempt(&hash_secret(&idp_state), &attempt, LOGIN_TTL_SECS)
         .await?;
-    Ok(oidc.authorization_url(&AuthorizationRequest {
+    let url = oidc.authorization_url(&AuthorizationRequest {
         redirect_uri: &callback_url(state),
         state: &idp_state,
         nonce: &nonce,
         code_challenge: &pkce::challenge_s256(&verifier),
         fresh_login: false,
-    }))
+    });
+    Ok((idp_state, url))
 }
 
 #[derive(Deserialize)]
@@ -413,10 +421,41 @@ async fn lacks_passkey(state: &AppState, sub: &str) -> bool {
     }
 }
 
-/// The page instead of the client redirect for somebody without a passkey. "Continue" is a new
-/// login for the same client, so the passkeys are looked up again.
-async fn add_passkey_page(state: &AppState, client: ClientLogin) -> Result<Response, ApiError> {
-    let continue_url = start_sign_in(state, client).await?;
+/// Sends somebody without a passkey to [`add_passkey_page`] instead of back to the client, with
+/// a new login for the same client behind its "Continue". The page has its own address, so that
+/// it survives a reload, which the callback's single-use state would not.
+async fn wait_for_passkey(state: &AppState, client: ClientLogin) -> Result<Response, ApiError> {
+    let (idp_state, _) = start_sign_in(state, client).await?;
+    let url = format!(
+        "{}{CORE_BASE_PATH}{ADD_PASSKEY}?state={idp_state}",
+        state.config.public_url.trim_end_matches('/')
+    );
+    Ok(no_store(Redirect::to(&url).into_response()))
+}
+
+#[derive(Deserialize)]
+struct AddPasskeyParams {
+    state: String,
+}
+
+/// "Continue" opens the `IdP` for the waiting login attempt, so the passkeys are looked up
+/// again. The attempt is only read here.
+async fn add_passkey_page(
+    State(state): State<AppState>,
+    Query(params): Query<AddPasskeyParams>,
+) -> Result<Response, ApiError> {
+    let attempt = SessionRepo::new(state.pool.clone())
+        .login_attempt(&hash_secret(&params.state))
+        .await?
+        .ok_or_else(unknown_login)?;
+    let oidc = state.auth.oidc(&state.config, &state.pool).await?;
+    let continue_url = oidc.authorization_url(&AuthorizationRequest {
+        redirect_uri: &callback_url(&state),
+        state: &params.state,
+        nonce: &attempt.nonce,
+        code_challenge: &pkce::challenge_s256(&attempt.idp_code_verifier),
+        fresh_login: false,
+    });
     let passkeys = format!(
         "{}{CORE_BASE_PATH}{PASSKEYS}",
         state.config.public_url.trim_end_matches('/')
@@ -440,7 +479,11 @@ fn is_bundled(state: &AppState, issuer: &str) -> bool {
         .config
         .pocket_id
         .as_ref()
-        .is_some_and(|p| p.public_url.trim_end_matches('/') == issuer.trim_end_matches('/'))
+        .is_some_and(|p| p.is_issuer(issuer))
+}
+
+fn unknown_login() -> ApiError {
+    ApiError::new(ErrorCode::BadRequest).detail("this login is unknown or has expired, start again")
 }
 
 /// Step 2: the `IdP` sends the browser back. The server, not the client,
@@ -450,16 +493,12 @@ async fn callback(
     State(state): State<AppState>,
     Query(params): Query<CallbackParams>,
 ) -> Result<Response, ApiError> {
-    let invalid = || {
-        ApiError::new(ErrorCode::BadRequest)
-            .detail("this login is unknown or has expired, start again")
-    };
-    let idp_state = params.state.ok_or_else(invalid)?;
+    let idp_state = params.state.ok_or_else(unknown_login)?;
     let repo = SessionRepo::new(state.pool.clone());
     let attempt = repo
         .take_login_attempt(&hash_secret(&idp_state))
         .await?
-        .ok_or_else(invalid)?;
+        .ok_or_else(unknown_login)?;
     let client_state = attempt.client_state.as_deref();
     let deny = |error: &str| {
         let mut pairs = vec![("error", error)];
@@ -528,7 +567,7 @@ async fn callback(
     };
 
     if bundled && lacks_passkey(&state, sub).await {
-        return add_passkey_page(&state, attempt.into()).await;
+        return wait_for_passkey(&state, attempt.into()).await;
     }
 
     let hs_code = random_string(32);

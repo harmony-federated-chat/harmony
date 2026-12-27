@@ -419,6 +419,14 @@ pub struct PocketIdConfig {
     pub require_passkey: bool,
 }
 
+impl PocketIdConfig {
+    /// Whether `issuer` is this Pocket ID.
+    #[must_use]
+    pub fn is_issuer(&self, issuer: &str) -> bool {
+        self.public_url.trim_end_matches('/') == issuer.trim_end_matches('/')
+    }
+}
+
 /// All problems found while loading the configuration.
 #[derive(Debug)]
 pub struct ConfigError(Vec<String>);

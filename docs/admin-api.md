@@ -44,7 +44,7 @@ comes first, so a non-admin never gets a challenge. `harmony-client` does this i
 | `PATCH /me` | `{ display_name?, email? }` Changes the own name and email. The username stays. Step-up when `email` is a new address. |
 | `POST /me/login-link` | Step-up. `{ minutes? }` (1 to 1440, default 15). `{ url, token, expires_at }`: a one-time link that signs in at the identity provider, for a new device (the app shows it as a QR code). Rate limited. Passkeys are added and renamed without one, see `GET /auth/passkeys` below. |
 | `DELETE /me/login-link/{token}` | Cancels a link made above by using the token up (Pocket ID cannot delete one). `204`, also for a token that is already used or expired. Rate limited. |
-| `GET /me/passkeys` | `{ passkeys: [...] }` |
+| `GET /me/passkeys` | `{ passkeys: [...], required }`. `required`: the server wants the caller to have a passkey (`HARMONY_REQUIRE_PASSKEY` and a sign-in through the bundled Pocket ID). Older servers leave it out, which means `false`. |
 | `DELETE /me/passkeys/{id}` | Step-up. Refused with 400 for the last passkey. |
 | `GET /auth/passkeys` | No token: a browser opens it. `302` to the identity provider's page for adding and renaming passkeys, which Pocket ID's admin API cannot do on a user's behalf. `404` without a bundled Pocket ID. |
 | `GET /auth/code/{code}` | No token. `302` to Pocket ID's `/lc/{code}`, which signs in with a one-time code; `404` for anything that does not have the form of a code. Harmony's request log leaves the code out. A reverse proxy that logs request paths records it: turn that off for this path, or keep those logs as private as sign-in links. |
