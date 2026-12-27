@@ -24,8 +24,8 @@ use fed_support::{Actor, Mesh, Node};
 use harmony_client::certs::HttpCertResolver;
 use harmony_client::chat::{
     Activity, ActivityKind, ChatClient, ChatClientConfig, ChatError, ChatEvents, CustomStatus,
-    Event, HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusUpdate,
-    WebhookPost, post_webhook,
+    Event, HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusEmoji,
+    StatusUpdate, WebhookPost, post_webhook,
 };
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
@@ -1235,6 +1235,107 @@ async fn a_member_of_another_server_shows_a_status_in_the_community() {
         Some("From a.test")
     );
     assert_eq!(seen.activity.unwrap().kind, ActivityKind::Watching);
+    alice_c.close();
+    bob_c.close();
+}
+
+/// A host takes only emoji of its own communities (§2.19.2): the others get the status without.
+#[tokio::test]
+async fn a_status_emoji_goes_to_its_host_and_as_text_to_the_others() {
+    let Some(Pair {
+        alice: (alice_c, mut alice_ev),
+        bob: (bob_c, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let mine = alice_c.create_community("Mine").await.unwrap().community.id;
+    let cat = alice_c
+        .create_emoji(&mine, "cat", PNG, "image/png")
+        .await
+        .unwrap();
+    let theirs = bob_c.create_community("Theirs").await.unwrap().community.id;
+    let dog = bob_c
+        .create_emoji(&theirs, "dog", PNG, "image/png")
+        .await
+        .unwrap();
+    let of = |community_id: &str, id: &str, name: &str| StatusEmoji::Custom {
+        community_id: community_id.into(),
+        id: id.into(),
+        name: name.into(),
+    };
+    let cat = of(&mine, &cat.id, "cat");
+    let dog = of(&theirs, &dog.id, "dog");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let expires_at = i64::try_from(now.as_millis()).unwrap() + 3_600_000;
+    let update = |emoji: &StatusEmoji, text: Option<&str>| {
+        StatusUpdate::default()
+            .custom(Some(CustomStatus {
+                emoji: Some(emoji.clone()),
+                text: text.map(Into::into),
+                expires_at: Some(expires_at),
+            }))
+            .activity(Some(Activity {
+                kind: ActivityKind::Playing,
+                text: "Chess".into(),
+            }))
+    };
+    let alice_fid = "alice@a.test".to_owned();
+
+    // Set before the other host is in use: it gets the home server's when it is.
+    alice_c.set_status(&update(&cat, None)).await.unwrap();
+    bob_c.focus(Some(&theirs));
+    let invite = bob_c
+        .create_invite(&theirs, &NewInvite::default())
+        .await
+        .unwrap();
+    alice_c
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    expect_event(&mut alice_ev, |e| match e {
+        Event::Ready(r) if r.profile.is_none() => Some(()),
+        _ => None,
+    })
+    .await;
+    let mut seen = async |text: &str| {
+        expect_event(&mut bob_ev, |e| match e {
+            Event::Presence(p) if p.fid == alice_fid => p
+                .custom_status
+                .clone()
+                .filter(|c| c.text.as_deref() == Some(text)),
+            _ => None,
+        })
+        .await
+    };
+    assert_eq!(seen(":cat:").await.emoji, None);
+
+    // Of the other host's community: that host has it, the home server the text.
+    let own = alice_c.set_status(&update(&dog, Some("Woof"))).await;
+    let own = own.unwrap();
+    let custom = own.custom.unwrap();
+    assert_eq!((custom.emoji, custom.text.as_deref()), (None, Some("Woof")));
+    assert_eq!(custom.expires_at, Some(expires_at));
+    assert_eq!(own.activity.unwrap().text, "Chess");
+    assert_eq!(seen("Woof").await.emoji, Some(dog));
+
+    // Of the home server's: the other host gets `:name:` where there is no text.
+    let own = alice_c.set_status(&update(&cat, None)).await.unwrap();
+    assert_eq!(own.custom.unwrap().emoji, Some(cat));
+    let there = seen(":cat:").await;
+    assert_eq!((there.emoji, there.expires_at), (None, Some(expires_at)));
+
+    // Other refusals of the home server are still errors.
+    let long = "x".repeat(200);
+    let bad = StatusUpdate::default().custom(Some(CustomStatus {
+        emoji: None,
+        text: Some(long),
+        expires_at: None,
+    }));
+    assert!(alice_c.set_status(&bad).await.is_err());
     alice_c.close();
     bob_c.close();
 }

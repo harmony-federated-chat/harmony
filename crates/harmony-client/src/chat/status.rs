@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::client::ChatClient;
-use super::error::ChatResult;
+use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner};
 
@@ -132,26 +133,54 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Changes the custom status and/or activity. Every host stores its own copy, so the change
-    /// goes to every host the client uses. Returns the home server's status.
+    /// goes to every host the client uses; a host that does not know the custom emoji gets it
+    /// without (§2.19.2). Returns the home server's status.
     ///
     /// # Errors
     ///
     /// On any API error of the home server (other hosts that fail are skipped).
     pub async fn set_status(&self, update: &StatusUpdate) -> ChatResult<UserStatus> {
-        let body = serde_json::to_value(update).unwrap_or_default();
         for host in self.registry.all() {
             if !Arc::ptr_eq(&host, &self.inner) {
-                let _: ChatResult<UserStatus> = host
-                    .api
-                    .typed(Method::PUT, "/me/status", &[], Some(&body))
-                    .await;
+                let _ = put_status(&host, update).await;
             }
         }
-        self.inner
-            .api
-            .typed(Method::PUT, "/me/status", &[], Some(&body))
-            .await
+        put_status(&self.inner, update).await
     }
+}
+
+/// `PUT /me/status` on `host`. A host takes only emoji of its own communities: one that refuses
+/// the emoji gets the status without it, with `:name:` as the text if there is none.
+async fn put_status<S: ClientStorage>(
+    host: &Inner<S>,
+    update: &StatusUpdate,
+) -> ChatResult<UserStatus> {
+    let put = async |update: &StatusUpdate| {
+        let body = serde_json::to_value(update).unwrap_or_default();
+        host.api
+            .typed::<UserStatus>(Method::PUT, "/me/status", &[], Some(&body))
+            .await
+    };
+    let refused = match put(update).await {
+        Err(err) if refuses_emoji(&err) => err,
+        other => return other,
+    };
+    let mut plain = update.clone();
+    let Some(Some(custom)) = &mut plain.custom else {
+        return Err(refused);
+    };
+    let Some(StatusEmoji::Custom { name, .. }) = custom.emoji.take() else {
+        return Err(refused);
+    };
+    if custom.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        custom.text = Some(format!(":{name}:"));
+    }
+    put(&plain).await
+}
+
+fn refuses_emoji(err: &ChatError) -> bool {
+    matches!(err, ChatError::Api { code: ChatErrorCode::ValidationFailed, details, .. }
+        if details.get("field").and_then(Value::as_str) == Some("emoji"))
 }
 
 impl<S: ClientStorage> Registry<S> {
@@ -173,15 +202,7 @@ impl<S: ClientStorage> Registry<S> {
                 custom: status.custom.map(Some),
                 activity: status.activity.map(Some),
             };
-            let _ = new
-                .api
-                .call(
-                    Method::PUT,
-                    "/me/status",
-                    &[],
-                    serde_json::to_value(&update).ok().as_ref(),
-                )
-                .await;
+            let _ = put_status(new, &update).await;
         }
     }
 }
