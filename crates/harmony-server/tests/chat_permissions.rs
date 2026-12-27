@@ -1147,9 +1147,10 @@ async fn an_edit_names_the_attachments_it_keeps() {
     );
 }
 
-/// The samples of a reaction are one for each picture, three at most.
+/// The samples of a reaction are one for each picture: enough of them that a few broken ones do
+/// not hide a good one.
 #[tokio::test]
-async fn a_reaction_has_a_sample_for_each_picture_up_to_three() {
+async fn a_reaction_has_a_sample_for_each_picture() {
     let w = world!();
     let users: Vec<User> = (0..6).map(|_| w.user()).collect();
     let others: Vec<&User> = users[1..].iter().collect();
@@ -1172,8 +1173,9 @@ async fn a_reaction_has_a_sample_for_each_picture_up_to_three() {
             .map(|s| s["attachment_ids"][0].as_str().map(str::to_owned))
             .collect::<Vec<_>>()
     };
-    let first_three: Vec<_> = pictures[..3].iter().map(|p| Some(p.clone())).collect();
-    assert_eq!(shown(&reactions[0]), first_three);
+    // The fourth is there, behind three that could all be broken.
+    let all: Vec<_> = pictures.iter().map(|p| Some(p.clone())).collect();
+    assert_eq!(shown(&reactions[0]), all);
     assert_eq!(reactions[0]["sample"], reactions[0]["samples"][0]);
     assert_eq!(
         (&reactions[0]["count"], shown(&reactions[1])),

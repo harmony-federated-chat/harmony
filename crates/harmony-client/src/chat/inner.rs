@@ -308,7 +308,7 @@ const MAX_EDIT_ATTEMPTS: u32 = 8;
 /// The messages whose newest edit is remembered.
 const MAX_SEEN_EDITS: usize = 2000;
 /// The samples read for one reaction of a message.
-const MAX_SAMPLES: usize = 3;
+const MAX_SAMPLES: usize = 10;
 /// The messages whose heads are kept to check reactions with.
 const MAX_TARGETS: usize = 2000;
 

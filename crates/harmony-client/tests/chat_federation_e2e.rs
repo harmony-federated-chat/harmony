@@ -3967,3 +3967,30 @@ async fn a_broken_picture_does_not_spoil_a_reaction() {
     bob.close();
     let _ = std::fs::remove_dir_all(storage);
 }
+
+/// The host cannot store files: the message and the reaction still go, without the picture.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_fails_leaves_the_picture_out() {
+    let settings = [("HARMONY_CHAT_STORAGE_DIR", "/dev/null/no-storage")];
+    let Some(Pair {
+        alice: (alice, _alice_ev),
+        bob: (bob, mut bob_ev),
+        ..
+    }) = pair_with(&settings).await
+    else {
+        return;
+    };
+    let (_, _, parrot) = community_with_emoji(&alice, "Parrot", PARROT).await;
+    let dm = alice.start_dm("bob@b.test").await.unwrap().id;
+    accept_request(&bob, &dm).await;
+    expect_dm(&bob, &dm).await;
+    let text = format!("still {}", parrot.token());
+    let sent = alice.send_text(&dm, &text).await.unwrap();
+    assert_eq!(sent.dropped_pictures, std::slice::from_ref(&parrot.id));
+    let (_, body) = expect_body(&mut bob_ev, &text).await;
+    assert!(body.expressions.is_empty());
+    let dropped = alice.add_reaction(&dm, &sent.id, &parrot.token()).await;
+    assert_eq!(dropped.unwrap(), std::slice::from_ref(&parrot.id));
+    alice.close();
+    bob.close();
+}

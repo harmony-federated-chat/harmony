@@ -643,27 +643,22 @@ async fn delete_sticker(
 mod tests {
     use super::*;
 
-    /// A GIF with an 8 x 8 screen and two frames of `side` pixels.
-    fn gif(side: u16) -> Vec<u8> {
-        let frame = [
-            &b"\x2c\0\0\0\0"[..],
-            &side.to_le_bytes(),
-            &side.to_le_bytes(),
-            b"\0\x02\x02\x44\x01\0",
-        ]
-        .concat();
-        [
-            &b"GIF89a\x08\0\x08\0\x80\0\0\0\0\0\xff\xff\xff"[..],
-            &frame,
-            &frame,
-            b";",
-        ]
-        .concat()
+    /// A GIF of two frames of 600 pixels that decode, under a head that says `screen`.
+    fn gif(screen: u16) -> Vec<u8> {
+        use image::{Frame, RgbaImage, codecs::gif::GifEncoder};
+        let mut bytes = Vec::new();
+        let mut encoder = GifEncoder::new(&mut bytes);
+        let frame = || Frame::new(RgbaImage::new(600, 600));
+        encoder.encode_frames([frame(), frame()]).unwrap();
+        drop(encoder);
+        bytes[6..8].copy_from_slice(&screen.to_le_bytes());
+        bytes[8..10].copy_from_slice(&screen.to_le_bytes());
+        bytes
     }
 
     #[test]
     fn an_upload_with_a_frame_outside_its_picture_is_refused() {
-        assert!(prepare(gif(1), "image/gif", 256).is_ok_and(|p| p.animated));
-        assert!(prepare(gif(6000), "image/gif", 256).is_err());
+        assert!(prepare(gif(600), "image/gif", 600).is_ok_and(|p| p.animated));
+        assert!(prepare(gif(8), "image/gif", 256).is_err());
     }
 }

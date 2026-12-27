@@ -37,7 +37,7 @@ const ENVELOPE_BODY_LIMIT: usize = 128 * 1024;
 /// Distinct reaction tags per message (spec §7).
 pub const MAX_REACTION_TAGS: i64 = 20;
 /// The reaction envelopes a message is served with for each tag.
-const MAX_SAMPLES: usize = 3;
+const MAX_SAMPLES: usize = 10;
 
 /// The most edits kept of one message.
 const MAX_EDITS: i64 = 100;
@@ -346,6 +346,9 @@ async fn edits(
 /// Keeps the first edit of a message and the latest ones, [`MAX_EDITS`] in all. What a dropped
 /// edit attached stays with the message.
 async fn cut_edits(state: &ChatState, mid: &str) -> ChatResult<()> {
+    let mut tx = state.pool().begin().await?;
+    // The message is not deleted while files move to it.
+    lock_message(&mut tx, mid).await?;
     sqlx::query(
         "WITH gone AS ( \
              SELECT id FROM ( \
@@ -360,8 +363,9 @@ async fn cut_edits(state: &ChatState, mid: &str) -> ChatResult<()> {
     )
     .bind(mid)
     .bind(MAX_EDITS)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -609,12 +613,13 @@ pub(crate) async fn delete_with_files(state: &ChatState, ids: &[String]) -> Chat
     .bind(ids)
     .fetch_all(&mut *tx)
     .await?;
-    super::attachments::remove_files(state, &files).await;
     sqlx::query("DELETE FROM chat_messages WHERE id = ANY($1) OR target_id = ANY($1)")
         .bind(ids)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // Only now: a deletion that failed must not leave rows without their files.
+    super::attachments::remove_files(state, &files).await;
     Ok(())
 }
 

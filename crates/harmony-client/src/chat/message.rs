@@ -120,7 +120,7 @@ pub struct Reaction {
     /// The emoji, if the sample envelope could be decrypted.
     pub emoji: Option<String>,
     /// The pictures of a custom emoji from outside the community (§2.16.6), for
-    /// [`crate::chat::ChatClient::emoji_image`]: the same picture as members uploaded it, three
+    /// [`crate::chat::ChatClient::emoji_image`]: the same picture as members uploaded it, ten
     /// at most. Two reactions with the same `emoji` and other pictures are two: tell them apart
     /// by `tag`.
     pub pictures: Vec<Picture>,
@@ -306,6 +306,35 @@ pub(crate) fn content_from(decrypted: &Decrypted) -> MessageContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_envelope_does_not_attach_is_not_read() {
+        let file = |id: &str| {
+            serde_json::json!({ "id": id, "name": "n", "mime": "image/png", "size": 1,
+                "key": "AQ", "nonce_prefix": "Ag", "chunk_size": 65536, "sha256": "Aw" })
+        };
+        let entry = |id: &str| {
+            let mut picture = file(id);
+            picture["digest"] = "BA".into();
+            serde_json::json!({ "kind": "emoji", "id": id, "name": "ab", "picture": picture })
+        };
+        let mut body = body_from(
+            &serde_json::json!({ "attachments": [file("A"), file("B")],
+                "expressions": [entry("C"), entry("D")] }),
+            Verification::CurrentVerified,
+        );
+        let env: Envelope = serde_json::from_value(serde_json::json!({
+            "channel_id": "c", "kind": "message", "author": "a", "session_id": "s",
+            "cert_serial": "1", "group_id": "AQ", "epoch": 0, "nonce": "AQ", "ciphertext": "AQ",
+            "client_ref": "AQ", "client_ts": 0, "signature": "AQ", "attachment_ids": ["A", "C"],
+        }))
+        .unwrap();
+        only_attached(&mut body, &env);
+        let files: Vec<_> = body.attachments.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(files, ["A", ""]);
+        let pictures: Vec<_> = body.expressions.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(pictures, ["C"]);
+    }
 
     #[test]
     fn a_sticker_is_part_of_the_body() {

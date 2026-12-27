@@ -188,9 +188,14 @@ fn walk_png(b: &[u8]) -> Option<PictureHead> {
         match (&chunk[4..8], canvas) {
             (b"IHDR", None) if len == 13 => canvas = Some((big(data, 0)?, big(data, 4)?)),
             (b"IHDR", _) | (_, None) => return None,
-            (b"acTL", _) if big(data, 0)? as usize > MAX_PICTURE_FRAMES => return None,
+            (b"acTL", _) if len != 8 || big(data, 0)? as usize > MAX_PICTURE_FRAMES => {
+                return None;
+            }
             (b"fcTL", Some(canvas)) => {
                 frames += 1;
+                if len != 26 {
+                    return None;
+                }
                 let size = (big(data, 4)?, big(data, 8)?);
                 let at = (big(data, 12)?, big(data, 16)?);
                 if frames > MAX_PICTURE_FRAMES || !inside(at, size, canvas) {
@@ -236,7 +241,12 @@ fn walk_gif(b: &[u8]) -> Option<PictureHead> {
             // The trailer; some files do without it.
             None | Some(0x3b) => break,
             Some(0) => pos += 1,
-            Some(0x21) => pos = skip(pos + 2)?,
+            Some(0x21) => {
+                if !read_as_declared(b, pos) {
+                    return None;
+                }
+                pos = skip(pos + 2)?;
+            }
             Some(0x2c) => {
                 let at = (little(b, pos + 1, 2)?, little(b, pos + 3, 2)?);
                 let size = (little(b, pos + 5, 2)?, little(b, pos + 7, 2)?);
@@ -255,6 +265,30 @@ fn walk_gif(b: &[u8]) -> Option<PictureHead> {
         width: canvas.0,
         height: canvas.1,
     })
+}
+
+/// Whether all browsers follow the lengths of the GIF extension that starts at `pos`. Firefox
+/// and `WebKit` read a graphic control block to 4 bytes and a block of the loop extension to 3,
+/// whatever it says, and go on from there.
+fn read_as_declared(b: &[u8], pos: usize) -> bool {
+    match b.get(pos + 1) {
+        Some(0xf9) => b.get(pos + 2) == Some(&4),
+        Some(0xff) => {
+            let name = b.get(pos + 2..pos + 14);
+            if !matches!(name, Some(b"\x0bNETSCAPE2.0" | b"\x0bANIMEXTS1.0")) {
+                return true;
+            }
+            let mut at = pos + 14;
+            loop {
+                match b.get(at) {
+                    Some(0) => return true,
+                    Some(&len) if len >= 3 => at += usize::from(len) + 1,
+                    _ => return false,
+                }
+            }
+        }
+        _ => true,
+    }
 }
 
 /// The chunks of a RIFF list, as `(kind, data)`; `None` in the end if one is cut off.
@@ -293,7 +327,8 @@ fn walk_webp(b: &[u8]) -> Option<PictureHead> {
     let mut chunks = riff_chunks(b.get(12..)?).peekable();
     let (kind, data) = (*chunks.peek()?)?;
     let canvas = match kind {
-        b"VP8X" => {
+        // Some readers take it to be as long as it should be.
+        b"VP8X" if data.len() == 10 => {
             chunks.next();
             (little(data, 4, 3)? + 1, little(data, 7, 3)? + 1)
         }
@@ -612,6 +647,44 @@ mod tests {
         assert_eq!(webp(anmf(0, 0, 4, 4, &vp8(6000, 6000))), None);
         assert_eq!(webp(vp8(6000, 6000)), None);
         assert_eq!(kind(&riff(&[vp8l(1, 1), vp8(6000, 6000)])), None);
+    }
+
+    /// Firefox and `WebKit` read some blocks further than their length says (a graphic control
+    /// block to 4 bytes, a loop count to 3), and would find a frame where the walker sees only
+    /// the data of an extension.
+    #[test]
+    fn a_block_that_browsers_read_beyond_its_length_is_refused() {
+        // The rest of the block as a browser counts it, then the big frame. By the declared
+        // lengths that frame is inside another sub-block.
+        let hidden = |head: &[u8], beyond: usize| {
+            let big = frame([0, 0, 6000, 6000]);
+            let mut b = head.to_vec();
+            // The length of the sub-block that the walker sees, which browsers take as data.
+            b.push(u8::try_from(beyond + big.len()).unwrap());
+            b.extend(vec![0; beyond - 1]);
+            // Where the browser looks for the next length: none left.
+            b.push(0);
+            b.extend(big);
+            b.push(0);
+            gif(8, 8, &[frame([0, 0, 8, 8]), b])
+        };
+        let control = hidden(b"\x21\xf9\x01\0", 3);
+        assert_eq!(kind(&control), None);
+        for name in [b"NETSCAPE2.0", b"ANIMEXTS1.0"] {
+            let head = [&b"\x21\xff\x0b"[..], name, b"\x01\x01"].concat();
+            assert_eq!(kind(&hidden(&head, 2)), None);
+            let looping = [&b"\x21\xff\x0b"[..], name, b"\x03\x01\0\0\0"].concat();
+            let good = gif(8, 8, &[looping, frame([0, 0, 8, 8])]);
+            assert_eq!(kind(&good), Some(PictureKind::Gif));
+        }
+        // The other chunks with a set length.
+        let actl = chunk(b"acTL", &[0; 9]);
+        assert_eq!(kind(&png_with(8, 8, &[actl])), None);
+        let long = chunk(b"fcTL", &[&fctl(8, 8, 0, 0)[8..34], &[0]].concat());
+        assert_eq!(kind(&png_with(8, 8, &[long])), None);
+        let mut head = vp8x(8, 8)[8..].to_vec();
+        head.extend([0, 0]);
+        assert_eq!(kind(&riff(&[part(b"VP8X", &head), vp8l(8, 8)])), None);
     }
 
     #[test]
