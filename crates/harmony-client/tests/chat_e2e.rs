@@ -9730,6 +9730,11 @@ async fn a_push_of_a_mention_shows_the_mention_with_names() {
         .unwrap();
     let texts: Vec<_> = said(&news).into_iter().map(|(_, t)| t).collect();
     assert_eq!(texts, ["hello", &text, "never mind"]);
+    // Also for the push of a mention: a plain message held back with it has no other.
+    let news = (peek(&w, &bob).read(&push("mention", there, &general), None))
+        .await
+        .unwrap();
+    assert_eq!(news.lines.len(), 3);
 }
 
 /// Commits after the one that the newest message needs are not followed: here one whose new

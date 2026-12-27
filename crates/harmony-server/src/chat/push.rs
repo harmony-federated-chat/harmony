@@ -668,6 +668,9 @@ enum Outcome {
 /// A device's subscription as stored: ID, actor, session, endpoint, `p256dh`, `auth`.
 type Sub = (String, String, String, String, String, String);
 
+/// A read marker: actor, thread (`None` for the channel itself) and the last message read.
+type ReadRow = (String, Option<String>, Option<String>);
+
 /// The subscriptions of `fids` in a channel, with what decides whether they are woken.
 struct Listeners {
     subs: Vec<Sub>,
@@ -805,7 +808,7 @@ impl ChatState {
                 .into_iter()
                 .collect();
         // The read markers, by member and by thread; `None` for the channel itself.
-        let read: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        let read: HashMap<(String, Option<String>), Option<String>> = sqlx::query_as::<_, ReadRow>(
             "SELECT fid, NULL, last_read_id FROM chat_read_states \
              WHERE channel_id = $1 AND fid = ANY($2) \
              UNION ALL SELECT fid, thread_id, last_read_id FROM chat_thread_reads \
@@ -815,13 +818,14 @@ impl ChatState {
         .bind(&recipients)
         .bind(&threads)
         .fetch_all(self.pool())
-        .await?;
+        .await?
+        .into_iter()
+        .map(|(fid, thread, last)| ((fid, thread), last))
+        .collect();
         for (key, held) in ended {
             let unread = |m: &&HeldMessage| {
-                exist.contains(&m.id)
-                    && !(read.iter()).any(|(fid, thread, last)| {
-                        *fid == key.0 && *thread == m.thread && last.as_ref() >= Some(&m.id)
-                    })
+                let last = read.get(&(key.0.clone(), m.thread.clone()));
+                exist.contains(&m.id) && last.and_then(Option::as_ref) < Some(&m.id)
             };
             let left = Held(held.0.iter().filter(unread).cloned().collect());
             let mentioned = left.0.iter().any(|m| m.mentioned);

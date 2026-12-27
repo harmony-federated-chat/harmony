@@ -256,7 +256,9 @@ impl Peek {
             return Err(NoPreview::Request);
         }
         let level = level_of(&settings?, channel_id, community_id)?;
-        let only_mentions = level == NotificationLevel::Mentions || payload.kind == "mention";
+        // Not by the kind of the push: at "all", a plain message held back with a mention has
+        // only this push.
+        let only_mentions = level == NotificationLevel::Mentions;
         let blocked = super::client::blocked_fids(&blocks?);
         let last_read = (read?.items.into_iter())
             .find(|r| r.channel_id == channel_id)
