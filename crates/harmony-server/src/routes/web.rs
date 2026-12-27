@@ -107,7 +107,7 @@ fn policy(index: &str) -> HeaderValue {
 }
 
 pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
     let reserved = RESERVED_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
@@ -115,9 +115,16 @@ pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
         || path == "/.well-known";
     match web {
         Some(web) if !reserved => {
+            let mut request = request;
             let hashed = path.starts_with(IMMUTABLE_PREFIX);
             // What is replaced by the next version under the same name: asked about each time.
             let renewed = path == "/service-worker.js" || path.starts_with("/_app/");
+            // Going back to an older build must be noticed: a file's date says nothing about which
+            // build a browser holds, so it is not compared.
+            if !hashed {
+                request.headers_mut().remove(header::IF_MODIFIED_SINCE);
+                request.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
+            }
             let mut response = if hashed {
                 match web.hashed.clone().oneshot(request).await {
                     Ok(response) => response.map(Body::new),
@@ -142,6 +149,9 @@ pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
                 _ => None,
             };
             if let Some(kept) = kept {
+                if !hashed {
+                    response.headers_mut().remove(header::LAST_MODIFIED);
+                }
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static(kept));

@@ -163,3 +163,41 @@ async fn hashed_files_are_kept_for_good_and_the_shell_is_asked_about_each_time()
         (StatusCode::NOT_FOUND, None)
     );
 }
+
+#[tokio::test]
+async fn an_older_build_put_back_is_noticed() {
+    // Going back to the build before: its files are older than what browsers hold.
+    let dir = web_dir();
+    std::fs::create_dir_all(dir.path().join("_app")).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for name in ["index.html", "service-worker.js", "_app/version.json"] {
+        let path = dir.path().join(name);
+        if name != "index.html" {
+            std::fs::write(&path, "1").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    for path in [
+        "/",
+        "/channels/x",
+        "/service-worker.js",
+        "/_app/version.json",
+    ] {
+        let response = common::with_web(dir.path())
+            .oneshot(
+                Request::get(path)
+                    .header("if-modified-since", "Sat, 26 Dec 2026 12:00:00 GMT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(!response.headers().contains_key("last-modified"), "{path}");
+    }
+}
