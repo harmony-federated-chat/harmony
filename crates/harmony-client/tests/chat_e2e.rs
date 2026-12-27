@@ -271,6 +271,8 @@ struct Lies {
     slow_groups: Option<Duration>,
     /// What it answers to a GET of a path that ends like this.
     answers: HashMap<String, serde_json::Value>,
+    /// How long it takes for a path that ends like this.
+    slow: HashMap<String, Duration>,
 }
 
 async fn lying(
@@ -280,10 +282,13 @@ async fn lying(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let path = req.uri().path().replace("%40", "@");
-    let slow = lies.read().unwrap().slow_groups;
-    if let Some(slow) = slow
-        && path.contains("/mls/")
-    {
+    let slow = {
+        let lies = lies.read().unwrap();
+        let named = lies.slow.iter().find(|(end, _)| path.ends_with(end.as_str()));
+        (named.map(|(_, wait)| *wait))
+            .or_else(|| lies.slow_groups.filter(|_| path.contains("/mls/")))
+    };
+    if let Some(slow) = slow {
         tokio::time::sleep(slow).await;
     }
     let forged = (lies.read().unwrap().answers.iter())
@@ -9698,6 +9703,17 @@ async fn a_push_of_a_mention_shows_the_mention_with_names() {
     assert_eq!(news.community.as_deref(), Some("Rustaceans"));
     assert_eq!(news.channel.as_deref(), Some("general"));
 
+    // However long ago: a phone that was offline gets the push late.
+    sqlx::query("UPDATE chat_messages SET created_at = created_at - 600000 WHERE channel_id = $1")
+        .bind(&general)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let news = (peek(&w, &bob).read(&push("mention", there, &general), None))
+        .await
+        .unwrap();
+    assert_eq!(said(&news), [("Captain", text.as_str())]);
+
     // With all messages wanted the rest is told too.
     let all = NotificationUpdate::default().level(Some(NotificationLevel::All));
     bob.boot(&w).await;
@@ -9711,4 +9727,118 @@ async fn a_push_of_a_mention_shows_the_mention_with_names() {
         .unwrap();
     let texts: Vec<_> = said(&news).into_iter().map(|(_, t)| t).collect();
     assert_eq!(texts, ["hello", &text, "never mind"]);
+}
+
+/// Commits after the one that the newest message needs are not followed: here one whose new
+/// device cannot be checked in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_in_a_community_catches_up_no_further_than_the_message_needs() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    bob.stop();
+    let file = FileStore::path_for(&bob.dir, &bob.fid, &bob.session);
+    let before = std::fs::read(&file).unwrap();
+
+    // A key change that Bob's app has not seen, and a message with the new key.
+    let mut tablet = w.device(&alice_fid).await;
+    tablet.c().send_text(&general, "from the tablet").await.unwrap();
+    tablet.expect_text(&general, "from the tablet").await;
+    let mut draft = MessageDraft::text(&format!("<@{bob_fid}> ahoy"));
+    draft.mentions.users = vec![bob_fid.clone()];
+    alice.c().send_message(&general, &draft).await.unwrap();
+    let message = stored(&w, &general, "message").await.pop().unwrap();
+    let needed = message["epoch"].as_i64().unwrap();
+    let group = message["group_id"].as_str().unwrap().to_owned();
+
+    // And one more, after the newest message: somebody joins.
+    let carol = w.device(&carol_fid).await;
+    join(&alice, &community_id, &carol).await;
+    let epoch = async || -> i64 {
+        sqlx::query_scalar("SELECT max(epoch) FROM chat_commits WHERE epoch > $1")
+            .bind(needed)
+            .fetch_one(&w.pool)
+            .await
+            .map(|max: Option<i64>| max.unwrap_or(needed))
+            .unwrap()
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while epoch().await <= needed {
+        assert!(std::time::Instant::now() < until, "carol did not join {group}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let directory = w.directory.own();
+    directory.hold(&carol_fid);
+    let reader = Peek::new(
+        &w.url,
+        DOMAIN,
+        bob.source.clone(),
+        harmony_e2ee::MemoryStore::import(&before).unwrap(),
+        Arc::new(directory),
+    )
+    .unwrap();
+    let asked = std::time::Instant::now();
+    let there = Some(community_id.as_str());
+    let news = (reader.read(&push("mention", there, &general), None))
+        .await
+        .unwrap();
+    assert_eq!(news.lines.len(), 1);
+    assert!(news.lines[0].text.ends_with("ahoy"));
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_keeps_the_newest_message_when_a_name_is_in_doubt_or_slow() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid, carol_fid) = (w.actor(), w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let mut carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    join(&alice, &community_id, &carol).await;
+    let mention = |text: &str| {
+        let mut draft = MessageDraft::text(&format!("<@{bob_fid}> {text}"));
+        draft.mentions.users = vec![bob_fid.clone()];
+        draft
+    };
+    alice.c().send_text(&general, "hello").await.unwrap();
+    carol.expect_text(&general, "hello").await;
+    (carol.c().send_message(&general, &mention("one")).await).unwrap();
+    bob.expect_text(&general, &format!("<@{bob_fid}> one")).await;
+    bob.stop();
+    (alice.c().send_message(&general, &mention("two")).await).unwrap();
+
+    let there = Some(community_id.as_str());
+    let mentioned = push("mention", there, &general);
+    // Carol's member entry is another one's: she cannot be named, and only her line is left out.
+    let member = format!("/communities/{community_id}/members/{carol_fid}");
+    let stranger = serde_json::json!({
+        "community_id": community_id, "fid": alice_fid, "roles": [], "joined_at": 1,
+    });
+    lie(&w, member.clone(), stranger);
+    let news = peek(&w, &bob).read(&mentioned, None).await.unwrap();
+    assert_eq!(news.lines.len(), 1, "{news:?}");
+    assert!(news.lines[0].text.ends_with("two"));
+    w.lies.write().unwrap().answers.clear();
+
+    // A server that is slow to say what an account is called: the address names it.
+    (w.lies.write().unwrap().slow)
+        .insert(format!("/actors/{alice_fid}/profile"), Duration::from_secs(20));
+    let asked = std::time::Instant::now();
+    let news = peek(&w, &bob).read(&mentioned, None).await.unwrap();
+    let name = alice_fid.split('@').next().unwrap();
+    assert_eq!(news.lines.last().unwrap().by, name);
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
 }

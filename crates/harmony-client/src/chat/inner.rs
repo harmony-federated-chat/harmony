@@ -2999,6 +2999,13 @@ impl<S: ClientStorage> Inner<S> {
         let path = api_path!("/mls/groups/{}/commits?after_epoch={}&limit=100", gid, have);
         let page = self.api.get(&path).await?;
         for item in page["items"].as_array().into_iter().flatten() {
+            // No further than what is asked for, nor than the time: with a turn for the timers
+            // between the commits, which a big group takes a while over.
+            let have = self.engine.lock().await.group_epoch(gid);
+            if have.is_none_or(|have| have >= epoch) || crate::rt::Instant::now() >= deadline {
+                break;
+            }
+            crate::rt::sleep_send(Duration::ZERO).await;
             let ev = CommitEvent {
                 group_id: gid.clone(),
                 epoch: item["epoch"].as_u64().unwrap_or(0),

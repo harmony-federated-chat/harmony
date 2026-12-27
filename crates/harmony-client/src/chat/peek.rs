@@ -35,10 +35,12 @@ const LOOK_AT: usize = 20;
 /// The most messages in one notification.
 const MAX_LINES: usize = 5;
 /// Messages this long before the newest one are told with it: the host sends at most two pushes for
-/// all messages of half a minute (§2.21.4). A mention older than this is not what a push is about.
+/// all messages of half a minute (§2.21.4).
 const TOGETHER_MS: u64 = 120_000;
 /// How long certificates and approvals are waited for.
 const WAIT: Duration = Duration::from_secs(4);
+/// How long the names of one push are waited for, all together.
+const WAIT_NAMES: Duration = Duration::from_millis(1500);
 /// How long the key trial at another server may take.
 /// The caller holds the lock of the app, and a tab that waits for it for a second says so.
 const TRIAL: Duration = Duration::from_millis(900);
@@ -303,19 +305,20 @@ impl Peek {
                 told.push(found);
             }
         }
-        let Some((newest, _)) = told.first() else {
-            return Err(NoPreview::NothingNew);
-        };
-        // The push does not say where the mention is; in a thread, it is not among these.
-        if payload.kind == "mention" && !within(Some(newest.created_at), super::now_ms()) {
+        if told.is_empty() {
             return Err(NoPreview::NothingNew);
         }
-        told.reverse();
         let mut lines = Vec::new();
         let mut known = HashMap::new();
+        let until = Instant::now() + WAIT_NAMES;
         for (message, body) in told {
-            lines.push(self.line(host, &place, message, body, &mut known).await?);
+            match (self.line(host, &place, message, body, &mut known, until)).await {
+                Ok(line) => lines.push(line),
+                Err(why) if lines.is_empty() => return Err(why),
+                Err(_) => {}
+            }
         }
+        lines.reverse();
         Ok(PeekNews {
             community: match &place {
                 Place::Community(view) => Some(view.community.name.clone()),
@@ -397,6 +400,7 @@ impl Peek {
         message: Message,
         body: MessageBody,
         known: &mut HashMap<String, Option<String>>,
+        until: Instant,
     ) -> Result<PeekLine, NoPreview> {
         let writer = body.webhook.is_none().then_some(message.author.as_str());
         let mentioned = mentioned(&body).users;
@@ -407,9 +411,10 @@ impl Peek {
             }
         }
         wanted.retain(|fid| !known.contains_key(*fid));
-        let found =
-            futures_util::future::join_all(wanted.iter().map(|fid| self.name_at(host, place, fid)))
-                .await;
+        let found = futures_util::future::join_all(
+            (wanted.iter()).map(|fid| self.name_at(host, place, fid, until)),
+        )
+        .await;
         let found: Vec<_> = wanted.into_iter().map(str::to_owned).zip(found).collect();
         known.extend(found);
         let by = match (&body.webhook, writer) {
@@ -437,7 +442,13 @@ impl Peek {
 
     /// How `fid` shows in the place, as in the app: the nick, else the persona, else the account.
     /// `None`: that is not known, or the persona cannot be checked, and the account is not told.
-    async fn name_at(&self, host: &Inner<MemoryStore>, place: &Place, fid: &str) -> Option<String> {
+    async fn name_at(
+        &self,
+        host: &Inner<MemoryStore>,
+        place: &Place,
+        fid: &str,
+        until: Instant,
+    ) -> Option<String> {
         let (nick, persona) = match place {
             Place::Dm(dm) => {
                 let there = (dm.recipients.iter().flatten()).any(|r| r == fid);
@@ -448,7 +459,7 @@ impl Peek {
             }
             Place::Community(view) => {
                 let path = api_path!("/communities/{}/members/{}", view.community.id, fid);
-                let member: Member = typed(host, &path).await.ok()?;
+                let member: Member = by(until, typed(host, &path)).await?.ok()?;
                 if member.fid != fid || member.community_id != view.community.id {
                     return None;
                 }
@@ -459,12 +470,14 @@ impl Peek {
             return nick;
         }
         match persona {
-            Some(cert) => match self.persona_name(host, &cert, &place.scope(), fid).await {
-                Shown::Persona(name) => Some(name),
-                Shown::Account => Some(self.account_name(fid).await),
-                Shown::Nothing => None,
-            },
-            None => Some(self.account_name(fid).await),
+            Some(cert) => {
+                match by(until, self.persona_name(host, &cert, &place.scope(), fid)).await? {
+                    Shown::Persona(name) => Some(name),
+                    Shown::Account => Some(self.account_name(fid, until).await),
+                    Shown::Nothing => None,
+                }
+            }
+            None => Some(self.account_name(fid, until).await),
         }
     }
 
@@ -490,24 +503,28 @@ impl Peek {
     }
 
     /// The name of the account: what its server says, checked, or what this device verified
-    /// before; else the name in the address.
-    async fn account_name(&self, fid: &str) -> String {
+    /// before; else, or when that takes too long, the name in the address.
+    async fn account_name(&self, fid: &str, until: Instant) -> String {
         let (name, domain) = fid.rsplit_once('@').unwrap_or((fid, ""));
         let server = [Some(&self.home), self.away.as_ref()]
             .into_iter()
             .flatten()
             .find(|s| s.host == domain);
-        let shown = match server {
-            Some(server) => {
-                let path = api_path!("/actors/{}/profile", fid);
-                match typed::<Profile>(server, &path).await {
-                    Ok(profile) => server.check_profile(fid, profile).await.display_name,
-                    Err(_) => None,
+        let asked = async {
+            match server {
+                Some(server) => {
+                    let path = api_path!("/actors/{}/profile", fid);
+                    match typed::<Profile>(server, &path).await {
+                        Ok(profile) => server.check_profile(fid, profile).await.display_name,
+                        Err(_) => None,
+                    }
                 }
+                None => self.home.remembered_name(fid).await,
             }
-            None => self.home.remembered_name(fid).await,
         };
-        shown
+        by(until, asked)
+            .await
+            .flatten()
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| name.to_owned())
     }
@@ -526,6 +543,12 @@ async fn typed<T: serde::de::DeserializeOwned>(
     path: &str,
 ) -> ChatResult<T> {
     host.api.typed(Method::GET, path, &[], None).await
+}
+
+/// `None` if `future` is not done at `until`.
+async fn by<F: std::future::Future>(until: Instant, future: F) -> Option<F::Output> {
+    let left = until.saturating_duration_since(Instant::now());
+    crate::rt::timeout(left, future).await.ok()
 }
 
 /// Whether something of `then` belongs with something of `later`.
