@@ -123,3 +123,43 @@ async fn the_web_client_is_served_with_a_content_security_policy() {
         assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
     }
 }
+
+#[tokio::test]
+async fn hashed_files_are_kept_for_good_and_the_shell_is_asked_about_each_time() {
+    let dir = web_dir();
+    std::fs::create_dir_all(dir.path().join("_app/immutable/chunks")).unwrap();
+    std::fs::write(dir.path().join("_app/immutable/chunks/a1b2.js"), "1").unwrap();
+    std::fs::write(dir.path().join("_app/version.json"), "{}").unwrap();
+    std::fs::write(dir.path().join("service-worker.js"), "1").unwrap();
+
+    let cache = |path: &'static str| {
+        let router = common::with_web(dir.path());
+        async move {
+            let response = common::get(&router, path).await;
+            let cache = response.headers().get("cache-control");
+            (
+                response.status(),
+                cache.map(|v| v.to_str().unwrap().to_owned()),
+            )
+        }
+    };
+    let ok = |value: &str| (StatusCode::OK, Some(value.to_owned()));
+    assert_eq!(
+        cache("/_app/immutable/chunks/a1b2.js").await,
+        ok("public, max-age=31536000, immutable")
+    );
+    for path in [
+        "/",
+        "/channels/x",
+        "/index.html",
+        "/service-worker.js",
+        "/_app/version.json",
+    ] {
+        assert_eq!(cache(path).await, ok("no-cache"), "{path}");
+    }
+    // A hashed file that is not there is not there: not the shell, to be kept for a year.
+    assert_eq!(
+        cache("/_app/immutable/chunks/gone.js").await,
+        (StatusCode::NOT_FOUND, None)
+    );
+}

@@ -8,7 +8,7 @@ use std::{path::Path, sync::Arc};
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -22,9 +22,16 @@ use crate::error::{ApiError, ErrorCode};
 /// unknown route or file is a real 404 and not an HTML page.
 const RESERVED_PREFIXES: [&str; 3] = ["/.p2/", "/.well-known/", "/download/"];
 
+/// Where the web client's build puts the files named by their content: a name never gets other
+/// content, so a browser keeps them, and the WebAssembly it compiled from them.
+const IMMUTABLE_PREFIX: &str = "/_app/immutable/";
+
 #[derive(Clone)]
 pub struct WebService {
     files: ServeDir<ServeFile>,
+    /// The same files without the fall back to the page: a hashed file that is not there must not
+    /// be answered with something to keep for a year.
+    hashed: ServeDir,
     index: Arc<str>,
     policy: HeaderValue,
 }
@@ -71,6 +78,7 @@ pub fn service(dir: &Path) -> Option<WebService> {
     };
     Some(WebService {
         files: ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))),
+        hashed: ServeDir::new(dir),
         policy: policy(&index),
         index: index.into(),
     })
@@ -106,14 +114,40 @@ pub async fn fallback(web: Option<WebService>, request: Request) -> Response {
         || path == "/.p2"
         || path == "/.well-known";
     match web {
-        Some(web) if !reserved => match web.files.clone().oneshot(request).await {
-            Ok(response) => {
-                let mut response = response.map(Body::new);
-                web.secure(response.headers_mut());
+        Some(web) if !reserved => {
+            let hashed = path.starts_with(IMMUTABLE_PREFIX);
+            // What is replaced by the next version under the same name: asked about each time.
+            let renewed = path == "/service-worker.js" || path.starts_with("/_app/");
+            let mut response = if hashed {
+                match web.hashed.clone().oneshot(request).await {
+                    Ok(response) => response.map(Body::new),
+                    Err(never) => match never {},
+                }
+            } else {
+                match web.files.clone().oneshot(request).await {
+                    Ok(response) => response.map(Body::new),
+                    Err(never) => match never {},
+                }
+            };
+            web.secure(response.headers_mut());
+            let found =
+                response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED;
+            let page = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
+            let kept = match (found, hashed) {
+                (true, true) => Some("public, max-age=31536000, immutable"),
+                (true, false) if renewed || page => Some("no-cache"),
+                _ => None,
+            };
+            if let Some(kept) = kept {
                 response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static(kept));
             }
-            Err(never) => match never {},
-        },
+            response
+        }
         _ => ApiError::new(ErrorCode::NotFound)
             .detail("no such route")
             .into_response(),
