@@ -396,6 +396,11 @@ fn passkey(id: &str, name: &str) -> Value {
 }
 
 async fn env() -> Option<Env> {
+    env_where(true).await
+}
+
+/// [`env`] with the passkey requirement on or off.
+async fn env_where(require_passkey: bool) -> Option<Env> {
     let Ok(db) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
         eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
         return None;
@@ -438,6 +443,7 @@ async fn env() -> Option<Env> {
         "HARMONY_POCKET_ID_PUBLIC_URL" => Some("http://pocket.example".into()),
         "HARMONY_POCKET_ID_API_KEY" => Some(API_KEY.into()),
         "ADMIN_EMAIL" => Some("boss@example.org".into()),
+        "HARMONY_REQUIRE_PASSKEY" => Some(require_passkey.to_string()),
         _ => None,
     })
     .unwrap();
@@ -1785,6 +1791,11 @@ async fn no_passkey_link_for_anyone_else() {
     let (status, body) = ask(Some(&flagged)).await;
     assert_eq!(status, 403, "{body}");
 
+    // The administrator appointed by ADMIN_EMAIL, without Pocket ID's flag.
+    let (boss, _) = env.session_from(BUNDLED, "boss").await;
+    let (status, body) = ask(Some(&boss)).await;
+    assert_eq!(status, 403, "{body}");
+
     // A sign-in through another login service, and a bot.
     env.pocket.lock().unwrap().passkeys.remove("alice");
     for iss in [env.idp.as_str(), "bot"] {
@@ -1799,6 +1810,20 @@ async fn no_passkey_link_for_anyone_else() {
     let (status, body) = ask(Some(&alice)).await;
     assert_eq!(status, 503, "{body}");
     assert!(body.get("url").is_none());
+    assert_eq!(env.pocket.lock().unwrap().next, 0, "no token was made");
+}
+
+#[tokio::test]
+async fn no_passkey_link_where_no_passkey_is_required() {
+    let Some(env) = env_where(false).await else {
+        return;
+    };
+    env.pocket.lock().unwrap().passkeys.remove("alice");
+    let (alice, _) = env.session_from(BUNDLED, "alice").await;
+    let (status, body) = env
+        .call("POST", "/me/passkey-link", Some(&alice), None, None)
+        .await;
+    assert_eq!(body["code"], "not_configured", "{status} {body}");
     assert_eq!(env.pocket.lock().unwrap().next, 0, "no token was made");
 }
 

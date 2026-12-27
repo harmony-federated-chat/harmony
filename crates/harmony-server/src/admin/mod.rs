@@ -656,7 +656,8 @@ const PASSKEY_LINK_TTL: &str = "60s";
 
 /// A one-time link that signs the caller in at Pocket ID, so that an account without a passkey
 /// can add one when its sign-in there has run out. No step-up, as there is nothing to give it
-/// with; so only while the account has no passkey, and never for a Pocket ID administrator.
+/// with; so only where a passkey is required, while the account has none, and never for an
+/// administrator.
 async fn my_passkey_link(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
@@ -668,24 +669,30 @@ async fn my_passkey_link(
         .config
         .pocket_id
         .as_ref()
-        .is_some_and(|p| p.is_issuer(&session.oidc_iss))
+        .is_some_and(|p| p.require_passkey && p.is_issuer(&session.oidc_iss))
     {
-        return Err(ApiError::new(ErrorCode::NotConfigured)
-            .detail("passkey links need a sign-in through the bundled Pocket ID"));
+        return Err(ApiError::new(ErrorCode::NotConfigured).detail(
+            "passkey links need a required passkey and a sign-in through the bundled Pocket ID",
+        ));
     }
     limiter.check(&session.actor_fid)?;
     // Asked now; without an answer there is no link.
     if !pocket.passkeys(&session.oidc_sub).await?.is_empty() {
         return Err(ApiError::new(ErrorCode::Conflict).detail("you already have a passkey"));
     }
-    if pocket.user(&session.oidc_sub).await?.is_admin {
-        return Err(ApiError::new(ErrorCode::Forbidden)
-            .detail("no passkey link for an administrator of the identity provider"));
+    if caller(&state, &pocket, &session).await?.1 {
+        return Err(
+            ApiError::new(ErrorCode::Forbidden).detail("no passkey link for an administrator")
+        );
     }
     let token = pocket
         .one_time_token(&session.oidc_sub, PASSKEY_LINK_TTL)
         .await?;
-    tracing::info!(actor = %session.actor_fid, "made a one-time link for a first passkey");
+    tracing::info!(
+        actor = %session.actor_fid,
+        session = %session.id,
+        "made a one-time link for a first passkey"
+    );
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "url": pocket.login_link(&token) })),

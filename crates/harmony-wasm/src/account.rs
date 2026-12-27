@@ -224,7 +224,15 @@ impl ChatClient {
     pub fn passkey_link(&self) -> js_sys::Promise {
         let account = self.account();
         future_to_promise(async move {
-            let link = account?.passkey_link().await.map_err(login_error)?;
+            let link = account?.passkey_link().await.map_err(|err| match &err {
+                LoginError::Server {
+                    status: 403, code, ..
+                } if code == "forbidden" => named_error("PasskeyLinkForAdmin", &err.to_string()),
+                LoginError::Server { status: 429, .. } => {
+                    named_error("PasskeyLinkLimited", &err.to_string())
+                }
+                _ => login_error(err),
+            })?;
             Ok(JsValue::from_str(&link))
         })
     }
