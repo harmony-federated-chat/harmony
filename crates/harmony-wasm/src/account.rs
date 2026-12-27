@@ -219,6 +219,16 @@ impl ChatClient {
         })
     }
 
+    /// A one-time link to add a first passkey with: open it at once, do not keep or show it.
+    #[wasm_bindgen(js_name = passkeyLink, unchecked_return_type = "Promise<string>")]
+    pub fn passkey_link(&self) -> js_sys::Promise {
+        let account = self.account();
+        future_to_promise(async move {
+            let link = account?.passkey_link().await.map_err(login_error)?;
+            Ok(JsValue::from_str(&link))
+        })
+    }
+
     /// Removes a passkey of the account. A sensitive action.
     #[wasm_bindgen(js_name = removePasskey, unchecked_return_type = "Promise<void>")]
     pub fn remove_passkey(&self, id: String, proof: Option<String>) -> js_sys::Promise {

@@ -28,7 +28,8 @@ use axum::{
     Extension as AxumExtension, Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
     routing::{delete, get, post, put},
 };
 use harmony_core::fid::Fid;
@@ -71,6 +72,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/me/login-link/{token}"),
     ("GET", "/me/login-links"),
     ("GET", "/me/passkeys"),
+    ("POST", "/me/passkey-link"),
     ("DELETE", "/me/passkeys/{id}"),
     ("GET", "/me/bots"),
     ("POST", "/me/bots"),
@@ -109,6 +111,7 @@ pub fn extension() -> Extension {
         .route("/me/login-link/{token}", delete(cancel_login_link))
         .route("/me/login-links", get(my_login_links))
         .route("/me/passkeys", get(my_passkeys))
+        .route("/me/passkey-link", post(my_passkey_link))
         .route("/me/passkeys/{id}", delete(remove_my_passkey))
         .route("/me/bots", get(bots::list).post(bots::create))
         .route("/me/bots/{id}", delete(bots::delete))
@@ -646,6 +649,47 @@ async fn my_passkeys(
             p.require_passkey && p.is_issuer(&session.oidc_iss)
         }),
     }))
+}
+
+/// How long a link to add a first passkey works: it is opened as soon as it is made.
+const PASSKEY_LINK_TTL: &str = "60s";
+
+/// A one-time link that signs the caller in at Pocket ID, so that an account without a passkey
+/// can add one when its sign-in there has run out. No step-up, as there is nothing to give it
+/// with; so only while the account has no passkey, and never for a Pocket ID administrator.
+async fn my_passkey_link(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    AxumExtension(limiter): AxumExtension<Arc<Limiter>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let pocket = pocket(&state)?;
+    // Not for a bot, nor for a sign-in through another login service.
+    if !state
+        .config
+        .pocket_id
+        .as_ref()
+        .is_some_and(|p| p.is_issuer(&session.oidc_iss))
+    {
+        return Err(ApiError::new(ErrorCode::NotConfigured)
+            .detail("passkey links need a sign-in through the bundled Pocket ID"));
+    }
+    limiter.check(&session.actor_fid)?;
+    // Asked now; without an answer there is no link.
+    if !pocket.passkeys(&session.oidc_sub).await?.is_empty() {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("you already have a passkey"));
+    }
+    if pocket.user(&session.oidc_sub).await?.is_admin {
+        return Err(ApiError::new(ErrorCode::Forbidden)
+            .detail("no passkey link for an administrator of the identity provider"));
+    }
+    let token = pocket
+        .one_time_token(&session.oidc_sub, PASSKEY_LINK_TTL)
+        .await?;
+    tracing::info!(actor = %session.actor_fid, "made a one-time link for a first passkey");
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "url": pocket.login_link(&token) })),
+    ))
 }
 
 async fn remove_my_passkey(

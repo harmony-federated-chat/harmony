@@ -323,6 +323,21 @@ impl AccountClient {
         Ok(list.required && list.passkeys.is_empty())
     }
 
+    /// A one-time link that signs in at the identity provider, to add a first passkey. It is a
+    /// way into the account: open it at once, and do not keep or show it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server refuses (for one, when the account has a passkey) or is unreachable.
+    pub async fn passkey_link(&self) -> Result<String, LoginError> {
+        #[derive(Deserialize)]
+        struct Link {
+            url: String,
+        }
+        let link: Link = self.plain(Method::POST, "/me/passkey-link", None).await?;
+        Ok(link.url)
+    }
+
     /// Removes an own passkey (a sensitive action). The last one stays.
     ///
     /// # Errors

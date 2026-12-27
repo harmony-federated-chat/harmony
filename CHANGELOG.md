@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server: `/download` also hands out `update.json` and `update.json.sig` from the downloads folder, from which the desktop app updates itself.
 - Server: `ADMIN_USERNAME` and `ADMIN_DISPLAY_NAME` choose the first administrator's username and display name.
 - Server: you need a passkey to sign in. An account without one is asked to add it first (`HARMONY_REQUIRE_PASSKEY=false` turns this off).
-- Client library and web bindings: ask whether the account still needs a passkey.
+- Client library and web bindings: ask whether the account still needs a passkey, and get a link to add one.
+- Server: an account without a passkey gets a one-time link to add one, also when its sign-in at Pocket ID has run out.
 
 ### Changed
 - The WebAssembly modules are built for size with the `wasm` cargo profile (about half as big; the cryptography stays optimised for speed).

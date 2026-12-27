@@ -50,6 +50,8 @@ struct Pocket {
     next: u32,
     deleted: Vec<String>,
     redeemed: Vec<String>,
+    /// The passkey list answers with an error.
+    passkeys_broken: bool,
 }
 
 type Shared = Arc<Mutex<Pocket>>;
@@ -195,6 +197,9 @@ async fn list_passkeys(
 ) -> Result<Json<Value>, StatusCode> {
     keyed(&headers)?;
     let p = p.lock().unwrap();
+    if p.passkeys_broken {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     Ok(Json(json!(
         p.passkeys.get(&id).cloned().unwrap_or_default()
     )))
@@ -474,6 +479,11 @@ async fn env() -> Option<Env> {
 impl Env {
     /// A signed-in session of the person `sub`, returned as its HSAT and record ID.
     async fn session(&self, sub: &str) -> (String, Uuid) {
+        self.session_from(&self.idp, sub).await
+    }
+
+    /// A session that signed in at the identity provider `iss`.
+    async fn session_from(&self, iss: &str, sub: &str) -> (String, Uuid) {
         let repo = SessionRepo::new(self.pool.clone());
         let id = repo
             .create_pending_session(
@@ -481,7 +491,7 @@ impl Env {
                     // Unique per test environment: ending the sessions of one actor must not touch
                     // the sessions other tests share this database for.
                     actor_fid: &format!("{sub}-{}@example.org", self.tag),
-                    iss: &self.idp,
+                    iss,
                     sub,
                     sid: None,
                     scopes: "openid",
@@ -1716,4 +1726,95 @@ async fn login_links_are_recorded_and_label_the_next_sign_in() {
     // The administrator's own list does not show bob's links.
     let (_, own) = env.get("/me/login-links", &boss).await;
     assert!(own["items"].as_array().unwrap().is_empty(), "{own}");
+}
+
+/// The issuer of a sign-in through the bundled Pocket ID of [`env`].
+const BUNDLED: &str = "http://pocket.example";
+
+#[tokio::test]
+async fn an_account_without_a_passkey_gets_a_short_link_to_add_one() {
+    let Some(env) = env().await else { return };
+    env.pocket.lock().unwrap().passkeys.remove("alice");
+    let (alice, _) = env.session_from(BUNDLED, "alice").await;
+    let response = env
+        .http
+        .post(format!("{}{BASE}/me/passkey-link", env.url))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let link: Value = response.json().await.unwrap();
+    // The fake's token names the account and the lifetime asked for.
+    let url = link["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("http://pocket.example/lc/otp") && url.ends_with("-alice-60s"),
+        "{url}"
+    );
+    assert!(link.get("token").is_none(), "{link}");
+    // A new link each time.
+    let (status, again) = env
+        .call("POST", "/me/passkey-link", Some(&alice), None, None)
+        .await;
+    assert_eq!(status, 200);
+    assert_ne!(again["url"], link["url"]);
+    // It is not a link for a new device: no later sign-in is taken for one made by this session.
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM login_links WHERE created_by LIKE $1")
+        .bind(format!("alice-{}@%", env.tag))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(made, 0);
+}
+
+#[tokio::test]
+async fn no_passkey_link_for_anyone_else() {
+    let Some(env) = env().await else { return };
+    let ask =
+        async |hsat: Option<&str>| env.call("POST", "/me/passkey-link", hsat, None, None).await;
+    assert_eq!(ask(None).await.0, 401);
+
+    // An account that has a passkey.
+    let (bob, _) = env.session_from(BUNDLED, "bob").await;
+    let (status, body) = ask(Some(&bob)).await;
+    assert_eq!((status, &body["code"]), (409, &json!("conflict")), "{body}");
+
+    // Pocket ID's administrators: the link would sign in with all their rights there.
+    let (flagged, _) = env.session_from(BUNDLED, "flagged").await;
+    let (status, body) = ask(Some(&flagged)).await;
+    assert_eq!(status, 403, "{body}");
+
+    // A sign-in through another login service, and a bot.
+    env.pocket.lock().unwrap().passkeys.remove("alice");
+    for iss in [env.idp.as_str(), "bot"] {
+        let (other, _) = env.session_from(iss, "alice").await;
+        let (status, body) = ask(Some(&other)).await;
+        assert_eq!(body["code"], "not_configured", "{iss}: {status} {body}");
+    }
+
+    // Pocket ID cannot say whether there is a passkey.
+    let (alice, _) = env.session_from(BUNDLED, "alice").await;
+    env.pocket.lock().unwrap().passkeys_broken = true;
+    let (status, body) = ask(Some(&alice)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.get("url").is_none());
+    assert_eq!(env.pocket.lock().unwrap().next, 0, "no token was made");
+}
+
+#[tokio::test]
+async fn passkey_links_are_rate_limited() {
+    let Some(env) = env().await else { return };
+    env.pocket.lock().unwrap().passkeys.remove("alice");
+    let (alice, _) = env.session_from(BUNDLED, "alice").await;
+    for _ in 0..10 {
+        let (status, _) = env
+            .call("POST", "/me/passkey-link", Some(&alice), None, None)
+            .await;
+        assert_eq!(status, 200);
+    }
+    let (status, body) = env
+        .call("POST", "/me/passkey-link", Some(&alice), None, None)
+        .await;
+    assert_eq!(status, 429, "{body}");
 }
