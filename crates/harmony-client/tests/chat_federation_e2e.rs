@@ -3584,7 +3584,9 @@ async fn a_community_emoji_is_seen_in_a_dm_by_somebody_outside() {
     assert_eq!(edit.expressions, std::slice::from_ref(&two));
     let listed = bob.get_message(&dm, &second).await.unwrap();
     assert!(listed.edited);
-    assert!(matches!(&listed.content, MessageContent::Ready(b) if b.expressions == std::slice::from_ref(&two)));
+    assert!(
+        matches!(&listed.content, MessageContent::Ready(b) if b.expressions == std::slice::from_ref(&two))
+    );
     assert!(has_file(&bob, &dm, &two.picture).await);
     alice
         .send_text(&dm, &format!("three {token}"))
