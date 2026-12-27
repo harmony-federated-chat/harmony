@@ -141,6 +141,8 @@ fn start(w: &World, url: &str) -> Option<tokio::task::JoinHandle<()>> {
         api_key: Secret::new(KEY.to_owned()),
         harmony_internal_url: "http://harmony:8080".to_owned(),
         admin_email: None,
+        admin_username: None,
+        admin_display_name: None,
     });
     state.config = Arc::new(config);
     let policy = Policy {

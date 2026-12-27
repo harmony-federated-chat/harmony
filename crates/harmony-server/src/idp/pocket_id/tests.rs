@@ -198,6 +198,8 @@ fn config(url: &str) -> Config {
         harmony_url: "https://chat.example.org".into(),
         harmony_internal_url: "http://harmony:8080".into(),
         admin_email: Some("admin@example.org".into()),
+        admin_username: None,
+        admin_display_name: None,
     }
 }
 
@@ -579,6 +581,99 @@ fn addresses_are_compared_as_pocket_id_stores_them() {
     assert!(same_email("\u{212a}im@example.org", "kim@example.org"));
     assert!(same_email("Kim@Example.org", "kim@example.org"));
     assert!(!same_email("jim@example.org", "kim@example.org"));
+}
+
+fn chosen(url: &str) -> Config {
+    Config {
+        admin_username: Some("kim".into()),
+        admin_display_name: Some("Kim Larsen".into()),
+        ..config(url)
+    }
+}
+
+#[tokio::test]
+async fn the_administrator_gets_the_chosen_names() {
+    let (state, url) = setup().await;
+    bootstrap(&chosen(&url), &MemoryStore::default())
+        .await
+        .unwrap();
+    let user = state.lock().unwrap().users[0].clone();
+    assert_eq!(user["username"], "kim");
+    assert_eq!(user["displayName"], "Kim Larsen");
+    assert_eq!(user["firstName"], "Kim Larsen");
+    assert_eq!(user["email"], "admin@example.org");
+}
+
+#[tokio::test]
+async fn a_long_display_name_fits_pocket_ids_first_name() {
+    let (state, url) = setup().await;
+    let mut cfg = chosen(&url);
+    cfg.admin_display_name = Some("å".repeat(64));
+    bootstrap(&cfg, &MemoryStore::default()).await.unwrap();
+    let user = state.lock().unwrap().users[0].clone();
+    assert_eq!(user["displayName"], "å".repeat(64));
+    assert_eq!(user["firstName"], "å".repeat(50));
+}
+
+/// A store in which the name `kim` once belonged to somebody.
+struct KimIsReserved(MemoryStore);
+
+impl Store for KimIsReserved {
+    async fn load(&self) -> Result<Option<Credentials>, String> {
+        self.0.load().await
+    }
+    async fn save(&self, credentials: &Credentials) -> Result<(), String> {
+        self.0.save(credentials).await
+    }
+    async fn load_admin(&self) -> Result<Option<ServerAdmin>, String> {
+        self.0.load_admin().await
+    }
+    async fn save_admin(&self, admin: &ServerAdmin) -> Result<(), String> {
+        self.0.save_admin(admin).await
+    }
+    fn name_is_reserved(&self, name: &str) -> impl Future<Output = Result<bool, String>> + Send {
+        std::future::ready(Ok(name == "kim"))
+    }
+}
+
+#[tokio::test]
+async fn a_chosen_username_that_is_taken_is_not_numbered() {
+    let (state, url) = setup().await;
+    state
+        .lock()
+        .unwrap()
+        .users
+        .push(json!({"id": "other", "username": "Kim", "email": "kim@example.org"}));
+    let store = MemoryStore::default();
+    let err = bootstrap(&chosen(&url), &store).await.unwrap_err();
+    assert!(err.to_string().contains("ADMIN_USERNAME"), "{err}");
+    assert!(err.to_string().contains("kim"), "{err}");
+    assert_eq!(state.lock().unwrap().users.len(), 1);
+    assert!(!store.load().await.unwrap().unwrap().admin_setup_done);
+}
+
+#[tokio::test]
+async fn a_chosen_username_that_is_reserved_is_not_numbered() {
+    let (state, url) = setup().await;
+    let store = KimIsReserved(MemoryStore::default());
+    let err = bootstrap(&chosen(&url), &store).await.unwrap_err();
+    assert!(err.to_string().contains("ADMIN_USERNAME"), "{err}");
+    assert_eq!(state.lock().unwrap().users.len(), 0);
+}
+
+#[tokio::test]
+async fn the_chosen_names_are_only_for_the_first_setup() {
+    let (state, url) = setup().await;
+    let store = MemoryStore::default();
+    bootstrap(&chosen(&url), &store).await.unwrap();
+    let mut cfg = chosen(&url);
+    cfg.admin_email = Some("new@example.org".into());
+    let report = bootstrap(&cfg, &store).await.unwrap();
+    assert!(report.admin_link.is_some(), "{:?}", report.warnings);
+    let user = state.lock().unwrap().users[1].clone();
+    assert_eq!(user["username"], "new");
+    assert_eq!(user["firstName"], "Admin");
+    assert!(user.get("displayName").is_none());
 }
 
 #[tokio::test]

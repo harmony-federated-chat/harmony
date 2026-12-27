@@ -410,6 +410,10 @@ pub struct PocketIdConfig {
     pub harmony_internal_url: String,
     /// Email of the first administrator, created on the first run.
     pub admin_email: Option<String>,
+    /// Username of that administrator, lower-case. Without it, the local part of the email.
+    pub admin_username: Option<String>,
+    /// Display name of that administrator.
+    pub admin_display_name: Option<String>,
 }
 
 /// All problems found while loading the configuration.
@@ -443,6 +447,8 @@ struct FileConfig {
     pocket_id_api_key: Option<String>,
     internal_url: Option<String>,
     admin_email: Option<String>,
+    admin_username: Option<String>,
+    admin_display_name: Option<String>,
     trusted_proxy_hops: Option<u64>,
     max_body_bytes: Option<u64>,
     request_timeout_secs: Option<u64>,
@@ -974,7 +980,33 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             api_key: Secret(api_key.unwrap_or_default()),
             harmony_internal_url: internal,
             admin_email: self.text("ADMIN_EMAIL", self.file.admin_email.as_ref()),
+            admin_username: self.admin_username(),
+            admin_display_name: self.admin_display_name(),
         })
+    }
+
+    /// The same rule as for a username given on the admin pages.
+    fn admin_username(&mut self) -> Option<String> {
+        let name = self.text("ADMIN_USERNAME", self.file.admin_username.as_ref())?;
+        if !crate::admin::valid_username(&name) {
+            self.problems.push(format!(
+                "ADMIN_USERNAME must be {}, got {name:?}",
+                crate::admin::USERNAME_RULE
+            ));
+        }
+        Some(name.to_ascii_lowercase())
+    }
+
+    fn admin_display_name(&mut self) -> Option<String> {
+        let name = self.text("ADMIN_DISPLAY_NAME", self.file.admin_display_name.as_ref())?;
+        let name = name.trim();
+        if name.chars().count() > crate::admin::MAX_NAME || name.chars().any(char::is_control) {
+            self.problems.push(format!(
+                "ADMIN_DISPLAY_NAME must be 1 to {} characters on one line",
+                crate::admin::MAX_NAME
+            ));
+        }
+        (!name.is_empty()).then(|| name.to_owned())
     }
 }
 

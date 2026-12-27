@@ -73,6 +73,10 @@ pub struct Config {
     pub harmony_internal_url: String,
     /// Email of the first administrator, created on the first run.
     pub admin_email: Option<String>,
+    /// Username of that administrator. Without it, one is made from the email.
+    pub admin_username: Option<String>,
+    /// Display name of that administrator.
+    pub admin_display_name: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -256,6 +260,8 @@ pub enum Error {
     Unexpected(String),
     /// The credentials store failed.
     Store(String),
+    /// The username chosen for the first administrator is not free.
+    NameTaken(String),
 }
 
 impl fmt::Display for Error {
@@ -265,6 +271,11 @@ impl fmt::Display for Error {
             Self::Api { status, path } => write!(f, "Pocket ID answered {status} for {path}"),
             Self::Unexpected(why) => write!(f, "unexpected answer from Pocket ID: {why}"),
             Self::Store(why) => write!(f, "credentials store: {why}"),
+            Self::NameTaken(name) => write!(
+                f,
+                "cannot create the administrator: the username {name:?} in ADMIN_USERNAME is \
+                 taken or reserved. Set another one and restart"
+            ),
         }
     }
 }
@@ -520,7 +531,11 @@ pub async fn bootstrap<S: Store>(config: &Config, store: &S) -> Result<Report, E
     // Without an ADMIN_EMAIL this stays open, so that setting it later still
     // creates the administrator.
     if let (false, Some(email)) = (creds.admin_setup_done, admin_email) {
-        let (user_id, link) = ensure_admin(&api, config, store, email).await?;
+        let names = Names {
+            username: config.admin_username.as_deref(),
+            display_name: config.admin_display_name.as_deref(),
+        };
+        let (user_id, link) = ensure_admin(&api, config, store, email, names).await?;
         report.admin_link = Some(link);
         store
             .save_admin(&ServerAdmin {
@@ -745,24 +760,27 @@ async fn handle_admin_email<S: Store>(
             user_id
         }
         // The address was changed: make that administrator, as the first setup does.
-        [] if stored.is_some() => match ensure_admin(api, config, store, email).await {
-            Ok((user_id, link)) => {
-                report.admin_link = Some(link);
-                report.changed = true;
-                if let Err(err) = api.sync_scim().await {
-                    tracing::warn!("SCIM sync not accepted yet ({err}); Pocket ID will retry");
+        // The chosen names belong to the first administrator, so this one gets none.
+        [] if stored.is_some() => {
+            match ensure_admin(api, config, store, email, Names::default()).await {
+                Ok((user_id, link)) => {
+                    report.admin_link = Some(link);
+                    report.changed = true;
+                    if let Err(err) = api.sync_scim().await {
+                        tracing::warn!("SCIM sync not accepted yet ({err}); Pocket ID will retry");
+                    }
+                    user_id
                 }
-                user_id
+                Err(err @ (Error::Unavailable(_) | Error::Store(_))) => return Err(err),
+                Err(err) => {
+                    warn(
+                        report,
+                        format!("cannot create the administrator for ADMIN_EMAIL: {err}"),
+                    );
+                    String::new()
+                }
             }
-            Err(err @ (Error::Unavailable(_) | Error::Store(_))) => return Err(err),
-            Err(err) => {
-                warn(
-                    report,
-                    format!("cannot create the administrator for ADMIN_EMAIL: {err}"),
-                );
-                String::new()
-            }
-        },
+        }
         _ => {
             warn(
                 report,
@@ -829,17 +847,37 @@ async fn free_username<S: Store>(api: &Api, store: &S, email: &str) -> Result<St
     let mut name = base.clone();
     let mut number = 1_u32;
     loop {
-        let used = users.iter().any(|u| {
-            u["username"]
-                .as_str()
-                .is_some_and(|have| have.eq_ignore_ascii_case(&name))
-        });
-        if !used && !store.name_is_reserved(&name).await.map_err(Error::Store)? {
+        if name_is_free(&users, store, &name).await? {
             return Ok(name);
         }
         number += 1;
         name = format!("{base}{number}");
     }
+}
+
+/// What was chosen for a new administrator.
+#[derive(Clone, Copy, Default)]
+struct Names<'a> {
+    username: Option<&'a str>,
+    display_name: Option<&'a str>,
+}
+
+/// `name` if nobody has or had it. A chosen name is never numbered.
+async fn chosen_username<S: Store>(api: &Api, store: &S, name: &str) -> Result<String, Error> {
+    if name_is_free(&all_users(api).await?, store, name).await? {
+        Ok(name.to_owned())
+    } else {
+        Err(Error::NameTaken(name.to_owned()))
+    }
+}
+
+async fn name_is_free<S: Store>(users: &[Value], store: &S, name: &str) -> Result<bool, Error> {
+    let used = users.iter().any(|u| {
+        u["username"]
+            .as_str()
+            .is_some_and(|have| have.eq_ignore_ascii_case(name))
+    });
+    Ok(!used && !store.name_is_reserved(name).await.map_err(Error::Store)?)
 }
 
 /// Creates the administrator unless that email already has an account, and
@@ -849,19 +887,34 @@ async fn ensure_admin<S: Store>(
     config: &Config,
     store: &S,
     email: &str,
+    names: Names<'_>,
 ) -> Result<(String, String), Error> {
     let users = users_with_email(api, email).await?;
     let existing = users.first();
     let id = if let Some(user) = existing {
         string_field(user, "id", "/api/users")?
     } else {
-        let body = json!({
-            "username": free_username(api, store, email).await?,
+        let username = match names.username {
+            Some(name) => chosen_username(api, store, name).await?,
+            None => free_username(api, store, email).await?,
+        };
+        // Pocket ID takes at most 50 characters as the first name.
+        let first_name: String = names
+            .display_name
+            .unwrap_or("Admin")
+            .chars()
+            .take(50)
+            .collect();
+        let mut body = json!({
+            "username": username,
             "email": email,
-            "firstName": "Admin",
+            "firstName": first_name,
             "lastName": "",
             "isAdmin": true,
         });
+        if let Some(name) = names.display_name {
+            body["displayName"] = name.into();
+        }
         let created = api.need(Method::POST, "/api/users", Some(&body)).await?;
         string_field(&created, "id", "/api/users")?
     };

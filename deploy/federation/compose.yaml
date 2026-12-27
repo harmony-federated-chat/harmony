@@ -53,6 +53,8 @@ services:
       HARMONY_DOMAIN: a.localhost${FED_PORT_SUFFIX:-}
       HARMONY_PUBLIC_URL: https://a.localhost${FED_PORT_SUFFIX:-}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_DISPLAY_NAME: ${ADMIN_DISPLAY_NAME:-}
       HARMONY_POCKET_ID_PUBLIC_URL: http://localhost:${POCKET_ID_A_PORT:-1411}
       HARMONY_OIDC_DISCOVERY_URL: http://localhost:${POCKET_ID_A_PORT:-1411}/.well-known/openid-configuration
       HARMONY_POCKET_ID_URL: http://pocket-id-a:1411
@@ -102,6 +104,8 @@ services:
       HARMONY_DOMAIN: b.localhost${FED_PORT_SUFFIX:-}
       HARMONY_PUBLIC_URL: https://b.localhost${FED_PORT_SUFFIX:-}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_DISPLAY_NAME: ${ADMIN_DISPLAY_NAME:-}
       HARMONY_POCKET_ID_PUBLIC_URL: http://localhost:${POCKET_ID_B_PORT:-1412}
       HARMONY_OIDC_DISCOVERY_URL: http://localhost:${POCKET_ID_B_PORT:-1412}/.well-known/openid-configuration
       HARMONY_POCKET_ID_URL: http://pocket-id-b:1411

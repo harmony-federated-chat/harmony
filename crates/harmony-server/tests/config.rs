@@ -211,6 +211,56 @@ fn pocket_id_settings_are_read_and_the_key_stays_secret() {
     assert!(!format!("{config:?}").contains("key-123"));
 }
 
+const POCKET: [(&str, &str); 2] = [
+    ("HARMONY_POCKET_ID_URL", "http://pocket-id:1411"),
+    ("HARMONY_POCKET_ID_API_KEY", "key-123"),
+];
+
+#[test]
+fn the_administrators_names_are_optional_settings() {
+    let none = load(None, &[DB, POCKET[0], POCKET[1]]).unwrap();
+    let pid = none.pocket_id.unwrap();
+    assert_eq!((pid.admin_username, pid.admin_display_name), (None, None));
+
+    let env = [
+        DB,
+        POCKET[0],
+        POCKET[1],
+        ("ADMIN_USERNAME", "Kim.L"),
+        ("ADMIN_DISPLAY_NAME", " Kim Larsen "),
+    ];
+    let pid = load(None, &env).unwrap().pocket_id.unwrap();
+    assert_eq!(pid.admin_username.as_deref(), Some("kim.l"));
+    assert_eq!(pid.admin_display_name.as_deref(), Some("Kim Larsen"));
+
+    let file = "admin_username = \"kim\"\nadmin_display_name = \"Kim\"";
+    let pid = load(Some(file), &[DB, POCKET[0], POCKET[1]])
+        .unwrap()
+        .pocket_id
+        .unwrap();
+    assert_eq!(pid.admin_username.as_deref(), Some("kim"));
+    assert_eq!(pid.admin_display_name.as_deref(), Some("Kim"));
+}
+
+#[test]
+fn an_invalid_administrator_name_stops_the_start() {
+    let long_name = "x".repeat(65);
+    let long_user = "x".repeat(33);
+    for (setting, value) in [
+        ("ADMIN_USERNAME", "kim@example.org"),
+        ("ADMIN_USERNAME", "kim larsen"),
+        ("ADMIN_USERNAME", ".kim"),
+        ("ADMIN_USERNAME", "kim+x"),
+        ("ADMIN_USERNAME", "kåre"),
+        ("ADMIN_USERNAME", long_user.as_str()),
+        ("ADMIN_DISPLAY_NAME", long_name.as_str()),
+        ("ADMIN_DISPLAY_NAME", "Kim\nLarsen"),
+    ] {
+        let err = load(None, &[DB, POCKET[0], POCKET[1], (setting, value)]).unwrap_err();
+        assert!(err.contains(setting), "{value:?}: {err}");
+    }
+}
+
 #[test]
 fn pocket_id_url_without_api_key_is_rejected() {
     let err = load(

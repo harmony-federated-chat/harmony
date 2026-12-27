@@ -130,6 +130,8 @@ fn start_idp_bootstrap(config: &Config, pool: &sqlx::PgPool) {
         harmony_url: config.public_url.clone(),
         harmony_internal_url: pid.harmony_internal_url.clone(),
         admin_email: pid.admin_email.clone(),
+        admin_username: pid.admin_username.clone(),
+        admin_display_name: pid.admin_display_name.clone(),
     };
     let store = pocket_id::PgStore(pool.clone());
     tokio::spawn(async move {

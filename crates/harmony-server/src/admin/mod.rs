@@ -400,9 +400,12 @@ fn bad_field(field: &str, message: &str) -> ApiError {
     ApiError::validation(vec![FieldError::new(field, message)])
 }
 
+/// The longest display name, in characters.
+pub(crate) const MAX_NAME: usize = 64;
+
 fn check_name(field: &str, value: &str) -> Result<(), ApiError> {
     let chars = value.trim().chars().count();
-    if (1..=64).contains(&chars) {
+    if (1..=MAX_NAME).contains(&chars) {
         Ok(())
     } else {
         Err(bad_field(field, "must be 1 to 64 characters"))
@@ -421,20 +424,25 @@ fn check_email(value: &str) -> Result<(), ApiError> {
     }
 }
 
-fn check_username(value: &str) -> Result<(), ApiError> {
-    let ok = (1..=32).contains(&value.len())
+/// What [`valid_username`] takes, in words.
+pub(crate) const USERNAME_RULE: &str = "1 to 32 letters, digits, dots, hyphens or underscores, \
+     starting and ending with a letter or digit";
+
+/// Whether `value` can be the username of a new user, and so the local part of their address.
+pub(crate) fn valid_username(value: &str) -> bool {
+    (1..=32).contains(&value.len())
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         && value.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && value.ends_with(|c: char| c.is_ascii_alphanumeric());
-    if ok {
+        && value.ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+fn check_username(value: &str) -> Result<(), ApiError> {
+    if valid_username(value) {
         Ok(())
     } else {
-        Err(bad_field(
-            "username",
-            "1 to 32 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit",
-        ))
+        Err(bad_field("username", USERNAME_RULE))
     }
 }
 

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Server: `ADMIN_USERNAME` and `ADMIN_DISPLAY_NAME` choose the first administrator's username and display name.
+
 ### Changed
 - The WebAssembly modules are built for size with the `wasm` cargo profile (about half as big; the cryptography stays optimised for speed).
 - Server: the web client's hashed files are sent as cacheable for good, its pages and service worker as `no-cache`; a hashed file that is not there is a 404.
