@@ -679,16 +679,31 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
     if adds.is_empty() && removes.is_empty() && !rotate {
         return Ok(true);
     }
-    let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
-         AND NOT used AND expires_at > $2)",
+    let pending: Vec<(String, sqlx::types::Json<Vec<Value>>)> = sqlx::query_as(
+        "SELECT id, adds FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
+         AND NOT used AND expires_at > $2",
     )
     .bind(group_id)
     .bind(now)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
-    if pending {
+    // A lease to add a device that has left D(g) since (it signed out before it was added) is
+    // void: the commit would be refused. Waiting for it would hold up the removal of others.
+    let (live, void): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, adds)| {
+        adds.iter().all(|d| {
+            let part = |key: &str| d[key].as_str().unwrap_or_default().to_owned();
+            desired.contains(&(part("fid"), part("session_id")))
+        })
+    });
+    if !live.is_empty() {
         return Ok(true);
+    }
+    if !void.is_empty() {
+        let ids: Vec<String> = void.into_iter().map(|(id, _)| id).collect();
+        sqlx::query("UPDATE chat_leases SET used = true WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(pool)
+            .await?;
     }
     let add_json: Vec<Value> = adds
         .iter()

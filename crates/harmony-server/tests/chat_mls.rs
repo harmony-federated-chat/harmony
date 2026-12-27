@@ -801,6 +801,46 @@ async fn a_retired_device_is_removed_at_once_by_a_member_device() {
     assert!(reconcile_lease(&w, &phone).is_none());
 }
 
+/// A device that signs out before the member that was to add it did so: that lease can do nothing
+/// any more, and must not keep another signed-out device in the group until it expires.
+#[tokio::test]
+async fn a_lease_to_add_a_retired_device_does_not_hold_up_a_removal() {
+    let w = world!();
+    let alice = w.user();
+    let (laptop, brief) = (w.device_of(&alice), w.device_of(&alice));
+    let view = w.community(&alice, "Club").await;
+    assert!(view["community"]["id"].is_string());
+    let gid = w.make_group(&alice).await;
+    in_roster(&w, &gid, &laptop).await;
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.get(&brief, "/mls/welcomes").await; // the new device becomes known
+    w.handle.reconcile_actor(&alice.fid).await.unwrap();
+    let adds = reconcile_lease(&w, &alice)
+        .or_else(|| reconcile_lease(&w, &laptop))
+        .expect("a lease to add the new device");
+    assert_eq!(adds["add"][0]["session_id"], brief.session);
+    w.events.clear();
+    for device in [&brief, &laptop] {
+        sqlx::query("UPDATE chat_devices SET retired = true WHERE fid = $1 AND session_id = $2")
+            .bind(&device.fid)
+            .bind(&device.session)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        w.handle
+            .device_retired(&device.fid, &device.session)
+            .await
+            .unwrap();
+    }
+    let lease = reconcile_lease(&w, &alice).expect("a lease to remove the laptop");
+    assert_eq!(lease["remove"][0]["session_id"], laptop.session);
+    assert_eq!(lease["add"], json!([]));
+}
+
 /// A commit that lands between the host's look at the group and its lease must not leave a
 /// lease for the epoch that is over: devices ignore it, and it holds up the next one.
 #[tokio::test]
