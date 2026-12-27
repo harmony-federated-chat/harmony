@@ -39,10 +39,14 @@ pub struct Signer {
     pub(super) key: [u8; 32],
     /// When the host took it, else the sender's date (ms).
     pub(super) sent_ms: u64,
+    /// Only an approval counts. Messages may be from before their author had approvals; a signed
+    /// profile is not, and its date is the signer's word, so an early one says nothing.
+    pub(super) strict: bool,
 }
 
 impl Signer {
-    /// Who signed something that is no envelope, such as a profile, with the key of `cert`.
+    /// Who signed something that is no envelope, such as a profile, with the key of `cert`. It is
+    /// [`SenderState::Pending`] for as long as no approval of the device is known.
     #[must_use]
     pub fn new(
         fid: harmony_core::fid::Fid,
@@ -54,6 +58,7 @@ impl Signer {
             device: DeviceId { fid, session_id },
             key: cert.public_key().fingerprint(),
             sent_ms: signed_ms,
+            strict: true,
         }
     }
 
@@ -148,13 +153,15 @@ impl Basis {
     /// looked at, or when it sent. `None`: it does not say. From before the root it does.
     fn pin_says(&self, signer: &Signer) -> Option<SenderState> {
         let pin = self.pin.as_ref()?;
-        let device = signer.pinned();
-        if pin.devices.as_ref().is_some_and(|d| d.contains(&device))
+        if pin
+            .devices
+            .as_ref()
+            .is_some_and(|d| d.contains(&signer.pinned()))
             && !self.told.doubts(&signer.key)
         {
             return Some(SenderState::Approved);
         }
-        (signer.sent_ms < pin.issued_at).then(|| pin.said_before(&device, signer.sent_ms))
+        (signer.sent_ms < pin.issued_at).then(|| pin.said_before(signer))
     }
 }
 
@@ -169,11 +176,13 @@ impl Pin {
     /// Of a message that was sent before the pinned root. Before the first root the author had no
     /// approvals. Between two of them a device counts that was approved then. The others are not
     /// accused: this device may not have known the author at that time.
-    fn said_before(&self, (session, key): &(String, B64), sent_ms: u64) -> SenderState {
+    fn said_before(&self, signer: &Signer) -> SenderState {
+        let ((session, key), sent_ms) = (&signer.pinned(), signer.sent_ms);
         let known = |e: &EarlierDevice| {
             e.session == *session && e.key == *key && sent_ms < e.until.saturating_add(CLOCKS_MS)
         };
-        if sent_ms < self.first.unwrap_or(self.issued_at) || self.earlier.iter().any(known) {
+        let before_all = !signer.strict && sent_ms < self.first.unwrap_or(self.issued_at);
+        if before_all || self.earlier.iter().any(known) {
             SenderState::Approved
         } else {
             SenderState::Pending
@@ -417,7 +426,7 @@ impl<S: Storage> E2eeEngine<S> {
             Some(Judgement::NoRoot | Judgement::Older) => {
                 // A pin that is not used because of its date says that there was a root.
                 let Some(pin) = &basis.pin else {
-                    return if basis.raw_pin.is_some() {
+                    return if basis.raw_pin.is_some() || signer.strict {
                         SenderState::Pending
                     } else {
                         SenderState::Approved
@@ -440,17 +449,15 @@ impl<S: Storage> E2eeEngine<S> {
         }
         if signer.sent_ms < set.root_issued_at {
             return match &basis.pin {
+                None if signer.strict => SenderState::Pending,
                 None => SenderState::Approved,
-                Some(pin) if signer.sent_ms < pin.issued_at => {
-                    pin.said_before(&signer.pinned(), signer.sent_ms)
-                }
+                Some(pin) if signer.sent_ms < pin.issued_at => pin.said_before(signer),
                 // The statements have a newer root than was pinned.
                 Some(pin) => {
-                    let device = signer.pinned();
-                    if pin.devices.as_ref().is_some_and(|d| d.contains(&device)) {
+                    if (pin.devices.as_ref()).is_some_and(|d| d.contains(&signer.pinned())) {
                         SenderState::Approved
                     } else {
-                        pin.said_before(&device, signer.sent_ms)
+                        pin.said_before(signer)
                     }
                 }
             };

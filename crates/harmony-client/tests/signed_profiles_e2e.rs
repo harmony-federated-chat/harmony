@@ -234,8 +234,16 @@ impl World {
         self.start(actor).await
     }
 
+    /// Alice's first device, once it approved itself: until then any device of hers counts.
     async fn alice(&self) -> Device {
-        self.first(&self.a, &self.home.0, "alice").await
+        let alice = self.first(&self.a, &self.home.0, "alice").await;
+        until("the first device is the root", async || {
+            let path = format!("{CHAT}/approvals/alice%40a.test");
+            let (_, body) = self.a.call("GET", &path, None, None).await;
+            body["items"].as_array().is_some_and(|i| !i.is_empty())
+        })
+        .await;
+        alice
     }
 
     async fn bob(&self) -> Device {
@@ -287,6 +295,37 @@ impl World {
         let path = format!("{CHAT}/me/profile");
         let (status, body) = self.a.call("PATCH", &path, token, Some(change)).await;
         assert!(status.is_success(), "{body}");
+    }
+
+    /// A certificate that a.test issues for the key and session of `actor`, for any time.
+    async fn issue(&self, actor: &Actor, serial: u32, (from, to): (u64, u64)) -> IdCert {
+        let csr = IdCsr::actor(&actor.fid, actor.session_id.clone(), &actor.key).unwrap();
+        let cert = IdCert::issue(
+            &csr,
+            &self.a.identity.cert(),
+            &self.a.identity_key,
+            Serial::try_from(u64::from(serial)).unwrap(),
+            ValidityPeriod {
+                not_before: from,
+                not_after: to,
+            },
+            now(),
+        )
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO id_certs (serial, fid, session_id, cert_der, not_before, not_after, \
+             initial, issued_at) VALUES ($1, $2, $3, $4, $5, $6, false, $5)",
+        )
+        .bind(i64::from(serial))
+        .bind(actor.fid.to_string())
+        .bind(actor.session_id.as_str())
+        .bind(cert.as_der())
+        .bind(i64::try_from(from).unwrap())
+        .bind(i64::try_from(to).unwrap())
+        .execute(&self.a.pool)
+        .await
+        .unwrap();
+        cert
     }
 
     async fn put(&self, alice: &Device, signed: &Value) {
@@ -431,11 +470,22 @@ async fn a_reader_on_another_server_notices_what_the_server_changes() {
 
     // A device in Alice's name that she never approved.
     let planted = w.a.actor("alice").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let his = signed(&planted, (now() * 1000 + 5000, now()), &named("Mallory"));
     lie(answer(&his));
     let read = bob.client.get_profile(&fid).await.unwrap();
     assert_eq!(read.state, ProfileState::Invalid, "{read:?}");
     assert_eq!(read.problem, Some(ProfileProblem::Unapproved));
+
+    // The same, dated before she had approved any device. For a message that would do.
+    let early = now() - 50;
+    let cert = w.issue(&planted, 7_000_002, (early - 5, now() + 900)).await;
+    let his = signed_with(&planted, &cert, (early * 1000, early), &named("Mallory"));
+    lie(answer(&his));
+    for reader in [&bob, &w.first(&w.b, &w.b_url.0, "dave").await] {
+        let read = reader.client.get_profile(&fid).await.unwrap();
+        assert_eq!(read.state, ProfileState::Unchecked, "{read:?}");
+    }
 
     // No signature at all, after there was one.
     let mut bare = truth.clone();
@@ -518,7 +568,8 @@ async fn a_revoked_device_cannot_change_the_profile() {
         of(&w.served().await, "session_id") == json!(alice.actor.session_id)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    // The certificates of an ended session are asked for as of five seconds ago.
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let lie = |answer: Value| w.bobs_way.1.lock().unwrap().profile = Some(answer);
 
     // What it signed before stays right, for somebody who sees nothing newer.
@@ -561,40 +612,8 @@ async fn a_profile_outlives_the_certificate_that_signed_it() {
     let w = world!();
     let alice = w.alice().await;
     let fid = alice.fid();
-    // A certificate that is over soon, beside the one of the session.
-    let csr = IdCsr::actor(
-        &alice.actor.fid,
-        alice.actor.session_id.clone(),
-        &alice.actor.key,
-    )
-    .unwrap();
-    let serial = 7_000_001_u32;
-    let (from, to) = (now() - 30, now() + 4);
-    let cert = IdCert::issue(
-        &csr,
-        &w.a.identity.cert(),
-        &w.a.identity_key,
-        Serial::try_from(u64::from(serial)).unwrap(),
-        ValidityPeriod {
-            not_before: from,
-            not_after: to,
-        },
-        now(),
-    )
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO id_certs (serial, fid, session_id, cert_der, not_before, not_after, initial, \
-         issued_at) VALUES ($1, $2, $3, $4, $5, $6, false, $5)",
-    )
-    .bind(i64::from(serial))
-    .bind(&fid)
-    .bind(alice.actor.session_id.as_str())
-    .bind(cert.as_der())
-    .bind(i64::try_from(from).unwrap())
-    .bind(i64::try_from(to).unwrap())
-    .execute(&w.a.pool)
-    .await
-    .unwrap();
+    let to = now() + 4;
+    let cert = w.issue(&alice.actor, 7_000_001, (now() - 30, to)).await;
     let at = now();
     let good = signed_with(&alice.actor, &cert, (at * 1000, at), &named("Alice"));
     tokio::time::sleep(Duration::from_secs(to + 2 - now())).await;

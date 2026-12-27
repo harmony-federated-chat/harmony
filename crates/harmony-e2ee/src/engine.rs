@@ -2950,6 +2950,7 @@ impl<S: Storage> E2eeEngine<S> {
             },
             key: cert.public_key().fingerprint(),
             sent_ms,
+            strict: false,
         };
         // Shown all the same: hiding it would let a server silence people by keeping the
         // approvals back (§4.8.3).
