@@ -143,6 +143,7 @@ fn start(w: &World, url: &str) -> Option<tokio::task::JoinHandle<()>> {
         admin_email: None,
         admin_username: None,
         admin_display_name: None,
+        require_passkey: true,
     });
     state.config = Arc::new(config);
     let policy = Policy {

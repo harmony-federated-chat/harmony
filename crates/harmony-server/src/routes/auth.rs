@@ -32,7 +32,7 @@ use crate::{
     error::{ApiError, ErrorCode, FieldError},
     idp::{OIDC_BACKCHANNEL_LOGOUT_PATH, OIDC_CALLBACK_PATH, pocket_admin::PocketAdmin},
     repo::sessions::{CodeOutcome, LoginAttempt, NewCode, NewSession, SessionRepo},
-    routes::invite_page::limit_starts,
+    routes::invite_page::{escape, html, limit_starts},
 };
 
 const AUTHORIZE: &str = "/auth/authorize";
@@ -222,28 +222,62 @@ async fn authorize(
         return Err(ApiError::validation(errors));
     }
 
+    let url = start_sign_in(
+        &state,
+        ClientLogin {
+            redirect_uri,
+            client_state: params.state,
+            code_challenge: challenge,
+            client_hint: params.client_hint.filter(|h| !h.is_empty()),
+        },
+    )
+    .await?;
+    Ok(no_store(Redirect::to(&url).into_response()))
+}
+
+/// What a client sent to start a login, already checked.
+struct ClientLogin {
+    redirect_uri: String,
+    client_state: Option<String>,
+    code_challenge: String,
+    client_hint: Option<String>,
+}
+
+/// The same client again, for a new login.
+impl From<LoginAttempt> for ClientLogin {
+    fn from(attempt: LoginAttempt) -> Self {
+        Self {
+            redirect_uri: attempt.redirect_uri,
+            client_state: attempt.client_state,
+            code_challenge: attempt.code_challenge,
+            client_hint: attempt.client_hint,
+        }
+    }
+}
+
+/// Stores a new login attempt and returns the `IdP` URL the browser goes to for it.
+async fn start_sign_in(state: &AppState, client: ClientLogin) -> Result<String, ApiError> {
     let oidc = state.auth.oidc(&state.config, &state.pool).await?;
     let (idp_state, nonce) = (random_string(32), random_string(32));
     let verifier = pkce::verifier_from_random(&random_bytes());
     let attempt = LoginAttempt {
         nonce: nonce.clone(),
         idp_code_verifier: verifier.clone(),
-        redirect_uri,
-        client_state: params.state,
-        code_challenge: challenge,
-        client_hint: params.client_hint.filter(|h| !h.is_empty()),
+        redirect_uri: client.redirect_uri,
+        client_state: client.client_state,
+        code_challenge: client.code_challenge,
+        client_hint: client.client_hint,
     };
     SessionRepo::new(state.pool.clone())
         .create_login_attempt(&hash_secret(&idp_state), &attempt, LOGIN_TTL_SECS)
         .await?;
-    let url = oidc.authorization_url(&AuthorizationRequest {
-        redirect_uri: &callback_url(&state),
+    Ok(oidc.authorization_url(&AuthorizationRequest {
+        redirect_uri: &callback_url(state),
         state: &idp_state,
         nonce: &nonce,
         code_challenge: &pkce::challenge_s256(&verifier),
         fresh_login: false,
-    });
-    Ok(no_store(Redirect::to(&url).into_response()))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -361,6 +395,54 @@ async fn has_reserved_name(state: &AppState, sub: &str) -> bool {
         .is_ok_and(|blocked| !blocked.is_empty())
 }
 
+/// Whether the bundled Pocket ID's user `sub` has to add a passkey before they can sign in.
+/// `false` when that cannot be told: nobody is locked out because Pocket ID does not answer.
+async fn lacks_passkey(state: &AppState, sub: &str) -> bool {
+    let Some(config) = &state.config.pocket_id else {
+        return false;
+    };
+    if !config.require_passkey {
+        return false;
+    }
+    match PocketAdmin::new(config).passkeys(sub).await {
+        Ok(passkeys) => passkeys.is_empty(),
+        Err(err) => {
+            tracing::warn!(error = %err, "passkeys unknown, the sign-in goes through");
+            false
+        }
+    }
+}
+
+/// The page instead of the client redirect for somebody without a passkey. "Continue" is a new
+/// login for the same client, so the passkeys are looked up again.
+async fn add_passkey_page(state: &AppState, client: ClientLogin) -> Result<Response, ApiError> {
+    let continue_url = start_sign_in(state, client).await?;
+    let passkeys = format!(
+        "{}{CORE_BASE_PATH}{PASSKEYS}",
+        state.config.public_url.trim_end_matches('/')
+    );
+    Ok(html(
+        StatusCode::OK,
+        "Add a passkey",
+        &format!(
+            "<p>You need a passkey to sign in to this server.</p>\
+             <p><a class=\"button\" href=\"{}\" target=\"_blank\" rel=\"noopener\">\
+             Add a passkey</a> <a class=\"button second\" href=\"{}\">Continue</a></p>",
+            escape(&passkeys),
+            escape(&continue_url),
+        ),
+    ))
+}
+
+/// Whether `issuer` is the bundled Pocket ID.
+fn is_bundled(state: &AppState, issuer: &str) -> bool {
+    state
+        .config
+        .pocket_id
+        .as_ref()
+        .is_some_and(|p| p.public_url.trim_end_matches('/') == issuer.trim_end_matches('/'))
+}
+
 /// Step 2: the `IdP` sends the browser back. The server, not the client,
 /// exchanges the code (core §6.1), maps the identity to an actor, commits a
 /// pending session record and hands the client its own authorization code.
@@ -424,10 +506,7 @@ async fn callback(
         return Ok(deny("temporarily_unavailable"));
     };
     let sub = login.claims.sub.as_deref().unwrap_or_default();
-    let bundled =
-        state.config.pocket_id.as_ref().is_some_and(|p| {
-            p.public_url.trim_end_matches('/') == oidc.issuer().trim_end_matches('/')
-        });
+    let bundled = is_bundled(&state, oidc.issuer());
     let external = external_id(&login.claims.iss, sub, bundled);
     let mut found = actors.find_by_external_id(&external).await?;
     if found.is_none() && bundled {
@@ -447,6 +526,10 @@ async fn callback(
         }
         return Ok(deny("access_denied"));
     };
+
+    if bundled && lacks_passkey(&state, sub).await {
+        return add_passkey_page(&state, attempt.into()).await;
+    }
 
     let hs_code = random_string(32);
     let session = repo

@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - Server: `/download` also hands out `update.json` and `update.json.sig` from the downloads folder, from which the desktop app updates itself.
 - Server: `ADMIN_USERNAME` and `ADMIN_DISPLAY_NAME` choose the first administrator's username and display name.
+- Server: you need a passkey to sign in. An account without one is asked to add it first (`HARMONY_REQUIRE_PASSKEY=false` turns this off).
 
 ### Changed
 - The WebAssembly modules are built for size with the `wasm` cargo profile (about half as big; the cryptography stays optimised for speed).

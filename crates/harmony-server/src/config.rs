@@ -414,6 +414,9 @@ pub struct PocketIdConfig {
     pub admin_username: Option<String>,
     /// Display name of that administrator.
     pub admin_display_name: Option<String>,
+    /// Whether a sign-in of an account without a passkey is held back until it has one.
+    /// Default true.
+    pub require_passkey: bool,
 }
 
 /// All problems found while loading the configuration.
@@ -472,6 +475,7 @@ struct FileConfig {
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
     invite_previews: Option<bool>,
+    require_passkey: Option<bool>,
     community_creation_local: Option<String>,
     community_creation_foreign: Option<String>,
     community_creation_foreign_allow: Option<Vec<String>>,
@@ -982,6 +986,7 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             admin_email: self.text("ADMIN_EMAIL", self.file.admin_email.as_ref()),
             admin_username: self.admin_username(),
             admin_display_name: self.admin_display_name(),
+            require_passkey: self.flag("HARMONY_REQUIRE_PASSKEY", self.file.require_passkey, true),
         })
     }
 

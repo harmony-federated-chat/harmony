@@ -27,6 +27,8 @@ ADMIN_EMAIL=$ADMIN_EMAIL
 HARMONY_PORT=$HARMONY_PORT
 POCKET_ID_PORT=$POCKET_ID_PORT
 POCKET_ID_APP_URL=http://localhost:$POCKET_ID_PORT
+# The scripted sign-ins use one-time links, so nobody has a passkey.
+HARMONY_REQUIRE_PASSKEY=false
 EOT
 [ -z "${HARMONY_IMAGE:-}" ] || echo "HARMONY_IMAGE=$HARMONY_IMAGE" >> "$envfile"
 

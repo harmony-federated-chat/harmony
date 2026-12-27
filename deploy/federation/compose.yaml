@@ -77,6 +77,7 @@ services:
       HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET:-}
       # Who from the other server may create communities here (nobody, allowlist, everyone); empty: nobody.
       HARMONY_COMMUNITY_CREATION_FOREIGN: ${FED_CREATION_FOREIGN:-}
+      HARMONY_REQUIRE_PASSKEY: ${FED_REQUIRE_PASSKEY:-false}
     ports:
       - "${FED_SFU_A_PORT:-7882}:${FED_SFU_A_PORT:-7882}/udp"
       - "${FED_SFU_A_PORT:-7882}:${FED_SFU_A_PORT:-7882}/tcp"
@@ -128,6 +129,7 @@ services:
       HARMONY_VOICE_TURN_SECRET: ${FED_TURN_SECRET_B:-}
       # Who from the other server may create communities here (nobody, allowlist, everyone); empty: nobody.
       HARMONY_COMMUNITY_CREATION_FOREIGN: ${FED_CREATION_FOREIGN:-}
+      HARMONY_REQUIRE_PASSKEY: ${FED_REQUIRE_PASSKEY:-false}
     ports:
       - "${FED_SFU_B_PORT:-7883}:${FED_SFU_B_PORT:-7883}/udp"
       - "${FED_SFU_B_PORT:-7883}:${FED_SFU_B_PORT:-7883}/tcp"

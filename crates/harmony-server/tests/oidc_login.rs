@@ -51,6 +51,8 @@ struct IdpInner {
     login_sub: String,
     next_sid: u32,
     requests: Vec<HashMap<String, String>>,
+    /// How many passkeys the bundled Pocket ID says a user has; `None`: it fails to say.
+    passkeys: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -125,6 +127,16 @@ async fn idp_token(
     })))
 }
 
+async fn idp_passkeys(State(idp): State<Idp>) -> Result<Json<Value>, StatusCode> {
+    let count = idp.inner.lock().unwrap().passkeys;
+    let count = count.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        (0..count)
+            .map(|n| json!({ "id": format!("pk-{n}"), "name": "Key" }))
+            .collect(),
+    ))
+}
+
 async fn start_idp() -> Idp {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
@@ -132,6 +144,7 @@ async fn start_idp() -> Idp {
         base,
         inner: Arc::new(Mutex::new(IdpInner {
             login_sub: "alice".into(),
+            passkeys: Some(1),
             ..IdpInner::default()
         })),
     };
@@ -148,6 +161,7 @@ async fn start_idp() -> Idp {
                 },
             ),
         )
+        .route("/api/users/{id}/webauthn-credentials", get(idp_passkeys))
         .with_state(idp.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     idp
@@ -206,6 +220,11 @@ async fn env() -> Option<Env> {
 
 /// `bundled`: the identity provider is the bundled Pocket ID.
 async fn env_with(bundled: bool) -> Option<Env> {
+    env_configured(bundled, &[]).await
+}
+
+/// Like [`env_with`], with `extra` settings, which win.
+async fn env_configured(bundled: bool, extra: &[(&str, &str)]) -> Option<Env> {
     let Ok(db) = std::env::var("HARMONY_TEST_DATABASE_URL") else {
         eprintln!("skipped: HARMONY_TEST_DATABASE_URL not set");
         return None;
@@ -218,6 +237,10 @@ async fn env_with(bundled: bool) -> Option<Env> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let config = Config::from_sources(None, |name| match name {
+        _ if extra.iter().any(|(n, _)| *n == name) => extra
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| (*v).to_owned()),
         "HARMONY_POCKET_ID_URL" | "HARMONY_POCKET_ID_PUBLIC_URL" if bundled => {
             Some(idp.base.clone())
         }
@@ -1143,4 +1166,168 @@ async fn a_deactivated_actor_cannot_log_in_and_loses_its_sessions() {
         "{denied:?}"
     );
     env.actors.deactivated.lock().unwrap().clear();
+}
+
+// ---------------------------------------------------------------- nobody without a passkey
+
+impl Env {
+    fn set_passkeys(&self, count: Option<usize>) {
+        self.idp.inner.lock().unwrap().passkeys = count;
+    }
+
+    /// Pending or active sessions that were started with this client hint.
+    async fn sessions_with_hint(&self, hint: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM sessions WHERE client_hint = $1")
+            .bind(hint)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+/// A browser that shows every redirect instead of following it.
+fn stepping_browser() -> reqwest::Client {
+    harmony_server::tls::install_crypto_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+/// Follows redirects from `url` until the server answers with a page or sends the browser back
+/// to the client.
+async fn until_stopped(url: String) -> reqwest::Response {
+    let http = stepping_browser();
+    let mut response = http.get(url).send().await.unwrap();
+    while let Some(next) = response.headers().get(header::LOCATION) {
+        let next = next.to_str().unwrap().to_owned();
+        if next.starts_with(CLIENT_REDIRECT) {
+            break;
+        }
+        response = http.get(next).send().await.unwrap();
+    }
+    response
+}
+
+const CLIENT_REDIRECT: &str = "http://127.0.0.1:59999/callback";
+
+/// Signs in as far as the server lets the browser get, as a client with this `state` and hint.
+async fn sign_in(env: &Env, client_state: &str, hint: &str) -> (reqwest::Response, String) {
+    let verifier = pkce::verifier_from_random(&[11; 32]);
+    let mut url = url::Url::parse(&format!("{}/.p2/core/v1/auth/authorize", env.url)).unwrap();
+    url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("redirect_uri", CLIENT_REDIRECT),
+        ("state", client_state),
+        ("client_hint", hint),
+        ("code_challenge", &pkce::challenge_s256(&verifier)),
+        ("code_challenge_method", "S256"),
+    ]);
+    (until_stopped(url.into()).await, verifier)
+}
+
+/// The client got a code for this `state` which its verifier redeems.
+async fn assert_signed_in(env: &Env, response: reqwest::Response, state: &str, verifier: &str) {
+    let back = url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let q: HashMap<_, _> = back.query_pairs().into_owned().collect();
+    assert_eq!(q["state"], state);
+    let token = redeem(env, &q["code"], verifier, CLIENT_REDIRECT).await;
+    assert_eq!(token.status(), 200);
+}
+
+/// The target of the page's link with this text.
+fn link(page: &str, text: &str) -> String {
+    let before = &page[..page.find(&format!(">{text}</a>")).expect(text)];
+    let tag = &before[before.rfind("<a ").unwrap()..];
+    let from = tag.find("href=\"").unwrap() + 6;
+    let to = from + tag[from..].find('"').unwrap();
+    tag[from..to].replace("&amp;", "&")
+}
+
+fn unique_hint() -> String {
+    format!("passkey-{}", Uuid::new_v4().simple())
+}
+
+#[tokio::test]
+async fn without_a_passkey_a_sign_in_waits_until_there_is_one() {
+    let Some(env) = env_with(true).await else {
+        return;
+    };
+    env.set_passkeys(Some(0));
+    let (state, hint) = ("\"><script>alert(1)</script>&x='y", unique_hint());
+    let (response, verifier) = sign_in(&env, state, &hint).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let page = response.text().await.unwrap();
+    assert!(page.contains("<h1>Add a passkey</h1>"), "{page}");
+    assert!(!page.contains("<script"), "{page}");
+    assert_eq!(env.sessions_with_hint(&hint).await, 0);
+    assert_eq!(
+        link(&page, "Add a passkey"),
+        format!("{}/.p2/core/v1/auth/passkeys", env.url)
+    );
+    assert!(
+        page.contains("target=\"_blank\" rel=\"noopener\""),
+        "{page}"
+    );
+
+    // Still none: the same page again.
+    let again = until_stopped(link(&page, "Continue")).await;
+    assert_eq!(again.status(), 200);
+    let page = again.text().await.unwrap();
+    assert_eq!(env.sessions_with_hint(&hint).await, 0);
+
+    let next = url::Url::parse(&link(&page, "Continue")).unwrap();
+    assert!(next.as_str().starts_with(&env.idp.base), "{next}");
+    assert!(!next.query_pairs().any(|(name, _)| name == "prompt"));
+    env.set_passkeys(Some(1));
+    let done = until_stopped(next.into()).await;
+    assert_signed_in(&env, done, state, &verifier).await;
+    assert_eq!(env.sessions_with_hint(&hint).await, 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_goes_through_when_the_passkeys_cannot_be_asked_for_or_need_not_be() {
+    for (bundled, extra, passkeys) in [
+        // One passkey.
+        (true, &[][..], Some(1)),
+        // Pocket ID fails.
+        (true, &[][..], None),
+        // Switched off.
+        (true, &[("HARMONY_REQUIRE_PASSKEY", "false")][..], Some(0)),
+        // Another login service, with a bundled Pocket ID configured beside it.
+        (
+            true,
+            &[("HARMONY_POCKET_ID_PUBLIC_URL", "http://id.example.org")][..],
+            Some(0),
+        ),
+    ] {
+        let Some(env) = env_configured(bundled, extra).await else {
+            return;
+        };
+        env.set_passkeys(passkeys);
+        let hint = unique_hint();
+        let (response, verifier) = sign_in(&env, "xyz", &hint).await;
+        assert_eq!(response.status(), 303, "{extra:?} {passkeys:?}");
+        assert_signed_in(&env, response, "xyz", &verifier).await;
+    }
+}
+
+#[tokio::test]
+async fn a_step_up_does_not_ask_for_passkeys() {
+    let Some(env) = env_with(true).await else {
+        return;
+    };
+    let (hsat, _) = env.login("laptop").await.unwrap();
+    env.set_passkeys(Some(0));
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (status, _) = sensitive_with_step_up(&env, &hsat, &browser_prompt(&opened))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(opened.lock().unwrap().len(), 1);
 }

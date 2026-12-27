@@ -79,6 +79,9 @@ pub(super) fn html(status: StatusCode, title: &str, body: &str) -> Response {
          body{{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:12vh auto;padding:0 1rem}}\
          h1{{font-size:1.5rem}}button{{font:inherit;padding:.6rem 1.2rem;border-radius:.5rem;\
          border:0;background:#5b6ee1;color:#fff;cursor:pointer}}\
+         a.button{{display:inline-block;margin:0 .5rem .5rem 0;padding:.6rem 1.2rem;\
+         border-radius:.5rem;background:#5b6ee1;color:#fff;text-decoration:none}}\
+         a.second{{background:none;color:inherit;box-shadow:inset 0 0 0 1px}}\
          code{{word-break:break-all}}.muted{{opacity:.7}}</style></head>\
          <body><h1>{title}</h1>{body}</body></html>",
         title = escape(title),
