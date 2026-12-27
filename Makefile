@@ -11,34 +11,32 @@ GIT_COMMON := $(shell git rev-parse --path-format=absolute --git-common-dir 2>/d
 IN_WORKTREE := $(filter-out $(CURDIR)/.git,$(GIT_COMMON))
 GIT_MOUNT  := $(if $(IN_WORKTREE),--security-opt label=disable -v "$(GIT_COMMON)":"$(GIT_COMMON)":ro)
 
-# One cargo cache volume for every checkout and worktree. scripts/cargo-cache.sh (run before each
-# build) removes it at CACHE_MAX_GB and rebuilds what another checkout built. A queue that runs
+# One cargo cache volume for every checkout and worktree. scripts/cargo-cache.sh (around each
+# cargo step, $(CACHE)) lets one step at a time use it, removes it at CACHE_MAX_GB and rebuilds what another checkout built. A queue that runs
 # builds side by side gives each place its own with HARMONY_CACHE. CARGO_TARGET_VOL is not taken from
 # outside: every new name would be another cache that nothing removes.
 override CARGO_TARGET_VOL := $(or $(HARMONY_CACHE),harmony-cargo-target)
 CACHE_MAX_GB ?= 30
+CACHE = PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CACHE_MAX_GB="$(CACHE_MAX_GB)" \
+	scripts/cargo-cache.sh $(CARGO_TARGET_VOL) core="$(CURDIR)" --
 # No debug info and no incremental builds, as in CI: faster, and a much smaller cache.
 CARGO_ENV ?= -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0
 
-# The test databases are thrown away: nothing in them has to survive a crash.
-PG_FAST = -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+# The test databases are thrown away: nothing in them has to survive a crash. They live in memory,
+# with a limit; the image declares a volume there, which would otherwise stay behind.
+PG_TMPFS = --tmpfs /var/lib/postgresql/data:size=2g
+PG_FAST = -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_wal_size=128MB
 
-RUN_NET = $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
+RUN_NET = $(CACHE) $(PODMAN) run --rm -v "$(CURDIR)":/src:z \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target $(CARGO_ENV) -w /src --network $$net
-RUN = $(PODMAN) run --rm -v "$(CURDIR)":/src:z $(GIT_MOUNT) \
+RUN = $(CACHE) $(PODMAN) run --rm -v "$(CURDIR)":/src:z $(GIT_MOUNT) \
 	-v harmony-cargo-registry:/usr/local/cargo/registry \
 	-v $(CARGO_TARGET_VOL):/cache/target \
 	-e CARGO_TARGET_DIR=/cache/target $(CARGO_ENV) -w /src $(IMAGE)
 
-.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke cargo-cache
-
-cargo-cache:
-	@PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" CACHE_MAX_GB="$(CACHE_MAX_GB)" \
-		scripts/cargo-cache.sh $(CARGO_TARGET_VOL) core="$(CURDIR)"
-
-lint test test-db test-db-only build check-windows wasm-pkg wasm-smoke fed-smoke interop: cargo-cache
+.PHONY: test-db-only dev-image fmt lint test test-db build check-windows image smoke check interop fed-up fed-down fed-smoke wasm-pkg wasm-smoke
 
 dev-image:
 	$(PODMAN) build -t $(IMAGE) -f containers/dev.Containerfile containers
@@ -68,7 +66,7 @@ test-db:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		--tmpfs /var/lib/postgresql/data \
+		$(PG_TMPFS) \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
@@ -82,7 +80,7 @@ test-db-only:
 	trap '$(PODMAN) rm -f -v $$pg >/dev/null 2>&1; $(PODMAN) network rm $$net >/dev/null 2>&1' EXIT; \
 	$(PODMAN) network create $$net >/dev/null; \
 	$(PODMAN) run -d --name $$pg --network $$net -e POSTGRES_PASSWORD=test \
-		--tmpfs /var/lib/postgresql/data \
+		$(PG_TMPFS) \
 		docker.io/library/postgres:17 -c max_connections=1000 $(PG_FAST) >/dev/null; \
 	until $(PODMAN) exec $$pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	$(RUN_NET) -e HARMONY_TEST_DATABASE_URL=postgres://postgres:test@$$pg:5432/postgres \
@@ -118,7 +116,7 @@ wasm-pkg:
 # End-to-end test of the WebAssembly client (sign-in, ID-Cert, gateway) under Node against the
 # compose stack, like the desktop smoke test.
 wasm-smoke:
-	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" HARMONY_CACHE="$(CARGO_TARGET_VOL)" WEB_DIR="$(WEB_DIR)" \
+	$(CACHE) env PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" HARMONY_CACHE="$(CARGO_TARGET_VOL)" WEB_DIR="$(WEB_DIR)" \
 		scripts/wasm-smoke.sh
 
 # Two full stacks (a.localhost, b.localhost) with a private test CA, to try and test
@@ -132,8 +130,8 @@ fed-down:
 # End-to-end test of federation between the two stacks (brings them up on spare ports
 # and always tears them down).
 fed-smoke:
-	$(RUN) cargo build -p harmony-client --example fed_probe
-	PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" FED_PROBE_VOL="$(CARGO_TARGET_VOL)" scripts/fed-smoke.sh
+	$(CACHE) sh -ec '$(RUN) cargo build -p harmony-client --example fed_probe; \
+		PODMAN="$(PODMAN)" IMAGE="$(IMAGE)" FED_PROBE_VOL="$(CARGO_TARGET_VOL)" scripts/fed-smoke.sh'
 
 # Interop tests against the polyproto-rs reference SDK (crate outside the workspace, its own
 # lockfile; fetches crates from crates.io). Not part of `check`.

@@ -13,10 +13,24 @@ tag=${1:?tag}
 core=$(cd "$(dirname "$0")/.." && pwd)
 web=$(cd "${2:-$core/../harmony-web}" && pwd)
 shift $(($# < 2 ? $# : 2))
-build() { $PODMAN build --format docker --build-context websrc="$web" -f "$core/Containerfile" "$@" "$core"; }
+build() { $PODMAN build --format docker --build-context websrc="$web" -f "$core/Containerfile" "$@" "$core" 8>&-; }
 
+# A build holds a shared lock and the prune an exclusive one, so that no build loses a stage it is
+# about to use. While another build runs, the prune is left to a later one.
+locked=
+if command -v flock >/dev/null 2>&1; then
+    locks=${XDG_RUNTIME_DIR:-$HOME/.cache}/harmony-locks
+    mkdir -p "$locks"
+    exec 8>"$locks/server-image"
+    flock -s 8
+    locked=1
+fi
 build -t "$tag" "$@"
 for stage in wasm web server; do # all from the cache of the build above
     build -q --target "$stage" -t "localhost/harmony-server-cache:$stage" >/dev/null
 done
-$PODMAN image prune -f --filter label=org.harmony.build --filter until=2h >/dev/null 2>&1 || true
+if [ -n "$locked" ]; then
+    flock -u 8
+    flock -xn 8 || exit 0
+fi
+$PODMAN image prune -f --filter label=org.harmony.build --filter until=2h >/dev/null 2>&1 8>&- || true
