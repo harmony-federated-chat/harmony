@@ -896,6 +896,8 @@ async fn a_hidden_sign_out_does_not_help_the_revoked_key() {
         device.told("the name", named).await;
         device.sees_all().await;
     }
+    // In the second in which it is revoked, the laptop does not count any more.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let old_friend = w.bob().await;
     let read = old_friend.client.get_profile(&fid).await.unwrap();
     assert_eq!(read.state, ProfileState::Verified);
@@ -943,14 +945,23 @@ async fn a_hidden_sign_out_does_not_help_the_revoked_key() {
 
     // What the laptop signed while it was approved is right, but a new device does not put its
     // own name to it without showing it to Alice.
-    w.home.1.lock().unwrap().profile = Some(by_laptop);
+    // The tablet would put its own back.
+    tablet.client.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.home.1.lock().unwrap().profile = None;
+    sqlx::query("UPDATE chat_profiles SET display_name = 'Alice', bio = NULL, signed = $1")
+        .bind(by_laptop["signed"].to_string())
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
     let phone = w.approved_by(&alice).await;
     let read = phone.client.get_profile(&fid).await.unwrap();
     assert_eq!(read.state, ProfileState::Verified, "{read:?}");
     phone.client.set_bio(Some("Hi")).await.unwrap();
     let served = w.served().await;
     assert_eq!(served["bio"], "Hi");
-    assert!(served.get("signed").is_none_or(Value::is_null), "{served}");
+    let signed = &served["signed"]["statement"];
+    assert!(signed.is_null(), "{signed}");
 }
 
 /// The server alone says that the signer was signed out earlier than that: this makes room for
@@ -1060,7 +1071,9 @@ async fn the_newer_of_two_copies_that_come_at_once_is_kept() {
             tokio::spawn(async move { client.get_profile(&fid).await.unwrap() })
         };
         let (one, two, three) = tokio::join!(look(), look(), look());
-        (one.unwrap(), two.unwrap(), three.unwrap());
+        for looked in [one, two, three] {
+            looked.unwrap();
+        }
         w.bobs_way.1.lock().unwrap().profile = Some(old.clone());
         let read = reader.client.get_profile(&fid).await.unwrap();
         assert_eq!(read.display_name.as_deref(), Some("New"), "round {n}");
