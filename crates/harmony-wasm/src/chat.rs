@@ -90,10 +90,14 @@ export interface ChatMessage {
     /** Set when a webhook posted the message. It is not encrypted. */
     webhook?: { id: string; name: string };
   };
+  /** Only on what `sendMessage` returns: the ids of the emoji from outside the community whose
+   * picture was not sent along. Readers see `:name:`. */
+  dropped_pictures?: string[];
   /** One entry per emoji: how many reacted and whether this account did. `tag` is for
    * `listReactors`, `joinReaction` and `leaveReaction`; `emoji` is null if it could not be
-   * read. Two entries may have the same `emoji` and different pictures: go by `tag`. */
-  reactions: { tag: string; emoji: string | null; picture?: EmojiPicture; count: number; me: boolean }[];
+   * read. Two entries may have the same `emoji` and different pictures: go by `tag`.
+   * `pictures` are uploads of one picture, for `emojiImage`. */
+  reactions: { tag: string; emoji: string | null; pictures?: EmojiPicture[]; count: number; me: boolean }[];
   pending?: "epoch" | "key" | "verify";
   reason?: string;
 }
@@ -122,13 +126,14 @@ export interface EmojiPicture {
 }
 
 /** The emoji of one community for `usableEmoji`. `own`: the channel is in this community. Those of
- * others are sent as pictures, which needs `ATTACH_FILES` in a community's channel. */
+ * others are sent as pictures. `sendable`: they can be used here now (always for the own). */
 export interface EmojiGroup {
   community_id: string;
   community_name: string;
   host: string;
   community_icon: string | null;
   own: boolean;
+  sendable: boolean;
   emoji: CustomEmoji[];
 }
 
@@ -539,7 +544,7 @@ export type ChatEvent =
   | { type: "backupChanged"; status: VaultStatus }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
-  | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; picture?: EmojiPicture; fid: string; count: number }
+  | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; pictures?: EmojiPicture[]; fid: string; count: number }
   | { type: "reactionRemoved"; channel_id: string; message_id: string; tag: string; fid: string; count: number }
   | { type: "typing"; channel_id: string; fid: string; until: number }
   | { type: "presence"; fid: string; status: string }
@@ -1149,11 +1154,10 @@ chat_methods! {
         -> "Promise<ThreadReadPosition[]>" =
         |c| json(&c.thread_read_positions(&channel, &thread).await.map_err(chat_error)?);
 
-    /// Edits one of this account's messages.
-    "editMessage" fn edit_message(channel: String, message: String, text: String) -> "Promise<void>" = |c| {
-        c.edit_message(&channel, &message, &text).await.map_err(chat_error)?;
-        Ok(JsValue::UNDEFINED)
-    };
+    /// Edits one of this account's messages. Returns the ids of the emoji sent without their
+    /// picture (`[]` if all is well).
+    "editMessage" fn edit_message(channel: String, message: String, text: String) -> "Promise<string[]>" =
+        |c| json(&c.edit_message(&channel, &message, &text).await.map_err(chat_error)?);
 
     /// Deletes a message (an own one, or any with the permission).
     "deleteMessage" fn delete_message(channel: String, message: String) -> "Promise<void>" = |c| {
@@ -1162,11 +1166,10 @@ chat_methods! {
     };
 
     /// Reacts to a message with `emoji`: Unicode, or `<:name:id>` of any emoji of `usableEmoji`.
-    /// For a reaction that is there already, use `joinReaction`.
-    "addReaction" fn add_reaction(channel: String, message: String, emoji: String) -> "Promise<void>" = |c| {
-        c.add_reaction(&channel, &message, &emoji).await.map_err(chat_error)?;
-        Ok(JsValue::UNDEFINED)
-    };
+    /// Returns the ids of those sent without their picture (`[]` if all is well). For a
+    /// reaction that is there already, use `joinReaction`.
+    "addReaction" fn add_reaction(channel: String, message: String, emoji: String) -> "Promise<string[]>" =
+        |c| json(&c.add_reaction(&channel, &message, &emoji).await.map_err(chat_error)?);
 
     /// Reacts as others did, with the reaction `tag`; this account need not have the emoji.
     "joinReaction" fn join_reaction(channel: String, message: String, tag: String) -> "Promise<void>" = |c| {
@@ -1321,20 +1324,21 @@ chat_methods! {
     "usableEmoji" fn usable_emoji(channel: String) -> "Promise<EmojiGroup[]>" =
         |c| json(&c.usable_emoji(&channel).await.map_err(chat_error)?);
 
-    /// The image of the custom emoji `id` in a message or reaction of `channel`; `picture` is
-    /// what came with it, if anything. `null`, or an error: show `:name:`. May be kept by the
-    /// picture's `digest`, or by `id` if there was none.
+    /// The image of the custom emoji `id` in a message or reaction of `channel`; `pictures` are
+    /// what came with it, if anything: a reaction's `pictures`, or the one of the message's
+    /// entry in `expressions`. `null`, or an error: show `:name:`. May be kept by a picture's
+    /// `digest`, or by `id` if there was none.
     "emojiImage" fn emoji_image(
         channel: String, id: String,
-        #[wasm_bindgen(unchecked_param_type = "EmojiPicture | null | undefined")] picture: JsValue
+        #[wasm_bindgen(unchecked_param_type = "EmojiPicture[] | null | undefined")] pictures: JsValue
     ) -> "Promise<{ bytes: Uint8Array; mime: string } | null>" = |c| {
-        let picture: Option<Picture> = if picture.is_null() || picture.is_undefined() {
-            None
+        let pictures: Vec<Picture> = if pictures.is_null() || pictures.is_undefined() {
+            Vec::new()
         } else {
-            let text = js_sys::JSON::stringify(&picture).map_err(|_| js_error("not JSON"))?;
-            Some(serde_json::from_str(&String::from(text)).map_err(js_error)?)
+            let text = js_sys::JSON::stringify(&pictures).map_err(|_| js_error("not JSON"))?;
+            serde_json::from_str(&String::from(text)).map_err(js_error)?
         };
-        let image = c.emoji_image(&channel, &id, picture.as_ref()).await.map_err(chat_error)?;
+        let image = c.emoji_image(&channel, &id, &pictures).await.map_err(chat_error)?;
         Ok(image.map_or(JsValue::NULL, |image| {
             let out = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&out, &"bytes".into(), &bytes_js(&image.bytes));

@@ -8552,8 +8552,16 @@ async fn nothing_is_sent_into_a_channel_that_was_opened_silently() {
         let act = || async {
             match what {
                 "message" => alice.c().send_text(&board, "secret").await.map(|_| ()),
-                "edit" => alice.c().edit_message(&board, &message, "secret").await,
-                _ => alice.c().add_reaction(&board, &message, "x").await,
+                "edit" => alice
+                    .c()
+                    .edit_message(&board, &message, "secret")
+                    .await
+                    .map(|_| ()),
+                _ => alice
+                    .c()
+                    .add_reaction(&board, &message, "x")
+                    .await
+                    .map(|_| ()),
             }
         };
         let failed = act().await;
@@ -8625,8 +8633,16 @@ async fn a_channel_left_out_of_an_answer_keeps_its_lock() {
         let before = messages_in(&w, &board).await;
         let act = || async {
             match what {
-                "edit" => alice.c().edit_message(&board, &message, "secret").await,
-                "reaction" => alice.c().add_reaction(&board, &message, "x").await,
+                "edit" => alice
+                    .c()
+                    .edit_message(&board, &message, "secret")
+                    .await
+                    .map(|_| ()),
+                "reaction" => alice
+                    .c()
+                    .add_reaction(&board, &message, "x")
+                    .await
+                    .map(|_| ()),
                 _ => alice.c().send_text(&board, "secret").await.map(|_| ()),
             }
         };

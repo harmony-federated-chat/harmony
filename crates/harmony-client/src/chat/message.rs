@@ -119,10 +119,11 @@ pub struct Reaction {
     pub tag: String,
     /// The emoji, if the sample envelope could be decrypted.
     pub emoji: Option<String>,
-    /// The picture of a custom emoji from outside the community (§2.16.6), for
-    /// [`crate::chat::ChatClient::emoji_image`]. Two reactions with the same `emoji` and other
-    /// pictures are two: tell them apart by `tag`.
-    pub picture: Option<Picture>,
+    /// The pictures of a custom emoji from outside the community (§2.16.6), for
+    /// [`crate::chat::ChatClient::emoji_image`]: the same picture as members uploaded it, three
+    /// at most. Two reactions with the same `emoji` and other pictures are two: tell them apart
+    /// by `tag`.
+    pub pictures: Vec<Picture>,
     /// How many actors reacted.
     pub count: u64,
     /// Whether this actor did.
@@ -175,6 +176,9 @@ pub struct Message {
     pub edited: bool,
     /// Reactions.
     pub reactions: Vec<Reaction>,
+    /// Set only on what [`crate::chat::ChatClient::send_message`] returns: the ids of the emoji
+    /// from outside the community whose picture was not sent along. Readers see `:name:`.
+    pub dropped_pictures: Vec<String>,
     /// What the host says about the author's certificate; `Degraded` messages resolve later.
     pub host_verification: HostVerification,
     /// The thread the message is in (§2.18.2), if any.
@@ -268,10 +272,24 @@ pub(crate) fn webhook_message(raw: &Value) -> Option<Message> {
         content: MessageContent::Ready(body),
         edited: false,
         reactions: Vec::new(),
+        dropped_pictures: Vec::new(),
         host_verification: HostVerification::Current,
         thread_id: raw["thread_id"].as_str().map(str::to_owned),
         envelope,
     })
+}
+
+/// Leaves out of a body what names a file that its envelope does not have (§5.11.2): it could
+/// be that of anybody. A file of the message is then shown as a deleted one.
+pub(crate) fn only_attached(body: &mut MessageBody, env: &Envelope) {
+    let has = |id: &String| env.attachment_ids.contains(id);
+    body.expressions.retain(|e| has(&e.picture.id));
+    for file in &mut body.attachments {
+        file.thumbnail = file.thumbnail.take().filter(|t| has(&t.id));
+        if !has(&file.id) {
+            file.id.clear();
+        }
+    }
 }
 
 /// The content state of an engine result.

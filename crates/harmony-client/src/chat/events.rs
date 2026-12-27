@@ -182,8 +182,9 @@ pub enum Event {
         tag: String,
         /// The emoji, if readable.
         emoji: Option<String>,
-        /// Its picture, as in [`crate::chat::Reaction`].
-        picture: Option<harmony_e2ee::expression::Picture>,
+        /// Its picture, if this one came with one: add it to those of the reaction
+        /// ([`crate::chat::Reaction::pictures`]).
+        pictures: Vec<harmony_e2ee::expression::Picture>,
         /// Who.
         fid: String,
         /// Count after the change.

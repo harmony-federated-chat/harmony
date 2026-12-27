@@ -39,10 +39,10 @@ pub fn body_json(body: &MessageBody) -> Value {
     out
 }
 
-/// A reaction's JSON, with `picture` if its emoji came with one.
-fn with_picture(mut reaction: Value, picture: Option<&Picture>) -> Value {
-    if let Some(picture) = picture {
-        reaction["picture"] = to_value(picture);
+/// A reaction's JSON, with `pictures` if its emoji came with one.
+fn with_pictures(mut reaction: Value, pictures: &[Picture]) -> Value {
+    if !pictures.is_empty() {
+        reaction["pictures"] = to_value(&pictures);
     }
     reaction
 }
@@ -72,10 +72,13 @@ pub fn message_json(message: &Message) -> Value {
         "created_at": message.created_at,
         "edited": message.edited,
         "thread_id": message.thread_id,
-        "reactions": message.reactions.iter().map(|r| with_picture(json!({
+        "reactions": message.reactions.iter().map(|r| with_pictures(json!({
             "tag": r.tag, "emoji": r.emoji, "count": r.count, "me": r.me,
-        }), r.picture.as_ref())).collect::<Vec<_>>(),
+        }), &r.pictures)).collect::<Vec<_>>(),
     });
+    if !message.dropped_pictures.is_empty() {
+        out["dropped_pictures"] = json!(message.dropped_pictures);
+    }
     if let Some(client_ref) = message.client_ref() {
         out["client_ref"] = json!(client_ref);
     }
@@ -270,13 +273,13 @@ pub fn chat_event_json(event: &Event) -> Value {
             message_id,
             tag,
             emoji,
-            picture,
+            pictures,
             fid,
             count,
-        } => with_picture(
+        } => with_pictures(
             json!({"type": "reactionAdded", "channel_id": channel_id, "message_id": message_id,
                 "tag": tag, "emoji": emoji, "fid": fid, "count": count}),
-            picture.as_ref(),
+            pictures,
         ),
         Event::ReactionRemoved {
             channel_id,
@@ -421,6 +424,7 @@ mod tests {
             content,
             edited: false,
             reactions: Vec::new(),
+            dropped_pictures: Vec::new(),
             host_verification: harmony_client::chat::HostVerification::Current,
             thread_id: None,
             envelope,
@@ -668,7 +672,7 @@ mod tests {
                 message_id: "m".into(),
                 tag: "t".into(),
                 emoji: Some("x".into()),
-                picture: None,
+                pictures: Vec::new(),
                 fid: "f".into(),
                 count: 2,
             }),
@@ -703,7 +707,7 @@ mod tests {
         m.reactions = vec![harmony_client::chat::Reaction {
             tag: "t".into(),
             emoji: Some("x".into()),
-            picture: None,
+            pictures: Vec::new(),
             count: 2,
             me: true,
         }];
@@ -714,8 +718,11 @@ mod tests {
         // What the app gives back for the image is what came in.
         let picture = json!({"id": "B1", "size": 5, "animated": true, "digest": "AAAA",
             "key": "AQ", "nonce_prefix": "Ag", "chunk_size": 65536, "sha256": "Aw"});
-        m.reactions[0].picture = serde_json::from_value(picture.clone()).ok();
-        assert_eq!(message_json(&m)["reactions"][0]["picture"], picture);
+        m.reactions[0].pictures = vec![serde_json::from_value(picture.clone()).unwrap()];
+        assert_eq!(
+            message_json(&m)["reactions"][0]["pictures"],
+            json!([picture])
+        );
     }
 
     #[test]

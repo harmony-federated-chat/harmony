@@ -1980,9 +1980,11 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(command) = &draft.command {
             body["command"] = json!(command);
         }
-        let (pictures, uploaded) = self.pictures_for(channel_id, &draft.text, None).await?;
-        if !pictures.is_empty() {
-            body["expressions"] = json!(pictures);
+        let pictures = self
+            .pictures_for(channel_id, &draft.text, &draft.attachments, None)
+            .await?;
+        if !pictures.expressions.is_empty() {
+            body["expressions"] = json!(pictures.expressions);
         }
         let hints = (!draft.silent).then(|| MentionHints {
             users: draft.mentions.users.clone(),
@@ -1990,7 +1992,7 @@ impl<S: ClientStorage> ChatClient<S> {
             everyone: draft.mentions.everyone,
         });
         let mut ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
-        ids.extend(uploaded);
+        ids.extend(pictures.attachment_ids);
         let named = match &draft.client_ref {
             Some(name) => Some(
                 B64::decode(name)
@@ -2017,7 +2019,9 @@ impl<S: ClientStorage> ChatClient<S> {
             .await?;
         // A forum post answers `{ "thread", "message" }`.
         let message = raw.get("message").filter(|m| !m.is_null()).unwrap_or(&raw);
-        Ok((host.message_from(message).await?, raw["thread"].clone()))
+        let mut message = host.message_from(message).await?;
+        message.dropped_pictures = pictures.dropped;
+        Ok((message, raw["thread"].clone()))
     }
 
     /// Sends a plain text message.
@@ -2030,7 +2034,8 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
     }
 
-    /// Edits one of this actor's messages.
+    /// Edits one of this actor's messages. Returns the ids of the emoji from outside the
+    /// community whose picture was not sent along.
     ///
     /// # Errors
     ///
@@ -2040,13 +2045,13 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         message_id: &str,
         text: &str,
-    ) -> ChatResult<()> {
+    ) -> ChatResult<Vec<String>> {
         let mut body = json!({ "text": text, "embeds": [], "mentions": { "users": [], "roles": [], "everyone": false }, "kept_attachments": [] });
-        let (pictures, uploaded) = self
-            .pictures_for(channel_id, text, Some(message_id))
+        let pictures = self
+            .pictures_for(channel_id, text, &[], Some(message_id))
             .await?;
-        if !pictures.is_empty() {
-            body["expressions"] = json!(pictures);
+        if !pictures.expressions.is_empty() {
+            body["expressions"] = json!(pictures.expressions);
         }
         // An older edit than the last one does not count, and that one may be from a device whose
         // clock is ahead of this one's.
@@ -2063,7 +2068,7 @@ impl<S: ClientStorage> ChatClient<S> {
                         kind: EnvelopeKind::Edit,
                         target_id: Some(message_id.to_owned()),
                         body: body.clone(),
-                        attachment_ids: uploaded.clone(),
+                        attachment_ids: pictures.attachment_ids.clone(),
                         mention_hints: None,
                         reaction_tag: None,
                         client_ref: cref.cloned(),
@@ -2074,7 +2079,7 @@ impl<S: ClientStorage> ChatClient<S> {
             },
         )
         .await?;
-        Ok(())
+        Ok(pictures.dropped)
     }
 
     /// Deletes a message (own, or any with `MANAGE_MESSAGES`).
@@ -2096,8 +2101,9 @@ impl<S: ClientStorage> ChatClient<S> {
     }
 
     /// Reacts to a message with an emoji: Unicode, or `<:name:id>` for a custom one. One from
-    /// outside the channel's community gets its picture sent along (§2.16.6). To join a
-    /// reaction that is there, use [`Self::join_reaction`].
+    /// outside the channel's community gets its picture sent along (§2.16.6). Returns its id if
+    /// that could not be done: readers see `:name:`. To join a reaction that is there, use
+    /// [`Self::join_reaction`].
     ///
     /// # Errors
     ///
@@ -2107,18 +2113,21 @@ impl<S: ClientStorage> ChatClient<S> {
         channel_id: &str,
         message_id: &str,
         emoji: &str,
-    ) -> ChatResult<()> {
+    ) -> ChatResult<Vec<String>> {
         let raw = self.raw_message(channel_id, message_id).await?;
-        let emoji = self.chosen_reaction(channel_id, &raw, emoji).await?;
-        self.react_with(channel_id, message_id, raw, &emoji).await
+        let (emoji, dropped) = self.chosen_reaction(channel_id, &raw, emoji).await?;
+        self.react_with(channel_id, message_id, raw, &emoji).await?;
+        Ok(dropped)
     }
 
     /// Reacts to a message as others did: with the reaction `tag`
-    /// ([`crate::chat::Reaction::tag`]). This account need not have its emoji.
+    /// ([`crate::chat::Reaction::tag`]). This account need not have its emoji. This is how to
+    /// join any reaction.
     ///
     /// # Errors
     ///
-    /// As [`Self::add_reaction`]; also if the reaction is gone or cannot be read.
+    /// As [`Self::add_reaction`]; also if the reaction is gone or cannot be read, or if none of
+    /// its pictures opens and this account cannot upload the same one.
     pub async fn join_reaction(
         &self,
         channel_id: &str,
@@ -2128,12 +2137,32 @@ impl<S: ClientStorage> ChatClient<S> {
         let raw = self.raw_message(channel_id, message_id).await?;
         let there = self.on(channel_id).message_from(&raw).await?.reactions;
         let joined = there.into_iter().find(|r| r.tag == tag);
-        let Some((token, picture)) = joined.and_then(|r| Some((r.emoji?, r.picture))) else {
+        let Some((token, pictures)) = joined.and_then(|r| Some((r.emoji?, r.pictures))) else {
             return Err(ChatError::protocol("there is no such reaction to join"));
         };
         let mut emoji = Emoji::parse(&token);
-        if let Emoji::Custom(custom) = &mut emoji {
-            custom.picture = picture;
+        if let Emoji::Custom(custom) = &mut emoji
+            && let Some(wanted) = pictures.first()
+        {
+            custom.picture = self.first_opening(channel_id, &pictures).await;
+            if custom.picture.is_none() {
+                custom.picture = self
+                    .same_picture(channel_id, &custom.id, &wanted.digest)
+                    .await;
+            }
+            if custom.picture.is_none() {
+                return Err(ChatError::protocol(
+                    "the reaction's picture cannot be opened",
+                ));
+            }
+        }
+        // What is sent must be that reaction, not another with the same look.
+        let target: Envelope =
+            serde_json::from_value(raw.clone()).map_err(|e| ChatError::protocol(e.to_string()))?;
+        let host = self.on(channel_id);
+        let computed = host.engine.lock().await.reaction_tag(&target, &emoji)?;
+        if B64::encode(&computed) != tag {
+            return Err(ChatError::protocol("there is no such reaction to join"));
         }
         self.react_with(channel_id, message_id, raw, &emoji).await
     }

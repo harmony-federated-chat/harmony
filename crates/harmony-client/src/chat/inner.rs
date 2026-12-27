@@ -32,7 +32,9 @@ use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::events::{Event, HostEvent, ToApp, translate_plain};
 use super::http::Api;
 use super::members::is_members_unknown;
-use super::message::{Message, MessageContent, Pending, Reaction, body_from, content_from};
+use super::message::{
+    Message, MessageContent, Pending, Reaction, body_from, content_from, only_attached,
+};
 use super::model::{Channel, CommunityView, Paged, Ready};
 use super::storage::Persist;
 use crate::gateway::{GatewayClient, GatewayEvent};
@@ -305,6 +307,8 @@ const MAX_QUEUED_EDITS: usize = 500;
 const MAX_EDIT_ATTEMPTS: u32 = 8;
 /// The messages whose newest edit is remembered.
 const MAX_SEEN_EDITS: usize = 2000;
+/// The samples read for one reaction of a message.
+const MAX_SAMPLES: usize = 3;
 /// The messages whose heads are kept to check reactions with.
 const MAX_TARGETS: usize = 2000;
 
@@ -3398,6 +3402,49 @@ impl<S: ClientStorage> Inner<S> {
         None
     }
 
+    /// The reactions of the message `env`, as far as the host's samples can be read.
+    async fn reactions_of(&self, raw: &Value, env: &Envelope, id: &str) -> Vec<Reaction> {
+        let mut reactions = Vec::new();
+        for r in raw["reactions"].as_array().into_iter().flatten() {
+            let samples = match r["samples"].as_array() {
+                Some(samples) => samples.iter().collect(),
+                // A host from before pictures gives one.
+                None => r
+                    .get("sample")
+                    .filter(|v| !v.is_null())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            };
+            let (mut emoji, mut pictures, mut foreign) = (None, Vec::new(), 0);
+            for sample in samples.iter().take(MAX_SAMPLES) {
+                let Ok(sample_env) = serde_json::from_value::<Envelope>((*sample).clone()) else {
+                    continue;
+                };
+                if !is_for(&sample_env, EnvelopeKind::Reaction, &env.channel_id, id)
+                    || sample["reaction_tag"] != r["tag"]
+                {
+                    foreign += 1;
+                    continue;
+                }
+                if let Some(read) = self.reaction_emoji(env, &sample_env).await {
+                    pictures.extend(read.picture().cloned());
+                    emoji.get_or_insert(read);
+                }
+            }
+            if foreign > 0 && foreign == samples.len() {
+                continue;
+            }
+            reactions.push(Reaction {
+                tag: r["tag"].as_str().unwrap_or_default().to_owned(),
+                emoji: emoji.as_ref().map(Emoji::token),
+                pictures,
+                count: r["count"].as_u64().unwrap_or(0),
+                me: r["me"].as_bool().unwrap_or(false),
+            });
+        }
+        reactions
+    }
+
     /// Builds a [`Message`] from a stored envelope with `latest_edit` and `reactions`.
     pub(crate) async fn message_from(&self, raw: &Value) -> ChatResult<Message> {
         if raw["kind"] == "webhook" {
@@ -3407,6 +3454,9 @@ impl<S: ClientStorage> Inner<S> {
         let env: Envelope = parse(raw, "envelope")?;
         let decrypted = self.decrypt(&env).await;
         let mut content = content_from(&decrypted);
+        if let MessageContent::Ready(body) = &mut content {
+            only_attached(body, &env);
+        }
         let mut signers = match decrypted {
             Decrypted::Ready(r) => Some((r.signer, None, r.certificate)),
             _ => None,
@@ -3421,7 +3471,8 @@ impl<S: ClientStorage> Inner<S> {
             && let Some((edit_env, Decrypted::Ready(r))) = self.read_edit(raw, &env, &id).await
         {
             self.note_edit(&id, &edit_env);
-            let edit = body_from(&r.payload.body, r.verification);
+            let mut edit = body_from(&r.payload.body, r.verification);
+            only_attached(&mut edit, &edit_env);
             body.text = edit.text;
             body.mentions = edit.mentions;
             body.expressions = edit.expressions;
@@ -3440,27 +3491,7 @@ impl<S: ClientStorage> Inner<S> {
             (body.verification, kept) =
                 self.note_sender(&env.channel_id, &id, signer, edit, certificate, state);
         }
-        let mut reactions = Vec::new();
-        for r in raw["reactions"].as_array().into_iter().flatten() {
-            let mut emoji = None;
-            if let Some(sample) = r.get("sample").filter(|v| !v.is_null())
-                && let Ok(sample_env) = serde_json::from_value::<Envelope>(sample.clone())
-            {
-                if !is_for(&sample_env, EnvelopeKind::Reaction, &env.channel_id, &id)
-                    || sample["reaction_tag"] != r["tag"]
-                {
-                    continue;
-                }
-                emoji = self.reaction_emoji(&env, &sample_env).await;
-            }
-            reactions.push(Reaction {
-                tag: r["tag"].as_str().unwrap_or_default().to_owned(),
-                emoji: emoji.as_ref().map(Emoji::token),
-                picture: emoji.as_ref().and_then(Emoji::picture).cloned(),
-                count: r["count"].as_u64().unwrap_or(0),
-                me: r["me"].as_bool().unwrap_or(false),
-            });
-        }
+        let reactions = self.reactions_of(raw, &env, &id).await;
         let mut message = Message {
             id,
             channel_id: env.channel_id.clone(),
@@ -3470,6 +3501,7 @@ impl<S: ClientStorage> Inner<S> {
             content,
             edited,
             reactions,
+            dropped_pictures: Vec::new(),
             host_verification: super::message::HostVerification::from_wire(
                 raw["verification"].as_str(),
             ),
@@ -3789,7 +3821,9 @@ impl<S: ClientStorage> Inner<S> {
                     )
                     .await;
                 self.check_senders_soon();
-                body_from(&r.payload.body, state)
+                let mut edit = body_from(&r.payload.body, state);
+                only_attached(&mut edit, &env);
+                edit
             }
             Decrypted::PendingEpoch | Decrypted::PendingKey | Decrypted::PendingVerify => {
                 self.wait_for_edit(original, &env, &decrypted);
@@ -3892,7 +3926,9 @@ impl<S: ClientStorage> Inner<S> {
             message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
             tag: data["tag"].as_str().unwrap_or_default().to_owned(),
             emoji: emoji.as_ref().map(Emoji::token),
-            picture: emoji.as_ref().and_then(Emoji::picture).cloned(),
+            pictures: (emoji.as_ref().and_then(Emoji::picture).cloned())
+                .into_iter()
+                .collect(),
             fid: data["fid"].as_str().unwrap_or_default().to_owned(),
             count: data["count"].as_u64().unwrap_or(0),
         });

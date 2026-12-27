@@ -3542,11 +3542,15 @@ async fn a_community_emoji_is_seen_in_a_dm_by_somebody_outside() {
     ] {
         let mut bad = one.picture.clone();
         change(&mut bad);
-        assert!(bob.emoji_image(&dm, &one.id, Some(&bad)).await.is_err());
+        assert!(
+            bob.emoji_image(&dm, &one.id, std::slice::from_ref(&bad))
+                .await
+                .is_err()
+        );
     }
-    assert_eq!(bob.emoji_image(&dm, &one.id, None).await.unwrap(), None);
+    assert_eq!(bob.emoji_image(&dm, &one.id, &[]).await.unwrap(), None);
     let shown = bob
-        .emoji_image(&dm, &one.id, Some(&one.picture))
+        .emoji_image(&dm, &one.id, std::slice::from_ref(&one.picture))
         .await
         .unwrap()
         .unwrap();
@@ -3656,7 +3660,7 @@ async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
     let (_, body) = expect_body(&mut alice_ev, &format!("hello {}", wave.token())).await;
     assert!(body.expressions.is_empty());
     let shown = alice
-        .emoji_image(&general, &wave.id, None)
+        .emoji_image(&general, &wave.id, &[])
         .await
         .unwrap()
         .unwrap();
@@ -3670,14 +3674,14 @@ async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
     assert_eq!(body.expressions.len(), 1);
     let picture = body.expressions[0].picture.clone();
     let shown = bob
-        .emoji_image(&general, &parrot.id, Some(&picture))
+        .emoji_image(&general, &parrot.id, std::slice::from_ref(&picture))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(shown.bytes, parrot_image);
     // A picture sent under the ID of the community's own emoji does not take its place.
     let shown = bob
-        .emoji_image(&general, &wave.id, Some(&picture))
+        .emoji_image(&general, &wave.id, std::slice::from_ref(&picture))
         .await
         .unwrap()
         .unwrap();
@@ -3705,17 +3709,17 @@ async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
         Event::ReactionAdded {
             tag,
             emoji,
-            picture,
+            pictures,
             ..
         } => {
             assert_eq!(emoji.as_deref(), Some(parrot.token().as_str()));
-            Some((tag.clone(), picture.clone().unwrap()))
+            Some((tag.clone(), pictures.first().cloned().unwrap()))
         }
         _ => None,
     })
     .await;
     let shown = bob
-        .emoji_image(&general, &parrot.id, Some(&picture))
+        .emoji_image(&general, &parrot.id, std::slice::from_ref(&picture))
         .await
         .unwrap()
         .unwrap();
@@ -3728,7 +3732,14 @@ async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
             .unwrap()
             .reactions)
             .into_iter()
-            .map(|r| (r.tag.clone(), r.count, r.me, r.picture.map(|p| p.id)))
+            .map(|r| {
+                (
+                    r.tag.clone(),
+                    r.count,
+                    r.me,
+                    r.pictures.first().map(|p| p.id.clone()),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let id = Some(picture.id.clone());
@@ -3772,16 +3783,187 @@ async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
         .unwrap()
         .reactions;
     assert_eq!(own[0].emoji.as_deref(), Some(wave.token().as_str()));
-    assert_eq!(own[0].picture, None);
+    assert!(own[0].pictures.is_empty());
 
     // Where she may not attach files, the text still goes.
     let no_files = serde_json::json!({ "inherit_overwrites": false, "overwrites": [
         { "type": "role", "id": sea, "allow": "0", "deny": "16" } ] });
     bob.update_channel(&general, &no_files).await.unwrap();
     let text = format!("no files {}", parrot.token());
-    alice.send_text(&general, &text).await.unwrap();
+    let sent = alice.send_text(&general, &text).await.unwrap();
+    assert_eq!(sent.dropped_pictures, std::slice::from_ref(&parrot.id));
     let (_, body) = expect_body(&mut bob_ev, &text).await;
     assert!(body.expressions.is_empty());
+    let groups = alice.usable_emoji(&general).await.unwrap();
+    let sendable: Vec<_> = groups.iter().map(|g| g.sendable).collect();
+    assert_eq!(sendable, [true, false]);
     alice.close();
     bob.close();
+}
+
+/// The host rules on attachments are not run into by using an emoji: the client asks what it may
+/// send, so nobody is timed out for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_moderation_is_not_run_into_by_using_an_emoji() {
+    let Some(Pair {
+        alice: (alice, _alice_ev),
+        bob: (bob, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let (_, _, parrot) = community_with_emoji(&alice, "Parrot", PARROT).await;
+    let (_, _, owl) = community_with_emoji(&alice, "Owl", WAVE).await;
+    let (sea, general, _) = community_with_emoji(&bob, "Wave", WAVE).await;
+    let invite = bob
+        .create_invite(&sea, &NewInvite::default())
+        .await
+        .unwrap();
+    alice
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    let hello = bob.send_text(&general, "hello").await.unwrap();
+
+    let rules = |rules: serde_json::Value| -> harmony_client::chat::HostRules {
+        serde_json::from_value(rules).unwrap()
+    };
+    let strict = rules(serde_json::json!({
+        "enabled": true, "actions": ["block", "timeout"], "timeout_seconds": 600,
+        "new_member": { "seconds": 3600, "block_attachments": true },
+    }));
+    bob.set_host_automod(&sea, &strict, None).await.unwrap();
+
+    let text = format!("hi {}", parrot.token());
+    let sent = alice.send_text(&general, &text).await.unwrap();
+    assert_eq!(sent.dropped_pictures, std::slice::from_ref(&parrot.id));
+    let (_, body) = expect_body(&mut bob_ev, &text).await;
+    assert!(body.expressions.is_empty());
+    let edited = format!("edited {}", parrot.token());
+    let dropped = alice.edit_message(&general, &sent.id, &edited).await;
+    assert_eq!(dropped.unwrap(), std::slice::from_ref(&parrot.id));
+    let dropped = alice
+        .add_reaction(&general, &hello.id, &parrot.token())
+        .await;
+    assert_eq!(dropped.unwrap(), std::slice::from_ref(&parrot.id));
+    let groups = alice.usable_emoji(&general).await.unwrap();
+    assert!(groups.iter().all(|g| g.sendable == g.own));
+    // She is not timed out.
+    alice.send_text(&general, "plain").await.unwrap();
+
+    // As many pictures as the rules let through, not one more. (The host takes five messages and
+    // edits in five seconds.)
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let one = rules(serde_json::json!({
+        "enabled": true, "actions": ["block", "timeout"], "timeout_seconds": 600,
+        "attachments": { "max_count": 1 },
+    }));
+    bob.set_host_automod(&sea, &one, None).await.unwrap();
+    let both = format!("{} {}", parrot.token(), owl.token());
+    let sent = alice.send_text(&general, &both).await.unwrap();
+    assert_eq!(sent.envelope.attachment_ids.len(), 1);
+    assert_eq!(sent.dropped_pictures, std::slice::from_ref(&owl.id));
+    // An edit keeps what the message has, and still adds none.
+    let again = format!("again {both}");
+    let dropped = alice.edit_message(&general, &sent.id, &again).await;
+    assert_eq!(dropped.unwrap(), std::slice::from_ref(&owl.id));
+    let listed = bob.get_message(&general, &sent.id).await.unwrap();
+    assert!(matches!(&listed.content,
+        MessageContent::Ready(b) if b.expressions.len() == 1));
+    alice.send_text(&general, "still here").await.unwrap();
+    alice.close();
+    bob.close();
+}
+
+/// Somebody else's picture that does not open is not reused, readers try the next one, and two who
+/// react at once are one reaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_picture_does_not_spoil_a_reaction() {
+    let storage = std::env::temp_dir().join(format!("harmony-emoji-{}", std::process::id()));
+    let settings = [("HARMONY_CHAT_STORAGE_DIR", storage.to_str().unwrap())];
+    let Some(Pair {
+        alice: (alice, _alice_ev),
+        bob: (bob, _bob_ev),
+        ..
+    }) = pair_full(&[], &settings).await
+    else {
+        return;
+    };
+    let (birds, _, parrot) = community_with_emoji(&alice, "Parrot", PARROT).await;
+    let (sea, general, _) = community_with_emoji(&bob, "Wave", WAVE).await;
+    let invite = bob
+        .create_invite(&sea, &NewInvite::default())
+        .await
+        .unwrap();
+    alice
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    let invite = alice
+        .create_invite(&birds, &NewInvite::default())
+        .await
+        .unwrap();
+    bob.accept_invite_on("a.test", &invite.code).await.unwrap();
+
+    let first = bob.send_text(&general, "first").await.unwrap();
+    bob.add_reaction(&general, &first.id, &parrot.token())
+        .await
+        .unwrap();
+    let there = bob.get_message(&general, &first.id).await.unwrap();
+    let broken = there.reactions[0].pictures[0].clone();
+    let file = storage.join("attachments").join(&broken.id);
+    assert!(file.exists(), "{}", file.display());
+    std::fs::write(&file, b"garbage").unwrap();
+
+    let dropped = alice
+        .add_reaction(&general, &first.id, &parrot.token())
+        .await
+        .unwrap();
+    assert!(dropped.is_empty());
+    let there = alice.get_message(&general, &first.id).await.unwrap();
+    let reaction = &there.reactions[0];
+    assert_eq!(
+        (
+            there.reactions.len(),
+            reaction.count,
+            reaction.pictures.len()
+        ),
+        (1, 2, 2)
+    );
+    let shown = alice
+        .emoji_image(&general, &parrot.id, &reaction.pictures)
+        .await
+        .unwrap();
+    assert!(shown.is_some());
+    // Joining by tag takes the good one too.
+    alice
+        .leave_reaction(&general, &first.id, &reaction.tag)
+        .await
+        .unwrap();
+    alice
+        .add_reaction(&general, &first.id, &parrot.token())
+        .await
+        .unwrap();
+
+    // Two at once.
+    let second = bob.send_text(&general, "second").await.unwrap();
+    let token = parrot.token();
+    let (a, b) = tokio::join!(
+        alice.add_reaction(&general, &second.id, &token),
+        bob.add_reaction(&general, &second.id, &token),
+    );
+    assert!(a.unwrap().is_empty() && b.unwrap().is_empty());
+    for client in [&alice, &bob] {
+        let there = client.get_message(&general, &second.id).await.unwrap();
+        assert_eq!((there.reactions.len(), there.reactions[0].count), (1, 2));
+        let shown = client
+            .emoji_image(&general, &parrot.id, &there.reactions[0].pictures)
+            .await
+            .unwrap();
+        assert!(shown.is_some());
+    }
+    alice.close();
+    bob.close();
+    let _ = std::fs::remove_dir_all(storage);
 }

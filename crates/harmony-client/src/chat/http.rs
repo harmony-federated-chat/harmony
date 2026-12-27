@@ -274,13 +274,26 @@ impl Api {
         download(response, super::model::Limits::CEILING).await
     }
 
-    /// [`Api::get_bytes`] for something that may not be longer than `max`.
+    /// [`Api::get_bytes`] for something that may not be longer than `max`. A native app stops
+    /// reading there; in a browser only a length the server announces stops the download early.
     pub(crate) async fn get_bytes_up_to(&self, path: &str, max: usize) -> ChatResult<Vec<u8>> {
         let too_long = || ChatError::protocol("the server sends more than expected");
         let response = self.send(Method::GET, path, &[], Body::Download).await?;
         if response.content_length().is_some_and(|n| n > max as u64) {
             return Err(too_long());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = {
+            let (mut response, mut bytes) = (response, Vec::new());
+            while let Some(chunk) = response.chunk().await? {
+                if chunk.len() > max - bytes.len() {
+                    return Err(too_long());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            bytes
+        };
+        #[cfg(target_arch = "wasm32")]
         let bytes = response.bytes().await?.to_vec();
         if bytes.len() > max {
             return Err(too_long());
@@ -387,6 +400,28 @@ mod tests {
         let mut api = Api::new(&url, Arc::new(Fixed)).unwrap();
         api.limit = Duration::from_millis(300);
         let answer = tokio::time::timeout(Duration::from_secs(5), api.get("/x")).await;
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+    }
+
+    /// A host that announces no length and never stops is not read into memory.
+    #[tokio::test]
+    async fn an_endless_answer_is_given_up_at_the_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            let mut sent = stream.write_all(head).await;
+            while sent.is_ok() {
+                sent = stream.write_all(b"8\r\nendless!\r\n").await;
+            }
+        });
+        let api = Api::new(&url, Arc::new(Fixed)).unwrap();
+        let read = api.get_bytes_up_to("/x", 1000);
+        let answer = tokio::time::timeout(Duration::from_secs(20), read).await;
         assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
     }
 }
