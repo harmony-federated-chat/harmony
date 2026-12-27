@@ -749,6 +749,9 @@ async fn a_welcome_waiting_for_a_certificate_is_taken_once_it_arrives() {
     let bob = w.device(&bob_fid).await;
     let (community_id, _) = community(&alice).await;
     bob.c().retry_pending_when(Arc::clone(&w.directory.3));
+    // Once he has the certificates he asks for Alice's approvals, and that answer comes later too.
+    let approvals = w.directory.1.get().unwrap().updated();
+    bob.c().retry_pending_when(approvals);
 
     // Bob is welcomed while Alice's certificates are still being fetched, longer than the
     // welcome waits for them: it stays on the server.
