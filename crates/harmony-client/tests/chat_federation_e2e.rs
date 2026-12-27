@@ -3410,3 +3410,376 @@ async fn a_silent_server_holds_up_the_inbox_once() {
     let left = alice_c.list_inbox().await.unwrap();
     assert_eq!(left.len(), 2, "{left:?}");
 }
+
+// ---- custom emoji outside their community (spec §2.16.6) ----------------------------------------
+
+/// Two different pictures.
+const PARROT: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x9d, 0x74, 0x66,
+    0x1a, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38, 0x21, 0x27, 0xf7,
+    0x1f, 0x86, 0x19, 0x90, 0x39, 0x00, 0x9b, 0x15, 0x0c, 0x13, 0xb3, 0x99, 0x58, 0x79, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+const WAVE: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f,
+    0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+type Chat = ChatClient<MemoryStore>;
+
+/// A community with one emoji: its ID, its general channel and the emoji.
+async fn community_with_emoji(
+    owner: &Chat,
+    name: &str,
+    image: &[u8],
+) -> (String, String, harmony_client::chat::CustomEmoji) {
+    let view = owner.create_community(name).await.unwrap();
+    let general = (view.channels.iter())
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    let emoji = owner
+        .create_emoji(&view.community.id, &name.to_lowercase(), image, "image/png")
+        .await
+        .unwrap();
+    (view.community.id, general, emoji)
+}
+
+/// The next message with this text, and its content.
+async fn expect_body(
+    events: &mut ChatEvents,
+    text: &str,
+) -> (String, harmony_client::chat::MessageBody) {
+    expect_event(events, |e| match e {
+        Event::MessageCreated(m) | Event::MessageDecrypted(m) if m.text() == Some(text) => {
+            match &m.content {
+                MessageContent::Ready(body) => Some((m.id.clone(), body.clone())),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+    .await
+}
+
+/// Whether the encrypted file of a picture is there, whatever the client has kept.
+async fn has_file(
+    client: &Chat,
+    channel: &str,
+    picture: &harmony_e2ee::expression::Picture,
+) -> bool {
+    let file = harmony_e2ee::attachment::AttachmentRef {
+        id: picture.id.clone(),
+        name: String::new(),
+        mime: String::new(),
+        size: 0,
+        file: picture.file.clone(),
+        width: None,
+        height: None,
+        duration_ms: None,
+        spoiler: false,
+        thumbnail: None,
+    };
+    client.download_attachment(channel, &file).await.is_ok()
+}
+
+/// Alice (a.test) uses an emoji of her community in a DM with Bob (b.test), who is not in it. He
+/// sees it from the DM's host, in every message for itself, and also once the emoji and the
+/// community are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_emoji_is_seen_in_a_dm_by_somebody_outside() {
+    let Some(Pair {
+        alice: (alice, _alice_ev),
+        bob: (bob, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let (birds, birds_general, parrot) = community_with_emoji(&alice, "Parrot", PARROT).await;
+    let dm = alice.start_dm("bob@b.test").await.unwrap().id;
+    accept_request(&bob, &dm).await;
+    expect_dm(&bob, &dm).await;
+    let image = alice.download_image_for(&birds, &parrot.id).await.unwrap();
+
+    // She can choose it there, and he cannot.
+    let groups = alice.usable_emoji(&dm).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        (groups[0].community_id.as_str(), groups[0].own),
+        (birds.as_str(), false)
+    );
+    assert_eq!(groups[0].emoji, std::slice::from_ref(&parrot));
+    assert!(bob.usable_emoji(&dm).await.unwrap().is_empty());
+
+    let token = parrot.token();
+    alice
+        .send_text(&dm, &format!("one {token} {token}"))
+        .await
+        .unwrap();
+    let (first, body) = expect_body(&mut bob_ev, &format!("one {token} {token}")).await;
+    assert_eq!(
+        body.expressions.len(),
+        1,
+        "one picture, however often it is used"
+    );
+    let one = body.expressions[0].clone();
+    assert_eq!(
+        (one.id.as_str(), one.name.as_str()),
+        (parrot.id.as_str(), "parrot")
+    );
+
+    // What the sender claims is checked, and an emoji without a picture is a name.
+    for change in [
+        |p: &mut harmony_e2ee::expression::Picture| p.digest.0[0] ^= 1,
+        |p: &mut harmony_e2ee::expression::Picture| p.size -= 1,
+        |p: &mut harmony_e2ee::expression::Picture| p.file.sha256.0[0] ^= 1,
+    ] {
+        let mut bad = one.picture.clone();
+        change(&mut bad);
+        assert!(bob.emoji_image(&dm, &one.id, Some(&bad)).await.is_err());
+    }
+    assert_eq!(bob.emoji_image(&dm, &one.id, None).await.unwrap(), None);
+    let shown = bob
+        .emoji_image(&dm, &one.id, Some(&one.picture))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((shown.bytes, shown.mime), (image.clone(), "image/webp"));
+
+    // The host sees two files that have nothing in common, and one can go without the other.
+    alice.send_text(&dm, &format!("two {token}")).await.unwrap();
+    let (second, body) = expect_body(&mut bob_ev, &format!("two {token}")).await;
+    let two = body.expressions[0].clone();
+    assert_eq!(two.picture.digest, one.picture.digest);
+    assert_ne!(two.picture.id, one.picture.id);
+    assert_ne!(two.picture.file.sha256, one.picture.file.sha256);
+    assert!(has_file(&bob, &dm, &one.picture).await);
+    alice.delete_message(&dm, &first).await.unwrap();
+    assert!(!has_file(&bob, &dm, &one.picture).await);
+    assert!(has_file(&bob, &dm, &two.picture).await);
+
+    // The emoji is deleted, then the community: what was sent stays, also through an edit. New
+    // messages say `:parrot:`.
+    alice.delete_emoji(&birds, &parrot.id).await.unwrap();
+    assert!(alice.usable_emoji(&dm).await.unwrap().is_empty());
+    alice.delete_community(&birds).await.unwrap();
+    drop(birds_general);
+    alice
+        .edit_message(&dm, &second, &format!("two, edited {token}"))
+        .await
+        .unwrap();
+    let edit = expect_event(&mut bob_ev, |e| match e {
+        Event::MessageUpdated {
+            edit: Some(edit), ..
+        } => Some(edit.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(edit.expressions, std::slice::from_ref(&two));
+    let listed = bob.get_message(&dm, &second).await.unwrap();
+    assert!(listed.edited);
+    assert!(matches!(&listed.content, MessageContent::Ready(b) if b.expressions == std::slice::from_ref(&two)));
+    assert!(has_file(&bob, &dm, &two.picture).await);
+    alice
+        .send_text(&dm, &format!("three {token}"))
+        .await
+        .unwrap();
+    let (_, body) = expect_body(&mut bob_ev, &format!("three {token}")).await;
+    assert!(body.expressions.is_empty());
+
+    // An edit without the emoji has no picture.
+    alice.edit_message(&dm, &second, "plain").await.unwrap();
+    let edit = expect_event(&mut bob_ev, |e| match e {
+        Event::MessageUpdated {
+            edit: Some(edit), ..
+        } => Some(edit.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(edit.expressions.is_empty());
+    alice.close();
+    bob.close();
+}
+
+/// Alice (a.test) uses an emoji of her community in Bob's community on b.test, in text, edits and
+/// reactions; Bob, who is not in hers, joins her reaction. Bob's own emoji go without pictures.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_emoji_is_used_in_a_channel_of_another_server() {
+    let Some(Pair {
+        alice: (alice, mut alice_ev),
+        bob: (bob, mut bob_ev),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let (birds, _, parrot) = community_with_emoji(&alice, "Parrot", PARROT).await;
+    let (sea, general, wave) = community_with_emoji(&bob, "Wave", WAVE).await;
+    let invite = bob
+        .create_invite(&sea, &NewInvite::default())
+        .await
+        .unwrap();
+    alice
+        .accept_invite_on("b.test", &invite.code)
+        .await
+        .unwrap();
+    let parrot_image = alice.download_image_for(&birds, &parrot.id).await.unwrap();
+    let wave_image = bob.download_image_for(&sea, &wave.id).await.unwrap();
+    assert_ne!(parrot_image, wave_image);
+
+    // Everything is on offer, the channel's own first.
+    let groups = alice.usable_emoji(&general).await.unwrap();
+    let names: Vec<_> = (groups.iter())
+        .map(|g| (g.community_name.as_str(), g.host.as_str(), g.own))
+        .collect();
+    assert_eq!(
+        names,
+        [("Wave", "b.test", true), ("Parrot", "a.test", false)]
+    );
+
+    let hello = bob
+        .send_text(&general, &format!("hello {}", wave.token()))
+        .await
+        .unwrap();
+    assert!(
+        hello.envelope.attachment_ids.is_empty(),
+        "nothing extra is sent"
+    );
+    let (_, body) = expect_body(&mut alice_ev, &format!("hello {}", wave.token())).await;
+    assert!(body.expressions.is_empty());
+    let shown = alice
+        .emoji_image(&general, &wave.id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.bytes, wave_image);
+
+    // Both kinds in one text; an edit adds one to a message that had none.
+    let both = format!("{} {}", wave.token(), parrot.token());
+    let sent = alice.send_text(&general, &both).await.unwrap();
+    assert_eq!(sent.envelope.attachment_ids.len(), 1);
+    let (_, body) = expect_body(&mut bob_ev, &both).await;
+    assert_eq!(body.expressions.len(), 1);
+    let picture = body.expressions[0].picture.clone();
+    let shown = bob
+        .emoji_image(&general, &parrot.id, Some(&picture))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.bytes, parrot_image);
+    // A picture sent under the ID of the community's own emoji does not take its place.
+    let shown = bob
+        .emoji_image(&general, &wave.id, Some(&picture))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.bytes, wave_image);
+    let plain = alice.send_text(&general, "plain").await.unwrap();
+    alice
+        .edit_message(&general, &plain.id, &format!("now {}", parrot.token()))
+        .await
+        .unwrap();
+    let edit = expect_event(&mut bob_ev, |e| match e {
+        Event::MessageUpdated {
+            edit: Some(edit), ..
+        } => Some(edit.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(has_file(&bob, &general, &edit.expressions[0].picture).await);
+
+    // Her reaction carries the picture; Bob joins it without having the emoji.
+    alice
+        .add_reaction(&general, &hello.id, &parrot.token())
+        .await
+        .unwrap();
+    let (tag, picture) = expect_event(&mut bob_ev, |e| match e {
+        Event::ReactionAdded {
+            tag,
+            emoji,
+            picture,
+            ..
+        } => {
+            assert_eq!(emoji.as_deref(), Some(parrot.token().as_str()));
+            Some((tag.clone(), picture.clone().unwrap()))
+        }
+        _ => None,
+    })
+    .await;
+    let shown = bob
+        .emoji_image(&general, &parrot.id, Some(&picture))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.bytes, parrot_image);
+    bob.join_reaction(&general, &hello.id, &tag).await.unwrap();
+    let reactions = async |client: &Chat| {
+        (client
+            .get_message(&general, &hello.id)
+            .await
+            .unwrap()
+            .reactions)
+            .into_iter()
+            .map(|r| (r.tag.clone(), r.count, r.me, r.picture.map(|p| p.id)))
+            .collect::<Vec<_>>()
+    };
+    let id = Some(picture.id.clone());
+    assert_eq!(reactions(&bob).await, [(tag.clone(), 2, true, id.clone())]);
+
+    // She takes hers back and the picture stays for his. Choosing the emoji again is the same
+    // reaction, and nothing is uploaded for it.
+    alice
+        .leave_reaction(&general, &hello.id, &tag)
+        .await
+        .unwrap();
+    assert_eq!(reactions(&bob).await, [(tag.clone(), 1, true, id.clone())]);
+    assert!(has_file(&bob, &general, &picture).await);
+    alice
+        .add_reaction(&general, &hello.id, &parrot.token())
+        .await
+        .unwrap();
+    assert_eq!(
+        reactions(&alice).await,
+        [(tag.clone(), 2, true, id.clone())]
+    );
+    bob.remove_reaction(&general, &hello.id, &parrot.token())
+        .await
+        .unwrap();
+    assert_eq!(reactions(&alice).await, [(tag.clone(), 1, true, id)]);
+    alice
+        .remove_reaction(&general, &hello.id, &parrot.token())
+        .await
+        .unwrap();
+    assert!(reactions(&alice).await.is_empty());
+    assert!(!has_file(&bob, &general, &picture).await);
+
+    // The community's own emoji as a reaction is as it always was.
+    alice
+        .add_reaction(&general, &hello.id, &wave.token())
+        .await
+        .unwrap();
+    let own = bob
+        .get_message(&general, &hello.id)
+        .await
+        .unwrap()
+        .reactions;
+    assert_eq!(own[0].emoji.as_deref(), Some(wave.token().as_str()));
+    assert_eq!(own[0].picture, None);
+
+    // Where she may not attach files, the text still goes.
+    let no_files = serde_json::json!({ "inherit_overwrites": false, "overwrites": [
+        { "type": "role", "id": sea, "allow": "0", "deny": "16" } ] });
+    bob.update_channel(&general, &no_files).await.unwrap();
+    let text = format!("no files {}", parrot.token());
+    alice.send_text(&general, &text).await.unwrap();
+    let (_, body) = expect_body(&mut bob_ev, &text).await;
+    assert!(body.expressions.is_empty());
+    alice.close();
+    bob.close();
+}

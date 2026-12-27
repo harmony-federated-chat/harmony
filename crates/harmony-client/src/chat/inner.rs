@@ -216,6 +216,8 @@ pub(crate) struct Inner<S: ClientStorage> {
     flushing: Mutex<()>,
     /// The newest edit of each message that was read, by the message's id.
     seen_edits: StdMutex<HashMap<String, Envelope>>,
+    /// The heads of messages that were read, by id: what reactions to them are checked with.
+    targets: StdMutex<HashMap<String, Envelope>>,
     /// The edits that cannot be read yet (see [`Inner::late`]).
     late_edits: StdMutex<Vec<Value>>,
     /// Counts the arrivals of keys, commits and edits that the application was told of.
@@ -303,6 +305,8 @@ const MAX_QUEUED_EDITS: usize = 500;
 const MAX_EDIT_ATTEMPTS: u32 = 8;
 /// The messages whose newest edit is remembered.
 const MAX_SEEN_EDITS: usize = 2000;
+/// The messages whose heads are kept to check reactions with.
+const MAX_TARGETS: usize = 2000;
 
 struct QueuedEdit {
     /// The `message.update` event.
@@ -423,6 +427,7 @@ impl<S: ClientStorage> Inner<S> {
             gateway,
             channels: StdMutex::default(),
             seen_edits: StdMutex::default(),
+            targets: StdMutex::default(),
             arrived: AtomicU64::new(0),
             page_pause: StdMutex::default(),
             late_edits: StdMutex::default(),
@@ -1525,6 +1530,9 @@ impl<S: ClientStorage> Inner<S> {
 
     /// Passes an event on to the application, and what the client noticed with it.
     async fn tell(self: &Arc<Self>, name: &str, data: &Value) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.emoji.heard(name, data, &self.me.fid);
+        }
         let event = translate_plain(name, data).unwrap_or_else(|| Event::Unknown {
             name: name.to_owned(),
             data: data.clone(),
@@ -1780,6 +1788,10 @@ impl<S: ClientStorage> Inner<S> {
         }
         // Before the app sees `ready`: what the server answers follows it.
         self.tell_focus(false);
+        // What changed while it was away was not announced.
+        if let Some(registry) = self.registry.upgrade() {
+            registry.emoji.forget_all();
+        }
         self.emit(Event::Ready(Box::new(ready)));
         if self.home && self.is_waiting() {
             self.emit(Event::ApprovalNeeded);
@@ -3404,6 +3416,7 @@ impl<S: ClientStorage> Inner<S> {
             content = MessageContent::Rejected("not a message".into());
         }
         let id = env.id.clone().unwrap_or_default();
+        self.note_target(&id, &env);
         if let MessageContent::Ready(body) = &mut content
             && let Some((edit_env, Decrypted::Ready(r))) = self.read_edit(raw, &env, &id).await
         {
@@ -3411,6 +3424,7 @@ impl<S: ClientStorage> Inner<S> {
             let edit = body_from(&r.payload.body, r.verification);
             body.text = edit.text;
             body.mentions = edit.mentions;
+            body.expressions = edit.expressions;
             body.verification = body.verification.with(edit.verification);
             if let Some((_, edit_signer, certificate)) = &mut signers {
                 *edit_signer = Some((edit_env.client_ts, r.signer));
@@ -3437,13 +3451,12 @@ impl<S: ClientStorage> Inner<S> {
                 {
                     continue;
                 }
-                if let Decrypted::Ready(ready) = self.decrypt(&sample_env).await {
-                    emoji = Emoji::from_body(&ready.payload.body["emoji"]).map(|e| e.token());
-                }
+                emoji = self.reaction_emoji(&env, &sample_env).await;
             }
             reactions.push(Reaction {
                 tag: r["tag"].as_str().unwrap_or_default().to_owned(),
-                emoji,
+                emoji: emoji.as_ref().map(Emoji::token),
+                picture: emoji.as_ref().and_then(Emoji::picture).cloned(),
                 count: r["count"].as_u64().unwrap_or(0),
                 me: r["me"].as_bool().unwrap_or(false),
             });
@@ -3806,6 +3819,59 @@ impl<S: ClientStorage> Inner<S> {
         }
     }
 
+    /// Keeps what the tags of a message's reactions are made with (§4.7.4).
+    fn note_target(&self, message_id: &str, env: &Envelope) {
+        let mut targets = self
+            .targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if targets.contains_key(message_id) {
+            return;
+        }
+        if targets.len() >= MAX_TARGETS
+            && let Some(any) = targets.keys().next().cloned()
+        {
+            targets.remove(&any);
+        }
+        let head = Envelope {
+            ciphertext: B64::default(),
+            signature: B64::default(),
+            ..env.clone()
+        };
+        targets.insert(message_id.to_owned(), head);
+    }
+
+    /// The emoji of a reaction that was announced. The tag is checked against the message, which
+    /// is fetched only for a picture if it is not known here: an app that does not have the
+    /// message shows nothing of it, and every client would ask.
+    async fn announced_emoji(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reaction: &Envelope,
+    ) -> Option<Emoji> {
+        let known = self
+            .targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(message_id)
+            .cloned();
+        if let Some(target) = known.filter(|t| t.channel_id == channel_id) {
+            return self.reaction_emoji(&target, reaction).await;
+        }
+        let Decrypted::Ready(ready) = self.decrypt(reaction).await else {
+            return None;
+        };
+        let emoji = Emoji::from_body(&ready.payload.body["emoji"])?;
+        if emoji.picture().is_none() {
+            return Some(emoji);
+        }
+        let raw = self.original(channel_id, message_id).await.ok()?;
+        let target: Envelope = serde_json::from_value(raw).ok()?;
+        self.note_target(message_id, &target);
+        self.reaction_emoji(&target, reaction).await
+    }
+
     async fn on_reaction_add(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let env: Envelope = parse(&data["envelope"], "reaction")?;
         let channel_id = data["channel_id"].as_str().unwrap_or_default();
@@ -3820,15 +3886,13 @@ impl<S: ClientStorage> Inner<S> {
             );
             return Ok(());
         }
-        let emoji = match self.decrypt(&env).await {
-            Decrypted::Ready(r) => Emoji::from_body(&r.payload.body["emoji"]).map(|e| e.token()),
-            _ => None,
-        };
+        let emoji = self.announced_emoji(channel_id, message_id, &env).await;
         self.emit(Event::ReactionAdded {
             channel_id: data["channel_id"].as_str().unwrap_or_default().to_owned(),
             message_id: data["message_id"].as_str().unwrap_or_default().to_owned(),
             tag: data["tag"].as_str().unwrap_or_default().to_owned(),
-            emoji,
+            emoji: emoji.as_ref().map(Emoji::token),
+            picture: emoji.as_ref().and_then(Emoji::picture).cloned(),
             fid: data["fid"].as_str().unwrap_or_default().to_owned(),
             count: data["count"].as_u64().unwrap_or(0),
         });

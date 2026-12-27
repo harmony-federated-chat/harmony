@@ -489,6 +489,35 @@ fn attachment_round_trip() {
     assert!(decrypt_file(&got.file, &bad).is_err());
 }
 
+/// A member may not show another emoji under the tag that others react with (§2.9.3).
+#[test]
+fn a_reaction_shows_only_what_it_is_tagged_as() {
+    let (mut w, [a1, _, b1, ..], gid) = community();
+    let msg = w.send(&a1, GENERAL, "react to me");
+    w.pump();
+    let expected = w.expected(GENERAL, &gid);
+    let honest = w
+        .engine(&b1)
+        .react(&gid, &msg, &Emoji::parse("👍"), &expected)
+        .unwrap();
+    let mut draft = EnvelopeDraft::message(GENERAL, &gid, serde_json::json!({}));
+    draft.kind = EnvelopeKind::Reaction;
+    draft.target_id.clone_from(&msg.id);
+    draft.reaction_tag.clone_from(&honest.reaction_tag);
+    draft.body = serde_json::json!({ "emoji": Emoji::parse("👎") });
+    let forged = w.engine(&b1).encrypt(draft, &expected).unwrap();
+    for (reaction, shown) in [(honest, Some(Emoji::parse("👍"))), (forged, None)] {
+        let resolver = w.resolver.clone();
+        let Decrypted::Ready(ready) = w.engine(&a1).decrypt(&reaction, &resolver) else {
+            panic!("it can be read");
+        };
+        let emoji = w
+            .engine(&a1)
+            .reaction_emoji(&msg, &reaction, &ready.payload);
+        assert_eq!(emoji, shown);
+    }
+}
+
 #[test]
 fn reaction_tags_equal_for_equal_emoji() {
     let (mut w, [a1, a2, b1, c1, ..], gid) = community();
@@ -497,9 +526,18 @@ fn reaction_tags_equal_for_equal_emoji() {
     w.reconcile(&gid, &b1, &[], &[], true);
     w.pump();
     let expected = w.expected(GENERAL, &gid);
-    let r1 = w.engine(&b1).react(&gid, &msg, "👍", &expected).unwrap();
-    let r2 = w.engine(&c1).react(&gid, &msg, "👍", &expected).unwrap();
-    let r3 = w.engine(&a2).react(&gid, &msg, "🎉", &expected).unwrap();
+    let r1 = w
+        .engine(&b1)
+        .react(&gid, &msg, &Emoji::parse("👍"), &expected)
+        .unwrap();
+    let r2 = w
+        .engine(&c1)
+        .react(&gid, &msg, &Emoji::parse("👍"), &expected)
+        .unwrap();
+    let r3 = w
+        .engine(&a2)
+        .react(&gid, &msg, &Emoji::parse("🎉"), &expected)
+        .unwrap();
     assert_eq!(r1.reaction_tag, r2.reaction_tag);
     assert_ne!(r1.reaction_tag, r3.reaction_tag);
     assert_eq!(r1.reaction_tag.as_ref().unwrap().as_slice().len(), 16);

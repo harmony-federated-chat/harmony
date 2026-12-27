@@ -113,6 +113,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the caller is not a member.
     pub async fn list_emoji(&self, community_id: &str) -> ChatResult<Vec<CustomEmoji>> {
+        let changes = self.registry.emoji.changes();
         let page: Paged<CustomEmoji> = self
             .on_id(community_id)
             .api
@@ -123,6 +124,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        (self.registry.emoji).note_list(community_id, &page.items, changes);
         Ok(page.items)
     }
 
@@ -150,6 +152,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 content_type,
             )
             .await?;
+        self.registry.emoji.forget(community_id);
         serde_json::from_value(v).map_err(|e| super::error::ChatError::protocol(e.to_string()))
     }
 
@@ -164,7 +167,8 @@ impl<S: ClientStorage> ChatClient<S> {
         emoji_id: &str,
         name: &str,
     ) -> ChatResult<CustomEmoji> {
-        self.on_id(community_id)
+        let renamed = self
+            .on_id(community_id)
             .api
             .typed(
                 Method::PATCH,
@@ -172,7 +176,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 &[],
                 Some(&json!({ "name": name })),
             )
-            .await
+            .await;
+        self.registry.emoji.forget(community_id);
+        renamed
     }
 
     /// Deletes an emoji. Needs `MANAGE_EXPRESSIONS`.
@@ -190,6 +196,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        self.registry.emoji.forget(community_id);
         Ok(())
     }
 

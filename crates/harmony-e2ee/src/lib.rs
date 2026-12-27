@@ -31,6 +31,7 @@ pub mod credential;
 pub mod dm_request;
 mod engine;
 mod error;
+pub mod expression;
 pub mod group_ext;
 pub mod history;
 pub mod host;

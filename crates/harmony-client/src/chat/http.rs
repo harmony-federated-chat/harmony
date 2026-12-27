@@ -273,6 +273,20 @@ impl Api {
         let response = self.send(Method::GET, path, &[], Body::Download).await?;
         download(response, super::model::Limits::CEILING).await
     }
+
+    /// [`Api::get_bytes`] for something that may not be longer than `max`.
+    pub(crate) async fn get_bytes_up_to(&self, path: &str, max: usize) -> ChatResult<Vec<u8>> {
+        let too_long = || ChatError::protocol("the server sends more than expected");
+        let response = self.send(Method::GET, path, &[], Body::Download).await?;
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(too_long());
+        }
+        let bytes = response.bytes().await?.to_vec();
+        if bytes.len() > max {
+            return Err(too_long());
+        }
+        Ok(bytes)
+    }
 }
 
 /// The body of a download of at most `limit` bytes: no server makes this device hold more.

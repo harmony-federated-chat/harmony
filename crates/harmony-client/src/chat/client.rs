@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures_util::Stream;
 use harmony_core::certs::IdCert;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace};
-use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor};
+use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor, FileKey};
 use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind, MentionHints};
 use harmony_e2ee::{
     B64, CertResolver, ChannelGroup, DeviceIdentity, E2eeEngine, E2eeError, EnvelopeDraft,
@@ -1980,12 +1980,17 @@ impl<S: ClientStorage> ChatClient<S> {
         if let Some(command) = &draft.command {
             body["command"] = json!(command);
         }
+        let (pictures, uploaded) = self.pictures_for(channel_id, &draft.text, None).await?;
+        if !pictures.is_empty() {
+            body["expressions"] = json!(pictures);
+        }
         let hints = (!draft.silent).then(|| MentionHints {
             users: draft.mentions.users.clone(),
             roles: draft.mentions.roles.clone(),
             everyone: draft.mentions.everyone,
         });
-        let ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
+        let mut ids: Vec<String> = draft.attachments.iter().map(|a| a.id.clone()).collect();
+        ids.extend(uploaded);
         let named = match &draft.client_ref {
             Some(name) => Some(
                 B64::decode(name)
@@ -2036,7 +2041,13 @@ impl<S: ClientStorage> ChatClient<S> {
         message_id: &str,
         text: &str,
     ) -> ChatResult<()> {
-        let body = json!({ "text": text, "embeds": [], "mentions": { "users": [], "roles": [], "everyone": false }, "kept_attachments": [] });
+        let mut body = json!({ "text": text, "embeds": [], "mentions": { "users": [], "roles": [], "everyone": false }, "kept_attachments": [] });
+        let (pictures, uploaded) = self
+            .pictures_for(channel_id, text, Some(message_id))
+            .await?;
+        if !pictures.is_empty() {
+            body["expressions"] = json!(pictures);
+        }
         // An older edit than the last one does not count, and that one may be from a device whose
         // clock is ahead of this one's.
         let last = (self.on(channel_id).newer_than(message_id, None)).map_or(0, |e| e.client_ts);
@@ -2052,7 +2063,7 @@ impl<S: ClientStorage> ChatClient<S> {
                         kind: EnvelopeKind::Edit,
                         target_id: Some(message_id.to_owned()),
                         body: body.clone(),
-                        attachment_ids: Vec::new(),
+                        attachment_ids: uploaded.clone(),
                         mention_hints: None,
                         reaction_tag: None,
                         client_ref: cref.cloned(),
@@ -2084,7 +2095,9 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(())
     }
 
-    /// Reacts to a message with an emoji.
+    /// Reacts to a message with an emoji: Unicode, or `<:name:id>` for a custom one. One from
+    /// outside the channel's community gets its picture sent along (§2.16.6). To join a
+    /// reaction that is there, use [`Self::join_reaction`].
     ///
     /// # Errors
     ///
@@ -2095,15 +2108,43 @@ impl<S: ClientStorage> ChatClient<S> {
         message_id: &str,
         emoji: &str,
     ) -> ChatResult<()> {
-        let host = self.on(channel_id);
-        let raw = host
-            .api
-            .get(&api_path!(
-                "/channels/{}/messages/{}",
-                channel_id,
-                message_id
-            ))
-            .await?;
+        let raw = self.raw_message(channel_id, message_id).await?;
+        let emoji = self.chosen_reaction(channel_id, &raw, emoji).await?;
+        self.react_with(channel_id, message_id, raw, &emoji).await
+    }
+
+    /// Reacts to a message as others did: with the reaction `tag`
+    /// ([`crate::chat::Reaction::tag`]). This account need not have its emoji.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_reaction`]; also if the reaction is gone or cannot be read.
+    pub async fn join_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        tag: &str,
+    ) -> ChatResult<()> {
+        let raw = self.raw_message(channel_id, message_id).await?;
+        let there = self.on(channel_id).message_from(&raw).await?.reactions;
+        let joined = there.into_iter().find(|r| r.tag == tag);
+        let Some((token, picture)) = joined.and_then(|r| Some((r.emoji?, r.picture))) else {
+            return Err(ChatError::protocol("there is no such reaction to join"));
+        };
+        let mut emoji = Emoji::parse(&token);
+        if let Emoji::Custom(custom) = &mut emoji {
+            custom.picture = picture;
+        }
+        self.react_with(channel_id, message_id, raw, &emoji).await
+    }
+
+    async fn react_with(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        raw: Value,
+        emoji: &Emoji,
+    ) -> ChatResult<()> {
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
         self.post_signed(
@@ -2114,6 +2155,12 @@ impl<S: ClientStorage> ChatClient<S> {
         )
         .await?;
         Ok(())
+    }
+
+    /// A message as the host has it.
+    async fn raw_message(&self, channel_id: &str, message_id: &str) -> ChatResult<Value> {
+        let path = api_path!("/channels/{}/messages/{}", channel_id, message_id);
+        self.on(channel_id).api.get(&path).await
     }
 
     /// Who reacted with the reaction `tag` (from [`crate::chat::Reaction::tag`]): the actors'
@@ -2159,7 +2206,8 @@ impl<S: ClientStorage> ChatClient<S> {
         Ok(out)
     }
 
-    /// Removes this actor's reaction.
+    /// Removes this actor's reaction, named by its emoji as in [`Self::add_reaction`].
+    /// [`Self::leave_reaction`] is exact where two reactions have the same emoji.
     ///
     /// # Errors
     ///
@@ -2170,35 +2218,42 @@ impl<S: ClientStorage> ChatClient<S> {
         message_id: &str,
         emoji: &str,
     ) -> ChatResult<()> {
+        let raw = self.raw_message(channel_id, message_id).await?;
+        let emoji = Emoji::parse(emoji);
+        // One with a picture has another tag than its text form says.
+        if let Emoji::Custom(custom) = &emoji {
+            let there = self.reactions_with(channel_id, &raw, &custom.id).await?;
+            if let Some(mine) = there.into_iter().find(|r| r.me) {
+                return self.leave_reaction(channel_id, message_id, &mine.tag).await;
+            }
+        }
         let host = self.on(channel_id);
-        let raw = host
-            .api
-            .get(&api_path!(
-                "/channels/{}/messages/{}",
-                channel_id,
-                message_id
-            ))
-            .await?;
         let target: Envelope =
             serde_json::from_value(raw).map_err(|e| ChatError::protocol(e.to_string()))?;
-        let tag = host
-            .engine
-            .lock()
+        let tag = host.engine.lock().await.reaction_tag(&target, &emoji)?;
+        self.leave_reaction(channel_id, message_id, &B64::encode(&tag))
             .await
-            .reaction_tag(&target, &Emoji::parse(emoji))?;
-        host.api
-            .call(
-                Method::DELETE,
-                &api_path!(
-                    "/channels/{}/messages/{}/reactions/{}/@me",
-                    channel_id,
-                    message_id,
-                    B64::encode(&tag)
-                ),
-                &[],
-                None,
-            )
-            .await?;
+    }
+
+    /// Removes this actor's reaction `tag` ([`crate::chat::Reaction::tag`]).
+    ///
+    /// # Errors
+    ///
+    /// On any API error.
+    pub async fn leave_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        tag: &str,
+    ) -> ChatResult<()> {
+        let path = api_path!(
+            "/channels/{}/messages/{}/reactions/{}/@me",
+            channel_id,
+            message_id,
+            tag
+        );
+        let host = self.on(channel_id);
+        host.api.call(Method::DELETE, &path, &[], None).await?;
         Ok(())
     }
 
@@ -2230,6 +2285,27 @@ impl<S: ClientStorage> ChatClient<S> {
         mime: &str,
         data: &[u8],
     ) -> ChatResult<AttachmentRef> {
+        let (id, file) = self.upload_blob(channel_id, data).await?;
+        Ok(AttachmentRef {
+            id,
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: data.len() as u64,
+            file,
+            width: None,
+            height: None,
+            duration_ms: None,
+            spoiler: false,
+            thumbnail: None,
+        })
+    }
+
+    /// Encrypts and uploads `data`: the attachment's ID and its key.
+    pub(super) async fn upload_blob(
+        &self,
+        channel_id: &str,
+        data: &[u8],
+    ) -> ChatResult<(String, FileKey)> {
         let host = self.on(channel_id);
         let (file, blob) = host.engine.lock().await.encrypt_attachment(data)?;
         let slot = host
@@ -2246,18 +2322,7 @@ impl<S: ClientStorage> ChatClient<S> {
         host.api
             .put_bytes(&api_path!("/attachments/{}/content", id), blob)
             .await?;
-        Ok(AttachmentRef {
-            id,
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-            size: data.len() as u64,
-            file,
-            width: None,
-            height: None,
-            duration_ms: None,
-            spoiler: false,
-            thumbnail: None,
-        })
+        Ok((id, file))
     }
 
     /// Downloads and decrypts an attachment of a message in `channel_id`, from the server that

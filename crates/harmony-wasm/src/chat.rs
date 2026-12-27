@@ -39,6 +39,7 @@ use harmony_client::chat::{
 };
 use harmony_client::login::{Hsat, SessionsClient, StepUpPrompt};
 use harmony_e2ee::attachment::AttachmentRef;
+use harmony_e2ee::expression::Picture;
 use harmony_e2ee::vault::{Wrapper, WrapperKind};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -82,12 +83,17 @@ export interface ChatMessage {
     attachments: AttachmentRef[];
     /** The id of the community sticker this message is, if any. */
     sticker: string | null;
+    /** The pictures of custom emoji (`<:name:id>` in `text`) from outside the community, by
+     * `id`, for `emojiImage`. An emoji without one is of the channel's community, or shows as
+     * `:name:`. */
+    expressions: { kind: "emoji"; id: string; name: string; picture: EmojiPicture }[];
     /** Set when a webhook posted the message. It is not encrypted. */
     webhook?: { id: string; name: string };
   };
   /** One entry per emoji: how many reacted and whether this account did. `tag` is for
-   * `listReactors`; `emoji` is null if it could not be read. */
-  reactions: { tag: string; emoji: string | null; count: number; me: boolean }[];
+   * `listReactors`, `joinReaction` and `leaveReaction`; `emoji` is null if it could not be
+   * read. Two entries may have the same `emoji` and different pictures: go by `tag`. */
+  reactions: { tag: string; emoji: string | null; picture?: EmojiPicture; count: number; me: boolean }[];
   pending?: "epoch" | "key" | "verify";
   reason?: string;
 }
@@ -102,6 +108,28 @@ export interface AttachmentRef {
   width: number | null;
   height: number | null;
   [key: string]: unknown;
+}
+
+/** The picture of an emoji that came with a message or reaction: pass it to `emojiImage`
+ * unchanged. The same picture always has the same `digest`. */
+export interface EmojiPicture {
+  id: string;
+  size: number;
+  /** As the sender says. */
+  animated: boolean;
+  digest: string;
+  [key: string]: unknown;
+}
+
+/** The emoji of one community for `usableEmoji`. `own`: the channel is in this community. Those of
+ * others are sent as pictures, which needs `ATTACH_FILES` in a community's channel. */
+export interface EmojiGroup {
+  community_id: string;
+  community_name: string;
+  host: string;
+  community_icon: string | null;
+  own: boolean;
+  emoji: CustomEmoji[];
 }
 
 /** A custom emoji of a community; its image is `downloadImage(community, id)`. */
@@ -511,7 +539,7 @@ export type ChatEvent =
   | { type: "backupChanged"; status: VaultStatus }
   | { type: "newSignIn"; sign_in: SignIn }
   | { type: "dmRequest"; request: DmRequest }
-  | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; fid: string; count: number }
+  | { type: "reactionAdded"; channel_id: string; message_id: string; tag: string; emoji: string | null; picture?: EmojiPicture; fid: string; count: number }
   | { type: "reactionRemoved"; channel_id: string; message_id: string; tag: string; fid: string; count: number }
   | { type: "typing"; channel_id: string; fid: string; until: number }
   | { type: "presence"; fid: string; status: string }
@@ -1133,9 +1161,22 @@ chat_methods! {
         Ok(JsValue::UNDEFINED)
     };
 
-    /// Reacts to a message with `emoji`.
+    /// Reacts to a message with `emoji`: Unicode, or `<:name:id>` of any emoji of `usableEmoji`.
+    /// For a reaction that is there already, use `joinReaction`.
     "addReaction" fn add_reaction(channel: String, message: String, emoji: String) -> "Promise<void>" = |c| {
         c.add_reaction(&channel, &message, &emoji).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Reacts as others did, with the reaction `tag`; this account need not have the emoji.
+    "joinReaction" fn join_reaction(channel: String, message: String, tag: String) -> "Promise<void>" = |c| {
+        c.join_reaction(&channel, &message, &tag).await.map_err(chat_error)?;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// Takes this account's reaction `tag` back.
+    "leaveReaction" fn leave_reaction(channel: String, message: String, tag: String) -> "Promise<void>" = |c| {
+        c.leave_reaction(&channel, &message, &tag).await.map_err(chat_error)?;
         Ok(JsValue::UNDEFINED)
     };
 
@@ -1274,6 +1315,33 @@ chat_methods! {
     /// The custom emoji of a community, by name.
     "listEmoji" fn list_emoji(community: String) -> "Promise<CustomEmoji[]>" =
         |c| json(&c.list_emoji(&community).await.map_err(chat_error)?);
+
+    /// All custom emoji this account can use in a channel or DM, by community, the channel's own
+    /// first. Ask again after `expressionsChanged` and when the list of communities changes.
+    "usableEmoji" fn usable_emoji(channel: String) -> "Promise<EmojiGroup[]>" =
+        |c| json(&c.usable_emoji(&channel).await.map_err(chat_error)?);
+
+    /// The image of the custom emoji `id` in a message or reaction of `channel`; `picture` is
+    /// what came with it, if anything. `null`, or an error: show `:name:`. May be kept by the
+    /// picture's `digest`, or by `id` if there was none.
+    "emojiImage" fn emoji_image(
+        channel: String, id: String,
+        #[wasm_bindgen(unchecked_param_type = "EmojiPicture | null | undefined")] picture: JsValue
+    ) -> "Promise<{ bytes: Uint8Array; mime: string } | null>" = |c| {
+        let picture: Option<Picture> = if picture.is_null() || picture.is_undefined() {
+            None
+        } else {
+            let text = js_sys::JSON::stringify(&picture).map_err(|_| js_error("not JSON"))?;
+            Some(serde_json::from_str(&String::from(text)).map_err(js_error)?)
+        };
+        let image = c.emoji_image(&channel, &id, picture.as_ref()).await.map_err(chat_error)?;
+        Ok(image.map_or(JsValue::NULL, |image| {
+            let out = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&out, &"bytes".into(), &bytes_js(&image.bytes));
+            let _ = js_sys::Reflect::set(&out, &"mime".into(), &image.mime.into());
+            out.into()
+        }))
+    };
 
     /// Adds an emoji from a PNG, GIF or WebP of at most 512 KiB (needs `MANAGE_EXPRESSIONS`).
     "createEmoji" fn create_emoji(

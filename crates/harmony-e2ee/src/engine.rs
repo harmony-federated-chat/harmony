@@ -2776,7 +2776,7 @@ impl<S: Storage> E2eeEngine<S> {
         Ok(env)
     }
 
-    /// A reaction to `target` with an emoji given as text, a Unicode emoji or `<:name:id>` (§4.7.4). The tag uses the
+    /// A reaction to `target` (§4.7.4), with the emoji's picture if it has one. The tag uses the
     /// target's channel key; the envelope itself the current epoch's.
     ///
     /// # Errors
@@ -2786,11 +2786,10 @@ impl<S: Storage> E2eeEngine<S> {
         &mut self,
         group_id: &B64,
         target: &Envelope,
-        emoji: &str,
+        emoji: &Emoji,
         expected: &ChannelGroup,
     ) -> Result<Envelope, E2eeError> {
-        let emoji = Emoji::parse(emoji);
-        let tag = self.reaction_tag(target, &emoji)?;
+        let tag = self.reaction_tag(target, emoji)?;
         self.encrypt(
             EnvelopeDraft {
                 channel_id: target.channel_id.clone(),
@@ -2798,7 +2797,7 @@ impl<S: Storage> E2eeEngine<S> {
                 kind: EnvelopeKind::Reaction,
                 target_id: target.id.clone(),
                 body: serde_json::json!({ "emoji": emoji }),
-                attachment_ids: Vec::new(),
+                attachment_ids: emoji.picture().iter().map(|p| p.id.clone()).collect(),
                 mention_hints: None,
                 reaction_tag: Some(B64(tag.to_vec())),
                 client_ref: None,
@@ -2815,6 +2814,21 @@ impl<S: Storage> E2eeEngine<S> {
     pub fn reaction_tag(&self, target: &Envelope, emoji: &Emoji) -> Result<[u8; 16], E2eeError> {
         let ck = self.key_of(target).ok_or(E2eeError::KeyMissing)?;
         reaction_tag(&ck, emoji)
+    }
+
+    /// The emoji a decrypted reaction to `target` shows. `None` if it has none, or if its tag is
+    /// that of another one (§2.9.3): then one member would decide what the reactions of everybody
+    /// with that tag look like.
+    #[must_use]
+    pub fn reaction_emoji(
+        &self,
+        target: &Envelope,
+        reaction: &Envelope,
+        payload: &Payload,
+    ) -> Option<Emoji> {
+        let emoji = Emoji::from_body(&payload.body["emoji"])?;
+        let tag = self.reaction_tag(target, &emoji).ok()?;
+        (reaction.reaction_tag.as_ref()?.as_slice() == tag).then_some(emoji)
     }
 
     /// Decrypts and verifies an envelope (§4.8, §4.10).

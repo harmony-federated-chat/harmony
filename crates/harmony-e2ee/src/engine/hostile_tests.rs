@@ -420,13 +420,17 @@ fn nothing_is_encrypted_for_a_channel_in_a_group_that_is_not_its() {
     let r = say_in(&mut w, &a, &community, DM, &as_dm);
     assert!(is_mismatch(&r), "{r:?}");
     let target = say_in(&mut w, &a, &dm, DM, &as_dm).unwrap();
-    let r = w.engine(&a).react(&community, &target, "x", &as_dm);
+    let r = w
+        .engine(&a)
+        .react(&community, &target, &Emoji::parse("x"), &as_dm);
     assert!(is_mismatch(&r), "{r:?}");
     let r = w.engine(&a).media_secret(&community, &as_dm);
     assert!(is_mismatch(&r), "{r:?}");
     // The target of a reaction is of the channel it is made in.
     let general = w.expected(GENERAL, &community);
-    let r = w.engine(&a).react(&community, &target, "x", &general);
+    let r = w
+        .engine(&a)
+        .react(&community, &target, &Emoji::parse("x"), &general);
     assert!(is_mismatch(&r), "{r:?}");
     // Another scope, community or host.
     let scope = general.scope.clone().unwrap();

@@ -322,6 +322,8 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) requests_seen: StdMutex<std::collections::HashSet<String>>,
     /// One-to-one DMs whose request did not get out: the next message asks again.
     pub(super) unasked: StdMutex<std::collections::HashSet<String>>,
+    /// The emoji of the account's communities.
+    pub(super) emoji: super::emoji::EmojiStore,
     /// Ends the background work of every connection.
     pub(crate) life: Arc<super::life::Life>,
 }
@@ -374,6 +376,7 @@ impl<S: ClientStorage> Registry<S> {
             inbox_lock: Mutex::new(()),
             requests_seen: StdMutex::default(),
             unasked: StdMutex::default(),
+            emoji: super::emoji::EmojiStore::default(),
             life: Arc::default(),
         })
     }

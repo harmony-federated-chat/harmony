@@ -9,6 +9,7 @@ use harmony_client::chat::{
     Event, HostEvent, Member, Message, MessageBody, MessageContent, Pending, Role,
     SubscriptionKeys, Webhook,
 };
+use harmony_e2ee::expression::Picture;
 use harmony_e2ee::{ApprovalStatus, Verification};
 use serde_json::{Value, json};
 
@@ -16,7 +17,7 @@ fn to_value(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// `{text, format, reply_to, silent, verification, attachments, sticker}` of a decrypted body,
+/// `{text, format, reply_to, silent, verification, attachments, sticker, expressions}` of a decrypted body,
 /// and `webhook` (`{id, name}`) for a message a webhook posted.
 #[must_use]
 pub fn body_json(body: &MessageBody) -> Value {
@@ -29,12 +30,21 @@ pub fn body_json(body: &MessageBody) -> Value {
         "verification": verification,
         "attachments": to_value(&body.attachments),
         "sticker": body.sticker,
+        "expressions": to_value(&body.expressions),
     });
     // The picture's address is left out: the app fetches nothing from strangers' servers.
     if let Some(hook) = &body.webhook {
         out["webhook"] = json!({"id": hook.id, "name": hook.name});
     }
     out
+}
+
+/// A reaction's JSON, with `picture` if its emoji came with one.
+fn with_picture(mut reaction: Value, picture: Option<&Picture>) -> Value {
+    if let Some(picture) = picture {
+        reaction["picture"] = to_value(picture);
+    }
+    reaction
 }
 
 /// `expressionsChanged`: an emoji or sticker of the community was added, renamed or deleted.
@@ -62,9 +72,9 @@ pub fn message_json(message: &Message) -> Value {
         "created_at": message.created_at,
         "edited": message.edited,
         "thread_id": message.thread_id,
-        "reactions": message.reactions.iter().map(|r| json!({
+        "reactions": message.reactions.iter().map(|r| with_picture(json!({
             "tag": r.tag, "emoji": r.emoji, "count": r.count, "me": r.me,
-        })).collect::<Vec<_>>(),
+        }), r.picture.as_ref())).collect::<Vec<_>>(),
     });
     if let Some(client_ref) = message.client_ref() {
         out["client_ref"] = json!(client_ref);
@@ -260,10 +270,14 @@ pub fn chat_event_json(event: &Event) -> Value {
             message_id,
             tag,
             emoji,
+            picture,
             fid,
             count,
-        } => json!({"type": "reactionAdded", "channel_id": channel_id, "message_id": message_id,
-            "tag": tag, "emoji": emoji, "fid": fid, "count": count}),
+        } => with_picture(
+            json!({"type": "reactionAdded", "channel_id": channel_id, "message_id": message_id,
+                "tag": tag, "emoji": emoji, "fid": fid, "count": count}),
+            picture.as_ref(),
+        ),
         Event::ReactionRemoved {
             channel_id,
             message_id,
@@ -424,6 +438,7 @@ mod tests {
             silent: true,
             verification: Verification::CurrentVerified,
             sticker: None,
+            expressions: Vec::new(),
             command: None,
             webhook: Some(harmony_client::chat::WebhookSource {
                 id: "w1".into(),
@@ -653,6 +668,7 @@ mod tests {
                 message_id: "m".into(),
                 tag: "t".into(),
                 emoji: Some("x".into()),
+                picture: None,
                 fid: "f".into(),
                 count: 2,
             }),
@@ -687,6 +703,7 @@ mod tests {
         m.reactions = vec![harmony_client::chat::Reaction {
             tag: "t".into(),
             emoji: Some("x".into()),
+            picture: None,
             count: 2,
             me: true,
         }];
@@ -694,6 +711,11 @@ mod tests {
             message_json(&m)["reactions"],
             json!([{"tag": "t", "emoji": "x", "count": 2, "me": true}])
         );
+        // What the app gives back for the image is what came in.
+        let picture = json!({"id": "B1", "size": 5, "animated": true, "digest": "AAAA",
+            "key": "AQ", "nonce_prefix": "Ag", "chunk_size": 65536, "sha256": "Aw"});
+        m.reactions[0].picture = serde_json::from_value(picture.clone()).ok();
+        assert_eq!(message_json(&m)["reactions"][0]["picture"], picture);
     }
 
     #[test]

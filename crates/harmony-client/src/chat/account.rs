@@ -63,10 +63,18 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the image does not exist.
     pub async fn download_image_for(&self, scope: &str, id: &str) -> ChatResult<Vec<u8>> {
-        self.on_id(scope)
+        if let Some(kept) = self.registry.emoji.image(scope, id) {
+            return Ok(kept.bytes);
+        }
+        let bytes = self
+            .on_id(scope)
             .api
             .get_bytes(&api_path!("/images/{}", id))
-            .await
+            .await?;
+        if self.registry.emoji.has(scope, id) {
+            self.keep_emoji_image(scope, id, &bytes);
+        }
+        Ok(bytes)
     }
 
     /// Sets this actor's avatar to an uploaded image, or removes it (`None`).

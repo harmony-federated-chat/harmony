@@ -5,6 +5,7 @@
 
 use harmony_e2ee::attachment::AttachmentRef;
 use harmony_e2ee::content::Envelope;
+use harmony_e2ee::expression::{Expression, Picture};
 use harmony_e2ee::{Decrypted, Verification};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,6 +90,9 @@ pub struct MessageBody {
     pub verification: Verification,
     /// The sticker this message is (§2.16), by id.
     pub sticker: Option<String>,
+    /// The pictures of custom emoji in `text` that are not of the community the message is in
+    /// (§2.16.6), by the emoji's `id`: for [`crate::chat::ChatClient::emoji_image`].
+    pub expressions: Vec<Expression>,
     /// Set when this is a command invocation (§2.20.4): render "/name used by …".
     pub command: Option<CommandUse>,
     /// Set when a webhook posted this message (§2.20.2). The message is **not encrypted**: label
@@ -115,6 +119,10 @@ pub struct Reaction {
     pub tag: String,
     /// The emoji, if the sample envelope could be decrypted.
     pub emoji: Option<String>,
+    /// The picture of a custom emoji from outside the community (§2.16.6), for
+    /// [`crate::chat::ChatClient::emoji_image`]. Two reactions with the same `emoji` and other
+    /// pictures are two: tell them apart by `tag`.
+    pub picture: Option<Picture>,
     /// How many actors reacted.
     pub count: u64,
     /// Whether this actor did.
@@ -209,6 +217,7 @@ pub(crate) fn body_from(body: &Value, verification: Verification) -> MessageBody
         silent: body["silent"].as_bool().unwrap_or(false),
         verification,
         sticker: body["sticker"].as_str().map(str::to_owned),
+        expressions: Expression::emoji_of(body),
         command: body
             .get("command")
             .filter(|v| v.is_object())
@@ -242,6 +251,7 @@ pub(crate) fn webhook_message(raw: &Value) -> Option<Message> {
         silent: true,
         verification: Verification::CurrentVerified,
         sticker: None,
+        expressions: Vec::new(),
         command: None,
         webhook: Some(WebhookSource {
             id: hook["id"].as_str().unwrap_or_default().to_owned(),

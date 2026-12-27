@@ -15,6 +15,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::expression::Picture;
 use crate::history::expand;
 use crate::labels::{CTX_AAD, CTX_CONTENT, CTX_ENVELOPE, REACTION};
 use crate::resolver::{CertResolver, Lookup};
@@ -128,7 +129,7 @@ pub struct SignedContent {
     pub signature: B64,
 }
 
-/// A reaction emoji (§2.9.2): a Unicode emoji, or (v0.2, §2.16) an emoji of the community.
+/// A reaction emoji (§2.9.2): a Unicode emoji, or (v0.2, §2.16) a custom one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Emoji {
@@ -145,6 +146,9 @@ pub struct CustomEmoji {
     pub id: String,
     /// Its name.
     pub name: String,
+    /// Its picture, if it is not of the community the message is in (§2.16.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
 }
 
 impl Emoji {
@@ -162,6 +166,7 @@ impl Emoji {
                     Self::Custom(CustomEmoji {
                         id: id.to_owned(),
                         name: name.to_owned(),
+                        picture: None,
                     })
                 },
             )
@@ -176,10 +181,24 @@ impl Emoji {
         }
     }
 
-    /// The emoji of a decrypted reaction body's `emoji` member, if it is one.
+    /// The emoji of a decrypted reaction body's `emoji` member, if it is one. A picture that
+    /// makes no sense is left out.
     #[must_use]
     pub fn from_body(value: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(value.clone()).ok()
+        Self::deserialize(value).ok().or_else(|| {
+            let mut plain = value.clone();
+            plain.get_mut("custom")?.as_object_mut()?.remove("picture");
+            serde_json::from_value(plain).ok()
+        })
+    }
+
+    /// The picture that came with it.
+    #[must_use]
+    pub fn picture(&self) -> Option<&Picture> {
+        match self {
+            Self::Unicode(_) => None,
+            Self::Custom(c) => c.picture.as_ref(),
+        }
     }
 }
 
@@ -469,9 +488,13 @@ pub fn reaction_tag(target_channel_key: &[u8; 32], emoji: &Emoji) -> Result<[u8;
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(tag_key.as_ref())
         .map_err(|_| E2eeError::malformed("hmac key"))?;
     // A custom emoji counts by id alone, so renaming it does not split its reactions (§2.16.4).
+    // One with a picture counts by that too: whoever joins a reaction joins what they see.
     let input = match emoji {
         Emoji::Unicode(_) => serde_json::to_value(emoji),
-        Emoji::Custom(c) => Ok(serde_json::json!({ "custom": { "id": c.id } })),
+        Emoji::Custom(c) => Ok(match &c.picture {
+            None => serde_json::json!({ "custom": { "id": c.id } }),
+            Some(p) => serde_json::json!({ "custom": { "id": c.id, "digest": p.digest } }),
+        }),
     }
     .map_err(|_| E2eeError::malformed("emoji"))?;
     mac.update(&canonical_json::to_vec(&input)?);
@@ -573,7 +596,8 @@ mod tests {
             e,
             Emoji::Custom(CustomEmoji {
                 id: "01JE9B10ABC".into(),
-                name: "party".into()
+                name: "party".into(),
+                picture: None
             })
         );
         assert_eq!(e.token(), "<:party:01JE9B10ABC>");
@@ -603,6 +627,30 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_picture_is_part_of_what_a_reaction_is() {
+        let (file, _) = crate::attachment::encrypt_file([1; 32], [2; 15], b"x").unwrap();
+        let with = |id: &str, bytes: &[u8]| {
+            Emoji::Custom(CustomEmoji {
+                id: "X1".into(),
+                name: "ab".into(),
+                picture: Some(Picture::new(id.into(), bytes, false, file.clone())),
+            })
+        };
+        let tag = |e: &Emoji| reaction_tag(&[9; 32], e).unwrap();
+        // The same picture from two uploads is one reaction; another under the same id is not,
+        // nor is the emoji of the community itself.
+        assert_eq!(tag(&with("B1", b"cat")), tag(&with("B2", b"cat")));
+        assert_ne!(tag(&with("B1", b"cat")), tag(&with("B1", b"dog")));
+        assert_ne!(tag(&with("B1", b"cat")), tag(&Emoji::parse("<:ab:X1>")));
+
+        let body = serde_json::to_value(with("B1", b"cat")).unwrap();
+        assert_eq!(Emoji::from_body(&body), Some(with("B1", b"cat")));
+        let mut odd = body;
+        odd["custom"]["picture"]["digest"] = 5.into();
+        assert_eq!(Emoji::from_body(&odd), Some(Emoji::parse("<:ab:X1>")));
     }
 
     #[test]
