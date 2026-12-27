@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Server: `/download` also hands out `update.json` and `update.json.sig` from the downloads folder, from which the desktop app updates itself.
 - Server: `ADMIN_USERNAME` and `ADMIN_DISPLAY_NAME` choose the first administrator's username and display name.
 
 ### Changed

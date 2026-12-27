@@ -431,3 +431,52 @@ async fn only_so_many_download_at_the_same_time() {
     running.pop();
     assert_eq!(ask().await.unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn the_update_manifest_and_its_signature_are_served_as_they_are() {
+    let server = server();
+    for path in ["/download/update.json", "/download/update.json.sig"] {
+        assert_eq!(server.get(path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    server.put("update.json", b"{\"build_time\":1}\n");
+    server.put("update.json.sig", &[7; 64]);
+    for (path, content) in [
+        ("/download/update.json", &b"{\"build_time\":1}\n"[..]),
+        ("/download/update.json.sig", &[7; 64][..]),
+    ] {
+        let (status, headers, body) = server.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(body, content);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+    // They are no programs on offer.
+    assert_eq!(server.index().await["files"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn an_update_file_that_is_too_large_or_a_link_is_not_served() {
+    let server = server();
+    server.put("update.json", &vec![b' '; 64 * 1024 + 1]);
+    server.put("update.json.sig", &[0; 1025]);
+    for path in ["/download/update.json", "/download/update.json.sig"] {
+        assert_eq!(server.get(path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    let dir = server.dir();
+    std::fs::remove_file(dir.join("update.json")).unwrap();
+    std::os::unix::fs::symlink(
+        server.data.path().join("server-key.pem"),
+        dir.join("update.json"),
+    )
+    .unwrap();
+    let (status, _, body) = server.get("/download/update.json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!String::from_utf8_lossy(&body).contains(SECRET));
+    for path in [
+        "/download/server-key.pem",
+        "/download/files/update.json",
+        "/download/version.txt",
+    ] {
+        assert_eq!(server.get(path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+}

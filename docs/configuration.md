@@ -82,7 +82,7 @@ The container health check (`harmony-server healthcheck`) reads only
 
 ## Desktop app downloads
 
-`/download` is a page from which anyone, without signing in, can get the desktop app; `/download/index.json` is the same list for programs. Put the files in the downloads folder (`HARMONY_DOWNLOADS_DIR`); they are seen without a restart.
+`/download` is a page from which anyone, without signing in, can get the desktop app; `/download/index.json` is the same list for programs. Put the files in the downloads folder (`HARMONY_DOWNLOADS_DIR`); they are seen without a restart. `update.json` and `update.json.sig` there, written by the desktop app's signing tool, are served at `/download/` too: installed apps update themselves from them.
 
 - Offered by name: `*.exe` and `*.msi` (Windows), `*.AppImage`, `*.flatpak`, `*.deb` and `*.rpm` (Linux), `*.dmg` (macOS). Other files, names that start with a dot, symlinks and subfolders are ignored.
 - An optional `version.txt` gives the version shown on the page.

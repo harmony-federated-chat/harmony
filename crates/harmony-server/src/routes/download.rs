@@ -3,7 +3,7 @@
 
 //! `/download`: the desktop app, for anyone, from the files the administrator put in the
 //! downloads folder. The folder lies in the data folder, which also holds the server's private
-//! key: only the names of [`list`] are ever opened.
+//! key: only the names of [`list`] and [`UPDATE_FILES`] are ever opened.
 
 use std::{
     collections::HashMap,
@@ -43,6 +43,13 @@ const SENDING_AT_ONCE: usize = 20;
 
 /// The optional file that names the version on offer.
 const VERSION_FILE: &str = "version.txt";
+
+/// What the desktop app reads to update itself, with the most bytes and the type of each. The
+/// app checks the signature itself; the server only hands the two out.
+const UPDATE_FILES: [(&str, u64, &str); 2] = [
+    ("update.json", 64 * 1024, "application/json"),
+    ("update.json.sig", 1024, "application/octet-stream"),
+];
 
 /// What a file is, by its name. The order is the one of the page.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -264,6 +271,20 @@ fn version(dir: &Path) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+/// The content of `path`, if it is a regular file (no symlink) of at most `most` bytes.
+fn small_file(path: &Path, most: u64) -> Option<Vec<u8>> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut content = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(most + 1)
+        .read_to_end(&mut content)
+        .ok()?;
+    (content.len() as u64 <= most).then_some(content)
+}
+
 fn sha256_of(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -384,7 +405,18 @@ pub fn routes(dir: &Path, domain: &str, web: bool) -> Router<AppState> {
             index(&domain, &entries, version.as_deref())
         })
     };
-    Router::new()
+    let mut router = Router::new();
+    for (name, most, content_type) in UPDATE_FILES {
+        let path = downloads.dir.join(name);
+        router = router.route(
+            &format!("/download/{name}"),
+            get(move || async move {
+                let read = tokio::task::spawn_blocking(move || small_file(&path, most));
+                update_file(read.await.ok().flatten(), content_type)
+            }),
+        );
+    }
+    router
         .route("/download", page.clone())
         .route("/download/", page)
         .route("/download/index.json", index)
@@ -460,6 +492,24 @@ fn index(domain: &str, entries: &[Entry], version: Option<&str>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "server": domain, "version": version, "files": files })),
+    )
+        .into_response()
+}
+
+/// One of [`UPDATE_FILES`], or that there is none.
+fn update_file(content: Option<Vec<u8>>, content_type: &'static str) -> Response {
+    let Some(content) = content else {
+        return ApiError::new(ErrorCode::NotFound)
+            .detail("no such file")
+            .into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        content,
     )
         .into_response()
 }
