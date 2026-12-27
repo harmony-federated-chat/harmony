@@ -182,6 +182,10 @@ impl World {
     }
 
     async fn start(&self, actor: Actor) -> Device {
+        self.start_with(actor, MemoryStore::new()).await
+    }
+
+    async fn start_with(&self, actor: Actor, store: MemoryStore) -> Device {
         let at_home = actor.fid.domain() == "a.test";
         let a_url = if at_home {
             &self.home.0
@@ -206,10 +210,9 @@ impl World {
             actor.cert.clone(),
         ));
         let updated = resolver.updated();
-        let (client, mut events) =
-            ChatClient::start(config, source, MemoryStore::new(), Arc::new(resolver))
-                .await
-                .unwrap();
+        let (client, mut events) = ChatClient::start(config, source, store, Arc::new(resolver))
+            .await
+            .unwrap();
         client.retry_pending_when(updated);
         let ready = tokio::time::timeout(WAIT, async {
             while let Some(e) = events.next_event().await {
@@ -250,8 +253,24 @@ impl World {
         self.first(&self.b, &self.b_url.0, "bob").await
     }
 
+    /// The same device after the app was closed and opened: what it only had in memory is gone.
+    async fn again(&self, device: Device) -> Device {
+        let stored = (device.client)
+            .storage_for_tests(|s| s.export().unwrap())
+            .await;
+        device.client.close();
+        let store = MemoryStore::import(&stored).unwrap();
+        self.start_with(device.actor, store).await
+    }
+
     /// Another device of Alice, let in and approved by `approver`.
     async fn approved_by(&self, approver: &Device) -> Device {
+        let device = self.waiting_for(approver).await;
+        self.approve(approver, device).await
+    }
+
+    /// Another device of Alice that `approver` let in, but did not approve yet.
+    async fn waiting_for(&self, approver: &Device) -> Device {
         let actor = self.a.actor("alice").await;
         sqlx::query(
             "UPDATE sessions SET sign_in_method = 'device_flow', sign_in_approver = $2 \
@@ -262,7 +281,10 @@ impl World {
         .execute(&self.a.pool)
         .await
         .unwrap();
-        let mut device = self.start(actor).await;
+        self.start(actor).await
+    }
+
+    async fn approve(&self, approver: &Device, mut device: Device) -> Device {
         let id = device.actor.session_id.to_string();
         until("the codes are compared", async || {
             approver.client.start_verification(&id).await.is_ok()
@@ -482,10 +504,13 @@ async fn a_reader_on_another_server_notices_what_the_server_changes() {
     let cert = w.issue(&planted, 7_000_002, (early - 5, now() + 900)).await;
     let his = signed_with(&planted, &cert, (early * 1000, early), &named("Mallory"));
     lie(answer(&his));
-    for reader in [&bob, &w.first(&w.b, &w.b_url.0, "dave").await] {
-        let read = reader.client.get_profile(&fid).await.unwrap();
-        assert_eq!(read.state, ProfileState::Unchecked, "{read:?}");
-    }
+    let dave = w.first(&w.b, &w.b_url.0, "dave").await;
+    let read = dave.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.state, ProfileState::Unchecked, "{read:?}");
+    // Who has verified the real one keeps it.
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.display_name.as_deref(), Some("Alice"), "{read:?}");
+    assert_eq!(read.problem, Some(ProfileProblem::NoAnswer));
 
     // No signature at all, after there was one.
     let mut bare = truth.clone();
@@ -647,8 +672,8 @@ async fn a_profile_outlives_the_certificate_that_signed_it() {
     let late = signed_with(&alice.actor, &cert, (now() * 1000, now()), &named("Late"));
     lie(answer(&late));
     let read = bob.client.get_profile(&fid).await.unwrap();
-    assert_ne!(read.state, ProfileState::Verified, "{read:?}");
-    assert_ne!(read.display_name.as_deref(), Some("Late"), "{read:?}");
+    assert_eq!(read.display_name.as_deref(), Some("Alice"), "{read:?}");
+    assert_eq!(read.problem, Some(ProfileProblem::NoAnswer));
 }
 
 /// An existing profile stays usable, and is signed only once the user saw all of it.
@@ -853,4 +878,193 @@ async fn the_pictures_of_personas_get_their_hash() {
         Some(picture::pin(&up, &data).as_str())
     );
     assert!(pin(&list).await.is_empty(), "it has one already");
+}
+
+/// Alice signs out her laptop, and her server keeps to itself that its certificate ended: only
+/// her own word says so. The key of the laptop signs on, dated just after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_sign_out_does_not_help_the_revoked_key() {
+    let w = world!();
+    let mut alice = w.alice().await;
+    let mut tablet = w.approved_by(&alice).await;
+    let laptop = w.approved_by(&alice).await;
+    let fid = alice.fid();
+    laptop.client.edit_profile(edit("Alice")).await.unwrap();
+    let by_laptop = w.served().await;
+    for device in [&mut alice, &mut tablet] {
+        let named = |p: &Profile| p.display_name.as_deref() == Some("Alice");
+        device.told("the name", named).await;
+        device.sees_all().await;
+    }
+    let old_friend = w.bob().await;
+    let read = old_friend.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.state, ProfileState::Verified);
+
+    let id = laptop.actor.session_id.to_string();
+    let out = alice.client.sign_out_device(&id).await.unwrap();
+    assert_eq!(out, KeyRemoval::Revoked);
+    until("the profile is signed again", async || {
+        w.served().await["signed"]["statement"]["session_id"] == json!(alice.actor.session_id)
+    })
+    .await;
+    let honest = w.served().await;
+    let hidden = sqlx::query("UPDATE id_certs SET invalidated_at = NULL WHERE session_id = $1")
+        .bind(&id)
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    assert!(hidden.rows_affected() > 0);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let when = highest_version(None, now() * 1000);
+    assert!(Some(when.0) > honest["signed"]["statement"]["version"].as_u64());
+    let forged = answer(&signed(&laptop.actor, when, &named("Thief")));
+    w.bobs_way.1.lock().unwrap().profile = Some(forged.clone());
+    w.home.1.lock().unwrap().profile = Some(forged);
+
+    let new_friend = w.first(&w.b, &w.b_url.0, "dave").await;
+    for (who, reader) in [("new", &new_friend), ("old", &old_friend), ("own", &tablet)] {
+        let read = reader.client.get_profile(&fid).await.unwrap();
+        assert_ne!(
+            read.display_name.as_deref(),
+            Some("Thief"),
+            "{who}: {read:?}"
+        );
+        assert_eq!(read.state, ProfileState::Invalid, "{who}: {read:?}");
+        assert_eq!(read.problem, Some(ProfileProblem::Unapproved), "{who}");
+    }
+
+    // The tablet signs what it knows of Alice, not what the thief says.
+    tablet.client.set_bio(Some("Hello")).await.unwrap();
+    let served = w.served().await;
+    let statement = &served["signed"]["statement"];
+    assert_eq!(statement["session_id"], json!(tablet.actor.session_id));
+    assert_eq!(statement["profile"]["display_name"], "Alice");
+    assert_eq!(statement["profile"]["bio"], "Hello");
+
+    // What the laptop signed while it was approved is right, but a new device does not put its
+    // own name to it without showing it to Alice.
+    w.home.1.lock().unwrap().profile = Some(by_laptop);
+    let phone = w.approved_by(&alice).await;
+    let read = phone.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.state, ProfileState::Verified, "{read:?}");
+    phone.client.set_bio(Some("Hi")).await.unwrap();
+    let served = w.served().await;
+    assert_eq!(served["bio"], "Hi");
+    assert!(served.get("signed").is_none_or(Value::is_null), "{served}");
+}
+
+/// The server alone says that the signer was signed out earlier than that: this makes room for
+/// no older profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backdated_sign_out_does_not_bring_an_old_profile_back() {
+    let w = world!();
+    let alice = w.alice().await;
+    alice.client.edit_profile(edit("Old")).await.unwrap();
+    let old = w.served().await;
+    let laptop = w.approved_by(&alice).await;
+    laptop.client.edit_profile(edit("New")).await.unwrap();
+    let issued = &w.served().await["signed"]["statement"]["issued_at"];
+    let bob = w.bob().await;
+    let fid = alice.fid();
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.display_name.as_deref(), Some("New"));
+
+    sqlx::query("UPDATE id_certs SET invalidated_at = $2 WHERE session_id = $1")
+        .bind(laptop.actor.session_id.as_str())
+        .bind(i64::try_from(issued.as_u64().unwrap() - 1).unwrap())
+        .execute(&w.a.pool)
+        .await
+        .unwrap();
+    // The certificates of an ended session are asked for as of five seconds ago.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    w.bobs_way.1.lock().unwrap().profile = Some(old);
+    let bob = w.again(bob).await;
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.display_name.as_deref(), Some("New"), "{read:?}");
+    assert_eq!((read.state, read.outdated), (ProfileState::Verified, true));
+}
+
+/// A signature that cannot be checked takes nothing away from what was verified before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_signer_does_not_hide_the_known_profile() {
+    let w = world!();
+    let (alice, bob) = (w.alice().await, w.bob().await);
+    let fid = alice.fid();
+    alice.client.edit_profile(edit("Alice")).await.unwrap();
+    bob.client.get_profile(&fid).await.unwrap();
+    let mut junk = answer(&w.served().await["signed"]);
+    junk["signed"]["statement"]["session_id"] = json!("nobody");
+    w.bobs_way.1.lock().unwrap().profile = Some(junk);
+    let read = bob.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.display_name.as_deref(), Some("Alice"), "{read:?}");
+    assert_eq!(read.state, ProfileState::Verified);
+    assert_eq!(read.problem, Some(ProfileProblem::NoAnswer));
+
+    let dave = w.first(&w.b, &w.b_url.0, "dave").await;
+    let read = dave.client.get_profile(&fid).await.unwrap();
+    assert_eq!(read.state, ProfileState::Unchecked);
+}
+
+/// What was shown while the device still waited is signed once it is approved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_signs_when_it_is_approved() {
+    let w = world!();
+    let alice = w.alice().await;
+    w.older_client(&alice, json!({ "display_name": "Alice" }))
+        .await;
+    let laptop = w.waiting_for(&alice).await;
+    laptop.sees_all().await;
+    assert!(w.served().await.get("signed").is_none_or(Value::is_null));
+    let laptop = w.approve(&alice, laptop).await;
+    until("the laptop signs", async || {
+        w.served().await["signed"]["statement"]["session_id"] == json!(laptop.actor.session_id)
+    })
+    .await;
+}
+
+/// The last version is ahead of all clocks, and nobody can see it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_signature_with_a_high_version_can_be_followed() {
+    let w = world!();
+    let alice = w.alice().await;
+    let top = highest_version(None, now() * 1000);
+    w.put(&alice, &signed(&alice.actor, top, &named("Alice")))
+        .await;
+    w.older_client(&alice, json!({ "display_name": "By phone" }))
+        .await;
+    let laptop = w.approved_by(&alice).await;
+    laptop.sees_all().await;
+    let own = laptop.client.set_bio(Some("Hello")).await.unwrap();
+    assert_eq!(own.state, ProfileState::Verified, "{own:?}");
+    let statement = &w.served().await["signed"]["statement"];
+    assert!(statement["version"].as_u64() > Some(top.0));
+    assert_eq!(statement["profile"]["display_name"], "By phone");
+}
+
+/// Two looks at once, one of which gets an older copy: the newer one is remembered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newer_of_two_copies_that_come_at_once_is_kept() {
+    let w = world!();
+    let alice = w.alice().await;
+    let fid = alice.fid();
+    alice.client.edit_profile(edit("Old")).await.unwrap();
+    let old = w.served().await;
+    alice.client.edit_profile(edit("New")).await.unwrap();
+    let new = w.served().await;
+    for n in 0..12 {
+        let reader = w.first(&w.b, &w.b_url.0, &format!("reader{n}")).await;
+        w.bobs_way.1.lock().unwrap().profile = Some(new.clone());
+        w.bobs_way.1.lock().unwrap().profile_once = Some(old.clone());
+        let look = || {
+            let (client, fid) = (reader.client.clone(), fid.clone());
+            tokio::spawn(async move { client.get_profile(&fid).await.unwrap() })
+        };
+        let (one, two, three) = tokio::join!(look(), look(), look());
+        (one.unwrap(), two.unwrap(), three.unwrap());
+        w.bobs_way.1.lock().unwrap().profile = Some(old.clone());
+        let read = reader.client.get_profile(&fid).await.unwrap();
+        assert_eq!(read.display_name.as_deref(), Some("New"), "round {n}");
+        assert!(read.outdated);
+        reader.client.close();
+    }
 }
