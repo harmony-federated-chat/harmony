@@ -840,3 +840,96 @@ async fn an_expired_job_is_dropped_without_sending() {
         "jobs follow their subscription"
     );
 }
+
+fn short_window(c: &mut harmony_server::config::ChatConfig) {
+    local(c);
+    c.push_coalesce_secs = 3;
+}
+
+#[tokio::test]
+async fn what_a_window_held_back_is_pushed_once_at_its_end() {
+    let w = world!(short_window);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (id, general, group) = club(&w, &alice, &bob, &carol).await;
+    let level = format!("/communities/{id}/notification-settings");
+    w.put(&carol, &level, json!({ "level": "all" })).await;
+    let k = subscribe(&w, &carol, &push, "carol").await;
+    for _ in 0..4 {
+        say(&w, &bob, &general, &group, None).await;
+    }
+    push.wait(1).await;
+    // One for the three that were held back, and nothing after it.
+    push.wait(2).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let got = push.take_all();
+    assert_eq!(got.len(), 2);
+    assert_eq!(payload(&got[1], &k), payload(&got[0], &k));
+    // One message: one push.
+    say(&w, &bob, &general, &group, None).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    push.wait(1).await;
+}
+
+#[tokio::test]
+async fn what_was_held_back_is_checked_again_before_it_is_pushed() {
+    let w = world!(short_window);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (id, general, group) = club(&w, &alice, &bob, &carol).await;
+    let level = format!("/communities/{id}/notification-settings");
+    w.put(&carol, &level, json!({ "level": "all" })).await;
+    subscribe(&w, &carol, &push, "carol").await;
+    let burst = async || {
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        push.take_all();
+        say(&w, &bob, &general, &group, None).await;
+        say(&w, &bob, &general, &group, None).await;
+        push.wait(1).await;
+    };
+    let over = || tokio::time::sleep(Duration::from_millis(3500));
+
+    // Read on another device meanwhile.
+    burst().await;
+    let (_, page) = w
+        .get(&carol, &format!("/channels/{general}/messages?limit=1"))
+        .await;
+    let newest = page["items"][0]["id"].as_str().unwrap();
+    let read = format!("/channels/{general}/read");
+    let (s, b) = w.put(&carol, &read, json!({ "message_id": newest })).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    over().await;
+    push.wait(1).await;
+
+    // Muted meanwhile.
+    burst().await;
+    w.put(&carol, &level, json!({ "level": "none" })).await;
+    over().await;
+    push.wait(1).await;
+    w.put(&carol, &level, json!({ "level": "all" })).await;
+
+    // The device came online.
+    burst().await;
+    let (fid, session) = (&carol.fid, &carol.session);
+    w.handle.subscribe(fid, session).await.unwrap();
+    over().await;
+    push.wait(1).await;
+}
+
+#[tokio::test]
+async fn nobody_is_told_of_what_was_held_back_after_leaving() {
+    let w = world!(short_window);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (id, general, group) = club(&w, &alice, &bob, &carol).await;
+    subscribe(&w, &carol, &push, "carol").await;
+    for _ in 0..2 {
+        say(&w, &bob, &general, &group, Some(&carol)).await;
+    }
+    push.wait(1).await;
+    let gone = format!("/communities/{id}/members/{}", carol.fid);
+    let (s, b) = w.delete(&alice, &gone).await;
+    assert!(s.is_success(), "{b}");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    push.wait(1).await;
+}

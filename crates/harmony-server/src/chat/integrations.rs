@@ -449,7 +449,7 @@ async fn execute(
     state.publish(&viewers, "message.create", row.json()).await;
     // Webhook mentions notify nobody (spec §2.20): a plain message push.
     state
-        .push_message(&channel, &author, false, &viewers, &[])
+        .push_message(&channel, (&row.id, &author), false, &viewers, &[])
         .await;
     Ok((StatusCode::CREATED, Json(row.json())))
 }

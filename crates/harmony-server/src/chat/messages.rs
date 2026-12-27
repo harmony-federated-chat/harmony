@@ -805,7 +805,7 @@ impl Sent {
         state
             .push_message(
                 &access.channel,
-                &self.row.author,
+                (&self.row.id, &self.row.author),
                 self.row.thread_id.is_some(),
                 &self.viewers,
                 &self.mentioned,
