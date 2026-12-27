@@ -7,7 +7,7 @@
 
 use crate::net::PublicOnly;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -96,23 +96,46 @@ impl Kind {
 /// Actor, session and channel.
 type Key = (String, String, String);
 
-/// A message that woke nobody because its window was open.
+/// The most messages kept of one kind in the channel itself or in one thread of it.
+const HELD: usize = 8;
+/// How often what was held back is tried while the database fails.
+const HELD_TRIES: u32 = 3;
+
+/// The messages that woke nobody because their window was open, the newest last.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Held {
+struct Held(Vec<HeldMessage>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldMessage {
+    id: String,
+    /// The thread it is in, which has a read marker of its own.
+    thread: Option<String>,
     kind: Kind,
     mentioned: bool,
-    /// The newest message in the channel itself; `None` once one in a thread was held back, which
-    /// has no read marker.
-    newest: Option<String>,
 }
 
 impl Held {
-    fn and(self, later: Self) -> Self {
-        Self {
-            kind: self.kind.max(later.kind),
-            mentioned: self.mentioned || later.mentioned,
-            newest: self.newest.and(later.newest),
+    fn and(mut self, later: Self) -> Self {
+        for message in later.0 {
+            let alike =
+                |m: &HeldMessage| m.thread == message.thread && m.kind == message.kind;
+            if self.0.iter().filter(|m| alike(m)).count() == HELD
+                && let Some(oldest) = self.0.iter().position(alike)
+            {
+                self.0.remove(oldest);
+            }
+            self.0.push(message);
         }
+        self
+    }
+
+    /// The most urgent of them.
+    fn kind(&self) -> Kind {
+        (self.0.iter().map(|m| m.kind).max()).unwrap_or(Kind::Message)
+    }
+
+    fn in_thread(&self) -> bool {
+        self.0.iter().any(|m| m.thread.is_some())
     }
 }
 
@@ -172,7 +195,7 @@ impl PushHub {
         let mut map = self.windows();
         let mut held = None;
         if let Some(open) = map.get_mut(&key) {
-            if open.since.elapsed() < window && (!message.kind.urgent() || open.kind.urgent()) {
+            if open.since.elapsed() < window && (!message.kind().urgent() || open.kind.urgent()) {
                 let first = open.held.is_none();
                 open.held = Some(match open.held.take() {
                     Some(held) => held.and(message),
@@ -181,11 +204,16 @@ impl PushHub {
                 return if first { Admit::First } else { Admit::Held };
             }
             // A mention passes the messages held back before it, which still wait. Once the window
-            // is over, this push tells of them too, unless they were more urgent.
-            held = (open.held.take())
-                .filter(|h| open.since.elapsed() < window || h.kind > message.kind);
+            // is over, this push tells of them too, unless they were more urgent or in a thread,
+            // where a push says nothing of the others.
+            held = (open.held.take()).filter(|h| {
+                open.since.elapsed() < window
+                    || h.kind() > message.kind()
+                    || h.in_thread()
+                    || message.in_thread()
+            });
         }
-        let (since, kind) = (Instant::now(), message.kind);
+        let (since, kind) = (Instant::now(), message.kind());
         map.insert(key, Window { since, kind, held });
         Admit::Now
     }
@@ -209,12 +237,27 @@ impl PushHub {
                 return true;
             }
             if let Some(held) = open.held.take() {
-                (open.since, open.kind) = (Instant::now(), held.kind);
+                (open.since, open.kind) = (Instant::now(), held.kind());
                 ended.push((key.clone(), held));
             }
             false
         });
         (ended, wait)
+    }
+
+    /// Puts back what [`Self::take_ended`] gave and could not be pushed: it waits in the window
+    /// that was opened for it, with what has been held back there since.
+    fn give_back(&self, key: Key, held: Held) {
+        let mut map = self.windows();
+        let open = map.entry(key).or_insert_with(|| Window {
+            since: Instant::now(),
+            kind: held.kind(),
+            held: None,
+        });
+        open.held = Some(match open.held.take() {
+            Some(later) => held.and(later),
+            None => held,
+        });
     }
 
     /// Closes the window that [`Self::take_ended`] opened: nothing was pushed after all.
@@ -652,12 +695,12 @@ impl ChatState {
         &self,
         channel: &ChannelRow,
         (id, author): (&str, &str),
-        in_thread: bool,
+        thread: Option<&str>,
         viewers: &[String],
         mentioned: &[String],
     ) {
         if let Err(err) = self
-            .plan_pushes(channel, (id, author), in_thread, viewers, mentioned)
+            .plan_pushes(channel, (id, author), thread, viewers, mentioned)
             .await
         {
             tracing::warn!(code = err.code().as_str(), "planning pushes failed");
@@ -668,7 +711,7 @@ impl ChatState {
         &self,
         channel: &ChannelRow,
         (id, author): (&str, &str),
-        in_thread: bool,
+        thread: Option<&str>,
         viewers: &[String],
         mentioned: &[String],
     ) -> ChatResult<()> {
@@ -679,24 +722,25 @@ impl ChatState {
         for sub in &listeners.subs {
             let was_mentioned = mentioned.contains(&sub.1);
             // Messages in threads wake the mentioned only (spec §2.21.4).
-            if (in_thread && !was_mentioned) || !self.wakes(&listeners, sub, was_mentioned) {
+            if (thread.is_some() && !was_mentioned) || !self.wakes(&listeners, sub, was_mentioned) {
                 continue;
             }
-            let message = Held {
-                kind: if listeners.dm {
-                    Kind::Dm
-                } else if was_mentioned {
-                    Kind::Mention
-                } else {
-                    Kind::Message
-                },
-                mentioned: was_mentioned,
-                newest: (!in_thread).then(|| id.to_owned()),
+            let kind = if listeners.dm {
+                Kind::Dm
+            } else if was_mentioned {
+                Kind::Mention
+            } else {
+                Kind::Message
             };
-            let kind = message.kind;
+            let message = Held(vec![HeldMessage {
+                id: id.to_owned(),
+                thread: thread.map(str::to_owned),
+                kind,
+                mentioned: was_mentioned,
+            }]);
             let key = (sub.1.clone(), sub.2.clone(), channel.id.clone());
             match self.push().admit(key.clone(), message, window) {
-                Admit::Now => self.push_to(channel, sub, kind),
+                Admit::Now => self.push_to(channel, sub, kind, thread.is_some()),
                 Admit::First => held.push(key),
                 Admit::Held => {}
             }
@@ -710,22 +754,38 @@ impl ChatState {
 
     /// At the end of their windows, pushes what was held back for `keys` in the channel.
     async fn push_held(&self, channel: &str, mut keys: Vec<Key>, window: Duration) {
+        let mut failed = 0;
         loop {
-            let (ended, wait) = self.push().take_ended(&mut keys, window);
-            if !ended.is_empty()
-                && let Err(err) = self.push_ended(channel, &ended).await
-            {
-                tracing::warn!(
-                    code = err.code().as_str(),
-                    "pushing what was held back failed"
-                );
+            let (ended, mut wait) = self.push().take_ended(&mut keys, window);
+            if !ended.is_empty() {
+                match self.push_ended(channel, &ended).await {
+                    Ok(()) => failed = 0,
+                    Err(err) => {
+                        tracing::warn!(
+                            code = err.code().as_str(),
+                            "pushing what was held back failed"
+                        );
+                        failed += 1;
+                        for (key, held) in ended {
+                            if failed < HELD_TRIES {
+                                self.push().give_back(key.clone(), held);
+                                keys.push(key);
+                                wait = Some(wait.map_or(window, |w| w.min(window)));
+                            } else {
+                                // No window stays open for a push that will not come.
+                                self.push().close(&key);
+                            }
+                        }
+                    }
+                }
             }
             let Some(wait) = wait else { return };
             tokio::time::sleep(wait).await;
         }
     }
 
-    /// One push for each of `ended`, by the rules as they are now, unless it was read meanwhile.
+    /// One push for each of `ended`, by the rules as they are now, of what is neither deleted nor
+    /// read meanwhile. Fails before anything is pushed.
     async fn push_ended(&self, channel: &str, ended: &[(Key, Held)]) -> ChatResult<()> {
         let Some(channel) = access::channel(self.pool(), channel).await? else {
             return Ok(());
@@ -735,23 +795,41 @@ impl ChatState {
             .filter(|fid| viewers.contains(fid))
             .collect();
         let listeners = self.listeners(&channel, &recipients).await?;
-        let read: HashMap<String, Option<String>> = sqlx::query_as(
-            "SELECT fid, last_read_id FROM chat_read_states \
-             WHERE channel_id = $1 AND fid = ANY($2)",
+        let messages = ended.iter().flat_map(|(_, held)| &held.0);
+        let ids: Vec<&str> = messages.clone().map(|m| m.id.as_str()).collect();
+        let threads: Vec<&str> = messages.filter_map(|m| m.thread.as_deref()).collect();
+        let exist: HashSet<String> =
+            sqlx::query_scalar("SELECT id FROM chat_messages WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(self.pool())
+                .await?
+                .into_iter()
+                .collect();
+        // The read markers, by member and by thread; `None` for the channel itself.
+        let read: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT fid, NULL, last_read_id FROM chat_read_states \
+             WHERE channel_id = $1 AND fid = ANY($2) \
+             UNION ALL SELECT fid, thread_id, last_read_id FROM chat_thread_reads \
+             WHERE thread_id = ANY($3) AND fid = ANY($2)",
         )
         .bind(&channel.id)
         .bind(&recipients)
+        .bind(&threads)
         .fetch_all(self.pool())
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
         for (key, held) in ended {
-            let was_read = (held.newest.as_ref())
-                .is_some_and(|id| read.get(&key.0).and_then(Option::as_ref) >= Some(id));
+            let unread = |m: &&HeldMessage| {
+                exist.contains(&m.id)
+                    && !(read.iter()).any(|(fid, thread, last)| {
+                        *fid == key.0 && *thread == m.thread && last.as_ref() >= Some(&m.id)
+                    })
+            };
+            let left = Held(held.0.iter().filter(unread).cloned().collect());
+            let mentioned = left.0.iter().any(|m| m.mentioned);
             let sub = (listeners.subs.iter()).find(|sub| sub.1 == key.0 && sub.2 == key.1);
             match sub {
-                Some(sub) if !was_read && self.wakes(&listeners, sub, held.mentioned) => {
-                    self.push_to(&channel, sub, held.kind);
+                Some(sub) if !left.0.is_empty() && self.wakes(&listeners, sub, mentioned) => {
+                    self.push_to(&channel, sub, left.kind(), left.in_thread());
                 }
                 _ => self.push().close(key),
             }
@@ -807,7 +885,8 @@ impl ChatState {
             )
     }
 
-    fn push_to(&self, channel: &ChannelRow, sub: &Sub, kind: Kind) {
+    /// `thread`: the push is of a mention in a thread, which the client is told (§2.21.5).
+    fn push_to(&self, channel: &ChannelRow, sub: &Sub, kind: Kind, thread: bool) {
         let (sub_id, _, _, endpoint, p256dh, auth) = sub;
         let (Ok(p256dh), Ok(auth)) = (B64.decode(p256dh), B64.decode(auth)) else {
             return;
@@ -817,6 +896,9 @@ impl ChatState {
             payload["community_id"] = c.clone().into();
         }
         payload["channel_id"] = channel.id.clone().into();
+        if thread {
+            payload["thread"] = true.into();
+        }
         let job = Job {
             sub_id: sub_id.clone(),
             endpoint: endpoint.clone(),
@@ -1221,12 +1303,13 @@ mod tests {
         assert!(check_endpoint(&format!("https://a.example/{}", "x".repeat(2100)), true).is_err());
     }
 
-    fn held(kind: Kind, id: Option<&str>) -> Held {
-        Held {
+    fn held(kind: Kind, id: &str) -> Held {
+        Held(vec![HeldMessage {
+            id: id.to_owned(),
+            thread: None,
             kind,
             mentioned: kind == Kind::Mention,
-            newest: id.map(str::to_owned),
-        }
+        }])
     }
 
     #[test]
@@ -1234,7 +1317,7 @@ mod tests {
         let hub = PushHub::default();
         let key = || ("a".to_owned(), "s".to_owned(), "c".to_owned());
         let w = Duration::from_secs(60);
-        let admit = |kind, w| hub.admit(key(), held(kind, Some("1")), w);
+        let admit = |kind, w| hub.admit(key(), held(kind, "1"), w);
         assert_eq!(admit(Kind::Message, w), Admit::Now);
         assert_eq!(admit(Kind::Message, w), Admit::First);
         assert_eq!(admit(Kind::Mention, w), Admit::Now);
@@ -1243,7 +1326,7 @@ mod tests {
         assert_eq!(admit(Kind::Message, w), Admit::Held);
         let other = ("a".into(), "s".into(), "other".into());
         assert_eq!(
-            hub.admit(other, held(Kind::Message, Some("1")), w),
+            hub.admit(other, held(Kind::Message, "1"), w),
             Admit::Now
         );
         // The mention that waits is more than a message tells of.
@@ -1263,7 +1346,7 @@ mod tests {
             (Kind::Message, "2"),
             (Kind::Message, "3"),
         ] {
-            hub.admit(key.clone(), held(kind, Some(id)), w);
+            hub.admit(key.clone(), held(kind, id), w);
         }
         let mut keys = vec![key.clone()];
         let (ended, wait) = hub.take_ended(&mut keys, w);
@@ -1271,16 +1354,18 @@ mod tests {
         hub.prune(Duration::ZERO);
         assert!(hub.windows().is_empty(), "never kept without end");
 
-        hub.admit(key.clone(), held(Kind::Message, Some("1")), w);
-        hub.admit(key.clone(), held(Kind::Message, Some("2")), w);
-        hub.admit(key.clone(), held(Kind::Message, Some("3")), w);
+        hub.admit(key.clone(), held(Kind::Message, "1"), w);
+        hub.admit(key.clone(), held(Kind::Message, "2"), w);
+        hub.admit(key.clone(), held(Kind::Message, "3"), w);
         let (ended, wait) = hub.take_ended(&mut keys, Duration::ZERO);
-        assert_eq!(ended, [(key.clone(), held(Kind::Message, Some("3")))]);
+        // The first went out at once.
+        let all = held(Kind::Message, "2").and(held(Kind::Message, "3"));
+        assert_eq!(ended, [(key.clone(), all)]);
         assert!(wait.is_none() && keys.is_empty());
         // It opened a window; nothing is held back in that.
         assert_eq!(hub.take_ended(&mut vec![key.clone()], w).0, []);
         assert_eq!(
-            hub.admit(key.clone(), held(Kind::Message, Some("4")), w),
+            hub.admit(key.clone(), held(Kind::Message, "4"), w),
             Admit::First
         );
         // Not closed while something waits in it.
@@ -1292,11 +1377,32 @@ mod tests {
     }
 
     #[test]
-    fn what_is_held_back_together_counts_as_the_most_urgent_and_as_the_newest() {
-        let both = held(Kind::Mention, Some("1")).and(held(Kind::Message, Some("2")));
-        assert_eq!(both, held(Kind::Mention, Some("2")));
-        let thread = held(Kind::Mention, None).and(held(Kind::Message, Some("2")));
-        assert_eq!(thread.newest, None);
+    fn what_is_held_back_together_is_bounded_and_as_urgent_as_the_most_urgent() {
+        let mut both = held(Kind::Mention, "0");
+        for n in 1..=20 {
+            both = both.and(held(Kind::Message, &n.to_string()));
+        }
+        assert_eq!(both.kind(), Kind::Mention);
+        let ids: Vec<&str> = both.0.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["0", "13", "14", "15", "16", "17", "18", "19", "20"]);
+    }
+
+    #[test]
+    fn what_could_not_be_pushed_waits_for_another_window() {
+        let hub = PushHub::default();
+        let key: Key = ("a".into(), "s".into(), "c".into());
+        let w = Duration::from_secs(60);
+        hub.admit(key.clone(), held(Kind::Message, "1"), w);
+        hub.admit(key.clone(), held(Kind::Message, "2"), w);
+        let mut keys = vec![key.clone()];
+        let (ended, _) = hub.take_ended(&mut keys, Duration::ZERO);
+        hub.admit(key.clone(), held(Kind::Message, "3"), w);
+        for (key, held) in ended {
+            hub.give_back(key, held);
+        }
+        let (ended, _) = hub.take_ended(&mut vec![key.clone()], Duration::ZERO);
+        let all = held(Kind::Message, "2").and(held(Kind::Message, "3"));
+        assert_eq!(ended, [(key, all)]);
     }
 
     #[test]

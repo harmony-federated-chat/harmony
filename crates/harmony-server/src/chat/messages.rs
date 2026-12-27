@@ -806,7 +806,7 @@ impl Sent {
             .push_message(
                 &access.channel,
                 (&self.row.id, &self.row.author),
-                self.row.thread_id.is_some(),
+                self.row.thread_id.as_deref(),
                 &self.viewers,
                 &self.mentioned,
             )

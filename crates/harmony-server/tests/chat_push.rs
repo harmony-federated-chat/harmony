@@ -933,3 +933,114 @@ async fn nobody_is_told_of_what_was_held_back_after_leaving() {
     tokio::time::sleep(Duration::from_millis(3500)).await;
     push.wait(1).await;
 }
+
+/// Bob mentions Carol, in the channel or in a thread of it, and returns the message.
+async fn mention(
+    w: &World,
+    from: &User,
+    (channel, thread): (&str, Option<&str>),
+    group: &str,
+    of: &User,
+) -> String {
+    let mut m = w.envelope(from, channel, group, 0);
+    m.mention_hints = Some(MentionHints {
+        users: vec![of.fid.clone()],
+        roles: vec![],
+        everyone: false,
+    });
+    w.sign(from, channel, &mut m);
+    let in_thread = thread.map_or_else(String::new, |t| format!("?thread_id={t}"));
+    let path = format!("/channels/{channel}/messages{in_thread}");
+    let (s, b) = w
+        .post(from, &path, serde_json::to_value(&m).unwrap())
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    b["id"].as_str().unwrap().to_owned()
+}
+
+async fn mark_read(w: &World, u: &User, path: &str, id: &str) {
+    let (s, b) = w.put(u, path, json!({ "message_id": id })).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn a_held_back_mention_in_a_thread_is_checked_against_the_thread_read_marker() {
+    let w = world!(short_window);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (_, general, group) = club(&w, &alice, &bob, &carol).await;
+    let k = subscribe(&w, &carol, &push, "carol").await;
+    let root = mention(&w, &bob, (&general, None), &group, &alice).await;
+    let threads = format!("/channels/{general}/threads");
+    let body = json!({ "name": "Plans", "message_id": root });
+    let (s, t) = w.post(&bob, &threads, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let tid = t["thread"]["id"].as_str().unwrap().to_owned();
+    let in_thread = (general.as_str(), Some(tid.as_str()));
+    let in_channel = (general.as_str(), None);
+    let thread_read = format!("/threads/{tid}/read");
+    let channel_read = format!("/channels/{general}/read");
+    let over = || tokio::time::sleep(Duration::from_millis(3500));
+    let first_of_burst = async || {
+        over().await;
+        push.take_all();
+    };
+
+    // Both read on another device. The host says that the first was in a thread.
+    mention(&w, &bob, in_thread, &group, &carol).await;
+    let last = mention(&w, &bob, in_thread, &group, &carol).await;
+    push.wait(1).await;
+    assert_eq!(payload(&push.take_all()[0], &k)["thread"], true);
+    mark_read(&w, &carol, &thread_read, &last).await;
+    over().await;
+    push.wait(0).await;
+
+    // The thread is read, the channel is not: the push is one of the channel.
+    first_of_burst().await;
+    mention(&w, &bob, in_channel, &group, &carol).await;
+    mention(&w, &bob, in_channel, &group, &carol).await;
+    let last = mention(&w, &bob, in_thread, &group, &carol).await;
+    mark_read(&w, &carol, &thread_read, &last).await;
+    over().await;
+    push.wait(2).await;
+    let got = push.take_all();
+    assert_eq!(payload(&got[1], &k).get("thread"), None);
+
+    // The channel is read, the thread is not.
+    first_of_burst().await;
+    mention(&w, &bob, in_channel, &group, &carol).await;
+    let seen = mention(&w, &bob, in_channel, &group, &carol).await;
+    mention(&w, &bob, in_thread, &group, &carol).await;
+    mark_read(&w, &carol, &channel_read, &seen).await;
+    over().await;
+    push.wait(2).await;
+    assert_eq!(payload(&push.take_all()[1], &k)["thread"], true);
+
+    // Both read.
+    first_of_burst().await;
+    mention(&w, &bob, in_channel, &group, &carol).await;
+    let seen = mention(&w, &bob, in_channel, &group, &carol).await;
+    let last = mention(&w, &bob, in_thread, &group, &carol).await;
+    mark_read(&w, &carol, &channel_read, &seen).await;
+    mark_read(&w, &carol, &thread_read, &last).await;
+    over().await;
+    push.wait(1).await;
+}
+
+#[tokio::test]
+async fn a_message_deleted_within_the_window_is_not_announced() {
+    let w = world!(short_window);
+    let push = Push::start().await;
+    let (alice, bob, carol) = (w.user(), w.user(), w.user());
+    let (_, general, group) = club(&w, &alice, &bob, &carol).await;
+    subscribe(&w, &carol, &push, "carol").await;
+    let at = (general.as_str(), None);
+    mention(&w, &bob, at, &group, &carol).await;
+    let second = mention(&w, &bob, at, &group, &carol).await;
+    let (s, b) = w
+        .delete(&bob, &format!("/channels/{general}/messages/{second}"))
+        .await;
+    assert!(s.is_success(), "{b}");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    push.wait(1).await;
+}
