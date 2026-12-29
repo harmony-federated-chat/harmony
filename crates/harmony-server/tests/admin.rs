@@ -443,6 +443,7 @@ async fn env_where(require_passkey: bool) -> Option<Env> {
         "HARMONY_POCKET_ID_PUBLIC_URL" => Some("http://pocket.example".into()),
         "HARMONY_POCKET_ID_API_KEY" => Some(API_KEY.into()),
         "ADMIN_EMAIL" => Some("boss@example.org".into()),
+        "HARMONY_FEDERATION_BLOCK" => Some("configured.test".into()),
         "HARMONY_REQUIRE_PASSKEY" => Some(require_passkey.to_string()),
         _ => None,
     })
@@ -616,6 +617,9 @@ async fn the_admin_routes_are_for_administrators_only() {
         ("DELETE", "/admin/users/bob"),
         ("POST", "/admin/users/bob/disable"),
         ("POST", "/admin/users/bob/enable"),
+        ("GET", "/admin/servers"),
+        ("PUT", "/admin/servers/evil.test"),
+        ("DELETE", "/admin/servers/evil.test"),
         ("POST", "/admin/users/bob/login-link"),
         ("DELETE", "/admin/users/bob/passkeys/pk-b1"),
         ("DELETE", "/admin/users/bob/sessions"),
@@ -1842,4 +1846,115 @@ async fn passkey_links_are_rate_limited() {
         .call("POST", "/me/passkey-link", Some(&alice), None, None)
         .await;
     assert_eq!(status, 429, "{body}");
+}
+
+/// What people of `domain` left here: `(people, members among them, reports about them)`.
+async fn seen_from(env: &Env, domain: &str) {
+    let community = format!("c-{domain}");
+    let run = |sql: &'static str| sqlx::query(sql).bind(&community).bind(domain);
+    run("INSERT INTO chat_communities (id, name, owner, created_at) VALUES ($1, $2, 'x@example.org', 0)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    // Two people, one of them on a ported host and a member here.
+    run("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, 'ann@' || $2 || ':8443', 0)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    run("INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
+         VALUES ('ben@' || $2, $1, 5000000, 0)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    run("INSERT INTO chat_dm_request_reports (id, reporter, from_fid, item, created_at) \
+         VALUES ($1, 'x@example.org', 'ben@' || $2, '{}', 0)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    run("INSERT INTO chat_reports (id, channel_id, reporter, reason, evidence, created_at) \
+         VALUES ($1, 'ch', 'x@example.org', 'spam', \
+         jsonb_build_array(jsonb_build_object('envelope', \
+         jsonb_build_object('author', 'ann@' || $2 || ':8443'))), 0)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_lists_blocks_and_unblocks_servers() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let tag = &env.tag;
+    let domain = format!("seen-{tag}.test");
+    seen_from(&env, &domain).await;
+    let list = format!("/admin/servers?search=-{tag}.");
+
+    let (status, body) = env.get(&list, &boss).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "total": 1, "page": 1, "pages": 1, "servers": [{
+            "domain": domain, "people": 2, "members": 1, "reports": 2, "last_seen_at": 5000,
+            "blocked": "no", "subdomains": null, "covered_by": null, "note": null,
+            "by": null, "at": null,
+        }] })
+    );
+
+    // Blocking and unblocking need the step-up; a port is cut off.
+    let path = format!("/admin/servers/{domain}:8443");
+    let (status, blocked) = env
+        .sensitive("PUT", &path, &boss, "boss", Some(json!({ "note": "spam" })))
+        .await;
+    assert_eq!(status, 200, "{blocked}");
+    assert_eq!(blocked["domain"], domain.as_str());
+    assert_eq!(blocked["blocked"], "admin");
+    assert_eq!(blocked["subdomains"], true);
+    assert_eq!(blocked["covered_by"], domain.as_str());
+    assert_eq!(blocked["note"], "spam");
+    assert!(blocked["by"].as_str().unwrap().starts_with("boss-"), "{blocked}");
+    assert!(blocked["at"].as_u64().unwrap() > 0);
+    // A blocked server never seen is listed too.
+    let never = format!("never-{tag}.test");
+    let (status, body) = env
+        .sensitive(
+            "PUT",
+            &format!("/admin/servers/{never}"),
+            &boss,
+            "boss",
+            Some(json!({ "subdomains": false })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = env.get(&format!("{list}&limit=1&page=2"), &boss).await;
+    assert_eq!((&body["total"], &body["pages"]), (&json!(2), &json!(2)));
+    assert_eq!(body["servers"][0]["domain"], never.as_str(), "{body}");
+    assert_eq!(body["servers"][0]["people"], 0);
+    assert_eq!(body["servers"][0]["subdomains"], false);
+
+    for domain in [&domain, &never] {
+        let path = format!("/admin/servers/{domain}");
+        let (status, body) = env.sensitive("DELETE", &path, &boss, "boss", None).await;
+        assert_eq!(status, 204, "{body}");
+    }
+    let (_, body) = env.get(&list, &boss).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["servers"][0]["blocked"], "no");
+
+    // What the configuration blocks is shown, and cannot be removed here.
+    let (_, body) = env.get("/admin/servers?search=configured.test", &boss).await;
+    assert_eq!(body["servers"][0]["blocked"], "config", "{body}");
+    let (status, body) = env
+        .approved("DELETE", "/admin/servers/configured.test", &boss, "boss", None)
+        .await;
+    assert_eq!(status, 409, "{body}");
+
+    for (method, path, expected) in [
+        ("PUT", "/admin/servers/example.org", 422),
+        ("PUT", "/admin/servers/not%20a%20domain", 422),
+        ("DELETE", "/admin/servers/unknown.test", 404),
+    ] {
+        let body = (method == "PUT").then(|| json!({}));
+        let (status, answer) = env.approved(method, path, &boss, "boss", body).await;
+        assert_eq!(status, expected, "{method} {path}: {answer}");
+    }
 }

@@ -11,7 +11,8 @@
 //! - `/admin/...`: server administrators only (403 for everybody else). A server administrator
 //!   is the user with the `ADMIN_EMAIL` address, or a Pocket ID administrator (its admin flag,
 //!   which a Pocket ID admin group grants).
-//! - Destructive actions (disable, delete, removing passkeys, revoking sessions) need the
+//! - Destructive actions (disable, delete, removing passkeys, revoking sessions, blocking and
+//!   unblocking a server) need the
 //!   sensitive action step-up of core §6.6 after the admin check, so a non-admin never gets a
 //!   challenge.
 //! - Changes happen at Pocket ID and reach Harmony through SCIM as ever; a sync is requested
@@ -21,6 +22,7 @@
 mod bots;
 mod dto;
 mod limit;
+mod servers;
 
 use std::sync::Arc;
 
@@ -96,6 +98,9 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/admin/signup-links/{id}"),
     ("GET", "/admin/settings"),
     ("PATCH", "/admin/settings"),
+    ("GET", "/admin/servers"),
+    ("PUT", "/admin/servers/{domain}"),
+    ("DELETE", "/admin/servers/{domain}"),
 ];
 
 /// The extension, to mount with the others.
@@ -140,6 +145,11 @@ pub fn extension() -> Extension {
             get(list_signup_links).post(create_signup_link),
         )
         .route("/admin/signup-links/{id}", delete(delete_signup_link))
+        .route("/admin/servers", get(servers::list))
+        .route(
+            "/admin/servers/{domain}",
+            put(servers::block).delete(servers::unblock),
+        )
         .route("/admin/settings", get(get_settings).patch(patch_settings))
         .layer(AxumExtension(Arc::new(Limiter::default())));
     let mut extension = Extension::versioned(SERVICE, VERSION, BASE_PATH, router);

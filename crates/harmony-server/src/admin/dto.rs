@@ -100,6 +100,59 @@ pub struct UserListDto {
     pub pages: u64,
 }
 
+/// Another server as the administrator sees it. Domains are without port, times UNIX seconds.
+#[derive(Serialize)]
+pub struct ServerDto {
+    pub domain: String,
+    /// Its people this server has seen, and how many of them are members of communities here.
+    pub people: i64,
+    pub members: i64,
+    pub reports: i64,
+    pub last_seen_at: Option<i64>,
+    /// `no`, `config` or `admin`.
+    pub blocked: &'static str,
+    /// Of the administrator's block that covers this server, if any.
+    pub subdomains: Option<bool>,
+    pub covered_by: Option<String>,
+    pub note: Option<String>,
+    pub by: Option<String>,
+    pub at: Option<i64>,
+}
+
+impl ServerDto {
+    pub fn new(domain: String) -> Self {
+        Self {
+            domain,
+            people: 0,
+            members: 0,
+            reports: 0,
+            last_seen_at: None,
+            blocked: "no",
+            subdomains: None,
+            covered_by: None,
+            note: None,
+            by: None,
+            at: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ServerListDto {
+    pub servers: Vec<ServerDto>,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
+#[derive(Deserialize)]
+pub struct BlockBody {
+    #[serde(default)]
+    pub subdomains: Option<bool>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct UserDetailDto {
     pub user: UserDto,
