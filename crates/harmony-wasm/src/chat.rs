@@ -423,6 +423,8 @@ export type Report = Record<string, unknown> & {
   status: string;
   evidence_view: { message_id: string | null; author: string; text: string } | null;
 };
+/** A report of another server; `created_at` is in UNIX milliseconds. */
+export interface ServerReport { id: string; domain: string; reason: string; comment: string | null; created_at: number }
 /** An entry of the audit log (`changes` as the server sends them). */
 export interface AuditEntry {
   id: string;
@@ -1874,6 +1876,10 @@ chat_methods! {
         }
         Ok(out.into())
     };
+
+    /// Reports another server to the administrators of this one.
+    "reportServer" fn report_server(domain: String, reason: String, comment: Option<String>) -> "Promise<ServerReport>" =
+        |c| json(&c.report_server(&domain, &reason, comment.as_deref()).await.map_err(chat_error)?);
 
     /// Closes a report as resolved or dismissed, with a note.
     "resolveReport" fn resolve_report(id: String, resolved: bool, note: Option<String>) -> "Promise<Report>" =

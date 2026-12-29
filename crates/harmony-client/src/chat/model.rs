@@ -582,6 +582,22 @@ pub struct NewInvite {
     pub max_uses: Option<u64>,
 }
 
+/// A report of another server to this server's administrators, as its reporter sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ServerReport {
+    /// ID.
+    pub id: String,
+    /// The reported server's domain.
+    pub domain: String,
+    /// One of the reasons of other reports.
+    pub reason: String,
+    /// The reporter's comment.
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// When, in UNIX milliseconds.
+    pub created_at: i64,
+}
+
 /// An abuse report (§5.9.7), as the reporter and the moderators see it. The evidence stays on
 /// the server; the client lists who reported what and why.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

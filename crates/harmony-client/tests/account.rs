@@ -95,6 +95,7 @@ async fn start() -> (String, Seen) {
                 StatusCode::NO_CONTENT
             }
         }))
+        .merge(report_routes(&seen))
         .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
             Json(json!({ "allow_signups": if body["allow_signups"].is_null() { json!("withToken") } else { body["allow_signups"].clone() }, "email_login_codes": true, "smtp_configured": false,
                 "community_creation": if body["community_creation"].is_null() { json!({}) } else { body["community_creation"].clone() } }))
@@ -104,6 +105,42 @@ async fn start() -> (String, Seen) {
     let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, seen)
+}
+
+fn report_routes(seen: &Seen) -> Router {
+    Router::new()
+        .route("/.p2/harmony-admin/v0/admin/reports", get(|Query(q): Query<HashMap<String, String>>| async move {
+            assert_eq!((q["status"].as_str(), q["kind"].as_str(), q["domain"].as_str()), ("open", "", "evil.test"));
+            Json(json!({ "reports": [report()], "total": 1, "open": 3, "page": 1, "pages": 1 }))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/reports/request/r1", get(|| async {
+            let mut one = report();
+            one["sealed"] = json!(true);
+            one["messages"] = json!([]);
+            Json(one)
+        }).patch({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("settle".into(), body));
+                let mut one = report();
+                one["sealed"] = json!(false);
+                one["messages"] = json!([{ "author": "a@evil.test", "at": 7, "text": "hi", "attachments": 1 }]);
+                Json(one)
+            }
+        }))
+        .route("/.p2/harmony-admin/v0/admin/communities", get(|| async {
+            Json(json!({ "communities": [community()], "total": 1, "page": 1, "pages": 1 }))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/communities/c1/closed", axum::routing::put({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("close".into(), body));
+                let mut one = community();
+                one["closed"] = json!({ "by": "boss@a.test", "at": 9, "note": "bad" });
+                Json(one)
+            }
+        }).delete(|| async { StatusCode::NO_CONTENT }))
+        .route("/.p2/harmony-admin/v0/admin/communities/c1", axum::routing::delete(|| async { StatusCode::NO_CONTENT }))
 }
 
 fn client(url: &str) -> AccountClient {
@@ -218,4 +255,41 @@ async fn server_block_calls_decode() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].1, json!({ "subdomains": true, "note": "spam" }));
     assert_eq!(seen[1].0, "unblock");
+}
+
+fn report() -> Value {
+    json!({ "id": "r1", "kind": "request", "reason": null, "created_at": 5, "reporter": "b@a.test",
+        "author": "a@evil.test", "domain": "evil.test", "status": "open" })
+}
+
+fn community() -> Value {
+    json!({ "id": "c1", "name": "Club", "owner": "a@a.test", "members": 2, "reports": 1,
+        "created_at": 3 })
+}
+
+#[tokio::test]
+async fn report_inbox_and_community_calls_decode() {
+    let (url, seen) = start().await;
+    let c = client(&url);
+    let list = c
+        .reports(Some("open"), None, Some("evil.test"), 1)
+        .await
+        .unwrap();
+    assert_eq!((list.open, list.reports[0].reason.as_deref()), (3, None));
+    assert!(c.report("request", "r1").await.unwrap().sealed);
+    let prompt = StepUpPrompt::with_proof(None);
+    let settled = c
+        .set_report_status(&prompt, "request", "r1", "resolved", Some("done"))
+        .await
+        .unwrap();
+    assert_eq!(settled.messages[0].attachments, 1);
+    let list = c.communities("cl", 1).await.unwrap();
+    assert!(list.communities[0].closed.is_none());
+    let closed = c.close_community(&prompt, "c1", Some("bad")).await.unwrap();
+    assert_eq!(closed.closed.unwrap().at, 9);
+    c.open_community(&prompt, "c1").await.unwrap();
+    c.delete_community(&prompt, "c1").await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].1, json!({ "status": "resolved", "note": "done" }));
+    assert_eq!(seen[1].1, json!({ "note": "bad" }));
 }

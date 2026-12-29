@@ -36,8 +36,10 @@ mod sessions;
 mod stepup;
 
 pub use account::{
-    AccessLink, AccountClient, AccountUser, AdminLoginLink, Me, Passkey, ServerList, ServerRecord,
-    ServerSettings, SignupLink, UserDetail, UserList,
+    AccessLink, AccountClient, AccountUser, AdminCommunity, AdminCommunityList, AdminLoginLink,
+    ClosedCommunity, Me, OperatorReport, OperatorReportDetail, Passkey, ReportCommunity,
+    ReportList, ReportedMessage, ServerList, ServerRecord, ServerSettings, SignupLink, UserDetail,
+    UserList,
 };
 pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};
 pub use device::{DeviceApprover, DeviceLogin, DevicePoll};

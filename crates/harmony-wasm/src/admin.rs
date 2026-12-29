@@ -63,6 +63,30 @@ export interface ServerRecord {
 }
 /** One page of the administration's server list. */
 export interface ServerList { servers: ServerRecord[]; total: number; page: number; pages: number }
+/** A report in the administration's inbox (times are UNIX seconds). `reason` is null for a
+ * request, `author` for a server; `community` and `moderators` are left out where there is none. */
+export interface OperatorReport {
+  id: string; kind: "message" | "request" | "server"; reason: string | null; created_at: number;
+  reporter: string; author: string | null; domain: string | null;
+  community?: { id: string; name: string } | null;
+  status: "open" | "resolved" | "dismissed";
+  moderators?: "open" | "resolved" | "dismissed" | null;
+}
+/** One page of the inbox; `open` counts all open reports. */
+export interface OperatorReportList { reports: OperatorReport[]; total: number; open: number; page: number; pages: number }
+/** An opened report: `comment` is the reporter's, `note` the administrator's. */
+export interface OperatorReportDetail extends OperatorReport {
+  comment: string | null; note: string | null; by: string | null; at: number | null;
+  messages: { author: string | null; at: number | null; text: string; attachments: number }[];
+  sealed: boolean;
+}
+/** A community as the administration lists it; `closed` is null or left out when it is open. */
+export interface AdminCommunityRecord {
+  id: string; name: string; owner: string; members: number; reports: number; created_at: number;
+  closed?: { by: string; at: number; note: string | null } | null;
+}
+/** One page of the administration's community list. */
+export interface AdminCommunityList { communities: AdminCommunityRecord[]; total: number; page: number; pages: number }
 /** The server settings of the administration. */
 export interface ServerSettingsRecord {
   community_creation: { local: string; foreign: string; foreign_allow: string[] };
@@ -670,6 +694,128 @@ impl ChatClient {
         future_to_promise(async move {
             account?
                 .unblock_server(&StepUpPrompt::with_proof(proof), &domain)
+                .await
+                .map_err(login_error)?;
+            undefined()
+        })
+    }
+
+    /// One page of the report inbox. `status`: `open` or `closed`; `kind`: `message`,
+    /// `request` or `server`; left out, all of them.
+    #[wasm_bindgen(js_name = adminReports, unchecked_return_type = "Promise<OperatorReportList>")]
+    pub fn admin_reports(
+        &self,
+        status: Option<String>,
+        kind: Option<String>,
+        domain: Option<String>,
+        page: u32,
+    ) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .reports(
+                        status.as_deref(),
+                        kind.as_deref(),
+                        domain.as_deref(),
+                        u64::from(page),
+                    )
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// One report with the reported messages.
+    #[wasm_bindgen(js_name = adminReport, unchecked_return_type = "Promise<OperatorReportDetail>")]
+    pub fn admin_report(&self, kind: String, id: String) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(
+            async move { json(&account?.report(&kind, &id).await.map_err(login_error)?) },
+        )
+    }
+
+    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open`. A
+    /// sensitive action.
+    #[wasm_bindgen(js_name = adminSetReportStatus, unchecked_return_type = "Promise<OperatorReportDetail>")]
+    pub fn admin_set_report_status(
+        &self,
+        kind: String,
+        id: String,
+        status: String,
+        note: Option<String>,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .set_report_status(
+                        &StepUpPrompt::with_proof(proof),
+                        &kind,
+                        &id,
+                        &status,
+                        note.as_deref(),
+                    )
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// One page of the server's communities, most reported first.
+    #[wasm_bindgen(js_name = adminCommunities, unchecked_return_type = "Promise<AdminCommunityList>")]
+    pub fn admin_communities(&self, search: String, page: u32) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .communities(&search, u64::from(page))
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// Closes a community. A sensitive action.
+    #[wasm_bindgen(js_name = adminCloseCommunity, unchecked_return_type = "Promise<AdminCommunityRecord>")]
+    pub fn admin_close_community(
+        &self,
+        id: String,
+        note: Option<String>,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .close_community(&StepUpPrompt::with_proof(proof), &id, note.as_deref())
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// Opens a closed community again. A sensitive action.
+    #[wasm_bindgen(js_name = adminOpenCommunity, unchecked_return_type = "Promise<void>")]
+    pub fn admin_open_community(&self, id: String, proof: Option<String>) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            account?
+                .open_community(&StepUpPrompt::with_proof(proof), &id)
+                .await
+                .map_err(login_error)?;
+            undefined()
+        })
+    }
+
+    /// Deletes a closed community for good. A sensitive action.
+    #[wasm_bindgen(js_name = adminDeleteCommunity, unchecked_return_type = "Promise<void>")]
+    pub fn admin_delete_community(&self, id: String, proof: Option<String>) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            account?
+                .delete_community(&StepUpPrompt::with_proof(proof), &id)
                 .await
                 .map_err(login_error)?;
             undefined()

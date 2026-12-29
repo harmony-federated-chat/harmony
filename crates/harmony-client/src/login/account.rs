@@ -135,6 +135,112 @@ pub struct ServerList {
     pub pages: u64,
 }
 
+/// The community a reported message is from.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReportCommunity {
+    pub id: String,
+    pub name: String,
+}
+
+/// A report in the administrator's inbox. Times are UNIX seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OperatorReport {
+    pub id: String,
+    /// `message`, `request` or `server`.
+    pub kind: String,
+    /// A reported request has none.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub created_at: u64,
+    pub reporter: String,
+    /// A reported server has none.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// The server of the author, or the reported server.
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub community: Option<ReportCommunity>,
+    /// The administrator's: `open`, `resolved` or `dismissed`.
+    pub status: String,
+    /// The same, as the community's moderators left it.
+    #[serde(default)]
+    pub moderators: Option<String>,
+}
+
+/// One page of reports; `open` counts all open ones, whatever was asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReportList {
+    pub reports: Vec<OperatorReport>,
+    pub total: u64,
+    pub open: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
+/// A reported message as its evidence shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReportedMessage {
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub at: Option<u64>,
+    pub text: String,
+    /// How many files came with it.
+    pub attachments: u64,
+}
+
+/// One opened report.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OperatorReportDetail {
+    #[serde(flatten)]
+    pub report: OperatorReport,
+    /// The reporter's.
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// The administrator's, with who last set the status and when.
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub by: Option<String>,
+    #[serde(default)]
+    pub at: Option<u64>,
+    pub messages: Vec<ReportedMessage>,
+    /// What was reported is sealed to its recipient: there is nothing to read.
+    pub sealed: bool,
+}
+
+/// Why and by whom a community is closed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClosedCommunity {
+    pub by: String,
+    pub at: u64,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A community as the administration lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AdminCommunity {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub members: u64,
+    pub reports: u64,
+    pub created_at: u64,
+    #[serde(default)]
+    pub closed: Option<ClosedCommunity>,
+}
+
+/// One page of communities.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AdminCommunityList {
+    pub communities: Vec<AdminCommunity>,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
 /// Server settings of the administration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServerSettings {
@@ -439,6 +545,125 @@ impl AccountClient {
         )
         .await
         .map(drop)
+    }
+
+    /// One page of the report inbox, newest first, without what was written. `status` is
+    /// `open` or `closed`, `kind` `message`, `request` or `server`; `None` is all of them.
+    ///
+    /// # Errors
+    ///
+    /// Fails (403) unless the caller is a server administrator.
+    pub async fn reports(
+        &self,
+        status: Option<&str>,
+        kind: Option<&str>,
+        domain: Option<&str>,
+        page: u64,
+    ) -> Result<ReportList, LoginError> {
+        let path = api_path!(
+            "/admin/reports?status={}&kind={}&domain={}&page={}",
+            status.unwrap_or_default(),
+            kind.unwrap_or_default(),
+            domain.unwrap_or_default(),
+            page
+        );
+        self.plain(Method::GET, &path, None).await
+    }
+
+    /// One report with the reported messages.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no such report or the caller is no administrator.
+    pub async fn report(&self, kind: &str, id: &str) -> Result<OperatorReportDetail, LoginError> {
+        let path = api_path!("/admin/reports/{}/{}", kind, id);
+        self.plain(Method::GET, &path, None).await
+    }
+
+    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open` (a
+    /// sensitive action). No `note` keeps the one there is, an empty one removes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm or there is no such report.
+    pub async fn set_report_status(
+        &self,
+        prompt: &StepUpPrompt,
+        kind: &str,
+        id: &str,
+        status: &str,
+        note: Option<&str>,
+    ) -> Result<OperatorReportDetail, LoginError> {
+        self.sensitive_with(
+            prompt,
+            Method::PATCH,
+            &api_path!("/admin/reports/{}/{}", kind, id),
+            Some(&json!({ "status": status, "note": note })),
+        )
+        .await
+    }
+
+    /// One page of the server's communities whose name holds `search`, most reported first.
+    ///
+    /// # Errors
+    ///
+    /// Fails (403) unless the caller is a server administrator.
+    pub async fn communities(
+        &self,
+        search: &str,
+        page: u64,
+    ) -> Result<AdminCommunityList, LoginError> {
+        let path = api_path!("/admin/communities?search={}&page={}", search, page);
+        self.plain(Method::GET, &path, None).await
+    }
+
+    /// Closes a community, so that nobody is served anything of it, or changes the note on a
+    /// closed one (a sensitive action).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm or there is no such community.
+    pub async fn close_community(
+        &self,
+        prompt: &StepUpPrompt,
+        id: &str,
+        note: Option<&str>,
+    ) -> Result<AdminCommunity, LoginError> {
+        self.sensitive_with(
+            prompt,
+            Method::PUT,
+            &api_path!("/admin/communities/{}/closed", id),
+            Some(&json!({ "note": note })),
+        )
+        .await
+    }
+
+    /// Opens a closed community again (a sensitive action).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm or there is no such community.
+    pub async fn open_community(&self, prompt: &StepUpPrompt, id: &str) -> Result<(), LoginError> {
+        let path = api_path!("/admin/communities/{}/closed", id);
+        self.sensitive::<Value>(prompt, Method::DELETE, &path)
+            .await
+            .map(drop)
+    }
+
+    /// Deletes a closed community for good (a sensitive action).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm, or the community is not closed.
+    pub async fn delete_community(
+        &self,
+        prompt: &StepUpPrompt,
+        id: &str,
+    ) -> Result<(), LoginError> {
+        let path = api_path!("/admin/communities/{}", id);
+        self.sensitive::<Value>(prompt, Method::DELETE, &path)
+            .await
+            .map(drop)
     }
 
     /// One user with passkeys and sessions.

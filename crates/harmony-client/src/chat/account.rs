@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::client::ChatClient;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::inner::ClientStorage;
-use super::model::{Community, Paged, Profile, Report, VaultStatus};
+use super::model::{Community, Paged, Profile, Report, ServerReport, VaultStatus};
 
 /// The reasons a report can give (§5.9.7).
 pub const REPORT_REASONS: [&str; 5] = ["spam", "harassment", "illegal", "self_harm", "other"];
@@ -130,6 +130,24 @@ impl<S: ClientStorage> ChatClient<S> {
         comment: Option<&str>,
     ) -> ChatResult<Report> {
         self.report_message_with(channel_id, message_id, reason, comment, None)
+            .await
+    }
+
+    /// Reports another server to the administrators of this one. `reason` is one of
+    /// [`REPORT_REASONS`]; a second report of the same server replaces the open one.
+    ///
+    /// # Errors
+    ///
+    /// For this server itself, or what is no domain.
+    pub async fn report_server(
+        &self,
+        domain: &str,
+        reason: &str,
+        comment: Option<&str>,
+    ) -> ChatResult<ServerReport> {
+        let body = json!({ "domain": domain, "reason": reason, "comment": comment });
+        self.api()
+            .typed(Method::POST, "/server-reports", &[], Some(&body))
             .await
     }
 

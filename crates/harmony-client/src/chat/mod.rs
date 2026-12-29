@@ -81,7 +81,7 @@ pub use model::{
     Ban, Channel, Community, CommunityView, CreationPolicy, FederationPolicy, Invite,
     InvitePreview, JoinedCommunity, Limits, Member, NewChannel, NewInvite, NewRole, OldBackup,
     Overwrite, Paged, Presence, Profile, ReadPosition, ReadReceiptPrefs, ReadState, Ready, Report,
-    Role, ServerInfo, Space, VaultStatus,
+    Role, ServerInfo, ServerReport, Space, VaultStatus,
 };
 pub use moderation::{
     AttachmentRule, AuditEntry, AuditQuery, HostRules, MAX_SLOWMODE_SECONDS, MemberTimeout,
