@@ -346,9 +346,7 @@ async fn create(
         ));
     }
     let max_side = kind.max_side();
-    let prepared = tokio::task::spawn_blocking(move || prepare(body.to_vec(), actual, max_side))
-        .await
-        .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))??;
+    let prepared = profile::decoding(move || prepare(body.to_vec(), actual, max_side)).await?;
 
     let id = ulid();
     let now = now_ms();

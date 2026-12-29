@@ -226,6 +226,12 @@ pub struct ChatConfig {
     /// Attachment storage per actor on this server in bytes (spec §5.11.1); 0 means no limit.
     /// Default 1 GiB.
     pub max_attachment_storage_bytes: u64,
+    /// Public images all actors of one other server may keep here together; 0 means no limit.
+    /// Default 2000.
+    pub max_images_per_server: u64,
+    /// Attachment storage all actors of one other server may use here together, in bytes; 0
+    /// means no limit. Default 10 GiB.
+    pub max_attachment_storage_per_server_bytes: u64,
     /// Members per community. Default 10 000.
     pub max_members: u32,
     /// Whether only local actors may create communities (spec §5.3).
@@ -360,6 +366,8 @@ impl Default for ChatConfig {
             max_attachment_bytes: 25 * 1024 * 1024,
             upload_idle_timeout: Duration::from_secs(30),
             max_attachment_storage_bytes: 1024 * 1024 * 1024,
+            max_images_per_server: 2000,
+            max_attachment_storage_per_server_bytes: 10 * 1024 * 1024 * 1024,
             max_members: 10_000,
             local_communities_only: false,
             allow_invite_signups: true,
@@ -479,6 +487,8 @@ struct FileConfig {
     chat_storage_dir: Option<String>,
     chat_max_attachment_bytes: Option<u64>,
     chat_max_attachment_storage_bytes: Option<u64>,
+    chat_max_images_per_server: Option<u64>,
+    chat_max_attachment_storage_per_server_bytes: Option<u64>,
     chat_max_members: Option<u32>,
     chat_local_communities_only: Option<bool>,
     allow_invite_signups: Option<bool>,
@@ -1092,6 +1102,16 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             self.file.chat_max_attachment_storage_bytes,
             defaults.max_attachment_storage_bytes,
         );
+        let max_images_per_server = self.whole_number(
+            "HARMONY_CHAT_MAX_IMAGES_PER_SERVER",
+            self.file.chat_max_images_per_server,
+            defaults.max_images_per_server,
+        );
+        let max_attachment_storage_per_server_bytes = self.whole_number(
+            "HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_PER_SERVER_BYTES",
+            self.file.chat_max_attachment_storage_per_server_bytes,
+            defaults.max_attachment_storage_per_server_bytes,
+        );
         let max_members = self.number(
             "HARMONY_CHAT_MAX_MEMBERS",
             self.file.chat_max_members.map(u64::from),
@@ -1197,6 +1217,8 @@ impl<F: Fn(&str) -> Option<String>> Reader<'_, F> {
             max_attachment_bytes,
             upload_idle_timeout: defaults.upload_idle_timeout,
             max_attachment_storage_bytes,
+            max_images_per_server,
+            max_attachment_storage_per_server_bytes,
             max_members: u32::try_from(max_members).unwrap_or(u32::MAX),
             local_communities_only,
             allow_invite_signups,

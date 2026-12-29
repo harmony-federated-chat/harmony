@@ -56,6 +56,8 @@ password are never printed.
 | `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW` | `community_creation_foreign_allow` | empty | Comma-separated server domains (an array in the TOML file) that `allowlist` admits. |
 | `HARMONY_CHAT_MAX_ATTACHMENT_BYTES` | `chat_max_attachment_bytes` | `26214400` | The largest attachment, as ciphertext, in bytes. |
 | `HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_BYTES` | `chat_max_attachment_storage_bytes` | `1073741824` | Attachment storage one person, local or remote, may use on this server, in bytes (harmony-chat §5.11.1). `0` means no limit. Somebody above it keeps everything and gets no new upload until enough is deleted. |
+| `HARMONY_CHAT_MAX_IMAGES_PER_SERVER` | `chat_max_images_per_server` | `2000` | Public pictures (avatars, banners, icons) all people of one other server may keep here together, whatever its port; each also has their own limit. Emoji and stickers are not counted, nor is a picture unused a day after its upload. `0` means no limit. Local users are not affected. |
+| `HARMONY_CHAT_MAX_ATTACHMENT_STORAGE_PER_SERVER_BYTES` | `chat_max_attachment_storage_per_server_bytes` | `10737418240` | Attachment storage all people of one other server may use here together, in bytes, whatever its port. `0` means no limit. Local users are not affected. |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_TRUSTED_PROXY_HOPS` | `trusted_proxy_hops` | `1` | Proxies in front of the server, for the limits per client address: see "Client addresses" below. `0` never reads `X-Forwarded-For`. |

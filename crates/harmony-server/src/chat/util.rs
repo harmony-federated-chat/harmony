@@ -64,6 +64,14 @@ pub fn fid(field: &str, value: &str) -> ChatResult<String> {
         .map_err(|_| ChatError::validation(field, "not a valid FID"))
 }
 
+/// The domain, without port, of the server of `fid`, if that is another server: what limits
+/// per server count by.
+pub(crate) fn foreign_domain(state: &ChatState, fid: &str) -> Option<String> {
+    let (_, host) = fid.rsplit_once('@')?;
+    (!host.eq_ignore_ascii_case(&state.config().domain))
+        .then(|| harmony_core::fid::without_port(host).to_ascii_lowercase())
+}
+
 /// Parses a `uint64s` permission bitset and rejects reserved bits (spec §2.5.1).
 pub fn bitset(field: &str, value: &str) -> ChatResult<u64> {
     let bits: u64 = value

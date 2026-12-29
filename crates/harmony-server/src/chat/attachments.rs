@@ -32,6 +32,7 @@ use super::{
     ids::{b64u, now_ms, ulid, unb64u},
     perms,
     state::ChatState,
+    util,
 };
 use crate::http::{BodyError, next_chunk};
 
@@ -104,6 +105,7 @@ async fn create(
     let now = now_ms();
     let mut tx = state.pool().begin().await?;
     check_quota(&state, &mut tx, &caller.fid, body.size).await?;
+    check_server_quota(&state, &mut tx, &caller.fid, body.size).await?;
     sqlx::query(
         "INSERT INTO chat_attachments (id, channel_id, uploader, size, sha256, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -167,6 +169,42 @@ async fn check_quota(
     .with("used", used)
     .with("limit", limit)
     .with("needed", needed))
+}
+
+/// Refuses a slot that would take the actors of another server, together, over what one server
+/// may store here. Counts like [`check_quota`]; call it after that one, so that the two locks
+/// are always taken in this order.
+async fn check_server_quota(
+    state: &ChatState,
+    db: &mut PgConnection,
+    uploader: &str,
+    size: i64,
+) -> ChatResult<()> {
+    let limit =
+        i64::try_from(state.settings().max_attachment_storage_per_server_bytes).unwrap_or(i64::MAX);
+    let Some(domain) = util::foreign_domain(state, uploader).filter(|_| limit > 0) else {
+        return Ok(());
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("server-storage:{domain}"))
+        .execute(&mut *db)
+        .await?;
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+         WHERE split_part(split_part(lower(uploader), '@', 2), ':', 1) = $1 \
+         AND (uploaded OR created_at >= $2)",
+    )
+    .bind(domain)
+    .bind(now_ms() - SLOT_MS)
+    .fetch_one(db)
+    .await?;
+    if used.saturating_add(size) > limit {
+        return Err(ChatError::new(
+            ChatCode::QuotaExceeded,
+            "the attachment storage for your server is full on this server",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]

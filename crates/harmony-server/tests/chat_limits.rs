@@ -719,3 +719,37 @@ async fn a_message_keeps_a_limited_number_of_edits_read_in_pages() {
     }
     assert_eq!(&seen, items);
 }
+
+/// Every account has its own allowance, so another server's accounts share one total.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_servers_accounts_share_one_storage_total() {
+    let w = world!(|c| {
+        c.max_images_per_server = 2;
+        c.max_attachment_storage_per_server_bytes = 3000;
+    });
+    // A server of its own for this run: the database is shared.
+    let domain = format!("q{}.example", w.user().session);
+    let (one, two) = (w.user_on(&domain), w.user_on(&domain));
+    let ported = w.user_on(&format!("{domain}:8443"));
+    for u in [&one, &two] {
+        let (s, body) = post_image(&w, u).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, body) = post_image(&w, &ported).await;
+    assert_eq!(code(&body), "LIMIT_REACHED", "{s} {body}");
+    for u in [w.user(), w.user(), w.user()] {
+        let (s, body) = post_image(&w, &u).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+
+    let owner = w.user();
+    let (_, general, _) = club(&w, &owner, &[&one, &two, &ported]).await;
+    for u in [&one, &two] {
+        let (s, body) = slot(&w, u, &general, 1500).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, body) = slot(&w, &ported, &general, 1).await;
+    assert_eq!(code(&body), "QUOTA_EXCEEDED", "{s} {body}");
+    let (s, body) = slot(&w, &owner, &general, 5000).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}

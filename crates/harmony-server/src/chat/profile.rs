@@ -5,6 +5,7 @@
 //! (spec §5.2, §5.6, §5.12, §5.13).
 
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use axum::{
     Json, Router,
@@ -706,12 +707,44 @@ async fn unblock(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Pictures decoded at once, over all uploads of the process: one may take some hundred MiB.
+const DECODING_AT_ONCE: usize = 2;
+static DECODING: Semaphore = Semaphore::const_new(DECODING_AT_ONCE);
+/// How long an upload waits for its turn.
+const DECODING_WAIT: Duration = Duration::from_secs(20);
+
+/// Runs `work`, which decodes an uploaded picture, off the async threads and in its turn.
+pub(crate) async fn decoding<T: Send + 'static>(
+    work: impl FnOnce() -> ChatResult<T> + Send + 'static,
+) -> ChatResult<T> {
+    in_turn(&DECODING, DECODING_WAIT, work).await
+}
+
+async fn in_turn<T: Send + 'static>(
+    turns: &'static Semaphore,
+    wait: Duration,
+    work: impl FnOnce() -> ChatResult<T> + Send + 'static,
+) -> ChatResult<T> {
+    let turn = tokio::time::timeout(wait, turns.acquire())
+        .await
+        .map_err(|_| ChatError::rate_limited(5))?
+        .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the work ends, also when the caller has gone.
+        let _turn = turn;
+        work()
+    })
+    .await
+    .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))?
+}
+
 /// Longest side of a stored public image (spec §5.12).
 const MAX_IMAGE_SIDE: u32 = 1024;
 /// Decoder limits: nobody needs a profile picture above 8192 px, and a small file can declare
 /// a huge canvas (decompression bomb).
 const MAX_DECODE_SIDE: u32 = 8192;
-const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Room for 8192×8192 in RGB, or a 50 megapixel picture with alpha.
+const MAX_DECODE_ALLOC: u64 = 192 * 1024 * 1024;
 
 /// Decodes an uploaded PNG, JPEG or WebP (first frame), applies its orientation, scales it to
 /// fit 1024 px and encodes it as lossless WebP. Nothing of the original container survives, so
@@ -735,6 +768,10 @@ pub(crate) fn reencode_to(bytes: &[u8], max_side: u32) -> ChatResult<Vec<u8>> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|_| bad("the image cannot be decoded or is too large"))?;
+    // The limits above do not count the decoded picture itself.
+    if decoder.total_bytes() > MAX_DECODE_ALLOC {
+        return Err(bad("the image cannot be decoded or is too large"));
+    }
     let orientation = decoder.orientation().ok();
     let mut img = image::DynamicImage::from_decoder(decoder)
         .map_err(|_| bad("the image cannot be decoded"))?;
@@ -808,12 +845,11 @@ async fn upload_image(
         ));
     }
     // Decoding is CPU work and the input is untrusted: off the async threads.
-    let clean = tokio::task::spawn_blocking(move || reencode(&body))
-        .await
-        .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))??;
+    let clean = decoding(move || reencode(&body)).await?;
     let id = ulid();
     let mut tx = state.pool().begin().await?;
     check_image_count(&mut tx, &caller.fid).await?;
+    check_server_image_count(&state, &mut tx, &caller.fid).await?;
     sqlx::query("INSERT INTO chat_images (id, owner, content_type, data, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&id)
         .bind(&caller.fid)
@@ -846,6 +882,39 @@ async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()>
     .await?;
     if count >= MAX_IMAGES {
         return Err(ChatError::limit("images"));
+    }
+    Ok(())
+}
+
+/// Refuses another image to the actors of another server that together keep as many as one
+/// server may. Counts like [`check_image_count`]; call it after that one, so that the two locks
+/// are always taken in this order.
+async fn check_server_image_count(
+    state: &ChatState,
+    db: &mut PgConnection,
+    owner: &str,
+) -> ChatResult<()> {
+    let limit = i64::try_from(state.settings().max_images_per_server).unwrap_or(i64::MAX);
+    let Some(domain) = util::foreign_domain(state, owner).filter(|_| limit > 0) else {
+        return Ok(());
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("server-images:{domain}"))
+        .execute(&mut *db)
+        .await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_images i \
+         WHERE split_part(split_part(lower(owner), '@', 2), ':', 1) = $1 \
+         AND (unused_since IS NULL OR created_at > $2) \
+         AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
+         AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)",
+    )
+    .bind(domain)
+    .bind(now_ms() - DAY_MS)
+    .fetch_one(db)
+    .await?;
+    if count >= limit {
+        return Err(ChatError::limit("images of your server"));
     }
     Ok(())
 }
@@ -1025,4 +1094,97 @@ async fn delete_inbox(
         return Err(ChatError::not_found());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tokio::sync::Semaphore;
+
+    use super::{DECODING_AT_ONCE, in_turn, reencode};
+    use crate::chat::ChatCode;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_so_many_pictures_are_decoded_at_once() {
+        static TURNS: Semaphore = Semaphore::const_new(DECODING_AT_ONCE);
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..6)
+            .map(|_| {
+                let (running, most) = (running.clone(), most.clone());
+                tokio::spawn(in_turn(&TURNS, Duration::from_secs(30), move || {
+                    most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }))
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), DECODING_AT_ONCE);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caller_that_leaves_does_not_free_its_turn_while_the_work_goes_on() {
+        static TURNS: Semaphore = Semaphore::const_new(1);
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn(in_turn(&TURNS, Duration::from_secs(30), move || {
+            started.send(()).unwrap();
+            let _ = finished.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        }));
+        has_started.await.unwrap();
+        caller.abort();
+        assert!(caller.await.is_err());
+        let refused = in_turn(&TURNS, Duration::from_millis(50), || Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), ChatCode::RateLimited);
+        finish.send(()).unwrap();
+        in_turn(&TURNS, Duration::from_secs(30), || Ok(()))
+            .await
+            .unwrap();
+    }
+
+    /// A PNG that only says how big it is.
+    fn png_header(side: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+            out.extend(u32::try_from(data.len()).unwrap().to_be_bytes());
+            let start = out.len();
+            out.extend(kind);
+            out.extend(data);
+            let mut crc = !0u32;
+            for &b in &out[start..] {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 * (crc & 1));
+                }
+            }
+            out.extend((!crc).to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = [side.to_be_bytes(), side.to_be_bytes()].concat();
+        ihdr.extend([bit_depth, color_type, 0, 0, 0]);
+        chunk(&mut out, *b"IHDR", &ihdr);
+        chunk(&mut out, *b"IDAT", &[0x78, 0x9c]);
+        chunk(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn a_picture_that_would_need_too_much_memory_is_refused_before_it_is_decoded() {
+        // 512 MiB decoded, within the sides that are allowed.
+        let err = reencode(&png_header(8192, 16, 6)).unwrap_err();
+        assert!(format!("{err:?}").contains("too large"), "{err:?}");
+    }
 }
