@@ -376,7 +376,7 @@ async fn claim(
 
 async fn devices(
     State(state): State<ChatState>,
-    _caller: Caller,
+    caller: Caller,
     Path(fid): Path<String>,
 ) -> ChatResult<Json<Value>> {
     let fid = util::fid("fid", &fid)?;
@@ -392,12 +392,15 @@ async fn devices(
     .bind(&fid)
     .fetch_all(state.pool())
     .await?;
+    // What the devices are called and how they signed in is for their owner alone.
+    let own = caller.fid == fid;
     let mut items = Vec::with_capacity(rows.len());
     for (s, h, k, a) in &rows {
+        let h = h.as_ref().filter(|_| own);
         let mut item = json!({ "session_id": s, "client_hint": h, "keeper": k, "approved": a });
         // A device waiting for approval: how and when it signed in, and what it offers for
         // the comparison code (spec §4.2.7).
-        if !a {
+        if own && !a {
             let more = super::approvals::device_add_event(&state, &fid, s).await?;
             for field in [
                 "sign_in_method",

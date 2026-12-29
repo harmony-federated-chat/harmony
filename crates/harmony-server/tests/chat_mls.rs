@@ -137,6 +137,31 @@ async fn devices_keeper_flag_and_retire() {
     assert_eq!(body["keeper"], true);
     let (_, list) = w.get(&phone, &format!("/mls/devices/{}", alice.fid)).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    let named = |list: &Value| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["client_hint"] == "Desktop")
+    };
+    assert!(named(&list), "{list}");
+    // Anybody else learns which devices there are, not what they are called or how they got in.
+    for other in [w.user(), w.user_on("other.example")] {
+        let (status, seen) = w.get(&other, &format!("/mls/devices/{}", alice.fid)).await;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+        for device in seen["items"].as_array().unwrap() {
+            assert!(device["session_id"].is_string(), "{seen}");
+            assert!(device["approved"].is_boolean(), "{seen}");
+            for field in [
+                "client_hint",
+                "sign_in_method",
+                "signed_in_at",
+                "approver_session",
+            ] {
+                assert!(device[field].is_null(), "{field}: {seen}");
+            }
+        }
+    }
     let (status, _) = w
         .post(
             &alice,
