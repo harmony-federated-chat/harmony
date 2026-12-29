@@ -775,3 +775,44 @@ async fn a_blocked_actor_cannot_join_the_dm_call() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
     assert!(events(&w, &bob, "call.ring").is_empty());
 }
+
+// A server block ends the call of its people in a DM and stops the ring of one who is away.
+#[tokio::test]
+async fn a_blocked_servers_people_are_out_of_dm_calls_and_not_rung() {
+    let w = world!();
+    let evil = format!("evil-{:x}.test", rand::random::<u64>());
+    let (alice, mallory) = (w.user(), w.user_on(&evil));
+    let cid = dm(&w, &alice, &mallory).await;
+    voice_sub(&w, &mallory).await;
+    w.join_voice_hooks();
+    let (s, b) = start(&w, &alice, &cid, json!({ "ring": false })).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = start(&w, &mallory, &cid, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // A foreign actor is here with a foreign session.
+    sqlx::query(
+        "INSERT INTO foreign_sessions (id, fid, domain, session_id, cert_serial, token_hash, \
+         created_at, expires_at, checked_at) \
+         VALUES (gen_random_uuid(), $1, $2, $3, '7', $4, 0, 9999999999, 0)",
+    )
+    .bind(&mallory.fid)
+    .bind(&evil)
+    .bind(&mallory.session)
+    .bind(mallory.token.as_bytes())
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    harmony_server::federation::blocks::put(&w.state, &evil, true, None, "boss@example.org")
+        .await
+        .unwrap();
+    let start_of = Instant::now();
+    while live(&w, &alice, &cid).await["participants"] != json!([alice.fid]) {
+        assert!(start_of.elapsed() < Duration::from_secs(2), "still in the call");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    w.voice_events.clear();
+    let (s, b) = call(&w, &alice, "POST", &cid, "/call/ring", Some(json!({}))).await;
+    assert!(s.is_success(), "{b}");
+    assert!(events(&w, &mallory, "call.ring").is_empty(), "{b}");
+}

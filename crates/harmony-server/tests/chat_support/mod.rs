@@ -340,6 +340,14 @@ impl World {
         })
     }
 
+    /// Gives the gateway the hooks of chat and voice, as the router of the server does.
+    pub fn join_voice_hooks(&self) {
+        self.state.gateway.set_hooks(Arc::new(self.handle.clone()));
+        if let Some(voice) = &self.voice {
+            self.state.gateway.add_hooks(Arc::new(voice.clone()));
+        }
+    }
+
     /// A new local user with a fresh token, session and certificate key.
     pub fn user(&self) -> User {
         self.user_on("example.org")
