@@ -85,6 +85,7 @@ pub use mls_check::MlsPolicy;
 pub use scope::scope_id;
 pub use sensitive::{ChatSensitive, CoreSensitive, HeaderSensitive};
 pub use state::{ChatServices, ChatState, RateLimiter};
+pub(crate) use state::ViewHooks;
 
 use crate::{
     AppState,

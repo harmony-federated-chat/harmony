@@ -21,7 +21,11 @@ use super::{
     mls_check::{MlsPolicy, Validator, new_validator},
     sensitive::{ChatSensitive, CoreSensitive},
 };
-use crate::{AppState, Config, config::ChatConfig, gateway::RejectAll};
+use crate::{
+    AppState, Config,
+    config::ChatConfig,
+    gateway::{BoxFuture, RejectAll},
+};
 
 /// The pluggable parts of the extension. [`ChatServices::new`] gives a working default:
 /// events go through the gateway hub, and until the real authenticator and certificate store
@@ -203,6 +207,7 @@ struct Inner {
     config: Arc<Config>,
     auth: Arc<dyn ChatAuth>,
     events: Arc<dyn ChatEvents>,
+    view_hooks: std::sync::RwLock<Option<Arc<dyn ViewHooks>>>,
     certs: Arc<dyn ChatCerts>,
     sensitive: Arc<dyn ChatSensitive>,
     validator: Option<Validator>,
@@ -220,6 +225,13 @@ struct Inner {
     device_approval: bool,
     gateway: crate::gateway::WeakGateway,
     picture_changed: Arc<tokio::sync::Notify>,
+}
+
+/// Lets an extension beside the chat hear that actors were sent a community or channel they
+/// may view now, to tell them what is going on in it.
+pub(crate) trait ViewHooks: Send + Sync + 'static {
+    /// `event` (`community.create` or `channel.create`) has gone out to `fids`.
+    fn view_gained<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()>;
 }
 
 /// State of every chat handler. Cheap to clone.
@@ -242,6 +254,7 @@ impl ChatState {
                 config: Arc::clone(&state.config),
                 auth: services.auth,
                 events: services.events,
+                view_hooks: std::sync::RwLock::default(),
                 certs: services.certs,
                 sensitive: services.sensitive,
                 validator: (services.mls == MlsPolicy::Strict).then(new_validator),
@@ -369,10 +382,29 @@ impl ChatState {
         if fids.is_empty() {
             return;
         }
-        self.inner
-            .events
-            .to_actors(fids, &ChatEvent::new(name, data))
-            .await;
+        let event = ChatEvent::new(name, data);
+        self.inner.events.to_actors(fids, &event).await;
+        // Every way of being let into something goes out as one of these two.
+        if matches!(name, "community.create" | "channel.create") {
+            let hooks = self
+                .inner
+                .view_hooks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hooks) = hooks {
+                hooks.view_gained(fids, &event).await;
+            }
+        }
+    }
+
+    /// Sets who hears that actors were sent something they can view now.
+    pub(crate) fn set_view_hooks(&self, hooks: Arc<dyn ViewHooks>) {
+        *self
+            .inner
+            .view_hooks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hooks);
     }
 
     /// Delivers an event to one device; false if the gateway does not know it.

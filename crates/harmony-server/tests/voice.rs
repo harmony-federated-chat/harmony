@@ -2241,3 +2241,104 @@ async fn a_join_replaced_while_it_rereads_the_flags_is_not_found() {
     let ((status, body), ()) = tokio::join!(joining, replacing);
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
+
+/// Who a device was told is in voice by `voice_state.update`: `(channel, connection)`.
+fn told(w: &World, u: &User) -> Vec<(String, String)> {
+    events(w, u, "voice_state.update")
+        .iter()
+        .map(|e| {
+            (
+                e["channel_id"].as_str().unwrap().to_owned(),
+                e["connection_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Replaces the channel's overwrites, hiding it from everyone but the owner when `hidden`.
+async fn set_hidden(w: &World, owner: &User, room: &Room, cid: &str, hidden: bool) {
+    let overwrites = if hidden {
+        json!([{ "type": "role", "id": room.id, "allow": "0", "deny": perms::VIEW_CHANNEL.to_string() }])
+    } else {
+        json!([])
+    };
+    let (status, body) = w
+        .patch(
+            owner,
+            &format!("/channels/{cid}"),
+            json!({ "overwrites": overwrites }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn joining_a_community_tells_who_is_in_its_voice_channels() {
+    let w = world!();
+    let (owner, carol, bob) = (w.user(), w.user(), w.user());
+    let room = setup(&w, &owner, &[&carol]).await;
+    let hidden = voice_channel(&w, &owner, &room.id, json!([])).await;
+    let in_lounge = enter(&w, &carol, &room.lounge).await;
+    enter(&w, &owner, &hidden).await;
+    set_hidden(&w, &owner, &room, &hidden, true).await;
+    subscribe(&w, &bob).await;
+    let others_before = (told(&w, &owner), told(&w, &carol));
+
+    w.join(&owner, &room.id, &bob).await;
+
+    assert_eq!(told(&w, &bob), vec![(room.lounge.clone(), in_lounge)]);
+    assert_eq!((told(&w, &owner), told(&w, &carol)), others_before);
+}
+
+#[tokio::test]
+async fn being_let_into_a_voice_channel_tells_who_is_there() {
+    let w = world!();
+    let (owner, bob) = (w.user(), w.user());
+    let room = setup(&w, &owner, &[&bob]).await;
+    let conn = enter(&w, &owner, &room.lounge).await;
+    set_hidden(&w, &owner, &room, &room.lounge, true).await;
+    subscribe(&w, &bob).await;
+    assert_eq!(told(&w, &bob), vec![]);
+
+    set_hidden(&w, &owner, &room, &room.lounge, false).await;
+
+    assert_eq!(told(&w, &bob), vec![(room.lounge.clone(), conn)]);
+}
+
+/// The update follows the create event, and a leave at the same moment cannot put its
+/// remove in front of it, which would leave somebody in the room for good.
+#[tokio::test]
+async fn a_leave_while_a_newcomer_is_told_leaves_nobody_behind() {
+    let w = world!();
+    let (owner, carol, bob) = (w.user(), w.user(), w.user());
+    let room = setup(&w, &owner, &[&carol]).await;
+    enter(&w, &carol, &room.lounge).await;
+    subscribe(&w, &bob).await;
+    let held = w.voice_events.gate_next("voice_state.update");
+
+    let joining = w.join(&owner, &room.id, &bob);
+    tokio::pin!(joining);
+    tokio::select! {
+        () = &mut joining => panic!("the join must wait to tell who is there"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    assert_eq!(w.events.for_actor(&bob.fid, "community.create").len(), 1);
+
+    let path = format!("/channels/{}/voice", room.lounge);
+    let leaving = w.voice_call(&carol, "DELETE", &path, None);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(events(&w, &bob, "voice_state.remove").is_empty());
+        held.notify_one();
+    };
+    tokio::join!(joining, leaving, release);
+
+    let order: Vec<String> = w
+        .voice_events
+        .of_session(&bob.fid, &bob.session)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("voice_state."))
+        .collect();
+    assert_eq!(order, ["voice_state.update", "voice_state.remove"]);
+}

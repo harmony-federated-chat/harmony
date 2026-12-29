@@ -10,7 +10,7 @@
 //! `await`, so the SFU may call back from inside any call.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, Instant},
 };
@@ -29,8 +29,8 @@ use super::{
 };
 use crate::{
     chat::{
-        Caller, ChatCode, ChatError, ChatState, access, audit, members, moderation, now_ms, perms,
-        scope, ulid,
+        Caller, ChatCode, ChatError, ChatEvent, ChatState, ViewHooks, access, audit, members,
+        moderation, now_ms, perms, scope, ulid,
     },
     gateway::BoxFuture,
 };
@@ -137,6 +137,10 @@ pub(crate) struct Inner {
     settings: VoiceSettings,
     ice_limiter: super::turn::IceLimiter,
     rooms: Mutex<Rooms>,
+    /// Orders [`Inner::view_gained`] against what viewers are sent: it holds this for
+    /// writing from its snapshot until that has gone out, so a `voice_state.remove` or a
+    /// newer update cannot get in front of it and leave a ghost in the room.
+    order: tokio::sync::RwLock<()>,
     /// The per-member locks of [`Inner::flag_lock`]; an entry exists only while somebody
     /// holds or waits for the lock.
     flag_locks: Mutex<HashMap<Device, Arc<tokio::sync::Mutex<()>>>>,
@@ -180,6 +184,19 @@ impl std::ops::Deref for Voice {
 
     fn deref(&self) -> &Inner {
         &self.0
+    }
+}
+
+/// The voice state's end of [`ViewHooks`]; weak, since the state holds the chat state.
+struct Views(Weak<Inner>);
+
+impl ViewHooks for Views {
+    fn view_gained<'a>(&'a self, fids: &'a [String], event: &'a ChatEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(voice) = self.0.upgrade() {
+                voice.view_gained(fids, event).await;
+            }
+        })
     }
 }
 
@@ -271,6 +288,7 @@ impl Voice {
             ),
             settings: services.settings,
             rooms: Mutex::default(),
+            order: tokio::sync::RwLock::default(),
             flag_locks: Mutex::default(),
             next_run: std::sync::atomic::AtomicU64::new(1),
             #[cfg(feature = "test-hooks")]
@@ -280,6 +298,9 @@ impl Voice {
         let handler: Weak<dyn SfuEventHandler> = Arc::downgrade(&inner) as Weak<Inner>;
         sink.connect(handler);
         inner.sfu.attach(sink);
+        inner
+            .chat
+            .set_view_hooks(Arc::new(Views(Arc::downgrade(&inner))));
         if tokio::runtime::Handle::try_current().is_ok() {
             let weak = Arc::downgrade(&inner);
             let period = inner.settings.recheck_period;
@@ -414,8 +435,76 @@ impl Inner {
         name: &str,
         data: &Value,
     ) {
+        let _order = self.order.read().await;
         for (fid, session) in self.viewer_devices(channel_id, community_id).await {
             self.send(&fid, &session, name, data).await;
+        }
+    }
+
+    /// The actors were sent a community or a channel (`event`): their subscribed devices
+    /// hear who is in its voice channels, which `voice.ready` could not tell them then.
+    async fn view_gained(&self, fids: &[String], event: &ChatEvent) {
+        let community = event.name == "community.create";
+        let id = if community {
+            &event.data["community"]["id"]
+        } else {
+            &event.data["id"]
+        };
+        let Some(id) = id.as_str() else {
+            return;
+        };
+        let in_scope = |s: &VoiceState| {
+            if community {
+                s.community_id.as_deref() == Some(id)
+            } else {
+                s.channel_id == id
+            }
+        };
+        let channels: BTreeSet<String> = self
+            .rooms()
+            .conns
+            .values()
+            .filter(|c| in_scope(&c.state))
+            .map(|c| c.state.channel_id.clone())
+            .collect();
+        if channels.is_empty() {
+            return;
+        }
+        for fid in fids {
+            let devices: Vec<Device> = self
+                .rooms()
+                .subs
+                .keys()
+                .filter(|(f, _)| f == fid)
+                .cloned()
+                .collect();
+            if devices.is_empty() {
+                continue;
+            }
+            let mut visible = HashSet::new();
+            for channel in &channels {
+                if access::channel_access(&self.chat, fid, channel)
+                    .await
+                    .is_ok()
+                {
+                    visible.insert(channel.as_str());
+                }
+            }
+            let _order = self.order.write().await;
+            let mut states: Vec<VoiceState> = self
+                .rooms()
+                .conns
+                .values()
+                .filter(|c| visible.contains(c.state.channel_id.as_str()))
+                .map(|c| c.state.clone())
+                .collect();
+            states.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+            for state in states {
+                for (fid, session) in &devices {
+                    self.send(fid, session, "voice_state.update", &json!(state))
+                        .await;
+                }
+            }
         }
     }
 
