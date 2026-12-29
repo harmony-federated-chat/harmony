@@ -35,7 +35,7 @@ use harmony_core::{
 use rand::rngs::OsRng;
 use serde::Deserialize;
 
-use super::invite_page::{client_ip, escape, html};
+use super::invite_page::{client_and_site, escape, html};
 use crate::{
     AppState,
     auth::{
@@ -47,6 +47,7 @@ use crate::{
         Approval, BOT_ISS, DeviceRepo, Poll,
         sessions::{AuthenticatedSession, SessionRepo},
     },
+    routes::invite_page::SITE_FACTOR,
 };
 
 const AUTHORIZE: &str = "/device/authorize";
@@ -115,6 +116,23 @@ struct Limits {
     guesses: Window,
 }
 
+impl Limits {
+    /// Counts a start from `ip`, in the site `site`; false if either has had its share.
+    fn allow_start(&self, ip: &str, site: Option<&str>) -> bool {
+        // The network first: what it is refused must not count against its neighbours.
+        if self.starts.count(ip, START_WINDOW) >= MAX_STARTS
+            || site.is_some_and(|s| self.starts.count(s, START_WINDOW) >= SITE_FACTOR * MAX_STARTS)
+        {
+            return false;
+        }
+        self.starts.add(ip);
+        if let Some(site) = site {
+            self.starts.add(site);
+        }
+        true
+    }
+}
+
 fn rate_limited(what: &str) -> ApiError {
     ApiError::new(ErrorCode::RateLimited).detail(format!("too many {what}; wait a few minutes"))
 }
@@ -143,7 +161,7 @@ async fn authorize(
     Extension(limits): Extension<Arc<Limits>>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip(&state, request.headers(), request.extensions());
+    let (ip, site) = client_and_site(&state, request.headers(), request.extensions());
     let bytes = axum::body::to_bytes(request.into_body(), 4096)
         .await
         .map_err(|_| ApiError::new(ErrorCode::PayloadTooLarge))?;
@@ -164,10 +182,9 @@ async fn authorize(
             "at most 128 characters",
         )]));
     }
-    if limits.starts.count(&ip, START_WINDOW) >= MAX_STARTS {
+    if !limits.allow_start(&ip, site.as_deref()) {
         return Err(rate_limited("sign-in requests"));
     }
-    limits.starts.add(&ip);
     let hint = body.client_hint.filter(|h| !h.trim().is_empty());
     let repo = DeviceRepo::new(state.pool.clone());
     for _ in 0..5 {
@@ -358,4 +375,24 @@ pub async fn page(Query(query): Query<PageQuery>) -> Response {
              Approving gives that device full access to your account.</p>"
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, MAX_STARTS, SITE_FACTOR};
+
+    #[test]
+    fn the_networks_of_one_site_share_a_limit_of_starts() {
+        let limits = Limits::default();
+        let site = Some("2001:db8:1::/48");
+        for net in 0..SITE_FACTOR {
+            let key = format!("2001:db8:1:{net}::/64");
+            for _ in 0..MAX_STARTS {
+                assert!(limits.allow_start(&key, site));
+            }
+            assert!(!limits.allow_start(&key, site));
+        }
+        assert!(!limits.allow_start("2001:db8:1:ff::/64", site));
+        assert!(limits.allow_start("2001:db8:2::/64", Some("2001:db8:2::/48")));
+    }
 }

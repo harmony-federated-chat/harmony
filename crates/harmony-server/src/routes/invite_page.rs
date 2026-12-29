@@ -306,6 +306,16 @@ pub(super) fn client_ip(state: &AppState, headers: &HeaderMap, extensions: &Exte
     client_key(state.config.trusted_proxy_hops, headers, extensions)
 }
 
+/// [`client_ip`], and the key of the site around it, where the address has one (IPv6).
+pub(super) fn client_and_site(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+) -> (String, Option<String>) {
+    let client = client(state.config.trusted_proxy_hops, headers, extensions);
+    (client.key, client.site)
+}
+
 /// [`client_ip`] behind `hops` proxies, for callers without the server's state.
 fn client_key(hops: usize, headers: &HeaderMap, extensions: &Extensions) -> String {
     client(hops, headers, extensions).key
@@ -327,7 +337,7 @@ const MAX_STARTS: usize = 60;
 /// The same for a private address, which may stand for every user of the server.
 const MAX_PRIVATE_STARTS: usize = 20 * MAX_STARTS;
 /// The networks of one site together may start this many times what one of them may.
-const SITE_FACTOR: usize = 10;
+pub(super) const SITE_FACTOR: usize = 10;
 const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Counts a start of `what` against the caller's address.
