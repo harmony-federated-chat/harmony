@@ -38,6 +38,8 @@ use crate::http::{BodyError, next_chunk};
 
 /// How long an upload slot is valid (spec §7).
 const SLOT_MS: i64 = 3_600_000;
+/// What an attachment counts at least: its row and file take room however small it is.
+const MIN_COUNTED_BYTES: i64 = 4096;
 /// Unattached uploads are deleted after this long (spec §7).
 const UNATTACHED_MS: i64 = 24 * 3_600_000;
 
@@ -146,14 +148,17 @@ async fn check_quota(
         .execute(&mut *db)
         .await?;
     let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+        "SELECT COALESCE(sum(GREATEST(size, $3)), 0)::bigint FROM chat_attachments \
          WHERE uploader = $1 AND (uploaded OR created_at >= $2)",
     )
     .bind(uploader)
     .bind(now_ms() - SLOT_MS)
+    .bind(MIN_COUNTED_BYTES)
     .fetch_one(db)
     .await?;
-    let needed = used.saturating_add(size).saturating_sub(limit);
+    let needed = used
+        .saturating_add(size.max(MIN_COUNTED_BYTES))
+        .saturating_sub(limit);
     if needed <= 0 {
         return Ok(());
     }
@@ -190,15 +195,16 @@ async fn check_server_quota(
         .execute(&mut *db)
         .await?;
     let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(size), 0)::bigint FROM chat_attachments \
+        "SELECT COALESCE(sum(GREATEST(size, $3)), 0)::bigint FROM chat_attachments \
          WHERE split_part(split_part(lower(uploader), '@', 2), ':', 1) = $1 \
          AND (uploaded OR created_at >= $2)",
     )
     .bind(domain)
     .bind(now_ms() - SLOT_MS)
+    .bind(MIN_COUNTED_BYTES)
     .fetch_one(db)
     .await?;
-    if used.saturating_add(size) > limit {
+    if used.saturating_add(size.max(MIN_COUNTED_BYTES)) > limit {
         return Err(ChatError::new(
             ChatCode::QuotaExceeded,
             "the attachment storage for your server is full on this server",

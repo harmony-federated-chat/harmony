@@ -36,22 +36,28 @@ async fn slot(w: &World, u: &User, cid: &str, size: usize) -> (StatusCode, Value
 
 #[tokio::test(flavor = "multi_thread")]
 async fn attachment_storage_has_a_quota_per_person() {
-    let w = world!(|c| c.max_attachment_storage_bytes = 1000);
+    let w = world!(|c| c.max_attachment_storage_bytes = 20_000);
     let (alice, bob) = (w.user(), w.user());
     let (_, general, group) = club(&w, &alice, &[&bob]).await;
-    let (s, first) = slot(&w, &alice, &general, 600).await;
+    let (s, first) = slot(&w, &alice, &general, 12_000).await;
     assert_eq!(s, StatusCode::CREATED, "{first}");
-    let (s, over) = slot(&w, &alice, &general, 500).await;
+    let (s, over) = slot(&w, &alice, &general, 10_000).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{over}");
     assert_eq!(code(&over), "QUOTA_EXCEEDED");
     let details = &over["error"]["details"];
     assert_eq!(
         (&details["used"], &details["limit"], &details["needed"]),
-        (&json!(600), &json!(1000), &json!(100)),
+        (&json!(12_000), &json!(20_000), &json!(2_000)),
         "{over}"
     );
-    assert_eq!(slot(&w, &alice, &general, 400).await.0, StatusCode::CREATED);
-    assert_eq!(slot(&w, &bob, &general, 600).await.0, StatusCode::CREATED);
+    assert_eq!(
+        slot(&w, &alice, &general, 8_000).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        slot(&w, &bob, &general, 12_000).await.0,
+        StatusCode::CREATED
+    );
 
     // A deleted message's files stop counting at once.
     let mut env = w.envelope(&alice, &general, &group, 0);
@@ -74,12 +80,15 @@ async fn attachment_storage_has_a_quota_per_person() {
     );
     let (s, body) = w.delete(&alice, &path).await;
     assert!(s.is_success(), "{body}");
-    assert_eq!(slot(&w, &alice, &general, 600).await.0, StatusCode::CREATED);
+    assert_eq!(
+        slot(&w, &alice, &general, 12_000).await.0,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_requests_do_not_pass_the_quota() {
-    let w = world!(|c| c.max_attachment_storage_bytes = 1000);
+    let w = world!(|c| c.max_attachment_storage_bytes = 15_000);
     let alice = w.user();
     let (_, general, _) = club(&w, &alice, &[]).await;
     let mut tasks = tokio::task::JoinSet::new();
@@ -92,7 +101,7 @@ async fn parallel_requests_do_not_pass_the_quota() {
         .header("authorization", format!("Bearer {}", alice.token))
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
-            json!({ "size": 300, "sha256": "A".repeat(43) }).to_string(),
+            json!({ "size": 5000, "sha256": "A".repeat(43) }).to_string(),
         ))
         .unwrap();
         tasks.spawn(async move { tower::ServiceExt::oneshot(app, request).await.unwrap() });
@@ -725,7 +734,7 @@ async fn a_message_keeps_a_limited_number_of_edits_read_in_pages() {
 async fn another_servers_accounts_share_one_storage_total() {
     let w = world!(|c| {
         c.max_images_per_server = 2;
-        c.max_attachment_storage_per_server_bytes = 3000;
+        c.max_attachment_storage_per_server_bytes = 9000;
     });
     // A server of its own for this run: the database is shared.
     let domain = format!("q{}.example", w.user().session);
@@ -737,6 +746,15 @@ async fn another_servers_accounts_share_one_storage_total() {
     }
     let (s, body) = post_image(&w, &ported).await;
     assert_eq!(code(&body), "LIMIT_REACHED", "{s} {body}");
+    // One that nothing refers to any more is still kept here, so it counts.
+    run(
+        &w,
+        "UPDATE chat_images SET unused_since = 1, created_at = 0 WHERE owner = $1",
+        &[&one.fid],
+    )
+    .await;
+    let (s, body) = post_image(&w, &ported).await;
+    assert_eq!(code(&body), "LIMIT_REACHED", "{s} {body}");
     for u in [w.user(), w.user(), w.user()] {
         let (s, body) = post_image(&w, &u).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
@@ -745,11 +763,72 @@ async fn another_servers_accounts_share_one_storage_total() {
     let owner = w.user();
     let (_, general, _) = club(&w, &owner, &[&one, &two, &ported]).await;
     for u in [&one, &two] {
-        let (s, body) = slot(&w, u, &general, 1500).await;
+        let (s, body) = slot(&w, u, &general, 4500).await;
         assert_eq!(s, StatusCode::CREATED, "{body}");
     }
     let (s, body) = slot(&w, &ported, &general, 1).await;
     assert_eq!(code(&body), "QUOTA_EXCEEDED", "{s} {body}");
-    let (s, body) = slot(&w, &owner, &general, 5000).await;
+    let (s, body) = slot(&w, &owner, &general, 50_000).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// A tiny file takes a row, a file and its metadata all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_attachment_counts_as_four_kib() {
+    let w = world!(|c| c.max_attachment_storage_bytes = 10_000);
+    let alice = w.user();
+    let (_, general, _) = club(&w, &alice, &[]).await;
+    for _ in 0..2 {
+        let (s, body) = slot(&w, &alice, &general, 1).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+    }
+    let (s, body) = slot(&w, &alice, &general, 1).await;
+    assert_eq!(code(&body), "QUOTA_EXCEEDED", "{s} {body}");
+    assert_eq!(body["error"]["details"]["used"], 8192, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_owner_is_refused_before_the_picture_is_decoded() {
+    let w = world!();
+    let bob = w.user();
+    for n in 0..200 {
+        stored_image(&w, &format!("EARLY{}{n}", bob.session), &bob.fid, 0).await;
+    }
+    let broken = b"\x89PNG\r\n\x1a\nbroken".to_vec();
+    let (status, _, bytes) = w
+        .raw(
+            Some(&bob),
+            "POST",
+            "/images",
+            Some("image/png"),
+            broken,
+            &[],
+        )
+        .await;
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(code(&body), "LIMIT_REACHED", "{status} {body}");
+}
+
+/// The counts per server have indexes of their own expression.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counts_per_server_can_use_an_index() {
+    let w = world!();
+    for (table, column, index) in [
+        ("chat_images", "owner", "chat_images_server"),
+        ("chat_attachments", "uploader", "chat_attachments_server"),
+    ] {
+        let mut tx = w.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::query_scalar(&format!(
+            "EXPLAIN SELECT count(*) FROM {table} \
+             WHERE split_part(split_part(lower({column}), '@', 2), ':', 1) = 'x.example'"
+        ))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert!(plan.join("\n").contains(index), "{plan:?}");
+    }
 }

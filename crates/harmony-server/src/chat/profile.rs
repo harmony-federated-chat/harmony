@@ -4,7 +4,11 @@
 //! Provider-side data of an actor: profile, space list, blocks, public images and inbox
 //! (spec §5.2, §5.6, §5.12, §5.13).
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 
 use axum::{
@@ -708,16 +712,24 @@ async fn unblock(
 }
 
 /// Pictures decoded at once, over all uploads of the process: one may take some hundred MiB.
-const DECODING_AT_ONCE: usize = 2;
+const DECODING_AT_ONCE: usize = 1;
+/// Decodes the accounts of one other server may have waiting or running; an account has one.
+const DECODES_PER_SERVER: usize = 3;
 static DECODING: Semaphore = Semaphore::const_new(DECODING_AT_ONCE);
 /// How long an upload waits for its turn.
 const DECODING_WAIT: Duration = Duration::from_secs(20);
 
-/// Runs `work`, which decodes an uploaded picture, off the async threads and in its turn.
+/// Runs `work`, which decodes an uploaded picture, off the async threads and in its turn. The
+/// `claim` lasts as long as the work.
 pub(crate) async fn decoding<T: Send + 'static>(
+    claim: DecodeClaim,
     work: impl FnOnce() -> ChatResult<T> + Send + 'static,
 ) -> ChatResult<T> {
-    in_turn(&DECODING, DECODING_WAIT, work).await
+    in_turn(&DECODING, DECODING_WAIT, move || {
+        let _claim = claim;
+        work()
+    })
+    .await
 }
 
 async fn in_turn<T: Send + 'static>(
@@ -738,6 +750,66 @@ async fn in_turn<T: Send + 'static>(
     .map_err(|_| ChatError::new(ChatCode::Internal, "image processing failed"))?
 }
 
+/// The decodes waiting or running: whose, and their server if that is another one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Decodes(Arc<Mutex<HashMap<String, Option<String>>>>);
+
+/// One account's place in the queue, given up when dropped.
+#[derive(Debug)]
+pub(crate) struct DecodeClaim {
+    decodes: Decodes,
+    fid: String,
+}
+
+impl Decodes {
+    /// Claims the place of `fid`, of `server` if that is another one. Refused at once, so that
+    /// a few accounts cannot fill the queue.
+    pub(crate) fn claim(&self, fid: &str, server: Option<String>) -> ChatResult<DecodeClaim> {
+        let mut claimed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let server_full = server.as_ref().is_some_and(|domain| {
+            claimed.values().flatten().filter(|d| *d == domain).count() >= DECODES_PER_SERVER
+        });
+        if claimed.contains_key(fid) || server_full {
+            return Err(ChatError::rate_limited(5));
+        }
+        claimed.insert(fid.to_owned(), server);
+        Ok(DecodeClaim {
+            decodes: self.clone(),
+            fid: fid.to_owned(),
+        })
+    }
+}
+
+impl Drop for DecodeClaim {
+    fn drop(&mut self) {
+        self.decodes
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.fid);
+    }
+}
+
+/// Whether decoding a JPEG of `size` pixels and `output` decoded bytes stays within bounds. A
+/// progressive one also holds two bytes per pixel and component while it is decoded.
+fn jpeg_fits(bytes: &[u8], size: (u32, u32), channels: u8, output: u64) -> bool {
+    // The progressive frame marker, wherever it is: nothing that reads the file differently from
+    // the decoder can miss it. Its header names the number of components.
+    let components = bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, marker)| *marker == [0xff, 0xc2])
+        .map(|(at, _)| match bytes.get(at + 9) {
+            Some(&n @ 1..=4) => n.max(channels),
+            _ => channels,
+        })
+        .max();
+    let coefficients = components.map_or(0, |n| {
+        u64::from(size.0) * u64::from(size.1) * u64::from(n) * 2
+    });
+    output + coefficients <= MAX_JPEG_NEED
+}
+
 /// Longest side of a stored public image (spec §5.12).
 const MAX_IMAGE_SIDE: u32 = 1024;
 /// Decoder limits: nobody needs a profile picture above 8192 px, and a small file can declare
@@ -745,6 +817,8 @@ const MAX_IMAGE_SIDE: u32 = 1024;
 const MAX_DECODE_SIDE: u32 = 8192;
 /// Room for 8192×8192 in RGB, or a 50 megapixel picture with alpha.
 const MAX_DECODE_ALLOC: u64 = 192 * 1024 * 1024;
+/// What decoding one JPEG may need, its coefficients included.
+const MAX_JPEG_NEED: u64 = 512 * 1024 * 1024;
 
 /// Decodes an uploaded PNG, JPEG or WebP (first frame), applies its orientation, scales it to
 /// fit 1024 px and encodes it as lossless WebP. Nothing of the original container survives, so
@@ -769,7 +843,15 @@ pub(crate) fn reencode_to(bytes: &[u8], max_side: u32) -> ChatResult<Vec<u8>> {
         .into_decoder()
         .map_err(|_| bad("the image cannot be decoded or is too large"))?;
     // The limits above do not count the decoded picture itself.
-    if decoder.total_bytes() > MAX_DECODE_ALLOC {
+    if decoder.total_bytes() > MAX_DECODE_ALLOC
+        || (bytes.starts_with(&[0xFF, 0xD8])
+            && !jpeg_fits(
+                bytes,
+                decoder.dimensions(),
+                decoder.color_type().channel_count(),
+                decoder.total_bytes(),
+            ))
+    {
         return Err(bad("the image cannot be decoded or is too large"));
     }
     let orientation = decoder.orientation().ok();
@@ -844,8 +926,16 @@ async fn upload_image(
             "does not match the image content",
         ));
     }
+    let claim = state
+        .decodes()
+        .claim(&caller.fid, util::foreign_domain(&state, &caller.fid))?;
+    // Who is at a limit is told before the work; the count that holds is made with the insert.
+    let mut tx = state.pool().begin().await?;
+    check_image_count(&mut tx, &caller.fid).await?;
+    check_server_image_count(&state, &mut tx, &caller.fid).await?;
+    tx.rollback().await?;
     // Decoding is CPU work and the input is untrusted: off the async threads.
-    let clean = decoding(move || reencode(&body)).await?;
+    let clean = decoding(claim, move || reencode(&body)).await?;
     let id = ulid();
     let mut tx = state.pool().begin().await?;
     check_image_count(&mut tx, &caller.fid).await?;
@@ -887,8 +977,8 @@ async fn check_image_count(db: &mut PgConnection, owner: &str) -> ChatResult<()>
 }
 
 /// Refuses another image to the actors of another server that together keep as many as one
-/// server may. Counts like [`check_image_count`]; call it after that one, so that the two locks
-/// are always taken in this order.
+/// server may. Every stored one counts, also those nothing refers to: they are kept here for a
+/// while. Call it after [`check_image_count`], so that the two locks are taken in one order.
 async fn check_server_image_count(
     state: &ChatState,
     db: &mut PgConnection,
@@ -905,12 +995,10 @@ async fn check_server_image_count(
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_images i \
          WHERE split_part(split_part(lower(owner), '@', 2), ':', 1) = $1 \
-         AND (unused_since IS NULL OR created_at > $2) \
          AND NOT EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id) \
          AND NOT EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id)",
     )
     .bind(domain)
-    .bind(now_ms() - DAY_MS)
     .fetch_one(db)
     .await?;
     if count >= limit {
@@ -1108,7 +1196,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{DECODING_AT_ONCE, in_turn, reencode};
+    use super::{DECODING_AT_ONCE, Decodes, in_turn, jpeg_fits, reencode};
     use crate::chat::ChatCode;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1186,5 +1274,47 @@ mod tests {
         // 512 MiB decoded, within the sides that are allowed.
         let err = reencode(&png_header(8192, 16, 6)).unwrap_err();
         assert!(format!("{err:?}").contains("too large"), "{err:?}");
+    }
+
+    #[test]
+    fn an_account_has_one_decode_and_a_server_three() {
+        let decodes = Decodes::default();
+        let server = || Some("far.example".to_owned());
+        let first = decodes.claim("a@far.example", server()).unwrap();
+        let err = decodes.claim("a@far.example", server()).unwrap_err();
+        assert_eq!(err.code(), ChatCode::RateLimited);
+        let _b = decodes.claim("b@far.example", server()).unwrap();
+        let _c = decodes.claim("c@far.example", server()).unwrap();
+        assert!(decodes.claim("d@far.example:1", server()).is_err());
+        // People of this server are not counted together.
+        let _locals: Vec<_> = (0..8)
+            .map(|n| decodes.claim(&format!("u{n}@here.example"), None).unwrap())
+            .collect();
+        drop(first);
+        assert!(decodes.claim("d@far.example", server()).is_ok());
+    }
+
+    /// The start of a JPEG: the frame header with marker `sof`.
+    fn jpeg_frame(sof: u8, width: u16, height: u16, components: u8) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, sof, 0, 8 + 3 * components, 8];
+        out.extend(height.to_be_bytes());
+        out.extend(width.to_be_bytes());
+        out.push(components);
+        for n in 0..components {
+            out.extend([n + 1, 0x11, 0]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_progressive_jpeg_counts_its_coefficients_too() {
+        let fits = |sof, w: u16, h: u16| {
+            let output = u64::from(w) * u64::from(h) * 3;
+            jpeg_fits(&jpeg_frame(sof, w, h, 3), (w.into(), h.into()), 3, output)
+        };
+        // A 50 megapixel photo.
+        assert!(fits(0xc2, 8160, 6120));
+        assert!(fits(0xc0, 8192, 8192));
+        assert!(!fits(0xc2, 8192, 8192));
     }
 }

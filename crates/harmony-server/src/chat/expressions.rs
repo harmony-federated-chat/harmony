@@ -306,6 +306,44 @@ async fn list(
     ))
 }
 
+/// Refuses a picture for a community that has no room for it, before it is decoded; the count
+/// that holds is made with the insert. A GIF or WebP may turn out animated or not.
+async fn check_room(
+    state: &ChatState,
+    community_id: &str,
+    kind: Kind,
+    mime: &str,
+) -> ChatResult<()> {
+    let (full, what) = match kind {
+        Kind::Emoji => {
+            let (still, animated): (i64, i64) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE NOT animated), count(*) FILTER (WHERE animated) \
+                 FROM chat_emoji WHERE community_id = $1",
+            )
+            .bind(community_id)
+            .fetch_one(state.pool())
+            .await?;
+            let still_full = still >= MAX_EMOJI_PER_KIND;
+            (
+                still_full && (mime == "image/png" || animated >= MAX_EMOJI_PER_KIND),
+                "emoji per community",
+            )
+        }
+        Kind::Sticker => {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM chat_stickers WHERE community_id = $1")
+                    .bind(community_id)
+                    .fetch_one(state.pool())
+                    .await?;
+            (count >= MAX_STICKERS, "stickers per community")
+        }
+    };
+    if full {
+        return Err(ChatError::limit(what));
+    }
+    Ok(())
+}
+
 async fn create(
     state: &ChatState,
     caller: &Caller,
@@ -345,8 +383,13 @@ async fn create(
             "does not match the image content",
         ));
     }
+    let claim = state
+        .decodes()
+        .claim(&caller.fid, util::foreign_domain(state, &caller.fid))?;
+    check_room(state, community_id, kind, actual).await?;
     let max_side = kind.max_side();
-    let prepared = profile::decoding(move || prepare(body.to_vec(), actual, max_side)).await?;
+    let prepared =
+        profile::decoding(claim, move || prepare(body.to_vec(), actual, max_side)).await?;
 
     let id = ulid();
     let now = now_ms();

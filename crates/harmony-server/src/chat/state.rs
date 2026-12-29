@@ -209,6 +209,7 @@ struct Inner {
     settings: ChatConfig,
     admins: Arc<dyn super::creation::ServerAdmins>,
     uploads: std::sync::Mutex<HashMap<String, String>>,
+    decodes: super::profile::Decodes,
     limiter: RateLimiter,
     /// When the unused public images were last looked for.
     images_swept: std::sync::Mutex<Option<std::time::Instant>>,
@@ -248,6 +249,7 @@ impl ChatState {
                 admins: services.admins,
                 limiter: RateLimiter::default(),
                 uploads: std::sync::Mutex::default(),
+                decodes: super::profile::Decodes::default(),
                 images_swept: std::sync::Mutex::default(),
                 presence: super::presence::PresenceHub::default(),
                 receipts: super::receipts::ReceiptHub::default(),
@@ -263,6 +265,11 @@ impl ChatState {
     /// The gateway, to end sessions; `None` while the server shuts down.
     pub(crate) fn gateway(&self) -> Option<crate::gateway::GatewayState> {
         self.inner.gateway.get()
+    }
+
+    /// The pictures waiting to be decoded or being decoded.
+    pub(crate) fn decodes(&self) -> &super::profile::Decodes {
+        &self.inner.decodes
     }
 
     /// The attachment uploads running now: the slot and whose it is.
