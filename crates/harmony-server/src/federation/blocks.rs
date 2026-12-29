@@ -103,9 +103,10 @@ pub async fn put(
     // Spawned: a caller that goes away must not leave the block half applied.
     let (state, note, by) = (state.clone(), note.map(str::to_owned), by.to_owned());
     let task = tokio::spawn(async move {
-        let block: Block = {
+        // Held until everybody is cut off: a quick unblock must not overtake that.
+        let (block, shut, keys) = {
             let _changing = state.federation.blocking.lock().await;
-            let block = sqlx::query_as(
+            let block: Block = sqlx::query_as(
                 "INSERT INTO server_blocks (domain, subdomains, note, created_by, created_at) \
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT (domain) DO UPDATE SET \
                  subdomains = EXCLUDED.subdomains, note = EXCLUDED.note, \
@@ -120,9 +121,10 @@ pub async fn put(
             .fetch_one(&state.pool)
             .await?;
             reload(&state).await?;
-            block
+            let (shut, keys) = cut(&state).await?;
+            (block, shut, keys)
         };
-        enforce(&state).await?;
+        announce(&state, &shut, &keys).await?;
         Ok(block)
     });
     task.await.map_err(|err| {
@@ -191,17 +193,29 @@ pub async fn end_connections(state: &AppState) -> Vec<SessionKey> {
 ///
 /// The database error.
 pub async fn enforce(state: &AppState) -> Result<(), sqlx::Error> {
-    let (shut, keys) = cut(state).await?;
+    let (shut, keys) = {
+        let _changing = state.federation.blocking.lock().await;
+        cut(state).await?
+    };
+    announce(state, &shut, &keys).await
+}
+
+/// Tells the extensions of those [`cut`] shut out.
+async fn announce(
+    state: &AppState,
+    shut: &[String],
+    keys: &[SessionKey],
+) -> Result<(), sqlx::Error> {
     let Some(hooks) = state.gateway.hooks() else {
         return Ok(());
     };
-    for key in &keys {
+    for key in keys {
         hooks.device_shut_out(key).await;
     }
     // Once for each group, however many of its members are gone.
     let groups: Vec<String> =
         sqlx::query_scalar("SELECT DISTINCT group_id FROM chat_group_members WHERE fid = ANY($1)")
-            .bind(&shut)
+            .bind(shut)
             .fetch_all(&state.pool)
             .await?;
     for group in groups {
@@ -217,10 +231,11 @@ pub async fn enforce(state: &AppState) -> Result<(), sqlx::Error> {
 ///
 /// The database error.
 pub async fn cut_off(state: &AppState) -> Result<(), sqlx::Error> {
+    let _changing = state.federation.blocking.lock().await;
     cut(state).await.map(drop)
 }
 
-/// Returns who is shut out of what is stored, and the sessions that were ended.
+/// With `blocking` held. Returns who is shut out of what is stored, and the sessions that were ended.
 async fn cut(state: &AppState) -> Result<(Vec<String>, Vec<SessionKey>), sqlx::Error> {
     let fids: Vec<String> = sqlx::query_scalar(
         "SELECT fid FROM foreign_sessions WHERE revoked_at IS NULL \

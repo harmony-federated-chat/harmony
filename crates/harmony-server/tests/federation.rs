@@ -621,6 +621,36 @@ async fn a_block_during_a_re_check_does_not_retire_devices_for_good() {
     }
 }
 
+// The block ends the sessions itself: the continuity sweep leaves them alone, also one it has
+// read before the block reached the table.
+#[tokio::test]
+async fn the_continuity_sweep_leaves_a_blocked_servers_sessions_alone() {
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    fsat(&b, &alice).await;
+    // In a continuity mode, from which an unusable certificate would lead to baseline.
+    sqlx::query("UPDATE foreign_sessions SET continuity = 'restricted'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    b.state
+        .federation
+        .policy
+        .set_added([("a.test".to_owned(), true)]);
+    assert_eq!(
+        harmony_server::federation::continuity::sweep(&b.state).await,
+        0
+    );
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM foreign_sessions \
+         WHERE continuity <> 'restricted' OR revoked_at IS NOT NULL",
+    )
+    .fetch_one(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(marked, 0);
+}
+
 #[tokio::test]
 async fn the_home_server_tells_the_actors_other_sessions_of_an_invalidation() {
     use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};

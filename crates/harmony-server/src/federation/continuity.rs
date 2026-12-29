@@ -239,8 +239,16 @@ pub async fn sweep(state: &AppState) -> usize {
                 let _ = federation.sessions.revoke(s.id, "token expired", now).await;
                 continue;
             }
+            // A blocked server's sessions are ended by the block.
+            if !federation.policy.permits(&s.fid.host()) {
+                continue;
+            }
             let before = state_of(&s);
             let facts = facts_for(&federation.resolver, &s).await;
+            // Asked again: the block may have come while the home server was asked.
+            if !federation.policy.permits(&s.fid.host()) {
+                continue;
+            }
             let after = before.next(&facts);
             if after != before && transition(state, &s, before, after).await {
                 changed += 1;

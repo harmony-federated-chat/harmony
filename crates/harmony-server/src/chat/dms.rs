@@ -326,14 +326,34 @@ async fn update(
     Ok(Json(json))
 }
 
-/// Deletes a DM that was only a request from people of a blocked server.
+/// Deletes a DM that is only a request from people of a blocked server, if it still is.
 pub(super) async fn drop_request(state: &ChatState, cid: &str) -> ChatResult<()> {
-    let everyone = access::dm_all_recipients(state.pool(), cid).await?;
-    super::attachments::remove_files_where(state, "channel_id = $1", &cid.to_owned()).await?;
+    let mut tx = state.pool().begin().await?;
+    // Held, so that nobody accepts while the DM goes.
+    let people: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT fid, accepted FROM chat_dm_recipients WHERE channel_id = $1 FOR UPDATE",
+    )
+    .bind(cid)
+    .fetch_all(&mut *tx)
+    .await?;
+    let waits = people.iter().any(|(_, accepted)| !accepted)
+        && people.iter().any(|(_, accepted)| *accepted)
+        && !(people.iter()).any(|(fid, accepted)| *accepted && access::server_admits(state, fid));
+    if !waits {
+        return Ok(());
+    }
+    let files: Vec<String> =
+        sqlx::query_scalar("DELETE FROM chat_attachments WHERE channel_id = $1 RETURNING id")
+            .bind(cid)
+            .fetch_all(&mut *tx)
+            .await?;
     sqlx::query("DELETE FROM chat_channels WHERE id = $1")
         .bind(cid)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    super::attachments::remove_files(state, &files).await;
+    let everyone: Vec<String> = people.into_iter().map(|(fid, _)| fid).collect();
     state
         .publish(
             &everyone,

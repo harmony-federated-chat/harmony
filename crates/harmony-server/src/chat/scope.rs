@@ -606,7 +606,7 @@ pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeS
 async fn legacy_devices(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT fid, session_id FROM chat_devices d WHERE fid = ANY($1) AND NOT retired \
-         AND legacy AND NOT approved AND NOT EXISTS \
+         AND NOT shut_out AND legacy AND NOT approved AND NOT EXISTS \
          (SELECT 1 FROM chat_devices o WHERE o.fid = d.fid AND o.approved)",
     )
     .bind(fids)

@@ -18,9 +18,10 @@ use axum::http::StatusCode;
 use chat_support::{User, World, code};
 use harmony_core::fid::Fid;
 use harmony_server::{
+    AppState,
     chat::{Target, b64u, migration::ChatMigration},
     federation::{CertBundle, PeerError, Peers, blocks},
-    gateway::BoxFuture,
+    gateway::{BoxFuture, ServiceHooks},
     migration::MigrationHooks,
 };
 use serde_json::{Value, json};
@@ -615,4 +616,91 @@ async fn no_push_retry_reaches_somebody_of_a_blocked_server() {
 /// A public key a push payload can be encrypted to.
 fn p256_public() -> String {
     b64u(&harmony_e2ee::webpush::generate_subscription_keys(&mut rand::rngs::OsRng).public)
+}
+
+#[tokio::test]
+async fn a_leaf_from_before_approvals_is_not_kept_for_a_device_that_was_shut_out() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, &id, &bob).await;
+    w.join_roster(&gid, &bob, 0).await;
+    w.online(&alice).await;
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // As after an unblock: admitted again, the device has not signed in since.
+    sqlx::query(
+        "UPDATE chat_devices SET legacy = true, approved = false, shut_out = true WHERE fid = $1",
+    )
+    .bind(&bob.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.events.clear();
+    w.handle.reconcile_actor(&alice.fid).await.unwrap();
+    let lease = reconcile_lease(&w, &alice).expect("a removal lease");
+    assert_eq!(lease["remove"][0]["fid"], bob.fid.as_str(), "{lease}");
+}
+
+#[tokio::test]
+async fn a_request_accepted_since_it_was_listed_is_not_dropped() {
+    let w = world!();
+    let evil = domain();
+    let (alice, mallory) = (w.user(), w.user_on(&evil));
+    block(&w, &evil).await;
+    let waiting = stored_dm(&w, &[&mallory], &[&alice]).await;
+    let accepted = stored_dm(&w, &[&mallory, &alice], &[&w.user()]).await;
+    for id in [&waiting, &accepted] {
+        w.handle.request_dropped(id).await;
+    }
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_channels WHERE id = ANY($1)")
+        .bind(vec![waiting, accepted.clone()])
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [accepted]);
+}
+
+/// Tries to lift the block while it is still being applied, and notes whether that got through.
+struct UnblockMeanwhile {
+    state: AppState,
+    domain: String,
+    got_through: Arc<AtomicUsize>,
+}
+
+impl ServiceHooks for UnblockMeanwhile {
+    fn request_dropped<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let lift = blocks::delete(&self.state, &self.domain);
+            if tokio::time::timeout(std::time::Duration::from_millis(300), lift)
+                .await
+                .is_ok()
+            {
+                self.got_through.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_unblock_waits_until_the_block_has_cut_off() {
+    let w = world!();
+    let evil = domain();
+    let (alice, mallory) = (w.user(), w.user_on(&evil));
+    stored_dm(&w, &[&mallory], &[&alice]).await;
+    let got_through = Arc::new(AtomicUsize::new(0));
+    w.state.gateway.set_hooks(Arc::new(UnblockMeanwhile {
+        state: w.state.clone(),
+        domain: evil.clone(),
+        got_through: got_through.clone(),
+    }));
+    blocks::put(&w.state, &evil, true, None, "boss")
+        .await
+        .unwrap();
+    assert_eq!(got_through.load(Ordering::SeqCst), 0);
 }
