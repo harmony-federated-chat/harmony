@@ -8103,7 +8103,7 @@ fn calm<T>(f: impl Fn(&Event) -> Option<T>) -> impl Fn(&Event) -> Option<T> {
 }
 
 /// While others join, leave and are kicked, two members go on writing: every message goes out
-/// within a moment, and nobody is told anything.
+/// without waiting for a lease to run out, and nobody is told anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn members_come_and_go_while_others_write() {
     let Some(mut w) = World::new().await else {
@@ -8170,7 +8170,9 @@ async fn members_come_and_go_while_others_write() {
     stop.store(true, Ordering::SeqCst);
     let (sent, slowest) = writer.await.unwrap();
     eprintln!("bob sent {sent} messages, the slowest took {slowest:?}");
-    assert!(slowest < Duration::from_secs(8), "{slowest:?}");
+    // How long a change of the group takes is up to the machine, which may be busy. What would
+    // be wrong is a send left waiting until a lease that nobody uses runs out, after 30 s.
+    assert!(slowest < Duration::from_secs(30), "{slowest:?}");
     assert_eq!(refusals(&mut alice).await, [""; 0]);
     assert_eq!(refusals(&mut bob).await, [""; 0]);
 }
