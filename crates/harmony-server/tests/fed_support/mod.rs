@@ -348,10 +348,7 @@ impl Node {
         harmony_server::db::migrate(&pool).await.unwrap();
 
         let storage = tempfile::tempdir().unwrap();
-        let mut settings = vec![(
-            "HARMONY_CHAT_STORAGE_DIR",
-            storage.path().to_str().unwrap(),
-        )];
+        let mut settings = vec![("HARMONY_CHAT_STORAGE_DIR", storage.path().to_str().unwrap())];
         settings.extend_from_slice(extra);
         let config = config(domain, &settings);
         let key = SigningKey::generate(&mut rand::rngs::OsRng);
