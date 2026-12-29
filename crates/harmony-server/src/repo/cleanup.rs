@@ -44,6 +44,10 @@ pub async fn sweep_expired(pool: &PgPool) -> Result<(), sqlx::Error> {
         // A used code is kept for a day, so that a second use still ends its session.
         "DELETE FROM auth_codes WHERE expires_at < now() \
          AND (used_at IS NULL OR expires_at < now() - interval '1 day')",
+        // Sessions of other servers' actors, long expired. One moved to the baseline profile
+        // stays: a later key trial asks about it.
+        "DELETE FROM foreign_sessions WHERE expires_at < extract(epoch FROM now()) - 90 * 86400 \
+         AND continuity IS DISTINCT FROM 'baseline'",
     ] {
         sqlx::query(statement).execute(pool).await?;
     }

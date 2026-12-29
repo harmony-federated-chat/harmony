@@ -376,3 +376,39 @@ async fn a_flood_of_key_trials_pushes_the_oldest_challenges_out() {
         .await
         .unwrap();
 }
+
+/// A session of another server's actor that ran out long ago goes; one that says the actor was
+/// moved to the baseline profile is still asked about.
+#[tokio::test]
+async fn the_sweep_forgets_foreign_sessions_that_expired_long_ago() {
+    let Some(pool) = common::test_pool().await else {
+        return;
+    };
+    let tag = Uuid::new_v4().simple().to_string();
+    for (name, expired_days_ago, continuity) in [
+        ("long", 100_i64, None),
+        ("recent", 10, None),
+        ("baseline", 100, Some("baseline")),
+    ] {
+        sqlx::query(
+            "INSERT INTO foreign_sessions (id, fid, domain, session_id, cert_serial, token_hash, \
+             created_at, expires_at, checked_at, token_kind, continuity) \
+             VALUES ($1, $2, 'x.example', 's', '1', $3, 0, \
+             extract(epoch FROM now())::bigint - $4 * 86400, 0, 'fsat', $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(format!("{name}-{tag}@x.example"))
+        .bind(Uuid::new_v4().as_bytes().to_vec())
+        .bind(expired_days_ago)
+        .bind(continuity)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    harmony_server::repo::sweep_expired(&pool).await.unwrap();
+    for (name, kept) in [("long", false), ("recent", true), ("baseline", true)] {
+        let fid = format!("{name}-{tag}@x.example");
+        let found = exists(&pool, "foreign_sessions", "fid", &fid).await;
+        assert_eq!(found, kept, "{name}");
+    }
+}
