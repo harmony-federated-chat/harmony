@@ -30,10 +30,10 @@ as you and read your history. Every new sign-in is announced on your other devic
 (ML-KEM-768 with X25519) for both MLS and TLS. Identity certificates and message signatures carry
 both Ed25519 and ML-DSA-87, and both must verify.
 
-**Your account isn't locked to one server.** Harmony speaks [polyproto](https://polyproto.org),
-a federated identity protocol. People on different servers share the same communities and DMs.
-You can move your account to another server and keep your identity and your messages. If your home
-server goes down, you can keep chatting in communities hosted elsewhere until it's back.
+**You aren't locked in with everybody on one server.** Harmony speaks [polyproto](https://polyproto.org),
+a federated identity protocol. People on different servers share the same communities and DMs. If your
+home server goes down, you can keep chatting in communities hosted elsewhere until it's back. Moving an
+account to another server is not ready yet (see [the roadmap](#where-its-going)).
 
 **It feels like the chat app you already use.** Communities with categories and channels, roles
 with fine-grained permissions and per-channel overrides, invite links, DMs and group DMs,
@@ -49,7 +49,7 @@ libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 |---|---|
 | **Chat** | Communities, categories, text channels, roles and permissions, invites (with sign-up through an invite), DMs and group DMs, replies, reactions, mentions, attachments with thumbnails, typing, presence, read state, folders in the server list |
 | **Privacy and security** | MLS end-to-end encryption everywhere, device approval, sign-in notices, encrypted key backup with a recovery code, verifiable abuse reports, personas (a separate profile per community or DM) |
-| **Federation and accounts** | Communities and DMs across servers, account migration with identity and history, continuity while a home server is down, sign-in through your server's identity provider (Pocket ID, with passkeys) |
+| **Federation and accounts** | Communities and DMs across servers, continuity while a home server is down, sign-in through your server's identity provider (Pocket ID, with passkeys) |
 | **For admins and developers** | Bots with API keys, device sign-in flow, polyproto extensions, user management synced from Pocket ID over SCIM, an admin API |
 | **Voice** | Voice channels and calls with video and screen sharing, end-to-end encrypted |
 | **More chat** | Threads and forums, pins, custom emoji and stickers, custom status, webhooks and slash commands, push notifications |
@@ -94,7 +94,8 @@ Then open the web client in a browser, or build the desktop app from
 
 In no fixed order:
 
-- blocking and reporting whole servers from the admin panel;
+- moving your account to another server, with your messages;
+- reporting bad servers, and servers that warn each other about them;
 - easier set-up and upkeep of a server with [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy);
 - an Android app, and the desktop app on macOS;
 - a bridge to Discord, so that a community can move over gradually.
