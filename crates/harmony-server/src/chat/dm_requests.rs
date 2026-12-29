@@ -303,6 +303,12 @@ pub(crate) async fn deliver(
     let direct = skips_request(state, recipient, &caller.fid).await?;
     // The provider, not the sender, says which kind it is.
     let kind = if direct { "dm" } else { "dm.request" };
+    // One request at a time per recipient, or those that arrive together pass the caps.
+    let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("inbox:{recipient}"))
+        .execute(&mut *tx)
+        .await?;
     // Each kind has its own places, or strangers' requests would shut out everybody else; and
     // strangers cannot fill the direct ones for somebody the recipient knows.
     let (waiting, from_sender, known): (i64, i64, bool) = sqlx::query_as(
@@ -313,7 +319,7 @@ pub(crate) async fn deliver(
     .bind(recipient)
     .bind(&caller.fid)
     .bind(kind)
-    .fetch_one(state.pool())
+    .fetch_one(&mut *tx)
     .await?;
     let full = waiting >= i64::from(settings.dm_requests_pending_max);
     let too_many = from_sender >= i64::from(settings.dm_request_per_sender_hour);
@@ -321,12 +327,14 @@ pub(crate) async fn deliver(
     let server_full = match &server {
         Some(domain) if !direct && !known => {
             let held: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM chat_inbox WHERE fid = $1 AND kind = 'dm.request' \
-                 AND split_part(split_part(lower(from_fid), '@', 2), ':', 1) = $2",
+                "SELECT count(*) FROM chat_inbox i WHERE fid = $1 AND kind = 'dm.request' \
+                 AND split_part(split_part(lower(from_fid), '@', 2), ':', 1) = $2 \
+                 AND NOT EXISTS (SELECT 1 FROM chat_dm_consent c \
+                     WHERE c.fid = i.fid AND c.peer = i.from_fid)",
             )
             .bind(recipient)
             .bind(domain)
-            .fetch_one(state.pool())
+            .fetch_one(&mut *tx)
             .await?;
             held >= MAX_REQUESTS_PER_SERVER
         }
@@ -352,8 +360,9 @@ pub(crate) async fn deliver(
     .bind(now)
     .bind(channel_type)
     .bind(&request)
-    .execute(state.pool())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let item = item_json(
         state,
         &id,

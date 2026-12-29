@@ -1072,3 +1072,62 @@ async fn requests_of_strangers_expire_after_thirty_days() {
     let left = inbox(&w, &bob).await;
     assert_eq!(left.len(), 1, "{left:?}");
 }
+
+#[tokio::test]
+async fn known_senders_do_not_use_a_servers_places() {
+    let w = world!();
+    let domain = format!("p{}.example", w.user().session);
+    let bob = w.user();
+    let friend = w.user_on(&domain);
+    remote_request(&w, &friend, &bob).await;
+    for _ in 0..49 {
+        remote_request(&w, &w.user_on(&domain), &bob).await;
+    }
+    // Ignored ones are still held.
+    sqlx::query("UPDATE chat_inbox SET ignored = true WHERE fid = $1")
+        .bind(&bob.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    remote_request(&w, &w.user_on(&domain), &bob).await;
+    assert_eq!(waiting(&w, &bob).await, 50);
+    sqlx::query(
+        "INSERT INTO chat_dm_consent (fid, peer, source, created_at) VALUES ($1, $2, 'test', 0)",
+    )
+    .bind(&bob.fid)
+    .bind(&friend.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    remote_request(&w, &w.user_on(&domain), &bob).await;
+    assert_eq!(waiting(&w, &bob).await, 51);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_that_arrive_together_do_not_pass_the_cap() {
+    let w = world!(|c| c.dm_requests_pending_max = 3);
+    let bob = w.user();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let from = w.user_on("crowd.example");
+        let app = w.app.clone();
+        let request = axum::http::Request::post(format!(
+            "{}/inbox/{}",
+            harmony_server::chat::BASE_PATH,
+            bob.fid
+        ))
+        .header("authorization", format!("Bearer {}", from.token))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({ "kind": "dm.request", "host": "crowd.example", "channel_id": ulid(),
+                    "channel_type": "dm", "request": sealed() })
+            .to_string(),
+        ))
+        .unwrap();
+        tasks.spawn(async move { tower::ServiceExt::oneshot(app, request).await.unwrap() });
+    }
+    for answer in tasks.join_all().await {
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(waiting(&w, &bob).await, 3);
+}
