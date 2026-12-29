@@ -83,12 +83,13 @@ async fn memberships(
 }
 
 /// Moves memberships, roles, ownership and read states from `old` to `new` in the communities
-/// where `new` is not a member yet. Returns those communities.
+/// where `new` is not a member yet and not banned. Returns those communities.
 async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<String>> {
     let mut tx = state.pool().begin().await?;
     let communities: Vec<String> = sqlx::query_scalar(
         "SELECT community_id FROM chat_members WHERE fid = $1 AND community_id NOT IN \
-         (SELECT community_id FROM chat_members WHERE fid = $2) ORDER BY community_id",
+         (SELECT community_id FROM chat_members WHERE fid = $2 \
+          UNION SELECT community_id FROM chat_bans WHERE fid = $2) ORDER BY community_id",
     )
     .bind(old)
     .bind(new)

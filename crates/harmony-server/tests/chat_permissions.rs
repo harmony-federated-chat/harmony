@@ -1182,3 +1182,33 @@ async fn a_reaction_has_a_sample_for_each_picture() {
         (&json!(5), vec![None])
     );
 }
+
+#[tokio::test]
+async fn moving_memberships_skips_a_community_that_banned_the_new_address() {
+    let w = world!();
+    let (alice, bob, bob2) = (w.user(), w.user(), w.user());
+    let c = club(&w, &alice, &[&bob, &bob2]).await;
+    ok(&w
+        .put(
+            &alice,
+            &format!("/communities/{}/bans/{}", c.id, bob2.fid),
+            json!({}),
+        )
+        .await);
+    sqlx::query(
+        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+         VALUES ($1, $2, true, true)",
+    )
+    .bind(&bob.fid)
+    .bind(&bob2.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, body) = w
+        .post(&bob2, "/migration/memberships", json!({ "from": bob.fid }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!([]));
+    let (status, _) = w.get(&bob2, &format!("/communities/{}", c.id)).await;
+    assert_ne!(status, StatusCode::OK);
+}
