@@ -569,7 +569,7 @@ impl SessionAuthenticator for FsatAuthenticator {
                 .map_err(unavailable)?
                 .filter(|f| f.kind == TokenKind::Fsat)
                 .ok_or(AuthError::Invalid)?;
-            if !self.policy.permits(found.fid.domain()) {
+            if !self.policy.permits(&found.fid.host()) {
                 return Err(AuthError::Invalid);
             }
             let serial = harmony_core::certs::Serial::from_decimal(&found.cert_serial)
@@ -643,7 +643,7 @@ impl SessionAuthenticator for BsatAuthenticator {
                 .find(&hash_secret(token), now_secs())
                 .await
                 .map_err(|err| AuthError::Unavailable(err.to_string()))?
-                .filter(|f| f.kind == TokenKind::Bsat && self.policy.permits(f.fid.domain()))
+                .filter(|f| f.kind == TokenKind::Bsat && self.policy.permits(&f.fid.host()))
                 .ok_or(AuthError::Invalid)?;
             Ok(AuthenticatedSession {
                 key: SessionKey::new(found.fid, found.session_id),

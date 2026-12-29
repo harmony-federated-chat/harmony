@@ -290,7 +290,7 @@ impl CertResolver {
         serial: &Serial,
         at: u64,
     ) -> Result<Evidence, PeerError> {
-        if !self.policy.permits(fid.domain()) {
+        if !self.policy.permits(&fid.host()) {
             return Err(PeerError::Invalid("server not allowed".into()));
         }
         let now = now_secs();
@@ -417,7 +417,7 @@ impl CertResolver {
     ///
     /// The peer error if the home server cannot be reached.
     pub async fn redirect_of(&self, fid: &Fid) -> Result<Option<Fid>, PeerError> {
-        if !self.policy.permits(fid.domain()) {
+        if !self.policy.permits(&fid.host()) {
             return Ok(None);
         }
         self.peers().redirect_of(fid).await
@@ -444,7 +444,7 @@ impl CertResolver {
     ///
     /// The peer error if the home server cannot be reached or answers nonsense.
     pub async fn actor_has_certs(&self, fid: &Fid) -> Result<bool, PeerError> {
-        if !self.policy.permits(fid.domain()) {
+        if !self.policy.permits(&fid.host()) {
             return Ok(false);
         }
         match self.peers().actor_certs(fid, None).await {
@@ -459,7 +459,7 @@ impl CertResolver {
     /// home server); without it, a cache entry is used while the information
     /// the home server signed covers now.
     pub async fn actor_status(&self, fid: &Fid, serial: &Serial, fresh: bool) -> CertStatus {
-        if !self.policy.permits(fid.domain()) {
+        if !self.policy.permits(&fid.host()) {
             return CertStatus::Rejected;
         }
         let now = now_secs();

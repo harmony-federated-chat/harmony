@@ -1001,3 +1001,22 @@ async fn an_invalidated_certificate_makes_a_host_ask_for_the_other_devices() {
     assert!(device_at(&b, &phone).await.0);
     assert_eq!(mesh.approval_fetches(), asked + 1);
 }
+
+#[tokio::test]
+async fn a_block_entry_with_a_port_refuses_that_server_at_sign_in() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test:8443", &mesh, &[]).await,
+        Node::new(
+            "b.test",
+            &mesh,
+            &[("HARMONY_FEDERATION_BLOCK", "a.test:8443")],
+        )
+        .await,
+    ) else {
+        return;
+    };
+    let alice = a.actor("alice").await;
+    let (status, body) = b.key_trial(&alice).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

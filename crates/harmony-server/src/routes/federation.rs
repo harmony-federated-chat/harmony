@@ -175,7 +175,7 @@ async fn key_trial(
         ));
     }
     let federation = &state.federation;
-    if !federation.policy.permits(fid.domain()) {
+    if !federation.policy.permits(&fid.host()) {
         return Err(ApiError::new(ErrorCode::Forbidden)
             .detail("this server does not federate with the actor's server"));
     }
@@ -530,7 +530,7 @@ async fn invalidate_foreign(
     serial: &Serial,
     event: &ActorCertificateInvalidation,
 ) -> Result<StatusCode, ApiError> {
-    if !state.federation.policy.permits(fid.domain()) {
+    if !state.federation.policy.permits(&fid.host()) {
         return Err(ApiError::new(ErrorCode::Forbidden)
             .detail("this server does not federate with the actor's server"));
     }

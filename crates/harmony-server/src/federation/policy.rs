@@ -38,11 +38,17 @@ impl ServerPolicy {
     }
 
     /// Whether actors and servers of `domain` may federate with this server.
-    /// Blocking wins over allowing.
+    /// Blocking wins over allowing. A `domain` without a port is also refused if only one of its
+    /// ports is blocked: the caller may not know the port.
     #[must_use]
     pub fn permits(&self, domain: &str) -> bool {
         let domain = domain.to_ascii_lowercase();
-        if listed(&self.block, &domain) {
+        if listed(&self.block, &domain)
+            || self
+                .block
+                .iter()
+                .any(|entry| harmony_core::fid::without_port(entry) == domain)
+        {
             return false;
         }
         self.allow
@@ -139,6 +145,16 @@ mod tests {
             CommunityPolicy::from_json(&json!({"mode":"allowlist","domains":["ok.example"]}));
         assert!(allow.permits("h.example", "ok.example:8443"));
         assert!(!allow.permits("h.example", "no.example:8443"));
+    }
+
+    // Whoever asks about a domain without a port may not know it: the block holds.
+    #[test]
+    fn a_block_of_one_port_holds_where_no_port_is_known() {
+        let p = policy(&[], &["evil.example:8443"]);
+        assert!(!p.permits("evil.example:8443"));
+        assert!(!p.permits("evil.example"));
+        assert!(p.permits("evil.example:9443"));
+        assert!(p.permits("good.example"));
     }
 
     #[test]
