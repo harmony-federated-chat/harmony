@@ -5,8 +5,9 @@
 # ghcr.io/harmony-federated-chat/harmony-server:
 #   - every push to main: tags `main` and `sha-<short>`
 #   - tags v1.2.3: tags `1.2.3`, `1.2` and `latest`
-# Built for linux/amd64 and linux/arm64 (arm64 under QEMU).
 #   - nightly: rebuilds `main` so web client changes land without a core push
+# Built for linux/amd64 and linux/arm64, each on a machine of its kind; `publish` puts the two
+# together under the tags.
 name: image
 on:
   push:
@@ -20,9 +21,24 @@ permissions:
   contents: read
   packages: write
 
+# A newer push to the same branch replaces a build that is still running.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/harmony-federated-chat/harmony-server
+
 jobs:
-  image:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -30,9 +46,6 @@ jobs:
           repository: harmony-federated-chat/harmony-web
           ref: main
           path: harmony-web
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -42,7 +55,46 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/harmony-federated-chat/harmony-server
+          images: ${{ env.IMAGE }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          build-contexts: websrc=harmony-web
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - run: mkdir digests && touch "digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
           # `latest` only on release tags, never on branch builds.
           flavor: latest=false
           tags: |
@@ -51,14 +103,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Containerfile
-          build-contexts: websrc=harmony-web
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: One image for both kinds of machine, under all the tags
+        working-directory: digests
+        run: |
+          # shellcheck disable=SC2046 # one word for each tag and digest
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<<"$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
