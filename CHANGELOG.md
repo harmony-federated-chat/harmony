@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Server: administrators can block other servers while the server runs (`/admin/servers`). A block works at once and shuts the server's people out of sign-in, communities, DMs, calls, push, webhooks and invite links. The configuration's lists now cover all of these too.
+- Client library and web bindings: list, block and unblock servers, and set which servers may take part in a community.
 - Server: `/download` also hands out `update.json` and `update.json.sig` from the downloads folder, from which the desktop app updates itself.
 - Server: `ADMIN_USERNAME` and `ADMIN_DISPLAY_NAME` choose the first administrator's username and display name.
 - Server: you need a passkey to sign in. An account without one is asked to add it first (`HARMONY_REQUIRE_PASSKEY=false` turns this off).
