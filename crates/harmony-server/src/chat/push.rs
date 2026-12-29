@@ -8,6 +8,7 @@
 use crate::net::PublicOnly;
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -303,31 +304,17 @@ fn check_endpoint(endpoint: &str, allow_local: bool) -> Result<(), &'static str>
                 Ok(())
             }
         }
-        Some(url::Host::Ipv4(ip)) => {
-            if ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-            {
-                Err("the endpoint must not name a private address")
-            } else {
-                Ok(())
-            }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let seg = ip.segments();
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || seg[0] & 0xfe00 == 0xfc00
-                || seg[0] & 0xffc0 == 0xfe80
-                || ip.to_ipv4_mapped().is_some()
-            {
-                Err("the endpoint must not name a private address")
-            } else {
-                Ok(())
-            }
-        }
+        Some(url::Host::Ipv4(ip)) => public_address(ip.into()),
+        Some(url::Host::Ipv6(ip)) => public_address(ip.into()),
+    }
+}
+
+/// The address check of federation, for an endpoint that names an address.
+fn public_address(ip: IpAddr) -> Result<(), &'static str> {
+    if crate::net::public_ip(ip) {
+        Ok(())
+    } else {
+        Err("the endpoint must not name a private address")
     }
 }
 
@@ -1313,6 +1300,32 @@ mod tests {
             kind,
             mentioned: kind == Kind::Mention,
         }])
+    }
+
+    #[test]
+    fn push_endpoints_must_be_public_addresses() {
+        for host in [
+            "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "0.1.2.3",
+            "[64:ff9b::a00:1]",
+            "[2002:c0a8:1::1]",
+            "[::ffff:127.0.0.1]",
+            "127.0.0.1",
+            "a.localhost",
+        ] {
+            let url = format!("https://{host}/p");
+            assert!(check_endpoint(&url, false).is_err(), "{host}");
+            assert!(check_endpoint(&url, true).is_ok(), "{host}");
+        }
+        for host in ["93.184.216.34", "[2606:4700::1111]", "push.example.org"] {
+            assert!(
+                check_endpoint(&format!("https://{host}/p"), false).is_ok(),
+                "{host}"
+            );
+        }
     }
 
     #[test]
