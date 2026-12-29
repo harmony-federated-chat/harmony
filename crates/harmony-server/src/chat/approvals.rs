@@ -979,6 +979,10 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
     let Ok(parsed) = fid.parse::<Fid>() else {
         return Ok(());
     };
+    // A blocked server is asked nothing.
+    if !super::access::server_admits(state, fid) {
+        return Ok(());
+    }
     let peers = state.federation().resolver.peers();
     let answer = match peers.device_approvals(&parsed).await {
         Ok(v) => v,

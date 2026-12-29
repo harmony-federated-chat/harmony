@@ -6,24 +6,31 @@
 //!
 //! Two layers decide, and the server-wide one wins:
 //! - [`ServerPolicy`]: the operator's allow and blocklist of server domains
-//!   (`HARMONY_FEDERATION_ALLOW`, `HARMONY_FEDERATION_BLOCK`). A server
+//!   (`HARMONY_FEDERATION_ALLOW`, `HARMONY_FEDERATION_BLOCK`), and the blocks an
+//!   administrator added while the server runs ([`super::blocks`]). A server
 //!   blocked here is refused everywhere, whatever a community says.
 //! - [`CommunityPolicy`]: a community's own `federation_policy`
 //!   (`open`, `blocklist` or `allowlist` of domains).
 //!
 //! The host's own domain is never restricted: a policy limits foreign servers.
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use serde_json::Value;
 
 use crate::config::FederationConfig;
 
-/// The operator's server-wide policy.
+/// The operator's server-wide policy. Clones share the administrator's blocks, so that a
+/// change reaches everybody who holds one.
 #[derive(Clone, Debug, Default)]
 pub struct ServerPolicy {
     allow: Option<HashSet<String>>,
     block: HashSet<String>,
+    /// Domain without port, and whether everything below it is covered too.
+    added: Arc<RwLock<HashMap<String, bool>>>,
 }
 
 impl ServerPolicy {
@@ -34,7 +41,33 @@ impl ServerPolicy {
         Self {
             allow: (!config.allow.is_empty()).then(|| config.allow.iter().cloned().collect()),
             block: config.block.iter().cloned().collect(),
+            added: Arc::default(),
         }
+    }
+
+    /// Replaces the blocks added by administrators: `(domain, subdomains)`.
+    pub fn set_added(&self, blocks: impl IntoIterator<Item = (String, bool)>) {
+        let blocks = blocks.into_iter().collect();
+        *self.added.write().unwrap_or_else(PoisonError::into_inner) = blocks;
+    }
+
+    /// The added block that covers `host`: its own domain, else the closest one above it that
+    /// covers subdomains.
+    #[must_use]
+    pub fn added_block(&self, host: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        let mut domain = harmony_core::fid::without_port(&host);
+        if added.contains_key(domain) {
+            return Some(domain.to_owned());
+        }
+        while let Some((_, parent)) = domain.split_once('.') {
+            if added.get(parent) == Some(&true) {
+                return Some(parent.to_owned());
+            }
+            domain = parent;
+        }
+        None
     }
 
     /// Whether actors and servers of `domain` may federate with this server.
@@ -42,6 +75,12 @@ impl ServerPolicy {
     /// ports is blocked: the caller may not know the port.
     #[must_use]
     pub fn permits(&self, domain: &str) -> bool {
+        self.configured(domain) && self.added_block(domain).is_none()
+    }
+
+    /// [`Self::permits`] by the configuration alone.
+    #[must_use]
+    pub fn configured(&self, domain: &str) -> bool {
         let domain = domain.to_ascii_lowercase();
         if listed(&self.block, &domain)
             || self
@@ -216,5 +255,29 @@ mod tests {
         let p = CommunityPolicy::from_json(&json!({"nonsense": true}));
         assert!(!p.permits("host.example", "other.example"));
         assert!(p.permits("host.example", "host.example"));
+    }
+
+    // An added block covers every port of the domain and, unless told otherwise, all below
+    // it, on a label boundary; clones see it at once, and blocking wins over allowing.
+    #[test]
+    fn added_blocks_cover_subdomains_and_reach_every_clone() {
+        let p = policy(&["evil.example", "good.example", "sub.one.example"], &[]);
+        let held = p.clone();
+        assert!(held.permits("evil.example"));
+        p.set_added([
+            ("evil.example".to_owned(), true),
+            ("one.example".to_owned(), false),
+        ]);
+        for host in ["evil.example", "evil.example:8443", "x.y.EVIL.example"] {
+            assert!(!held.permits(host), "{host}");
+        }
+        assert_eq!(held.added_block("x.evil.example").as_deref(), Some("evil.example"));
+        assert_eq!(held.added_block("notevil.example"), None);
+        assert!(!held.permits("one.example"));
+        assert!(held.permits("sub.one.example"));
+        assert!(held.permits("good.example"));
+        assert!(held.configured("evil.example"));
+        p.set_added([]);
+        assert!(held.permits("evil.example"));
     }
 }

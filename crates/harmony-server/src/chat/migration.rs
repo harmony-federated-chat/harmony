@@ -85,6 +85,9 @@ async fn memberships(
 /// Moves memberships, roles, ownership and read states from `old` to `new` in the communities
 /// where `new` is not a member yet and not banned. Returns those communities.
 async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<String>> {
+    if !access::server_admits(state, new) {
+        return Err(ChatError::missing_permission("FEDERATION"));
+    }
     let mut tx = state.pool().begin().await?;
     let communities: Vec<String> = sqlx::query_scalar(
         "SELECT community_id FROM chat_members WHERE fid = $1 AND community_id NOT IN \
@@ -215,6 +218,11 @@ impl ChatMigration {
             .bind(i64::try_from(perms::ADMINISTRATOR).unwrap_or(i64::MAX))
             .fetch_all(&mut *db)
             .await?;
+            // Never somebody of a blocked server; with nobody else the owner stays as it is.
+            let candidates: Vec<String> = candidates
+                .into_iter()
+                .filter(|c| access::server_admits(self.chat.state(), c))
+                .collect();
             let admitted = candidates
                 .iter()
                 .find(|c| access::federation_allows(self.chat.state(), &community, c).is_ok());

@@ -15,6 +15,7 @@
 //!   routes accept like an HSAT.
 //! - [`certs`]: the real `ChatCerts` that makes signed chat writes work.
 //! - [`policy`]: the server-wide and per-community allow/blocklists.
+//! - [`blocks`]: the servers an administrator blocks while this one runs.
 //! - [`continuity`]: continuity mode (core §11): restricted, availability and baseline sessions,
 //!   mode change events, and resolving degraded messages.
 //! - [`lifecycle`]: what happens when a certificate is invalidated, and the
@@ -36,6 +37,7 @@ where
     }
 }
 
+pub mod blocks;
 pub mod certs;
 pub mod continuity;
 pub mod fsat;
@@ -68,6 +70,8 @@ pub struct Federation {
     pub config: FederationConfig,
     /// The server-wide allow and blocklist.
     pub policy: ServerPolicy,
+    /// Held while the stored blocks are changed and read into the policy.
+    pub(crate) blocking: tokio::sync::Mutex<()>,
     /// The certificate cache.
     pub resolver: Arc<CertResolver>,
     /// Foreign sessions and key trial challenges.
@@ -108,6 +112,7 @@ impl Federation {
         Self {
             config: config.clone(),
             policy,
+            blocking: tokio::sync::Mutex::default(),
             resolver,
             sessions,
             fsat,

@@ -834,6 +834,10 @@ impl ChatState {
             dm: channel.community_id.is_none(),
             now: now_ms(),
         };
+        let fids: Vec<&String> = fids
+            .iter()
+            .filter(|fid| super::access::server_admits(self, fid))
+            .collect();
         if fids.is_empty() {
             return Ok(listeners);
         }
@@ -841,7 +845,7 @@ impl ChatState {
             "SELECT id, fid, session_id, endpoint, p256dh, auth FROM chat_push_subscriptions \
              WHERE fid = ANY($1)",
         )
-        .bind(fids)
+        .bind(&fids)
         .fetch_all(self.pool())
         .await?;
         if listeners.subs.is_empty() {
@@ -852,7 +856,7 @@ impl ChatState {
              WHERE fid = ANY($1) AND ((scope = 'channel' AND scope_id = $2) \
              OR (scope = 'community' AND scope_id = $3))",
         )
-        .bind(fids)
+        .bind(&fids)
         .bind(&channel.id)
         .bind(channel.community_id.as_deref().unwrap_or(""))
         .fetch_all(self.pool())
@@ -934,6 +938,9 @@ impl ChatState {
         call_id: &str,
         only: Option<&[String]>,
     ) -> Vec<String> {
+        if !super::access::server_admits(self, fid) {
+            return Vec::new();
+        }
         let subs: Vec<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT id, session_id, endpoint, p256dh, auth FROM chat_push_subscriptions \
              WHERE fid = $1",
@@ -1072,13 +1079,14 @@ impl ChatState {
             let Some((id, sub_id, payload, urgent, topic, made)) = claimed else {
                 break;
             };
-            let sub: Option<(String, String, String)> = sqlx::query_as(
-                "SELECT endpoint, p256dh, auth FROM chat_push_subscriptions WHERE id = $1",
+            let sub: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT endpoint, p256dh, auth, fid FROM chat_push_subscriptions WHERE id = $1",
             )
             .bind(&sub_id)
             .fetch_optional(self.pool())
             .await?;
-            let keys = sub.and_then(|(endpoint, p256dh, auth)| {
+            let sub = sub.filter(|(.., fid)| super::access::server_admits(self, fid));
+            let keys = sub.and_then(|(endpoint, p256dh, auth, _)| {
                 Some((endpoint, B64.decode(p256dh).ok()?, B64.decode(auth).ok()?))
             });
             let outcome = match keys {

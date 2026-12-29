@@ -507,7 +507,7 @@ async fn entitled_actors(state: &ChatState, group: &GroupRow) -> ChatResult<Vec<
             access::channel_viewers(state, &channel).await?
         }
         "dm" => match &group.channel_id {
-            Some(id) => access::dm_recipients(state.pool(), id).await?,
+            Some(id) => access::dm_served(state, id).await?,
             None => Vec::new(),
         },
         _ => group.fid.iter().cloned().collect(),
@@ -563,7 +563,7 @@ pub(crate) async fn serves_actor(
             }
         }
         "dm" => match &group.channel_id {
-            Some(id) => access::dm_recipients(pool, id)
+            Some(id) => access::dm_served(state, id)
                 .await?
                 .iter()
                 .any(|r| r == fid),

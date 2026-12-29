@@ -215,6 +215,8 @@ pub fn spawn_recheck(state: &AppState) -> tokio::task::JoinHandle<()> {
                 }
                 _ = expiry.tick() => {
                     end_expired_local(&state).await;
+                    // One that connected while a block was being made.
+                    super::blocks::end_connections(&state).await;
                 }
             }
         }

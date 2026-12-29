@@ -134,6 +134,9 @@ async fn create(
     if others.len() + 1 > MAX_GROUP_DM {
         return Err(ChatError::limit("group DM participants"));
     }
+    if !others.iter().all(|f| access::server_admits(&state, f)) {
+        return Err(ChatError::missing_permission("FEDERATION"));
+    }
     let name = util::optional_text("name", body.name.as_deref(), 100)?;
     let id = match (&body.id, &body.persona) {
         (Some(id), _) => {
@@ -332,6 +335,9 @@ async fn add(
     let fid = util::fid("fid", &fid)?;
     let recipients = access::dm_all_recipients(state.pool(), &cid).await?;
     if !recipients.contains(&fid) {
+        if !access::server_admits(&state, &fid) {
+            return Err(ChatError::missing_permission("FEDERATION"));
+        }
         if recipients.len() >= MAX_GROUP_DM {
             return Err(ChatError::limit("group DM participants"));
         }

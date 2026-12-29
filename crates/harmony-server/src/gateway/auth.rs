@@ -192,6 +192,12 @@ pub trait ServiceHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Whether `fid` may take part changed (a server was blocked or unblocked): the
+    /// extension looks again at what it holds for the actor.
+    fn actor_changed<'a>(&'a self, _fid: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// `key` resumed its session and is still subscribed to `services`.
     fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -247,6 +253,14 @@ impl ServiceHooks for HookChain {
         Box::pin(async move {
             for hooks in &self.0 {
                 hooks.disconnected(key).await;
+            }
+        })
+    }
+
+    fn actor_changed<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.actor_changed(fid).await;
             }
         })
     }

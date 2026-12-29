@@ -501,6 +501,54 @@ async fn an_fsat_opens_a_gateway_connection_that_the_invalidation_closes() {
     );
 }
 
+// Blocking ends a live connection and the session at once, and unblocking lets the actor sign
+// in again.
+#[tokio::test]
+async fn blocking_a_server_closes_its_connections_and_revokes_its_sessions() {
+    use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};
+    use harmony_server::federation::blocks;
+    two!(a, b, mesh);
+    let alice = a.actor("alice").await;
+    let token = fsat(&b, &alice).await;
+    let url = serve_gateway(&b).await;
+    let (_client, mut events) =
+        GatewayClient::connect_native(GatewayClientConfig::new(&url, &token));
+    assert_eq!(
+        next(&mut events).await,
+        GatewayEvent::Connected { resumed: false }
+    );
+    let key = harmony_server::gateway::SessionKey::new(alice.fid.clone(), alice.session_id.clone());
+    assert!(b.state.gateway.hub().has_session(&key));
+
+    blocks::put(&b.state, "a.test", true, None, "boss@b.test")
+        .await
+        .unwrap();
+    assert!(!b.state.gateway.hub().has_session(&key));
+    loop {
+        if matches!(next(&mut events).await, GatewayEvent::Closed { .. }) {
+            break;
+        }
+    }
+    let (live,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM foreign_sessions WHERE fid = $1 AND revoked_at IS NULL",
+    )
+    .bind(alice.fid.to_string())
+    .fetch_one(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0);
+    let (status, _) = b.key_trial(&alice).await;
+    assert_ne!(status, StatusCode::CREATED);
+
+    // A restart reads the block from the database again.
+    b.state.federation.policy.set_added([]);
+    blocks::load(&b.state).await.unwrap();
+    assert!(!b.state.federation.policy.permits("a.test"));
+
+    blocks::delete(&b.state, "a.test").await.unwrap();
+    fsat(&b, &alice).await;
+}
+
 #[tokio::test]
 async fn the_home_server_tells_the_actors_other_sessions_of_an_invalidation() {
     use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};

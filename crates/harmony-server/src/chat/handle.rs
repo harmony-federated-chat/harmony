@@ -373,6 +373,17 @@ impl ServiceHooks for ChatHandle {
         })
     }
 
+    fn actor_changed<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = self.reconcile_actor(fid).await {
+                tracing::warn!(
+                    code = err.code().as_str(),
+                    "reconciling a blocked or unblocked actor failed"
+                );
+            }
+        })
+    }
+
     fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if services.iter().any(|s| s == super::SERVICE)

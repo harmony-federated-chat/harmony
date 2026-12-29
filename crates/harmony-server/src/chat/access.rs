@@ -357,8 +357,23 @@ pub(crate) fn federation_allows(
     }
 }
 
+/// Whether the server-wide policy admits `fid`. Actors of this server always are.
+pub(crate) fn server_admits(state: &ChatState, fid: &str) -> bool {
+    fid.rsplit_once('@').is_none_or(|(_, domain)| {
+        domain.eq_ignore_ascii_case(state.host()) || state.federation().policy.permits(domain)
+    })
+}
+
+/// [`dm_recipients`] without those of a blocked server: they stay in the DM, but are served
+/// nothing, as blocked members of a community are.
+pub(crate) async fn dm_served(state: &ChatState, channel_id: &str) -> ChatResult<Vec<String>> {
+    let mut recipients = dm_recipients(state.pool(), channel_id).await?;
+    recipients.retain(|fid| server_admits(state, fid));
+    Ok(recipients)
+}
+
 /// [`federation_allows`] for many actors of the community of a group or channel. Without a
-/// community everybody is admitted.
+/// community (a DM) the server-wide policy alone decides.
 ///
 /// # Errors
 ///
@@ -372,9 +387,10 @@ pub(crate) async fn admission<'a>(
         None => None,
     };
     Ok(move |fid: &str| {
-        community
-            .as_ref()
-            .is_none_or(|c| federation_allows(state, c, fid).is_ok())
+        match &community {
+            Some(c) => federation_allows(state, c, fid).is_ok(),
+            None => server_admits(state, fid),
+        }
     })
 }
 
@@ -509,8 +525,13 @@ pub async fn channel_access(
         }
         Ok(access)
     } else {
-        let recipients = dm_recipients(pool, channel_id).await?;
+        let recipients = dm_served(state, channel_id).await?;
         if !recipients.iter().any(|r| r == fid) {
+            if !server_admits(state, fid)
+                && dm_recipients(pool, channel_id).await?.iter().any(|r| r == fid)
+            {
+                return Err(ChatError::missing_permission("FEDERATION"));
+            }
             return Err(ChatError::not_found());
         }
         Ok(ChannelAccess {
@@ -526,7 +547,7 @@ pub async fn channel_access(
 pub async fn channel_viewers(state: &ChatState, channel: &ChannelRow) -> ChatResult<Vec<String>> {
     let pool = state.pool();
     let Some(community_id) = &channel.community_id else {
-        return dm_recipients(pool, &channel.id).await;
+        return dm_served(state, &channel.id).await;
     };
     let Some(community) = community(pool, community_id).await? else {
         return Ok(Vec::new());

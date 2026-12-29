@@ -275,7 +275,8 @@ async fn find(state: &ChatState, code: &str) -> ChatResult<InviteRow> {
     .fetch_optional(state.pool())
     .await?;
     let row = row.ok_or_else(invalid)?;
-    if row.usable(now_ms()) {
+    // Nor does a link made by somebody of a blocked server.
+    if row.usable(now_ms()) && access::server_admits(state, &row.inviter) {
         Ok(row)
     } else {
         Err(invalid())
@@ -406,6 +407,9 @@ async fn accept(
     .fetch_optional(pool)
     .await?;
     let invite = row.ok_or_else(invalid)?;
+    if !access::server_admits(&state, &invite.inviter) {
+        return Err(invalid());
+    }
     if invite.is_dm() {
         return accept_dm(&state, &caller, &invite).await;
     }

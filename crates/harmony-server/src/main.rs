@@ -91,6 +91,11 @@ async fn run() -> Result<(), String> {
     if let Some(sfu) = voice_sfu {
         state = state.with_voice_sfu(sfu);
     }
+    // Before anything is served. What a block ends is ended again, in case the server stopped
+    // while it was doing so.
+    harmony_server::federation::blocks::load(&state)
+        .await
+        .map_err(|err| format!("cannot read the blocked servers: {err}"))?;
     identity.spawn_renewal(pool, state.gateway.hub().clone());
     let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     let _pictures = harmony_server::idp::picture::spawn(
@@ -100,6 +105,10 @@ async fn run() -> Result<(), String> {
     if let Err(err) = state.federation.keep_known_servers().await {
         tracing::warn!(error = %err, "cannot read which other servers are known");
     }
+    let router = harmony_server::router(state.clone());
+    if let Err(err) = harmony_server::federation::blocks::enforce(&state).await {
+        tracing::warn!(error = %err, "cannot apply the blocked servers to what is stored");
+    }
     // Actors that were active before services existed become discoverable for chat (core §7.2).
     match harmony_server::services::apply_default_services(&state).await {
         Ok(0) => {}
@@ -108,7 +117,7 @@ async fn run() -> Result<(), String> {
     }
     axum::serve(
         listener,
-        harmony_server::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await

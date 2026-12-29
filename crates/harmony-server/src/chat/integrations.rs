@@ -392,6 +392,10 @@ async fn execute(
         return Err(ChatError::not_found());
     };
     let _ = hash;
+    // Nor does one whose maker is of a blocked server work.
+    if !access::server_admits(&state, &hook.created_by) {
+        return Err(ChatError::not_found());
+    }
     let content = util::text("content", &post.content, 1, MAX_CONTENT)?;
     let name = match post.username.as_deref() {
         Some(u) => util::text("username", u, 1, MAX_NAME)?,
