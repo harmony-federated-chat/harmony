@@ -208,6 +208,21 @@ pub trait ServiceHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// An administrator closed the community: its members are told it is gone.
+    fn community_closed<'a>(&'a self, _community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// A closed community was opened again.
+    fn community_opened<'a>(&'a self, _community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// An administrator deletes a closed community for good. `false`: that failed.
+    fn delete_community<'a>(&'a self, _community_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
     /// `key` resumed its session and is still subscribed to `services`.
     fn resumed<'a>(&'a self, _key: &'a SessionKey, _services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -228,6 +243,32 @@ pub trait ServiceHooks: Send + Sync + 'static {
 pub(crate) struct HookChain(pub Vec<std::sync::Arc<dyn ServiceHooks>>);
 
 impl ServiceHooks for HookChain {
+    fn community_closed<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.community_closed(community_id).await;
+            }
+        })
+    }
+
+    fn community_opened<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.community_opened(community_id).await;
+            }
+        })
+    }
+
+    fn delete_community<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let mut done = true;
+            for hooks in &self.0 {
+                done &= hooks.delete_community(community_id).await;
+            }
+            done
+        })
+    }
+
     fn subscribed<'a>(&'a self, key: &'a SessionKey, service: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             for hooks in &self.0 {

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Server: administrators have an inbox of reports (`/admin/reports`): reported messages, message requests and servers. People can report another server to them (`POST /server-reports`).
+- Server: administrators can close a community, so that nobody is served anything of it, open it again, or delete it (`/admin/communities`).
+- Client library and web bindings: report a server, read and settle reports, and close, open and delete communities.
 - Server: administrators can block other servers while the server runs (`/admin/servers`). A block works at once and shuts the server's people out of sign-in, communities, DMs, calls, push, webhooks and invite links. The configuration's lists now cover all of these too.
 - Client library and web bindings: list, block and unblock servers, and set which servers may take part in a community.
 - Server: `/download` also hands out `update.json` and `update.json.sig` from the downloads folder, from which the desktop app updates itself.

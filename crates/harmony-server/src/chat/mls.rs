@@ -972,7 +972,9 @@ async fn stale_leaves(
 
 async fn welcomes(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json<Value>> {
     let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, group_id, epoch, welcome FROM chat_welcomes WHERE fid = $1 AND session_id = $2 ORDER BY id",
+        "SELECT id, group_id, epoch, welcome FROM chat_welcomes w WHERE fid = $1 AND session_id = $2 AND NOT EXISTS (SELECT 1 FROM chat_groups g JOIN chat_communities c ON c.id = g.community_id \
+         WHERE g.group_id = w.group_id AND c.closed_at IS NOT NULL) \
+         ORDER BY id",
     )
     .bind(&caller.fid)
     .bind(&caller.session)

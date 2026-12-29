@@ -154,12 +154,13 @@ async fn find(state: &AppState, code: &str) -> Result<Option<Subject>, Response>
         let who = name.flatten().unwrap_or_else(|| inviter.clone());
         format!("{who} invites you to chat")
     } else {
-        let name: Option<String> =
-            sqlx::query_scalar("SELECT name FROM chat_communities WHERE id = $1")
-                .bind(community_id.as_deref().unwrap_or_default())
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|_| internal())?;
+        let name: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM chat_communities WHERE id = $1 AND closed_at IS NULL",
+        )
+        .bind(community_id.as_deref().unwrap_or_default())
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| internal())?;
         let Some(name) = name else {
             return Ok(None);
         };

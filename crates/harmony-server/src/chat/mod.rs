@@ -29,6 +29,7 @@ pub(crate) mod audit;
 pub(crate) mod auth;
 mod certs;
 mod channels;
+mod closed;
 mod communities;
 pub mod creation;
 mod degraded;
@@ -63,6 +64,7 @@ mod reports;
 mod roles;
 pub(crate) mod scope;
 mod sensitive;
+mod server_reports;
 mod state;
 mod status;
 pub mod testing;
@@ -186,6 +188,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ),
     ("GET", "/channels/{cid}/key-epochs"),
     ("POST", "/reports"),
+    ("POST", "/server-reports"),
     ("GET", "/communities/{id}/reports"),
     ("PATCH", "/reports/{rid}"),
     ("GET", "/communities/{id}/audit-log"),
@@ -279,6 +282,7 @@ fn routes() -> Router<ChatState> {
         .merge(mls::routes())
         .merge(vault::routes())
         .merge(reports::routes())
+        .merge(server_reports::routes())
         .merge(audit::routes())
         .merge(moderation::routes())
         .merge(expressions::routes())

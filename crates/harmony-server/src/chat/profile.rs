@@ -1075,7 +1075,15 @@ async fn image(State(state): State<ChatState>, Path(id): Path<String>) -> ChatRe
     // A reader that does not know references with a hash (§2.11.8) asks for the whole of one.
     let id = picture::id(&id);
     let row: (String, Vec<u8>) =
-        sqlx::query_as("SELECT content_type, data FROM chat_images WHERE id = $1")
+        // Not the pictures of a closed community.
+        sqlx::query_as(
+            "SELECT content_type, data FROM chat_images i WHERE id = $1 AND NOT EXISTS \
+             (SELECT 1 FROM chat_communities c WHERE c.closed_at IS NOT NULL AND (c.icon = i.id \
+             OR c.banner = i.id \
+             OR EXISTS (SELECT 1 FROM chat_emoji e WHERE e.id = i.id AND e.community_id = c.id) \
+             OR EXISTS (SELECT 1 FROM chat_stickers s WHERE s.id = i.id AND s.community_id = c.id) \
+             OR EXISTS (SELECT 1 FROM chat_channels h WHERE h.icon = i.id AND h.community_id = c.id)))",
+        )
             .bind(id)
             .fetch_optional(state.pool())
             .await?

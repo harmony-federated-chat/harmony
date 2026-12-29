@@ -22,7 +22,7 @@ use super::{
 
 pub(crate) async fn community(pool: &PgPool, id: &str) -> ChatResult<Option<CommunityRow>> {
     Ok(sqlx::query_as(
-        "SELECT id, name, description, icon, banner, owner, created_at, federation_policy FROM chat_communities WHERE id = $1",
+        "SELECT id, name, description, icon, banner, owner, created_at, federation_policy, closed_at FROM chat_communities WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -332,13 +332,30 @@ pub(crate) fn check_owner_admitted(
     }
 }
 
+/// Whether `community` serves `fid`: nobody while it is closed, else those whom
+/// [`policy_allows`]. Everything that serves a community asks here.
+///
+/// # Errors
+///
+/// `MISSING_PERMISSION`.
+pub(crate) fn federation_allows(
+    state: &ChatState,
+    community: &CommunityRow,
+    fid: &str,
+) -> ChatResult<()> {
+    if community.closed_at.is_some() {
+        return Err(ChatError::missing_permission("CLOSED"));
+    }
+    policy_allows(state, community, fid)
+}
+
 /// Whether the federation policies let `fid` take part in `community` on this host (spec §10.1):
 /// the server-wide lists first, then the community's own. Actors of this server always may.
 ///
 /// # Errors
 ///
 /// `MISSING_PERMISSION` for an actor of a server the policies exclude.
-pub(crate) fn federation_allows(
+pub(crate) fn policy_allows(
     state: &ChatState,
     community: &CommunityRow,
     fid: &str,

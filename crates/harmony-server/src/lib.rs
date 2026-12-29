@@ -12,6 +12,7 @@ pub mod admin;
 pub mod auth;
 pub mod capabilities;
 pub mod chat;
+pub mod closing;
 pub mod config;
 mod error;
 pub mod extensions;

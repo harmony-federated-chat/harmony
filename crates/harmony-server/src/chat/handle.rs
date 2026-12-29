@@ -401,6 +401,32 @@ impl ServiceHooks for ChatHandle {
         })
     }
 
+    fn community_closed<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = super::closed::closed(&self.state, community_id).await {
+                tracing::warn!(code = err.code().as_str(), "closing a community failed");
+            }
+        })
+    }
+
+    fn community_opened<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = super::closed::opened(&self.state, community_id).await {
+                tracing::warn!(code = err.code().as_str(), "opening a community failed");
+            }
+        })
+    }
+
+    fn delete_community<'a>(&'a self, community_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let done = super::closed::delete(&self.state, community_id).await;
+            if let Err(err) = &done {
+                tracing::warn!(code = err.code().as_str(), "deleting a community failed");
+            }
+            done.is_ok()
+        })
+    }
+
     fn resumed<'a>(&'a self, key: &'a SessionKey, services: &'a [String]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if services.iter().any(|s| s == super::SERVICE)

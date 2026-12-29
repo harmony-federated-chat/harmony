@@ -276,11 +276,23 @@ async fn find(state: &ChatState, code: &str) -> ChatResult<InviteRow> {
     .await?;
     let row = row.ok_or_else(invalid)?;
     // Nor does a link made by somebody of a blocked server.
-    if row.usable(now_ms()) && access::server_admits(state, &row.inviter) {
+    if row.usable(now_ms())
+        && access::server_admits(state, &row.inviter)
+        && !closed(state, &row).await?
+    {
         Ok(row)
     } else {
         Err(invalid())
     }
+}
+
+/// Whether the invite is to a community that is closed: it is then like any dead link.
+async fn closed(state: &ChatState, invite: &InviteRow) -> ChatResult<bool> {
+    let Some(id) = &invite.community_id else {
+        return Ok(false);
+    };
+    let community = access::community(state.pool(), id).await?;
+    Ok(community.is_some_and(|c| c.closed_at.is_some()))
 }
 
 async fn preview(
@@ -407,7 +419,7 @@ async fn accept(
     .fetch_optional(pool)
     .await?;
     let invite = row.ok_or_else(invalid)?;
-    if !access::server_admits(&state, &invite.inviter) {
+    if !access::server_admits(&state, &invite.inviter) || closed(&state, &invite).await? {
         return Err(invalid());
     }
     if invite.is_dm() {

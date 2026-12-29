@@ -396,6 +396,11 @@ async fn execute(
     if !access::server_admits(&state, &hook.created_by) {
         return Err(ChatError::not_found());
     }
+    // Nor one of a closed community.
+    let community = access::community(state.pool(), &hook.community_id).await?;
+    if community.is_none_or(|c| c.closed_at.is_some()) {
+        return Err(ChatError::not_found());
+    }
     let content = util::text("content", &post.content, 1, MAX_CONTENT)?;
     let name = match post.username.as_deref() {
         Some(u) => util::text("username", u, 1, MAX_NAME)?,

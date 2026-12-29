@@ -19,6 +19,8 @@ pub struct CommunityRow {
     pub owner: String,
     pub created_at: i64,
     pub federation_policy: Json<Value>,
+    /// Since when an administrator has had it closed ([`crate::closing`]), in milliseconds.
+    pub closed_at: Option<i64>,
 }
 
 impl CommunityRow {

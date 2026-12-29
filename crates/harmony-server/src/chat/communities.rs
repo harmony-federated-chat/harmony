@@ -164,7 +164,9 @@ async fn list(State(state): State<ChatState>, caller: Caller) -> ChatResult<Json
     .await?;
     let mut items = Vec::new();
     for id in ids {
-        if let Some(c) = access::community(state.pool(), &id).await? {
+        if let Some(c) = access::community(state.pool(), &id).await?
+            && c.closed_at.is_none()
+        {
             let count = access::member_count(state.pool(), &id).await?;
             items.push(c.json(state.host(), count));
         }
@@ -285,7 +287,7 @@ async fn update(
     // of different fields both hold: a block is not undone by an edit of the name.
     let mut tx = state.pool().begin().await?;
     let old: CommunityRow = sqlx::query_as(
-        "SELECT id, name, description, icon, banner, owner, created_at, federation_policy \
+        "SELECT id, name, description, icon, banner, owner, created_at, federation_policy, closed_at \
          FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(&id)
@@ -378,22 +380,36 @@ async fn delete(
         .with("permission", "OWNER"));
     }
     let members = access::member_fids(&state, &id).await?;
+    remove(&state, &id, &members).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes a community and everything in it for good, and tells `members`.
+pub(super) async fn remove(state: &ChatState, id: &str, members: &[String]) -> ChatResult<()> {
+    // What an administrator made of its reports goes with them.
+    sqlx::query(
+        "DELETE FROM operator_report_states WHERE kind = 'message' \
+         AND id IN (SELECT id FROM chat_reports WHERE community_id = $1)",
+    )
+    .bind(id)
+    .execute(state.pool())
+    .await?;
     super::attachments::remove_files_where(
-        &state,
+        state,
         "channel_id IN (SELECT id FROM chat_channels WHERE community_id = $1)",
-        &id,
+        &id.to_owned(),
     )
     .await?;
     sqlx::query("DELETE FROM chat_groups WHERE community_id = $1")
-        .bind(&id)
+        .bind(id)
         .execute(state.pool())
         .await?;
     sqlx::query("DELETE FROM chat_leases WHERE community_id = $1")
-        .bind(&id)
+        .bind(id)
         .execute(state.pool())
         .await?;
     sqlx::query("DELETE FROM chat_reports WHERE community_id = $1")
-        .bind(&id)
+        .bind(id)
         .execute(state.pool())
         .await?;
     // The pictures of emoji and stickers are public images with the ids of their owners (§2.16).
@@ -401,28 +417,28 @@ async fn delete(
         "DELETE FROM chat_images WHERE id IN (SELECT id FROM chat_emoji WHERE community_id = $1 \
          UNION SELECT id FROM chat_stickers WHERE community_id = $1)",
     )
-    .bind(&id)
+    .bind(id)
     .execute(state.pool())
     .await?;
     // The channels go with it: locked first, in the order of their IDs.
     let mut tx = state.pool().begin().await?;
     sqlx::query("SELECT id FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE")
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM chat_communities WHERE id = $1")
-        .bind(&id)
+        .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
     state
         .publish(
-            &members,
+            members,
             "community.remove",
             json!({ "community_id": id, "reason": "deleted" }),
         )
         .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[derive(Deserialize)]

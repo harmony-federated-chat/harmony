@@ -153,6 +153,115 @@ pub struct BlockBody {
     pub note: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ReportQuery {
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub domain: Option<String>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct ReportCommunityDto {
+    pub id: String,
+    pub name: String,
+}
+
+/// A report in the administrator's inbox. Times are UNIX seconds.
+#[derive(Serialize)]
+pub struct ReportDto {
+    pub id: String,
+    /// `message`, `request` or `server`.
+    pub kind: String,
+    /// A reported request has none.
+    pub reason: Option<String>,
+    pub created_at: i64,
+    pub reporter: String,
+    /// A reported server has none.
+    pub author: Option<String>,
+    /// The server of the author, or the reported server.
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub community: Option<ReportCommunityDto>,
+    /// The administrator's: `open`, `resolved` or `dismissed`.
+    pub status: String,
+    /// The same, as the moderators of the community left it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moderators: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ReportListDto {
+    pub reports: Vec<ReportDto>,
+    pub total: u64,
+    /// Open reports of all kinds, whatever the filter.
+    pub open: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
+#[derive(Serialize)]
+pub struct ReportMessageDto {
+    pub author: Option<String>,
+    pub at: Option<i64>,
+    pub text: String,
+    /// How many files came with it.
+    pub attachments: usize,
+}
+
+#[derive(Serialize)]
+pub struct ReportDetailDto {
+    #[serde(flatten)]
+    pub report: ReportDto,
+    pub comment: Option<String>,
+    pub note: Option<String>,
+    pub by: Option<String>,
+    pub at: Option<i64>,
+    pub messages: Vec<ReportMessageDto>,
+    pub sealed: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ReportStatusBody {
+    pub status: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ClosedDto {
+    pub by: String,
+    pub at: i64,
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct CommunityDto {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub members: i64,
+    pub reports: i64,
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedDto>,
+}
+
+#[derive(Serialize)]
+pub struct CommunityListDto {
+    pub communities: Vec<CommunityDto>,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
+#[derive(Deserialize)]
+pub struct CloseBody {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct UserDetailDto {
     pub user: UserDto,

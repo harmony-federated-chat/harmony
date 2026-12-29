@@ -89,6 +89,13 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | `GET /admin/servers?search&page&limit` | `{ servers, total, page, pages }`: the other servers seen or blocked, see below. |
 | `PUT /admin/servers/{domain}` | Step-up. `{ subdomains?: true, note? }` Blocks the server, or changes its block; returns its entry. 422 for this server itself or what is no domain name. |
 | `DELETE /admin/servers/{domain}` | Step-up. Lifts an administrator's block. 204; 404 if there is none; 409 if only the configuration blocks it. |
+| `GET /admin/reports?status&kind&domain&page&limit` | `{ reports, total, open, page, pages }`: the report inbox, see below. |
+| `GET /admin/reports/{kind}/{id}` | One report with the reported messages. 404 if there is none. |
+| `PATCH /admin/reports/{kind}/{id}` | Step-up. `{ status: "resolved"\|"dismissed"\|"open", note? }` Returns the opened report. No `note` keeps the one there is, `""` removes it. |
+| `GET /admin/communities?search&page&limit` | `{ communities, total, page, pages }`: each `{ id, name, owner, members, reports, created_at, closed?: { by, at, note } }`. `search` matches names; most reports first, then members. |
+| `PUT /admin/communities/{id}/closed` | Step-up. `{ note? }` Closes the community, or changes the note on a closed one; returns its entry. |
+| `DELETE /admin/communities/{id}/closed` | Step-up. Opens it again. 204. |
+| `DELETE /admin/communities/{id}` | Step-up. Deletes a closed community for good, as its owner's delete does. 204; 409 if it is not closed. |
 
 `allow_signups` is `disabled` or `withToken`. `community_creation` is the policy of harmony-chat
 §3.1: `local` is `everyone` or `admins`, `foreign` is `nobody`, `allowlist` or `everyone`, and
@@ -105,7 +112,7 @@ the `HARMONY_COMMUNITY_CREATION_*` configuration ([configuration.md](configurati
 
 `domain` is without port: all ports of a domain are one entry. `people` counts its actors this
 server holds anything of, `members` those of them who are in a community here, `reports` the
-message and message request reports about them. `last_seen_at` (UNIX seconds, or null) comes from
+message, message request and server reports about them. `last_seen_at` (UNIX seconds, or null) comes from
 their sessions, devices and requests. `blocked` is `no`, `config` (by
 `HARMONY_FEDERATION_BLOCK` or `HARMONY_FEDERATION_ALLOW`, which only the configuration changes)
 or `admin`. `subdomains`, `note`, `by` and `at` belong to the administrator's block on
@@ -123,6 +130,43 @@ people of the server is deleted.
 
 A block does not take back what that server's people have already received, does not remove what
 they have posted here, and does not stop the people of this server from connecting to it.
+
+### Reports
+
+```json
+{ "id": "01J...", "kind": "message", "reason": "spam", "created_at": 1798500000,
+  "reporter": "ann@chat.example.org", "author": "bad@evil.example", "domain": "evil.example",
+  "community": { "id": "01J...", "name": "Club" }, "status": "open", "moderators": "resolved" }
+```
+
+`kind` is `message`, `request` (a reported message request) or `server`. `reason` is null for a
+request, `author` for a server. `domain` is the author's server or the reported one, without
+port. `community` and `moderators` (what the community's moderators made of it: `open`,
+`resolved` or `dismissed`) are only there for messages in a community. `status` is the
+administrator's own (`open`, `resolved` or `dismissed`) and does not change the moderators'.
+The list is newest first and holds no message text. `status=closed` asks for resolved and
+dismissed ones, `open` in the answer counts all open reports. Reports filed by auto-moderation
+are left out.
+
+An opened report adds `comment` (the reporter's), `note`, `by` and `at` (the administrator's),
+`messages: [{ author, at, text, attachments }]` (read from the evidence; `attachments` is a
+count) and `sealed`, which is true for a request: it is sealed to its recipient and there is
+nothing to read. The reporter's identity is told to administrators only.
+
+People of this server report another server with harmony-chat's
+`POST /server-reports { domain, reason, comment? }` (201
+`{ id, domain, reason, comment, created_at }`, `created_at` in milliseconds). Reasons are those
+of other reports, and so is the limit. A second report of the same domain by the same person
+replaces the open one. Bots, people of other servers and this server's own domain are refused.
+
+### Closed communities
+
+Nobody is served anything of a closed community, its owner included, as for a member whose
+server the community's policy excludes: routes answer 403 (`MISSING_PERMISSION`, `CLOSED`) or
+404, calls end, there are no events, pushes, webhooks, invite links or previews, and its icon,
+banner, emoji and stickers are not handed out. Memberships and messages stay. Members get
+`community.remove` with `reason: "closed"`, and `community.create` when it opens again. What a
+client already has, it keeps.
 
 Link creation (login links and signup links) is limited to 10 per minute per signed-in user.
 

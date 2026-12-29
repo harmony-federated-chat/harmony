@@ -46,8 +46,9 @@ servers AS ( \
         count(*) AS people, count(m.fid) AS members, max(p.at) AS last_seen \
     FROM people p LEFT JOIN members m ON m.fid = p.fid GROUP BY 1 \
 ), reported (fid) AS ( \
-    SELECT evidence -> 0 -> 'envelope' ->> 'author' FROM chat_reports \
+    SELECT author FROM chat_reports \
     UNION ALL SELECT from_fid FROM chat_dm_request_reports \
+    UNION ALL SELECT '@' || domain FROM chat_server_reports \
 ), reports AS ( \
     SELECT regexp_replace(lower(split_part(fid, '@', 2)), ':[0-9]+$', '') AS domain, \
         count(*) AS reports \

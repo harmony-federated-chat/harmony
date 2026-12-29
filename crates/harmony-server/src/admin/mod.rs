@@ -20,8 +20,10 @@
 //! - Links (one-time login, signup) are rate limited per signed-in user.
 
 mod bots;
+mod communities;
 mod dto;
 mod limit;
+mod reports;
 mod servers;
 
 use std::sync::Arc;
@@ -101,6 +103,13 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/servers"),
     ("PUT", "/admin/servers/{domain}"),
     ("DELETE", "/admin/servers/{domain}"),
+    ("GET", "/admin/reports"),
+    ("GET", "/admin/reports/{kind}/{id}"),
+    ("PATCH", "/admin/reports/{kind}/{id}"),
+    ("GET", "/admin/communities"),
+    ("PUT", "/admin/communities/{id}/closed"),
+    ("DELETE", "/admin/communities/{id}/closed"),
+    ("DELETE", "/admin/communities/{id}"),
 ];
 
 /// The extension, to mount with the others.
@@ -150,6 +159,17 @@ pub fn extension() -> Extension {
             "/admin/servers/{domain}",
             put(servers::block).delete(servers::unblock),
         )
+        .route("/admin/reports", get(reports::list))
+        .route(
+            "/admin/reports/{kind}/{id}",
+            get(reports::show).patch(reports::update),
+        )
+        .route("/admin/communities", get(communities::list))
+        .route(
+            "/admin/communities/{id}/closed",
+            put(communities::close).delete(communities::open),
+        )
+        .route("/admin/communities/{id}", delete(communities::delete))
         .route("/admin/settings", get(get_settings).patch(patch_settings))
         .layer(AxumExtension(Arc::new(Limiter::default())));
     let mut extension = Extension::versioned(SERVICE, VERSION, BASE_PATH, router);

@@ -122,7 +122,8 @@ async fn skips_request(state: &ChatState, recipient: &str, sender: &str) -> Chat
     }
     let shared: Vec<String> = sqlx::query_scalar(
         "SELECT a.community_id FROM chat_members a JOIN chat_members b \
-         ON a.community_id = b.community_id WHERE a.fid = $1 AND b.fid = $2",
+         ON a.community_id = b.community_id WHERE a.fid = $1 AND b.fid = $2 AND NOT EXISTS \
+         (SELECT 1 FROM chat_communities c WHERE c.id = a.community_id AND c.closed_at IS NOT NULL)",
     )
     .bind(recipient)
     .bind(sender)

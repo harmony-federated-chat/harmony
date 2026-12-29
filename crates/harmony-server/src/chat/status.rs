@@ -79,7 +79,8 @@ async fn check_emoji(state: &ChatState, fid: &str, emoji: &Value) -> ChatResult<
         return Err(bad("custom needs community_id, id and name"));
     };
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM chat_emoji WHERE id = $1 AND community_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM chat_emoji e JOIN chat_communities c ON c.id = e.community_id \
+         WHERE e.id = $1 AND e.community_id = $2 AND c.closed_at IS NULL)",
     )
     .bind(id)
     .bind(community)

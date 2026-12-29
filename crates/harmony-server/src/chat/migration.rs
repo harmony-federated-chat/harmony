@@ -105,7 +105,7 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
                 .bind(&community)
                 .fetch_one(&mut *tx)
                 .await?;
-        if row.owner != old || access::federation_allows(state, &row, new).is_ok() {
+        if row.owner != old || access::policy_allows(state, &row, new).is_ok() {
             moving.push(community);
         }
     }
@@ -225,7 +225,7 @@ impl ChatMigration {
                 .collect();
             let admitted = candidates
                 .iter()
-                .find(|c| access::federation_allows(self.chat.state(), &community, c).is_ok());
+                .find(|c| access::policy_allows(self.chat.state(), &community, c).is_ok());
             if let Some(owner) = admitted.or(candidates.first()) {
                 sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
                     .bind(&community.id)

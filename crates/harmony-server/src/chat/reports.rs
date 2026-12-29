@@ -27,7 +27,7 @@ use super::{
     util::{self, Page},
 };
 
-const REASONS: [&str; 5] = ["spam", "harassment", "illegal", "self_harm", "other"];
+pub(super) const REASONS: [&str; 5] = ["spam", "harassment", "illegal", "self_harm", "other"];
 /// The reported message plus up to five of context (spec §5.9.7).
 const MAX_EVIDENCE: usize = 6;
 

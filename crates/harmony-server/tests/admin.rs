@@ -620,6 +620,13 @@ async fn the_admin_routes_are_for_administrators_only() {
         ("GET", "/admin/servers"),
         ("PUT", "/admin/servers/evil.test"),
         ("DELETE", "/admin/servers/evil.test"),
+        ("GET", "/admin/reports"),
+        ("GET", "/admin/reports/message/x"),
+        ("PATCH", "/admin/reports/message/x"),
+        ("GET", "/admin/communities"),
+        ("PUT", "/admin/communities/x/closed"),
+        ("DELETE", "/admin/communities/x/closed"),
+        ("DELETE", "/admin/communities/x"),
         ("POST", "/admin/users/bob/login-link"),
         ("DELETE", "/admin/users/bob/passkeys/pk-b1"),
         ("DELETE", "/admin/users/bob/sessions"),
@@ -647,8 +654,11 @@ async fn the_admin_routes_are_for_administrators_only() {
             .call(method, path, Some(&alice), None, body.clone())
             .await;
         assert_eq!(status, 403, "{method} {path} for a plain user");
-        let (status, _) = env.call(method, path, None, None, body).await;
+        let (status, _) = env.call(method, path, None, None, body.clone()).await;
         assert_eq!(status, 401, "{method} {path} without a session");
+        let (bot, _) = env.session_from("bot", "a-bot").await;
+        let (status, _) = env.call(method, path, Some(&bot), None, body).await;
+        assert_eq!(status, 403, "{method} {path} for a bot");
     }
     // Nothing happened at Pocket ID.
     let p = env.pocket.lock().unwrap();
@@ -1974,4 +1984,305 @@ async fn an_administrator_lists_blocks_and_unblocks_servers() {
         let (status, answer) = env.approved(method, path, &boss, "boss", body).await;
         assert_eq!(status, expected, "{method} {path}: {answer}");
     }
+}
+
+/// Evidence as a client sends it, holding `text` and two attachments.
+fn evidence_of(author: &str, text: &str) -> Value {
+    use base64::Engine as _;
+    let payload = json!({ "payload": { "author": author,
+        "body": { "text": text, "attachments": [{}, {}] } }, "signature": "" });
+    json!([{ "envelope": { "author": author, "client_ts": 7000 },
+        "plaintext": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string()),
+        "cert": "" }])
+}
+
+/// One report of each kind about `domain`, newest first: a server, a request, a message in a
+/// community, a DM's message with evidence nobody can read, and one of auto-moderation.
+async fn reported(env: &Env, domain: &str) {
+    let community = format!("c-{domain}");
+    sqlx::query(
+        "INSERT INTO chat_communities (id, name, owner, created_at) VALUES ($1, $1, \
+         'x@example.org', 3000)",
+    )
+    .bind(&community)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    for (n, at, community, evidence, automod) in [
+        (
+            "m1",
+            2000_i64,
+            Some(community.clone()),
+            evidence_of(&format!("ann@{domain}:8443"), "secret words"),
+            None,
+        ),
+        (
+            "m2",
+            1000,
+            None,
+            json!([{ "envelope": { "author": format!("ann@{domain}") }, "plaintext": 5 }, "odd"]),
+            None,
+        ),
+        (
+            "m3",
+            9000,
+            Some(community.clone()),
+            evidence_of(&format!("ann@{domain}"), "matched"),
+            Some("rule"),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, comment, \
+             evidence, created_at, automod_rule) \
+             VALUES ($1, $2, 'ch', 'rep@example.org', 'spam', 'look', $3, $4, $5)",
+        )
+        .bind(format!("{n}-{domain}"))
+        .bind(community)
+        .bind(evidence)
+        .bind(at)
+        .bind(automod)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO chat_dm_request_reports (id, reporter, from_fid, item, note, created_at) \
+         VALUES ('q-' || $1, 'rep@example.org', 'ben@' || $1, '{}', 'pest', 3000)",
+    )
+    .bind(domain)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_server_reports (id, domain, reporter, reason, comment, created_at) \
+         VALUES ('s-' || $1, $1, 'rep@example.org', 'illegal', NULL, 4000)",
+    )
+    .bind(domain)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn an_administrator_reads_and_settles_reports() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let domain = format!("rep-{}.test", env.tag);
+    reported(&env, &domain).await;
+    let list = format!("/admin/reports?domain={}:443", domain.to_uppercase());
+
+    let (status, body) = env.get(&list, &boss).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.to_string().contains("secret words"), "{body}");
+    assert_eq!(
+        (&body["total"], &body["pages"]),
+        (&json!(4), &json!(1)),
+        "{body}"
+    );
+    assert!(body["open"].as_u64().unwrap() >= 4, "{body}");
+    let ids: Vec<&str> = body["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            format!("s-{domain}"),
+            format!("q-{domain}"),
+            format!("m1-{domain}"),
+            format!("m2-{domain}")
+        ]
+    );
+    let community = format!("c-{domain}");
+    assert_eq!(
+        body["reports"][2],
+        json!({
+            "id": format!("m1-{domain}"), "kind": "message", "reason": "spam", "created_at": 2,
+            "reporter": "rep@example.org", "author": format!("ann@{domain}:8443"), "domain": domain,
+            "community": { "id": community, "name": community }, "status": "open",
+            "moderators": "open",
+        }),
+        "{body}"
+    );
+    assert_eq!(body["reports"][0]["author"], Value::Null);
+    assert_eq!(body["reports"][1]["reason"], Value::Null);
+    assert!(body["reports"][3].get("moderators").is_none(), "{body}");
+
+    let (_, body) = env
+        .get(&format!("{list}&kind=message&limit=1&page=2"), &boss)
+        .await;
+    assert_eq!(
+        (&body["total"], &body["pages"]),
+        (&json!(2), &json!(2)),
+        "{body}"
+    );
+    assert_eq!(body["reports"][0]["id"], format!("m2-{domain}"));
+    for bad in ["kind=x", "status=x"] {
+        let (status, body) = env.get(&format!("/admin/reports?{bad}"), &boss).await;
+        assert_eq!(status, 422, "{body}");
+    }
+
+    let one = format!("/admin/reports/message/m1-{domain}");
+    let (status, body) = env.get(&one, &boss).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["comment"], "look");
+    assert_eq!(body["sealed"], false);
+    assert_eq!(
+        body["messages"],
+        json!([{
+            "author": format!("ann@{domain}:8443"), "at": 7, "text": "secret words", "attachments": 2,
+        }]),
+        "{body}"
+    );
+    let (status, body) = env
+        .get(&format!("/admin/reports/message/m2-{domain}"), &boss)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["messages"][0]["text"], "", "{body}");
+    assert_eq!(body["messages"][1]["author"], Value::Null, "{body}");
+    let (_, body) = env
+        .get(&format!("/admin/reports/request/q-{domain}"), &boss)
+        .await;
+    assert_eq!(
+        (&body["sealed"], &body["comment"]),
+        (&json!(true), &json!("pest")),
+        "{body}"
+    );
+    assert_eq!(body["messages"], json!([]));
+    for unknown in [
+        format!("/admin/reports/message/m3-{domain}"),
+        format!("/admin/reports/server/m1-{domain}"),
+        "/admin/reports/nothing/x".into(),
+    ] {
+        let (status, body) = env.get(&unknown, &boss).await;
+        assert_eq!(status, 404, "{unknown} {body}");
+    }
+
+    let (status, body) = env
+        .sensitive(
+            "PATCH",
+            &one,
+            &boss,
+            "boss",
+            Some(json!({ "status": "resolved", "note": " done " })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (&body["status"], &body["note"], &body["moderators"]),
+        (&json!("resolved"), &json!("done"), &json!("open")),
+        "{body}"
+    );
+    assert!(
+        body["by"].is_string() && body["at"].as_i64().unwrap() > 0,
+        "{body}"
+    );
+    let (_, body) = env.get(&format!("{list}&status=closed"), &boss).await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["reports"][0]["status"], "resolved");
+    let (_, body) = env.get(&format!("{list}&status=open"), &boss).await;
+    assert_eq!(body["total"], 3, "{body}");
+    let (_, body) = env
+        .approved(
+            "PATCH",
+            &one,
+            &boss,
+            "boss",
+            Some(json!({ "status": "open" })),
+        )
+        .await;
+    assert_eq!(
+        (&body["status"], &body["note"]),
+        (&json!("open"), &json!("done")),
+        "{body}"
+    );
+    let (status, body) = env
+        .approved(
+            "PATCH",
+            &one,
+            &boss,
+            "boss",
+            Some(json!({ "status": "gone" })),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let (status, body) = env
+        .approved(
+            "PATCH",
+            "/admin/reports/message/none",
+            &boss,
+            "boss",
+            Some(json!({ "status": "dismissed" })),
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+
+    // Reports of its people count for the server too.
+    let (_, body) = env
+        .get(&format!("/admin/servers?search={domain}"), &boss)
+        .await;
+    assert_eq!(body["servers"][0]["reports"], 5, "{body}");
+}
+
+#[tokio::test]
+async fn an_administrator_closes_and_deletes_a_community() {
+    let Some(env) = env().await else { return };
+    let (boss, _) = env.session("boss").await;
+    let domain = format!("com-{}.test", env.tag);
+    reported(&env, &domain).await;
+    let id = format!("c-{domain}");
+    let list = format!("/admin/communities?search={}", id.to_uppercase());
+    let (status, body) = env.get(&list, &boss).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "total": 1, "page": 1, "pages": 1, "communities": [{
+        "id": id, "name": id, "owner": "x@example.org", "members": 0, "reports": 1,
+        "created_at": 3,
+    }] }),
+        "{body}"
+    );
+
+    let path = format!("/admin/communities/{id}");
+    let closed = format!("{path}/closed");
+    let (status, body) = env.approved("DELETE", &path, &boss, "boss", None).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = env
+        .sensitive(
+            "PUT",
+            &closed,
+            &boss,
+            "boss",
+            Some(json!({ "note": "bad" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["closed"]["note"], "bad", "{body}");
+    assert!(body["closed"]["by"].is_string(), "{body}");
+    let (status, _) = env.approved("DELETE", &closed, &boss, "boss", None).await;
+    assert_eq!(status, 204);
+    let (_, body) = env.get(&list, &boss).await;
+    assert!(body["communities"][0].get("closed").is_none(), "{body}");
+    let (status, _) = env
+        .approved("PUT", &closed, &boss, "boss", Some(json!({})))
+        .await;
+    assert_eq!(status, 200);
+    let (status, body) = env.approved("DELETE", &path, &boss, "boss", None).await;
+    assert_eq!(status, 204, "{body}");
+    let (_, body) = env.get(&list, &boss).await;
+    assert_eq!(body["total"], 0, "{body}");
+    for (method, path) in [("PUT", &closed), ("DELETE", &closed), ("DELETE", &path)] {
+        let (status, body) = env
+            .approved(method, path, &boss, "boss", Some(json!({})))
+            .await;
+        assert_eq!(status, 404, "{method} {path} {body}");
+    }
+    // Its reports went with it.
+    let (status, _) = env
+        .get(&format!("/admin/reports/message/m1-{domain}"), &boss)
+        .await;
+    assert_eq!(status, 404);
 }

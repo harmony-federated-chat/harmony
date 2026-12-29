@@ -195,7 +195,7 @@ async fn card(
     let lookup = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
         "SELECT c.name, c.description, c.icon FROM chat_invites i \
          JOIN chat_communities c ON c.id = i.community_id \
-         WHERE i.code = $1 AND i.kind <> 'dm' \
+         WHERE i.code = $1 AND i.kind <> 'dm' AND c.closed_at IS NULL \
          AND (i.expires_at IS NULL OR i.expires_at > $2) \
          AND (i.max_uses IS NULL OR i.uses < i.max_uses)",
     )
