@@ -10,16 +10,17 @@ Harmony server as if they were on yours.
 
 <p align="center">
   <a href="#try-it-on-your-machine"><b>Try it on your machine</b></a> ·
-  <a href="docs/spec/harmony-chat.md">Read the chat spec</a> ·
+  <a href="https://github.com/harmony-federated-chat/harmony-spec/blob/main/harmony-chat.md">Read the chat spec</a> ·
   <a href="#where-its-going">Roadmap</a>
 </p>
 
-> **Status: pre-alpha.** Harmony works end to end on a test setup, but it has not had a security
-> audit and its protocols may still change. Please don't use it for anything sensitive yet.
+> **Early test version.** Harmony has had no outside security audit, and its protocols may still change.
+> Please don't use it for anything sensitive yet. Found a security problem? Report it privately with
+> "Report a vulnerability" on this repository's Security tab.
 
 ## Why Harmony
 
-**Your server admin can't read your messages.** Every channel and every DM is its own
+**The server stores your messages, but can't read them.** Every channel and every DM is its own
 [MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and messages are encrypted on your device
 before they leave it. A new device of yours gets no keys until one of your existing devices approves
 it after you compare a six-digit code. So even someone who controls your home server can't sign in
@@ -50,7 +51,21 @@ libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 | **Privacy and security** | MLS end-to-end encryption everywhere, device approval, sign-in notices, encrypted key backup with a recovery code, verifiable abuse reports, personas (a separate profile per community or DM) |
 | **Federation and accounts** | Communities and DMs across servers, account migration with identity and history, continuity while a home server is down, sign-in through your server's identity provider (Pocket ID, with passkeys) |
 | **For admins and developers** | Bots with API keys, device sign-in flow, polyproto extensions, user management synced from Pocket ID over SCIM, an admin API |
-| **Apps** | Desktop app for Linux (Rust, [iced](https://iced.rs)); the code is kept portable to Windows and macOS. A web app is in progress. |
+| **Voice** | Voice channels and calls with video and screen sharing, end-to-end encrypted |
+| **More chat** | Threads and forums, pins, custom emoji and stickers, custom status, webhooks and slash commands, push notifications |
+| **Apps** | Web app, also on phones (add it to the home screen); desktop app for Linux and Windows (Rust, [iced](https://iced.rs)) |
+
+## What the server can see
+
+Messages, files and calls are encrypted on your device. This is not, so whoever runs a server can see it:
+
+- who has an account, who is a member of what, and who writes where and when;
+- the names, topics, roles and pictures of communities and channels, and the titles of threads and forum posts;
+- profiles, status and presence, custom emoji and stickers, and who is mentioned in a message;
+- messages that come in through a **webhook** (the apps mark them), and a message that someone **reports**.
+
+The web app is sent to your browser by the server you open it from. A dishonest server could send a changed
+one, so use the desktop app if you don't trust the server.
 
 ## Try it on your machine
 
@@ -62,8 +77,8 @@ next to this one (the server image bundles the web client; set `WEB_DIR` to
 use another path):
 
 ```sh
-git clone git@github.com:harmony-federated-chat/harmony.git
-git clone git@github.com:harmony-federated-chat/harmony-web.git
+git clone https://github.com/harmony-federated-chat/harmony.git
+git clone https://github.com/harmony-federated-chat/harmony-web.git
 cd harmony
 make dev-image                      # build the toolchain container once
 FED_HTTPS_PORT=8443 make fed-up     # two servers behind one HTTPS proxy on port 8443
@@ -77,16 +92,12 @@ Then open the web client in a browser, or build the desktop app from
 
 ## Where it's going
 
-Work happens in this order:
+In no fixed order:
 
-1. **Chat features v2** (in progress): Markdown formatting, profile pages, DM message requests,
-   visible read receipts, audit log, slow mode and auto-moderation. Then threads and forums, custom
-   emoji and pins, custom status, webhooks and slash commands, push notifications.
-2. **Web app** on the same Rust client library, compiled to WebAssembly.
-3. **One-command deployment** with a bundled identity provider and TLS.
-4. **Voice, video and screen sharing**, end-to-end encrypted.
-5. **Android app**.
-6. **Bridge to Discord**, so a community can move over gradually.
+- blocking and reporting whole servers from the admin panel;
+- easier set-up and upkeep of a server with [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy);
+- an Android app, and the desktop app on macOS;
+- a bridge to Discord, so that a community can move over gradually.
 
 ## How it fits together
 
@@ -126,8 +137,8 @@ CI (`.github/workflows/`): `ci.yml` runs the same checks as `make check` on ever
 request, and builds the JavaScript package of `harmony-wasm` with `wasm-bindgen`. The end-to-end
 runs (`smoke`, `fed-smoke`, `wasm-smoke`) need the compose stack and stay local. `image.yml` builds the server image with the web client from harmony-web and publishes it
 to `ghcr.io/harmony-federated-chat/harmony-server`: `main` and `sha-<commit>` on every push to main,
-`<version>` on `v*` tags, and a nightly rebuild of `main` so web client changes land. It reads
-harmony-web with the read-only deploy key in the `HARMONY_WEB_DEPLOY_KEY` secret.
+`<version>` on `v*` tags, and a nightly rebuild of `main` so web client changes land. It checks out
+harmony-web for that.
 
 `docs/spec/markdown-vectors.json` (CC-BY-4.0) is a copy of the file in
 [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) (`markdown-vectors.json`), because
@@ -145,8 +156,7 @@ All live in the [harmony-federated-chat](https://github.com/harmony-federated-ch
 | [harmony-spec](https://github.com/harmony-federated-chat/harmony-spec) | The chat extension specification (CC-BY-4.0) |
 | [harmony-desktop](https://github.com/harmony-federated-chat/harmony-desktop) | Desktop app (iced) |
 | [harmony-web](https://github.com/harmony-federated-chat/harmony-web) | Web app (SvelteKit) |
-| [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy) | Deployment stack (not production-ready yet) |
-| [harmony-design](https://github.com/harmony-federated-chat/harmony-design) | Brand assets, design tokens and their build scripts |
+| [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy) | Sets up your own server (early) |
 
 ## Licence
 
