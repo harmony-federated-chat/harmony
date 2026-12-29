@@ -386,11 +386,9 @@ pub(crate) async fn admission<'a>(
         Some(id) => community(state.pool(), id).await?,
         None => None,
     };
-    Ok(move |fid: &str| {
-        match &community {
-            Some(c) => federation_allows(state, c, fid).is_ok(),
-            None => server_admits(state, fid),
-        }
+    Ok(move |fid: &str| match &community {
+        Some(c) => federation_allows(state, c, fid).is_ok(),
+        None => server_admits(state, fid),
     })
 }
 
@@ -528,7 +526,10 @@ pub async fn channel_access(
         let recipients = dm_served(state, channel_id).await?;
         if !recipients.iter().any(|r| r == fid) {
             if !server_admits(state, fid)
-                && dm_recipients(pool, channel_id).await?.iter().any(|r| r == fid)
+                && dm_recipients(pool, channel_id)
+                    .await?
+                    .iter()
+                    .any(|r| r == fid)
             {
                 return Err(ChatError::missing_permission("FEDERATION"));
             }

@@ -808,7 +808,10 @@ async fn a_blocked_servers_people_are_out_of_dm_calls_and_not_rung() {
         .unwrap();
     let start_of = Instant::now();
     while live(&w, &alice, &cid).await["participants"] != json!([alice.fid]) {
-        assert!(start_of.elapsed() < Duration::from_secs(2), "still in the call");
+        assert!(
+            start_of.elapsed() < Duration::from_secs(2),
+            "still in the call"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     w.voice_events.clear();

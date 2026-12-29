@@ -271,7 +271,10 @@ mod tests {
         for host in ["evil.example", "evil.example:8443", "x.y.EVIL.example"] {
             assert!(!held.permits(host), "{host}");
         }
-        assert_eq!(held.added_block("x.evil.example").as_deref(), Some("evil.example"));
+        assert_eq!(
+            held.added_block("x.evil.example").as_deref(),
+            Some("evil.example")
+        );
         assert_eq!(held.added_block("notevil.example"), None);
         assert!(!held.permits("one.example"));
         assert!(held.permits("sub.one.example"));

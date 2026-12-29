@@ -32,9 +32,9 @@ use super::http::Api;
 use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
-    Ban, Channel, Community, FederationPolicy, CommunityView, Invite, InvitePreview, JoinedCommunity, Limits, Member,
-    NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
-    Role, ServerInfo, Space,
+    Ban, Channel, Community, CommunityView, FederationPolicy, Invite, InvitePreview,
+    JoinedCommunity, Limits, Member, NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition,
+    ReadReceiptPrefs, ReadState, Role, ServerInfo, Space,
 };
 use super::renew::{RenewEvent, Renewals, RenewingTokenSource};
 use super::spaces::UnavailableHost;

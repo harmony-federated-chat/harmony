@@ -5,7 +5,7 @@
 //! message requests and ownership, and what unblocking brings back.
 //! Needs `HARMONY_TEST_DATABASE_URL`.
 
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::too_many_lines, clippy::assert_is_empty)]
 
 mod chat_support;
 
@@ -98,7 +98,11 @@ async fn a_dm_keeps_its_history_but_the_blocked_side_leaves_the_group() {
     assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
     w.events.clear();
     assert_eq!(say(&w, &alice, &cid, &gid, 0).await, StatusCode::CREATED);
-    assert!(w.events.for_actor(&mallory.fid, "message.create").is_empty());
+    assert!(
+        w.events
+            .for_actor(&mallory.fid, "message.create")
+            .is_empty()
+    );
 
     // Creating and adding.
     let carol = w.user_on(&evil);
@@ -135,7 +139,11 @@ async fn a_dm_keeps_its_history_but_the_blocked_side_leaves_the_group() {
     let lease = reconcile_lease(&w, &alice).expect("a lease that adds again");
     assert_eq!(lease["add"][0]["fid"], mallory.fid.as_str(), "{lease}");
     assert_eq!(say(&w, &alice, &cid, &gid, 1).await, StatusCode::CREATED);
-    assert!(!w.events.for_actor(&mallory.fid, "message.create").is_empty());
+    assert!(
+        !w.events
+            .for_actor(&mallory.fid, "message.create")
+            .is_empty()
+    );
     let (status, body) = w.get(&mallory, &messages).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
@@ -292,20 +300,35 @@ async fn unsuitable_domains_are_refused_and_ports_cut_off() {
     let by = "boss@example.org";
     for own in ["example.org", "EXAMPLE.org:8443", "org"] {
         let got = blocks::put(&w.state, own, true, None, by).await;
-        assert!(matches!(got, Err(blocks::BlockError::Own)), "{own}: {got:?}");
+        assert!(
+            matches!(got, Err(blocks::BlockError::Own)),
+            "{own}: {got:?}"
+        );
     }
     for bad in ["", "a b", "x@evil.test", "https://evil.test", "evil.test/x"] {
         let got = blocks::put(&w.state, bad, true, None, by).await;
-        assert!(matches!(got, Err(blocks::BlockError::Invalid)), "{bad}: {got:?}");
+        assert!(
+            matches!(got, Err(blocks::BlockError::Invalid)),
+            "{bad}: {got:?}"
+        );
     }
     let evil = domain();
-    let added = blocks::put(&w.state, &format!("{}:8443", evil.to_uppercase()), false, None, by)
-        .await
-        .unwrap();
+    let added = blocks::put(
+        &w.state,
+        &format!("{}:8443", evil.to_uppercase()),
+        false,
+        None,
+        by,
+    )
+    .await
+    .unwrap();
     assert_eq!((added.domain, added.subdomains), (evil.clone(), false));
     assert!(blocks::admits(&w.state, &format!("u@x.{evil}")));
     assert!(!blocks::admits(&w.state, &format!("u@{evil}:9000")));
     unblock(&w, &evil).await;
     let gone = blocks::delete(&w.state, &evil).await;
-    assert!(matches!(gone, Err(blocks::BlockError::NotBlocked)), "{gone:?}");
+    assert!(
+        matches!(gone, Err(blocks::BlockError::NotBlocked)),
+        "{gone:?}"
+    );
 }

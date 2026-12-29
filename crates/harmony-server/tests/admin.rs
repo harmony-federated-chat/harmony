@@ -1861,23 +1861,29 @@ async fn seen_from(env: &Env, domain: &str) {
         .execute(&env.pool)
         .await
         .unwrap();
-    run("INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
-         VALUES ('ben@' || $2, $1, 5000000, 0)")
-        .execute(&env.pool)
-        .await
-        .unwrap();
-    run("INSERT INTO chat_dm_request_reports (id, reporter, from_fid, item, created_at) \
-         VALUES ($1, 'x@example.org', 'ben@' || $2, '{}', 0)")
-        .execute(&env.pool)
-        .await
-        .unwrap();
-    run("INSERT INTO chat_reports (id, channel_id, reporter, reason, evidence, created_at) \
+    run(
+        "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
+         VALUES ('ben@' || $2, $1, 5000000, 0)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    run(
+        "INSERT INTO chat_dm_request_reports (id, reporter, from_fid, item, created_at) \
+         VALUES ($1, 'x@example.org', 'ben@' || $2, '{}', 0)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    run(
+        "INSERT INTO chat_reports (id, channel_id, reporter, reason, evidence, created_at) \
          VALUES ($1, 'ch', 'x@example.org', 'spam', \
          jsonb_build_array(jsonb_build_object('envelope', \
-         jsonb_build_object('author', 'ann@' || $2 || ':8443'))), 0)")
-        .execute(&env.pool)
-        .await
-        .unwrap();
+         jsonb_build_object('author', 'ann@' || $2 || ':8443'))), 0)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1911,7 +1917,10 @@ async fn an_administrator_lists_blocks_and_unblocks_servers() {
     assert_eq!(blocked["subdomains"], true);
     assert_eq!(blocked["covered_by"], domain.as_str());
     assert_eq!(blocked["note"], "spam");
-    assert!(blocked["by"].as_str().unwrap().starts_with("boss-"), "{blocked}");
+    assert!(
+        blocked["by"].as_str().unwrap().starts_with("boss-"),
+        "{blocked}"
+    );
     assert!(blocked["at"].as_u64().unwrap() > 0);
     // A blocked server never seen is listed too.
     let never = format!("never-{tag}.test");
@@ -1941,10 +1950,18 @@ async fn an_administrator_lists_blocks_and_unblocks_servers() {
     assert_eq!(body["servers"][0]["blocked"], "no");
 
     // What the configuration blocks is shown, and cannot be removed here.
-    let (_, body) = env.get("/admin/servers?search=configured.test", &boss).await;
+    let (_, body) = env
+        .get("/admin/servers?search=configured.test", &boss)
+        .await;
     assert_eq!(body["servers"][0]["blocked"], "config", "{body}");
     let (status, body) = env
-        .approved("DELETE", "/admin/servers/configured.test", &boss, "boss", None)
+        .approved(
+            "DELETE",
+            "/admin/servers/configured.test",
+            &boss,
+            "boss",
+            None,
+        )
         .await;
     assert_eq!(status, 409, "{body}");
 

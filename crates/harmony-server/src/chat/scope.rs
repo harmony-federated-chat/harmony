@@ -563,10 +563,7 @@ pub(crate) async fn serves_actor(
             }
         }
         "dm" => match &group.channel_id {
-            Some(id) => access::dm_served(state, id)
-                .await?
-                .iter()
-                .any(|r| r == fid),
+            Some(id) => access::dm_served(state, id).await?.iter().any(|r| r == fid),
             None => false,
         },
         _ => group.fid.as_deref() == Some(fid),

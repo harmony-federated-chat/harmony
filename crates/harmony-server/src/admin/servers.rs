@@ -109,9 +109,7 @@ async fn servers(state: &AppState) -> Result<Vec<ServerDto>, ApiError> {
             server.blocked = "config";
         }
     }
-    list.sort_by(|a, b| {
-        (b.reports, b.people, &a.domain).cmp(&(a.reports, a.people, &b.domain))
-    });
+    list.sort_by(|a, b| (b.reports, b.people, &a.domain).cmp(&(a.reports, a.people, &b.domain)));
     Ok(list)
 }
 
@@ -146,9 +144,8 @@ fn refusal(err: BlockError) -> ApiError {
     match err {
         BlockError::Invalid => bad_field("domain", "must be a domain name"),
         BlockError::Own => bad_field("domain", "this would block this server itself"),
-        BlockError::Configured => ApiError::new(ErrorCode::Conflict).detail(
-            "this server is blocked in the configuration, and can only be unblocked there",
-        ),
+        BlockError::Configured => ApiError::new(ErrorCode::Conflict)
+            .detail("this server is blocked in the configuration, and can only be unblocked there"),
         BlockError::NotBlocked => {
             ApiError::new(ErrorCode::NotFound).detail("this server is not blocked")
         }
@@ -166,7 +163,11 @@ pub(super) async fn block(
     admin(&state, &session).await?;
     let body: BlockBody = serde_json::from_slice(&body)
         .map_err(|_| ApiError::new(ErrorCode::BadRequest).detail("not a block"))?;
-    let note = body.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let note = body
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
     if note.is_some_and(|n| n.chars().count() > MAX_NOTE) {
         return Err(bad_field("note", "must be at most 500 characters"));
     }
