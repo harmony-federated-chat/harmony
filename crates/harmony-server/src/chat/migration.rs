@@ -252,7 +252,17 @@ impl MigrationHooks for ChatMigration {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query(
-                    "DELETE FROM chat_communities WHERE owner = $1 AND NOT EXISTS \
+                    "DELETE FROM chat_communities WHERE owner = $1 AND closed_at IS NULL AND \
+                     NOT EXISTS \
+                     (SELECT 1 FROM chat_members m WHERE m.community_id = chat_communities.id)",
+                )
+                .bind(&fid)
+                .execute(&mut *tx)
+                .await?;
+                // A closed one is kept for the administrator, who alone can delete it.
+                sqlx::query(
+                    "UPDATE chat_communities SET owner = '' WHERE owner = $1 AND \
+                     closed_at IS NOT NULL AND NOT EXISTS \
                      (SELECT 1 FROM chat_members m WHERE m.community_id = chat_communities.id)",
                 )
                 .bind(&fid)

@@ -735,8 +735,7 @@ impl ChatClient {
         )
     }
 
-    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open`. A
-    /// sensitive action.
+    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open`.
     #[wasm_bindgen(js_name = adminSetReportStatus, unchecked_return_type = "Promise<OperatorReportDetail>")]
     pub fn admin_set_report_status(
         &self,
@@ -744,19 +743,12 @@ impl ChatClient {
         id: String,
         status: String,
         note: Option<String>,
-        proof: Option<String>,
     ) -> js_sys::Promise {
         let account = self.account_client();
         future_to_promise(async move {
             json(
                 &account?
-                    .set_report_status(
-                        &StepUpPrompt::with_proof(proof),
-                        &kind,
-                        &id,
-                        &status,
-                        note.as_deref(),
-                    )
+                    .set_report_status(&kind, &id, &status, note.as_deref())
                     .await
                     .map_err(login_error)?,
             )

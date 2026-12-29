@@ -8,7 +8,7 @@ mod chat_support;
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
-use harmony_server::closing;
+use harmony_server::{chat::migration::ChatMigration, closing, migration::MigrationHooks};
 use serde_json::{Value, json};
 
 fn domain() -> String {
@@ -381,4 +381,219 @@ async fn a_closed_community_ends_calls_and_hides_its_pictures_and_waiting_items(
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     assert!(closing::open(&w.state, &c.id).await.unwrap());
     assert_eq!(connections().await, 0);
+}
+
+#[tokio::test]
+async fn a_member_leaves_a_closed_community_and_it_counts_towards_no_limit() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    assert!(closing::close(&w.state, &c.id, "boss", None).await.unwrap());
+    let path = format!("/communities/{}/members/@me", c.id);
+    let (status, body) = w.delete(&c.owner, &path).await;
+    assert_eq!(code(&body), "VALIDATION_FAILED", "{status} {body}");
+    for (path, body) in [
+        (
+            format!("/communities/{}", c.id),
+            Some(json!({ "name": "New" })),
+        ),
+        (format!("/communities/{}", c.id), None),
+    ] {
+        let (status, _) = match body {
+            Some(body) => w.patch(&c.owner, &path, body).await,
+            None => w.delete(&c.owner, &path).await,
+        };
+        assert!(!status.is_success(), "{path}");
+    }
+
+    // At the limit, with the closed one among them.
+    let other = w.user();
+    let view = w.community(&other, "Open").await;
+    let (status, invite) = w
+        .post(
+            &other,
+            &format!(
+                "/communities/{}/invites",
+                view["community"]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    sqlx::query(
+        "WITH made AS (INSERT INTO chat_communities (id, name, owner, created_at) \
+         SELECT $1 || g, 'x', 'x@example.org', 0 FROM generate_series(1, 199) g RETURNING id) \
+         INSERT INTO chat_members (community_id, fid, joined_at) SELECT id, $1, 0 FROM made",
+    )
+    .bind(&c.member.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let accept = format!("/invites/{}/accept", invite["code"].as_str().unwrap());
+    let (status, body) = w.post(&c.member, &accept, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = w
+        .post(&c.member, "/communities", json!({ "name": "Full" }))
+        .await;
+    assert_eq!(code(&body), "LIMIT_REACHED", "{status} {body}");
+
+    let path = format!("/communities/{}/members/@me", c.id);
+    let (status, body) = w.delete(&c.member, &path).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = w.delete(&c.member, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn deleting_an_account_keeps_a_closed_community_without_an_owner() {
+    let w = world!();
+    w.join_voice_hooks();
+    let owner = w.user();
+    let view = w.community(&owner, "Alone").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    assert!(closing::close(&w.state, &id, "boss", None).await.unwrap());
+    ChatMigration::new(w.handle.clone(), w.pool.clone())
+        .erase(&owner.fid.parse().unwrap())
+        .await
+        .unwrap();
+    let row: Option<(String, bool)> =
+        sqlx::query_as("SELECT owner, closed_at IS NOT NULL FROM chat_communities WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, Some((String::new(), true)));
+    // Nobody would own it: it stays closed.
+    assert!(closing::open(&w.state, &id).await.unwrap());
+    let closed: bool =
+        sqlx::query_scalar("SELECT closed_at IS NOT NULL FROM chat_communities WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(closed);
+    closing::delete(&w.state, &id).await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_and_opening_at_once_end_with_the_event_of_the_state() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    for round in 0..20 {
+        w.events.clear();
+        let (closed, opened) = tokio::join!(
+            closing::close(&w.state, &c.id, "boss", None),
+            closing::open(&w.state, &c.id)
+        );
+        assert!(closed.unwrap() && opened.unwrap());
+        let is_closed: bool =
+            sqlx::query_scalar("SELECT closed_at IS NOT NULL FROM chat_communities WHERE id = $1")
+                .bind(&c.id)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+        let last = w
+            .events
+            .all()
+            .into_iter()
+            .rev()
+            .find_map(|(_, e)| match e.name.as_str() {
+                "community.remove" => Some(true),
+                "community.create" => Some(false),
+                _ => None,
+            });
+        assert_eq!(last, Some(is_closed), "round {round}");
+        closing::open(&w.state, &c.id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_closed_community_gives_no_pictures_emoji_or_shared_membership() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    let random = || format!("x{:016x}", rand::random::<u64>());
+    let (banner, emoji) = (random(), random());
+    for id in [&banner, &emoji] {
+        sqlx::query(
+            "INSERT INTO chat_images (id, owner, content_type, data, created_at) \
+             VALUES ($1, $2, 'image/png', 'x', 0)",
+        )
+        .bind(id)
+        .bind(&c.owner.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE chat_communities SET banner = $2 WHERE id = $1")
+        .bind(&c.id)
+        .bind(&banner)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_emoji (id, community_id, name, animated, mime, size, created_by, \
+         created_at) VALUES ($1, $2, 'party', false, 'image/png', 1, $3, 0)",
+    )
+    .bind(&emoji)
+    .bind(&c.id)
+    .bind(&c.owner.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let status_of = || async {
+        let custom = json!({ "custom": { "emoji": { "custom": {
+            "community_id": c.id, "id": emoji, "name": "party" } } } });
+        w.put(&c.member, "/me/status", custom).await.0
+    };
+    let pictures = || async {
+        let mut served = Vec::new();
+        for id in [&banner, &emoji] {
+            let path = format!("/images/{id}");
+            served.push(
+                w.raw(None, "GET", &path, None, Vec::new(), &[])
+                    .await
+                    .0
+                    .is_success(),
+            );
+        }
+        served
+    };
+    // What a message from the owner to the member arrives as.
+    w.put(
+        &c.member,
+        "/me/dm-settings",
+        json!({ "dm_from": "community" }),
+    )
+    .await;
+    let path = format!("/me/dm-settings/communities/{}", c.id);
+    w.put(&c.member, &path, json!({ "allow": true })).await;
+    let (_, dm) = w
+        .post(&c.owner, "/dms", json!({ "recipients": [c.member.fid] }))
+        .await;
+    let arrives_as = || async {
+        let sealed = json!({ "key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "kem_output": harmony_server::chat::b64u(&[1; 64]),
+            "ciphertext": harmony_server::chat::b64u(&[2; 200]) });
+        let item = json!({ "kind": "dm", "host": "example.org", "channel_id": dm["id"],
+            "channel_type": dm["type"], "request": sealed });
+        let (status, body) = w
+            .post(&c.owner, &format!("/inbox/{}", c.member.fid), item)
+            .await;
+        assert!(status.is_success(), "{body}");
+        let (_, list) = w.get(&c.member, "/inbox").await;
+        list["items"].as_array().unwrap().last().unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(status_of().await, StatusCode::OK);
+    assert_eq!(pictures().await, [true, true]);
+    assert_eq!(arrives_as().await, "dm");
+
+    assert!(closing::close(&w.state, &c.id, "boss", None).await.unwrap());
+    assert_eq!(status_of().await, StatusCode::BAD_REQUEST);
+    assert_eq!(pictures().await, [false, false]);
+    assert_eq!(arrives_as().await, "dm.request");
 }

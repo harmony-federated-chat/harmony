@@ -326,8 +326,21 @@ async fn leave(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ChatResult<StatusCode> {
-    let access = access::community_access(&state, &caller.fid, &id).await?;
-    if access.is_owner() {
+    // A closed community serves nobody, but its members may still leave it.
+    let community = access::community(state.pool(), &id)
+        .await?
+        .ok_or_else(ChatError::not_found)?;
+    let owner = if community.closed_at.is_some() {
+        access::member(state.pool(), &id, &caller.fid)
+            .await?
+            .ok_or_else(ChatError::not_found)?;
+        community.owner == caller.fid
+    } else {
+        access::community_access(&state, &caller.fid, &id)
+            .await?
+            .is_owner()
+    };
+    if owner {
         return Err(ChatError::validation(
             "owner",
             "the owner must transfer ownership before leaving",

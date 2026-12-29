@@ -75,6 +75,17 @@ fn everyone_defaults(state: &ChatState) -> u64 {
     }
 }
 
+/// How many communities count towards [`MAX_COMMUNITIES_PER_ACTOR`]: closed ones do not.
+pub(super) async fn joined(pool: &sqlx::PgPool, fid: &str) -> ChatResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM chat_members m JOIN chat_communities c ON c.id = m.community_id \
+         WHERE m.fid = $1 AND c.closed_at IS NULL",
+    )
+    .bind(fid)
+    .fetch_one(pool)
+    .await?)
+}
+
 async fn create(
     State(state): State<ChatState>,
     caller: Caller,
@@ -86,10 +97,7 @@ async fn create(
     }
     let name = util::text("name", &body.name, 1, 100)?;
     check_image("icon", &state, body.icon.as_deref()).await?;
-    let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
-        .bind(&caller.fid)
-        .fetch_one(state.pool())
-        .await?;
+    let joined = joined(state.pool(), &caller.fid).await?;
     if joined >= MAX_COMMUNITIES_PER_ACTOR {
         return Err(ChatError::limit("communities per actor"));
     }

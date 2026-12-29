@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{
     access, audit,
     auth::{Caller, MaybeCaller, OptionalJson},
-    communities::{MAX_COMMUNITIES_PER_ACTOR, full_view},
+    communities::{MAX_COMMUNITIES_PER_ACTOR, full_view, joined},
     error::{ChatCode, ChatError, ChatResult},
     ids::{invite_code, now_ms},
     perms, scope,
@@ -456,10 +456,7 @@ async fn accept(
     }
     // Counted before the transaction: whoever holds the community must not need a second
     // connection, or waiting joins would use up the pool.
-    let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE fid = $1")
-        .bind(&caller.fid)
-        .fetch_one(pool)
-        .await?;
+    let joined = joined(pool, &caller.fid).await?;
     // One step from the ban check to the new member, with the community held as `ban` holds it.
     let mut tx = pool.begin().await?;
     super::members::hold_community(&mut tx, &community_id).await?;

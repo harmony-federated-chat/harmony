@@ -279,7 +279,7 @@ async fn report_inbox_and_community_calls_decode() {
     assert!(c.report("request", "r1").await.unwrap().sealed);
     let prompt = StepUpPrompt::with_proof(None);
     let settled = c
-        .set_report_status(&prompt, "request", "r1", "resolved", Some("done"))
+        .set_report_status("request", "r1", "resolved", Some("done"))
         .await
         .unwrap();
     assert_eq!(settled.messages[0].attachments, 1);

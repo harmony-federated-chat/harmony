@@ -580,25 +580,23 @@ impl AccountClient {
         self.plain(Method::GET, &path, None).await
     }
 
-    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open` (a
-    /// sensitive action). No `note` keeps the one there is, an empty one removes it.
+    /// Sets the administrator's status of a report: `resolved`, `dismissed` or `open`. No
+    /// `note` keeps the one there is, an empty one removes it.
     ///
     /// # Errors
     ///
-    /// Fails if the user does not confirm or there is no such report.
+    /// Fails if there is no such report or the caller is no administrator.
     pub async fn set_report_status(
         &self,
-        prompt: &StepUpPrompt,
         kind: &str,
         id: &str,
         status: &str,
         note: Option<&str>,
     ) -> Result<OperatorReportDetail, LoginError> {
-        self.sensitive_with(
-            prompt,
+        self.plain(
             Method::PATCH,
             &api_path!("/admin/reports/{}/{}", kind, id),
-            Some(&json!({ "status": status, "note": note })),
+            Some(json!({ "status": status, "note": note })),
         )
         .await
     }

@@ -91,10 +91,10 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | `DELETE /admin/servers/{domain}` | Step-up. Lifts an administrator's block. 204; 404 if there is none; 409 if only the configuration blocks it. |
 | `GET /admin/reports?status&kind&domain&page&limit` | `{ reports, total, open, page, pages }`: the report inbox, see below. |
 | `GET /admin/reports/{kind}/{id}` | One report with the reported messages. 404 if there is none. |
-| `PATCH /admin/reports/{kind}/{id}` | Step-up. `{ status: "resolved"\|"dismissed"\|"open", note? }` Returns the opened report. No `note` keeps the one there is, `""` removes it. |
+| `PATCH /admin/reports/{kind}/{id}` | `{ status: "resolved"\|"dismissed"\|"open", note? }` Returns the opened report. No `note` keeps the one there is, `""` removes it. |
 | `GET /admin/communities?search&page&limit` | `{ communities, total, page, pages }`: each `{ id, name, owner, members, reports, created_at, closed?: { by, at, note } }`. `search` matches names; most reports first, then members. |
 | `PUT /admin/communities/{id}/closed` | Step-up. `{ note? }` Closes the community, or changes the note on a closed one; returns its entry. |
-| `DELETE /admin/communities/{id}/closed` | Step-up. Opens it again. 204. |
+| `DELETE /admin/communities/{id}/closed` | Step-up. Opens it again. 204; 409 if its owner's account was deleted and nobody else is in it. |
 | `DELETE /admin/communities/{id}` | Step-up. Deletes a closed community for good, as its owner's delete does. 204; 409 if it is not closed. |
 
 `allow_signups` is `disabled` or `withToken`. `community_creation` is the policy of harmony-chat
@@ -166,7 +166,10 @@ server the community's policy excludes: routes answer 403 (`MISSING_PERMISSION`,
 404, calls end, there are no events, pushes, webhooks, invite links or previews, and its icon,
 banner, emoji and stickers are not handed out. Memberships and messages stay. Members get
 `community.remove` with `reason: "closed"`, and `community.create` when it opens again. What a
-client already has, it keeps.
+client already has, it keeps, and what was already queued for a device (MLS application messages)
+is still delivered. Members can still leave, and a closed community counts towards nobody's limit
+on communities. Deleting an account does not delete a closed community: left with nobody, it stays
+closed without an owner until an administrator deletes it.
 
 Link creation (login links and signup links) is limited to 10 per minute per signed-in user.
 

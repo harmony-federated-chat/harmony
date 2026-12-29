@@ -8,7 +8,6 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::HeaderMap,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
@@ -20,7 +19,6 @@ use super::{
         ReportCommunityDto, ReportDetailDto, ReportDto, ReportListDto, ReportMessageDto,
         ReportQuery, ReportStatusBody,
     },
-    step_up,
 };
 use crate::{
     AppState,
@@ -261,7 +259,6 @@ pub(super) async fn show(
 
 pub(super) async fn update(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AuthSession(session): AuthSession,
     Path((kind, id)): Path<(String, String)>,
     body: Bytes,
@@ -276,7 +273,6 @@ pub(super) async fn update(
     if note.is_some_and(|n| n.chars().count() > MAX_NOTE) {
         return Err(bad_field("note", "must be at most 1000 characters"));
     }
-    step_up(&state, &headers).await?;
     let known: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM {ALL} WHERE r.kind = $1 AND r.id = $2)"
     ))

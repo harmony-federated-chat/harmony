@@ -140,6 +140,16 @@ pub(super) async fn open(
 ) -> Result<StatusCode, ApiError> {
     admin(&state, &session).await?;
     step_up(&state, &headers).await?;
+    let ownerless: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_communities WHERE id = $1 AND owner = '')",
+    )
+    .bind(&id)
+    .fetch_one(&state.pool)
+    .await?;
+    if ownerless {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("its owner's account was deleted: it can only be deleted"));
+    }
     if !closing::open(&state, &id).await? {
         return Err(unknown());
     }

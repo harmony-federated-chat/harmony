@@ -2162,11 +2162,11 @@ async fn an_administrator_reads_and_settles_reports() {
     }
 
     let (status, body) = env
-        .sensitive(
+        .call(
             "PATCH",
             &one,
-            &boss,
-            "boss",
+            Some(&boss),
+            None,
             Some(json!({ "status": "resolved", "note": " done " })),
         )
         .await;
@@ -2186,11 +2186,11 @@ async fn an_administrator_reads_and_settles_reports() {
     let (_, body) = env.get(&format!("{list}&status=open"), &boss).await;
     assert_eq!(body["total"], 3, "{body}");
     let (_, body) = env
-        .approved(
+        .call(
             "PATCH",
             &one,
-            &boss,
-            "boss",
+            Some(&boss),
+            None,
             Some(json!({ "status": "open" })),
         )
         .await;
@@ -2200,21 +2200,21 @@ async fn an_administrator_reads_and_settles_reports() {
         "{body}"
     );
     let (status, body) = env
-        .approved(
+        .call(
             "PATCH",
             &one,
-            &boss,
-            "boss",
+            Some(&boss),
+            None,
             Some(json!({ "status": "gone" })),
         )
         .await;
     assert_eq!(status, 422, "{body}");
     let (status, body) = env
-        .approved(
+        .call(
             "PATCH",
             "/admin/reports/message/none",
-            &boss,
-            "boss",
+            Some(&boss),
+            None,
             Some(json!({ "status": "dismissed" })),
         )
         .await;
@@ -2262,6 +2262,17 @@ async fn an_administrator_closes_and_deletes_a_community() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["closed"]["note"], "bad", "{body}");
     assert!(body["closed"]["by"].is_string(), "{body}");
+    // Without an owner, after their account was deleted, it can only stay closed or go.
+    let owner = |owner: &'static str| {
+        sqlx::query("UPDATE chat_communities SET owner = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(owner)
+            .execute(&env.pool)
+    };
+    owner("").await.unwrap();
+    let (status, body) = env.approved("DELETE", &closed, &boss, "boss", None).await;
+    assert_eq!(status, 409, "{body}");
+    owner("x@example.org").await.unwrap();
     let (status, _) = env.approved("DELETE", &closed, &boss, "boss", None).await;
     assert_eq!(status, 204);
     let (_, body) = env.get(&list, &boss).await;

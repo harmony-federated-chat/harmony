@@ -22,6 +22,9 @@ impl From<sqlx::Error> for DeleteError {
     }
 }
 
+/// One change at a time, held until its events are out: the last one heard is how it stands.
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Runs to the end even if the caller goes away, so that nothing is left half done.
 async fn to_the_end<T, E>(work: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E>
 where
@@ -47,6 +50,7 @@ pub async fn close(
     let (state, id) = (state.clone(), community.to_owned());
     let (by, note) = (by.to_owned(), note.map(str::to_owned));
     to_the_end(async move {
+        let _changing = CHANGING.lock().await;
         let now = i64::try_from(crate::identity::now_secs()).unwrap_or(i64::MAX / 1000) * 1000;
         let closed = sqlx::query(
             "UPDATE chat_communities SET closed_at = $2, closed_by = $3, closed_note = $4 \
@@ -75,7 +79,8 @@ pub async fn close(
     .await
 }
 
-/// Opens a closed community again. `false`: there is no such community.
+/// Opens a closed community again. `false`: there is no such community. One whose owner's account
+/// was deleted stays closed.
 ///
 /// # Errors
 ///
@@ -83,9 +88,10 @@ pub async fn close(
 pub async fn open(state: &AppState, community: &str) -> Result<bool, sqlx::Error> {
     let (state, id) = (state.clone(), community.to_owned());
     to_the_end(async move {
+        let _changing = CHANGING.lock().await;
         let opened = sqlx::query(
             "UPDATE chat_communities SET closed_at = NULL, closed_by = NULL, closed_note = NULL \
-             WHERE id = $1 AND closed_at IS NOT NULL",
+             WHERE id = $1 AND closed_at IS NOT NULL AND owner <> ''",
         )
         .bind(&id)
         .execute(&state.pool)
@@ -113,6 +119,7 @@ pub async fn open(state: &AppState, community: &str) -> Result<bool, sqlx::Error
 pub async fn delete(state: &AppState, community: &str) -> Result<(), DeleteError> {
     let (state, id) = (state.clone(), community.to_owned());
     to_the_end(async move {
+        let _changing = CHANGING.lock().await;
         let closed: Option<bool> =
             sqlx::query_scalar("SELECT closed_at IS NOT NULL FROM chat_communities WHERE id = $1")
                 .bind(&id)
