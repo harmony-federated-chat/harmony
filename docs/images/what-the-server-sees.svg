@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" role="img" aria-labelledby="t d" font-family="Inter, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Helvetica, Arial, sans-serif">
+<!--
+SPDX-FileCopyrightText: 2026 Harmony contributors
+SPDX-License-Identifier: Apache-2.0 OR MIT
+-->
+<title id="t">The same message, seen by the members and by the server</title>
+<desc id="d">The members of the channel read "Movie at eight? My place!" and the answer "I'll bring popcorn". The server stores only scrambled characters.</desc>
+<rect x="1" y="1" width="958" height="398" rx="20" fill="#1b1f1f" stroke="#3a4340"/>
+<g font-size="20" font-weight="600">
+<text x="48" y="58" fill="#f1debe">What the members see</text>
+<text x="536" y="58" fill="#f1debe">What the server sees</text>
+</g>
+<rect x="40" y="80" width="400" height="280" rx="16" fill="#1e2b23"/>
+<rect x="528" y="80" width="392" height="280" rx="16" fill="#131616"/>
+<g font-size="17">
+<circle cx="84" cy="128" r="20" fill="#a5ca99"/><text x="84" y="134" text-anchor="middle" font-weight="700" fill="#1b1f1f">A</text>
+<text x="118" y="122" font-weight="600" fill="#a5ca99">Ada</text><text x="118" y="148" fill="#f1debe">Movie at eight? My place!</text>
+<circle cx="84" cy="212" r="20" fill="#e6b85c"/><text x="84" y="218" text-anchor="middle" font-weight="700" fill="#1b1f1f">B</text>
+<text x="118" y="206" font-weight="600" fill="#e6b85c">Bo</text><text x="118" y="232" fill="#f1debe">I'll bring popcorn 🍿</text>
+<circle cx="84" cy="296" r="20" fill="#e5846b"/><text x="84" y="302" text-anchor="middle" font-weight="700" fill="#1b1f1f">C</text>
+<text x="118" y="290" font-weight="600" fill="#e5846b">Cy</text><text x="118" y="316" fill="#f1debe">Save me a seat</text>
+</g>
+<g font-size="16" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" fill="#8d9a92">
+<text x="556" y="122" fill="#cfc4ad">Ada</text><text x="556" y="148">x9Tq2vLw8ZrBn0sEh4KfYc1u</text>
+<text x="556" y="206" fill="#cfc4ad">Bo</text><text x="556" y="232">Rk7pWm3dJx5aQe9GtUo2</text>
+<text x="556" y="290" fill="#cfc4ad">Cy</text><text x="556" y="316">b6NyHs1iVz8CfLg4</text>
+</g>
+<g fill="none" stroke="#a5ca99" stroke-width="3" stroke-linecap="round"><rect x="471" y="210" width="26" height="22" rx="5" fill="#a5ca99"/><path d="M476 210v-7a8 8 0 0 1 16 0v7"/></g>
+</svg>

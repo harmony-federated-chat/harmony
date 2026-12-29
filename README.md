@@ -1,47 +1,43 @@
-<h1 align="center">harmony</h1>
+<h1 align="center">Harmony</h1>
 
-<h3 align="center">Community chat that only the members can read.</h3>
+<h3 align="center">Your community shouldn't belong to a company.</h3>
 
 <p align="center">
-Harmony gives you Discord-style communities, channels and roles, with every message end-to-end
-encrypted. That includes community channels as well as DMs. Run your own server, and talk to people on any other
-Harmony server as if they were on yours.
+Group chat with communities, channels, roles and calls, like Discord.<br>
+But only the members can read it, and no company can take it away.
 </p>
 
 <p align="center">
   <a href="#try-it-on-your-machine"><b>Try it on your machine</b></a> ·
-  <a href="https://github.com/harmony-federated-chat/harmony-spec/blob/main/harmony-chat.md">Read the chat spec</a> ·
+  <a href="#what-works-today">What works today</a> ·
+  <a href="#how-it-does-that">How it does that</a> ·
   <a href="#where-its-going">Roadmap</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/app.png" alt="The Harmony web app: a community with channels on the left, a conversation in the middle and the members on the right" width="900">
 </p>
 
 > **Early test version.** Harmony has had no outside security audit, and its protocols may still change.
 > Please don't use it for anything sensitive yet. Found a security problem? Report it privately with
 > "Report a vulnerability" on this repository's Security tab.
 
-## Why Harmony
+## What it fixes
 
-**The server stores your messages, but can't read them.** Every channel and every DM is its own
-[MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and messages are encrypted on your device
-before they leave it. A new device of yours gets no keys until one of your existing devices approves
-it after you compare a six-digit code. So even someone who controls your home server can't sign in
-as you and read your history. Every new sign-in is announced on your other devices.
+| Most chat platforms today | Harmony |
+|---|---|
+| The company can read your community's messages | Only the members can. The server stores scrambled text |
+| One company decides whether your community may exist | Run it on your own server, or on one you trust |
+| Everybody has to be on the same platform | People on different servers share the same communities and DMs |
+| When the platform is down, everything is down | If your own server is down, you can still chat in communities on others |
+| Private messengers have no real communities | Channels, roles, threads, voice and screen sharing, with messages and calls encrypted |
+| You have to take their word for it | The code and the protocol are open for anyone to check |
 
-**Encryption built for what comes after today's computers.** Key exchange is hybrid post-quantum
-(ML-KEM-768 with X25519) for both MLS and TLS. Identity certificates and message signatures carry
-both Ed25519 and ML-DSA-87, and both must verify.
+<p align="center">
+  <img src="docs/images/what-the-server-sees.svg" alt="The same three messages twice: readable for the members, scrambled characters for the server" width="760">
+</p>
 
-**You aren't locked in with everybody on one server.** Harmony speaks [polyproto](https://polyproto.org),
-a federated identity protocol. People on different servers share the same communities and DMs. If your
-home server goes down, you can keep chatting in communities hosted elsewhere until it's back. Moving an
-account to another server is not ready yet (see [the roadmap](#where-its-going)).
-
-**It feels like the chat app you already use.** Communities with categories and channels, roles
-with fine-grained permissions and per-channel overrides, invite links, DMs and group DMs,
-replies, reactions, mentions, attachments, typing indicators and unread markers.
-
-**Open from the spec up.** The chat protocol is a published [specification](https://github.com/harmony-federated-chat/harmony-spec)
-on top of unmodified polyproto core, so anyone can build a compatible client or server. The client
-libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
+The server isn't blind to everything, though. [Here is what it can see](#what-the-server-can-see).
 
 ## What works today
 
@@ -99,6 +95,27 @@ In no fixed order:
 - easier set-up and upkeep of a server with [harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy);
 - an Android app, and the desktop app on macOS;
 - a bridge to Discord, so that a community can move over gradually.
+
+## How it does that
+
+**The server stores your messages, but can't read them.** Every channel and every DM is its own
+[MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and messages are encrypted on your device
+before they leave it. A new device of yours gets no keys until one of your existing devices approves
+it after you compare a six-digit code. So even someone who controls your home server can't sign in
+as you and read your history. Every new sign-in is announced on your other devices.
+
+**Encryption built for what comes after today's computers.** Key exchange is hybrid post-quantum
+(ML-KEM-768 with X25519) for both MLS and TLS. Identity certificates and message signatures carry
+both Ed25519 and ML-DSA-87, and both must verify.
+
+**You aren't locked in with everybody on one server.** Harmony speaks [polyproto](https://polyproto.org),
+a federated identity protocol. People on different servers share the same communities and DMs. If your
+home server goes down, you can keep chatting in communities hosted elsewhere until it's back. Moving an
+account to another server is not ready yet (see [the roadmap](#where-its-going)).
+
+**Open from the spec up.** The chat protocol is a published [specification](https://github.com/harmony-federated-chat/harmony-spec)
+on top of unmodified polyproto core, so anyone can build a compatible client or server. The client
+libraries are Apache-2.0 OR MIT, and the server is AGPL-3.0.
 
 ## How it fits together
 
