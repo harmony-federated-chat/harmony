@@ -256,6 +256,8 @@ pub struct Node {
     pub identity: Arc<ServerIdentity>,
     /// The key of `identity`, for certificates that the server would not issue.
     pub identity_key: SigningKey,
+    /// Where uploads go, removed with the node. The default is only root's to create.
+    _storage: tempfile::TempDir,
 }
 
 fn config(domain: &str, extra: &[(&str, &str)]) -> Config {
@@ -345,7 +347,13 @@ impl Node {
             .unwrap();
         harmony_server::db::migrate(&pool).await.unwrap();
 
-        let config = config(domain, extra);
+        let storage = tempfile::tempdir().unwrap();
+        let mut settings = vec![(
+            "HARMONY_CHAT_STORAGE_DIR",
+            storage.path().to_str().unwrap(),
+        )];
+        settings.extend_from_slice(extra);
+        let config = config(domain, &settings);
         let key = SigningKey::generate(&mut rand::rngs::OsRng);
         let csr = IdCsr::home_server(domain, &key).unwrap();
         let now = now_secs();
@@ -383,6 +391,7 @@ impl Node {
             pool,
             identity,
             identity_key: key,
+            _storage: storage,
         })
     }
 
