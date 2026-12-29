@@ -1725,6 +1725,15 @@ chat_methods! {
         -> "Promise<Community>" =
         |c| json(&c.update_community(&id, name.as_deref(), description.as_deref()).await.map_err(chat_error)?);
 
+    /// Sets which servers may take part: `mode` is `open`, `blocklist` or `allowlist`
+    /// (needs `MANAGE_COMMUNITY`). The community's `federation_policy` reads it.
+    "setCommunityFederationPolicy" fn set_community_federation_policy(
+        id: String, mode: String, domains: Vec<String>
+    ) -> "Promise<Community>" = |c| {
+        let policy = harmony_client::chat::FederationPolicy { mode, domains };
+        json(&c.set_community_federation_policy(&id, &policy).await.map_err(chat_error)?)
+    };
+
     /// Deletes the community (the owner only).
     "deleteCommunity" fn delete_community(id: String) -> "Promise<void>" = |c| {
         c.delete_community(&id).await.map_err(chat_error)?;

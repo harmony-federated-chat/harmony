@@ -32,7 +32,7 @@ use super::http::Api;
 use super::inner::{ClientStorage, GROUP_NEWS_TRIES, Inner, chat_namespace, refresh_due};
 use super::message::{Message, MessageContent, MessageDraft};
 use super::model::{
-    Ban, Channel, Community, CommunityView, Invite, InvitePreview, JoinedCommunity, Limits, Member,
+    Ban, Channel, Community, FederationPolicy, CommunityView, Invite, InvitePreview, JoinedCommunity, Limits, Member,
     NewChannel, NewInvite, NewRole, Paged, Profile, ReadPosition, ReadReceiptPrefs, ReadState,
     Role, ServerInfo, Space,
 };
@@ -834,6 +834,27 @@ impl<S: ClientStorage> ChatClient<S> {
                 &api_path!("/communities/{}", id),
                 &[],
                 Some(&body),
+            )
+            .await
+    }
+
+    /// Sets which servers may take part (needs `MANAGE_COMMUNITY`).
+    ///
+    /// # Errors
+    ///
+    /// On any API error, for example a policy that shuts out the owner's server.
+    pub async fn set_community_federation_policy(
+        &self,
+        id: &str,
+        policy: &FederationPolicy,
+    ) -> ChatResult<Community> {
+        let host = self.on(id);
+        host.api
+            .typed(
+                Method::PATCH,
+                &api_path!("/communities/{}", id),
+                &[],
+                Some(&json!({ "federation_policy": policy })),
             )
             .await
     }

@@ -86,11 +86,41 @@ A bot trades its key for a session with `POST /.p2/core/v1/bot/token` (core, not
 | `DELETE /admin/signup-links/{id}` | 204. |
 | `GET /admin/settings` | `{ community_creation, allow_signups, email_login_codes, smtp_configured }` |
 | `PATCH /admin/settings` | `{ community_creation?: { local?, foreign?, foreign_allow? }, allow_signups?, email_login_codes? }` |
+| `GET /admin/servers?search&page&limit` | `{ servers, total, page, pages }`: the other servers seen or blocked, see below. |
+| `PUT /admin/servers/{domain}` | Step-up. `{ subdomains?: true, note? }` Blocks the server, or changes its block; returns its entry. 422 for this server itself or what is no domain name. |
+| `DELETE /admin/servers/{domain}` | Step-up. Lifts an administrator's block. 204; 404 if there is none; 409 if only the configuration blocks it. |
 
 `allow_signups` is `disabled` or `withToken`. `community_creation` is the policy of harmony-chat
 §3.1: `local` is `everyone` or `admins`, `foreign` is `nobody`, `allowlist` or `everyone`, and
 `foreign_allow` lists the domains `allowlist` admits. It is stored in the database and wins over
 the `HARMONY_COMMUNITY_CREATION_*` configuration ([configuration.md](configuration.md)).
+
+### Other servers
+
+```json
+{ "domain": "evil.example", "people": 12, "members": 3, "reports": 2,
+  "last_seen_at": 1798500000, "blocked": "admin", "subdomains": true,
+  "covered_by": "evil.example", "note": "spam", "by": "boss@chat.example.org", "at": 1798500100 }
+```
+
+`domain` is without port: all ports of a domain are one entry. `people` counts its actors this
+server holds anything of, `members` those of them who are in a community here, `reports` the
+message and message request reports about them. `last_seen_at` (UNIX seconds, or null) comes from
+their sessions, devices and requests. `blocked` is `no`, `config` (by
+`HARMONY_FEDERATION_BLOCK` or `HARMONY_FEDERATION_ALLOW`, which only the configuration changes)
+or `admin`. `subdomains`, `note`, `by` and `at` belong to the administrator's block on
+`covered_by`, which is this domain or one above it: that is the one to delete. Blocked servers
+never seen are listed too. The list is ordered by reports, then people.
+
+A port in `{domain}` is cut off. With `subdomains` (the default) the block covers everything
+below the domain. A block works at once: connections and sessions of the server's people end,
+they are out of calls, nothing is pushed to them, their waiting message requests are deleted,
+their webhooks and invite links stop working, no new DMs can be made with them, and their devices
+leave the encryption groups, so that new messages cannot be read by them. Memberships, DMs and
+history stay, and after unblocking they can sign in again; what was deleted does not come back.
+
+A block does not take back what that server's people have already received, does not remove what
+they have posted here, and does not stop the people of this server from connecting to it.
 
 Link creation (login links and signup links) is limited to 10 per minute per signed-in user.
 

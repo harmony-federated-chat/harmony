@@ -6,6 +6,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Which servers' actors may take part in a community (§10.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FederationPolicy {
+    /// `open`, `blocklist` or `allowlist`.
+    pub mode: String,
+    /// Server domains, for the two lists.
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
 /// A community (§2.2).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Community {
@@ -25,6 +35,9 @@ pub struct Community {
     /// Banner image ID (spec §2.11).
     #[serde(default)]
     pub banner: Option<String>,
+    /// Which servers may take part; `None` if the server did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federation_policy: Option<FederationPolicy>,
     /// Owner.
     pub owner: String,
     /// Number of members.

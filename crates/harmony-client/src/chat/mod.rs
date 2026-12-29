@@ -78,6 +78,7 @@ pub use message::{
 };
 pub use model::EvidenceView;
 pub use model::{
+    FederationPolicy,
     Ban, Channel, Community, CommunityView, CreationPolicy, Invite, InvitePreview, JoinedCommunity,
     Limits, Member, NewChannel, NewInvite, NewRole, OldBackup, Overwrite, Paged, Presence, Profile,
     ReadPosition, ReadReceiptPrefs, ReadState, Ready, Report, Role, ServerInfo, Space, VaultStatus,

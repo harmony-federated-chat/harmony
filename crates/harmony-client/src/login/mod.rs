@@ -37,7 +37,7 @@ mod stepup;
 
 pub use account::{
     AccessLink, AccountClient, AccountUser, AdminLoginLink, Me, Passkey, ServerSettings,
-    SignupLink, UserDetail, UserList,
+    ServerList, ServerRecord, SignupLink, UserDetail, UserList,
 };
 pub use automation::{Bot, BotCreated, BotKey, BotKeyCreated, bot_login};
 pub use device::{DeviceApprover, DeviceLogin, DevicePoll};

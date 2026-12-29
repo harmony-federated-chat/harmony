@@ -24,6 +24,13 @@ fn user() -> Value {
         "last_seen_at": 1_700_000_000 })
 }
 
+fn server() -> Value {
+    json!({ "domain": "evil.test", "people": 3, "members": 1, "reports": 2,
+        "last_seen_at": 1_700_000_000, "blocked": "admin", "subdomains": true,
+        "covered_by": "evil.test", "note": "spam", "by": "alice@example.org",
+        "at": 1_700_000_100 })
+}
+
 async fn start() -> (String, Seen) {
     let seen: Seen = Arc::default();
     let record =
@@ -69,6 +76,23 @@ async fn start() -> (String, Seen) {
                 u["is_admin"] = body["admin"].clone();
                 u["admin_by_config"] = json!(false);
                 Json(u)
+            }
+        }))
+        .route("/.p2/harmony-admin/v0/admin/servers", get(|Query(q): Query<HashMap<String, String>>| async move {
+            assert_eq!(q["search"], "evil");
+            Json(json!({ "servers": [server()], "total": 1, "page": 1, "pages": 1 }))
+        }))
+        .route("/.p2/harmony-admin/v0/admin/servers/evil.test", axum::routing::put({
+            let seen = seen.clone();
+            move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(("block".into(), body));
+                Json(server())
+            }
+        }).delete({
+            let seen = seen.clone();
+            move || async move {
+                seen.lock().unwrap().push(("unblock".into(), Value::Null));
+                StatusCode::NO_CONTENT
             }
         }))
         .route("/.p2/harmony-admin/v0/admin/settings", patch(|Json(body): Json<Value>| async move {
@@ -175,4 +199,23 @@ async fn a_refused_sensitive_call_reports_the_servers_reason() {
         matches!(err, LoginError::Server { status: 403, ref detail, .. } if detail.contains("administrator")),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn server_block_calls_decode() {
+    let (url, seen) = start().await;
+    let c = client(&url);
+    let list = c.servers("evil", 1).await.unwrap();
+    assert_eq!(list.servers[0].blocked, "admin");
+    assert_eq!(list.servers[0].reports, 2);
+    let prompt = StepUpPrompt::with_proof(None);
+    let server = c
+        .block_server(&prompt, "evil.test", true, Some("spam"))
+        .await
+        .unwrap();
+    assert_eq!(server.covered_by.as_deref(), Some("evil.test"));
+    c.unblock_server(&prompt, "evil.test").await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].1, json!({ "subdomains": true, "note": "spam" }));
+    assert_eq!(seen[1].0, "unblock");
 }

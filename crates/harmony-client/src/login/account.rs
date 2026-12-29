@@ -106,6 +106,35 @@ pub struct SignupLink {
     pub usage_count: u64,
 }
 
+/// Another server as the administration lists it. Domains are without port, times UNIX seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ServerRecord {
+    pub domain: String,
+    /// Its people the home server has seen, and how many are members of communities there.
+    pub people: u64,
+    pub members: u64,
+    pub reports: u64,
+    pub last_seen_at: Option<u64>,
+    /// `no`, `config` (fixed) or `admin`.
+    pub blocked: String,
+    /// Of the administrator's block that covers this server: whether it covers subdomains, the
+    /// domain it is on (the one to unblock), and why, by whom and when it was made.
+    pub subdomains: Option<bool>,
+    pub covered_by: Option<String>,
+    pub note: Option<String>,
+    pub by: Option<String>,
+    pub at: Option<u64>,
+}
+
+/// One page of servers.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ServerList {
+    pub servers: Vec<ServerRecord>,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
 /// Server settings of the administration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServerSettings {
@@ -359,6 +388,57 @@ impl AccountClient {
     pub async fn users(&self, search: &str, page: u64) -> Result<UserList, LoginError> {
         let path = api_path!("/admin/users?search={}&page={}", search, page);
         self.plain(Method::GET, &path, None).await
+    }
+
+    /// One page of the servers seen or blocked, most reported first.
+    ///
+    /// # Errors
+    ///
+    /// Fails (403) unless the caller is a server administrator.
+    pub async fn servers(&self, search: &str, page: u64) -> Result<ServerList, LoginError> {
+        let path = api_path!("/admin/servers?search={}&page={}", search, page);
+        self.plain(Method::GET, &path, None).await
+    }
+
+    /// Blocks a server, or changes its block (a sensitive action). `subdomains`: everything
+    /// below the domain too.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the user does not confirm, or for this server itself or what is no domain.
+    pub async fn block_server(
+        &self,
+        prompt: &StepUpPrompt,
+        domain: &str,
+        subdomains: bool,
+        note: Option<&str>,
+    ) -> Result<ServerRecord, LoginError> {
+        self.sensitive_with(
+            prompt,
+            Method::PUT,
+            &api_path!("/admin/servers/{}", domain),
+            Some(&json!({ "subdomains": subdomains, "note": note })),
+        )
+        .await
+    }
+
+    /// Lifts an administrator's block (a sensitive action).
+    ///
+    /// # Errors
+    ///
+    /// Fails if it is not blocked, or blocked in the server's configuration.
+    pub async fn unblock_server(
+        &self,
+        prompt: &StepUpPrompt,
+        domain: &str,
+    ) -> Result<(), LoginError> {
+        self.sensitive::<Value>(
+            prompt,
+            Method::DELETE,
+            &api_path!("/admin/servers/{}", domain),
+        )
+        .await
+        .map(drop)
     }
 
     /// One user with passkeys and sessions.

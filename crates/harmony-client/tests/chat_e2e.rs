@@ -887,6 +887,28 @@ async fn a_message_waiting_for_a_certificate_is_replaced_once_it_arrives() {
     assert!(again.is_err(), "replaced twice");
 }
 
+#[tokio::test]
+async fn a_communitys_federation_policy_is_set_and_read() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let alice_fid = w.actor();
+    let alice = w.device(&alice_fid).await;
+    let (community_id, _) = community(&alice).await;
+    let policy = harmony_client::chat::FederationPolicy {
+        mode: "blocklist".into(),
+        domains: vec!["evil.test".into()],
+    };
+    let set = alice
+        .c()
+        .set_community_federation_policy(&community_id, &policy)
+        .await
+        .unwrap();
+    assert_eq!(set.federation_policy.as_ref(), Some(&policy));
+    let read = alice.c().get_community(&community_id).await.unwrap();
+    assert_eq!(read.community.federation_policy, Some(policy));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn community_chat_history_devices_and_removal() {
     let Some(mut w) = World::new().await else {

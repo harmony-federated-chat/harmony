@@ -185,7 +185,10 @@ Who may take part is decided in two layers, and a block always wins:
    out stays a member but is served nothing of the community (no events, notifications or voice,
    and its devices leave the encryption groups) until the block is lifted.
 
-The lists take effect at the next start.
+The lists take effect at the next start. A server administrator can also block servers while the
+server runs (`PUT /admin/servers/{domain}`, [admin-api.md](admin-api.md)); those blocks are stored
+in the database and add to the lists, which they cannot lift. A blocked server is also shut out of
+DMs, push notifications, webhooks and invite links, whichever way it was blocked.
 
 ## Ported server names
 

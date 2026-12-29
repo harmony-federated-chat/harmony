@@ -55,6 +55,14 @@ export interface AdminUserDetailRecord {
 }
 /** A signup link; `expires_at` is as the server writes it. */
 export interface SignupLinkRecord { id: string; url: string; expires_at: string; usage_limit: number; usage_count: number }
+/** Another server as the administration lists it (times are UNIX seconds). */
+export interface ServerRecord {
+  domain: string; people: number; members: number; reports: number; last_seen_at: number | null;
+  blocked: "no" | "config" | "admin"; subdomains: boolean | null; covered_by: string | null;
+  note: string | null; by: string | null; at: number | null;
+}
+/** One page of the administration's server list. */
+export interface ServerList { servers: ServerRecord[]; total: number; page: number; pages: number }
 /** The server settings of the administration. */
 export interface ServerSettingsRecord {
   community_creation: { local: string; foreign: string; foreign_allow: string[] };
@@ -613,6 +621,58 @@ impl ChatClient {
                     .await
                     .map_err(login_error)?,
             )
+        })
+    }
+
+    /// One page of the servers seen or blocked, most reported first.
+    #[wasm_bindgen(js_name = adminServers, unchecked_return_type = "Promise<ServerList>")]
+    pub fn admin_servers(&self, search: String, page: u32) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .servers(&search, u64::from(page))
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// Blocks a server, or changes its block. A sensitive action.
+    #[wasm_bindgen(js_name = adminBlockServer, unchecked_return_type = "Promise<ServerRecord>")]
+    pub fn admin_block_server(
+        &self,
+        domain: String,
+        subdomains: bool,
+        note: Option<String>,
+        proof: Option<String>,
+    ) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            json(
+                &account?
+                    .block_server(
+                        &StepUpPrompt::with_proof(proof),
+                        &domain,
+                        subdomains,
+                        note.as_deref(),
+                    )
+                    .await
+                    .map_err(login_error)?,
+            )
+        })
+    }
+
+    /// Lifts an administrator's block. A sensitive action.
+    #[wasm_bindgen(js_name = adminUnblockServer, unchecked_return_type = "Promise<void>")]
+    pub fn admin_unblock_server(&self, domain: String, proof: Option<String>) -> js_sys::Promise {
+        let account = self.account_client();
+        future_to_promise(async move {
+            account?
+                .unblock_server(&StepUpPrompt::with_proof(proof), &domain)
+                .await
+                .map_err(login_error)?;
+            undefined()
         })
     }
 
