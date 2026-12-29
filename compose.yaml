@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Harmony contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Harmony deployment: server and web client, PostgreSQL and Pocket ID.
+# For development: published on 127.0.0.1 only. To set up a real server, use harmony-deploy.
+# Server and web client, PostgreSQL and Pocket ID.
 # Works with `docker compose` and `podman compose`. Copy .env.example to .env first.
 
 services:
@@ -14,7 +15,7 @@ services:
     image: ${HARMONY_IMAGE:-localhost/harmony-server:dev}
     restart: unless-stopped
     ports:
-      - "${HARMONY_PORT:-8080}:8080"
+      - "127.0.0.1:${HARMONY_PORT:-8080}:8080"
       # Voice media: the same number inside and outside, because clients are told the port.
       - "${HARMONY_VOICE_MEDIA_PORT:-7882}:${HARMONY_VOICE_MEDIA_PORT:-7882}/udp"
       - "${HARMONY_VOICE_MEDIA_PORT:-7882}:${HARMONY_VOICE_MEDIA_PORT:-7882}/tcp"
@@ -73,7 +74,7 @@ services:
     image: ghcr.io/pocket-id/pocket-id:v2
     restart: unless-stopped
     ports:
-      - "${POCKET_ID_PORT:-1411}:1411"
+      - "127.0.0.1:${POCKET_ID_PORT:-1411}:1411"
     environment:
       APP_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
       ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY:?set POCKET_ID_ENCRYPTION_KEY in .env}
