@@ -1132,6 +1132,11 @@ impl ChatState {
     }
 
     async fn send_once(&self, job: &Job, secret: &[u8], body: &[u8]) -> Outcome {
+        let allow_local = self.settings().push_allow_local_endpoints;
+        // Checked when it was stored, maybe by an older rule.
+        if check_endpoint(&job.endpoint, allow_local).is_err() {
+            return Outcome::Gone;
+        }
         let Ok(url) = url::Url::parse(&job.endpoint) else {
             return Outcome::Drop;
         };
@@ -1146,7 +1151,7 @@ impl ChatState {
         };
         let response = self
             .push()
-            .client(self.settings().push_allow_local_endpoints)
+            .client(allow_local)
             .post(url)
             .header("Authorization", auth)
             .header("Content-Encoding", "aes128gcm")

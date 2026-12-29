@@ -1042,3 +1042,42 @@ async fn a_message_deleted_within_the_window_is_not_announced() {
     tokio::time::sleep(Duration::from_millis(3500)).await;
     push.wait(1).await;
 }
+
+/// Addresses are checked again when a push goes out: one stored before a rule, or changed
+/// since, is not asked.
+#[tokio::test]
+async fn a_stored_address_that_is_refused_now_loses_its_subscription() {
+    let w = world_exclusive!();
+    let carol = w.user();
+    let (s, b) = w
+        .put(
+            &carol,
+            "/me/push-subscription",
+            sub_body("https://push.example.org/x", &keys()),
+        )
+        .await;
+    assert!(s.is_success(), "{b}");
+    sqlx::query("UPDATE chat_push_subscriptions SET endpoint = $1 WHERE fid = $2")
+        .bind("https://100.64.0.1:9/x")
+        .bind(&carol.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    stored_job(&w, &carol.fid, 0, 600).await;
+    w.handle.sweep().await.unwrap();
+    let mut count = 1;
+    for _ in 0..100 {
+        count = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM chat_push_subscriptions WHERE fid = $1",
+        )
+        .bind(&carol.fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        if count == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(count, 0);
+}
