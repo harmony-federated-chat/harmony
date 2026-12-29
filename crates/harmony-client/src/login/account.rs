@@ -140,6 +140,9 @@ pub struct ServerList {
 pub struct ReportCommunity {
     pub id: String,
     pub name: String,
+    /// The community is gone; `name` is what it was called.
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 /// A report in the administrator's inbox. Times are UNIX seconds.

@@ -3042,6 +3042,51 @@ async fn a_community_of_another_server_is_listed_and_leaving_takes_it_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_closed_community_of_another_server_stays_listed_and_comes_back() {
+    let Some(Pair {
+        alice: (alice_c, _alice_ev),
+        bob: (bob_c, mut bob_ev),
+        nodes: (a, _b),
+        ..
+    }) = pair().await
+    else {
+        return;
+    };
+    let view = alice_c.create_community("Theirs").await.unwrap();
+    let id = view.community.id.clone();
+    let invite = alice_c.create_invite(&id, &NewInvite::default()).await;
+    let code = invite.unwrap().code;
+    bob_c.accept_invite_on("a.test", &code).await.unwrap();
+    let listed = format!("a.test/{id}");
+    assert_eq!(space_keys(&bob_c).await, std::slice::from_ref(&listed));
+
+    assert!(
+        harmony_server::closing::close(&a.state, &id, "boss", None)
+            .await
+            .unwrap()
+    );
+    expect_event(&mut bob_ev, |e| {
+        matches!(e, Event::CommunityRemoved { .. }).then_some(())
+    })
+    .await;
+    // Read the list of the server, which no longer names it.
+    let found = bob_c.list_communities().await.unwrap();
+    assert!(found.iter().all(|c| c.id != id));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(space_keys(&bob_c).await, std::slice::from_ref(&listed));
+
+    assert!(harmony_server::closing::open(&a.state, &id).await.unwrap());
+    expect_event(&mut bob_ev, |e| {
+        matches!(e, Event::CommunityCreated(_)).then_some(())
+    })
+    .await;
+    let found = bob_c.list_communities().await.unwrap();
+    assert!(found.iter().any(|c| c.id == id));
+    alice_c.close();
+    bob_c.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_does_not_answer_is_named_and_tried_again() {
     let Some(Pair {
         alice: (alice_c, _alice_ev),

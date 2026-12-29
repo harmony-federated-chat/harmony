@@ -34,16 +34,17 @@ const MAX_NOTE: usize = 1000;
 /// Never reads `evidence`.
 const ALL: &str = "(\
     SELECT 'message'::text AS kind, id, reason, created_at, reporter, author, \
-        author_domain AS domain, community_id, status AS moderators \
+        author_domain AS domain, community_id, community_name, status AS moderators \
     FROM chat_reports WHERE automod_rule IS NULL \
     UNION ALL SELECT 'request'::text, id, NULL, created_at, reporter, from_fid, from_domain, \
-        NULL, NULL FROM chat_dm_request_reports \
-    UNION ALL SELECT 'server'::text, id, reason, created_at, reporter, NULL, domain, NULL, NULL \
+        NULL, NULL, NULL FROM chat_dm_request_reports \
+    UNION ALL SELECT 'server'::text, id, reason, created_at, reporter, NULL, domain, NULL, NULL, NULL \
         FROM chat_server_reports \
 ) r LEFT JOIN operator_report_states s ON s.kind = r.kind AND s.id = r.id";
 
 const COLS: &str = "r.kind, r.id, r.reason, r.created_at, r.reporter, r.author, r.domain, \
-    r.community_id, c.name, COALESCE(s.status, 'open'), r.moderators";
+    r.community_id, COALESCE(c.name, r.community_name, ''), c.id IS NULL, \
+    COALESCE(s.status, 'open'), r.moderators";
 
 const OPEN: &str = "COALESCE(s.status, 'open') = 'open'";
 
@@ -56,16 +57,28 @@ type Row = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<String>,
+    String,
+    bool,
     String,
     Option<String>,
 );
 
 fn dto(row: Row) -> ReportDto {
-    let (kind, id, reason, at, reporter, author, domain, community, name, status, moderators) = row;
-    let community = community
-        .zip(name)
-        .map(|(id, name)| ReportCommunityDto { id, name });
+    let (
+        kind,
+        id,
+        reason,
+        at,
+        reporter,
+        author,
+        domain,
+        community,
+        name,
+        deleted,
+        status,
+        moderators,
+    ) = row;
+    let community = community.map(|id| ReportCommunityDto { id, name, deleted });
     ReportDto {
         kind,
         id,

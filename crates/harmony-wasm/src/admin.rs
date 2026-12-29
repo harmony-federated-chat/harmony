@@ -64,11 +64,12 @@ export interface ServerRecord {
 /** One page of the administration's server list. */
 export interface ServerList { servers: ServerRecord[]; total: number; page: number; pages: number }
 /** A report in the administration's inbox (times are UNIX seconds). `reason` is null for a
- * request, `author` for a server; `community` and `moderators` are left out where there is none. */
+ * request, `author` for a server; `community` and `moderators` are left out where there is none. A `deleted` community is
+ * gone, `name` is what it was called. */
 export interface OperatorReport {
   id: string; kind: "message" | "request" | "server"; reason: string | null; created_at: number;
   reporter: string; author: string | null; domain: string | null;
-  community?: { id: string; name: string } | null;
+  community?: { id: string; name: string; deleted?: boolean } | null;
   status: "open" | "resolved" | "dismissed";
   moderators?: "open" | "resolved" | "dismissed" | null;
 }

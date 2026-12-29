@@ -166,6 +166,9 @@ pub struct ReportQuery {
 pub struct ReportCommunityDto {
     pub id: String,
     pub name: String,
+    /// The community is gone; `name` is what it was called.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
 }
 
 /// A report in the administrator's inbox. Times are UNIX seconds.

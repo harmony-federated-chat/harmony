@@ -274,6 +274,21 @@ impl Drop for Uploading {
     }
 }
 
+/// Refuses a channel of a community that is closed, its uploader included.
+async fn refuse_closed(state: &ChatState, channel_id: &str) -> ChatResult<()> {
+    let closed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_channels h JOIN chat_communities c \
+         ON c.id = h.community_id WHERE h.id = $1 AND c.closed_at IS NOT NULL)",
+    )
+    .bind(channel_id)
+    .fetch_one(state.pool())
+    .await?;
+    if closed {
+        return Err(ChatError::missing_permission("CLOSED"));
+    }
+    Ok(())
+}
+
 async fn upload(
     State(state): State<ChatState>,
     caller: Caller,
@@ -284,6 +299,7 @@ async fn upload(
     if row.uploader != caller.fid || now_ms() > row.created_at + SLOT_MS {
         return Err(ChatError::not_found());
     }
+    refuse_closed(&state, &row.channel_id).await?;
     if row.uploaded {
         return Err(ChatError::new(
             ChatCode::AlreadyExists,
@@ -386,6 +402,7 @@ async fn download(
     if !row.uploaded {
         return Err(ChatError::not_found());
     }
+    refuse_closed(&state, &row.channel_id).await?;
     if row.uploader != caller.fid {
         let access = access::channel_access(&state, &caller.fid, &row.channel_id).await?;
         let message = row.message_id.as_deref().ok_or_else(ChatError::not_found)?;

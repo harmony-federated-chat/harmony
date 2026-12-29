@@ -36,7 +36,8 @@ where
         .unwrap_or_else(|err| Err(sqlx::Error::Protocol(format!("closing failed: {err}")).into()))
 }
 
-/// Closes `community`, or changes the note on a closed one. `false`: there is no such community.
+/// Closes `community`, or changes the note on a closed one, which also repeats the clean-up in
+/// case it failed. `false`: there is no such community.
 ///
 /// # Errors
 ///
@@ -63,18 +64,20 @@ pub async fn close(
         .execute(&state.pool)
         .await?
         .rows_affected();
-        if closed > 0 {
-            if let Some(hooks) = state.gateway.hooks() {
-                hooks.community_closed(&id).await;
+        if closed == 0 {
+            let noted = sqlx::query("UPDATE chat_communities SET closed_note = $2 WHERE id = $1")
+                .bind(&id)
+                .bind(&note)
+                .execute(&state.pool)
+                .await?;
+            if noted.rows_affected() == 0 {
+                return Ok(false);
             }
-            return Ok(true);
         }
-        let noted = sqlx::query("UPDATE chat_communities SET closed_note = $2 WHERE id = $1")
-            .bind(&id)
-            .bind(&note)
-            .execute(&state.pool)
-            .await?;
-        Ok(noted.rows_affected() > 0)
+        if let Some(hooks) = state.gateway.hooks() {
+            hooks.community_closed(&id).await;
+        }
+        Ok(true)
     })
     .await
 }

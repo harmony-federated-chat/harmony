@@ -64,12 +64,13 @@ impl Pictures {
     /// The picture `id`, if it is a community's icon now. Once begun it is made and kept even if
     /// the caller gives up.
     async fn get(self: &Arc<Self>, pool: &PgPool, id: &str) -> Option<Arc<Picture>> {
-        let used: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_communities WHERE icon = $1)")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .ok()?;
+        let used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_communities WHERE icon = $1 AND closed_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .ok()?;
         if !used {
             return None;
         }

@@ -394,14 +394,6 @@ async fn delete(
 
 /// Deletes a community and everything in it for good, and tells `members`.
 pub(super) async fn remove(state: &ChatState, id: &str, members: &[String]) -> ChatResult<()> {
-    // What an administrator made of its reports goes with them.
-    sqlx::query(
-        "DELETE FROM operator_report_states WHERE kind = 'message' \
-         AND id IN (SELECT id FROM chat_reports WHERE community_id = $1)",
-    )
-    .bind(id)
-    .execute(state.pool())
-    .await?;
     super::attachments::remove_files_where(
         state,
         "channel_id IN (SELECT id FROM chat_channels WHERE community_id = $1)",
@@ -416,10 +408,19 @@ pub(super) async fn remove(state: &ChatState, id: &str, members: &[String]) -> C
         .bind(id)
         .execute(state.pool())
         .await?;
-    sqlx::query("DELETE FROM chat_reports WHERE community_id = $1")
+    // Reports stay in the administrator's inbox, with what the community was called. Those of
+    // auto-moderation were only for its moderators.
+    sqlx::query("DELETE FROM chat_reports WHERE community_id = $1 AND automod_rule IS NOT NULL")
         .bind(id)
         .execute(state.pool())
         .await?;
+    sqlx::query(
+        "UPDATE chat_reports r SET community_name = c.name FROM chat_communities c \
+         WHERE c.id = $1 AND r.community_id = c.id",
+    )
+    .bind(id)
+    .execute(state.pool())
+    .await?;
     // The pictures of emoji and stickers are public images with the ids of their owners (§2.16).
     sqlx::query(
         "DELETE FROM chat_images WHERE id IN (SELECT id FROM chat_emoji WHERE community_id = $1 \

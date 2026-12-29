@@ -460,6 +460,16 @@ async fn accept(
     // One step from the ban check to the new member, with the community held as `ban` holds it.
     let mut tx = pool.begin().await?;
     super::members::hold_community(&mut tx, &community_id).await?;
+    // Read again under the lock: it may have been closed meanwhile.
+    let closed: bool =
+        sqlx::query_scalar("SELECT closed_at IS NOT NULL FROM chat_communities WHERE id = $1")
+            .bind(&community_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(true);
+    if closed {
+        return Err(invalid());
+    }
     let banned: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM chat_bans WHERE community_id = $1 AND fid = $2)",
     )

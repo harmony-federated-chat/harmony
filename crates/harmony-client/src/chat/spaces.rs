@@ -67,6 +67,11 @@ fn refused_for_good(err: &ChatError) -> bool {
     )
 }
 
+/// Whether a server refused because an administrator closed the community.
+fn is_closed(err: &ChatError) -> bool {
+    matches!(err, ChatError::Api { details, .. } if details["permission"] == "CLOSED")
+}
+
 /// The community IDs the space list names on `host`.
 fn named_on<'a>(spaces: &'a [Space], host: &'a str) -> impl Iterator<Item = &'a str> {
     spaces
@@ -289,7 +294,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     /// Takes out the entries of communities the actor is no longer in: ones the server does not
-    /// list and says it does not have.
+    /// list and says it does not have. A closed one stays: it may open again.
     async fn forget_gone(self: &Arc<Self>, domain: &str, spaces: &[Space], found: &[Community]) {
         let Some(host) = self.connected(domain) else {
             return;
@@ -299,9 +304,12 @@ impl<S: ClientStorage> Registry<S> {
                 .api
                 .call(Method::GET, &api_path!("/communities/{}", id), &[], None)
                 .await;
-            if let Err(ChatError::Api {
-                status: 403 | 404, ..
-            }) = asked
+            if let Err(
+                err @ ChatError::Api {
+                    status: 403 | 404, ..
+                },
+            ) = asked
+                && !is_closed(&err)
             {
                 self.list_community(domain, id, false).await;
             }
@@ -374,7 +382,7 @@ impl<S: ClientStorage> Registry<S> {
 
 impl<S: ClientStorage> Inner<S> {
     /// The actor is in a new community of this host, or no longer in one: the latter leaves
-    /// the space list.
+    /// the space list, unless the community was only closed, so that it comes back.
     pub(crate) fn on_community(&self, name: &str, data: &Value) -> ChatResult<()> {
         if name == "community.create" {
             if let Ok(mut view) = serde_json::from_value::<CommunityView>(data.clone()) {
@@ -389,6 +397,9 @@ impl<S: ClientStorage> Inner<S> {
             return Ok(());
         };
         self.forget_channels_of(id);
+        if data["reason"] == "closed" {
+            return Ok(());
+        }
         let (host, id) = (self.host.clone(), id.to_owned());
         super::life::spawn(&self.life, async move {
             registry.list_community(&host, &id, false).await;

@@ -245,7 +245,20 @@ async fn create(
         return Err(ChatError::not_found());
     }
     let community_id = access.channel.community_id.clone();
+    // Only moderators' clients file these (§2.15b): from anyone else, and in a DM, it is an
+    // ordinary report, which the administrator sees too.
     let automod_rule = util::optional_text("automod_rule", body.automod_rule.as_deref(), 100)?;
+    let automod_rule = match &community_id {
+        Some(community)
+            if automod_rule.is_some()
+                && access::community_access(&state, &caller.fid, community)
+                    .await?
+                    .has(perms::MODERATE_REPORTS) =>
+        {
+            automod_rule
+        }
+        _ => None,
+    };
     if let (Some(_), Some(community)) = (&automod_rule, &community_id) {
         // One open automod report per message, however many moderators' clients saw it.
         let message = checked.first().map_or_else(String::new, |m| m.id.clone());
@@ -264,8 +277,8 @@ async fn create(
     let id = ulid();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, comment, evidence, created_at, automod_rule) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, comment, evidence, created_at, automod_rule, community_name) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT name FROM chat_communities WHERE id = $2))",
     )
     .bind(&id)
     .bind(&community_id)

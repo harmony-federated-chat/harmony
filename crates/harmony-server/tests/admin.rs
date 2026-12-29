@@ -2291,9 +2291,14 @@ async fn an_administrator_closes_and_deletes_a_community() {
             .await;
         assert_eq!(status, 404, "{method} {path} {body}");
     }
-    // Its reports went with it.
-    let (status, _) = env
+    // Its reports stay in the inbox, those of auto-moderation apart.
+    let (status, body) = env
         .get(&format!("/admin/reports/message/m1-{domain}"), &boss)
         .await;
-    assert_eq!(status, 404);
+    assert_eq!(status, 200, "{body}");
+    let community = format!("c-{domain}");
+    assert_eq!(
+        body["community"],
+        json!({ "id": community, "name": community, "deleted": true })
+    );
 }

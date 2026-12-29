@@ -910,6 +910,8 @@ async fn automod_reports_are_kept_once_and_report_decisions_are_logged() {
     let w = world!();
     let (alice, bob, carol) = (w.user(), w.user(), w.user());
     let c = club(&w, &alice, &[&bob, &carol]).await;
+    let mods = w.role(&alice, &c.id, "Mods", perms::MODERATE_REPORTS).await;
+    w.give_role(&alice, &c.id, &carol, &[&mods]).await;
     // Same set-up as the reports test of chat_misc: bob's message with a real certificate.
     let mut server = harmony_core::test_utils::home_server(&mut rand_core::OsRng, "example.org");
     let actor = server.issue_actor(&mut rand_core::OsRng, &bob.fid, &bob.session);
@@ -944,6 +946,21 @@ async fn automod_reports_are_kept_once_and_report_decisions_are_logged() {
             .unwrap();
     let evidence =
         json!([{ "envelope": stored, "plaintext": b64u(&plaintext), "cert": actor.cert.to_pem() }]);
+    // A member who does not moderate reports files an ordinary report.
+    let (s, plain) = w
+        .post(
+            &bob,
+            "/reports",
+            json!({ "reason": "other", "automod_rule": "No badwords", "evidence": evidence }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{plain}");
+    assert!(plain["automod_rule"].is_null(), "{plain}");
+    sqlx::query("DELETE FROM chat_reports WHERE id = $1")
+        .bind(plain["id"].as_str().unwrap())
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let (s, first) = w
         .post(&carol, "/reports", json!({ "reason": "other", "comment": "auto", "automod_rule": "No badwords", "evidence": evidence }))
         .await;

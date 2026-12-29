@@ -151,7 +151,13 @@ are left out.
 An opened report adds `comment` (the reporter's), `note`, `by` and `at` (the administrator's),
 `messages: [{ author, at, text, attachments }]` (read from the evidence; `attachments` is a
 count) and `sealed`, which is true for a request: it is sealed to its recipient and there is
-nothing to read. The reporter's identity is told to administrators only.
+nothing to read. The server tells who reported to administrators and, for a message in a
+community, to the community's moderators, who see the report with its reporter.
+
+Deleting a community keeps its reports here (auto-moderation's go with it), with the
+administrator's status and note. Their `community` is then `{ id, name, deleted: true }`, with the
+name it had; `deleted` is left out otherwise. A report is filed with `automod_rule` only from a member
+with `MODERATE_REPORTS`; from anyone else, and in a DM, it is an ordinary report.
 
 People of this server report another server with harmony-chat's
 `POST /server-reports { domain, reason, comment? }` (201
@@ -167,7 +173,9 @@ server the community's policy excludes: routes answer 403 (`MISSING_PERMISSION`,
 banner, emoji and stickers are not handed out. Memberships and messages stay. Members get
 `community.remove` with `reason: "closed"`, and `community.create` when it opens again. What a
 client already has, it keeps, and what was already queued for a device (MLS application messages)
-is still delivered. Members can still leave, and a closed community counts towards nobody's limit
+is still delivered. Closing a closed community again repeats the clean-up, `community.remove`
+included. A client keeps a closed community of another server in its space list, so that it comes
+back when it opens. Members can still leave, the owner excepted (who can neither leave nor delete it), and a closed community counts towards nobody's limit
 on communities. Deleting an account does not delete a closed community: left with nobody, it stays
 closed without an owner until an administrator deletes it.
 

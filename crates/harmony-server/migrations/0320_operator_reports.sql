@@ -11,6 +11,8 @@ ALTER TABLE chat_reports
     ADD COLUMN author_domain text
         GENERATED ALWAYS AS (regexp_replace(lower(split_part(
             evidence -> 0 -> 'envelope' ->> 'author', '@', 2)), ':[0-9]+$', '')) STORED;
+-- The community's name as of the report, or of its deletion: reports outlive it.
+ALTER TABLE chat_reports ADD COLUMN community_name text;
 ALTER TABLE chat_dm_request_reports
     ADD COLUMN from_domain text
         GENERATED ALWAYS AS (regexp_replace(lower(split_part(from_fid, '@', 2)), ':[0-9]+$', '')) STORED;

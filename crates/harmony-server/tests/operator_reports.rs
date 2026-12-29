@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use chat_support::{User, World, code};
 use harmony_server::{chat::migration::ChatMigration, closing, migration::MigrationHooks};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 fn domain() -> String {
     format!("r{:08x}.example", rand::random::<u32>())
@@ -250,10 +251,15 @@ async fn nobody_is_served_anything_of_a_closed_community() {
         assert_eq!(code(&body), "INVITE_INVALID", "{status} {body}");
     }
 
-    // Closing again says nothing and keeps the memberships.
+    // Closing again cleans up again, in case that failed, and keeps the memberships.
     w.events.clear();
+    sqlx::query("UPDATE chat_leases SET used = false WHERE community_id = $1")
+        .bind(&c.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     assert!(closing::close(&w.state, &c.id, "boss", None).await.unwrap());
-    assert_eq!(removed(&w, &c.member, &c.id), 0);
+    assert_eq!(removed(&w, &c.member, &c.id), 1);
     let members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM chat_members WHERE community_id = $1")
             .bind(&c.id)
@@ -509,6 +515,7 @@ async fn closing_and_opening_at_once_end_with_the_event_of_the_state() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_closed_community_gives_no_pictures_emoji_or_shared_membership() {
     let w = world!();
     w.join_voice_hooks();
@@ -596,4 +603,154 @@ async fn a_closed_community_gives_no_pictures_emoji_or_shared_membership() {
     assert_eq!(status_of().await, StatusCode::BAD_REQUEST);
     assert_eq!(pictures().await, [false, false]);
     assert_eq!(arrives_as().await, "dm.request");
+
+    // One that a profile, a persona or an open community shows too stays.
+    sqlx::query(
+        "INSERT INTO chat_profiles (fid, avatar) VALUES ($1, $2) \
+         ON CONFLICT (fid) DO UPDATE SET avatar = $2",
+    )
+    .bind(&c.owner.fid)
+    .bind(&banner)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(pictures().await, [true, false]);
+    sqlx::query("UPDATE chat_profiles SET avatar = NULL WHERE fid = $1")
+        .bind(&c.owner.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let other = w.community(&c.owner, "Open").await;
+    sqlx::query("UPDATE chat_communities SET icon = $2 WHERE id = $1")
+        .bind(other["community"]["id"].as_str().unwrap())
+        .bind(&banner)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(pictures().await, [true, false]);
+}
+
+#[tokio::test]
+async fn an_uploader_neither_uploads_to_nor_fetches_from_a_closed_community() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    let data = vec![7_u8; 100];
+    let hash = harmony_server::chat::b64u(&sha2::Sha256::digest(&data));
+    let slot = || async {
+        let (status, slot) = w
+            .post(
+                &c.member,
+                &format!("/channels/{}/attachments", c.general),
+                json!({ "size": 100, "sha256": hash }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{slot}");
+        format!("/attachments/{}/content", slot["id"].as_str().unwrap())
+    };
+    let put = |url: String| {
+        let (w, c, data) = (&w, &c, data.clone());
+        async move {
+            let kind = Some("application/octet-stream");
+            w.raw(Some(&c.member), "PUT", &url, kind, data, &[]).await.0
+        }
+    };
+    let (uploaded, waiting) = (slot().await, slot().await);
+    assert_eq!(put(uploaded.clone()).await, StatusCode::NO_CONTENT);
+    let get = || async {
+        w.raw(Some(&c.member), "GET", &uploaded, None, Vec::new(), &[])
+            .await
+            .0
+    };
+    assert_eq!(get().await, StatusCode::OK);
+
+    assert!(closing::close(&w.state, &c.id, "boss", None).await.unwrap());
+    assert_eq!(put(waiting.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(get().await, StatusCode::FORBIDDEN);
+    assert!(closing::open(&w.state, &c.id).await.unwrap());
+    assert_eq!(put(waiting).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_accept_that_races_a_closing_joins_nothing() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    let stranger = w.user();
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE chat_communities SET closed_at = 1 WHERE id = $1")
+        .bind(&c.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let accept = format!("{}/accept", c.invite);
+    let (answer, ()) = tokio::join!(w.post(&stranger, &accept, json!({})), async {
+        // By now it waits for the community's row.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(
+        code(&answer.1),
+        "INVITE_INVALID",
+        "{} {}",
+        answer.0,
+        answer.1
+    );
+    let spent: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM chat_members WHERE community_id = $1), \
+         (SELECT sum(uses)::bigint FROM chat_invites WHERE community_id = $1)",
+    )
+    .bind(&c.id)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(spent, (2, 1));
+}
+
+#[tokio::test]
+async fn deleting_a_community_keeps_its_reports_for_the_administrator() {
+    let w = world!();
+    w.join_voice_hooks();
+    let c = club(&w).await;
+    let report = format!("r{}", c.id);
+    for (id, automod) in [(report.clone(), None), (format!("a{}", c.id), Some("rule"))] {
+        sqlx::query(
+            "INSERT INTO chat_reports (id, community_id, channel_id, reporter, reason, \
+             evidence, created_at, automod_rule) VALUES ($1, $2, $3, $4, 'spam', '[]', 0, $5)",
+        )
+        .bind(id)
+        .bind(&c.id)
+        .bind(&c.general)
+        .bind(&c.member.fid)
+        .bind(automod)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO operator_report_states (kind, id, status, updated_by, updated_at) \
+         VALUES ('message', $1, 'resolved', 'boss', 0)",
+    )
+    .bind(&report)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, body) = w.delete(&c.owner, &format!("/communities/{}", c.id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let kept: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT r.id, r.community_name, s.status FROM chat_reports r \
+         LEFT JOIN operator_report_states s ON s.kind = 'message' AND s.id = r.id \
+         WHERE r.community_id = $1",
+    )
+    .bind(&c.id)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].0, report);
+    assert!(
+        kept[0].1.as_deref().unwrap().starts_with("Club "),
+        "{kept:?}"
+    );
+    assert_eq!(kept[0].2.as_deref(), Some("resolved"));
 }

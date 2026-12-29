@@ -241,6 +241,24 @@ async fn other_codes_all_look_the_same() {
 }
 
 #[tokio::test]
+async fn a_closed_community_has_no_picture() {
+    let Some(w) = World::new().await else { return };
+    let web = web();
+    let site = site(&w, &web, &[]);
+    let (id, _) = community(&w, "Closing", json!({})).await;
+    let icon = set_icon(&w, &id, 64, 255).await;
+    let path = format!("/invite-image/{icon}");
+    assert_eq!(get(&site, &path).await.0, StatusCode::OK);
+    // Also one that was converted and kept before.
+    sqlx::query("UPDATE chat_communities SET closed_at = 1 WHERE id = $1")
+        .bind(&id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(get(&site, &path).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn previews_can_be_turned_off() {
     let Some(w) = World::new().await else { return };
     let web = web();
