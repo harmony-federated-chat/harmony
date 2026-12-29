@@ -8192,6 +8192,26 @@ async fn a_newcomer_on_a_slow_server_can_write_at_once() {
     carol.c().send_text(&general, "hi").await.unwrap();
 }
 
+/// Whoever is to let a newcomer in may be slow for longer than a few tries last. What the
+/// newcomer writes meanwhile waits for it: a lease another device sat on runs out after 30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newcomer_waits_for_a_commit_that_takes_long() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, carol_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let carol = w.device(&carol_fid).await;
+    let (community_id, general) = community(&alice).await;
+    alice.c().send_text(&general, "here").await.unwrap();
+    let wait = Duration::from_secs(16);
+    (w.lies.write().unwrap().slow).insert("/commits".to_owned(), wait);
+    join(&alice, &community_id, &carol).await;
+    let t = std::time::Instant::now();
+    carol.c().send_text(&general, "hi").await.unwrap();
+    assert!(t.elapsed() > Duration::from_secs(14), "{:?}", t.elapsed());
+}
+
 /// The server says that bob, who is in the group, is no member. A device that comes in sends
 /// nothing and names him after a while; when the server names him it goes on.
 #[tokio::test(flavor = "multi_thread")]

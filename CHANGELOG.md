@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Client library: a message written while people come and go, or right after joining, waits up to 45 seconds for the conversation's keys instead of failing after about 12.
 - Server: somebody who joins a community, or is let into a voice channel, now sees at once who is already in it, instead of only after reconnecting.
 - Client library: a device added to a conversation while the server was busy, or the network was gone, tries again until it can read; it stayed at "Waiting for the keys" until the next connection.
 - A reaction that could not be read when it arrived (just joined, or the key or a certificate

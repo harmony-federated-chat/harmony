@@ -40,6 +40,12 @@ use super::renew::{RenewEvent, Renewals, RenewingTokenSource};
 use super::spaces::UnavailableHost;
 use super::threads::SendTarget;
 use crate::gateway::{GatewayClientConfig, MaybeSend};
+use crate::rt::Instant;
+
+/// How long a send waits for the channel's group to take it. Whoever is to change the group may
+/// have gone while holding its lease, which only after 30 s goes to another device (§4.4.2),
+/// and that one then has to commit.
+const SEND_PATIENCE: Duration = Duration::from_secs(45);
 
 /// Settings of a [`ChatClient`].
 #[derive(Debug, Clone)]
@@ -1831,7 +1837,9 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut client_ref: Option<B64> = None;
         let mut held = 0;
         let mut misfits = 0;
-        let mut joining = 0;
+        let mut waits: u64 = 0;
+        // Refusals that only mean "not yet" do not count while this has not run out.
+        let since = Instant::now();
         let mut tries: u64 = 0;
         while tries < 12 {
             tries += 1;
@@ -1856,9 +1864,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 Ok(e) => e,
                 Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
                     // Not in the group yet: the welcome is on its way. On a slow server or phone
-                    // that takes a while, which does not count as trying for 10 seconds.
-                    if joining < 50 {
-                        joining += 1;
+                    // that takes a while.
+                    if since.elapsed() < SEND_PATIENCE {
                         tries -= 1;
                     }
                     crate::rt::sleep(Duration::from_millis(200)).await;
@@ -1921,10 +1928,10 @@ impl<S: ClientStorage> ChatClient<S> {
                 Ok(v) => return Ok(v),
                 Err(ChatError::Api {
                     code:
-                        ChatErrorCode::StaleEpoch
+                        code @ (ChatErrorCode::StaleEpoch
                         | ChatErrorCode::GroupPending
                         | ChatErrorCode::NotEntitled
-                        | ChatErrorCode::CertUnverifiable,
+                        | ChatErrorCode::CertUnverifiable),
                     details,
                     ..
                 }) => {
@@ -1932,9 +1939,18 @@ impl<S: ClientStorage> ChatClient<S> {
                         host.set_group(channel_id, g);
                     }
                     host.catch_up(&envelope.group_id).await?;
-                    // Longer each time, about 11 s in all: whoever is to change the group may
-                    // be slow, however fast this device is.
-                    crate::rt::sleep(Duration::from_millis(150 * tries)).await;
+                    // The group is being changed, and whoever is to do that may be slow,
+                    // however fast this device is. The other refusals get 12 tries.
+                    if matches!(
+                        code,
+                        ChatErrorCode::StaleEpoch | ChatErrorCode::GroupPending
+                    ) && since.elapsed() < SEND_PATIENCE
+                    {
+                        tries -= 1;
+                    }
+                    // Longer each time, about 11 s for the first 12.
+                    waits = (waits + 1).min(12);
+                    crate::rt::sleep(Duration::from_millis(150 * waits)).await;
                 }
                 Err(e) => return Err(e),
             }
