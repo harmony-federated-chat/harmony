@@ -450,6 +450,9 @@ async fn transfer(
             "the new owner must be a member",
         ));
     }
+    if !access::server_admits(&state, &new_owner) {
+        return Err(ChatError::missing_permission("FEDERATION"));
+    }
     // The policy is read with the row held, so that a change of it cannot pass this.
     let mut tx = state.pool().begin().await?;
     let policy: sqlx::types::Json<Value> = sqlx::query_scalar(

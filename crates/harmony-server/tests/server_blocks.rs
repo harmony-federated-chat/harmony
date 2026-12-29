@@ -9,13 +9,18 @@
 
 mod chat_support;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
+use harmony_core::fid::Fid;
 use harmony_server::{
     chat::{Target, b64u, migration::ChatMigration},
-    federation::blocks,
+    federation::{CertBundle, PeerError, Peers, blocks},
+    gateway::BoxFuture,
     migration::MigrationHooks,
 };
 use serde_json::{Value, json};
@@ -136,6 +141,29 @@ async fn a_dm_keeps_its_history_but_the_blocked_side_leaves_the_group() {
     assert_eq!(status, StatusCode::OK, "{body}");
     w.events.clear();
     unblock(&w, &evil).await;
+    // A device is let in again when it signs in, not by the unblock: it may be gone for good.
+    assert!(reconcile_lease(&w, &alice).is_none());
+    // One that is away does not keep the group from rotating its key.
+    sqlx::query("UPDATE chat_groups SET last_commit_at = 1 WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(say(&w, &alice, &cid, &gid, 1).await, StatusCode::CREATED);
+    w.handle.reconcile_actor(&alice.fid).await.unwrap();
+    let rotation = reconcile_lease(&w, &alice).expect("a rotation lease");
+    assert_eq!(
+        (&rotation["rotate"], &rotation["add"]),
+        (&json!(true), &json!([]))
+    );
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+
+    w.events.clear();
+    w.online(&mallory).await;
     let lease = reconcile_lease(&w, &alice).expect("a lease that adds again");
     assert_eq!(lease["add"][0]["fid"], mallory.fid.as_str(), "{lease}");
     assert_eq!(say(&w, &alice, &cid, &gid, 1).await, StatusCode::CREATED);
@@ -331,4 +359,260 @@ async fn unsuitable_domains_are_refused_and_ports_cut_off() {
         matches!(gone, Err(blocks::BlockError::NotBlocked)),
         "{gone:?}"
     );
+}
+
+/// A DM stored as a host may hold one: who accepted it, and who has not.
+async fn stored_dm(w: &World, accepted: &[&User], pending: &[&User]) -> String {
+    let id = format!("dm-{:x}", rand::random::<u64>());
+    sqlx::query(
+        "INSERT INTO chat_channels (id, type, owner, created_at) VALUES ($1, 'group_dm', $2, 0)",
+    )
+    .bind(&id)
+    .bind(&accepted[0].fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let people = (accepted.iter().map(|u| (u, true))).chain(pending.iter().map(|u| (u, false)));
+    for (user, has) in people {
+        sqlx::query(
+            "INSERT INTO chat_dm_recipients (channel_id, fid, accepted) VALUES ($1, $2, $3)",
+        )
+        .bind(&id)
+        .bind(&user.fid)
+        .bind(has)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    id
+}
+
+#[tokio::test]
+async fn a_dm_that_waits_only_on_blocked_people_is_dropped() {
+    let w = world!();
+    let evil = domain();
+    let (alice, bob, mallory) = (w.user(), w.user(), w.user_on(&evil));
+    let request = stored_dm(&w, &[&mallory], &[&alice]).await;
+    let group = stored_dm(&w, &[&mallory, &alice], &[&bob]).await;
+    block(&w, &evil).await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM chat_channels WHERE id = ANY($1)")
+        .bind(vec![request, group.clone()])
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [group]);
+}
+
+// At start only the stored state is changed: the groups are looked at when members connect.
+#[tokio::test]
+async fn cutting_off_at_start_reconciles_nothing() {
+    let w = world!();
+    let evil = domain();
+    let (alice, mallory) = (w.user(), w.user_on(&evil));
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    let gid = w.make_group(&alice).await;
+    w.join(&alice, &id, &mallory).await;
+    w.join_roster(&gid, &mallory, 0).await;
+    w.online(&alice).await;
+    w.state.gateway.set_hooks(Arc::new(w.handle.clone()));
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO server_blocks (domain, created_by, created_at) VALUES ($1, 'boss', 0)",
+    )
+    .bind(&evil)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    blocks::load(&w.state).await.unwrap();
+    w.events.clear();
+    blocks::cut_off(&w.state).await.unwrap();
+    assert!(reconcile_lease(&w, &alice).is_none());
+    let shut: bool =
+        sqlx::query_scalar("SELECT bool_and(shut_out) FROM chat_devices WHERE fid = $1")
+            .bind(&mallory.fid)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(shut);
+}
+
+#[tokio::test]
+async fn an_unblock_that_was_cut_short_is_finished_by_the_next() {
+    let w = world!();
+    let evil = domain();
+    block(&w, &evil).await;
+    // The row went, the policy was not told.
+    sqlx::query("DELETE FROM server_blocks WHERE domain = $1")
+        .bind(&evil)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let gone = blocks::delete(&w.state, &evil).await;
+    assert!(
+        matches!(gone, Err(blocks::BlockError::NotBlocked)),
+        "{gone:?}"
+    );
+    assert!(blocks::admits(&w.state, &format!("u@{evil}")));
+}
+
+#[tokio::test]
+async fn a_changed_block_says_who_changed_it_and_when() {
+    let w = world!();
+    let evil = domain();
+    blocks::put(&w.state, &evil, true, None, "first")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE server_blocks SET created_at = 1 WHERE domain = $1")
+        .bind(&evil)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let changed = blocks::put(&w.state, &evil, false, Some("x"), "second")
+        .await
+        .unwrap();
+    assert_eq!(changed.created_by, "second");
+    assert!(changed.created_at > 1);
+}
+
+#[tokio::test]
+async fn ownership_is_not_handed_to_somebody_of_a_blocked_server() {
+    let w = world!();
+    let evil = domain();
+    let (alice, mallory) = (w.user(), w.user_on(&evil));
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    w.join(&alice, &id, &mallory).await;
+    block(&w, &evil).await;
+    let (status, body) = w
+        .post(
+            &alice,
+            &format!("/communities/{id}/owner"),
+            json!({ "fid": mallory.fid }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn memberships_do_not_move_to_an_address_on_a_blocked_server() {
+    let w = world!();
+    let evil = domain();
+    let (old, new) = (w.user(), w.user_on(&evil));
+    let view = w.community(&w.user(), "Club").await;
+    let id = view["community"]["id"].as_str().unwrap().to_owned();
+    sqlx::query("INSERT INTO chat_members (community_id, fid, joined_at) VALUES ($1, $2, 0)")
+        .bind(&id)
+        .bind(&old.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+         VALUES ($1, $2, true, true)",
+    )
+    .bind(&old.fid)
+    .bind(&new.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    block(&w, &evil).await;
+    // The token of a test world outlives the block, as a request under way would.
+    let (status, body) = w
+        .post(&new, "/migration/memberships", json!({ "from": old.fid }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// Counts the questions about device approvals.
+#[derive(Default)]
+struct Asked(AtomicUsize);
+
+impl Peers for Asked {
+    fn server_cert<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<CertBundle, PeerError>> {
+        Box::pin(async { Err(PeerError::NotFound) })
+    }
+
+    fn actor_certs<'a>(
+        &'a self,
+        _: &'a Fid,
+        _: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<CertBundle>, PeerError>> {
+        Box::pin(async { Err(PeerError::NotFound) })
+    }
+
+    fn device_approvals<'a>(&'a self, _: &'a Fid) -> BoxFuture<'a, Result<Value, PeerError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(PeerError::NotFound) })
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_server_is_not_asked_about_approvals() {
+    let Some(w) = World::approving().await else {
+        return;
+    };
+    let evil = domain();
+    let asked = Arc::new(Asked::default());
+    w.state.federation.set_peers(asked.clone());
+    w.get(&w.user_on("fine.test"), "/mls/welcomes").await;
+    assert_eq!(asked.0.load(Ordering::SeqCst), 1);
+    block(&w, &evil).await;
+    w.get(&w.user_on(&evil), "/mls/welcomes").await;
+    assert_eq!(asked.0.load(Ordering::SeqCst), 1);
+}
+
+// A stored retry is sent by itself, whatever list of listeners it came from.
+#[tokio::test]
+async fn no_push_retry_reaches_somebody_of_a_blocked_server() {
+    let w = world_exclusive!(|c| c.push_allow_local_endpoints = true);
+    let evil = domain();
+    let mallory = w.user_on(&evil);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/push", listener.local_addr().unwrap());
+    let seen = hits.clone();
+    let app = axum::Router::new().route(
+        "/push",
+        axum::routing::post(move || async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            StatusCode::CREATED
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    block(&w, &evil).await;
+    let secret = p256_public();
+    sqlx::query(
+        "INSERT INTO chat_push_subscriptions (id, fid, session_id, endpoint, p256dh, auth, \
+         created_at) VALUES ($1, $1, $2, $3, $4, $5, 0)",
+    )
+    .bind(&mallory.fid)
+    .bind(&mallory.session)
+    .bind(&url)
+    .bind(secret)
+    .bind(b64u(&[1; 16]))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_push_jobs (id, sub_id, payload, urgent, topic, attempt, \
+         next_attempt_at, created_at, expires_at) \
+         VALUES ($1, $1, '{}', false, 't', 1, 0, 0, 9999999999999)",
+    )
+    .bind(&mallory.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.handle.sweep().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// A public key a push payload can be encrypted to.
+fn p256_public() -> String {
+    b64u(&harmony_e2ee::webpush::generate_subscription_keys(&mut rand::rngs::OsRng).public)
 }

@@ -590,7 +590,7 @@ async fn scope_channel(
 pub async fn devices_of(state: &ChatState, fids: &[String]) -> ChatResult<BTreeSet<Device>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT fid, session_id FROM chat_devices WHERE fid = ANY($1) AND NOT retired \
-         AND (approved OR NOT $2)",
+         AND NOT shut_out AND (approved OR NOT $2)",
     )
     .bind(fids)
     .bind(state.approvals_enforced())

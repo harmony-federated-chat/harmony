@@ -97,7 +97,6 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|err| format!("cannot read the blocked servers: {err}"))?;
     identity.spawn_renewal(pool, state.gateway.hub().clone());
-    let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     let _pictures = harmony_server::idp::picture::spawn(
         &state,
         harmony_server::idp::picture::Policy::default(),
@@ -106,9 +105,11 @@ async fn run() -> Result<(), String> {
         tracing::warn!(error = %err, "cannot read which other servers are known");
     }
     let router = harmony_server::router(state.clone());
-    if let Err(err) = harmony_server::federation::blocks::enforce(&state).await {
+    if let Err(err) = harmony_server::federation::blocks::cut_off(&state).await {
         tracing::warn!(error = %err, "cannot apply the blocked servers to what is stored");
     }
+    // After that: it would take a blocked server's certificates as no longer valid.
+    let _recheck = harmony_server::federation::lifecycle::spawn_recheck(&state);
     // Actors that were active before services existed become discoverable for chat (core §7.2).
     match harmony_server::services::apply_default_services(&state).await {
         Ok(0) => {}

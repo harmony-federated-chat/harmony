@@ -120,6 +120,10 @@ pub async fn recheck_due(state: &AppState) -> usize {
         if session.continuity.is_some() {
             continue;
         }
+        // A blocked server's sessions are ended by the block, which does not retire devices.
+        if !federation.policy.permits(&session.fid.host()) {
+            continue;
+        }
         let fate = if expired {
             Some("token expired")
         } else {
@@ -141,7 +145,9 @@ pub async fn recheck_due(state: &AppState) -> usize {
                 },
             }
         };
+        // Asked again: the block may have come while the home server was asked.
         if let Some(reason) = fate
+            && federation.policy.permits(&session.fid.host())
             && federation
                 .sessions
                 .revoke(session.id, reason, now)

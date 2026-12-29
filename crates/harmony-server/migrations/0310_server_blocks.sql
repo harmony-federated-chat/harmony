@@ -10,3 +10,6 @@ CREATE TABLE server_blocks (
     created_by text NOT NULL,
     created_at bigint NOT NULL
 );
+
+-- A device of a server that was blocked: in no group until it signs in again.
+ALTER TABLE chat_devices ADD COLUMN shut_out boolean NOT NULL DEFAULT false;

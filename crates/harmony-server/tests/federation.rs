@@ -549,6 +549,78 @@ async fn blocking_a_server_closes_its_connections_and_revokes_its_sessions() {
     fsat(&b, &alice).await;
 }
 
+/// Reaches the mesh, but blocks `a.test` at `node` the first time it is asked for an actor's
+/// certificates: a block that arrives while a re-check is under way.
+struct BlockMeanwhile {
+    mesh: Arc<Mesh>,
+    node: std::sync::Mutex<Option<harmony_server::AppState>>,
+}
+
+impl harmony_server::federation::Peers for BlockMeanwhile {
+    fn server_cert<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> harmony_server::gateway::BoxFuture<
+        'a,
+        Result<harmony_server::federation::CertBundle, harmony_server::federation::PeerError>,
+    > {
+        self.mesh.server_cert(domain)
+    }
+
+    fn actor_certs<'a>(
+        &'a self,
+        fid: &'a harmony_core::fid::Fid,
+        at: Option<u64>,
+    ) -> harmony_server::gateway::BoxFuture<
+        'a,
+        Result<Vec<harmony_server::federation::CertBundle>, harmony_server::federation::PeerError>,
+    > {
+        Box::pin(async move {
+            let node = self.node.lock().unwrap().take();
+            if let Some(state) = node {
+                harmony_server::federation::blocks::put(&state, "a.test", true, None, "boss")
+                    .await
+                    .unwrap();
+            }
+            self.mesh.actor_certs(fid, at).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_block_during_a_re_check_does_not_retire_devices_for_good() {
+    use harmony_server::federation::blocks;
+    two!(a, b, mesh);
+    let (alice, bob) = (a.actor("alice").await, a.actor("bob").await);
+    let tokens = [fsat(&b, &alice).await, fsat(&b, &bob).await];
+    for token in &tokens {
+        let (status, body) = b
+            .call("GET", &format!("{CHAT}/communities"), Some(token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    sqlx::query("UPDATE foreign_sessions SET checked_at = 0")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    b.state.federation.set_peers(Arc::new(BlockMeanwhile {
+        mesh: mesh.clone(),
+        node: std::sync::Mutex::new(Some(b.state.clone())),
+    }));
+    harmony_server::federation::lifecycle::recheck_due(&b.state).await;
+    assert!(!b.state.federation.policy.permits("a.test"));
+
+    blocks::delete(&b.state, "a.test").await.unwrap();
+    b.state.federation.set_peers(mesh.clone());
+    for actor in [&alice, &bob] {
+        let token = fsat(&b, actor).await;
+        let (status, body) = b
+            .call("GET", &format!("{CHAT}/communities"), Some(&token), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn the_home_server_tells_the_actors_other_sessions_of_an_invalidation() {
     use harmony_client::gateway::{GatewayClient, GatewayClientConfig, GatewayEvent};

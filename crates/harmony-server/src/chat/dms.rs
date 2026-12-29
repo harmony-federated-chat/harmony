@@ -326,6 +326,24 @@ async fn update(
     Ok(Json(json))
 }
 
+/// Deletes a DM that was only a request from people of a blocked server.
+pub(super) async fn drop_request(state: &ChatState, cid: &str) -> ChatResult<()> {
+    let everyone = access::dm_all_recipients(state.pool(), cid).await?;
+    super::attachments::remove_files_where(state, "channel_id = $1", &cid.to_owned()).await?;
+    sqlx::query("DELETE FROM chat_channels WHERE id = $1")
+        .bind(cid)
+        .execute(state.pool())
+        .await?;
+    state
+        .publish(
+            &everyone,
+            "dm.remove",
+            json!({ "id": cid, "reason": "removed" }),
+        )
+        .await;
+    Ok(())
+}
+
 async fn add(
     State(state): State<ChatState>,
     caller: Caller,

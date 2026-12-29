@@ -373,13 +373,30 @@ impl ServiceHooks for ChatHandle {
         })
     }
 
-    fn actor_changed<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, ()> {
+    fn device_shut_out<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Err(err) = self.reconcile_actor(fid).await {
+            let (fid, session) = (key.fid.to_string(), key.session.as_ref());
+            if let Err(err) = self.state.device_shut_out(&fid, session).await {
+                tracing::warn!(code = err.code().as_str(), "shutting a device out failed");
+            }
+        })
+    }
+
+    fn group_changed<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = super::scope::reconcile_group(&self.state, group_id).await {
                 tracing::warn!(
                     code = err.code().as_str(),
-                    "reconciling a blocked or unblocked actor failed"
+                    "reconciling after a block failed"
                 );
+            }
+        })
+    }
+
+    fn request_dropped<'a>(&'a self, channel_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(err) = super::dms::drop_request(&self.state, channel_id).await {
+                tracing::warn!(code = err.code().as_str(), "dropping a request failed");
             }
         })
     }

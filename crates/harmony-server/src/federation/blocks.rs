@@ -4,8 +4,6 @@
 //! Servers an administrator blocks while this one runs: stored in `server_blocks`, held by the
 //! shared [`ServerPolicy`](super::ServerPolicy), and what a block does at once.
 
-use std::collections::BTreeSet;
-
 use harmony_core::{fid::Fid, gateway::CloseCode, session_id::SessionId};
 
 use crate::{AppState, gateway::SessionKey, identity::now_secs};
@@ -110,7 +108,8 @@ pub async fn put(
             let block = sqlx::query_as(
                 "INSERT INTO server_blocks (domain, subdomains, note, created_by, created_at) \
                  VALUES ($1, $2, $3, $4, $5) ON CONFLICT (domain) DO UPDATE SET \
-                 subdomains = EXCLUDED.subdomains, note = EXCLUDED.note \
+                 subdomains = EXCLUDED.subdomains, note = EXCLUDED.note, \
+                 created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at \
                  RETURNING domain, subdomains, note, created_by, created_at",
             )
             .bind(&domain)
@@ -124,10 +123,6 @@ pub async fn put(
             block
         };
         enforce(&state).await?;
-        // A narrowed block lets subdomains back in.
-        if !block.subdomains {
-            readmit(&state, &block.domain).await?;
-        }
         Ok(block)
     });
     task.await.map_err(|err| {
@@ -135,31 +130,33 @@ pub async fn put(
     })?
 }
 
-/// Removes an added block. What it ended does not come back: people sign in again.
+/// Removes an added block. What it ended does not come back: people sign in again, and their
+/// devices are let into the groups then.
 ///
 /// # Errors
 ///
 /// See [`BlockError`].
 pub async fn delete(state: &AppState, server: &str) -> Result<(), BlockError> {
     let domain = domain_of(server)?;
-    {
+    // Spawned: a caller that goes away must not leave the policy behind the database.
+    let state = state.clone();
+    let task = tokio::spawn(async move {
         let _changing = state.federation.blocking.lock().await;
         let removed = sqlx::query("DELETE FROM server_blocks WHERE domain = $1")
             .bind(&domain)
             .execute(&state.pool)
             .await?
             .rows_affected();
-        if removed == 0 {
-            return Err(if state.federation.policy.configured(&domain) {
-                BlockError::NotBlocked
-            } else {
-                BlockError::Configured
-            });
+        reload(&state).await?;
+        match removed {
+            0 if state.federation.policy.configured(&domain) => Err(BlockError::NotBlocked),
+            0 => Err(BlockError::Configured),
+            _ => Ok(()),
         }
-        reload(state).await?;
-    }
-    readmit(state, &domain).await?;
-    Ok(())
+    });
+    task.await.map_err(|err| {
+        BlockError::Database(sqlx::Error::Protocol(format!("unblocking failed: {err}")))
+    })?
 }
 
 /// Whether the server-wide policy admits `fid`. Actors of this server always are.
@@ -187,16 +184,49 @@ pub async fn end_connections(state: &AppState) -> Vec<SessionKey> {
 }
 
 /// Ends everything that people of servers the policy does not admit have here: connections,
-/// sessions, calls, push, their waiting message requests and their places in MLS groups.
-/// Memberships, DMs and history stay. Safe to run again.
+/// sessions, calls, push, their waiting requests and their places in MLS groups. Memberships,
+/// DMs and history stay. Safe to run again.
 ///
 /// # Errors
 ///
 /// The database error.
 pub async fn enforce(state: &AppState) -> Result<(), sqlx::Error> {
+    let (shut, keys) = cut(state).await?;
+    let Some(hooks) = state.gateway.hooks() else {
+        return Ok(());
+    };
+    for key in &keys {
+        hooks.device_shut_out(key).await;
+    }
+    // Once for each group, however many of its members are gone.
+    let groups: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT group_id FROM chat_group_members WHERE fid = ANY($1)")
+            .bind(&shut)
+            .fetch_all(&state.pool)
+            .await?;
+    for group in groups {
+        hooks.group_changed(&group).await;
+    }
+    Ok(())
+}
+
+/// The part of [`enforce`] that is quick enough to do before serving: what is stored. The
+/// groups are reconciled when their members connect.
+///
+/// # Errors
+///
+/// The database error.
+pub async fn cut_off(state: &AppState) -> Result<(), sqlx::Error> {
+    cut(state).await.map(drop)
+}
+
+/// Returns who is shut out of what is stored, and the sessions that were ended.
+async fn cut(state: &AppState) -> Result<(Vec<String>, Vec<SessionKey>), sqlx::Error> {
     let fids: Vec<String> = sqlx::query_scalar(
         "SELECT fid FROM foreign_sessions WHERE revoked_at IS NULL \
+         UNION SELECT fid FROM chat_devices \
          UNION SELECT fid FROM chat_group_members \
+         UNION SELECT fid FROM chat_dm_recipients \
          UNION SELECT fid FROM chat_push_subscriptions \
          UNION SELECT from_fid FROM chat_inbox \
          UNION SELECT device_fid FROM chat_leases WHERE NOT used",
@@ -212,55 +242,39 @@ pub async fn enforce(state: &AppState) -> Result<(), sqlx::Error> {
     .bind(i64::try_from(now_secs()).unwrap_or(i64::MAX))
     .fetch_all(&state.pool)
     .await?;
-    let mut keys: BTreeSet<(String, String)> = end_connections(state)
-        .await
-        .into_iter()
-        .map(|k| (k.fid.to_string(), k.session.to_string()))
-        .collect();
-    keys.extend(revoked);
     for sql in [
+        // Not retired, which is for good: a device is let back when it signs in again.
+        "UPDATE chat_devices SET shut_out = true WHERE fid = ANY($1) AND NOT shut_out",
         "DELETE FROM chat_push_subscriptions WHERE fid = ANY($1)",
         "DELETE FROM chat_inbox WHERE from_fid = ANY($1)",
         "UPDATE chat_leases SET used = true WHERE device_fid = ANY($1) AND NOT used",
     ] {
         sqlx::query(sql).bind(&shut).execute(&state.pool).await?;
     }
-    let Some(hooks) = state.gateway.hooks() else {
-        return Ok(());
-    };
-    let mut done = BTreeSet::new();
-    for (fid, session) in keys {
-        let (Ok(parsed), Ok(session)) = (fid.parse::<Fid>(), session.parse::<SessionId>()) else {
-            continue;
-        };
-        hooks
-            .device_retired(&SessionKey::new(parsed, session))
-            .await;
-        done.insert(fid);
-    }
-    // Those without a session here still have devices in groups.
-    for fid in shut.iter().filter(|f| !done.contains(*f)) {
-        hooks.actor_changed(fid).await;
-    }
-    Ok(())
+    let mut keys = end_connections(state).await;
+    keys.extend(revoked.into_iter().filter_map(|(fid, session)| {
+        let (fid, session) = (fid.parse::<Fid>().ok()?, session.parse::<SessionId>().ok()?);
+        Some(SessionKey::new(fid, session))
+    }));
+    drop_requests(state, &shut).await?;
+    Ok((shut, keys))
 }
 
-/// Has the groups of the people of `domain` and below looked at again, so that those admitted
-/// once more are let into them.
-async fn readmit(state: &AppState, domain: &str) -> Result<(), sqlx::Error> {
+/// Deletes the DMs hosted here that only wait for an answer to people who are shut out.
+async fn drop_requests(state: &AppState, shut: &[String]) -> Result<(), sqlx::Error> {
     let Some(hooks) = state.gateway.hooks() else {
         return Ok(());
     };
-    let fids: Vec<String> = sqlx::query_scalar(
-        "SELECT fid FROM (SELECT fid FROM chat_members UNION SELECT fid FROM chat_dm_recipients) p, \
-         LATERAL (SELECT regexp_replace(split_part(p.fid, '@', 2), ':[0-9]+$', '') AS d) s \
-         WHERE s.d = $1 OR right(s.d, length($1) + 1) = '.' || $1",
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT channel_id FROM chat_dm_recipients GROUP BY channel_id \
+         HAVING bool_or(NOT accepted) AND bool_or(accepted) \
+         AND bool_and(fid = ANY($1) OR NOT accepted)",
     )
-    .bind(domain)
+    .bind(shut)
     .fetch_all(&state.pool)
     .await?;
-    for fid in fids.iter().filter(|f| admits(state, f)) {
-        hooks.actor_changed(fid).await;
+    for channel in waiting {
+        hooks.request_dropped(&channel).await;
     }
     Ok(())
 }

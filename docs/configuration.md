@@ -190,6 +190,10 @@ server runs (`PUT /admin/servers/{domain}`, [admin-api.md](admin-api.md)); those
 in the database and add to the lists, which they cannot lift. A blocked server is also shut out of
 DMs, push notifications, webhooks and invite links, whichever way it was blocked.
 
+Check `HARMONY_FEDERATION_ALLOW` before a start: a list that is wrong or incomplete signs out
+everybody of the servers left out, and deletes their push subscriptions, their waiting message
+requests and the DMs that only wait on them. Correcting the list does not bring those back.
+
 ## Ported server names
 
 Core §3.1 allows a port in a server's name: `HARMONY_DOMAIN=chat.example.org:8443` gives FIDs like

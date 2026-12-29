@@ -398,6 +398,15 @@ impl ChatState {
         super::scope::reconcile_actor(self, fid).await
     }
 
+    /// A device of a server that was blocked: it hears no more events. It is not retired,
+    /// and its groups are reconciled once each by the caller.
+    pub(crate) async fn device_shut_out(&self, fid: &str, session: &str) -> ChatResult<()> {
+        // It may hold the actor's DM request key, as in a retirement.
+        super::dm_requests::unpublish_request_key(self.pool(), fid).await?;
+        self.inner.events.drop_session(fid, session).await;
+        self.disconnect(fid, session, false).await
+    }
+
     /// Records that a device was seen and refuses retired devices. A new device of a local
     /// actor is announced to the actor's other devices (`device.add`, spec §6.3.4).
     pub(crate) async fn touch_device(&self, caller: &Caller) -> ChatResult<()> {
@@ -405,12 +414,15 @@ impl ChatState {
         let (retired, inserted, approved, checked_at): (bool, bool, bool, i64) = sqlx::query_as(
             "INSERT INTO chat_devices (fid, session_id, last_seen, created_at) \
              VALUES ($1, $2, $3, $3) \
-             ON CONFLICT (fid, session_id) DO UPDATE SET last_seen = EXCLUDED.last_seen \
+             ON CONFLICT (fid, session_id) DO UPDATE SET last_seen = EXCLUDED.last_seen, \
+             shut_out = chat_devices.shut_out AND NOT $4 \
              RETURNING retired, (xmax = 0), approved, approval_checked_at",
         )
         .bind(&caller.fid)
         .bind(&caller.session)
         .bind(now)
+        // Not by a request that was under way when its server was blocked.
+        .bind(super::access::server_admits(self, &caller.fid))
         .fetch_one(self.pool())
         .await?;
         if retired {

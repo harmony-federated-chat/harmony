@@ -192,9 +192,19 @@ pub trait ServiceHooks: Send + Sync + 'static {
         Box::pin(async {})
     }
 
-    /// Whether `fid` may take part changed (a server was blocked or unblocked): the
-    /// extension looks again at what it holds for the actor.
-    fn actor_changed<'a>(&'a self, _fid: &'a str) -> BoxFuture<'a, ()> {
+    /// The server of the device of `key` was blocked. Like [`Self::device_retired`], but the
+    /// device may come back, and the groups are told of by [`Self::group_changed`].
+    fn device_shut_out<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
+        self.device_retired(key)
+    }
+
+    /// Who belongs in the MLS group changed with a block.
+    fn group_changed<'a>(&'a self, _group_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// A block left the DM of `channel_id` as nothing but a request from blocked people.
+    fn request_dropped<'a>(&'a self, _channel_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
@@ -257,10 +267,26 @@ impl ServiceHooks for HookChain {
         })
     }
 
-    fn actor_changed<'a>(&'a self, fid: &'a str) -> BoxFuture<'a, ()> {
+    fn device_shut_out<'a>(&'a self, key: &'a SessionKey) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             for hooks in &self.0 {
-                hooks.actor_changed(fid).await;
+                hooks.device_shut_out(key).await;
+            }
+        })
+    }
+
+    fn group_changed<'a>(&'a self, group_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.group_changed(group_id).await;
+            }
+        })
+    }
+
+    fn request_dropped<'a>(&'a self, channel_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for hooks in &self.0 {
+                hooks.request_dropped(channel_id).await;
             }
         })
     }

@@ -117,7 +117,9 @@ below the domain. A block works at once: connections and sessions of the server'
 they are out of calls, nothing is pushed to them, their waiting message requests are deleted,
 their webhooks and invite links stop working, no new DMs can be made with them, and their devices
 leave the encryption groups, so that new messages cannot be read by them. Memberships, DMs and
-history stay, and after unblocking they can sign in again; what was deleted does not come back.
+history stay, and after unblocking they can sign in again (a device is let back into its groups
+when it does); what was deleted does not come back. A DM here that only waits for an answer to
+people of the server is deleted.
 
 A block does not take back what that server's people have already received, does not remove what
 they have posted here, and does not stop the people of this server from connecting to it.
