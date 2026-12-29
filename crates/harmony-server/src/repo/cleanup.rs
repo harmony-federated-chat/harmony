@@ -47,7 +47,7 @@ pub async fn sweep_expired(pool: &PgPool) -> Result<(), sqlx::Error> {
         // Sessions of other servers' actors, long expired. One moved to the baseline profile
         // stays: a later key trial asks about it.
         "DELETE FROM foreign_sessions WHERE expires_at < extract(epoch FROM now()) - 90 * 86400 \
-         AND continuity IS DISTINCT FROM 'baseline'",
+         AND revoked_at IS NOT NULL AND continuity IS DISTINCT FROM 'baseline'",
     ] {
         sqlx::query(statement).execute(pool).await?;
     }

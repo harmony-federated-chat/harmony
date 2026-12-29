@@ -385,28 +385,35 @@ async fn the_sweep_forgets_foreign_sessions_that_expired_long_ago() {
         return;
     };
     let tag = Uuid::new_v4().simple().to_string();
-    for (name, expired_days_ago, continuity) in [
-        ("long", 100_i64, None),
-        ("recent", 10, None),
-        ("baseline", 100, Some("baseline")),
+    for (name, expired_days_ago, continuity, revoked) in [
+        ("long", 100_i64, None, true),
+        ("recent", 10, None, true),
+        ("baseline", 100, Some("baseline"), true),
+        ("unrevoked", 100, None, false),
     ] {
         sqlx::query(
             "INSERT INTO foreign_sessions (id, fid, domain, session_id, cert_serial, token_hash, \
-             created_at, expires_at, checked_at, token_kind, continuity) \
+             created_at, expires_at, checked_at, token_kind, continuity, revoked_at) \
              VALUES ($1, $2, 'x.example', 's', '1', $3, 0, \
-             extract(epoch FROM now())::bigint - $4 * 86400, 0, 'fsat', $5)",
+             extract(epoch FROM now())::bigint - $4 * 86400, 0, 'fsat', $5, CASE WHEN $6 THEN 1 END)",
         )
         .bind(Uuid::new_v4())
         .bind(format!("{name}-{tag}@x.example"))
         .bind(Uuid::new_v4().as_bytes().to_vec())
         .bind(expired_days_ago)
         .bind(continuity)
+        .bind(revoked)
         .execute(&pool)
         .await
         .unwrap();
     }
     harmony_server::repo::sweep_expired(&pool).await.unwrap();
-    for (name, kept) in [("long", false), ("recent", true), ("baseline", true)] {
+    for (name, kept) in [
+        ("long", false),
+        ("recent", true),
+        ("baseline", true),
+        ("unrevoked", true),
+    ] {
         let fid = format!("{name}-{tag}@x.example");
         let found = exists(&pool, "foreign_sessions", "fid", &fid).await;
         assert_eq!(found, kept, "{name}");
