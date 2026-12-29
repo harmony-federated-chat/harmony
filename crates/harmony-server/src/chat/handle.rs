@@ -144,6 +144,7 @@ impl ChatHandle {
         super::scope::sweep(&self.state).await?;
         mls::sweep(&self.state).await?;
         super::moderation::sweep(&self.state).await?;
+        super::dm_requests::sweep(&self.state).await?;
         super::attachments::sweep(&self.state).await?;
         if self.state.images_due() {
             super::profile::sweep_images(&self.state).await?;

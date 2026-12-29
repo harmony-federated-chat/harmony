@@ -47,6 +47,23 @@ pub(crate) fn routes() -> Router<ChatState> {
         .route("/inbox/{key}/report", post(report_item))
 }
 
+/// The waiting requests of strangers that one other server may hold of one recipient's.
+const MAX_REQUESTS_PER_SERVER: i64 = 50;
+/// How long a request of a stranger waits.
+const REQUEST_TTL_MS: i64 = 30 * 24 * 3_600_000;
+
+/// Removes the requests of strangers that nobody answered in [`REQUEST_TTL_MS`].
+pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
+    sqlx::query(
+        "DELETE FROM chat_inbox i WHERE kind = 'dm.request' AND created_at < $1 \
+         AND NOT EXISTS (SELECT 1 FROM chat_dm_consent c WHERE c.fid = i.fid AND c.peer = i.from_fid)",
+    )
+    .bind(now_ms() - REQUEST_TTL_MS)
+    .execute(state.pool())
+    .await?;
+    Ok(())
+}
+
 fn is_local(state: &ChatState, fid: &str) -> bool {
     fid.rsplit_once('@')
         .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(state.host()))
@@ -263,11 +280,11 @@ pub(crate) async fn deliver(
     state
         .limiter()
         .check(&format!("inbox:{}:{recipient}", caller.fid), 20, hour)?;
-    if !is_local(state, &caller.fid)
-        && let Some((_, domain)) = caller.fid.rsplit_once('@')
-    {
+    // The server, whatever port it says it is on.
+    let server = util::foreign_domain(state, &caller.fid);
+    if let Some(domain) = &server {
         state.limiter().check(
-            &format!("dmreq-srv:{}", domain.to_ascii_lowercase()),
+            &format!("dmreq-srv:{domain}"),
             settings.dm_request_per_server_hour as usize,
             hour,
         )?;
@@ -300,7 +317,22 @@ pub(crate) async fn deliver(
     .await?;
     let full = waiting >= i64::from(settings.dm_requests_pending_max);
     let too_many = from_sender >= i64::from(settings.dm_request_per_sender_hour);
-    if (full && !known) || (direct && too_many) {
+    // One server holds only a part of the places for strangers' requests.
+    let server_full = match &server {
+        Some(domain) if !direct && !known => {
+            let held: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat_inbox WHERE fid = $1 AND kind = 'dm.request' \
+                 AND split_part(split_part(lower(from_fid), '@', 2), ':', 1) = $2",
+            )
+            .bind(recipient)
+            .bind(domain)
+            .fetch_one(state.pool())
+            .await?;
+            held >= MAX_REQUESTS_PER_SERVER
+        }
+        _ => false,
+    };
+    if (full && !known) || (direct && too_many) || server_full {
         // Dropped quietly (§3.3.1): the answer does not say what the recipient has waiting.
         return Ok(StatusCode::ACCEPTED);
     }

@@ -989,3 +989,86 @@ async fn an_item_with_a_host_that_is_no_address_is_deleted() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// One request from `from`, whose server is `from`'s own.
+async fn remote_request(w: &World, from: &User, to: &User) -> StatusCode {
+    let host = from.fid.rsplit_once('@').unwrap().1;
+    let (status, _) = w
+        .post(
+            from,
+            &format!("/inbox/{}", to.fid),
+            json!({ "kind": "dm.request", "host": host, "channel_id": ulid(),
+                    "channel_type": "dm", "request": sealed() }),
+        )
+        .await;
+    status
+}
+
+#[tokio::test]
+async fn the_hourly_limit_of_a_server_covers_all_its_ports() {
+    let w = world!(|c| c.dm_request_per_server_hour = 2);
+    let domain = format!("p{}.example", w.user().session);
+    let mut statuses = Vec::new();
+    for port in ["", ":1", ":2"] {
+        let from = w.user_on(&format!("{domain}{port}"));
+        statuses.push(remote_request(&w, &from, &w.user()).await);
+    }
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::ACCEPTED,
+            StatusCode::ACCEPTED,
+            StatusCode::TOO_MANY_REQUESTS
+        ]
+    );
+}
+
+/// Every waiting item of `u`: the listing is in pages.
+async fn waiting(w: &World, u: &User) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM chat_inbox WHERE fid = $1")
+        .bind(&u.fid)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_server_holds_only_a_part_of_the_waiting_requests() {
+    let w = world!();
+    let domain = format!("p{}.example", w.user().session);
+    let bob = w.user();
+    for n in 0..52 {
+        let port = if n % 2 == 0 { "" } else { ":8443" };
+        let from = w.user_on(&format!("{domain}{port}"));
+        assert_eq!(remote_request(&w, &from, &bob).await, StatusCode::ACCEPTED);
+    }
+    assert_eq!(waiting(&w, &bob).await, 50);
+    // Others still get through.
+    let elsewhere = w.user_on(&format!("other-{domain}"));
+    remote_request(&w, &elsewhere, &bob).await;
+    assert_eq!(waiting(&w, &bob).await, 51);
+    let neighbour = w.user();
+    let dm = new_dm(&w, &neighbour, &bob).await;
+    post_item(&w, &neighbour, &bob, &dm, "dm.request").await;
+    assert_eq!(waiting(&w, &bob).await, 52);
+}
+
+#[tokio::test]
+async fn requests_of_strangers_expire_after_thirty_days() {
+    let w = world_exclusive!();
+    let bob = w.user();
+    let (old, new) = (w.user(), w.user());
+    for from in [&old, &new] {
+        let dm = new_dm(&w, from, &bob).await;
+        post_item(&w, from, &bob, &dm, "dm.request").await;
+    }
+    sqlx::query("UPDATE chat_inbox SET created_at = created_at - $1 WHERE from_fid = $2")
+        .bind(31 * 24 * 3_600_000_i64)
+        .bind(&old.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle.sweep().await.unwrap();
+    let left = inbox(&w, &bob).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+}
