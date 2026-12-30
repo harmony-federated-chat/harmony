@@ -53,6 +53,7 @@ impl ChatHandle {
         mls::forward_waiting(&self.state, fid, session).await?;
         keys::personal_group_on_connect(&self.state, &caller).await?;
         scope::resend_leases(&self.state, &caller).await?;
+        scope::dm_groups_on_connect(&self.state, &caller).await?;
         scope::reconcile_actor(&self.state, fid).await
     }
 

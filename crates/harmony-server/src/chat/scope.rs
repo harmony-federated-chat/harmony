@@ -457,6 +457,157 @@ async fn request_group(
     Ok(())
 }
 
+/// How long a device that let a DM's lease expire is left alone before the sweep asks it again,
+/// so that a client that always fails is not asked every 30 s.
+const DM_RETRY_PAUSE_MS: i64 = 5 * 60_000;
+
+/// Leases the group of DM `channel_id` to `device`, unless it has a group or somebody is asked
+/// already. An event that reaches nobody takes its lease back, unless `keep` says to leave it
+/// for when the device connects. False if there was such an event.
+pub(crate) async fn lease_dm_group(
+    state: &ChatState,
+    channel_id: &str,
+    device: &Device,
+    keep: bool,
+) -> ChatResult<bool> {
+    let now = now_ms();
+    let id = lease_id();
+    let expires_at = now + LEASE_MS;
+    // One asker at a time, or two would both find nothing pending.
+    let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("dm-group:{channel_id}"))
+        .execute(&mut *tx)
+        .await?;
+    let stored = sqlx::query(
+        "INSERT INTO chat_leases (id, kind, group_kind, channel_id, device_fid, device_session, expires_at) \
+         SELECT $1, 'group_needed', 'dm', $2, $3, $4, $5 \
+         WHERE NOT EXISTS (SELECT 1 FROM chat_groups WHERE kind = 'dm' AND channel_id = $2 AND NOT archived) \
+         AND NOT EXISTS (SELECT 1 FROM chat_leases WHERE kind = 'group_needed' AND group_kind = 'dm' \
+                         AND channel_id = $2 AND NOT used AND expires_at > $6)",
+    )
+    .bind(&id)
+    .bind(channel_id)
+    .bind(&device.0)
+    .bind(&device.1)
+    .bind(expires_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if stored.rows_affected() == 0 {
+        return Ok(true);
+    }
+    let data = json!({
+        "lease_id": id, "kind": "dm", "community_id": null, "scope_id": null,
+        "channel_id": channel_id, "expires_at": expires_at,
+    });
+    if state
+        .publish_session(&device.0, &device.1, "mls.group_needed", data)
+        .await
+        || keep
+    {
+        return Ok(true);
+    }
+    // Deleted, not marked: the sweep would pile up one for every device that is away.
+    sqlx::query("DELETE FROM chat_leases WHERE id = $1")
+        .bind(&id)
+        .execute(state.pool())
+        .await?;
+    Ok(false)
+}
+
+/// Asks a device of the first of `tiers` of actors that has one to hear it to make the group of
+/// DM `channel_id`, if it lacks one (spec §4.3.5). Those who let a lease for it expire come
+/// last; with `pause` they are not asked again right away.
+async fn request_dm_group(
+    state: &ChatState,
+    channel_id: &str,
+    tiers: &[Vec<String>],
+    pause: bool,
+) -> ChatResult<()> {
+    let expired: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT device_fid, device_session, max(expires_at) FROM chat_leases WHERE kind = 'group_needed' \
+         AND group_kind = 'dm' AND channel_id = $1 AND expired \
+         GROUP BY device_fid, device_session ORDER BY max(expires_at)",
+    )
+    .bind(channel_id)
+    .fetch_all(state.pool())
+    .await?;
+    let let_expire: Vec<Device> = expired
+        .iter()
+        .map(|(f, s, _)| (f.clone(), s.clone()))
+        .collect();
+    let since = now_ms() - DM_RETRY_PAUSE_MS;
+    for fids in tiers {
+        for device in candidates(state, fids, None, None, &let_expire).await? {
+            let lately = expired
+                .iter()
+                .any(|(f, s, at)| (f, s) == (&device.0, &device.1) && *at > since);
+            if !(pause && lately) && lease_dm_group(state, channel_id, &device, false).await? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A DM that `caller` takes part in lacks its group: they connected, so they are asked.
+pub(crate) async fn dm_groups_on_connect(state: &ChatState, caller: &Caller) -> ChatResult<()> {
+    if !super::keys::device_approved(state, caller).await? {
+        return Ok(());
+    }
+    let lacking: Vec<String> = sqlx::query_scalar(
+        "SELECT r.channel_id FROM chat_dm_recipients r WHERE r.fid = $1 AND r.accepted \
+         AND NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.kind = 'dm' \
+                         AND g.channel_id = r.channel_id AND NOT g.archived)",
+    )
+    .bind(&caller.fid)
+    .fetch_all(state.pool())
+    .await?;
+    let device = (caller.fid.clone(), caller.session.clone());
+    for channel_id in lacking {
+        if access::dm_served(state, &channel_id)
+            .await?
+            .contains(&caller.fid)
+        {
+            lease_dm_group(state, &channel_id, &device, false).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `fid` accepted DM `channel_id`, which may lack its group: the others who accepted (its
+/// creator) are asked first, else `fid`.
+pub(crate) async fn dm_group_on_accept(
+    state: &ChatState,
+    channel_id: &str,
+    fid: &str,
+) -> ChatResult<()> {
+    let (own, others): (Vec<String>, Vec<String>) = access::dm_served(state, channel_id)
+        .await?
+        .into_iter()
+        .partition(|f| f == fid);
+    request_dm_group(state, channel_id, &[others, own], false).await
+}
+
+/// Asks again for the groups of DMs whose lease expired.
+pub(crate) async fn retry_dm_groups(state: &ChatState) -> ChatResult<()> {
+    let lacking: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT l.channel_id FROM chat_leases l JOIN chat_channels c ON c.id = l.channel_id \
+         WHERE l.kind = 'group_needed' AND l.group_kind = 'dm' AND l.expired \
+         AND NOT EXISTS (SELECT 1 FROM chat_groups g WHERE g.kind = 'dm' \
+                         AND g.channel_id = l.channel_id AND NOT g.archived)",
+    )
+    .fetch_all(state.pool())
+    .await?;
+    for channel_id in lacking {
+        let fids = access::dm_served(state, &channel_id).await?;
+        request_dm_group(state, &channel_id, &[fids], true).await?;
+    }
+    Ok(())
+}
+
 /// A group row as the scope code needs it.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct GroupRow {

@@ -19,9 +19,9 @@ use super::{
     auth::{Caller, ChatJson},
     dm_requests,
     error::{ChatError, ChatResult},
-    ids::{lease_id, now_ms, ulid},
+    ids::{now_ms, ulid},
     model::{CHANNEL_COLS, ChannelRow},
-    scope::{self, LEASE_MS},
+    scope,
     state::ChatState,
     util::{self, double_option},
 };
@@ -81,35 +81,6 @@ pub(super) async fn dm_json(
         json["personas"] = Value::Object(shown);
     }
     Ok((json, accepted))
-}
-
-/// Asks the creating device to make the MLS group of a DM (spec §4.3.5).
-async fn request_dm_group(state: &ChatState, channel_id: &str, caller: &Caller) -> ChatResult<()> {
-    let id = lease_id();
-    let expires_at = now_ms() + LEASE_MS;
-    sqlx::query(
-        "INSERT INTO chat_leases (id, kind, group_kind, channel_id, device_fid, device_session, expires_at) \
-         VALUES ($1, 'group_needed', 'dm', $2, $3, $4, $5)",
-    )
-    .bind(&id)
-    .bind(channel_id)
-    .bind(&caller.fid)
-    .bind(&caller.session)
-    .bind(expires_at)
-    .execute(state.pool())
-    .await?;
-    state
-        .publish_session(
-            &caller.fid,
-            &caller.session,
-            "mls.group_needed",
-            json!({
-                "lease_id": id, "kind": "dm", "community_id": null, "scope_id": null,
-                "channel_id": channel_id, "expires_at": expires_at,
-            }),
-        )
-        .await;
-    Ok(())
 }
 
 async fn create(
@@ -230,7 +201,9 @@ async fn create(
         .ok_or_else(ChatError::not_found)?;
     let (json, recipients) = dm_json(&state, &channel, &caller.fid).await?;
     state.publish(&recipients, "dm.create", json.clone()).await;
-    request_dm_group(&state, &id, &caller).await?;
+    // The creating device makes its MLS group (spec §4.3.5).
+    let device = (caller.fid.clone(), caller.session.clone());
+    scope::lease_dm_group(&state, &id, &device, true).await?;
     Ok((StatusCode::CREATED, Json(json)))
 }
 
@@ -501,6 +474,8 @@ async fn accept_for(state: &ChatState, channel: &ChannelRow, fid: &str) -> ChatR
         state.publish(&others, "dm.update", json.clone()).await;
         if let Some(group) = &channel.group_id {
             scope::reconcile_group(state, group).await?;
+        } else {
+            scope::dm_group_on_accept(state, &channel.id, fid).await?;
         }
     }
     Ok(json)

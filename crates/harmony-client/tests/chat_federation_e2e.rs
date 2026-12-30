@@ -4431,3 +4431,97 @@ async fn web_address_of_a_third_server_gets_nothing_signed() {
     assert_eq!(signed.load(Ordering::SeqCst), 0);
     bob_c.close();
 }
+
+/// A DM whose first group was refused is asked for again: after both restart, a message goes
+/// through both ways. While it has no group, a send there waits; one in a community of the own
+/// server does not wait with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_whose_first_group_was_refused_gets_one_later() {
+    let refuse = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&refuse);
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(mut b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    b.router = b.router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let no = flag.load(Ordering::SeqCst)
+                && request.method() == axum::http::Method::POST
+                && request.uri().path().ends_with("/mls/groups");
+            async move {
+                if no {
+                    axum::response::IntoResponse::into_response(axum::http::StatusCode::FORBIDDEN)
+                } else {
+                    next.run(request).await
+                }
+            }
+        },
+    ));
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    directory.add(&a, &alice);
+    directory.add(&b, &bob);
+    let (alice_c, _alice_ev) = start("a.test", &alice, &urls, &directory).await;
+    let (bob_c, _bob_ev) = start("b.test", &bob, &urls, &directory).await;
+    let view = alice_c.create_community("Home").await.unwrap();
+    let general = view.channels.iter().find(|c| c.name.as_deref() == Some("general"));
+    let general = general.expect("a general channel").id.clone();
+    alice_c.send_text(&general, "before").await.unwrap();
+
+    let dm = bob_c.start_dm("alice@a.test").await.unwrap();
+    accept_request(&alice_c, &dm.id).await;
+    let alice_c = Arc::new(alice_c);
+    let waiting = {
+        let (client, id) = (Arc::clone(&alice_c), dm.id.clone());
+        tokio::spawn(async move { client.send_text(&id, "too early").await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        alice_c.send_text(&general, "at once"),
+    )
+    .await
+    .expect("a send at home waits for the DM without a group")
+    .unwrap();
+    assert!(!waiting.is_finished(), "the DM has no group");
+    waiting.abort();
+
+    let kept_a = alice_c.storage_for_tests(MemoryStore::export).await;
+    let kept_b = bob_c.storage_for_tests(MemoryStore::export).await;
+    let kept_a = MemoryStore::import(&kept_a.unwrap()).unwrap();
+    let kept_b = MemoryStore::import(&kept_b.unwrap()).unwrap();
+    Arc::into_inner(alice_c).expect("one owner").close();
+    bob_c.close();
+    refuse.store(false, Ordering::SeqCst);
+    // The leases from before are over.
+    for node in [&a, &b] {
+        sqlx::query("UPDATE chat_leases SET expires_at = 1 WHERE NOT used")
+            .execute(&node.pool)
+            .await
+            .unwrap();
+    }
+    let (alice_c, mut alice_ev) =
+        start_with("a.test", &alice, &urls, &directory, kept_a).await;
+    let (bob_c, mut bob_ev) = start_with("b.test", &bob, &urls, &directory, kept_b).await;
+    // Alice reaches the DM's server, which asks her or finds Bob there.
+    alice_c.list_dms(None).await.unwrap();
+    expect_dm(&bob_c, &dm.id).await;
+    tokio::time::timeout(WAIT, alice_c.send_text(&dm.id, "hi bob"))
+        .await
+        .expect("the DM gets its group")
+        .unwrap();
+    expect_text(&mut bob_ev, "hi bob").await;
+    bob_c.send_text(&dm.id, "hi alice").await.unwrap();
+    expect_text(&mut alice_ev, "hi alice").await;
+    alice_c.close();
+    bob_c.close();
+}

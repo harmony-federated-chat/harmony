@@ -1242,3 +1242,141 @@ async fn accepting_or_ignoring_takes_the_other_items_for_the_dm_along() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(inbox(&w, &bob).await.is_empty());
 }
+
+/// The `group_needed` leases of a DM that somebody can still use.
+async fn pending_leases(w: &World, dm: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM chat_leases WHERE kind = 'group_needed' AND channel_id = $1 \
+         AND NOT used AND expires_at > $2",
+    )
+    .bind(dm)
+    .bind(i64::try_from(now()).unwrap())
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+/// The newest lease for a DM's group that this device was sent.
+fn dm_lease(w: &World, u: &User) -> Option<String> {
+    w.events
+        .all()
+        .into_iter()
+        .rev()
+        .find_map(|(target, event)| match target {
+            harmony_server::chat::Target::Session(f, s)
+                if f == u.fid
+                    && s == u.session
+                    && event.name == "mls.group_needed"
+                    && event.data["kind"] == "dm" =>
+            {
+                event.data["lease_id"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
+}
+
+async fn let_expire(w: &World, dm: &str) {
+    sqlx::query("UPDATE chat_leases SET expires_at = 1 WHERE channel_id = $1")
+        .bind(dm)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn connect(w: &World, u: &User) {
+    w.handle.subscribe(&u.fid, &u.session).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dm_without_a_group_is_asked_for_again_when_a_participant_connects() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await;
+    let dm = new_dm(&w, &alice, &bob).await;
+    let id = dm["id"].as_str().unwrap();
+    let first = dm_lease(&w, &alice).unwrap();
+    connect(&w, &alice).await;
+    assert_eq!(pending_leases(&w, id).await, 1, "never two");
+    let_expire(&w, id).await;
+    // Who has not accepted is not asked.
+    connect(&w, &bob).await;
+    assert_eq!(dm_lease(&w, &bob), None);
+    assert_eq!(pending_leases(&w, id).await, 0);
+    connect(&w, &alice).await;
+    assert_ne!(dm_lease(&w, &alice).unwrap(), first);
+    connect(&w, &alice).await;
+    assert_eq!(pending_leases(&w, id).await, 1, "never two");
+    w.make_group(&alice).await;
+    let last = dm_lease(&w, &alice);
+    connect(&w, &alice).await;
+    assert_eq!(dm_lease(&w, &alice), last, "it has its group");
+}
+
+#[tokio::test]
+async fn accepting_a_dm_without_a_group_asks_the_creator_and_then_adds_the_accepter() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await;
+    let dm = new_dm(&w, &alice, &bob).await;
+    let id = dm["id"].as_str().unwrap();
+    let first = dm_lease(&w, &alice).unwrap();
+    let_expire(&w, id).await;
+    let (status, _) = w
+        .post(&bob, &format!("/dms/{id}/accept"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(dm_lease(&w, &alice).unwrap(), first);
+    assert_eq!(dm_lease(&w, &bob), None);
+    assert_eq!(pending_leases(&w, id).await, 1);
+}
+
+#[tokio::test]
+async fn the_one_who_accepted_can_make_the_group_late_and_the_creator_is_added() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    w.get(&bob, "/mls/welcomes").await;
+    let dm = new_dm(&w, &alice, &bob).await;
+    let id = dm["id"].as_str().unwrap();
+    w.post(&bob, &format!("/dms/{id}/accept"), json!({}))
+        .await;
+    let_expire(&w, id).await;
+    connect(&w, &bob).await;
+    w.make_group(&bob).await;
+    let added = w.events.all().iter().any(|(_, e)| {
+        e.name == "mls.reconcile"
+            && e.data["add"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d["fid"] == alice.fid))
+    });
+    assert!(added, "the creator's device is to be added");
+}
+
+#[tokio::test]
+async fn the_sweep_asks_another_device_and_the_same_one_only_after_a_pause() {
+    let w = world_exclusive!();
+    let (alice, bob) = (w.user(), w.user());
+    let dm = new_dm(&w, &alice, &bob).await;
+    let id = dm["id"].as_str().unwrap();
+    let first = dm_lease(&w, &alice).unwrap();
+    // Expired just now, and there is nobody else: not at once again.
+    sqlx::query("UPDATE chat_leases SET expires_at = $2 WHERE channel_id = $1")
+        .bind(id)
+        .bind(i64::try_from(now()).unwrap() - 1000)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.handle.sweep().await.unwrap();
+    assert_eq!(dm_lease(&w, &alice).unwrap(), first);
+    assert_eq!(pending_leases(&w, id).await, 0);
+    // Another device of hers is asked without waiting.
+    let phone = w.device_of(&alice);
+    w.get(&phone, "/mls/welcomes").await;
+    w.handle.sweep().await.unwrap();
+    assert!(dm_lease(&w, &phone).is_some());
+    assert_eq!(pending_leases(&w, id).await, 1);
+    // Both let it pass; after a while one is asked again.
+    let_expire(&w, id).await;
+    w.handle.sweep().await.unwrap();
+    assert_eq!(pending_leases(&w, id).await, 1);
+    assert_ne!(dm_lease(&w, &alice).unwrap(), first);
+}

@@ -1472,7 +1472,7 @@ async fn history_status(
     })))
 }
 
-/// Re-leases scope groups whose creator did not answer in time (spec §4.3.4) and expires old
+/// Re-leases scope and DM groups whose creator did not answer in time (spec §4.3.4) and expires old
 /// welcomes and application messages.
 pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
     let now = now_ms();
@@ -1488,6 +1488,7 @@ pub(crate) async fn sweep(state: &ChatState) -> ChatResult<()> {
             scope::refresh_channel(state, &channel, None).await?;
         }
     }
+    scope::retry_dm_groups(state).await?;
     sqlx::query("DELETE FROM chat_welcomes WHERE created_at < $1")
         .bind(now - 30 * 24 * 3_600_000)
         .execute(state.pool())
