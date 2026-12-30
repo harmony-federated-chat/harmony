@@ -364,6 +364,16 @@ export interface SignIn {
   approved: boolean;
 }
 
+/** The text of an accepted message request, kept until the message itself is readable.
+ * Unverified: show it as plain text. */
+export interface RequestText {
+  request_id: string;
+  from: string;
+  text: string;
+  sent_at: number;
+  requested_at: number;
+}
+
 /** A message request (harmony-chat §3.3.1): a DM from someone new, joined only once accepted.
  * `message` is the sealed first message, unverified text. */
 export interface DmRequest {
@@ -1152,6 +1162,10 @@ chat_methods! {
     /// The message requests in the inbox (DMs from someone new).
     "listDmRequests" fn list_dm_requests() -> "Promise<DmRequest[]>" =
         |c| json(&c.list_dm_requests().await.map_err(chat_error)?);
+
+    /// The texts of accepted requests of the DM `channel` whose messages are not readable yet.
+    "requestTexts" fn request_texts(channel: String) -> "Promise<RequestText[]>" =
+        |c| json(&c.request_texts(&channel).await.map_err(chat_error)?);
 
     /// Accepts the message request `request`: this account's devices join the DM.
     "acceptDmRequest" fn accept_dm_request(request: String) -> "Promise<Channel>" =

@@ -2393,6 +2393,80 @@ async fn a_request_across_servers_waits_for_accept_then_both_read() {
     bob_c.close();
 }
 
+/// The text of an accepted request stays, over a restart too, while the sender's app is closed,
+/// and goes once the message itself is readable (spec §3.3.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_text_of_an_accepted_request_stays_until_the_message_is_readable() {
+    let Some(pair) = pair().await else {
+        return;
+    };
+    let (alice_c, bob_c) = (&pair.alice.0, &pair.bob.0);
+    bob_c.ensure_request_key().await.unwrap();
+    let dm = alice_c
+        .start_dm_with("bob@b.test", None, Some("are you there"))
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(list) = bob_c.list_dm_requests().await
+                && let Some(r) = list.into_iter().find(|r| r.channel_id == dm.id)
+            {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the request never arrived");
+    let alice_state = alice_c
+        .storage_for_tests(|s| s.export().unwrap())
+        .await;
+    alice_c.close();
+
+    bob_c.accept_dm_request(&request.id).await.unwrap();
+    let texts = bob_c.request_texts(&dm.id).await.unwrap();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert_eq!(texts[0].text, "are you there");
+    assert_eq!(texts[0].from, "alice@a.test");
+    assert_eq!(texts[0].request_id, request.id);
+
+    let bob_state = bob_c.storage_for_tests(|s| s.export().unwrap()).await;
+    bob_c.close();
+    let (bob_c, _bob_ev) = start_with(
+        "b.test",
+        &pair.actors.1,
+        &pair.urls,
+        &pair.directory,
+        MemoryStore::import(&bob_state).unwrap(),
+    )
+    .await;
+    bob_c.all_dms().await.unwrap();
+    assert_eq!(bob_c.request_texts(&dm.id).await.unwrap(), texts);
+
+    let (alice_c, _alice_ev) = start_with(
+        "a.test",
+        &pair.actors.0,
+        &pair.urls,
+        &pair.directory,
+        MemoryStore::import(&alice_state).unwrap(),
+    )
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while !bob_c.request_texts(&dm.id).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("the message never became readable");
+    let page = bob_c
+        .list_messages(&dm.id, &harmony_client::chat::MessageQuery::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().any(|m| m.text() == Some("are you there")));
+    alice_c.close();
+    bob_c.close();
+}
+
 /// Emoji, stickers and pins across servers (spec §2.16, §2.17): Bob of b.test runs the community,
 /// Alice of a.test is a member. She reads the emoji and fetches their images from b.test, reacts
 /// and sends a sticker, and a pin made by Bob reaches her.

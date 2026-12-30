@@ -20,11 +20,12 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::client::ChatClient;
+use super::client::{ChatClient, MessageQuery};
 use super::dm::InboxItem;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner};
+use super::message::{Message, MessageContent};
 use super::model::Channel;
 
 /// How often a certificate or approval lookup that is still being fetched is retried.
@@ -82,6 +83,28 @@ pub struct DmRequest {
     /// The first message, if the sender sealed one to a request key this device holds.
     pub message: Option<RequestMessage>,
 }
+
+/// The text of an accepted request, kept on this device until the message itself is readable
+/// (spec §3.3.1). Unverified text, like the request's: show it plain and load nothing from it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RequestText {
+    /// The inbox item's ID.
+    pub request_id: String,
+    /// The sender.
+    pub from: String,
+    /// The text.
+    pub text: String,
+    /// When the sender sent it (ms).
+    pub sent_at: u64,
+    /// When the request arrived (ms).
+    pub requested_at: u64,
+}
+
+/// The store's records of [`RequestText`]s, one per DM.
+const TEXTS: &str = "request-text/";
+
+/// How much earlier than the request its message may be.
+const TEXT_SLACK_MS: u64 = 60_000;
 
 /// Who may start a DM without a request (spec §5.6).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -586,6 +609,126 @@ impl<S: ClientStorage> Registry<S> {
 }
 
 impl<S: ClientStorage> ChatClient<S> {
+    /// The texts of the accepted requests of a DM whose messages are not readable on this
+    /// device yet, the oldest first. It looks at the newest messages for them.
+    ///
+    /// # Errors
+    ///
+    /// If the local store fails.
+    pub async fn request_texts(&self, channel_id: &str) -> ChatResult<Vec<RequestText>> {
+        let kept = self.stored_request_texts(channel_id).await?;
+        if kept.is_empty() {
+            return Ok(kept);
+        }
+        // Listing drops what has become readable. Without the host the texts stay.
+        let _ = self
+            .list_messages(channel_id, &MessageQuery::default())
+            .await;
+        self.stored_request_texts(channel_id).await
+    }
+
+    async fn stored_request_texts(&self, channel_id: &str) -> ChatResult<Vec<RequestText>> {
+        let engine = self.inner.engine.lock().await;
+        let raw = engine
+            .storage()
+            .get(&format!("{TEXTS}{channel_id}"))
+            .map_err(ChatError::crypto)?;
+        Ok(raw
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default())
+    }
+
+    /// Adds the texts of `requests` to the ones kept for their DM. A failure is logged only.
+    async fn keep_request_texts(&self, channel_id: &str, requests: Vec<DmRequest>) {
+        let mut texts = self
+            .stored_request_texts(channel_id)
+            .await
+            .unwrap_or_default();
+        for r in requests {
+            if let Some(m) = r.message {
+                texts.retain(|t| t.request_id != r.id);
+                texts.push(RequestText {
+                    request_id: r.id,
+                    from: r.from,
+                    text: m.text,
+                    sent_at: m.sent_at,
+                    requested_at: r.created_at,
+                });
+            }
+        }
+        if !texts.is_empty() {
+            texts.sort_by_key(|t| t.sent_at);
+            self.store_request_texts(channel_id, &texts).await;
+        }
+    }
+
+    async fn store_request_texts(&self, channel_id: &str, texts: &[RequestText]) {
+        let key = format!("{TEXTS}{channel_id}");
+        let saved = {
+            let engine = self.inner.engine.lock().await;
+            let done = if texts.is_empty() {
+                engine.storage().delete(&key)
+            } else {
+                match serde_json::to_vec(texts) {
+                    Ok(raw) => engine.storage().put(&key, &raw),
+                    Err(_) => return,
+                }
+            };
+            if let Err(err) = done {
+                tracing::warn!(%err, "cannot keep the text of a request");
+                return;
+            }
+            Inner::save_for_good(&engine)
+        };
+        let _ = saved.await;
+    }
+
+    /// Drops the texts of a DM for which `gone` says so.
+    pub(super) async fn drop_request_texts(
+        &self,
+        channel_id: &str,
+        gone: impl Fn(&RequestText) -> bool,
+    ) {
+        let Ok(mut texts) = self.stored_request_texts(channel_id).await else {
+            return;
+        };
+        let before = texts.len();
+        texts.retain(|t| !gone(t));
+        if texts.len() != before {
+            self.store_request_texts(channel_id, &texts).await;
+        }
+    }
+
+    /// Drops the texts of requests whose message is among `messages`.
+    pub(super) async fn drop_read_request_texts(&self, channel_id: &str, messages: &[Message]) {
+        self.drop_request_texts(channel_id, |t| {
+            let since = t
+                .requested_at
+                .min(t.sent_at)
+                .saturating_sub(TEXT_SLACK_MS);
+            messages.iter().any(|m| {
+                m.author == t.from
+                    && m.created_at >= since
+                    && matches!(m.content, MessageContent::Ready(_))
+            })
+        })
+        .await;
+    }
+
+    /// Drops the texts of every request of `from`.
+    pub(super) async fn drop_request_texts_from(&self, from: &str) {
+        let keys = match self.inner.engine.lock().await.storage().scan(TEXTS) {
+            Ok(records) => records,
+            Err(_) => return,
+        };
+        for (key, _) in keys {
+            if let Some(channel_id) = key.strip_prefix(TEXTS) {
+                self.drop_request_texts(channel_id, |t| t.from == from)
+                    .await;
+            }
+        }
+    }
+
     /// Publishes this actor's DM request key now (it also happens when the client connects).
     ///
     /// # Errors
@@ -617,6 +760,13 @@ impl<S: ClientStorage> ChatClient<S> {
         // the item and delete it before the consent is stored.
         let _inbox = self.registry.inbox_lock.lock().await;
         let item = self.registry.request_item(request_id).await?;
+        // Read now: the items, and the sealed texts with them, are deleted below.
+        let mut requests = Vec::new();
+        for i in self.registry.inbox().await.unwrap_or_default() {
+            if i.kind == "dm.request" && i.channel_id == item.channel_id && i.from == item.from {
+                requests.push(self.registry.read_request(&i).await);
+            }
+        }
         let host = self.registry.host(&item.host).await?;
         let channel: Channel = host
             .api
@@ -627,6 +777,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        self.keep_request_texts(&item.channel_id, requests).await;
         // Before the DM is listed: from then on other devices follow the item, too.
         let consent = self
             .inner

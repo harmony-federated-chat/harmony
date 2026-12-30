@@ -1643,6 +1643,9 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        if fid == self.inner.me.fid {
+            self.drop_request_texts(channel_id, |_| true).await;
+        }
         Ok(())
     }
 
@@ -1694,6 +1697,7 @@ impl<S: ClientStorage> ChatClient<S> {
             .api
             .call(Method::PUT, &api_path!("/me/blocks/{}", fid), &[], None)
             .await?;
+        self.drop_request_texts_from(fid).await;
         Ok(())
     }
 
@@ -1786,6 +1790,9 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         // An answer may have come while the rest was read.
         host.refresh(items.iter_mut().zip(kept)).await;
+        if query.thread_id.is_none() {
+            self.drop_read_request_texts(channel_id, &items).await;
+        }
         Ok(MessagePage {
             items,
             has_more_before: page["has_more_before"].as_bool().unwrap_or(false),
