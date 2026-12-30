@@ -1928,6 +1928,11 @@ impl<S: ClientStorage> Inner<S> {
             if let Err(err) = self.request_approval(None).await {
                 tracing::warn!(%err, "offering this device for approval failed");
             }
+        } else if self.home
+            && let Err(err) = self.tell_waiting(None).await
+        {
+            // A device that asked while this one was away was not announced here.
+            tracing::warn!(%err, "reading the devices that wait for approval failed");
         }
         Ok(())
     }

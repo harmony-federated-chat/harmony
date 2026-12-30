@@ -52,6 +52,8 @@ pub(crate) struct Pairing {
     links: Vec<([u8; SECRET_LEN], Instant)>,
     /// Approving device: comparisons by session.
     checks: HashMap<String, Check>,
+    /// Approving device: the last request (its commitment) the app was told of, by session.
+    told: HashMap<String, String>,
 }
 
 /// A comparison an approving device started.
@@ -209,22 +211,67 @@ impl<S: ClientStorage> Inner<S> {
     }
 
     /// `device.request`: a waiting device of this actor offers itself. If it proves the secret
-    /// of a new-device link made here, it is approved now, without a prompt.
+    /// of a new-device link made here, it is approved now, without a prompt. Otherwise the user
+    /// is told of it (again): the prompt may be gone since the device signed in.
     pub(crate) async fn on_device_request(&self, data: &Value) -> ChatResult<()> {
         let Some(session) = data["session_id"].as_str() else {
             return Ok(());
         };
-        let proof = data["link_proof"].as_str().and_then(unb64::<32>);
-        if session == self.me.session_id || proof.is_none() || self.is_waiting() {
+        if session == self.me.session_id || self.is_waiting() {
             return Ok(());
         }
+        let proof = data["link_proof"].as_str().and_then(unb64::<32>);
+        if proof.is_some() && self.approve_by_link(session, proof).await? {
+            return Ok(());
+        }
+        self.tell_waiting(Some(session)).await
+    }
+
+    /// Tells the app of the other sessions of this actor that wait for approval: of `asking`,
+    /// which asked just now, or of each that has asked since the app was last told of it.
+    pub(crate) async fn tell_waiting(&self, asking: Option<&str>) -> ChatResult<()> {
+        for device in self.waiting_devices().await? {
+            let Ok(sign_in) = serde_json::from_value::<SignIn>(device.clone()) else {
+                continue;
+            };
+            if asking.is_some_and(|s| s != sign_in.session_id) {
+                continue;
+            }
+            // Every request comes with a commitment of its own.
+            let request = device["commitment"].as_str().unwrap_or_default().to_owned();
+            let told = self
+                .pairing()
+                .told
+                .insert(sign_in.session_id.clone(), request.clone());
+            if asking.is_some() || told.as_ref() != Some(&request) {
+                self.emit(Event::NewSignIn(sign_in));
+            }
+        }
+        Ok(())
+    }
+
+    /// The other sessions of this actor that wait for approval, as the provider lists them.
+    async fn waiting_devices(&self) -> ChatResult<Vec<Value>> {
+        let mut list = self
+            .api
+            .get(&api_path!("/mls/devices/{}", self.me.fid))
+            .await?;
+        let Value::Array(mut items) = list["items"].take() else {
+            return Ok(Vec::new());
+        };
+        items.retain(|d| d["approved"] == false && d["session_id"] != self.me.session_id);
+        Ok(items)
+    }
+
+    /// Approves `session` if `proof` proves the secret of a new-device link made here.
+    async fn approve_by_link(&self, session: &str, proof: Option<[u8; 32]>) -> ChatResult<bool> {
         let secrets: Vec<[u8; SECRET_LEN]> = {
             let mut p = self.pairing();
             p.links.retain(|(_, at)| at.elapsed() < LINK_SECRET_FOR);
             p.links.iter().map(|(s, _)| *s).collect()
         };
         if secrets.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let engine = self.engine.lock().await;
         let key = key_when_known(&engine, session, &*self.resolver).await?;
@@ -232,14 +279,14 @@ impl<S: ClientStorage> Inner<S> {
             proof.is_some_and(|p| pairing::check_link_proof(s, &self.me.fid, session, &key, &p))
         }) else {
             tracing::warn!(%session, "a link proof that matches no link made here");
-            return Ok(());
+            return Ok(false);
         };
         self.pairing().links.retain(|(s, _)| *s != secret);
         let st = engine
             .approve_device(session, &key, "new_device_link")
             .map_err(e2ee)?;
         drop(engine);
-        publish(&self.api, &[st], false).await.map(drop)
+        publish(&self.api, &[st], false).await.map(|_| true)
     }
 
     /// `device.verify`: a step of a comparison code. On the waiting device, an approver's
@@ -408,16 +455,12 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the provider cannot be reached.
     pub async fn devices_waiting(&self) -> ChatResult<Vec<SignIn>> {
-        let list = self
-            .api()
-            .get(&api_path!("/mls/devices/{}", self.inner.me.fid))
-            .await?;
-        let mut out: Vec<SignIn> = list["items"]
-            .as_array()
+        let mut out: Vec<SignIn> = self
+            .inner
+            .waiting_devices()
+            .await?
             .into_iter()
-            .flatten()
-            .filter(|d| d["approved"] == false && d["session_id"] != self.inner.me.session_id)
-            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .filter_map(|d| serde_json::from_value(d).ok())
             .collect();
         out.sort_by_key(|s| std::cmp::Reverse(s.signed_in_at));
         Ok(out)
@@ -425,16 +468,11 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// The waiting session `session_id` as the provider lists it.
     async fn waiting_device(&self, session_id: &str) -> ChatResult<Value> {
-        let list = self
-            .api()
-            .get(&api_path!("/mls/devices/{}", self.inner.me.fid))
-            .await?;
-        list["items"]
-            .as_array()
+        self.inner
+            .waiting_devices()
+            .await?
             .into_iter()
-            .flatten()
-            .find(|d| d["session_id"] == session_id && d["approved"] == false)
-            .cloned()
+            .find(|d| d["session_id"] == session_id)
             .ok_or_else(|| ChatError::protocol("that device is not waiting for approval"))
     }
 

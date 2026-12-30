@@ -2921,6 +2921,42 @@ async fn both_devices_show_the_same_code_and_approving_needs_it() {
     assert_eq!(w.step_ups(), 1, "only the approval is confirmed");
 }
 
+/// The prompt can be gone when the new device asks again ("Later", a comparison that failed, an
+/// app that was away): the approved device is told of it once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_device_that_asks_again_is_announced_again() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let mut alice = w.device(&fid).await;
+    let mut two = w.unapproved_device(&fid).await;
+    let session = two.session.clone();
+    let announced = |e: &Event| {
+        matches!(e, Event::NewSignIn(s) if s.session_id == session && !s.approved).then_some(())
+    };
+    // The sign-in itself, and its first request.
+    alice.expect(announced).await;
+    alice.expect(announced).await;
+    two.c().request_approval(None).await.unwrap();
+    alice.expect(announced).await;
+
+    // It asks while the approved device is away.
+    alice.stop();
+    two.stop();
+    two.boot(&w).await;
+    alice.boot(&w).await;
+    alice.expect(announced).await;
+
+    // Asking again does not disturb the comparison and the approval.
+    compare_codes(alice.c(), &mut two).await;
+    alice.c().approve_device(&session, &prompt()).await.unwrap();
+    assert_eq!(
+        two.c().approval_status().await.unwrap(),
+        ApprovalStatus::Approved
+    );
+}
+
 /// Whoever let a device in (approved its device flow, made its link) has confirmed that already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_let_in_by_this_one_is_approved_without_a_step_up() {
