@@ -195,6 +195,9 @@ impl<S: ClientStorage> Registry<S> {
         listed: &mut Option<Result<Vec<String>, ()>>,
     ) -> Option<bool> {
         let mut in_use = vec![self.home_domain.clone()];
+        if self.canonical(&item.host) == self.home_domain {
+            return Some(true);
+        }
         if self.connected(&item.host).is_some() {
             in_use.push(item.host.clone());
         }

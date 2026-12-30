@@ -287,6 +287,15 @@ impl<S: ClientStorage> ChatClient<S> {
         }
         let api = Api::new(&config.server_url, Arc::clone(&tokens))?;
         let mut engine = engine;
+        // The home host is the server's name, as FIDs have it, which its web address need not
+        // be. One taken from the address gives way to the actor's own.
+        let address_name = ChatClientConfig::new(&config.server_url)?.host;
+        let mut home = config.host.clone();
+        if home == address_name
+            && let Some((_, own)) = engine.device().fid.rsplit_once('@')
+        {
+            own.clone_into(&mut home);
+        }
         // Both are asked for at once: a start waits for one round trip, not two.
         let me = engine.device();
         let (count, statements) = futures_util::future::join(
@@ -309,13 +318,15 @@ impl<S: ClientStorage> ChatClient<S> {
         // an actor of the home domain asks it.
         let mut server_urls = config.server_urls;
         server_urls
-            .entry(config.host.clone())
+            .entry(home.clone())
             .or_insert_with(|| config.server_url.clone());
         // What is known from its encryption to live on a server is not another's, whoever speaks
         // first.
         let known = engine.known_hosts().map_err(ChatError::crypto)?;
+        let former = (address_name != home && !crate::discovery::is_local(&address_name))
+            .then(|| (address_name, home.clone()));
         let registry = Registry::new(
-            config.host,
+            home,
             tokens,
             server_urls,
             Arc::new(tokio::sync::Mutex::new(engine)),
@@ -325,6 +336,10 @@ impl<S: ClientStorage> ChatClient<S> {
             http,
             config.status,
         );
+        // Before the change above, the space list and requests named it by the address.
+        if let Some((address, name)) = &former {
+            registry.add_alias(address, name);
+        }
         for (id, host) in known {
             registry.route_own(&id, &host);
         }
@@ -378,6 +393,12 @@ impl<S: ClientStorage> ChatClient<S> {
     /// use of that host, for example before [`ChatClient::accept_invite_on`].
     pub fn set_host_url(&self, domain: &str, url: &str) {
         self.registry.set_server_url(domain, url);
+    }
+
+    /// Where discovery asks about `domain`, over plain HTTP to this machine; for tests only.
+    #[doc(hidden)]
+    pub fn set_discovery_address(&self, domain: &str, url: &str) {
+        self.registry.discovery.set_plain(domain, url);
     }
 
     pub(super) fn api(&self) -> &Api {
@@ -1465,7 +1486,7 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// `INVITE_INVALID` (also when the inviter blocked this actor), or any API error.
     pub async fn accept_dm_invite_on(&self, domain: &str, code: &str) -> ChatResult<Channel> {
-        let host = if domain == self.registry.home_domain {
+        let host = if self.registry.canonical(domain) == self.registry.home_domain {
             self.inner.clone()
         } else {
             self.registry.host(domain).await?
@@ -2652,11 +2673,12 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn list_spaces(&self) -> ChatResult<Vec<Space>> {
-        let page: Paged<Space> = self
+        let mut page: Paged<Space> = self
             .inner
             .api
             .typed(Method::GET, "/me/spaces", &[], None)
             .await?;
+        self.registry.name_spaces(&mut page.items);
         self.registry.route_spaces(&page.items);
         Ok(page.items)
     }
@@ -2680,13 +2702,21 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// On any API error.
     pub async fn put_space(&self, space: &Space) -> ChatResult<Space> {
+        let mut space = space.clone();
+        // An entry written by the web address keeps it: its key names it.
+        if let Some((host, _)) = space.key.split_once('/')
+            && host != space.host
+            && self.registry.canonical(host) == space.host
+        {
+            space.host = host.to_owned();
+        }
         self.inner
             .api
             .typed(
                 Method::PUT,
                 &api_path!("/me/spaces/{}", space.key),
                 &[],
-                Some(&json_of(space)?),
+                Some(&json_of(&space)?),
             )
             .await
     }

@@ -82,11 +82,12 @@ fn named_on<'a>(spaces: &'a [Space], host: &'a str) -> impl Iterator<Item = &'a 
 
 impl<S: ClientStorage> Registry<S> {
     pub(super) async fn spaces(self: &Arc<Self>) -> ChatResult<Vec<Space>> {
-        let page: Paged<Space> = self
+        let mut page: Paged<Space> = self
             .home_inner()?
             .api
             .typed(Method::GET, "/me/spaces", &[], None)
             .await?;
+        self.name_spaces(&mut page.items);
         Ok(page.items)
     }
 
@@ -123,7 +124,14 @@ impl<S: ClientStorage> Registry<S> {
             let written = if *add {
                 self.add_space(host, id).await
             } else {
-                self.remove_space(&key).await
+                let mut removed = self.remove_space(&key).await;
+                // An entry written by the web address is under that key.
+                for former in self.former_names(host) {
+                    if removed.is_ok() {
+                        removed = self.remove_space(&format!("{former}/{id}")).await;
+                    }
+                }
+                removed
             };
             match written {
                 Ok(()) => {}
@@ -211,7 +219,8 @@ impl<S: ClientStorage> Registry<S> {
             .await?;
         let spaces = self.spaces().await?;
         let key = format!("{host}/{id}");
-        if spaces.iter().any(|s| s.key == key) {
+        let listed = |s: &Space| s.key == key || (s.host == host && s.id == id);
+        if spaces.iter().any(listed) {
             return Ok(());
         }
         let entry = |host: &str, id: &str, position: i64| Space {

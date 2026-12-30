@@ -198,7 +198,12 @@ impl Peek {
     ///
     /// If the server does not take the key trial in 0.9 seconds.
     pub async fn connect(&mut self, domain: &str) -> ChatResult<()> {
-        self.connect_at(domain, &format!("https://{domain}")).await
+        let http = super::http_client().map_err(ChatError::Transport)?;
+        let url = crate::discovery::Discovery::default()
+            .server_url(&http, domain)
+            .await
+            .map_err(ChatError::Transport)?;
+        self.connect_at(domain, &url).await
     }
 
     /// [`Self::connect`] with the address of the server, for tests.

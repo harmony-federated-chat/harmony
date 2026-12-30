@@ -4256,3 +4256,178 @@ async fn an_upload_that_fails_leaves_the_picture_out() {
     alice.close();
     bob.close();
 }
+
+/// Answers `/.well-known/polyproto-core` with the API of the server at `url`, as a domain whose
+/// server has another web address does.
+async fn well_known(url: &str) -> String {
+    let api = format!("{}/.p2/core/", url.trim_start_matches("http://"));
+    let app = axum::Router::new().route(
+        "/.well-known/polyproto-core",
+        axum::routing::get(move || async move { axum::Json(serde_json::json!({ "api": api })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+/// Alice as an app starts her who only knows the web address of her server.
+async fn start_by_address(
+    actor: &Actor,
+    urls: &HashMap<String, String>,
+    dir: &Directory,
+    store: MemoryStore,
+) -> Client {
+    let mut config = ChatClientConfig::new(&urls["a.test"]).unwrap();
+    config.server_urls = HashMap::from([("b.test".to_owned(), urls["b.test"].clone())]);
+    let source = Arc::new(StaticTokenSource::new(
+        actor.hsat.clone(),
+        actor.key.clone(),
+        actor.cert.clone(),
+    ));
+    ChatClient::start(config, source, store, Arc::new(dir.clone()))
+        .await
+        .unwrap()
+}
+
+/// The server's domain is not its web address: DMs work both ways, by its domain, which the
+/// other side finds through the domain's well-known document.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_address_dms_go_both_ways() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    let dave = a.actor("dave").await;
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&dave, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    for (node, actor) in [(&a, &alice), (&a, &dave), (&b, &bob)] {
+        directory.add(node, actor);
+    }
+    let (alice_c, mut alice_ev) =
+        start_by_address(&alice, &urls, &directory, MemoryStore::new()).await;
+    let (dave_c, mut dave_ev) =
+        start_by_address(&dave, &urls, &directory, MemoryStore::new()).await;
+    assert_eq!(alice_c.connected_hosts(), ["a.test"]);
+    let only_b = HashMap::from([("b.test".to_owned(), urls["b.test"].clone())]);
+    let (bob_c, mut bob_ev) = start("b.test", &bob, &only_b, &directory).await;
+    bob_c.set_discovery_address("a.test", &well_known(&urls["a.test"]).await);
+
+    let dm = alice_c.start_dm("bob@b.test").await.unwrap();
+    assert_eq!(dm.host, "a.test");
+    let request = wait_request(&bob_c, &dm.id).await;
+    assert_eq!(request.host, "a.test");
+    bob_c.accept_dm_request(&request.id).await.unwrap();
+    expect_dm(&bob_c, &dm.id).await;
+    alice_c.send_text(&dm.id, "hi bob").await.unwrap();
+    expect_text(&mut bob_ev, "hi bob").await;
+    bob_c.send_text(&dm.id, "hi alice").await.unwrap();
+    expect_text(&mut alice_ev, "hi alice").await;
+
+    let other = bob_c.start_dm("dave@a.test").await.unwrap();
+    accept_request(&dave_c, &other.id).await;
+    expect_dm(&dave_c, &other.id).await;
+    bob_c.send_text(&other.id, "hi dave").await.unwrap();
+    expect_text(&mut dave_ev, "hi dave").await;
+    dave_c.send_text(&other.id, "hi from dave").await.unwrap();
+    expect_text(&mut bob_ev, "hi from dave").await;
+    for c in [alice_c, dave_c, bob_c] {
+        c.close();
+    }
+}
+
+/// A request that names the server by its web address, as an earlier client sent it, can still
+/// be accepted: the address's own certificate names the domain, whose well-known names the
+/// address.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_address_in_a_request_is_followed_to_the_domain() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(a), Some(b)) = (
+        Node::new("a.test", &mesh, &[]).await,
+        Node::new("b.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let urls: HashMap<String, String> = HashMap::from([
+        ("a.test".to_owned(), serve(&a).await),
+        ("b.test".to_owned(), serve(&b).await),
+    ]);
+    let (alice, bob) = (a.actor("alice").await, b.actor("bob").await);
+    register_chat(&alice, &urls["a.test"], &a).await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    for (node, actor) in [(&a, &alice), (&b, &bob)] {
+        directory.add(node, actor);
+    }
+    // The earlier client took the web address for the server's name.
+    let mut old = urls.clone();
+    old.insert("chat.a.test".to_owned(), urls["a.test"].clone());
+    let (alice_c, _alice_ev) = start("chat.a.test", &alice, &old, &directory).await;
+    let only_b = HashMap::from([("b.test".to_owned(), urls["b.test"].clone())]);
+    let (bob_c, _bob_ev) = start("b.test", &bob, &only_b, &directory).await;
+    bob_c.set_discovery_address("a.test", &well_known(&urls["a.test"]).await);
+    bob_c.set_discovery_address("chat.a.test", &urls["a.test"]);
+
+    let dm = alice_c.start_dm("bob@b.test").await.unwrap();
+    let request = wait_request(&bob_c, &dm.id).await;
+    assert_eq!(request.host, "chat.a.test");
+    let accepted = bob_c.accept_dm_request(&request.id).await.unwrap();
+    assert_eq!(accepted.host, "a.test");
+    expect_dm(&bob_c, &dm.id).await;
+    assert!(bob_c.connected_hosts().contains(&"a.test".to_owned()));
+    for c in [alice_c, bob_c] {
+        c.close();
+    }
+}
+
+/// A well-known that points at another domain's server gets no signed challenge from us, and a
+/// web address is only taken for a domain that names it itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_address_of_a_third_server_gets_nothing_signed() {
+    let mesh = Arc::new(Mesh::default());
+    let (Some(b), Some(mut c)) = (
+        Node::new("b.test", &mesh, &[]).await,
+        Node::new("c.test", &mesh, &[]).await,
+    ) else {
+        return;
+    };
+    let signed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&signed);
+    c.router = c.router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            if request.method() == axum::http::Method::POST
+                && request.uri().path().ends_with("/session/auth")
+            {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(request)
+        },
+    ));
+    let urls: HashMap<String, String> = HashMap::from([("b.test".to_owned(), serve(&b).await)]);
+    let third = serve(&c).await;
+    let bob = b.actor("bob").await;
+    register_chat(&bob, &urls["b.test"], &b).await;
+    let directory = Directory::new(&urls);
+    directory.add(&b, &bob);
+    let (bob_c, _bob_ev) = start("b.test", &bob, &urls, &directory).await;
+    bob_c.set_discovery_address("d.test", &well_known(&third).await);
+    let err = bob_c.connect_host("d.test").await.unwrap_err();
+    assert!(err.to_string().contains("different server"), "{err}");
+    // c.test says it is served elsewhere, so its certificate at this address is not taken.
+    bob_c.set_discovery_address("c.test", &well_known(&urls["b.test"]).await);
+    bob_c.set_discovery_address("chat.c.test", &third);
+    bob_c.connect_host("chat.c.test").await.unwrap_err();
+    assert!(!bob_c.connected_hosts().contains(&"c.test".to_owned()));
+    assert_eq!(signed.load(Ordering::SeqCst), 0);
+    bob_c.close();
+}

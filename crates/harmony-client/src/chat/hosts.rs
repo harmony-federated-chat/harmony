@@ -8,6 +8,7 @@
 
 use crate::address::check_server_url;
 use std::collections::HashMap;
+use crate::discovery::Discovery;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use harmony_core::certs::IdCert;
@@ -314,6 +315,10 @@ pub(crate) struct Registry<S: ClientStorage> {
     pub(crate) home_domain: String,
     home_tokens: Arc<dyn TokenSource>,
     server_urls: StdMutex<HashMap<String, String>>,
+    /// Where the servers of domains without an entry in `server_urls` are.
+    pub(crate) discovery: Discovery,
+    /// Web addresses that stood for a server's name, and the name.
+    aliases: StdMutex<HashMap<String, String>>,
     /// Where service discovery found the chat provider of a domain. Wins over `server_urls`.
     chat_urls: StdMutex<HashMap<String, String>>,
     pub(crate) engine: Arc<Mutex<E2eeEngine<S>>>,
@@ -383,6 +388,8 @@ impl<S: ClientStorage> Registry<S> {
             home_domain,
             home_tokens,
             server_urls: StdMutex::new(server_urls),
+            discovery: Discovery::default(),
+            aliases: StdMutex::default(),
             chat_urls: StdMutex::default(),
             engine,
             me,
@@ -419,6 +426,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     fn claim(&self, id: &str, host: &str, own: bool) -> bool {
+        let host = &self.canonical(host);
         let mut routes = self
             .routes
             .lock()
@@ -471,11 +479,48 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     pub(crate) fn connected(&self, domain: &str) -> Option<Arc<Inner<S>>> {
+        let domain = self.canonical(domain);
         self.hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(domain)
+            .get(&domain)
             .cloned()
+    }
+
+    /// The server's name for `host`, which may be its web address.
+    pub(crate) fn canonical(&self, host: &str) -> String {
+        self.aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(host)
+            .map_or_else(|| host.to_owned(), Clone::clone)
+    }
+
+    /// Takes the web address `address` for the name of the server of `domain`.
+    pub(crate) fn add_alias(&self, address: &str, domain: &str) {
+        self.aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address.to_owned(), domain.to_owned());
+    }
+
+    /// The web addresses that stood for the name of the server of `domain`.
+    pub(crate) fn former_names(&self, domain: &str) -> Vec<String> {
+        self.aliases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, d)| *d == domain)
+            .map(|(a, _)| a.clone())
+            .collect()
+    }
+
+    /// Entries of the space list that name a server by its web address say its name instead.
+    /// Their keys stay as the home server has them.
+    pub(crate) fn name_spaces(&self, spaces: &mut [super::model::Space]) {
+        for s in spaces.iter_mut().filter(|s| s.kind != "folder") {
+            s.host = self.canonical(&s.host);
+        }
     }
 
     pub(crate) fn all(&self) -> Vec<Arc<Inner<S>>> {
@@ -487,24 +532,82 @@ impl<S: ClientStorage> Registry<S> {
             .collect()
     }
 
-    fn server_url(&self, domain: &str) -> String {
-        self.server_urls
+    /// The URL of the server of `domain`: the address book's, else what the domain says
+    /// ([`Discovery`]).
+    async fn server_url(&self, domain: &str) -> ChatResult<String> {
+        let booked = self
+            .server_urls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(domain)
-            .cloned()
-            .unwrap_or_else(|| format!("https://{domain}"))
+            .cloned();
+        match booked {
+            Some(url) => Ok(url),
+            None => self
+                .discovery
+                .server_url(&self.http, domain)
+                .await
+                .map_err(ChatError::Transport),
+        }
     }
 
-    /// The URL to connect to for the chat host `domain`: where discovery found it, else the
-    /// server of that domain.
-    fn chat_url(&self, domain: &str) -> String {
-        self.chat_urls
+    /// The URL to connect to for the chat host `domain`: where service discovery found it, else
+    /// the server of that domain.
+    async fn chat_url(&self, domain: &str) -> ChatResult<String> {
+        let found = self
+            .chat_urls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(domain)
-            .cloned()
-            .unwrap_or_else(|| self.server_url(domain))
+            .cloned();
+        match found {
+            Some(url) => Ok(url),
+            None => self.server_url(domain).await,
+        }
+    }
+
+    /// The domain that the self-signed certificate of the server at `url` names (core §5.2,
+    /// §6.7).
+    async fn certified_domain(&self, url: &str) -> Result<String, String> {
+        check_server_url(url).map_err(|e| e.to_string())?;
+        let response = self
+            .http
+            .get(format!("{url}/.p2/core/v1/idcert/server"))
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("answered {}", response.status()));
+        }
+        let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+        let pem = body["idCert"].as_str().ok_or("no idCert")?;
+        let cert = harmony_core::certs::IdCert::from_pem(pem).map_err(|e| e.to_string())?;
+        cert.verify_self_signed(super::now_ms() / 1000)
+            .map_err(|e| e.to_string())?;
+        Ok(with_url_port(cert.domain(), url))
+    }
+
+    /// The name of the server whose web address `name` is, when somebody took the address for
+    /// the name: the certificate there names a domain, and that domain says it is served at this
+    /// very address.
+    async fn name_at(&self, name: &str) -> Option<String> {
+        let booked = |book: &StdMutex<HashMap<String, String>>| {
+            book.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(name)
+        };
+        if booked(&self.server_urls)
+            || booked(&self.chat_urls)
+            || harmony_core::fid::split_host(&name.to_ascii_lowercase()).is_err()
+        {
+            return None;
+        }
+        let address = self.discovery.address_of(name);
+        let domain = self.certified_domain(&address).await.ok()?;
+        if domain == name {
+            return None;
+        }
+        (self.server_url(&domain).await.ok()? == address).then_some(domain)
     }
 
     /// The domain of the server at `url`, and whether this client already knows how to reach it
@@ -531,26 +634,9 @@ impl<S: ClientStorage> Registry<S> {
                 return Ok((domain.to_owned(), true));
             }
         }
-        let fetch = async {
-            let response = self
-                .http
-                .get(format!("{wanted}/.p2/core/v1/idcert/server"))
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?;
-            if !response.status().is_success() {
-                return Err(format!("answered {}", response.status()));
-            }
-            let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
-            let pem = body["idCert"].as_str().ok_or("no idCert")?;
-            let cert = harmony_core::certs::IdCert::from_pem(pem).map_err(|e| e.to_string())?;
-            cert.verify_self_signed(super::now_ms() / 1000)
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>(cert.domain())
-        };
-        fetch
+        self.certified_domain(wanted)
             .await
-            .map(|domain| (with_url_port(domain, wanted), false))
+            .map(|domain| (domain, false))
             .map_err(|e| ChatError::Transport(format!("server certificate of {wanted}: {e}")))
     }
 
@@ -581,8 +667,12 @@ impl<S: ClientStorage> Registry<S> {
         let service: harmony_core::services::ServiceName = super::SERVICE
             .parse()
             .map_err(|_| ChatError::protocol("the chat service name"))?;
+        let home_server = self
+            .server_url(domain)
+            .await
+            .map_err(|e| cannot(e.to_string()))?;
         let found =
-            crate::services::discover(&self.http, &self.server_url(domain), &actor, Some(&service))
+            crate::services::discover(&self.http, &home_server, &actor, Some(&service))
                 .await
                 .map_err(|e| {
                     cannot(format!(
@@ -625,7 +715,9 @@ impl<S: ClientStorage> Registry<S> {
         let Some((_, domain)) = fid.rsplit_once('@') else {
             return false;
         };
-        let server = self.server_url(domain);
+        let Ok(server) = self.server_url(domain).await else {
+            return false;
+        };
         if check_server_url(&server).is_err() {
             return false;
         }
@@ -694,7 +786,7 @@ impl<S: ClientStorage> Registry<S> {
         domain: &str,
         path: &str,
     ) -> ChatResult<T> {
-        let server = self.chat_url(domain);
+        let server = self.chat_url(&self.canonical(domain)).await?;
         check_server_url(&server)?;
         let url = format!(
             "{}{}{path}",
@@ -720,6 +812,7 @@ impl<S: ClientStorage> Registry<S> {
     }
 
     async fn open(self: &Arc<Self>, domain: &str) -> ChatResult<Arc<Inner<S>>> {
+        let domain = &self.canonical(domain);
         if let Some(h) = self.connected(domain) {
             return Ok(h);
         }
@@ -734,7 +827,22 @@ impl<S: ClientStorage> Registry<S> {
         if let Some(h) = self.connected(domain) {
             return Ok(h);
         }
-        let server_url = self.chat_url(domain);
+        match self.connect_to(domain).await {
+            // Only after a failure: the name may be a server's web address (an earlier client
+            // wrote that into its requests and lists).
+            Err(err) => match self.name_at(domain).await {
+                Some(name) => {
+                    self.add_alias(domain, &name);
+                    self.host(&name).await
+                }
+                None => Err(err),
+            },
+            opened => opened,
+        }
+    }
+
+    async fn connect_to(self: &Arc<Self>, domain: &str) -> ChatResult<Arc<Inner<S>>> {
+        let server_url = self.chat_url(domain).await?;
         let limit = *self
             .request_limit
             .lock()

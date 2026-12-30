@@ -8,6 +8,7 @@ pub mod address;
 mod path;
 pub mod certs;
 pub mod chat;
+mod discovery;
 pub mod extensions;
 pub mod federation;
 pub mod gateway;

@@ -118,6 +118,7 @@ struct Shared {
     http: reqwest::Client,
     /// Server URLs by domain, for hosts that are not `https://<domain>`.
     servers: Mutex<HashMap<String, String>>,
+    discovery: crate::discovery::Discovery,
     state: Mutex<State>,
     updated: Arc<Notify>,
     fetches: tokio::sync::Semaphore,
@@ -164,6 +165,7 @@ impl HttpCertResolver {
                 fetches: tokio::sync::Semaphore::new(FETCHES_AT_ONCE),
                 domain_fetches: Mutex::default(),
                 servers: Mutex::new(HashMap::new()),
+                discovery: crate::discovery::Discovery::default(),
                 state: Mutex::new(State::default()),
                 updated: Arc::new(Notify::new()),
             }),
@@ -223,6 +225,18 @@ impl HttpCertResolver {
 }
 
 impl Shared {
+    /// Where the server of `host` (the domain, or `domain:port`) is.
+    async fn server_of(&self, host: &str, domain: &str) -> Result<String, String> {
+        let booked = {
+            let servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+            servers.get(host).or_else(|| servers.get(domain)).cloned()
+        };
+        match booked {
+            Some(url) => Ok(url),
+            None => self.discovery.server_url(&self.http, host).await,
+        }
+    }
+
     /// The places for fetches from one domain.
     fn places_of(&self, domain: &str) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(
@@ -396,23 +410,17 @@ fn trim_approvals(
 async fn resolve_approvals(shared: Arc<Shared>, fid: Fid, question: u64) {
     // The provider is reached at the actor's host, `domain` or `domain:port` (core §3.1).
     let host = fid.host();
-    let base = {
-        let servers = shared
-            .servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        servers
-            .get(&host)
-            .or_else(|| servers.get(fid.domain()))
-            .cloned()
-            .unwrap_or_else(|| format!("https://{host}"))
+    let found = match shared.server_of(&host, fid.domain()).await {
+        Ok(base) => {
+            get_json(
+                &shared,
+                MAX_APPROVALS,
+                &format!("{base}{CHAT}/approvals/{}", crate::path::seg(&fid)),
+            )
+            .await
+        }
+        Err(why) => Err(why),
     };
-    let found = get_json(
-        &shared,
-        MAX_APPROVALS,
-        &format!("{base}{CHAT}/approvals/{}", crate::path::seg(&fid)),
-    )
-    .await;
     let mut state = lock(&shared.state);
     if !state.is_open(&fid.to_string(), question) {
         return;
@@ -603,17 +611,7 @@ async fn fetch(
     // host, `domain` or `domain:port` (core §3.1).
     let domain = fid.domain();
     let host = fid.host();
-    let base = {
-        let servers = shared
-            .servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        servers
-            .get(&host)
-            .or_else(|| servers.get(domain))
-            .cloned()
-            .unwrap_or_else(|| format!("https://{host}"))
-    };
+    let base = shared.server_of(&host, domain).await?;
     let now = now_secs();
     let home = get_bundle(shared, &format!("{base}{CORE}/idcert/server"))
         .await?
@@ -755,13 +753,19 @@ fn parse_bundle(value: &Value) -> Result<Bundle, String> {
 }
 
 /// Why there is no answer.
-enum NoAnswer {
+pub(crate) enum NoAnswer {
     /// The connection broke.
     Broken(String),
     Other(String),
 }
 
 impl NoAnswer {
+    pub(crate) fn why(&self) -> &str {
+        match self {
+            Self::Broken(why) | Self::Other(why) => why,
+        }
+    }
+
     fn of(error: reqwest::Error) -> Self {
         let late = error.is_timeout();
         let why = error.without_url().to_string();
@@ -802,7 +806,7 @@ async fn get_json_once(shared: &Shared, max: usize, url: &str) -> Result<Option<
 }
 
 /// The body of `response`, if it has at most `max` bytes. Natively no more than that is read.
-async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, NoAnswer> {
+pub(crate) async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, NoAnswer> {
     let too_large = || Err(NoAnswer::Other("answer too large".to_owned()));
     if response.content_length().is_some_and(|n| n > max as u64) {
         return too_large();
