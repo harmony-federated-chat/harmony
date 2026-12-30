@@ -702,10 +702,7 @@ impl<S: ClientStorage> ChatClient<S> {
     /// Drops the texts of requests whose message is among `messages`.
     pub(super) async fn drop_read_request_texts(&self, channel_id: &str, messages: &[Message]) {
         self.drop_request_texts(channel_id, |t| {
-            let since = t
-                .requested_at
-                .min(t.sent_at)
-                .saturating_sub(TEXT_SLACK_MS);
+            let since = t.requested_at.min(t.sent_at).saturating_sub(TEXT_SLACK_MS);
             messages.iter().any(|m| {
                 m.author == t.from
                     && m.created_at >= since
@@ -717,9 +714,8 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// Drops the texts of every request of `from`.
     pub(super) async fn drop_request_texts_from(&self, from: &str) {
-        let keys = match self.inner.engine.lock().await.storage().scan(TEXTS) {
-            Ok(records) => records,
-            Err(_) => return,
+        let Ok(keys) = self.inner.engine.lock().await.storage().scan(TEXTS) else {
+            return;
         };
         for (key, _) in keys {
             if let Some(channel_id) = key.strip_prefix(TEXTS) {

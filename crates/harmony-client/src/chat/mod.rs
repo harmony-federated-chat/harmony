@@ -61,9 +61,7 @@ pub use client::{
     ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery, SessionEvent,
 };
 pub use dm::{InboxItem, NewGroup, canonical_dms};
-pub use dm_request::{
-    DmRequest, DmSettings, RequestMessage, RequestText, set_request_key_wait,
-};
+pub use dm_request::{DmRequest, DmSettings, RequestMessage, RequestText, set_request_key_wait};
 pub use emoji::{EmojiGroup, EmojiImage};
 pub use error::{ChatError, ChatErrorCode, ChatResult, api_error_text};
 pub use events::{Event, HostEvent, SignIn, translate_plain};

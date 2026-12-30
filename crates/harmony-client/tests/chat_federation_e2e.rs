@@ -2418,9 +2418,7 @@ async fn the_text_of_an_accepted_request_stays_until_the_message_is_readable() {
     })
     .await
     .expect("the request never arrived");
-    let alice_state = alice_c
-        .storage_for_tests(|s| s.export().unwrap())
-        .await;
+    let alice_state = alice_c.storage_for_tests(|s| s.export().unwrap()).await;
     alice_c.close();
 
     bob_c.accept_dm_request(&request.id).await.unwrap();
