@@ -76,6 +76,8 @@ struct VaultSchedule {
     dirty: bool,
 }
 
+/// The longest a request made with the engine locked may take.
+const LOCKED_REQUEST_LIMIT: Duration = Duration::from_secs(10);
 /// How many unused key packages a device keeps on the server.
 const KEY_PACKAGE_TARGET: usize = 30;
 /// Below this the device tops up.
@@ -441,18 +443,35 @@ pub(crate) async fn top_up_key_packages<S: ClientStorage>(
     engine: &mut E2eeEngine<S>,
     count: Value,
 ) -> ChatResult<()> {
+    let prepared = key_packages_to_upload(engine, &count)?;
+    post_key_packages(api, prepared).await
+}
+
+/// New key packages, if the server has too few, and the wait for their private keys to be
+/// stored.
+fn key_packages_to_upload<S: ClientStorage>(
+    engine: &mut E2eeEngine<S>,
+    count: &Value,
+) -> ChatResult<Option<(Value, impl Future<Output = ChatResult<()>> + Send + use<S>)>> {
     let have = usize::try_from(count["count"].as_u64().unwrap_or(0)).unwrap_or(0);
     let last_resort = count["last_resort"].as_bool().unwrap_or(false);
     if have >= KEY_PACKAGE_LOW && last_resort {
-        return Ok(());
+        return Ok(None);
     }
     let upload = engine.key_package_batch(KEY_PACKAGE_TARGET.saturating_sub(have), !last_resort)?;
-    Inner::<S>::save_for_good(engine).await?;
-    api.post(
-        "/mls/key-packages",
-        &serde_json::to_value(&upload).map_err(ChatError::crypto)?,
-    )
-    .await?;
+    let body = serde_json::to_value(&upload).map_err(ChatError::crypto)?;
+    Ok(Some((body, Inner::<S>::save_for_good(engine))))
+}
+
+async fn post_key_packages(
+    api: &Api,
+    prepared: Option<(Value, impl Future<Output = ChatResult<()>>)>,
+) -> ChatResult<()> {
+    let Some((body, saved)) = prepared else {
+        return Ok(());
+    };
+    saved.await?;
+    api.post("/mls/key-packages", &body).await?;
     Ok(())
 }
 
@@ -2399,9 +2418,10 @@ impl<S: ClientStorage> Inner<S> {
     // ---- key packages (§4.2.5) ----------------------------------------------
 
     pub(crate) async fn ensure_key_packages(&self) -> ChatResult<()> {
-        let mut engine = self.engine.lock().await;
+        // Nothing is asked of a server with the keys locked: every send waits for them.
         let count = self.api.get(KEY_PACKAGE_COUNT).await?;
-        top_up_key_packages(&self.api, &mut engine, count).await
+        let prepared = key_packages_to_upload(&mut *self.engine.lock().await, &count)?;
+        post_key_packages(&self.api, prepared).await
     }
 
     // ---- groups and leases (§4.3, §4.4) ---------------------------------------
@@ -2729,8 +2749,11 @@ impl<S: ClientStorage> Inner<S> {
         let mut body = serde_json::to_value(req).map_err(ChatError::crypto)?;
         body["added"] = serde_json::to_value(added).map_err(ChatError::crypto)?;
         body["removed"] = serde_json::to_value(removed).map_err(ChatError::crypto)?;
-        self.api
-            .post(&api_path!("/mls/groups/{}/commits", req.group_id), &body)
+        // A commit is posted with the keys locked, so not for long: with no answer in time, the
+        // host's log says what became of it.
+        let mut api = self.api.clone();
+        api.limit = api.limit.min(LOCKED_REQUEST_LIMIT);
+        api.post(&api_path!("/mls/groups/{}/commits", req.group_id), &body)
             .await?;
         Ok(())
     }

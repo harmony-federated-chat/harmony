@@ -4527,3 +4527,69 @@ async fn a_dm_whose_first_group_was_refused_gets_one_later() {
     alice_c.close();
     bob_c.close();
 }
+
+/// A request the server never answers does not keep the keys locked: a message goes meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_never_answers_a_key_count_does_not_stop_sending() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mesh = Arc::new(Mesh::default());
+    let Some(a) = Node::new("a.test", &mesh, &[]).await else {
+        return;
+    };
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let (on, hit) = (stall.clone(), stalled.clone());
+    let app = a.router.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let (on, hit) = (on.clone(), hit.clone());
+            async move {
+                if on.load(Ordering::SeqCst)
+                    && request.uri().path().ends_with("/mls/key-packages/count")
+                {
+                    hit.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let urls = HashMap::from([("a.test".to_owned(), url)]);
+    let alice = a.actor("alice").await;
+    register_chat(&alice, &urls["a.test"], &a).await;
+    let directory = Directory::new(&urls);
+    directory.add(&a, &alice);
+    let (alice_c, _events) = start("a.test", &alice, &urls, &directory).await;
+    let view = alice_c.create_community("Stalls").await.unwrap();
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"))
+        .unwrap()
+        .id
+        .clone();
+    alice_c.send_text(&general, "before").await.unwrap();
+
+    stall.store(true, Ordering::SeqCst);
+    say(
+        &a,
+        "alice@a.test",
+        "mls.key_packages_low",
+        serde_json::json!({}),
+    )
+    .await;
+    tokio::time::timeout(WAIT, stalled.notified())
+        .await
+        .expect("the count was never asked for");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        alice_c.send_text(&general, "meanwhile"),
+    )
+    .await
+    .expect("the message waits for the key count")
+    .unwrap();
+    alice_c.close();
+}

@@ -133,14 +133,11 @@ impl Api {
                 .body(b),
             Body::Typed(b, content_type) => request.header("content-type", content_type).body(b),
         };
-        // A server that does not answer must not hold an event or a lock for ever. In a
-        // browser, the browser itself gives up.
-        #[cfg(not(target_arch = "wasm32"))]
+        // A server that does not answer must not hold an event or a lock for ever. A browser
+        // does not give up by itself for minutes, if at all.
         if limited {
             request = request.timeout(self.limit);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = limited;
         let response = request.send().await?;
         if response.status().is_success() {
             return Ok(response);

@@ -42,6 +42,9 @@ use super::threads::SendTarget;
 use crate::gateway::{GatewayClientConfig, MaybeSend};
 use crate::rt::Instant;
 
+/// After this long a send that still waits for the keys says so in the log.
+const SLOW_SEND: Duration = Duration::from_secs(10);
+
 /// How long a send waits for the channel's group to take it. Whoever is to change the group may
 /// have gone while holding its lease, which only after 30 s goes to another device (§4.4.2),
 /// and that one then has to commit.
@@ -1873,7 +1876,17 @@ impl<S: ClientStorage> ChatClient<S> {
                     return Err(ChatError::ChannelOpened);
                 }
                 Some((expected, _)) => {
-                    let mut engine = host.engine.lock().await;
+                    let mut lock = std::pin::pin!(host.engine.lock());
+                    let mut engine = if let Ok(engine) =
+                        crate::rt::timeout(SLOW_SEND, lock.as_mut()).await
+                    {
+                        engine
+                    } else {
+                        tracing::warn!(
+                            "a message has waited 10 seconds for the keys: something else holds them"
+                        );
+                        lock.await
+                    };
                     host.note_expected(&engine, &expected);
                     let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
                     let _ = engine.storage().persist();
