@@ -63,6 +63,23 @@ Messages, files and calls are encrypted on your device. This is not, so whoever 
 The web app is sent to your browser by the server you open it from. A dishonest server could send a changed
 one, so use the desktop app if you don't trust the server.
 
+## Set up your own server
+
+You need a Linux machine with Docker or Podman, and a domain.
+[harmony-deploy](https://github.com/harmony-federated-chat/harmony-deploy) sets up the rest, with a wizard that asks a
+few questions.
+
+Or let an AI agent do it (Claude Code, Codex, opencode and the like). Give it this, with your own server and domain:
+
+```text
+Install Harmony on my server (ssh kim@203.0.113.10) with the domain chat.example.org.
+Follow https://raw.githubusercontent.com/harmony-federated-chat/harmony-deploy/main/AGENTS.md
+```
+
+"On this machine" works too. The agent looks at the machine, asks what it needs to know, and shows its plan before it
+changes anything. The instructions it follows are in
+[AGENTS.md](https://github.com/harmony-federated-chat/harmony-deploy/blob/main/AGENTS.md).
+
 ## Try it on your machine
 
 This repository holds the Rust libraries and the server. The apps live in their own repositories
