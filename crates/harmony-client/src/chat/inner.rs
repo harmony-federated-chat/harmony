@@ -616,6 +616,18 @@ impl<S: ClientStorage> Inner<S> {
         self.arrived.load(Ordering::SeqCst)
     }
 
+    /// The wait that a test asked for ([`super::client::ChatClient::set_page_pause`]).
+    pub(super) async fn pause_in_page(&self) {
+        let pause = self
+            .page_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(pause) = pause {
+            crate::rt::sleep(pause).await;
+        }
+    }
+
     /// Whether an edit of `message`, read from the host's `raw`, waits to be read.
     pub(super) fn has_unread_edit(&self, message: &Message, raw: &Value) -> bool {
         self.late_edit(&message.id).is_some()

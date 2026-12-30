@@ -9113,6 +9113,40 @@ async fn what_arrives_while_a_page_is_read_is_in_the_page() {
     bob.stop();
 }
 
+/// The same for what arrives while the page is read once more because of something else: after a
+/// break the certificates of all authors come one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrives_while_a_page_is_read_again_is_in_the_page() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let (alice_fid, bob_fid) = (w.actor(), w.actor());
+    let alice = w.device(&alice_fid).await;
+    let mut bob = w.device(&bob_fid).await;
+    let (community_id, general) = community(&alice).await;
+    join(&alice, &community_id, &bob).await;
+    alice.c().send_text(&general, "hello").await.unwrap();
+    bob.expect_text(&general, "hello").await;
+    bob.c().retry_pending_when(Arc::clone(&w.directory.3));
+
+    w.directory.hold(&alice_fid);
+    bob.c().set_page_pause(Duration::from_secs(2));
+    let query = MessageQuery::default();
+    let (page, ()) = tokio::join!(bob.c().list_messages(&general, &query), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Something else arrives, so the page is read again; her certificate comes during that.
+        bob.c().retry_pending().await;
+        bob.c().set_page_pause(Duration::from_secs(3));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        w.directory.release(&alice_fid);
+    });
+    let page = page.unwrap();
+    let texts: Vec<Option<&str>> = page.items.iter().map(|m| m.text()).collect();
+    assert_eq!(texts, [Some("hello")]);
+    alice.c().close();
+    bob.stop();
+}
+
 /// Late edits are shown without asking the host for their messages.
 #[tokio::test(flavor = "multi_thread")]
 async fn late_edits_ask_for_no_message() {
