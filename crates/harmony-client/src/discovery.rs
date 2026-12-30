@@ -267,9 +267,6 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let discovery = Discovery::default();
         discovery.set_plain("example.org", &base);
-        discovery
-            .server_url(http, "example.org")
-            .await
-            .unwrap_err()
+        discovery.server_url(http, "example.org").await.unwrap_err()
     }
 }
