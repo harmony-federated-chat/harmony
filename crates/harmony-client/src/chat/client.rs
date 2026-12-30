@@ -42,6 +42,10 @@ use super::threads::SendTarget;
 use crate::gateway::{GatewayClientConfig, MaybeSend};
 use crate::rt::Instant;
 
+/// How often a page is read again at most because something arrived meanwhile.
+const PAGE_ROUNDS: u32 = 8;
+/// When the application is told to look again after that.
+const PAGE_LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// After this long a send that still waits for the keys says so in the log.
 const SLOW_SEND: Duration = Duration::from_secs(10);
 
@@ -1770,7 +1774,7 @@ impl<S: ClientStorage> ChatClient<S> {
         // What arrived meanwhile was reported to an application that does not have these
         // messages yet: read again, from what is here, the ones it may change, until nothing
         // arrives during that. After a break the certificates of the authors come one by one.
-        loop {
+        for round in 1.. {
             let now = host.arrived();
             if now != arrived {
                 arrived = now;
@@ -1795,6 +1799,15 @@ impl<S: ClientStorage> ChatClient<S> {
                 self.drop_read_request_texts(channel_id, &items).await;
             }
             if host.arrived() == arrived {
+                break;
+            }
+            if round == PAGE_ROUNDS {
+                // The page must not keep the user waiting: the application looks again soon.
+                let host = Arc::clone(&host);
+                super::life::spawn(&self.inner.life, async move {
+                    crate::rt::sleep(PAGE_LOOK_AGAIN).await;
+                    host.emit(Event::KeysUpdated);
+                });
                 break;
             }
         }
