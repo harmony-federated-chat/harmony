@@ -7,8 +7,8 @@
 //! connection of its own.
 
 use crate::address::check_server_url;
-use std::collections::HashMap;
 use crate::discovery::Discovery;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use harmony_core::certs::IdCert;
@@ -671,15 +671,14 @@ impl<S: ClientStorage> Registry<S> {
             .server_url(domain)
             .await
             .map_err(|e| cannot(e.to_string()))?;
-        let found =
-            crate::services::discover(&self.http, &home_server, &actor, Some(&service))
-                .await
-                .map_err(|e| {
-                    cannot(format!(
-                        "looking up their {} provider failed: {e}",
-                        super::SERVICE
-                    ))
-                })?;
+        let found = crate::services::discover(&self.http, &home_server, &actor, Some(&service))
+            .await
+            .map_err(|e| {
+                cannot(format!(
+                    "looking up their {} provider failed: {e}",
+                    super::SERVICE
+                ))
+            })?;
         let provider = found.first().ok_or_else(|| {
             unavailable(
                 false,

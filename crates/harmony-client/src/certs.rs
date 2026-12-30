@@ -806,7 +806,10 @@ async fn get_json_once(shared: &Shared, max: usize, url: &str) -> Result<Option<
 }
 
 /// The body of `response`, if it has at most `max` bytes. Natively no more than that is read.
-pub(crate) async fn read_up_to(response: reqwest::Response, max: usize) -> Result<Vec<u8>, NoAnswer> {
+pub(crate) async fn read_up_to(
+    response: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, NoAnswer> {
     let too_large = || Err(NoAnswer::Other("answer too large".to_owned()));
     if response.content_length().is_some_and(|n| n > max as u64) {
         return too_large();
