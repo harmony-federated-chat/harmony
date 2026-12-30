@@ -68,11 +68,12 @@ impl Discovery {
     }
 
     /// The URL of the server of `domain`: what its `.well-known` document says, or the domain
-    /// itself if it has none (404).
+    /// itself. That it has none (404) is remembered; a document that cannot be had is asked for
+    /// again the next time.
     ///
     /// # Errors
     ///
-    /// Why it is not known: nothing is assumed then.
+    /// If the document is there and wrong.
     pub(crate) async fn server_url(
         &self,
         http: &reqwest::Client,
@@ -99,9 +100,13 @@ impl Discovery {
         if harmony_core::fid::split_host(&domain.to_ascii_lowercase()).is_err() {
             return Err(format!("{domain:?} is not a domain"));
         }
-        let url = fetch(http, domain, plain.as_deref())
+        let found = fetch(http, domain, plain.as_deref())
             .await
             .map_err(|why| format!("looking up where {domain} is served failed: {why}"))?;
+        let Some(url) = found else {
+            // Where a client went before it looked: who answers is checked all the same.
+            return Ok(self.address_of(domain));
+        };
         *answer = Some((url.clone(), Instant::now()));
         Ok(url)
     }
@@ -111,32 +116,32 @@ async fn fetch(
     http: &reqwest::Client,
     domain: &str,
     plain: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let (scheme, address) = match plain {
         Some(url) => ("http", url.to_owned()),
         None => ("https", format!("https://{domain}")),
     };
     let url = format!("{address}/.well-known/polyproto-core");
     check_server_url(&url).map_err(|e| e.to_string())?;
-    let response = http
-        .get(url)
-        .timeout(TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
+    let Ok(response) = http.get(url).timeout(TIMEOUT).send().await else {
+        return Ok(None);
+    };
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(address);
+        return Ok(Some(address));
     }
     if !status.is_success() {
-        return Err(format!("its well-known answered {status}"));
+        return Ok(None);
     }
-    let bytes = crate::certs::read_up_to(response, MAX_BYTES)
-        .await
-        .map_err(|e| format!("its well-known: {}", e.why()))?;
+    let bytes = match crate::certs::read_up_to(response, MAX_BYTES).await {
+        Ok(bytes) => bytes,
+        // The connection broke.
+        Err(crate::certs::NoAnswer::Broken(_)) => return Ok(None),
+        Err(e) => return Err(format!("its well-known: {}", e.why())),
+    };
     let document: WellKnown =
         serde_json::from_slice(&bytes).map_err(|e| format!("its well-known: {e}"))?;
-    served_at(scheme, &document.api)
+    served_at(scheme, &document.api).map(Some)
 }
 
 /// The server URL in the `api` of a well-known document (`host/.p2/core/`), checked as the
@@ -194,36 +199,77 @@ mod tests {
         assert!(!is_local("example.org:8443"));
     }
 
-    /// Only a 404 means that the domain serves itself; any other failure is an error.
+    /// A document that cannot be had leaves the domain to serve itself, as a 404 does, and is
+    /// asked for again; one that is there and wrong is an error.
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
-    async fn only_a_missing_document_means_the_domain_itself() {
+    async fn only_a_wrong_document_is_an_error() {
         use axum::http::StatusCode;
         use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let http = crate::tls::http_client().unwrap();
         let answer = async |status: StatusCode, body: String| {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&asked);
             let app = axum::Router::new().route(
                 "/.well-known/polyproto-core",
-                get(move || async move { (status, body) }),
+                get(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (status, body)
+                }),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let discovery = Discovery::default();
             discovery.set_plain("example.org", &base);
-            (discovery.server_url(&http, "example.org").await, base)
+            let first = discovery.server_url(&http, "example.org").await;
+            assert_eq!(discovery.server_url(&http, "example.org").await, first);
+            (first, base, asked.load(Ordering::SeqCst))
         };
-        let (url, base) = answer(StatusCode::NOT_FOUND, String::new()).await;
-        assert_eq!(url, Ok(base));
-        for (status, body) in [
-            (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
-            (StatusCode::OK, "no document".to_owned()),
-            (StatusCode::OK, " ".repeat(MAX_BYTES + 1)),
+        let (url, base, asked) = answer(StatusCode::NOT_FOUND, String::new()).await;
+        assert_eq!((url, asked), (Ok(base), 1));
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::FORBIDDEN,
         ] {
-            let (url, _) = answer(status, body).await;
-            let why = url.unwrap_err();
-            assert!(why.contains("where example.org is served"), "{why}");
+            let (url, base, asked) = answer(status, String::new()).await;
+            assert_eq!((url, asked), (Ok(base), 2), "{status}");
         }
+        for body in [
+            "no document".to_owned(),
+            r#"{"api":"example.org/elsewhere"}"#.to_owned(),
+            " ".repeat(MAX_BYTES + 1),
+        ] {
+            let app = answer_error(&http, body).await;
+            assert!(app.contains("where example.org is served"), "{app}");
+        }
+        // Nobody listens.
+        let discovery = Discovery::default();
+        discovery.set_plain("example.org", "http://localhost:1");
+        assert_eq!(
+            discovery.server_url(&http, "example.org").await.as_deref(),
+            Ok("http://localhost:1")
+        );
+    }
+
+    /// Why a 200 answer with `body` is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn answer_error(http: &reqwest::Client, body: String) -> String {
+        let app = axum::Router::new().route(
+            "/.well-known/polyproto-core",
+            axum::routing::get(move || async move { body }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let discovery = Discovery::default();
+        discovery.set_plain("example.org", &base);
+        discovery
+            .server_url(http, "example.org")
+            .await
+            .unwrap_err()
     }
 }
