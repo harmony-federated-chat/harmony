@@ -213,7 +213,7 @@ impl<S: ClientStorage> Inner<S> {
     /// `device.request`: a waiting device of this actor offers itself. If it proves the secret
     /// of a new-device link made here, it is approved now, without a prompt. Otherwise the user
     /// is told of it (again): the prompt may be gone since the device signed in.
-    pub(crate) async fn on_device_request(&self, data: &Value) -> ChatResult<()> {
+    pub(crate) async fn on_device_request(self: &Arc<Self>, data: &Value) -> ChatResult<()> {
         let Some(session) = data["session_id"].as_str() else {
             return Ok(());
         };
@@ -224,12 +224,23 @@ impl<S: ClientStorage> Inner<S> {
         if proof.is_some() && self.approve_by_link(session, proof).await? {
             return Ok(());
         }
-        self.tell_waiting(Some(session)).await
+        self.tell_waiting_soon(Some(session.to_owned()));
+        Ok(())
+    }
+
+    /// [`Self::tell_waiting`] in the background: no event waits for the provider's answer.
+    pub(crate) fn tell_waiting_soon(self: &Arc<Self>, asking: Option<String>) {
+        let this = Arc::clone(self);
+        super::life::spawn(&self.life, async move {
+            if let Err(err) = this.tell_waiting(asking.as_deref()).await {
+                tracing::warn!(%err, "reading the devices that wait for approval failed");
+            }
+        });
     }
 
     /// Tells the app of the other sessions of this actor that wait for approval: of `asking`,
     /// which asked just now, or of each that has asked since the app was last told of it.
-    pub(crate) async fn tell_waiting(&self, asking: Option<&str>) -> ChatResult<()> {
+    async fn tell_waiting(&self, asking: Option<&str>) -> ChatResult<()> {
         for device in self.waiting_devices().await? {
             let Ok(sign_in) = serde_json::from_value::<SignIn>(device.clone()) else {
                 continue;
