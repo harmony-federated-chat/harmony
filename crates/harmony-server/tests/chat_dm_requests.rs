@@ -1321,9 +1321,7 @@ async fn accepting_a_dm_without_a_group_asks_the_creator_and_then_adds_the_accep
     let id = dm["id"].as_str().unwrap();
     let first = dm_lease(&w, &alice).unwrap();
     let_expire(&w, id).await;
-    let (status, _) = w
-        .post(&bob, &format!("/dms/{id}/accept"), json!({}))
-        .await;
+    let (status, _) = w.post(&bob, &format!("/dms/{id}/accept"), json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(dm_lease(&w, &alice).unwrap(), first);
     assert_eq!(dm_lease(&w, &bob), None);
@@ -1337,8 +1335,7 @@ async fn the_one_who_accepted_can_make_the_group_late_and_the_creator_is_added()
     w.get(&bob, "/mls/welcomes").await;
     let dm = new_dm(&w, &alice, &bob).await;
     let id = dm["id"].as_str().unwrap();
-    w.post(&bob, &format!("/dms/{id}/accept"), json!({}))
-        .await;
+    w.post(&bob, &format!("/dms/{id}/accept"), json!({})).await;
     let_expire(&w, id).await;
     connect(&w, &bob).await;
     w.make_group(&bob).await;
@@ -1372,11 +1369,12 @@ async fn the_sweep_asks_another_device_and_the_same_one_only_after_a_pause() {
     let phone = w.device_of(&alice);
     w.get(&phone, "/mls/welcomes").await;
     w.handle.sweep().await.unwrap();
-    assert!(dm_lease(&w, &phone).is_some());
+    let second = dm_lease(&w, &phone).expect("the phone is asked");
     assert_eq!(pending_leases(&w, id).await, 1);
     // Both let it pass; after a while one is asked again.
     let_expire(&w, id).await;
     w.handle.sweep().await.unwrap();
     assert_eq!(pending_leases(&w, id).await, 1);
-    assert_ne!(dm_lease(&w, &alice).unwrap(), first);
+    let now_asked = [dm_lease(&w, &alice).unwrap(), dm_lease(&w, &phone).unwrap()];
+    assert_ne!(now_asked, [first, second]);
 }

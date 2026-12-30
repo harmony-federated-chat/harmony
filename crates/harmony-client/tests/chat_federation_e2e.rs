@@ -4473,7 +4473,10 @@ async fn a_dm_whose_first_group_was_refused_gets_one_later() {
     let (alice_c, _alice_ev) = start("a.test", &alice, &urls, &directory).await;
     let (bob_c, _bob_ev) = start("b.test", &bob, &urls, &directory).await;
     let view = alice_c.create_community("Home").await.unwrap();
-    let general = view.channels.iter().find(|c| c.name.as_deref() == Some("general"));
+    let general = view
+        .channels
+        .iter()
+        .find(|c| c.name.as_deref() == Some("general"));
     let general = general.expect("a general channel").id.clone();
     alice_c.send_text(&general, "before").await.unwrap();
 
@@ -4509,8 +4512,7 @@ async fn a_dm_whose_first_group_was_refused_gets_one_later() {
             .await
             .unwrap();
     }
-    let (alice_c, mut alice_ev) =
-        start_with("a.test", &alice, &urls, &directory, kept_a).await;
+    let (alice_c, mut alice_ev) = start_with("a.test", &alice, &urls, &directory, kept_a).await;
     let (bob_c, mut bob_ev) = start_with("b.test", &bob, &urls, &directory, kept_b).await;
     // Alice reaches the DM's server, which asks her or finds Bob there.
     alice_c.list_dms(None).await.unwrap();
