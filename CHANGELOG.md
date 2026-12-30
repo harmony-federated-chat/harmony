@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Client library: the prompt to approve a new device comes back when that device asks again, and after a time without a connection. It was only shown at the app's start and at the sign-in itself.
+- Server: a second message request for the same conversation takes the place of the first instead of showing up beside it, and accepting or ignoring one does the same to older duplicates.
 - Client library: servers whose web address differs from their domain work: the app goes by the domain and finds it through `/.well-known/polyproto-core`, also for DM requests that name the web address.
 - Server: a sign-in or confirmation whose return address the browser opens twice at once, as phones do, no longer ends with "This sign-in has expired".
 - Client library: a message written while people come and go, or right after joining, waits up to 45 seconds for the conversation's keys instead of failing after about 12.

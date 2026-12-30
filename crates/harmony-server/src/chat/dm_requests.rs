@@ -310,6 +310,44 @@ pub(crate) async fn deliver(
         .bind(format!("inbox:{recipient}"))
         .execute(&mut *tx)
         .await?;
+    // One request per conversation: a newer one takes the place of the one that waits, so it
+    // needs no room. Whatever host it names, the sender and the channel say which it is.
+    if !direct {
+        let waiting: Option<(String, String, i64, bool, Option<Value>)> = sqlx::query_as(
+            "UPDATE chat_inbox SET request = COALESCE($4, request), \
+                 host = CASE WHEN $4 IS NULL AND request IS NOT NULL THEN host ELSE $5 END \
+             WHERE id = (SELECT id FROM chat_inbox WHERE fid = $1 AND from_fid = $2 \
+                 AND channel_id = $3 AND kind = 'dm.request' ORDER BY created_at, id LIMIT 1) \
+             RETURNING id, host, created_at, ignored, request",
+        )
+        .bind(recipient)
+        .bind(&caller.fid)
+        .bind(&body.channel_id)
+        .bind(&body.request)
+        .bind(&body.host)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, host, at, ignored, request)) = waiting {
+            tx.commit().await?;
+            let item = item_json(
+                state,
+                &id,
+                &caller.fid,
+                kind,
+                &host,
+                &body.channel_id,
+                channel_type,
+                at,
+                ignored,
+                request.as_ref(),
+            )
+            .await?;
+            state
+                .publish(&[recipient.to_owned()], "inbox.item", item)
+                .await;
+            return Ok(StatusCode::ACCEPTED);
+        }
+    }
     // Each kind has its own places, or strangers' requests would shut out everybody else; and
     // strangers cannot fill the direct ones for somebody the recipient knows.
     let (waiting, from_sender, known): (i64, i64, bool) = sqlx::query_as(
@@ -433,13 +471,17 @@ async fn patch_item(
         .get("ignored")
         .and_then(Value::as_bool)
         .ok_or_else(|| ChatError::validation("ignored", "must be a boolean"))?;
-    let changed = sqlx::query("UPDATE chat_inbox SET ignored = $3 WHERE id = $1 AND fid = $2")
-        .bind(&id)
-        .bind(&caller.fid)
-        .bind(ignored)
-        .execute(state.pool())
-        .await?
-        .rows_affected();
+    // With the other items the sender has waiting for the same conversation.
+    let changed = sqlx::query(
+        "UPDATE chat_inbox i SET ignored = $3 FROM chat_inbox t WHERE t.id = $1 AND t.fid = $2 \
+         AND i.fid = t.fid AND i.from_fid = t.from_fid AND i.channel_id = t.channel_id",
+    )
+    .bind(&id)
+    .bind(&caller.fid)
+    .bind(ignored)
+    .execute(state.pool())
+    .await?
+    .rows_affected();
     if changed == 0 {
         return Err(ChatError::not_found());
     }
@@ -453,12 +495,16 @@ async fn accept_item(
     Path(id): Path<String>,
 ) -> ChatResult<StatusCode> {
     caller.own()?;
-    let from: Option<String> =
-        sqlx::query_scalar("DELETE FROM chat_inbox WHERE id = $1 AND fid = $2 RETURNING from_fid")
-            .bind(&id)
-            .bind(&caller.fid)
-            .fetch_optional(state.pool())
-            .await?;
+    // With the other items the sender has waiting for the same conversation.
+    let from: Option<String> = sqlx::query_scalar(
+        "DELETE FROM chat_inbox i USING chat_inbox t WHERE t.id = $1 AND t.fid = $2 \
+         AND i.fid = t.fid AND i.from_fid = t.from_fid AND i.channel_id = t.channel_id \
+         RETURNING i.from_fid",
+    )
+    .bind(&id)
+    .bind(&caller.fid)
+    .fetch_optional(state.pool())
+    .await?;
     let from = from.ok_or_else(ChatError::not_found)?;
     record_consent(&state, &caller.fid, &from, "accepted").await?;
     Ok(StatusCode::NO_CONTENT)

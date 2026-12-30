@@ -261,6 +261,12 @@ async fn sharing_a_community_skips_the_request_when_the_toggle_allows_it() {
         json!({ "allow": false }),
     )
     .await;
+    // An empty inbox: the first request still waits, and another one would take its place.
+    sqlx::query("DELETE FROM chat_inbox WHERE fid = $1")
+        .bind(&bob.fid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     post_item(&w, &alice, &bob, &dm, "dm").await;
     assert_eq!(kind(&w, &bob).await.as_deref(), Some("dm.request"));
     // Someone who shares no community still sends a request.
@@ -1130,4 +1136,98 @@ async fn requests_that_arrive_together_do_not_pass_the_cap() {
         assert_eq!(answer.status(), StatusCode::ACCEPTED);
     }
     assert_eq!(waiting(&w, &bob).await, 3);
+}
+
+/// One request per conversation: what the sender posts again while it waits takes the place of
+/// the request, which stays ignored if it was.
+#[tokio::test]
+async fn a_second_item_for_the_same_dm_takes_the_place_of_the_request() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let dm = new_dm(&w, &alice, &bob).await;
+    post_item(&w, &alice, &bob, &dm, "dm").await;
+    let first = inbox(&w, &bob).await.remove(0);
+    let iid = first["id"].as_str().unwrap().to_owned();
+    w.patch(&bob, &format!("/inbox/{iid}"), json!({ "ignored": true }))
+        .await;
+
+    let mut newer = sealed();
+    newer["ciphertext"] = json!("bmV3ZXI");
+    let again = |host: &str, request: Option<&Value>| {
+        let mut body = json!({
+            "kind": "dm", "host": host, "channel_id": dm["id"], "channel_type": dm["type"],
+        });
+        if let Some(request) = request {
+            body["request"] = request.clone();
+        }
+        body
+    };
+    let to_bob = format!("/inbox/{}", bob.fid);
+    // Under another name of the server, as after an update of the sender's app.
+    let (status, _) = w
+        .post(&alice, &to_bob, again("chat.example.org", Some(&newer)))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let items = inbox(&w, &bob).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["id"], first["id"]);
+    assert_eq!(items[0]["created_at"], first["created_at"]);
+    assert_eq!(items[0]["ignored"], true);
+    assert_eq!(items[0]["host"], "chat.example.org");
+    assert_eq!(items[0]["request"], newer);
+    let told = w.events.for_actor(&bob.fid, "inbox.item");
+    let told = &told.last().unwrap().data;
+    assert_eq!(told["id"], first["id"]);
+    assert_eq!(told["ignored"], true);
+
+    // Without a new text the old one stays, with the host it was sealed for.
+    w.post(&alice, &to_bob, again("example.org", None)).await;
+    let items = inbox(&w, &bob).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["request"], newer);
+    assert_eq!(items[0]["host"], "chat.example.org");
+
+    // Another conversation has its own item, and so has another sender.
+    let carol = w.user();
+    let group = w
+        .post(
+            &alice,
+            "/dms",
+            json!({ "recipients": [bob.fid, carol.fid] }),
+        )
+        .await
+        .1;
+    post_item(&w, &alice, &bob, &group, "dm").await;
+    assert_eq!(inbox(&w, &bob).await.len(), 2);
+    post_item(&w, &carol, &bob, &group, "dm").await;
+    assert_eq!(inbox(&w, &bob).await.len(), 3);
+}
+
+/// Items that are there twice from before are answered together.
+#[tokio::test]
+async fn accepting_or_ignoring_takes_the_other_items_for_the_dm_along() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let dm = new_dm(&w, &alice, &bob).await;
+    post_item(&w, &alice, &bob, &dm, "dm").await;
+    let iid = inbox(&w, &bob).await[0]["id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO chat_inbox (id, fid, from_fid, kind, host, channel_id, created_at, channel_type) \
+         SELECT $1, fid, from_fid, kind, host, channel_id, created_at, channel_type \
+         FROM chat_inbox WHERE id = $2",
+    )
+    .bind(ulid())
+    .bind(&iid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.patch(&bob, &format!("/inbox/{iid}"), json!({ "ignored": true }))
+        .await;
+    let items = inbox(&w, &bob).await;
+    assert!(items.iter().all(|i| i["ignored"] == true), "{items:?}");
+    let (status, _) = w
+        .post(&bob, &format!("/inbox/{iid}/accept"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(inbox(&w, &bob).await.is_empty());
 }
