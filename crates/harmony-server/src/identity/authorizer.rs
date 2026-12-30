@@ -78,6 +78,16 @@ pub trait IssuanceAuthorizer: Send + Sync + 'static {
         request: SensitiveActionRequest<'a>,
     ) -> BoxFuture<'a, Result<(), ApiError>>;
 
+    /// Whether the session behind these headers passed a sensitive action check
+    /// (§6.6) in the last `within_secs` seconds. Without an implementation: never.
+    fn recently_confirmed<'a>(
+        &'a self,
+        _headers: &'a HeaderMap,
+        _within_secs: i64,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Atomically consumes the initial allowance and binds `session` and
     /// `serial` to the session record (§6.4.1), after the certificate was
     /// stored. An error means the allowance was not (or no longer) available;

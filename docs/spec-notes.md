@@ -895,7 +895,7 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 | Method and path | Who | Purpose |
 |---|---|---|
 | `POST /redirect` `{target}` | source (HSAT) | Starts a redirect; answers `{challenge, keys}` (the serials of the source's active ID-Certs). The target must be a valid actor (an active ID-Cert at its reachable home server), else 422 or 503. |
-| `PUT /redirect` `{target, challenge, trials}` | source | Completes the key trial for every listed key; status `confirmedBySource` or `active`. |
+| `PUT /redirect` `{target, challenge, trials}` | source | Completes the key trial for every listed key; a device holds only its own key, so the calling session's key is enough if that session passed a sensitive action check (§6.6, e.g. `POST /export`) in the last 10 minutes (a deviation from §12.1.1). Status `confirmedBySource` or `active`. |
 | `POST /redirect/confirm` `{source}` | target (HSAT or FSAT) | The target's confirmation; the FSAT key trial of §6.8 is the proof. Any order of the two steps works. |
 | `GET /redirect/{fid}` | public | `{source, target, permanent}` once both confirmed, else 404. |
 | `DELETE /redirect` | source | Ends it. |

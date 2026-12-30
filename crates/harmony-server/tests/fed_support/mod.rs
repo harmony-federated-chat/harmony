@@ -209,8 +209,9 @@ impl ActorLookup for EveryoneActive {
     }
 }
 
-/// The real session authorization, with the sensitive action check replaced by a header.
-struct HeaderSensitive(harmony_server::identity::SharedAuthorizer, bool);
+/// The real session authorization, with the sensitive action check replaced by a header. A passed
+/// check is stored as the real one stores it (a used challenge of the session).
+struct HeaderSensitive(harmony_server::identity::SharedAuthorizer, bool, PgPool);
 
 impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
     fn authorize<'a>(
@@ -228,6 +229,16 @@ impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
         let ok = self.1 || request.headers.contains_key("x-sensitive-action");
         Box::pin(async move {
             if ok {
+                // Without a proof the real check stores a challenge; mark that one used.
+                let _ = self.0.sensitive_action(request).await;
+                sqlx::query(
+                    "UPDATE sensitive_challenges SET used_at = now() WHERE nonce = \
+                     (SELECT nonce FROM sensitive_challenges WHERE used_at IS NULL \
+                      ORDER BY expires_at DESC LIMIT 1)",
+                )
+                .execute(&self.2)
+                .await
+                .unwrap();
                 Ok(())
             } else {
                 Err(harmony_server::ApiError::new(
@@ -235,6 +246,14 @@ impl harmony_server::identity::IssuanceAuthorizer for HeaderSensitive {
                 ))
             }
         })
+    }
+
+    fn recently_confirmed<'a>(
+        &'a self,
+        headers: &'a axum::http::HeaderMap,
+        within_secs: i64,
+    ) -> BoxFuture<'a, Result<bool, harmony_server::ApiError>> {
+        self.0.recently_confirmed(headers, within_secs)
     }
 
     fn commit_initial<'a>(
@@ -375,8 +394,11 @@ impl Node {
             .with_peers(mesh.clone());
         if header_sensitive {
             let inner = state.issuance.clone();
-            state =
-                state.with_issuance_authorizer(Arc::new(HeaderSensitive(inner, open_sensitive)));
+            state = state.with_issuance_authorizer(Arc::new(HeaderSensitive(
+                inner,
+                open_sensitive,
+                pool.clone(),
+            )));
         }
         state.auth.set_actor_lookup(Arc::new(EveryoneActive));
         let router = harmony_server::router(state.clone());

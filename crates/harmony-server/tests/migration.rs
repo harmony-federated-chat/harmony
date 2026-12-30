@@ -239,6 +239,81 @@ async fn a_strangers_confirmation_does_not_replace_the_target_the_source_asked_f
     assert_eq!(body["status"], "active");
 }
 
+/// `PUT /redirect` to `new` by `device`, answering with a trial for its certificate only, signed
+/// with `key`.
+async fn move_with_one_key(node: &Node, device: &Actor, key: &Actor, new: &Actor) -> StatusCode {
+    let target = json!({ "target": new.fid.to_string() });
+    let (s, body) = post_json(node, "/redirect", &device.hsat, target).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let challenge = body["challenge"].as_str().unwrap();
+    let parsed =
+        ChallengeString::parse_for_actor(challenge.as_bytes(), "a.test", now_secs()).unwrap();
+    let trial = KeyTrialRequest::new(
+        &parsed,
+        &key.key,
+        device.fid.clone(),
+        device.cert.serial().clone(),
+    );
+    let body = json!({ "target": new.fid.to_string(), "challenge": challenge, "trials": [trial] });
+    let (s, _) = node
+        .call(
+            "PUT",
+            &format!("{BASE}/redirect"),
+            Some(&device.hsat),
+            Some(body),
+        )
+        .await;
+    s
+}
+
+/// The passkey confirmation the apps ask for before a move: the export.
+async fn confirm_by_export(node: &Node, device: &Actor) {
+    let (s, ..) = node
+        .raw(
+            "POST",
+            &format!("{BASE}/export"),
+            Some(&device.hsat),
+            &[SENSITIVE],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn with_two_devices_a_confirmed_session_moves_the_account_with_its_own_key() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let laptop = a.actor("alice").await;
+    let phone = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+
+    // Without a confirmation every certificate has to be proven.
+    let s = move_with_one_key(&a, &laptop, &laptop, &new).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Another session's confirmation does not count.
+    confirm_by_export(&a, &phone).await;
+    let s = move_with_one_key(&a, &laptop, &laptop, &new).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    confirm_by_export(&a, &laptop).await;
+    // Confirmed, but the signature is by another key.
+    let s = move_with_one_key(&a, &laptop, &phone, &new).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // An old confirmation does not count.
+    sqlx::query("UPDATE sensitive_challenges SET used_at = used_at - interval '11 minutes'")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let s = move_with_one_key(&a, &laptop, &laptop, &new).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    confirm_by_export(&a, &laptop).await;
+    let s = move_with_one_key(&a, &laptop, &laptop, &new).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn the_target_may_confirm_first_and_a_wrong_target_never_redirects() {
     let mesh = Arc::new(Mesh::default());

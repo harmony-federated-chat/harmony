@@ -103,6 +103,19 @@ impl IssuanceAuthorizer for SessionIssuance {
         })
     }
 
+    fn recently_confirmed<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+        within_secs: i64,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let session = self.session(headers).await?;
+            Ok(SessionRepo::new(self.pool.clone())
+                .confirmed_within(session.id, within_secs)
+                .await?)
+        })
+    }
+
     fn commit_initial<'a>(
         &'a self,
         grant: &'a InitialGrant,

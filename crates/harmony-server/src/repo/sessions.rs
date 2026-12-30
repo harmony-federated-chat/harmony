@@ -692,6 +692,23 @@ impl SessionRepo {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Whether the session consumed a challenge (passed a sensitive action check) in the last
+    /// `secs` seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn confirmed_within(&self, session: Uuid, secs: i64) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sensitive_challenges \
+             WHERE session_id = $1 AND used_at > now() - $2 * interval '1 second')",
+        )
+        .bind(session)
+        .bind(secs)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Remembers a logout token ID. `false` means it was seen before (replay).
     ///
     /// # Errors

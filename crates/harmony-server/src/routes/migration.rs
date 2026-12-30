@@ -12,6 +12,10 @@
 //!
 //! Migrating is not a sensitive action (§12.1); exporting and deleting an account are (they take
 //! data out, or end the account), and so is nothing else here.
+//!
+//! `PUT /redirect` wants every active key proven (§12.1.1). A device only holds its own key, so
+//! the calling session's key is enough if the session passed a sensitive action check in the
+//! last [`CONFIRMED_SECS`] (the apps export right before a move).
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -58,6 +62,8 @@ use crate::{
 
 /// How long a challenge string of a grant or redirect can be answered.
 const CHALLENGE_TTL_SECS: u64 = 300;
+/// How long a passed sensitive action check stands in for the keys of the other devices.
+const CONFIRMED_SECS: i64 = 600;
 /// Header of the body size limit (§12.4.2.1).
 const BODY_LIMIT_HEADER: &str = "x-p2-return-body-size-limit";
 /// The most keys a grant may allow.
@@ -214,6 +220,18 @@ async fn check_trials(
     trials: &[KeyTrialRequest],
     certs: &[IdCert],
 ) -> Result<(), ApiError> {
+    let parsed = redeem_challenge(state, challenge).await?;
+    match certs
+        .iter()
+        .find(|cert| !proven(&parsed, fid, trials, cert))
+    {
+        Some(cert) => Err(unproven(cert)),
+        None => Ok(()),
+    }
+}
+
+/// The challenge string of a key trial, if it is ours and unused; it is used up now.
+async fn redeem_challenge(state: &AppState, challenge: &str) -> Result<ChallengeString, ApiError> {
     let now = now_secs();
     let parsed = ChallengeString::parse_for_actor(challenge.as_bytes(), &state.config.domain, now)
         .map_err(|e| invalid("challenge", e))?;
@@ -226,20 +244,29 @@ async fn check_trials(
         return Err(ApiError::new(ErrorCode::Unauthorized)
             .detail("the challenge string is unknown, expired or used"));
     }
-    for cert in certs {
-        let proven = trials
-            .iter()
-            .filter(|t| t.federation_id == *fid && t.cert_serial == *cert.serial())
-            .filter_map(|t| Signature::from_bytes(&t.signature).ok())
-            .any(|signature| parsed.verify(&signature, cert, now).is_ok());
-        if !proven {
-            return Err(ApiError::new(ErrorCode::Forbidden).detail(format!(
-                "the key trial for certificate {} is missing or does not verify",
-                cert.serial().to_decimal()
-            )));
-        }
-    }
-    Ok(())
+    Ok(parsed)
+}
+
+/// Whether `trials` holds a signature over `challenge` by the key of `cert`.
+fn proven(
+    challenge: &ChallengeString,
+    fid: &Fid,
+    trials: &[KeyTrialRequest],
+    cert: &IdCert,
+) -> bool {
+    let now = now_secs();
+    trials
+        .iter()
+        .filter(|t| t.federation_id == *fid && t.cert_serial == *cert.serial())
+        .filter_map(|t| Signature::from_bytes(&t.signature).ok())
+        .any(|signature| challenge.verify(&signature, cert, now).is_ok())
+}
+
+fn unproven(cert: &IdCert) -> ApiError {
+    ApiError::new(ErrorCode::Forbidden).detail(format!(
+        "the key trial for certificate {} is missing or does not verify",
+        cert.serial().to_decimal()
+    ))
 }
 
 #[derive(Deserialize)]
@@ -307,13 +334,14 @@ async fn ensure_valid_actor(state: &AppState, target: &Fid) -> Result<(), ApiErr
     }
 }
 
-/// `PUT /redirect`: the source completes the key trial for every active ID-Cert.
+/// `PUT /redirect`: the source completes the key trial for every active ID-Cert, or, right
+/// after a sensitive action check, for the calling session's own.
 async fn redirect_complete(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<RedirectComplete>,
 ) -> Result<Json<Value>, ApiError> {
-    let (fid, _) = caller(&state, &headers).await?;
+    let (fid, session) = caller(&state, &headers).await?;
     let target = parse_fid("target", &body.target)?;
     let repo = RedirectRepo::new(state.pool.clone());
     if repo
@@ -332,7 +360,26 @@ async fn redirect_complete(
         .into_iter()
         .map(|c| c.cert)
         .collect();
-    check_trials(&state, &fid, &body.challenge, &body.trials, &certs).await?;
+    let parsed = redeem_challenge(&state, &body.challenge).await?;
+    if let Some(missing) = certs
+        .iter()
+        .find(|cert| !proven(&parsed, &fid, &body.trials, cert))
+    {
+        let own_proven = state
+            .actor_certs()
+            .valid_at(&fid, Some(&session), now_secs(), true)
+            .await?
+            .iter()
+            .any(|c| proven(&parsed, &fid, &body.trials, &c.cert));
+        if !(own_proven
+            && state
+                .issuance
+                .recently_confirmed(&headers, CONFIRMED_SECS)
+                .await?)
+        {
+            return Err(unproven(missing));
+        }
+    }
     let row = repo
         .confirm_source(&fid.to_string(), &target.to_string())
         .await?;
