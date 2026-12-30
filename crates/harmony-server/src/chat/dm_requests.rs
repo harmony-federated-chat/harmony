@@ -311,14 +311,15 @@ pub(crate) async fn deliver(
         .execute(&mut *tx)
         .await?;
     // One request per conversation: a newer one takes the place of the one that waits, so it
-    // needs no room. Whatever host it names, the sender and the channel say which it is.
+    // needs no room. One that names another host is another: the server the recipient was shown
+    // never changes under an item.
     if !direct {
-        let waiting: Option<(String, String, i64, bool, Option<Value>)> = sqlx::query_as(
-            "UPDATE chat_inbox SET request = COALESCE($4, request), \
-                 host = CASE WHEN $4 IS NULL AND request IS NOT NULL THEN host ELSE $5 END \
+        let waiting: Option<(String, i64, bool, Option<Value>)> = sqlx::query_as(
+            "UPDATE chat_inbox SET request = COALESCE($4, request) \
              WHERE id = (SELECT id FROM chat_inbox WHERE fid = $1 AND from_fid = $2 \
-                 AND channel_id = $3 AND kind = 'dm.request' ORDER BY created_at, id LIMIT 1) \
-             RETURNING id, host, created_at, ignored, request",
+                 AND channel_id = $3 AND host = $5 AND kind = 'dm.request' \
+                 ORDER BY created_at, id LIMIT 1) \
+             RETURNING id, created_at, ignored, request",
         )
         .bind(recipient)
         .bind(&caller.fid)
@@ -327,14 +328,14 @@ pub(crate) async fn deliver(
         .bind(&body.host)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((id, host, at, ignored, request)) = waiting {
+        if let Some((id, at, ignored, request)) = waiting {
             tx.commit().await?;
             let item = item_json(
                 state,
                 &id,
                 &caller.fid,
                 kind,
-                &host,
+                &body.host,
                 &body.channel_id,
                 channel_type,
                 at,

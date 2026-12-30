@@ -1163,9 +1163,8 @@ async fn a_second_item_for_the_same_dm_takes_the_place_of_the_request() {
         body
     };
     let to_bob = format!("/inbox/{}", bob.fid);
-    // Under another name of the server, as after an update of the sender's app.
     let (status, _) = w
-        .post(&alice, &to_bob, again("chat.example.org", Some(&newer)))
+        .post(&alice, &to_bob, again("example.org", Some(&newer)))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let items = inbox(&w, &bob).await;
@@ -1173,22 +1172,34 @@ async fn a_second_item_for_the_same_dm_takes_the_place_of_the_request() {
     assert_eq!(items[0]["id"], first["id"]);
     assert_eq!(items[0]["created_at"], first["created_at"]);
     assert_eq!(items[0]["ignored"], true);
-    assert_eq!(items[0]["host"], "chat.example.org");
     assert_eq!(items[0]["request"], newer);
     let told = w.events.for_actor(&bob.fid, "inbox.item");
     let told = &told.last().unwrap().data;
     assert_eq!(told["id"], first["id"]);
     assert_eq!(told["ignored"], true);
 
-    // Without a new text the old one stays, with the host it was sealed for.
+    // Without a new text the old one stays.
     w.post(&alice, &to_bob, again("example.org", None)).await;
     let items = inbox(&w, &bob).await;
     assert_eq!(items.len(), 1, "{items:?}");
     assert_eq!(items[0]["request"], newer);
-    assert_eq!(items[0]["host"], "chat.example.org");
+
+    // The server the recipient was shown never changes: another host has its own item.
+    w.post(&alice, &to_bob, again("chat.example.org", Some(&sealed())))
+        .await;
+    let items = inbox(&w, &bob).await;
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["host"], "example.org");
+    assert_eq!(items[0]["request"], newer);
+    assert_eq!(items[1]["host"], "chat.example.org");
+    w.post(&bob, &format!("/inbox/{iid}/accept"), json!({}))
+        .await;
+    assert!(inbox(&w, &bob).await.is_empty(), "both are answered");
 
     // Another conversation has its own item, and so has another sender.
-    let carol = w.user();
+    let (bob, carol) = (w.user(), w.user());
+    let other = new_dm(&w, &alice, &bob).await;
+    post_item(&w, &alice, &bob, &other, "dm").await;
     let group = w
         .post(
             &alice,
