@@ -4,6 +4,8 @@
 //! The witnessed login and session routes, below `/.p2/core/v1/`. The spec
 //! (core §6) fixes no paths, see `docs/spec-notes.md`.
 
+use std::time::Instant;
+
 use axum::{
     Form, Json, Router,
     extract::{FromRequest, Path, Query, Request, State},
@@ -519,17 +521,52 @@ async fn take_attempt(
     })
 }
 
-/// Step 2: the `IdP` sends the browser back. The server, not the client,
-/// exchanges the code (core §6.1), maps the identity to an actor, commits a
-/// pending session record and hands the client its own authorization code.
+/// Step 2: the `IdP` sends the browser back. A phone with the app installed may open this address
+/// twice at once, in the browser and in the app, and either may be the one that is left: the
+/// same address gets the same answer for a short time ([`LoginAnswers`]).
 async fn callback(
     State(state): State<AppState>,
     Query(params): Query<CallbackParams>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let key =
+        hash_secret(&serde_json::json!([params.state, params.code, params.error]).to_string());
+    let slot = state.login_answers.slot(&key, Instant::now());
+    let mut answer = slot.lock_owned().await;
+    if let Some(location) = answer.as_deref() {
+        return Ok(no_store(Redirect::to(location).into_response()));
+    }
+    // A task of its own: the login is used up even if the browser that asked first gives up.
+    tokio::spawn(async move {
+        let response = answer_callback(&state, params, &headers).await;
+        *answer = response
+            .as_ref()
+            .ok()
+            .and_then(|r| r.headers().get(header::LOCATION))
+            .and_then(|l| l.to_str().ok())
+            .map(str::to_owned);
+        if answer.is_none() {
+            state.login_answers.forget(&key);
+        }
+        response
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::error!(error = %err, "the login callback failed");
+        Err(ApiError::new(ErrorCode::Internal))
+    })
+}
+
+/// The server, not the client, exchanges the code (core §6.1), maps the identity to an actor,
+/// commits a pending session record and hands the client its own authorization code.
+async fn answer_callback(
+    state: &AppState,
+    params: CallbackParams,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     let repo = SessionRepo::new(state.pool.clone());
     let Some(attempt) = take_attempt(&repo, params.state.as_deref()).await? else {
-        return unknown_login(&headers);
+        return unknown_login(headers);
     };
     let client_state = attempt.client_state.as_deref();
     let deny = |error: &str| {
@@ -549,7 +586,7 @@ async fn callback(
         .exchange_code(
             &code,
             &attempt.idp_code_verifier,
-            &callback_url(&state),
+            &callback_url(state),
             &attempt.nonce,
             unix_now(),
         )
@@ -577,7 +614,7 @@ async fn callback(
         return Ok(deny("temporarily_unavailable"));
     };
     let sub = login.claims.sub.as_deref().unwrap_or_default();
-    let bundled = is_bundled(&state, oidc.issuer());
+    let bundled = is_bundled(state, oidc.issuer());
     let external = external_id(&login.claims.iss, sub, bundled);
     let mut found = actors.find_by_external_id(&external).await?;
     if found.is_none() && bundled {
@@ -587,7 +624,7 @@ async fn callback(
     }
     let Some(fid) = found else {
         tracing::info!("login of an identity without an actor");
-        if bundled && has_reserved_name(&state, sub).await {
+        if bundled && has_reserved_name(state, sub).await {
             let mut pairs = vec![
                 ("error", "access_denied"),
                 ("error_description", NAME_TAKEN),
@@ -598,8 +635,8 @@ async fn callback(
         return Ok(deny("access_denied"));
     };
 
-    if bundled && lacks_passkey(&state, sub).await {
-        return wait_for_passkey(&state, attempt.into()).await;
+    if bundled && lacks_passkey(state, sub).await {
+        return wait_for_passkey(state, attempt.into()).await;
     }
 
     let hs_code = random_string(32);

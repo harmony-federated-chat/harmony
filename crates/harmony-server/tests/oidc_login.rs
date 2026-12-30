@@ -728,6 +728,58 @@ async fn the_callback_rejects_unknown_and_replayed_state() {
     assert_expired(page).await;
 }
 
+#[tokio::test]
+async fn a_callback_that_is_opened_twice_is_answered_the_same() {
+    let Some(env) = env().await else { return };
+    let (hsat, _) = env.login("twice").await.unwrap();
+    let started: Value = env
+        .http
+        .post(format!("{}/.p2/core/v1/auth/step-up", env.url))
+        .bearer_auth(hsat.expose())
+        .json(&json!({ "nonce": challenge(&env, &hsat).await, "redirect_uri": CLIENT_REDIRECT }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http = stepping_browser();
+    let to = |response: reqwest::Response| {
+        assert_eq!(response.status(), 303);
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let callback = to(http
+        .get(started["authorize_url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap());
+    let (first, second) = tokio::join!(
+        in_a_browser(&http, &callback),
+        in_a_browser(&http, &callback)
+    );
+    let first = to(first);
+    assert!(first.contains("id_token="), "{first}");
+    assert_eq!(to(second), first);
+    assert_eq!(to(in_a_browser(&http, &callback).await), first);
+
+    // Knowing the state alone gets nothing.
+    let mut other = url::Url::parse(&callback).unwrap();
+    let state = other
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    other
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs([("code", "another"), ("state", &state)]);
+    assert_expired(in_a_browser(&http, other.as_str()).await).await;
+}
+
 fn logout_token(env: &Env, claims: &Value) -> String {
     let mut base = json!({
         "iss": env.idp.base, "aud": CLIENT_ID, "iat": unix_now(),

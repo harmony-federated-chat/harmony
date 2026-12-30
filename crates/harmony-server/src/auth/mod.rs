@@ -22,6 +22,7 @@
 //! - [`repo::sessions::SessionRepo::consume_initial_allowance`]: the ID-Cert
 //!   issuance route calls it, and then [`announce_new_session`].
 
+mod answers;
 mod extract;
 pub mod idtoken;
 mod issuance;
@@ -41,6 +42,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::OnceCell;
 
+pub(crate) use answers::LoginAnswers;
 pub(crate) use extract::bearer as extract_bearer;
 pub(crate) use extract::sensitive_session;
 pub use extract::{AuthSession, SensitiveAction, SensitiveRejection};
