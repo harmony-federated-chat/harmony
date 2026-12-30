@@ -101,7 +101,9 @@ impl SessionsClient {
     }
 
     fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        request.bearer_auth(self.hsat.expose())
+        request
+            .bearer_auth(self.hsat.expose())
+            .timeout(crate::rt::REQUEST_LIMIT)
     }
 
     /// Asks whether the session goes on.

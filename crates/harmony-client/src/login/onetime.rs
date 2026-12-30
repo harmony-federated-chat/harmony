@@ -116,7 +116,11 @@ pub fn one_time_page(server_url: &str, input: &OneTimeInput) -> String {
 /// Fails if the server is unreachable or does not redirect to an identity provider.
 pub async fn idp_origin(http: &reqwest::Client, server_url: &str) -> Result<String, LoginError> {
     let login = super::PendingLogin::new(server_url, "http://127.0.0.1:1/callback", None)?;
-    let response = http.get(login.authorize_url()).send().await?;
+    let response = http
+        .get(login.authorize_url())
+        .timeout(crate::rt::REQUEST_LIMIT)
+        .send()
+        .await?;
     let url = response.url();
     // The person's browser is sent there.
     check_server_url(url.as_str())?;

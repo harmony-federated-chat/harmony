@@ -129,7 +129,11 @@ pub async fn fetch(
     server_url: &str,
 ) -> Result<ServerCapabilities, LoginError> {
     let base = crate::login::base(server_url)?;
-    let response = http.get(format!("{base}{CAPABILITIES}")).send().await?;
+    let response = http
+        .get(format!("{base}{CAPABILITIES}"))
+        .timeout(crate::rt::REQUEST_LIMIT)
+        .send()
+        .await?;
     let status = response.status().as_u16();
     let body = response.bytes().await?;
     if !(200..300).contains(&status) {

@@ -195,6 +195,7 @@ impl PendingLogin {
                 ("redirect_uri", self.redirect_uri.as_str()),
                 ("code_verifier", self.verifier.as_str()),
             ])
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         let body: TokenResponse = check(response)

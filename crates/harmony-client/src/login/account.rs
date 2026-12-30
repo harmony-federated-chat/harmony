@@ -304,7 +304,8 @@ impl AccountClient {
         let mut request = self
             .http
             .request(method, self.url(path))
-            .bearer_auth(self.hsat.expose());
+            .bearer_auth(self.hsat.expose())
+            .timeout(crate::rt::REQUEST_LIMIT);
         if let Some(body) = body {
             request = request.json(body);
         }

@@ -64,7 +64,11 @@ pub async fn discover(
             )
         },
     );
-    let response = http.get(path).send().await?;
+    let response = http
+        .get(path)
+        .timeout(crate::rt::REQUEST_LIMIT)
+        .send()
+        .await?;
     let status = response.status().as_u16();
     let body = response.bytes().await?;
     if status == 204 {

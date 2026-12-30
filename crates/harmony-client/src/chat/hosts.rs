@@ -573,6 +573,7 @@ impl<S: ClientStorage> Registry<S> {
         let response = self
             .http
             .get(format!("{url}/.p2/core/v1/idcert/server"))
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await
             .map_err(|e| e.without_url().to_string())?;
@@ -726,6 +727,7 @@ impl<S: ClientStorage> Registry<S> {
         );
         self.http
             .get(url)
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
@@ -792,7 +794,12 @@ impl<S: ClientStorage> Registry<S> {
             server.trim_end_matches('/'),
             super::http::BASE_PATH
         );
-        let response = self.http.get(url).send().await?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(crate::rt::REQUEST_LIMIT)
+            .send()
+            .await?;
         let status = response.status();
         let retry_after = response
             .headers()

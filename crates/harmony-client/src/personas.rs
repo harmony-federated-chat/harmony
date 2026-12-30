@@ -100,6 +100,7 @@ pub async fn fetch(
             crate::path::seg(&pid)
         ))
         .header("x-persona-secret", secret.expose())
+        .timeout(crate::rt::REQUEST_LIMIT)
         .send()
         .await?;
     let status = response.status().as_u16();

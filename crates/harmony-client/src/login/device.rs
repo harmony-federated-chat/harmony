@@ -65,6 +65,7 @@ impl DeviceLogin {
             .json(&DeviceAuthorizeRequest {
                 client_hint: client_hint.map(str::to_owned),
             })
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         let codes: DeviceAuthorizeResponse = check(response)
@@ -103,6 +104,7 @@ impl DeviceLogin {
             .json(&DeviceTokenRequest {
                 device_code: self.codes.device_code.clone(),
             })
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         if response.status().as_u16() == 400 {
@@ -186,6 +188,7 @@ impl DeviceApprover {
             .json(&UserCodeRequest {
                 user_code: code.to_owned(),
             })
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         check(response).await
@@ -219,7 +222,8 @@ impl DeviceApprover {
                 .http
                 .post(format!("{}{DEVICE_APPROVE_PATH}", self.base))
                 .bearer_auth(self.hsat.expose())
-                .json(&body);
+                .json(&body)
+                .timeout(crate::rt::REQUEST_LIMIT);
             if let Some(proof) = proof {
                 request = request.header(harmony_core::auth::SENSITIVE_SOLUTION_HEADER, proof);
             }

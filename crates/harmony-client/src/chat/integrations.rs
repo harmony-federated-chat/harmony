@@ -88,7 +88,12 @@ pub async fn post_webhook(
     post: &WebhookPost,
 ) -> ChatResult<Value> {
     check_server_url(url)?;
-    let response = http.post(url).json(post).send().await?;
+    let response = http
+        .post(url)
+        .json(post)
+        .timeout(crate::rt::REQUEST_LIMIT)
+        .send()
+        .await?;
     let status = response.status().as_u16();
     let retry = response
         .headers()

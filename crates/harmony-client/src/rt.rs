@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use crate::gateway::MaybeSend;
 
+/// The longest a small request may take. Without a limit one whose answer was lost, as when a
+/// phone stops the app, would hang for ever in a browser.
+pub(crate) const REQUEST_LIMIT: Duration = Duration::from_secs(60);
+
 /// The time ran out before the future finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Elapsed;

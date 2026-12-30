@@ -188,6 +188,7 @@ pub async fn bot_login(
         .post(format!("{}{BOT_TOKEN_PATH}", base(server_url)?))
         .bearer_auth(key)
         .json(&json!({ "client_hint": client_hint }))
+        .timeout(crate::rt::REQUEST_LIMIT)
         .send()
         .await?;
     let body: TokenResponse = check(response)

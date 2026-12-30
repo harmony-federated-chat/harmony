@@ -22,7 +22,7 @@ pub const BASE_PATH: &str = "/.p2/harmony-chat/v0";
 
 /// The longest a request for data may take, unless a client says otherwise; uploads and
 /// downloads have no limit but the one of the connection.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REQUEST_TIMEOUT: Duration = crate::rt::REQUEST_LIMIT;
 
 /// Raw access to the routes of one server.
 #[derive(Clone)]
@@ -260,7 +260,8 @@ impl Api {
             let mut request = self
                 .http
                 .request(method.clone(), format!("{}{path}", self.base))
-                .bearer_auth(hsat.expose());
+                .bearer_auth(hsat.expose())
+                .timeout(self.limit);
             if let Some(json) = json {
                 request = request.json(json);
             }

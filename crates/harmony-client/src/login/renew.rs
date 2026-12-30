@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 
 use super::{Hsat, LoginError, base, check};
 
+/// The longest a renewal may take: every request of the session waits for one that is due. If
+/// its answer is lost, the old certificate stays valid and the next renewal brings another one.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const RENEW_PATH: &str = "/.p2/core/v1/idcert/renew";
 
 /// Has the home server at `server_url` renew `current`, the certificate of the session that
@@ -41,6 +45,7 @@ pub async fn renew_cert(
         .post(format!("{}{RENEW_PATH}", base(server_url)?))
         .bearer_auth(hsat.expose())
         .json(&json!({ "idCsr": csr.to_pem() }))
+        .timeout(LIMIT)
         .send()
         .await?;
     let body: Value = check(response)

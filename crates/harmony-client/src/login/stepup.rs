@@ -129,6 +129,7 @@ async fn request_step_up(
         .post(format!("{}{STEP_UP_PATH}", base(server_url)?))
         .bearer_auth(hsat.expose())
         .json(&json!({ "nonce": nonce, "redirect_uri": redirect_uri, "state": state }))
+        .timeout(crate::rt::REQUEST_LIMIT)
         .send()
         .await?;
     let body: serde_json::Value = check(response)

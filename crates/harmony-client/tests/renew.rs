@@ -41,6 +41,8 @@ struct Home {
     page: AtomicBool,
     /// Answer 502 (a server in trouble).
     broken: AtomicBool,
+    /// Issue the certificate, but never answer (the answer is lost).
+    silent: AtomicBool,
     seen: Mutex<Vec<String>>,
 }
 
@@ -82,6 +84,9 @@ async fn renew(
         t,
     )
     .unwrap();
+    if home.silent.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({ "idCert": cert.to_pem() })),
@@ -119,6 +124,7 @@ async fn fixture(lifetime: u64) -> Fixture {
         revoked_after: AtomicU32::new(u32::MAX),
         page: AtomicBool::new(false),
         broken: AtomicBool::new(false),
+        silent: AtomicBool::new(false),
         seen: Mutex::new(Vec::new()),
     });
     let app = Router::new()
@@ -359,4 +365,56 @@ fn a_renewal_that_just_failed_does_not_make_the_task_spin() {
         .expect("the task yields");
     assert!(pending);
     assert_eq!(calls, 1, "one attempt, then a pause");
+}
+
+/// A phone that stops the app loses the answer to a renewal. Every request waits for one that is
+/// due: they go on with the old certificate, which stays valid, and the renewal is made up for.
+#[tokio::test]
+async fn a_renewal_without_an_answer_holds_requests_up_for_a_moment_only() {
+    let f = fixture(60).await;
+    let session: SessionId = "s1".parse().unwrap();
+    let csr = IdCsr::actor(&"ada@example.org".parse().unwrap(), session, &f.key).unwrap();
+    // More than half of its life is over, and it is still valid for a while.
+    let validity = ValidityPeriod {
+        not_before: now() - 3600,
+        not_after: now() + 3000,
+    };
+    let serial = Serial::try_from(98).unwrap();
+    let old = IdCert::issue(&csr, &f.home.cert, &f.home.key, serial, validity, now()).unwrap();
+    let src = RenewingTokenSource::new(
+        harmony_client::tls::http_client().unwrap(),
+        &f.url,
+        Hsat::new("hsat_good"),
+        f.key.clone(),
+        old.clone(),
+    )
+    .with_retry(Duration::from_secs(1));
+
+    f.home.silent.store(true, Ordering::SeqCst);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(src.token(), src.token())
+    })
+    .await
+    .expect("the requests wait for the lost answer");
+    assert_eq!(
+        (a.unwrap().as_str(), b.unwrap().as_str()),
+        ("hsat_good", "hsat_good")
+    );
+    assert_eq!(
+        f.home.calls.load(Ordering::SeqCst),
+        1,
+        "one attempt for both"
+    );
+    assert_eq!(
+        src.cert().serial(),
+        old.serial(),
+        "the old one is still used"
+    );
+
+    f.home.silent.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    src.token().await.unwrap();
+    assert_eq!(f.home.calls.load(Ordering::SeqCst), 2);
+    assert!(src.cert().renews(&old), "the renewal is made up for");
+    assert_eq!(src.cert().serial(), src.identity().unwrap().1.serial());
 }

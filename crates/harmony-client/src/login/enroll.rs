@@ -59,6 +59,7 @@ pub async fn enroll(
         .post(format!("{}{GENERATE_PATH}", base(server_url)?))
         .bearer_auth(hsat.expose())
         .json(&json!({ "idCsr": csr.to_pem() }))
+        .timeout(crate::rt::REQUEST_LIMIT)
         .send()
         .await?;
     let body: Value = check(response)

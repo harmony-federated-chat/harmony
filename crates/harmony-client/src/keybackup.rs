@@ -167,6 +167,7 @@ mod native {
             let response = self
                 .http
                 .get(format!("{}{PATH}/size", self.base))
+                .timeout(crate::rt::REQUEST_LIMIT)
                 .send()
                 .await?;
             let status = response.status().as_u16();

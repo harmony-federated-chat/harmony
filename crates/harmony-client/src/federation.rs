@@ -166,6 +166,7 @@ impl FederationClient {
         let response = self
             .http
             .get(format!("{base}{CORE}/session/auth"))
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         let text = check(response).await?.bytes().await?;
@@ -178,6 +179,7 @@ impl FederationClient {
             .http
             .post(format!("{base}{CORE}/session/auth"))
             .json(&body)
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         let answer: TrialAnswer = check(response)
@@ -216,6 +218,7 @@ impl FederationClient {
         let response = self
             .http
             .get(format!("{base}{CORE}/session/auth"))
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         let text = check(response).await?.bytes().await?;
@@ -229,6 +232,7 @@ impl FederationClient {
             .post(format!("{base}{CORE}/session/upgrade"))
             .bearer_auth(fsat.expose())
             .json(&body)
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         check(response).await?;
@@ -260,6 +264,7 @@ impl FederationClient {
                 "invalidSince": invalid_since.to_string(),
                 "signature": event.signature,
             }))
+            .timeout(crate::rt::REQUEST_LIMIT)
             .send()
             .await?;
         check(response).await?;
