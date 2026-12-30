@@ -25,7 +25,7 @@ use super::dm::InboxItem;
 use super::error::{ChatError, ChatErrorCode, ChatResult};
 use super::hosts::Registry;
 use super::inner::{ClientStorage, Inner};
-use super::message::{Message, MessageContent};
+use super::message::Message;
 use super::model::Channel;
 
 /// How often a certificate or approval lookup that is still being fetched is retried.
@@ -105,6 +105,62 @@ const TEXTS: &str = "request-text/";
 
 /// How much earlier than the request its message may be.
 const TEXT_SLACK_MS: u64 = 60_000;
+
+/// How long after the request an edited message still counts as the one of its text.
+const EDITED_WITHIN_MS: u64 = 5 * 60_000;
+
+/// How long a text is kept at most.
+const TEXT_KEPT_MS: u64 = 30 * 86_400_000;
+
+/// The text to keep of an accepted request; none if it carries none.
+fn text_to_keep(r: DmRequest, now: u64) -> Option<RequestText> {
+    // A group DM seals an empty text.
+    let m = r.message.filter(|m| !m.text.is_empty())?;
+    Some(RequestText {
+        request_id: r.id,
+        from: r.from,
+        text: m.text,
+        // The sender chooses it: never later than the request.
+        sent_at: m.sent_at.min(r.created_at).min(now),
+        requested_at: r.created_at,
+    })
+}
+
+/// A readable message, as far as the kept texts care.
+struct Readable<'a> {
+    author: &'a str,
+    created_at: u64,
+    text: &'a str,
+    edited: bool,
+}
+
+/// Removes the texts whose message is among `messages`: one with the same text, or one edited
+/// since it was sent at about the time of the request. Each message takes one text at most.
+/// Says whether any was removed.
+fn drop_read(texts: &mut Vec<RequestText>, messages: &[Readable<'_>]) -> bool {
+    let before = texts.len();
+    let mut taken = vec![false; messages.len()];
+    texts.retain(|t| {
+        let since = t.requested_at.min(t.sent_at).saturating_sub(TEXT_SLACK_MS);
+        let edited_until = t.requested_at.saturating_add(EDITED_WITHIN_MS);
+        let found = (messages.iter().zip(&taken)).position(|(m, taken)| {
+            !taken
+                && m.author == t.from
+                && m.created_at >= since
+                && (m.text == t.text || (m.edited && m.created_at <= edited_until))
+        });
+        if let Some(i) = found {
+            taken[i] = true;
+        }
+        found.is_none()
+    });
+    texts.len() != before
+}
+
+/// Whether a kept text is too old: its message may have been deleted before it was read.
+fn expired(t: &RequestText, now: u64) -> bool {
+    now.saturating_sub(t.requested_at) > TEXT_KEPT_MS
+}
 
 /// Who may start a DM without a request (spec §5.6).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -616,6 +672,9 @@ impl<S: ClientStorage> ChatClient<S> {
     ///
     /// If the local store fails.
     pub async fn request_texts(&self, channel_id: &str) -> ChatResult<Vec<RequestText>> {
+        let now = super::now_ms();
+        self.drop_request_texts(channel_id, |t| expired(t, now))
+            .await;
         let kept = self.stored_request_texts(channel_id).await?;
         if kept.is_empty() {
             return Ok(kept);
@@ -645,15 +704,9 @@ impl<S: ClientStorage> ChatClient<S> {
             .await
             .unwrap_or_default();
         for r in requests {
-            if let Some(m) = r.message {
-                texts.retain(|t| t.request_id != r.id);
-                texts.push(RequestText {
-                    request_id: r.id,
-                    from: r.from,
-                    text: m.text,
-                    sent_at: m.sent_at,
-                    requested_at: r.created_at,
-                });
+            if let Some(t) = text_to_keep(r, super::now_ms()) {
+                texts.retain(|k| k.request_id != t.request_id);
+                texts.push(t);
             }
         }
         if !texts.is_empty() {
@@ -701,15 +754,23 @@ impl<S: ClientStorage> ChatClient<S> {
 
     /// Drops the texts of requests whose message is among `messages`.
     pub(super) async fn drop_read_request_texts(&self, channel_id: &str, messages: &[Message]) {
-        self.drop_request_texts(channel_id, |t| {
-            let since = t.requested_at.min(t.sent_at).saturating_sub(TEXT_SLACK_MS);
-            messages.iter().any(|m| {
-                m.author == t.from
-                    && m.created_at >= since
-                    && matches!(m.content, MessageContent::Ready(_))
+        let Ok(mut texts) = self.stored_request_texts(channel_id).await else {
+            return;
+        };
+        let readable: Vec<Readable<'_>> = messages
+            .iter()
+            .filter_map(|m| {
+                Some(Readable {
+                    author: &m.author,
+                    created_at: m.created_at,
+                    text: m.text()?,
+                    edited: m.edited,
+                })
             })
-        })
-        .await;
+            .collect();
+        if drop_read(&mut texts, &readable) {
+            self.store_request_texts(channel_id, &texts).await;
+        }
     }
 
     /// Drops the texts of every request of `from`.
@@ -887,5 +948,86 @@ impl<S: ClientStorage> ChatClient<S> {
                 Some(&json!({ "allow": allow })),
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    const AT: u64 = 1_000_000_000_000;
+
+    fn request(id: &str, text: &str, sent_at: u64) -> DmRequest {
+        DmRequest {
+            id: id.into(),
+            from: "bob@b.test".into(),
+            host: "b.test".into(),
+            channel_id: "c".into(),
+            channel_type: "dm".into(),
+            created_at: AT,
+            ignored: false,
+            display_name: None,
+            avatar: None,
+            message: Some(RequestMessage {
+                text: text.into(),
+                sent_at,
+                signature_checked: false,
+            }),
+        }
+    }
+
+    fn message(text: &str, created_at: u64, edited: bool) -> Readable<'_> {
+        Readable {
+            author: "bob@b.test",
+            created_at,
+            text,
+            edited,
+        }
+    }
+
+    #[test]
+    fn the_time_a_sender_claims_is_bounded() {
+        let t = text_to_keep(request("r", "hi", u64::MAX), AT + 5).unwrap();
+        assert_eq!(t.sent_at, AT);
+        let t = text_to_keep(request("r", "hi", u64::MAX), AT - 5).unwrap();
+        assert_eq!(t.sent_at, AT - 5);
+    }
+
+    #[test]
+    fn an_empty_text_is_not_kept() {
+        assert!(text_to_keep(request("r", "", AT), AT).is_none());
+    }
+
+    #[test]
+    fn only_the_message_itself_takes_a_text_away() {
+        let kept = |id, text| text_to_keep(request(id, text, AT), AT).unwrap();
+        let mut texts = vec![kept("1", "first"), kept("2", "second")];
+        let late = AT + 3_600_000;
+        assert!(!drop_read(&mut texts, &[message("another", late, false)]));
+        assert!(!drop_read(&mut texts, &[message("changed", late, true)]));
+        assert!(drop_read(&mut texts, &[message("second", late, false)]));
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].text, "first");
+        assert!(drop_read(
+            &mut texts,
+            &[message("changed", AT + 1000, true)]
+        ));
+        assert_eq!(texts, []);
+    }
+
+    #[test]
+    fn one_message_takes_one_text() {
+        let kept = |id| text_to_keep(request(id, "hi", AT), AT).unwrap();
+        let mut texts = vec![kept("1"), kept("2")];
+        assert!(drop_read(&mut texts, &[message("hi", AT, false)]));
+        assert_eq!(texts.len(), 1);
+    }
+
+    #[test]
+    fn a_text_goes_after_thirty_days() {
+        let t = text_to_keep(request("r", "hi", AT), AT).unwrap();
+        let day = 86_400_000;
+        assert!(!expired(&t, AT + 29 * day));
+        assert!(expired(&t, AT + 31 * day));
     }
 }
