@@ -309,19 +309,20 @@ async fn transfer(
         rewritten.push(move_restrictions(&mut tx, community, old, new).await?);
     }
     // Timeouts go to the new actor, also those of communities the old one has left, and stay
-    // with the old one, which may come back (§2.14). Not again where the membership has moved
-    // before: one lifted since then stays lifted.
+    // with the old one, which may come back (§2.14). Not again where the membership moved in
+    // an earlier call: one lifted since then stays lifted.
     sqlx::query(
         "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by, reason) \
          SELECT community_id, $2, until, set_by, reason FROM chat_member_timeouts t \
-         WHERE fid = $1 AND NOT EXISTS (SELECT 1 FROM chat_audit_log a \
+         WHERE fid = $1 AND (t.community_id = ANY($3) OR NOT EXISTS (SELECT 1 FROM chat_audit_log a \
              WHERE a.community_id = t.community_id AND a.action = 'member.move' \
-             AND a.actor = $2 AND a.target_id = $1) \
+             AND a.actor = $2 AND a.target_id = $1)) \
          ON CONFLICT (community_id, fid) DO UPDATE \
          SET until = GREATEST(chat_member_timeouts.until, EXCLUDED.until)",
     )
     .bind(old)
     .bind(new)
+    .bind(moving.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())
     .execute(&mut *tx)
     .await?;
     let mut entries = Vec::new();

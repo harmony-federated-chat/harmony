@@ -2429,6 +2429,35 @@ async fn a_kick_or_timeout_that_comes_after_the_move_says_it_hit_nobody() {
     }
 }
 
+#[tokio::test]
+async fn a_second_move_of_a_membership_takes_its_timeout_along() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // The new account leaves; the old one is let in again and timed out.
+    let gone = "DELETE FROM chat_members WHERE community_id = 'c1' AND fid = $1";
+    sql(&w.b, gone, &w.new_fid).await;
+    sql(
+        &w.b,
+        "INSERT INTO chat_members (community_id, fid, joined_at) VALUES ('c1', $1, 2)",
+        &w.old_fid,
+    )
+    .await;
+    sql(&w.b, "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by, reason) VALUES ('c1', $1, 99999999999999, 'boss@b.test', '')", &w.old_fid).await;
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!(["c1"]));
+    let followed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat_member_timeouts WHERE fid = $1")
+            .bind(&w.new_fid)
+            .fetch_one(&w.b.pool)
+            .await
+            .unwrap();
+    assert_eq!(followed, 1);
+}
+
 /// What holds today, not what is wanted: the old home server can reset its user to a root of its
 /// own, and a host that has pinned none takes a move signed under it (spec §8.4).
 #[tokio::test]
