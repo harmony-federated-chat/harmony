@@ -7916,19 +7916,19 @@ async fn a_send_needs_its_keys_stored_and_free() {
     writes.store(WRITES, Ordering::SeqCst);
     assert!(alice.waiting_sends().is_empty());
 
-    let send = alice.send_text(general, "waits");
+    let waits = alice.send_text(general, "waits");
     let held = alice.hold_keys(async {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(alice.waiting_sends()[0].at, "keys");
         assert!(alice.keys_in_use());
-        std::future::pending().await
+        std::future::pending::<()>().await;
     });
     let sent = tokio::select! {
         () = held => unreachable!(),
         sent = async {
             // After the keys are taken.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            tokio::time::timeout(Duration::from_secs(30), send).await
+            tokio::time::timeout(Duration::from_secs(30), waits).await
         } => sent.expect("the send ends"),
     };
     assert!(matches!(sent, Err(ChatError::Timeout(_))), "{sent:?}");

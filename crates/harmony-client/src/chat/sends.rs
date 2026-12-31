@@ -90,6 +90,6 @@ mod tests {
         drop(first);
         assert_eq!(at(), [KEYS]);
         drop(second);
-        assert!(at().is_empty());
+        assert_eq!(at(), [""; 0]);
     }
 }

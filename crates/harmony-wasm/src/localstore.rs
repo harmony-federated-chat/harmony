@@ -432,6 +432,9 @@ pub struct EngineStore {
     flusher: Flusher,
 }
 
+/// How many saves a copy of the state has, and the copy.
+type StateCopy = (u64, Result<Vec<u8>, StorageError>);
+
 /// What an [`EngineStore`], its [`Flusher`]s and its writer share.
 #[derive(Debug, Default)]
 struct Shared {
@@ -441,7 +444,7 @@ struct Shared {
     /// Nothing more is taken to be written.
     stopped: AtomicBool,
     /// The state at the close, if it was not written yet, and the saves it has.
-    closing: Mutex<Option<(u64, Result<Vec<u8>, StorageError>)>>,
+    closing: Mutex<Option<StateCopy>>,
     /// The next write is not to wait.
     wanted: Notify,
     #[cfg(test)]
@@ -450,7 +453,7 @@ struct Shared {
 
 impl Shared {
     /// The state to write now, and how many saves it has.
-    fn copy(&self) -> (u64, Result<Vec<u8>, StorageError>) {
+    fn copy(&self) -> StateCopy {
         let closing = lock(&self.closing).take();
         closing.unwrap_or_else(|| {
             #[cfg(test)]
@@ -540,7 +543,7 @@ impl EngineStore {
             state,
             ..Shared::default()
         });
-        let (writes, mut asked) = watch::channel(());
+        let (ask, mut asked) = watch::channel(());
         let (done, written) = watch::channel(Written::default());
         let flusher = Flusher {
             shared: Arc::clone(&shared),
@@ -590,7 +593,13 @@ impl EngineStore {
                 }
             }
         };
-        Ok((Self { writes, flusher }, writer))
+        Ok((
+            Self {
+                writes: ask,
+                flusher,
+            },
+            writer,
+        ))
     }
 
     /// Waits until everything persisted so far is written.
