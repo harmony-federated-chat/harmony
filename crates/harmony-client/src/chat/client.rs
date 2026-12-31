@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use harmony_core::certs::IdCert;
+use harmony_core::fid::Fid;
 use harmony_core::gateway::{Envelope as GwEnvelope, GatewayNamespace};
 use harmony_e2ee::attachment::{AttachmentRef, FileDecryptor, FileKey};
 use harmony_e2ee::content::{Emoji, Envelope, EnvelopeKind, MentionHints};
@@ -401,6 +402,14 @@ impl<S: ClientStorage> ChatClient<S> {
     /// use of that host, for example before [`ChatClient::accept_invite_on`].
     pub fn set_host_url(&self, domain: &str, url: &str) {
         self.registry.set_server_url(domain, url);
+    }
+
+    /// The page of the web app of `new`'s server where the move from `old` is finished
+    /// ([`finish_move_link`](crate::migration::finish_move_link)). `None` if that server
+    /// cannot be looked up.
+    pub async fn finish_move_link(&self, old: &Fid, new: &Fid) -> Option<String> {
+        let web = self.registry.web_url(&new.host()).await?;
+        crate::migration::finish_move_link(&web, old, new)
     }
 
     /// Where discovery asks about `domain`, over plain HTTP to this machine; for tests only.

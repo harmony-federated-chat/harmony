@@ -1068,6 +1068,21 @@ impl ChatClient {
         })
     }
 
+    /// The page of `new_account`'s web app where the move is finished, with this account filled
+    /// in; `null` when its server cannot be looked up.
+    #[wasm_bindgen(js_name = finishMoveLink, unchecked_return_type = "Promise<string | null>")]
+    pub fn finish_move_link(&self, new_account: String) -> js_sys::Promise {
+        let (client, me) = (self.client.clone(), self.me());
+        future_to_promise(async move {
+            let (me, _) = me?;
+            let Ok(new) = new_account.trim().parse::<Fid>() else {
+                return Ok(JsValue::NULL);
+            };
+            let link = client.finish_move_link(&me, &new).await;
+            Ok(link.map_or(JsValue::NULL, |l| JsValue::from_str(&l)))
+        })
+    }
+
     /// Target side: confirms the redirect from `old_account` (core §12.2.1); returns the status
     /// (`active` when the old account has asked for it already).
     #[wasm_bindgen(js_name = finishAccountMove, unchecked_return_type = "Promise<string>")]

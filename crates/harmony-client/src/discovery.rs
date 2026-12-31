@@ -79,9 +79,25 @@ impl Discovery {
         http: &reqwest::Client,
         domain: &str,
     ) -> Result<String, String> {
+        let found = self.lookup(http, domain).await?;
+        // Where a client went before it looked: who answers is checked all the same.
+        Ok(found.unwrap_or_else(|| self.address_of(domain)))
+    }
+
+    /// The web address of the server of `domain`, to open in a browser. Unlike
+    /// [`Self::server_url`], `None` when the domain could not be asked: a person is not sent to
+    /// a guess.
+    pub(crate) async fn web_url(&self, http: &reqwest::Client, domain: &str) -> Option<String> {
+        let found = self.lookup(http, domain).await.ok()??;
+        check_server_url(&found).ok()?;
+        Some(found)
+    }
+
+    /// What `domain` says of its server; `None` when it could not be asked.
+    async fn lookup(&self, http: &reqwest::Client, domain: &str) -> Result<Option<String>, String> {
         let plain = self.plain(domain);
         if plain.is_none() && is_local(domain) {
-            return Ok(format!("https://{domain}"));
+            return Ok(Some(format!("https://{domain}")));
         }
         let answer = {
             let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
@@ -94,7 +110,7 @@ impl Discovery {
         if let Some((url, at)) = answer.as_ref()
             && at.elapsed() < TTL
         {
-            return Ok(url.clone());
+            return Ok(Some(url.clone()));
         }
         // The domain may be any text of a FID: it must not turn into a path or a user name.
         if harmony_core::fid::split_host(&domain.to_ascii_lowercase()).is_err() {
@@ -103,12 +119,10 @@ impl Discovery {
         let found = fetch(http, domain, plain.as_deref())
             .await
             .map_err(|why| format!("looking up where {domain} is served failed: {why}"))?;
-        let Some(url) = found else {
-            // Where a client went before it looked: who answers is checked all the same.
-            return Ok(self.address_of(domain));
-        };
-        *answer = Some((url.clone(), Instant::now()));
-        Ok(url)
+        if let Some(url) = &found {
+            *answer = Some((url.clone(), Instant::now()));
+        }
+        Ok(found)
     }
 }
 
@@ -268,5 +282,46 @@ mod tests {
         let discovery = Discovery::default();
         discovery.set_plain("example.org", &base);
         discovery.server_url(http, "example.org").await.unwrap_err()
+    }
+
+    /// A server on this machine whose well-known is `status` and `body`; returns its address.
+    async fn serves(status: u16, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move || async move {
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://localhost:{port}")
+    }
+
+    async fn web(address: &str) -> Option<String> {
+        let discovery = Discovery::default();
+        discovery.set_plain("new.example", address);
+        let http = crate::chat::http_client().unwrap();
+        discovery.web_url(&http, "new.example").await
+    }
+
+    #[tokio::test]
+    async fn the_web_address_is_what_the_domain_says() {
+        let at = serves(200, r#"{"api":"chat.localhost:9/.p2/core/"}"#).await;
+        assert_eq!(web(&at).await.as_deref(), Some("http://chat.localhost:9"));
+        // A domain without the document is served at its own address.
+        let at = serves(404, "").await;
+        assert_eq!(web(&at).await.as_deref(), Some(at.as_str()));
+    }
+
+    #[tokio::test]
+    async fn no_web_address_is_made_up_when_the_lookup_fails() {
+        for (status, body) in [
+            (500, ""),
+            (200, "not json"),
+            (200, r#"{"api":"other.example/.p2/core/"}"#),
+        ] {
+            let at = serves(status, body).await;
+            assert_eq!(web(&at).await, None, "{status} {body}");
+        }
+        // Nothing answers.
+        assert_eq!(web("http://localhost:1").await, None);
     }
 }

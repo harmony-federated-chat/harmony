@@ -23,6 +23,19 @@ use harmony_core::{
     migration::{BatchError, ExportArchive, MessageBatch, resign_batch},
 };
 
+/// The page of the web app at `web_url` where the account `new` finishes a move from `old`. It
+/// only fills the form in there: the person confirms. `None` for an address a client may not
+/// open (`address`).
+#[must_use]
+pub fn finish_move_link(web_url: &str, old: &Fid, new: &Fid) -> Option<String> {
+    let base = crate::address::server_address(web_url).ok()?;
+    let mut url = url::Url::parse(&format!("{base}/settings")).ok()?;
+    url.query_pairs_mut()
+        .append_pair("finish-move", &old.to_string())
+        .append_pair("as", &new.to_string());
+    Some(url.into())
+}
+
 /// Answers a challenge string with one key trial per certificate key (core §6.8, §12.1.1).
 ///
 /// # Errors
@@ -669,5 +682,35 @@ mod native {
             part.retain(|b| !b.messages.is_empty());
         }
         parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_link_to_finish_a_move_names_both_accounts() {
+        let old: Fid = "alice@old.example".parse().unwrap();
+        let new: Fid = "alice@new.example".parse().unwrap();
+        assert_eq!(
+            finish_move_link("https://chat.new.example", &old, &new).as_deref(),
+            Some(
+                "https://chat.new.example/settings?finish-move=alice%40old.example&as=alice%40new.example"
+            )
+        );
+        // A server below a path keeps it.
+        assert_eq!(
+            finish_move_link("https://new.example/x", &old, &new).as_deref(),
+            Some(
+                "https://new.example/x/settings?finish-move=alice%40old.example&as=alice%40new.example"
+            )
+        );
+        // Only an address a client may open (`address`).
+        assert_eq!(finish_move_link("http://new.example", &old, &new), None);
+        assert_eq!(
+            finish_move_link("https://u:p@new.example", &old, &new),
+            None
+        );
     }
 }

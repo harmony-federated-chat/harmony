@@ -551,6 +551,11 @@ impl<S: ClientStorage> Registry<S> {
         }
     }
 
+    /// The web address of the server of `domain` ([`Discovery::web_url`]).
+    pub(super) async fn web_url(&self, domain: &str) -> Option<String> {
+        self.discovery.web_url(&self.http, domain).await
+    }
+
     /// The URL to connect to for the chat host `domain`: where service discovery found it, else
     /// the server of that domain.
     async fn chat_url(&self, domain: &str) -> ChatResult<String> {
