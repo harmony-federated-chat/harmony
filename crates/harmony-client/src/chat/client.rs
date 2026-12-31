@@ -412,6 +412,16 @@ impl<S: ClientStorage> ChatClient<S> {
         crate::migration::finish_move_link(&web, old, new)
     }
 
+    /// Where the server of the account `old` is, to finish a move from it: its address need
+    /// not be its domain.
+    ///
+    /// # Errors
+    ///
+    /// A message for the person when the domain cannot say where its server is.
+    pub async fn old_server_url(&self, old: &Fid) -> Result<String, String> {
+        self.registry.old_server(old).await
+    }
+
     /// Where discovery asks about `domain`, over plain HTTP to this machine; for tests only.
     #[doc(hidden)]
     pub fn set_discovery_address(&self, domain: &str, url: &str) {

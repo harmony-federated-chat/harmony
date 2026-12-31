@@ -1089,6 +1089,7 @@ impl ChatClient {
     pub fn finish_account_move(&self, old_account: String) -> js_sys::Promise {
         let (migration, me) = (self.migration(), self.me());
         let (key, serial) = (self.key.clone(), self.cert().serial().clone());
+        let client = self.client.clone();
         future_to_promise(async move {
             let source: Fid = old_account
                 .trim()
@@ -1100,7 +1101,7 @@ impl ChatClient {
             } else {
                 // The old server knows this account only as a guest: prove the key (core §6.8).
                 let host = source.host();
-                let url = format!("https://{host}");
+                let url = client.old_server_url(&source).await.map_err(js_error)?;
                 let guest = harmony_client::federation::FederationClient::new(ChatClient::http())
                     .acquire_fsat(&url, &host, &me, &serial, &key, now_secs())
                     .await

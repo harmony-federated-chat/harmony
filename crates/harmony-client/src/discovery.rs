@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use harmony_core::fid::Fid;
 use serde::Deserialize;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -22,6 +23,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BYTES: usize = 16 * 1024;
 /// Domains come from other people: no more than this many are remembered.
 const CAP: usize = 1024;
+
+/// Why a move cannot be finished when the old server's address cannot be had.
+pub(crate) const OLD_SERVER_UNREACHABLE: &str =
+    "Your old server can't be reached. Try again later.";
 
 type Answer = Arc<AsyncMutex<Option<(String, Instant)>>>;
 
@@ -91,6 +96,21 @@ impl Discovery {
         let found = self.lookup(http, domain).await.ok()??;
         check_server_url(&found).ok()?;
         Some(found)
+    }
+
+    /// The server of the account `old`, which a move is finished at.
+    ///
+    /// # Errors
+    ///
+    /// [`OLD_SERVER_UNREACHABLE`] if its domain cannot say where it is.
+    pub(crate) async fn old_server(
+        &self,
+        http: &reqwest::Client,
+        old: &Fid,
+    ) -> Result<String, String> {
+        self.web_url(http, &old.host())
+            .await
+            .ok_or_else(|| OLD_SERVER_UNREACHABLE.to_owned())
     }
 
     /// What `domain` says of its server; `None` when it could not be asked.
@@ -323,5 +343,29 @@ mod tests {
         }
         // Nothing answers.
         assert_eq!(web("http://localhost:1").await, None);
+    }
+
+    /// Finishing a move asks the old server, which need not be at its domain.
+    #[tokio::test]
+    async fn the_old_server_of_a_move_is_where_its_domain_says() {
+        let old: Fid = "alice@old.example".parse().unwrap();
+        let http = crate::chat::http_client().unwrap();
+        let at = serves(200, r#"{"api":"chat.localhost:9/.p2/core/"}"#).await;
+        let discovery = Discovery::default();
+        discovery.set_plain("old.example", &at);
+        assert_eq!(
+            discovery.old_server(&http, &old).await.as_deref(),
+            Ok("http://chat.localhost:9")
+        );
+        // No answer, or a wrong one: nothing is guessed.
+        let wrong = serves(500, "").await;
+        for at in [wrong.as_str(), "http://localhost:1"] {
+            let discovery = Discovery::default();
+            discovery.set_plain("old.example", at);
+            assert_eq!(
+                discovery.old_server(&http, &old).await,
+                Err(OLD_SERVER_UNREACHABLE.to_owned())
+            );
+        }
     }
 }

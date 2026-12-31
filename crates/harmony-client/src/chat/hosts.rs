@@ -556,6 +556,11 @@ impl<S: ClientStorage> Registry<S> {
         self.discovery.web_url(&self.http, domain).await
     }
 
+    /// The server of the account `old` ([`Discovery::old_server`]).
+    pub(super) async fn old_server(&self, old: &harmony_core::fid::Fid) -> Result<String, String> {
+        self.discovery.old_server(&self.http, old).await
+    }
+
     /// The URL to connect to for the chat host `domain`: where service discovery found it, else
     /// the server of that domain.
     async fn chat_url(&self, domain: &str) -> ChatResult<String> {
