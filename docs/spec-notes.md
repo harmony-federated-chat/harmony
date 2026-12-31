@@ -915,6 +915,20 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
   account deletion the redirect stays and answers 308 (the spec allows 308 or removal).
 - **Key trials.** The challenge is a §4.6 challenge string, single use whatever the outcome; the
   trial body members are those of §6.8. A missing or wrong signature for any listed key is 403.
+- **Moving communities (harmony-chat §8.4).** `PUT /redirect` takes an optional `statement`,
+  checked for its `from`, `to` and size only and kept in `redirects.statement`. The hosts do the
+  checking (`chat/migration.rs`). The client is `ChatClient::bring_communities`.
+  - Not stored with an approval: whether the host knew the signing key before. The approval
+    check covers it, and a server that has the key could make a session first and sign after.
+  - **What remains.** A home server that resets its user to a new root (a root of its own) can
+    sign a move in its user's name at any host that has not pinned that actor's root: hosts pin
+    revocations and root dates only once there are revocations. It can sign in as that user
+    elsewhere today as well, and the reset is visible to members. Cheap ways to narrow it, not
+    built: a host pins the root it first saw for a foreign actor and refuses a move signed under
+    a newer one; or it requires the signing device in `chat_devices` for some days
+    (`created_at`).
+  - A device that is signed out and revoked before the other side finishes makes its statement
+    useless: the move has to be started again.
 - **Re-signing (§12.3).** The "list of keys to verify" is every certificate that signed a
   re-signable message of the old actor (a server cannot know more). `allowedResigningKeys` are
   lowercase hex SHA-256 fingerprints of the hybrid public key, so a grant stays small. The new

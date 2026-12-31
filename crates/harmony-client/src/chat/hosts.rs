@@ -100,6 +100,10 @@ impl TokenSource for FsatSource {
         })
     }
 
+    fn forget_token(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async { *self.cached.lock().await = None })
+    }
+
     fn identity(&self) -> ChatResult<(SigningKey, IdCert)> {
         self.home.identity()
     }

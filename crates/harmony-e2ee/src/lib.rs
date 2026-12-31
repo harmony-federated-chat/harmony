@@ -35,6 +35,7 @@ pub mod expression;
 pub mod group_ext;
 pub mod history;
 pub mod host;
+pub mod move_statement;
 pub mod pairing;
 mod provider;
 pub mod resolver;

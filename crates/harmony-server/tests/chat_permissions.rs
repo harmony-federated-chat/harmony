@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chat_support::{User, World, code};
+use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement};
+use harmony_e2ee::move_statement::MoveStatement;
 use harmony_server::chat::{b64u, now_ms, perms};
 use serde_json::{Value, json};
 
@@ -495,6 +497,44 @@ async fn a_timed_out_member_who_becomes_the_owner_can_write() {
     say(&w, &bob, &c.general, &c.group).await;
 }
 
+/// A confirmed redirect from `old` to `new`, and what `new` sends to take over the memberships:
+/// the move statement of `old`'s device, which is approved.
+async fn moved(w: &World, old: &User, new: &User) -> Value {
+    sqlx::query(
+        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+         VALUES ($1, $2, true, true)",
+    )
+    .bind(&old.fid)
+    .bind(&new.fid)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let at = u64::try_from(now_ms()).unwrap();
+    let root = ApprovalStatement::sign(
+        &old.key,
+        &old.fid,
+        ApprovalKind::Root,
+        Some(&old.session),
+        &old.key.verifying_key(),
+        "first_device",
+        at,
+    )
+    .unwrap();
+    ok(&w
+        .post(old, "/me/approvals", json!({ "statements": [root] }))
+        .await);
+    let statement = MoveStatement::sign(
+        &old.key,
+        &old.fid.parse().unwrap(),
+        &new.fid.parse().unwrap(),
+        &old.session.parse().unwrap(),
+        &old.serial,
+        at,
+    )
+    .unwrap();
+    json!({ "from": old.fid, "statement": statement })
+}
+
 #[tokio::test]
 async fn a_lifted_timeout_stays_lifted_when_memberships_are_moved_again() {
     let w = world!();
@@ -503,17 +543,8 @@ async fn a_lifted_timeout_stays_lifted_when_memberships_are_moved_again() {
     let timeout = |fid: &str| format!("/communities/{}/members/{fid}/timeout", c.id);
     let until = json!({ "until": now_ms() + 3_600_000 });
     ok(&w.put(&alice, &timeout(&bob.fid), until).await);
-    sqlx::query(
-        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
-         VALUES ($1, $2, true, true)",
-    )
-    .bind(&bob.fid)
-    .bind(&bob2.fid)
-    .execute(&w.pool)
-    .await
-    .unwrap();
+    let from = moved(&w, &bob, &bob2).await;
     w.join_roster(&c.group, &bob2, 0).await;
-    let from = json!({ "from": bob.fid });
     ok(&w.post(&bob2, "/migration/memberships", from.clone()).await);
     ok(&w.delete(&alice, &timeout(&bob2.fid)).await);
     ok(&w.post(&bob2, "/migration/memberships", from).await);
@@ -1195,18 +1226,8 @@ async fn moving_memberships_skips_a_community_that_banned_the_new_address() {
             json!({}),
         )
         .await);
-    sqlx::query(
-        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
-         VALUES ($1, $2, true, true)",
-    )
-    .bind(&bob.fid)
-    .bind(&bob2.fid)
-    .execute(&w.pool)
-    .await
-    .unwrap();
-    let (status, body) = w
-        .post(&bob2, "/migration/memberships", json!({ "from": bob.fid }))
-        .await;
+    let from = moved(&w, &bob, &bob2).await;
+    let (status, body) = w.post(&bob2, "/migration/memberships", from).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["communities"], json!([]));
     let (status, _) = w.get(&bob2, &format!("/communities/{}", c.id)).await;

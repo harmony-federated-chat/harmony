@@ -24,6 +24,8 @@ pub enum ChatErrorCode {
     Unauthorized,
     /// `MISSING_PERMISSION`; the bit is in `details.permission`.
     MissingPermission,
+    /// `MOVE_NOT_PROVEN` (§8.4).
+    MoveNotProven,
     /// `BANNED`.
     Banned,
     /// `ROLE_HIERARCHY`.
@@ -85,6 +87,7 @@ impl ChatErrorCode {
             "LIMIT_REACHED" => Self::LimitReached,
             "UNAUTHORIZED" => Self::Unauthorized,
             "MISSING_PERMISSION" => Self::MissingPermission,
+            "MOVE_NOT_PROVEN" => Self::MoveNotProven,
             "BANNED" => Self::Banned,
             "ROLE_HIERARCHY" => Self::RoleHierarchy,
             "NOT_FOUND" => Self::NotFound,

@@ -152,6 +152,11 @@ impl Api {
         Err(ChatError::from_response(status, retry_after, &bytes))
     }
 
+    /// Drops the kept token, after the server refused it.
+    pub(crate) async fn forget_token(&self) {
+        self.tokens.forget_token().await;
+    }
+
     /// A call with an optional JSON body; the answer as JSON (`null` for 204).
     pub(crate) async fn call(
         &self,

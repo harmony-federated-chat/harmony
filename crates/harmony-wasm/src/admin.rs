@@ -25,6 +25,17 @@ use crate::web::js_error;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
+/** What bringCommunities did (harmony-chat §8.4). */
+export interface Brought {
+  moved: number;
+  /** Servers that could not be asked or refused. */
+  failed: string[];
+  /** Communities whose federation policy shuts this account's server out. */
+  refused: number;
+  /** The move has to be started again at the old account. */
+  restart: boolean;
+}
+
 /** A persona of the account (core §8), without its secret. */
 export interface PersonaRecord {
   pid: string;
@@ -1051,6 +1062,7 @@ impl ChatClient {
     pub fn request_account_move(&self, new_account: String) -> js_sys::Promise {
         let (migration, me) = (self.migration(), self.me());
         let (key, serial) = (self.key.clone(), self.cert().serial().clone());
+        let session = self.cert().session_id().cloned();
         future_to_promise(async move {
             let target: Fid = new_account
                 .trim()
@@ -1060,8 +1072,9 @@ impl ChatClient {
             if target == me {
                 return Err(js_error("That is this account. Enter your new one."));
             }
+            let session = session.ok_or_else(|| js_error("This sign-in has no session."))?;
             let status = migration?
-                .request_redirect(&me, &target, &[(serial, &key)])
+                .request_redirect(&me, &target, &session, &[(serial, &key)])
                 .await
                 .map_err(login_error)?;
             Ok(JsValue::from_str(&status))
@@ -1117,6 +1130,21 @@ impl ChatClient {
             }
             .map_err(login_error)?;
             Ok(JsValue::from_str(&status))
+        })
+    }
+
+    /// After a finished move: the communities, roles and ownership of `old_account` come to
+    /// this one (harmony-chat §8.4). Resolves to what came and what did not; calling it again
+    /// is harmless.
+    #[wasm_bindgen(js_name = bringCommunities, unchecked_return_type = "Promise<Brought>")]
+    pub fn bring_communities(&self, old_account: String) -> js_sys::Promise {
+        let client = self.client.clone();
+        future_to_promise(async move {
+            let old: Fid = old_account
+                .trim()
+                .parse()
+                .map_err(|_| js_error("The old account must look like name@server."))?;
+            json(&client.bring_communities(&old).await)
         })
     }
 }

@@ -21,6 +21,7 @@ pub enum ChatCode {
     LimitReached,
     Unauthorized,
     MissingPermission,
+    MoveNotProven,
     Banned,
     RoleHierarchy,
     NotFound,
@@ -65,6 +66,7 @@ impl ChatCode {
             Self::LimitReached => "LIMIT_REACHED",
             Self::Unauthorized => "UNAUTHORIZED",
             Self::MissingPermission => "MISSING_PERMISSION",
+            Self::MoveNotProven => "MOVE_NOT_PROVEN",
             Self::Banned => "BANNED",
             Self::RoleHierarchy => "ROLE_HIERARCHY",
             Self::NotFound => "NOT_FOUND",
@@ -104,6 +106,7 @@ impl ChatCode {
             | Self::LimitReached => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::MissingPermission
+            | Self::MoveNotProven
             | Self::Banned
             | Self::RoleHierarchy
             | Self::CommunityCreationRestricted

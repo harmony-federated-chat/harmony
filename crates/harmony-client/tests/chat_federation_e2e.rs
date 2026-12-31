@@ -27,6 +27,8 @@ use harmony_client::chat::{
     Event, HostEvent, MessageContent, NewInvite, Space, StaticTokenSource, StatusEmoji,
     StatusUpdate, WebhookPost, post_webhook,
 };
+use harmony_client::login::Hsat;
+use harmony_client::migration::MigrationClient;
 use harmony_core::fid::Fid;
 use harmony_core::session_id::SessionId;
 use harmony_e2ee::approval::Statements;
@@ -242,7 +244,10 @@ struct Trio {
     dave: Client,
     /// Alice (a.test) as her server made her, to sign her persona certificates.
     me: Actor,
-    _nodes: (Node, Node, Node),
+    /// Carol (c.test) as her server made her, and where a.test is served.
+    carol_actor: Actor,
+    url_a: String,
+    nodes: (Node, Node, Node),
 }
 
 async fn trio() -> Option<Trio> {
@@ -277,7 +282,9 @@ async fn trio_with(wrap: impl FnOnce(axum::Router) -> axum::Router) -> Option<Tr
         carol: start("c.test", &carol, &urls, &directory).await,
         dave: start("a.test", &dave, &urls, &directory).await,
         me: alice,
-        _nodes: (a, b, c),
+        carol_actor: carol,
+        url_a: urls["a.test"].clone(),
+        nodes: (a, b, c),
     })
 }
 
@@ -4664,4 +4671,133 @@ async fn a_server_that_never_answers_a_key_count_does_not_stop_sending() {
     .expect("the message waits for the key count")
     .unwrap();
     alice_c.close();
+}
+
+/// A community of `owner`'s server that `member` joins with an invite.
+async fn joined(
+    owner: &ChatClient<MemoryStore>,
+    member: &ChatClient<MemoryStore>,
+    host: &str,
+    name: &str,
+) -> String {
+    let view = owner.create_community(name).await.unwrap();
+    let invite = owner
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    member.accept_invite_on(host, &invite.code).await.unwrap();
+    view.community.id
+}
+
+/// Communities come along when an account moves (§8.4): alice (a.test) moves to carol
+/// (c.test). Bob's server can be made to fail, or to claim a community of another server.
+#[tokio::test(flavor = "multi_thread")]
+async fn communities_come_along_when_an_account_moves() {
+    use axum::response::IntoResponse;
+    // 0: as it is; 1: moving memberships fails; 2: the answer claims `claim`.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let claim = Arc::new(RwLock::new(String::new()));
+    let (m, c) = (Arc::clone(&mode), Arc::clone(&claim));
+    let wrap = move |router: axum::Router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let (mode, claim) = (Arc::clone(&m), Arc::clone(&c));
+                async move {
+                    let asked = request.uri().path().ends_with("/migration/memberships");
+                    match mode.load(Ordering::SeqCst) {
+                        1 if asked => axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        2 if asked => {
+                            let id = claim.read().unwrap().clone();
+                            axum::Json(serde_json::json!({ "communities": [id, "../x"] }))
+                                .into_response()
+                        }
+                        _ => next.run(request).await,
+                    }
+                }
+            },
+        ))
+    };
+    let Some(trio) = Box::pin(trio_with(wrap)).await else {
+        return;
+    };
+    let (alice, bob, carol) = (&trio.alice.0, &trio.bob.0, &trio.carol.0);
+    let home = alice.create_community("Home").await.unwrap().community.id;
+    let away = joined(bob, alice, "b.test", "Away").await;
+    let old: Fid = "alice@a.test".parse().unwrap();
+
+    // Without a confirmed move there is nothing to say.
+    let early = carol.bring_communities(&old).await;
+    assert_eq!((early.moved, early.failed), (0, vec!["a.test".to_owned()]));
+    let (a, _, c) = &trio.nodes;
+    move_account(a, &trio.url_a, &trio.me, &trio.carol_actor).await;
+
+    // A move started before there were statements.
+    sqlx::query("UPDATE redirects SET statement = NULL")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let unsigned = carol.bring_communities(&old).await;
+    assert!(unsigned.restart && unsigned.moved == 0, "{unsigned:?}");
+    move_account(a, &trio.url_a, &trio.me, &trio.carol_actor).await;
+
+    mode.store(1, Ordering::SeqCst);
+    let part = carol.bring_communities(&old).await;
+    assert_eq!(part.moved, 1, "{part:?}");
+    assert_eq!(part.failed, ["b.test"]);
+    assert!(!part.restart);
+
+    // It claims a community of a.test for itself: not listed under b.test.
+    home.clone_into(&mut claim.write().unwrap());
+    mode.store(2, Ordering::SeqCst);
+    let lied = carol.bring_communities(&old).await;
+    assert_eq!(lied.moved, 0, "{lied:?}");
+    let spaces = carol.list_spaces().await.unwrap();
+    assert!(
+        !spaces.iter().any(|s| s.host == "b.test" && s.id == home),
+        "{spaces:?}"
+    );
+
+    mode.store(0, Ordering::SeqCst);
+    let rest = carol.bring_communities(&old).await;
+    assert_eq!((rest.moved, rest.failed.len()), (1, 0), "{rest:?}");
+    let spaces = carol.list_spaces().await.unwrap();
+    for (host, id) in [("a.test", &home), ("b.test", &away)] {
+        assert!(
+            spaces.iter().any(|s| s.host == host && s.id == *id),
+            "{spaces:?}"
+        );
+    }
+    let mine = carol.list_communities().await.unwrap();
+    assert!(mine.iter().any(|c| c.id == home) && mine.iter().any(|c| c.id == away));
+    let again = carol.bring_communities(&old).await;
+    assert_eq!((again.moved, again.failed.len()), (0, 0), "{again:?}");
+
+    // Moved on its host, but never listed: the next call lists it.
+    sqlx::query("DELETE FROM chat_spaces WHERE fid = 'carol@c.test'")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let found = carol.bring_communities(&old).await;
+    assert_eq!((found.moved, found.failed.len()), (2, 0), "{found:?}");
+}
+
+/// The account `old` of `node` moves to `new`: both sides, as the apps do it.
+async fn move_account(node: &Node, url: &str, old: &Actor, new: &Actor) {
+    let http = reqwest::Client::new();
+    let source = MigrationClient::new(http.clone(), url, Hsat::new(old.hsat.clone())).unwrap();
+    source
+        .request_redirect(
+            &old.fid,
+            &new.fid,
+            &old.session_id,
+            &[(old.cert.serial().clone(), &old.key)],
+        )
+        .await
+        .unwrap();
+    let guest = Hsat::new(fed_support::fsat(node, new).await);
+    MigrationClient::new(http, url, guest)
+        .unwrap()
+        .confirm_redirect(&old.fid)
+        .await
+        .unwrap();
 }

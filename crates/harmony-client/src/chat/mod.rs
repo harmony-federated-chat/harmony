@@ -21,6 +21,7 @@ mod approval;
 mod auth;
 mod automod;
 mod backup;
+mod bring;
 mod client;
 mod dm;
 mod dm_request;
@@ -57,6 +58,7 @@ pub use automod::{
     CompiledRules, ContentRule, ContentRules, MAX_PATTERN_CHARS, MAX_PATTERNS, MAX_RULES,
     RuleAction, RuleKind,
 };
+pub use bring::Brought;
 pub use client::{
     ChatClient, ChatClientConfig, ChatEvents, MessagePage, MessageQuery, SessionEvent,
 };

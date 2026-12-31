@@ -3,8 +3,13 @@
 
 //! Chat and core migrations (core §12, harmony-chat §8).
 //!
-//! - `POST /migration/memberships` (§8.4): the new actor of a confirmed redirect takes over the
-//!   old actor's memberships, roles, ownership and read states on this host.
+//! - `GET /migration/spaces?from=` (§8.4), asked at the old actor's home server: the new actor
+//!   of the confirmed redirect learns which communities and servers to ask, and gets the move
+//!   statement the old actor signed.
+//! - `POST /migration/memberships` (§8.4): the new actor takes over the old actor's memberships,
+//!   roles, ownership and read states on this host. The host requires the confirmed redirect and
+//!   the statement, signed by an approved device of the old actor; what is taken over comes from
+//!   its own database only.
 //! - [`ChatMigration`]: the hooks the core migration routes call. Chat messages are E2EE
 //!   envelopes tied to their community, so they are not exported or re-signed (§8.1: "community
 //!   messages cannot be imported elsewhere"); deleting an account removes what the account has
@@ -12,16 +17,23 @@
 
 use std::sync::Arc;
 
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    routing::{get, post},
+};
 use harmony_core::fid::Fid;
+use harmony_e2ee::move_statement::MoveStatement;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    access,
+    access, approvals,
     auth::{Caller, ChatJson},
+    certs::CertLookup,
     error::{ChatCode, ChatError, ChatResult},
     handle::ChatHandle,
+    ids::now_ms,
     model::CommunityRow,
     perms, scope,
     state::ChatState,
@@ -32,12 +44,111 @@ use crate::{
 };
 
 pub(crate) fn routes() -> Router<ChatState> {
-    Router::new().route("/migration/memberships", post(memberships))
+    Router::new()
+        .route("/migration/spaces", get(spaces))
+        .route("/migration/memberships", post(memberships))
 }
 
 #[derive(Deserialize)]
 struct Body {
     from: String,
+    /// The move statement of `from` (§8.4).
+    #[serde(default)]
+    statement: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct SpacesQuery {
+    from: String,
+}
+
+/// `GET /migration/spaces?from=FID`, for the target of the confirmed redirect from `from`, an
+/// actor of this server: `{ "items": [ { "host", "id" } ], "statement": {...} | null }`.
+/// Everybody else gets the same answer whatever there is to know about `from`.
+async fn spaces(
+    State(state): State<ChatState>,
+    caller: Caller,
+    Query(query): Query<SpacesQuery>,
+) -> ChatResult<Json<Value>> {
+    let from: Fid = query
+        .from
+        .parse()
+        .map_err(|_| ChatError::validation("from", "not a federation ID"))?;
+    if !from.host().eq_ignore_ascii_case(&state.config().domain) {
+        return Err(ChatError::validation("from", "not an actor of this server"));
+    }
+    let from = from.to_string();
+    let redirect = RedirectRepo::new(state.pool().clone())
+        .get(&from)
+        .await?
+        .filter(|r| r.active() && r.target == caller.fid);
+    if redirect.is_none() || !access::server_admits(&state, &caller.fid) {
+        return Err(ChatError::missing_permission("a confirmed redirect"));
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT host, id FROM chat_spaces WHERE fid = $1 AND kind = 'community' \
+         UNION SELECT $2, community_id FROM chat_members WHERE fid = $1 ORDER BY 1, 2",
+    )
+    .bind(&from)
+    .bind(&state.config().domain)
+    .fetch_all(state.pool())
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(host, id)| json!({ "host": host, "id": id }))
+        .collect();
+    let statement = RedirectRepo::new(state.pool().clone())
+        .statement(&from)
+        .await?;
+    Ok(Json(json!({ "items": items, "statement": statement })))
+}
+
+fn not_proven(why: &str) -> ChatError {
+    ChatError::new(ChatCode::MoveNotProven, why)
+}
+
+/// That `from` itself says it moves to `to`: a statement naming both, recent, and signed by one
+/// of its approved devices. A redirect alone is only its home server's word.
+async fn prove(
+    state: &ChatState,
+    from: &Fid,
+    to: &str,
+    statement: Option<Value>,
+) -> ChatResult<()> {
+    let statement: MoveStatement = statement
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| not_proven("there is no move statement: start the move again"))?;
+    let from = from.to_string();
+    let now = u64::try_from(now_ms()).unwrap_or_default();
+    if !statement.covers(&from, to, now) {
+        return Err(not_proven("the statement is for another move, or too old"));
+    }
+    let key = match state
+        .certs()
+        .lookup(&from, &statement.session_id, &statement.serial)
+        .await
+    {
+        CertLookup::Verified(key) => key,
+        CertLookup::Unverifiable => {
+            return Err(ChatError::new(
+                ChatCode::CertUnverifiable,
+                "the certificate cannot be verified right now",
+            ));
+        }
+        CertLookup::Rejected => return Err(not_proven("the signer's certificate is not valid")),
+    };
+    statement
+        .verify_by(&key)
+        .map_err(|_| not_proven("the statement's signature does not verify"))?;
+    let approved = approvals::current(state, &from)
+        .await?
+        .is_some_and(|set| set.is_device_approved(&statement.session_id, &key));
+    if !approved {
+        return Err(not_proven(
+            "the statement is not signed by an approved device of the old account",
+        ));
+    }
+    Ok(())
 }
 
 /// The target of the confirmed redirect from `from`, asked at `from`'s home server.
@@ -59,7 +170,9 @@ async fn redirect_target(state: &ChatState, from: &Fid) -> ChatResult<Option<Str
     }
 }
 
-/// `POST /migration/memberships`: `{ "from": FID }` answers `{ "communities": [id] }`.
+/// `POST /migration/memberships`: `{ "from": FID, "statement": {...} }` answers
+/// `{ "communities": [id], "refused": [id] }`, the latter those whose federation policy shuts
+/// the caller's server out.
 async fn memberships(
     State(state): State<ChatState>,
     caller: Caller,
@@ -75,16 +188,22 @@ async fn memberships(
     if redirect_target(&state, &from).await?.as_deref() != Some(caller.fid.as_str()) {
         return Err(ChatError::missing_permission("a confirmed redirect"));
     }
-    let moved = transfer(&state, &from.to_string(), &caller.fid).await?;
+    prove(&state, &from, &caller.fid, body.statement).await?;
+    let (moved, refused) = transfer(&state, &from.to_string(), &caller.fid).await?;
     // The old actor's devices leave the groups, the new actor's join (§8.1).
     scope::reconcile_actor(&state, &from.to_string()).await?;
     scope::reconcile_actor(&state, &caller.fid).await?;
-    Ok(Json(json!({ "communities": moved })))
+    Ok(Json(json!({ "communities": moved, "refused": refused })))
 }
 
 /// Moves memberships, roles, ownership and read states from `old` to `new` in the communities
-/// where `new` is not a member yet and not banned. Returns those communities.
-async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<String>> {
+/// where `new` is not a member yet, not banned and admitted by the federation policy. Returns
+/// those communities, and those the policy kept back.
+async fn transfer(
+    state: &ChatState,
+    old: &str,
+    new: &str,
+) -> ChatResult<(Vec<String>, Vec<String>)> {
     if !access::server_admits(state, new) {
         return Err(ChatError::missing_permission("FEDERATION"));
     }
@@ -98,14 +217,34 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
     .bind(new)
     .fetch_all(&mut *tx)
     .await?;
-    let mut moving = Vec::new();
+    let (mut moving, mut refused) = (Vec::new(), Vec::new());
     for community in communities {
         let row: CommunityRow =
             sqlx::query_as("SELECT * FROM chat_communities WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(&community)
                 .fetch_one(&mut *tx)
                 .await?;
-        if row.owner != old || access::policy_allows(state, &row, new).is_ok() {
+        if access::policy_allows(state, &row, new).is_err() {
+            refused.push(community);
+            continue;
+        }
+        // A role or the membership may be taken away at this moment: wait for that, so that
+        // what is copied is what is left. Roles first, as a role change holds those.
+        sqlx::query(
+            "SELECT 1 FROM chat_member_roles WHERE community_id = $1 AND fid = $2 FOR UPDATE",
+        )
+        .bind(&community)
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+        let member = sqlx::query(
+            "SELECT 1 FROM chat_members WHERE community_id = $1 AND fid = $2 FOR UPDATE",
+        )
+        .bind(&community)
+        .bind(old)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if member.is_some() {
             moving.push(community);
         }
     }
@@ -172,7 +311,7 @@ async fn transfer(state: &ChatState, old: &str, new: &str) -> ChatResult<Vec<Str
     for community in &communities {
         state.presence().unfocus(old, community);
     }
-    Ok(communities)
+    Ok((communities, refused))
 }
 
 /// What chat does for core migrations.

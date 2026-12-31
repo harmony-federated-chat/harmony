@@ -933,7 +933,7 @@ pub(crate) async fn check_if_due(
         tokio::spawn(async move { check_in_background(&state, &fid).await });
         return Ok(());
     }
-    check_foreign(state, fid).await
+    check_foreign(state, fid).await.map(drop)
 }
 
 /// The certificate of a device of `fid` was invalidated: if the actor is a foreign one, asks a
@@ -950,6 +950,21 @@ pub(crate) fn ask_after_invalidation(state: &ChatState, fid: &str) {
             check_in_background(&state, &fid).await;
         }
     });
+}
+
+/// The approved devices of `fid` as they are now, asked of its provider for a foreign actor.
+/// `None` without an approval root.
+pub(crate) async fn current(state: &ChatState, fid: &str) -> ChatResult<Option<ApprovalSet>> {
+    if is_local(state, fid) {
+        let statements = Statements::from_items(&load(state.pool(), fid).await?);
+        return Ok(ApprovalSet::evaluate(fid, &statements, &View::at(clock())));
+    }
+    check_foreign(state, fid).await?.ok_or_else(|| {
+        ChatError::new(
+            ChatCode::Unavailable,
+            "the old account's device approvals cannot be fetched",
+        )
+    })
 }
 
 async fn check_in_background(state: &ChatState, fid: &str) {
@@ -974,26 +989,26 @@ async fn claim(state: &ChatState, fid: &str, every: i64) -> ChatResult<bool> {
 }
 
 /// Asks the provider of a foreign actor for its statements and updates the actor's devices on
-/// this host. Without an answer everything stays as it is.
-async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
+/// this host. Without an answer everything stays as it is, and `None` is returned.
+async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<Option<Option<ApprovalSet>>> {
     let Ok(parsed) = fid.parse::<Fid>() else {
-        return Ok(());
+        return Ok(Some(None));
     };
     // A blocked server is asked nothing.
     if !super::access::server_admits(state, fid) {
-        return Ok(());
+        return Ok(Some(None));
     }
     let peers = state.federation().resolver.peers();
     let answer = match peers.device_approvals(&parsed).await {
         Ok(v) => v,
         Err(err) => {
             tracing::debug!(%fid, %err, "cannot fetch device approvals");
-            return Ok(());
+            return Ok(None);
         }
     };
     let Some(items) = answer["items"].as_array() else {
         tracing::debug!(%fid, "an answer without device approvals");
-        return Ok(());
+        return Ok(None);
     };
     let statements = Statements::from_items(items);
 
@@ -1026,7 +1041,7 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
         let date = i64::try_from(s.root_issued_at).unwrap_or(i64::MAX);
         if known.as_ref().is_some_and(|(at, ..)| date < *at) {
             tracing::warn!(%fid, "device approvals from before a newer root");
-            return Ok(());
+            return Ok(Some(None));
         }
         if !s.overfull().is_empty() || s.is_crowded() {
             // No honest provider has so many. Which one is not kept must not be up to it.
@@ -1050,7 +1065,8 @@ async fn check_foreign(state: &ChatState, fid: &str) -> ChatResult<()> {
     }
     let changed = flag(&mut tx, fid, set.as_ref()).await?;
     tx.commit().await?;
-    announce(state, fid, &changed, false).await
+    announce(state, fid, &changed, false).await?;
+    Ok(Some(set))
 }
 
 /// The `device.add` event of a local device (spec §6.3.4): what the prompt on the actor's

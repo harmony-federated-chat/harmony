@@ -52,6 +52,7 @@ async fn seed(host: &Node, actor: &Actor, texts: &[&str]) {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn an_actor_moves_between_servers_with_the_sdk() {
     let mesh = Arc::new(Mesh::default());
     let Some(a) = Node::with_open_sensitive("a.test", &mesh, &[]).await else {
@@ -70,7 +71,12 @@ async fn an_actor_moves_between_servers_with_the_sdk() {
     // Redirect: the source proves its keys, the target confirms with an FSAT.
     let at_a = MigrationClient::new(http.clone(), &url_a, Hsat::new(old.hsat.clone())).unwrap();
     let status = at_a
-        .request_redirect(&old.fid, &new.fid, &[(old.cert.serial().clone(), &old.key)])
+        .request_redirect(
+            &old.fid,
+            &new.fid,
+            &old.session_id,
+            &[(old.cert.serial().clone(), &old.key)],
+        )
         .await
         .unwrap();
     assert_eq!(status, "confirmedBySource");

@@ -102,6 +102,7 @@ pub const VERSION: &str = "0.1.0";
 /// Every route: method and path relative to [`BASE_PATH`]. Listed in the capabilities response.
 pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/server"),
+    ("GET", "/migration/spaces"),
     ("POST", "/migration/memberships"),
     ("GET", "/actors/{fid}/profile"),
     ("PATCH", "/me/profile"),

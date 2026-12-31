@@ -172,6 +172,8 @@ async fn update(
             "removed": had.difference(&wanted).collect::<Vec<_>>(),
         }));
         let mut tx = state.pool().begin().await?;
+        // Not while the member moves to another account (§8.4).
+        hold_community(&mut tx, &id).await?;
         sqlx::query("DELETE FROM chat_member_roles WHERE community_id = $1 AND fid = $2")
             .bind(&id)
             .bind(&fid)

@@ -15,10 +15,14 @@ use axum::http::StatusCode;
 use fed_support::{Actor, BASE, Mesh, Node, fsat};
 use harmony_core::{
     challenge::{ChallengeString, KeyTrialRequest},
+    fid::Fid,
+    keys::SigningKey,
     migration::{
         AccessProperties, BatchMessage, ExportArchive, MessageBatch, ResigningKey, resign_batch,
     },
 };
+use harmony_e2ee::approval::{ApprovalKind, ApprovalStatement};
+use harmony_e2ee::move_statement::MoveStatement;
 use harmony_server::{identity::now_secs, migration::MessageRepo};
 use serde_json::{Value, json};
 
@@ -1181,6 +1185,7 @@ async fn chat_memberships_follow_a_confirmed_redirect_and_deleted_accounts_leave
     let old = a.actor("alice").await;
     let new = b.actor("alice2").await;
     let new_token = fsat(&a, &new).await;
+    approve(&a, &old).await;
     let (s, community) = a
         .call(
             "POST",
@@ -1191,15 +1196,16 @@ async fn chat_memberships_follow_a_confirmed_redirect_and_deleted_accounts_leave
         .await;
     assert_eq!(s, StatusCode::CREATED, "{community}");
     let id = community["community"]["id"].as_str().unwrap().to_owned();
+    let signed = statement(&old, &new, now_ms());
     let take = |token: String| {
         let a = &a;
-        let from = old.fid.to_string();
+        let body = json!({ "from": old.fid, "statement": signed });
         async move {
             a.call(
                 "POST",
                 &format!("{CHAT}/migration/memberships"),
                 Some(&token),
-                Some(json!({ "from": from })),
+                Some(body),
             )
             .await
         }
@@ -1399,6 +1405,9 @@ async fn the_host_asks_the_foreign_home_server_for_the_redirect_of_from() {
     let old = a.actor("alice").await;
     let new = b.actor("alice2").await;
     let other = b.actor("mallory").await;
+    // b.test has seen the old actor, and its provider serves its approvals.
+    approve(&a, &old).await;
+    fsat(&b, &old).await;
     seed_community(
         &b,
         "c1",
@@ -1406,16 +1415,17 @@ async fn the_host_asks_the_foreign_home_server_for_the_redirect_of_from() {
         &[("boss@b.test", 1, true), (&old.fid.to_string(), 2, false)],
     )
     .await;
+    let signed = statement(&old, &new, now_ms());
     let take = |caller: &Actor| {
         let b = &b;
-        let from = old.fid.to_string();
+        let body = json!({ "from": old.fid, "statement": signed });
         let hsat = caller.hsat.clone();
         async move {
             b.call(
                 "POST",
                 &format!("{CHAT}/migration/memberships"),
                 Some(&hsat),
-                Some(json!({ "from": from })),
+                Some(body),
             )
             .await
         }
@@ -1781,4 +1791,435 @@ async fn an_actor_runs_one_import_at_a_time() {
     third.chunk(&[0; 10]).await;
     third.chunk(&[]).await;
     assert_eq!(third.status().await, 422, "not an archive, but it was read");
+}
+
+// ----- Moving communities along (harmony-chat §8.4) -----
+
+fn now_ms() -> u64 {
+    now_secs() * 1000
+}
+
+/// `actor`'s device publishes its approval root at its own server.
+async fn approve(home: &Node, actor: &Actor) {
+    let root = ApprovalStatement::sign(
+        &actor.key,
+        &actor.fid.to_string(),
+        ApprovalKind::Root,
+        Some(actor.session_id.as_str()),
+        &actor.key.verifying_key(),
+        "first_device",
+        now_ms(),
+    )
+    .unwrap();
+    let (s, body) = home
+        .call(
+            "POST",
+            &format!("{CHAT}/me/approvals"),
+            Some(&actor.hsat),
+            Some(json!({ "statements": [root] })),
+        )
+        .await;
+    assert!(s.is_success(), "{s} {body}");
+}
+
+/// The statement of `old`'s device that it moves to `new`.
+fn statement(old: &Actor, new: &Actor, at: u64) -> Value {
+    signed_by(old, &old.key, &new.fid, at)
+}
+
+fn signed_by(old: &Actor, key: &SigningKey, to: &Fid, at: u64) -> Value {
+    serde_json::to_value(
+        MoveStatement::sign(
+            key,
+            &old.fid,
+            to,
+            &old.session_id,
+            &old.cert.serial().to_decimal(),
+            at,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+async fn take(host: &Node, token: &str, from: &Fid, statement: Value) -> (StatusCode, Value) {
+    host.call(
+        "POST",
+        &format!("{CHAT}/migration/memberships"),
+        Some(token),
+        Some(json!({ "from": from, "statement": statement })),
+    )
+    .await
+}
+
+fn refused(answer: &(StatusCode, Value)) {
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
+    assert_eq!(answer.1["error"]["code"], "MOVE_NOT_PROVEN", "{}", answer.1);
+}
+
+/// The old actor on a.test, the new one on b.test, the move confirmed, and on b.test the
+/// community `c1` where the old actor is an admin beside its owner.
+struct Moved {
+    a: Node,
+    b: Node,
+    mesh: Arc<Mesh>,
+    old: Actor,
+    new: Actor,
+    old_fid: String,
+    new_fid: String,
+}
+
+async fn moved() -> Option<Moved> {
+    let mesh = Arc::new(Mesh::default());
+    let a = Node::with_header_sensitive("a.test", &mesh, &[]).await?;
+    let b = Node::with_header_sensitive("b.test", &mesh, &[]).await?;
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    approve(&a, &old).await;
+    fsat(&b, &old).await;
+    let (old_fid, new_fid) = (old.fid.to_string(), new.fid.to_string());
+    seed_community(
+        &b,
+        "c1",
+        "boss@b.test",
+        &[("boss@b.test", 1, true), (&old_fid, 2, true)],
+    )
+    .await;
+    let token = fsat(&a, &new).await;
+    redirect(&a, &old, &new, &token).await;
+    Some(Moved {
+        a,
+        b,
+        mesh,
+        old,
+        new,
+        old_fid,
+        new_fid,
+    })
+}
+
+async fn roles_of(host: &Node, fid: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT role_id FROM chat_member_roles WHERE fid = $1 ORDER BY role_id")
+        .bind(fid)
+        .fetch_all(&host.pool)
+        .await
+        .unwrap()
+}
+
+async fn member(host: &Node, fid: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_members WHERE fid = $1)")
+        .bind(fid)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap()
+}
+
+async fn sql(host: &Node, query: &str, fid: &str) {
+    sqlx::query(query)
+        .bind(fid)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_move_without_the_old_devices_statement_gives_nothing() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let token = w.new.hsat.clone();
+    let from = &w.old.fid;
+    let good = statement(&w.old, &w.new, now_ms());
+    // None: the home server's redirect alone is not enough.
+    let answer = take(&w.b, &token, from, Value::Null).await;
+    refused(&answer);
+    // Signed by a key that is not the device's.
+    let stranger = w.b.actor("stranger").await;
+    let forged = signed_by(&w.old, &stranger.key, &w.new.fid, now_ms());
+    refused(&take(&w.b, &token, from, forged).await);
+    // For another target.
+    let other = signed_by(&w.old, &w.old.key, &stranger.fid, now_ms());
+    refused(&take(&w.b, &token, from, other.clone()).await);
+    // ... also with the target's name changed to fit.
+    let mut changed = other;
+    changed["to"] = json!(w.new_fid);
+    refused(&take(&w.b, &token, from, changed).await);
+    // A changed time, an old one and one from the future.
+    let mut changed = good.clone();
+    changed["issued_at"] = json!(now_ms() - 1000);
+    refused(&take(&w.b, &token, from, changed).await);
+    for at in [now_ms() - 31 * 86_400_000, now_ms() + 3_600_000] {
+        refused(&take(&w.b, &token, from, statement(&w.old, &w.new, at)).await);
+    }
+    // The statement of another account, replayed for this one.
+    let bob = w.a.actor("bob").await;
+    approve(&w.a, &bob).await;
+    refused(&take(&w.b, &token, from, statement(&bob, &w.new, now_ms())).await);
+    // Somebody else of the target's server, or nobody, with the real statement.
+    let (s, _) = take(&w.b, &stranger.hsat, from, good.clone()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = take(&w.b, "no-token", from, good.clone()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(member(&w.b, &w.old_fid).await && !member(&w.b, &w.new_fid).await);
+    // The real one.
+    let (s, body) = take(&w.b, &token, from, good).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!(["c1"]));
+}
+
+#[tokio::test]
+async fn a_session_the_old_home_server_made_itself_cannot_sign_a_move() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    // The server gives its user another session with a certificate and a key of its own.
+    let made = w.a.actor("alice").await;
+    assert_eq!(made.fid, w.old.fid);
+    assert_ne!(made.session_id, w.old.session_id);
+    fsat(&w.b, &made).await;
+    let forged = statement(&made, &w.new, now_ms());
+    refused(&take(&w.b, &w.new.hsat, &w.old.fid, forged).await);
+    assert!(!member(&w.b, &w.new_fid).await);
+    // The home server cannot answer for approvals: not a yes.
+    w.mesh.set_down("a.test", true);
+    let (s, _) = take(
+        &w.b,
+        &w.new.hsat,
+        &w.old.fid,
+        statement(&w.old, &w.new, now_ms()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_move_gives_the_old_accounts_roles_and_nothing_else() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    // c2: the new account is a member already, without the old one's role. c3: a plain member.
+    seed_community(
+        &w.b,
+        "c2",
+        "boss@b.test",
+        &[
+            ("boss@b.test", 1, true),
+            (&w.old_fid, 2, true),
+            (&w.new_fid, 3, false),
+        ],
+    )
+    .await;
+    seed_community(
+        &w.b,
+        "c3",
+        "boss@b.test",
+        &[("boss@b.test", 1, true), (&w.old_fid, 2, false)],
+    )
+    .await;
+    sql(&w.b, "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by) VALUES ('c3', $1, 9999999999999, 'boss@b.test')", &w.old_fid).await;
+    let good = statement(&w.old, &w.new, now_ms());
+    // What the request claims besides is not read.
+    let (s, body) =
+        w.b.call(
+            "POST",
+            &format!("{CHAT}/migration/memberships"),
+            Some(&w.new.hsat),
+            Some(
+                json!({ "from": w.old_fid, "statement": good, "roles": ["c3-admin"],
+                "communities": ["c2"], "owner": true }),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!(["c1", "c3"]));
+    assert_eq!(roles_of(&w.b, &w.new_fid).await, ["c1-admin"]);
+    let timed: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_member_timeouts WHERE fid = $1")
+        .bind(&w.new_fid)
+        .fetch_one(&w.b.pool)
+        .await
+        .unwrap();
+    assert_eq!(timed, 1, "the timeout follows");
+    let owner: String = sqlx::query_scalar("SELECT owner FROM chat_communities WHERE id = 'c1'")
+        .fetch_one(&w.b.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, "boss@b.test");
+    // Again, and after what the old account had was given back to it and taken away.
+    assert_eq!(
+        take(&w.b, &w.new.hsat, &w.old.fid, good.clone()).await.1["communities"],
+        json!([])
+    );
+    sql(
+        &w.b,
+        "DELETE FROM chat_member_roles WHERE fid = $1",
+        &w.new_fid,
+    )
+    .await;
+    assert_eq!(
+        take(&w.b, &w.new.hsat, &w.old.fid, good).await.1["communities"],
+        json!([])
+    );
+    assert_eq!(roles_of(&w.b, &w.new_fid).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn what_is_taken_from_the_old_account_while_it_moves_stays_taken() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    seed_community(
+        &w.b,
+        "c2",
+        "boss@b.test",
+        &[("boss@b.test", 1, true), (&w.old_fid, 2, false)],
+    )
+    .await;
+    // A role of c1 and the membership of c2 are being removed, not yet committed.
+    let mut tx = w.b.pool.begin().await.unwrap();
+    for query in [
+        "DELETE FROM chat_member_roles WHERE community_id = 'c1' AND fid = $1",
+        "DELETE FROM chat_members WHERE community_id = 'c2' AND fid = $1",
+    ] {
+        sqlx::query(query)
+            .bind(&w.old_fid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let later = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tx.commit().await.unwrap();
+    };
+    let signed = statement(&w.old, &w.new, now_ms());
+    let (answer, ()) = tokio::join!(take(&w.b, &w.new.hsat, &w.old.fid, signed), later);
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    assert_eq!(answer.1["communities"], json!(["c1"]));
+    assert_eq!(roles_of(&w.b, &w.new_fid).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_community_that_shuts_the_new_server_out_keeps_the_old_membership() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    // c1 is on b.test, where the new actor lives: on a.test a community that admits nobody else.
+    seed_community(
+        &w.a,
+        "c9",
+        "boss@a.test",
+        &[("boss@a.test", 1, true), (&w.old_fid, 2, true)],
+    )
+    .await;
+    sql(
+        &w.a,
+        "UPDATE chat_communities SET federation_policy = $1::jsonb WHERE id = 'c9'",
+        r#"{"mode":"allowlist","servers":[]}"#,
+    )
+    .await;
+    let token = fsat(&w.a, &w.new).await;
+    let (s, body) = take(
+        &w.a,
+        &token,
+        &w.old.fid,
+        statement(&w.old, &w.new, now_ms()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!([]));
+    assert_eq!(body["refused"], json!(["c9"]));
+    assert!(member(&w.a, &w.old_fid).await && !member(&w.a, &w.new_fid).await);
+}
+
+#[tokio::test]
+async fn only_the_target_of_a_confirmed_move_is_told_where_the_old_actor_is() {
+    let Some((a, b)) = pair(&[]).await else {
+        return;
+    };
+    let old = a.actor("alice").await;
+    let new = b.actor("alice2").await;
+    let other = b.actor("mallory").await;
+    let nosy = a.actor("eve").await;
+    let token = fsat(&a, &new).await;
+    let outsider = fsat(&a, &other).await;
+    let old_fid = old.fid.to_string();
+    seed_community(
+        &a,
+        "c1",
+        "boss@a.test",
+        &[("boss@a.test", 1, true), (&old_fid, 2, false)],
+    )
+    .await;
+    let id = "01JGABCDEFGHJKMNPQRSTVWXYZ";
+    for (host, position) in [("b.test", 0), ("a.test", 1)] {
+        let id = if host == "a.test" { "c1" } else { id };
+        sqlx::query("INSERT INTO chat_spaces (fid, key, host, kind, id, position) VALUES ($1, $2, $3, 'community', $4, $5)")
+            .bind(&old_fid)
+            .bind(format!("{host}/{id}"))
+            .bind(host)
+            .bind(id)
+            .bind(position)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+    }
+    let ask = |who: &str, from: &str| {
+        let a = &a;
+        let path = format!("{CHAT}/migration/spaces?from={from}");
+        let who = who.to_owned();
+        async move { a.call("GET", &path, Some(&who), None).await }
+    };
+    // Before: not even the target.
+    let before = ask(&token, &old_fid).await;
+    assert_eq!(before.0, StatusCode::FORBIDDEN, "{}", before.1);
+    assert_eq!(ask(&token, "nobody@a.test").await, before);
+    redirect(&a, &old, &new, &token).await;
+    let (s, body) = ask(&token, &old_fid).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"],
+        json!([{ "host": "a.test", "id": "c1" }, { "host": "b.test", "id": id }])
+    );
+    assert_eq!(body["statement"], Value::Null, "this redirect has none");
+    // Others get exactly what they would get for an account that does not exist.
+    for who in [&outsider, &nosy.hsat, &old.hsat] {
+        assert_eq!(ask(who, &old_fid).await, before);
+        assert_eq!(ask(who, "nobody@a.test").await, before);
+    }
+    assert_eq!(ask(&token, "alice@b.test").await.0, StatusCode::BAD_REQUEST);
+    // The statement goes with the redirect to its target.
+    approve(&a, &old).await;
+    let signed = statement(&old, &new, now_ms());
+    let (s, start) = post_json(&a, "/redirect", &old.hsat, json!({ "target": new.fid })).await;
+    assert_eq!(s, StatusCode::OK, "{start}");
+    let challenge = start["challenge"].as_str().unwrap();
+    let done = |statement: Value| {
+        json!({ "target": new.fid, "challenge": challenge,
+            "trials": trials(&old, challenge, "a.test"), "statement": statement })
+    };
+    let wrong = signed_by(&old, &old.key, &other.fid, now_ms());
+    let (s, _) = a
+        .call(
+            "PUT",
+            &format!("{BASE}/redirect"),
+            Some(&old.hsat),
+            Some(done(wrong)),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, body) = a
+        .call(
+            "PUT",
+            &format!("{BASE}/redirect"),
+            Some(&old.hsat),
+            Some(done(signed.clone())),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(ask(&token, &old_fid).await.1["statement"], signed);
+    // Removed: nothing is told any more.
+    let (s, _) = a
+        .call("DELETE", &format!("{BASE}/redirect"), Some(&old.hsat), None)
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(ask(&token, &old_fid).await, before);
 }

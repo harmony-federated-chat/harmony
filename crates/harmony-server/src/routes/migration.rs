@@ -279,7 +279,13 @@ struct RedirectComplete {
     target: String,
     challenge: String,
     trials: Vec<KeyTrialRequest>,
+    /// The source's signed move statement (harmony-chat §8.4), which hosts check. Kept as it is.
+    #[serde(default)]
+    statement: Option<Value>,
 }
+
+/// The largest move statement, in bytes of JSON.
+const MAX_STATEMENT: usize = 16 * 1024;
 
 /// `POST /redirect`: the source asks for a redirect to `target`; the answer lists the keys to
 /// prove and the challenge string to sign (§12.2.1).
@@ -343,6 +349,13 @@ async fn redirect_complete(
 ) -> Result<Json<Value>, ApiError> {
     let (fid, session) = caller(&state, &headers).await?;
     let target = parse_fid("target", &body.target)?;
+    // Before the challenge is used up.
+    if let Some(statement) = &body.statement {
+        let names = statement["from"] == json!(fid) && statement["to"] == json!(target);
+        if !names || statement.to_string().len() > MAX_STATEMENT {
+            return Err(invalid("statement", "not a statement of this move"));
+        }
+    }
     let repo = RedirectRepo::new(state.pool.clone());
     if repo
         .get(&fid.to_string())
@@ -379,6 +392,9 @@ async fn redirect_complete(
         {
             return Err(unproven(missing));
         }
+    }
+    if let Some(statement) = &body.statement {
+        repo.set_statement(&fid.to_string(), statement).await?;
     }
     let row = repo
         .confirm_source(&fid.to_string(), &target.to_string())

@@ -92,13 +92,46 @@ impl RedirectRepo {
                source_confirmed = redirects.source_confirmed AND redirects.target_fid = $2, \
                target_confirmed = redirects.target_confirmed AND redirects.target_fid = $2 OR EXISTS \
                  (SELECT 1 FROM redirect_confirmations WHERE source_fid = $1 AND target_fid = $2), \
-               target_fid = $2, updated_at = now()",
+               target_fid = $2, updated_at = now(), \
+               statement = CASE WHEN redirects.target_fid = $2 THEN redirects.statement END",
         )
         .bind(source)
         .bind(target)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Keeps the source's move statement with its redirect.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn set_statement(
+        &self,
+        source: &str,
+        statement: &serde_json::Value,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE redirects SET statement = $2 WHERE source_fid = $1")
+            .bind(source)
+            .bind(statement)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The move statement of `source`'s redirect.
+    ///
+    /// # Errors
+    ///
+    /// The database error.
+    pub async fn statement(&self, source: &str) -> Result<Option<serde_json::Value>, sqlx::Error> {
+        let kept: Option<Option<serde_json::Value>> =
+            sqlx::query_scalar("SELECT statement FROM redirects WHERE source_fid = $1")
+                .bind(source)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(kept.flatten())
     }
 
     /// The source's key trial passed.

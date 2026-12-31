@@ -103,6 +103,8 @@ mod native {
     use crate::login::{Hsat, LoginError, StepUpPrompt};
     use crate::services::authed;
     use harmony_core::certs::{IdCert, Serial};
+    use harmony_core::session_id::SessionId;
+    use harmony_e2ee::move_statement::MoveStatement;
 
     const CORE: &str = "/.p2/core/v1";
     const RAWR: &str = "/.p2/core/resource";
@@ -233,7 +235,9 @@ mod native {
         // ----- Redirects (§12.2.1) -----
 
         /// The source side: asks for a redirect to `target` and passes the key trial with the
-        /// keys of all the actor's active certificates (`keys`: serial and key of each).
+        /// keys of all the actor's active certificates (`keys`: serial and key of each), with
+        /// the move statement (harmony-chat §8.4) signed by the first one, the key of the
+        /// device `session_id`. Communities only move along if that device is approved.
         /// Returns the status (`confirmedBySource` or `active`).
         ///
         /// # Errors
@@ -244,8 +248,19 @@ mod native {
             &self,
             source: &Fid,
             target: &Fid,
+            session_id: &SessionId,
             keys: &[(Serial, &SigningKey)],
         ) -> Result<String, LoginError> {
+            let (serial, key) = keys.first().ok_or_else(|| protocol("no key"))?;
+            let statement = MoveStatement::sign(
+                key,
+                source,
+                target,
+                session_id,
+                &serial.to_decimal(),
+                crate::chat::now_ms(),
+            )
+            .map_err(protocol)?;
             let start = self
                 .json(Method::POST, "/redirect", &json!({ "target": target }))
                 .await?;
@@ -257,7 +272,8 @@ mod native {
                 .json(
                     Method::PUT,
                     "/redirect",
-                    &json!({ "target": target, "challenge": challenge, "trials": trials }),
+                    &json!({ "target": target, "challenge": challenge, "trials": trials,
+                        "statement": statement }),
                 )
                 .await?;
             Ok(done["status"].as_str().unwrap_or_default().to_owned())
