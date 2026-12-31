@@ -7897,6 +7897,51 @@ async fn a_commit_that_never_reached_the_host_is_posted_again() {
 
 // ---- a store that fails or never answers ---------------------------------------------
 
+/// A message leaves the device only once the key it used up is noted, and a send ends when
+/// something never lets go of the keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_needs_its_keys_stored_and_free() {
+    let Some(mut w) = World::new().await else {
+        return;
+    };
+    let fid = w.actor();
+    let dev = w.unbooted_device_as(&fid, format!("s{}", hex(6)));
+    let inner = Arc::new(harmony_e2ee::MemoryStore::new());
+    let (alice, _events, writes) = start_flaky(&w, &dev, &inner).await;
+    let view = alice.create_community("Keys").await.unwrap();
+    let general = &view.channels.iter().find(|c| c.kind == "text").unwrap().id;
+    alice.send_text(general, "first").await.unwrap();
+    writes.store(FAILS, Ordering::SeqCst);
+    alice.send_text(general, "not stored").await.unwrap_err();
+    writes.store(WRITES, Ordering::SeqCst);
+    assert!(alice.waiting_sends().is_empty());
+
+    let waits = alice.send_text(general, "waits");
+    let held = alice.hold_keys(async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(alice.waiting_sends()[0].at, "keys");
+        assert!(alice.keys_in_use());
+        std::future::pending::<()>().await;
+    });
+    let sent = tokio::select! {
+        () = held => unreachable!(),
+        sent = async {
+            // After the keys are taken.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::timeout(Duration::from_secs(30), waits).await
+        } => sent.expect("the send ends"),
+    };
+    assert!(matches!(sent, Err(ChatError::Timeout(_))), "{sent:?}");
+
+    let page = alice
+        .list_messages(general, &MessageQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1, "only the first was posted");
+    alice.send_text(general, "goes again").await.unwrap();
+    alice.close();
+}
+
 /// Alice, on a store that can be made to fail, with a community and its group, and Bob not in
 /// it yet. Then her writes go wrong as `mode` says while Bob accepts the invite.
 async fn commit_with_a_bad_store(mode: u8) {

@@ -55,6 +55,39 @@ pub(crate) async fn sleep(duration: Duration) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+/// Lets others run during long work. Natively that work has threads of its own.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn breathe() {
+    std::future::ready(()).await;
+}
+
+/// Lets the page draw, answer the user and store the keys during long work: goes back to the
+/// event loop if that was not done for `BREATH` ms. Not with `setTimeout`, which waits at least
+/// 4 ms, and up to a minute while the page is not shown.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn breathe() {
+    const BREATH: u64 = 10;
+    thread_local! {
+        static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    if unix_ms().abs_diff(LAST.get()) < BREATH {
+        return;
+    }
+    if let Ok(channel) = web_sys::MessageChannel::new() {
+        let port = channel.port1();
+        let promise = js_sys::Promise::new(&mut |resolve, _| port.set_onmessage(Some(&resolve)));
+        if channel
+            .port2()
+            .post_message(&wasm_bindgen::JsValue::NULL)
+            .is_ok()
+        {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        }
+        port.close();
+    }
+    LAST.set(unix_ms());
+}
+
 /// Runs `future` for at most `duration`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn timeout<F: Future>(

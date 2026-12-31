@@ -20,7 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use harmony_client::chat::{Persist, Saved};
 use harmony_e2ee::{MemoryStore, Storage, StorageError};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, watch};
 
 use crate::keystore::{KeyStore, KeyStoreError, LocalBoxFuture, StoredSession};
 
@@ -47,6 +47,10 @@ pub trait Cipher {
 
 /// Where the records are: text values by key.
 pub trait Backend {
+    /// The pause of the writer of an [`EngineStore`] between two writes nobody waits for.
+    fn rest(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
     /// The value under `key`, if any.
     fn get<'a>(&'a self, key: &'a str)
     -> LocalBoxFuture<'a, Result<Option<String>, KeyStoreError>>;
@@ -407,7 +411,7 @@ pub fn engine_record(fid: &str, session_id: &str) -> String {
     format!("{ENGINE}{fid}/{session_id}")
 }
 
-/// What the writer has done: how many exports it handled, and its last error.
+/// What the writer has done: how many saves it handled, and its last error.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Written {
     count: u64,
@@ -418,22 +422,57 @@ struct Written {
 
 /// The storage of the encryption engine: the state in memory, written to an
 /// [`EncryptedStore`] record after every change. [`Persist::persist`] is synchronous and the
-/// store is not, so `persist` hands a snapshot to a writer task ([`EngineStore::open`]) that
-/// writes them in order, skipping a snapshot when a newer one is already waiting.
-/// [`EngineStore::flush`] waits for the writes.
+/// store is not, so `persist` only tells a writer task ([`EngineStore::open`]) that there is
+/// something to write. The writer takes a copy of the state when its turn comes, one for all the
+/// saves until then: the state is large, and a page of messages saves hundreds of times without
+/// a pause. [`EngineStore::flush`] waits for the writes.
 #[derive(Debug)]
 pub struct EngineStore {
-    inner: MemoryStore,
-    writes: mpsc::UnboundedSender<Vec<u8>>,
+    writes: watch::Sender<()>,
     flusher: Flusher,
+}
+
+/// How many saves a copy of the state has, and the copy.
+type StateCopy = (u64, Result<Vec<u8>, StorageError>);
+
+/// What an [`EngineStore`], its [`Flusher`]s and its writer share.
+#[derive(Debug, Default)]
+struct Shared {
+    state: MemoryStore,
+    /// How many saves were asked for.
+    queued: AtomicU64,
+    /// Nothing more is taken to be written.
+    stopped: AtomicBool,
+    /// The state at the close, if it was not written yet, and the saves it has.
+    closing: Mutex<Option<StateCopy>>,
+    /// The next write is not to wait.
+    wanted: Notify,
+    #[cfg(test)]
+    copies: AtomicU64,
+}
+
+impl Shared {
+    /// The state to write now, and how many saves it has.
+    fn copy(&self) -> StateCopy {
+        let closing = lock(&self.closing).take();
+        closing.unwrap_or_else(|| {
+            #[cfg(test)]
+            self.copies.fetch_add(1, Ordering::SeqCst);
+            (self.queued.load(Ordering::SeqCst), self.state.export())
+        })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Waits for the writes of an [`EngineStore`], also once the engine owns the store.
 #[derive(Clone, Debug)]
 pub struct Flusher {
-    queued: Arc<AtomicU64>,
-    /// Nothing more is taken to be written.
-    stopped: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     written: Arc<Mutex<watch::Receiver<Written>>>,
 }
 
@@ -444,12 +483,11 @@ impl Flusher {
     ///
     /// If the last write failed or the writer is gone.
     pub async fn flush(&self) -> Result<(), KeyStoreError> {
-        let target = self.queued.load(Ordering::SeqCst);
-        let mut written = self
-            .written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let target = self.shared.queued.load(Ordering::SeqCst);
+        let mut written = lock(&self.written).clone();
+        if written.borrow().count < target {
+            self.shared.wanted.notify_one();
+        }
         let state = written
             .wait_for(|w| w.count >= target)
             .await
@@ -465,18 +503,19 @@ impl Flusher {
     ///
     /// As [`Self::flush`].
     pub async fn close(&self) -> Result<(), KeyStoreError> {
-        self.stopped.store(true, Ordering::SeqCst);
+        if !self.shared.stopped.swap(true, Ordering::SeqCst)
+            && lock(&self.written).borrow().count < self.shared.queued.load(Ordering::SeqCst)
+        {
+            let copy = self.shared.copy();
+            *lock(&self.shared.closing) = Some(copy);
+        }
         self.flush().await
     }
 
     /// Waits until the store is refused because another one wrote the record; `false` if it
     /// ends without that.
     pub async fn refused(&self) -> bool {
-        let mut written = self
-            .written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut written = lock(&self.written).clone();
         written.wait_for(|w| w.refused).await.is_ok()
     }
 }
@@ -493,33 +532,44 @@ impl EngineStore {
         store: std::rc::Rc<EncryptedStore<C, B>>,
         name: String,
     ) -> Result<(Self, impl Future<Output = ()>), KeyStoreError> {
-        let (inner, mut last) = match store.counted(&name).await? {
+        let (state, mut last) = match store.counted(&name).await? {
             Some((bytes, n)) => (
                 MemoryStore::import(&bytes).map_err(|e| KeyStoreError(e.0))?,
                 n,
             ),
             None => (MemoryStore::new(), 0),
         };
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopped);
-        let (snapshots, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let shared = Arc::new(Shared {
+            state,
+            ..Shared::default()
+        });
+        let (ask, mut asked) = watch::channel(());
         let (done, written) = watch::channel(Written::default());
+        let flusher = Flusher {
+            shared: Arc::clone(&shared),
+            written: Arc::new(Mutex::new(written)),
+        };
         let writer = async move {
             let mut written = Written::default();
             // What was sent since the last write that succeeded: an error does not say that
             // nothing was written.
             let mut unsure = Vec::new();
-            while let Some(mut bytes) = rx.recv().await {
-                written.count += 1;
-                // Only the newest state matters.
-                while let Ok(newer) = rx.try_recv() {
-                    bytes = newer;
-                    written.count += 1;
+            while asked.changed().await.is_ok() {
+                let (count, copy) = shared.copy();
+                if count == written.count {
+                    // The close took it along.
+                    continue;
                 }
+                written.count = count;
                 if !written.refused {
-                    let put = store
-                        .put_next(&gone_of(&name), &name, &bytes, &mut last, &mut unsure)
-                        .await;
+                    let put = match copy {
+                        Ok(bytes) => {
+                            store
+                                .put_next(&gone_of(&name), &name, &bytes, &mut last, &mut unsure)
+                                .await
+                        }
+                        Err(e) => Err(KeyStoreError(e.0)),
+                    };
                     written.error = match put {
                         Ok(Put::Stored) => {
                             last += 1;
@@ -529,25 +579,27 @@ impl EngineStore {
                         Ok(Put::Guarded) => Some("this device was signed out".to_owned()),
                         Ok(Put::Newer) => {
                             written.refused = true;
-                            stop.store(true, Ordering::SeqCst);
+                            shared.stopped.store(true, Ordering::SeqCst);
                             Some(TAKEN.to_owned())
                         }
                         Err(e) => Some(e.0),
                     };
                 }
                 let _ = done.send(written.clone());
+                tokio::select! {
+                    biased;
+                    () = shared.wanted.notified() => {}
+                    () = store.backend.rest() => {}
+                }
             }
         };
-        let store = Self {
-            inner,
-            writes: snapshots,
-            flusher: Flusher {
-                queued: Arc::new(AtomicU64::new(0)),
-                stopped,
-                written: Arc::new(Mutex::new(written)),
+        Ok((
+            Self {
+                writes: ask,
+                flusher,
             },
-        };
-        Ok((store, writer))
+            writer,
+        ))
     }
 
     /// Waits until everything persisted so far is written.
@@ -568,20 +620,25 @@ impl EngineStore {
 
 impl Persist for EngineStore {
     fn persist(&self) -> Result<(), StorageError> {
-        if self.flusher.stopped.load(Ordering::SeqCst) {
+        self.persist_soon()?;
+        self.flusher.shared.wanted.notify_one();
+        Ok(())
+    }
+
+    fn persist_soon(&self) -> Result<(), StorageError> {
+        if self.flusher.shared.stopped.load(Ordering::SeqCst) {
             return Err(StorageError("the engine store is closed".into()));
         }
-        let bytes = self.inner.export()?;
-        self.flusher.queued.fetch_add(1, Ordering::SeqCst);
+        self.flusher.shared.queued.fetch_add(1, Ordering::SeqCst);
         self.writes
-            .send(bytes)
+            .send(())
             .map_err(|_| StorageError("the engine store's writer stopped".into()))
     }
 
     fn saved(&self) -> Saved {
         let flusher = self.flusher.clone();
         // What comes after the close is not stored.
-        let closed = flusher.stopped.load(Ordering::SeqCst);
+        let closed = flusher.shared.stopped.load(Ordering::SeqCst);
         Box::pin(async move {
             flusher.flush().await.map_err(|e| StorageError(e.0))?;
             if closed {
@@ -596,23 +653,23 @@ impl Storage for EngineStore {
     type Mls = <MemoryStore as Storage>::Mls;
 
     fn mls(&self) -> &Self::Mls {
-        self.inner.mls()
+        self.flusher.shared.state.mls()
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        self.inner.get(key)
+        self.flusher.shared.state.get(key)
     }
 
     fn put(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
-        self.inner.put(key, value)
+        self.flusher.shared.state.put(key, value)
     }
 
     fn delete(&self, key: &str) -> Result<(), StorageError> {
-        self.inner.delete(key)
+        self.flusher.shared.state.delete(key)
     }
 
     fn scan(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
-        self.inner.scan(prefix)
+        self.flusher.shared.state.scan(prefix)
     }
 }
 
@@ -624,6 +681,9 @@ pub struct MemoryBackend {
     reads: std::cell::Cell<usize>,
     /// The next counted write is stored and reports an error all the same.
     fail_after_write: std::cell::Cell<bool>,
+    /// [`Backend::rest`] does not end.
+    #[cfg(test)]
+    never_rested: std::cell::Cell<bool>,
 }
 
 impl MemoryBackend {
@@ -659,6 +719,15 @@ impl MemoryBackend {
 }
 
 impl Backend for MemoryBackend {
+    #[cfg(test)]
+    fn rest(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            if self.never_rested.get() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -752,6 +821,10 @@ impl Backend for MemoryBackend {
 }
 
 impl<B: Backend> Backend for std::rc::Rc<B> {
+    fn rest(&self) -> LocalBoxFuture<'_, ()> {
+        (**self).rest()
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,
@@ -991,6 +1064,70 @@ pub(crate) mod tests {
             assert!(matches!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         }
         assert!(backend.raw("e").is_some());
+    }
+
+    #[test]
+    fn many_saves_in_one_go_make_one_copy_of_the_state() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = Rc::new(store(&SealKey::generate(), &backend));
+        let (engine, writer) = ready(EngineStore::open(Rc::clone(&s), "e".into())).unwrap();
+        let mut writer = std::pin::pin!(writer);
+        let mut cx = Context::from_waker(Waker::noop());
+        for i in 0..200_u8 {
+            engine.put("k", &[i]).unwrap();
+            engine.persist().unwrap();
+        }
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        ready(engine.flush()).unwrap();
+        assert_eq!(engine.flusher.shared.copies.load(Ordering::SeqCst), 1);
+        let (again, _writer) = ready(EngineStore::open(s, "e".into())).unwrap();
+        assert_eq!(again.get("k").unwrap().unwrap(), [199]);
+    }
+
+    #[test]
+    fn the_writer_rests_between_two_writes_unless_somebody_waits() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = Rc::new(store(&SealKey::generate(), &backend));
+        let (engine, writer) = ready(EngineStore::open(s, "e".into())).unwrap();
+        let mut writer = std::pin::pin!(writer);
+        let mut cx = Context::from_waker(Waker::noop());
+        let copies = |e: &EngineStore| e.flusher.shared.copies.load(Ordering::SeqCst);
+        backend.never_rested.set(true);
+        engine.persist_soon().unwrap();
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(copies(&engine), 1, "the first is written at once");
+        engine.persist_soon().unwrap();
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(copies(&engine), 1, "the next waits");
+        let mut saved = engine.saved();
+        assert!(saved.as_mut().poll(&mut cx).is_pending());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(copies(&engine), 2);
+        assert!(matches!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        // What others may depend on does not wait.
+        engine.persist().unwrap();
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(copies(&engine), 3);
+    }
+
+    #[test]
+    fn what_comes_after_the_close_is_not_stored() {
+        let backend = Rc::new(MemoryBackend::default());
+        let s = Rc::new(store(&SealKey::generate(), &backend));
+        let (engine, writer) = ready(EngineStore::open(Rc::clone(&s), "e".into())).unwrap();
+        let mut writer = std::pin::pin!(writer);
+        let mut cx = Context::from_waker(Waker::noop());
+        engine.put("k", b"before").unwrap();
+        engine.persist().unwrap();
+        let flusher = engine.flusher();
+        let mut close = std::pin::pin!(flusher.close());
+        assert!(close.as_mut().poll(&mut cx).is_pending());
+        engine.put("k", b"after").unwrap();
+        assert!(engine.persist().is_err());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(close.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        let (again, _writer) = ready(EngineStore::open(s, "e".into())).unwrap();
+        assert_eq!(again.get("k").unwrap().unwrap(), b"before");
     }
 
     /// The records of the device of `session`, with its engine store running.

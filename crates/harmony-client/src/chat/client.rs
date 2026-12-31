@@ -38,6 +38,7 @@ use super::model::{
     ReadReceiptPrefs, ReadState, Role, ServerInfo, Space,
 };
 use super::renew::{RenewEvent, Renewals, RenewingTokenSource};
+use super::sends;
 use super::spaces::UnavailableHost;
 use super::threads::SendTarget;
 use crate::gateway::{GatewayClientConfig, MaybeSend};
@@ -49,6 +50,11 @@ const PAGE_ROUNDS: u32 = 8;
 const PAGE_LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// After this long a send that still waits for the keys says so in the log.
 const SLOW_SEND: Duration = Duration::from_secs(10);
+/// How much longer it then waits. Whoever holds the keys for ever does not keep the user waiting
+/// as well: the send fails, and nothing of it has left the device.
+const KEYS_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a page waits for its turn to be read.
+const READING_TURN: Duration = Duration::from_secs(3);
 
 /// How long a send waits for the channel's group to take it. Whoever is to change the group may
 /// have gone while holding its lease, which only after 30 s goes to another device (§4.4.2),
@@ -365,6 +371,31 @@ impl<S: ClientStorage> ChatClient<S> {
             .page_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    /// Waits until the key storage is free. If this does not end, nothing that needs a key does.
+    pub async fn keys_free(&self) {
+        drop(self.inner.engine.lock().await);
+    }
+
+    /// Whether something uses the key storage right now.
+    #[must_use]
+    pub fn keys_in_use(&self) -> bool {
+        self.inner.engine.try_lock().is_err()
+    }
+
+    /// The sends under way and what they wait for.
+    #[must_use]
+    pub fn waiting_sends(&self) -> Vec<super::WaitingSend> {
+        let hosts = self.registry.all();
+        hosts.iter().flat_map(|h| h.sends.waiting()).collect()
+    }
+
+    /// Holds the key storage while `until` runs; for tests only.
+    #[doc(hidden)]
+    pub async fn hold_keys(&self, until: impl Future<Output = ()>) {
+        let _held = self.inner.engine.lock().await;
+        until.await;
     }
 
     /// Changes how long a request to a host opened from now on may take; for tests only.
@@ -1783,6 +1814,8 @@ impl<S: ClientStorage> ChatClient<S> {
                 None,
             )
             .await?;
+        // Without its turn after a while: another page may wait for the server.
+        let _turn = crate::rt::timeout(READING_TURN, host.reading.lock()).await;
         let mut items = Vec::new();
         let mut kept = Vec::new();
         let mut tried = Vec::new();
@@ -1915,10 +1948,13 @@ impl<S: ClientStorage> ChatClient<S> {
         let mut waits: u64 = 0;
         // Refusals that only mean "not yet" do not count while this has not run out.
         let since = Instant::now();
+        let sending = host.sends.begin();
         let mut tries: u64 = 0;
         while tries < 12 {
             tries += 1;
+            sending.waits_for(sends::GROUP);
             let gid = host.channel_group(channel_id).await?;
+            sending.waits_for(sends::KEYS);
             let built = match host.expected_group_and_lock(channel_id) {
                 // Not for more people than it was written for. Whoever sends again knows.
                 Some((_, false)) if was_private => {
@@ -1936,18 +1972,32 @@ impl<S: ClientStorage> ChatClient<S> {
                         tracing::warn!(
                             "a message has waited 10 seconds for the keys: something else holds them"
                         );
-                        lock.await
+                        crate::rt::timeout(KEYS_PATIENCE, lock).await.map_err(|_| {
+                            ChatError::Timeout("the keys of this device are in use".into())
+                        })?
                     };
                     host.note_expected(&engine, &expected);
                     let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
-                    let _ = engine.storage().persist();
-                    r
+                    // The message has used up its key: if that were forgotten, the next one would
+                    // use the same, and nobody could read it.
+                    r.map(|envelope| (envelope, Inner::save_for_good(&engine)))
                 }
                 None => Err(E2eeError::GroupMismatch),
             };
             let envelope = match built {
-                Ok(e) => e,
-                Err(E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing) => {
+                Ok((envelope, saved)) => {
+                    sending.waits_for(sends::STORE);
+                    saved.await?;
+                    envelope
+                }
+                Err(
+                    err @ (E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing),
+                ) => {
+                    sending.waits_for(match err {
+                        E2eeError::NotMember => "NotMember",
+                        E2eeError::UnknownGroup => "UnknownGroup",
+                        _ => "KeyMissing",
+                    });
                     // Not in the group yet: the welcome is on its way. On a slow server or phone
                     // that takes a while.
                     if since.elapsed() < SEND_PATIENCE {
@@ -1959,6 +2009,7 @@ impl<S: ClientStorage> ChatClient<S> {
                 // The channel's permissions and its group change one after the other. If they do
                 // not come to fit, the host names a group that is not the channel's.
                 Err(E2eeError::GroupMismatch) if misfits < GROUP_NEWS_TRIES => {
+                    sending.waits_for("GroupMismatch");
                     misfits += 1;
                     tries -= 1;
                     host.group_news().await;
@@ -1977,6 +2028,11 @@ impl<S: ClientStorage> ChatClient<S> {
                 // for a member that is still to be looked at again.
                 // Whoever left the community gets a little longer: then the user is told.
                 Err(err @ (E2eeError::NotApproved(_) | E2eeError::CertPending)) => {
+                    sending.waits_for(if matches!(err, E2eeError::CertPending) {
+                        "CertPending"
+                    } else {
+                        "NotApproved"
+                    });
                     if held >= 25 && host.quiet_for(&gid).await.is_none() {
                         return Err(err.into());
                     }
@@ -2009,6 +2065,7 @@ impl<S: ClientStorage> ChatClient<S> {
             if let (Some(Value::Object(add)), Value::Object(base)) = (extra, &mut body) {
                 base.extend(add.clone());
             }
+            sending.waits_for(sends::POST);
             match host.api.call(method.clone(), path, &[], Some(&body)).await {
                 Ok(v) => return Ok(v),
                 Err(ChatError::Api {
@@ -2023,6 +2080,7 @@ impl<S: ClientStorage> ChatClient<S> {
                     if let Some(g) = details["group_id"].as_str() {
                         host.set_group(channel_id, g);
                     }
+                    sending.waits_for(sends::COMMITS);
                     host.catch_up(&envelope.group_id).await?;
                     // The group is being changed, and whoever is to do that may be slow,
                     // however fast this device is. The other refusals get 12 tries.

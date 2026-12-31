@@ -232,6 +232,10 @@ pub(crate) struct Inner<S: ClientStorage> {
     arrived: AtomicU64,
     /// A wait while a page is read, for tests ([`super::client::ChatClient::set_page_pause`]).
     pub(super) page_pause: StdMutex<Option<Duration>>,
+    /// Held while a page is read: several at once would each take as long as all of them.
+    pub(super) reading: Mutex<()>,
+    /// The sends under way.
+    pub(super) sends: super::sends::Sends,
     /// Messages of devices that are not known to be approved.
     pub(super) senders: super::senders::Senders,
     /// Who is in the communities, as far as the application and the host were asked.
@@ -505,6 +509,8 @@ impl<S: ClientStorage> Inner<S> {
             targets: StdMutex::default(),
             arrived: AtomicU64::new(0),
             page_pause: StdMutex::default(),
+            reading: Mutex::default(),
+            sends: super::sends::Sends::default(),
             late_edits: StdMutex::default(),
             senders: super::senders::Senders::default(),
             told: StdMutex::default(),
@@ -849,6 +855,13 @@ impl<S: ClientStorage> Inner<S> {
 
     pub(crate) fn save(engine: &E2eeEngine<S>) {
         if let Err(err) = engine.storage().persist() {
+            tracing::error!(%err, "cannot persist the key storage");
+        }
+    }
+
+    /// Like [`Self::save`], for what reading a message changed ([`Persist::persist_soon`]).
+    fn save_soon(engine: &E2eeEngine<S>) {
+        if let Err(err) = engine.storage().persist_soon() {
             tracing::error!(%err, "cannot persist the key storage");
         }
     }
@@ -3569,10 +3582,11 @@ impl<S: ClientStorage> Inner<S> {
     // ---- messages ------------------------------------------------------------
 
     pub(crate) async fn decrypt(&self, env: &Envelope) -> Decrypted {
+        crate::rt::breathe().await;
         let (decrypted, proven) = {
             let mut engine = self.engine.lock().await;
             let d = engine.decrypt(env, &*self.resolver);
-            Self::save(&engine);
+            Self::save_soon(&engine);
             (d, engine.take_key_proven())
         };
         // A key that a message has proven may go to the vault now.

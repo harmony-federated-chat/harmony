@@ -1337,6 +1337,22 @@ chat_methods! {
         Ok(JsValue::UNDEFINED)
     };
 
+    /// Resolves once the keys are free to use. If it does not, the client is stuck.
+    "keysFree" fn keys_free() -> "Promise<void>" = |c| {
+        c.keys_free().await;
+        Ok(JsValue::UNDEFINED)
+    };
+
+    /// What the client is waiting for, for a report of a hang: neither content nor ids.
+    "waiting" fn waiting() -> "Promise<{ keysInUse: boolean; sends: { ms: number; at: string }[] }>" = |c| {
+        let sends: Vec<_> = c
+            .waiting_sends()
+            .iter()
+            .map(|s| serde_json::json!({"ms": u64::try_from(s.since.as_millis()).unwrap_or(u64::MAX), "at": s.at}))
+            .collect();
+        json(&serde_json::json!({"keysInUse": c.keys_in_use(), "sends": sends}))
+    };
+
     /// Tells the channel's members this account is typing (they see it for a few seconds).
     "sendTyping" fn send_typing(channel: String) -> "Promise<void>" = |c| {
         c.typing(&channel).await.map_err(chat_error)?;

@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Server: a new member's device, or that of an account that has just moved, joins the encryption groups by itself when no other member is connected. It waited up to some minutes for a member whose app was closed a moment ago, and messages failed meanwhile. A connected member is also asked before one that is gone.
+- Client library and web bindings: reading a page of messages copied all keys of the device for every message, and kept every copy until the page was read. With many keys a phone was busy for seconds or ran out of memory; after that nothing more could be sent or read until the app was started again. The keys are copied once per write, and the page can be used while messages are read.
+- Client library: a message is sent only once the key that it used is stored, and a send that cannot get at the keys for 20 seconds fails instead of waiting for ever.
+- Client library: the key file is not written again when nothing in it has changed.
 - Client library: the prompt to approve a new device comes back when that device asks again, and after a time without a connection. It was only shown at the app's start and at the sign-in itself.
 - Server: a DM whose encryption group was not made is asked for again (on connect, on accept and by the sweep), instead of staying unusable for good.
 - Server: a second message request for the same conversation takes the place of the first instead of showing up beside it, and accepting or ignoring one does the same to older duplicates.
