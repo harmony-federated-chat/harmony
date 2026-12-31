@@ -40,6 +40,10 @@ function committed(transaction) {
   });
 }
 
+export function rest(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function open_db(name) {
   const idb = globalThis.indexedDB;
   if (!idb) {
@@ -189,6 +193,7 @@ export async function open(db, aad, sealed) {
 }
 "#)]
 extern "C" {
+    fn rest(ms: u32) -> js_sys::Promise;
     fn open_db(name: &str) -> js_sys::Promise;
     fn get(db: &JsValue, key: &str) -> js_sys::Promise;
     fn put(db: &JsValue, key: &str, value: &str) -> js_sys::Promise;
@@ -219,7 +224,17 @@ pub struct IdbBackend {
     db: JsValue,
 }
 
+/// How long the writer of the keys rests, in milliseconds. A copy of all keys takes a phone a
+/// noticeable part of this.
+const REST: u32 = 250;
+
 impl Backend for IdbBackend {
+    fn rest(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async {
+            let _ = JsFuture::from(rest(REST)).await;
+        })
+    }
+
     fn get<'a>(
         &'a self,
         key: &'a str,

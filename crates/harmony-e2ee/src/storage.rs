@@ -11,9 +11,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
+use base64::display::Base64Display;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openmls_memory_storage::MemoryStorage;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::B64;
 
@@ -70,10 +72,26 @@ pub struct MemoryStore {
     records: RwLock<BTreeMap<String, Vec<u8>>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Snapshot {
     mls: Vec<(B64, B64)>,
     records: Vec<(String, B64)>,
+}
+
+/// [`Snapshot`] of a state that stays where it is.
+#[derive(Serialize)]
+struct Borrowed<'a> {
+    mls: Vec<(B64Ref<'a>, B64Ref<'a>)>,
+    records: Vec<(&'a str, B64Ref<'a>)>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct B64Ref<'a>(&'a [u8]);
+
+impl Serialize for B64Ref<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&Base64Display::new(self.0, &URL_SAFE_NO_PAD))
+    }
 }
 
 fn poisoned<T>(_: T) -> StorageError {
@@ -94,19 +112,21 @@ impl MemoryStore {
     /// If a lock is poisoned.
     pub fn export(&self) -> Result<Vec<u8>, StorageError> {
         let mls = self.mls.values.read().map_err(poisoned)?;
-        let mut mls: Vec<(B64, B64)> = mls
-            .iter()
-            .map(|(k, v)| (B64(k.clone()), B64(v.clone())))
+        let mut mls: Vec<_> = mls.iter().map(|(k, v)| (B64Ref(k), B64Ref(v))).collect();
+        mls.sort_unstable();
+        let records = self.records.read().map_err(poisoned)?;
+        let records: Vec<_> = (records.iter())
+            .map(|(k, v)| (k.as_str(), B64Ref(v)))
             .collect();
-        mls.sort();
-        let records = self
-            .records
-            .read()
-            .map_err(poisoned)?
-            .iter()
-            .map(|(k, v)| (k.clone(), B64(v.clone())))
-            .collect();
-        serde_json::to_vec(&Snapshot { mls, records }).map_err(|e| StorageError(e.to_string()))
+        // The text is a third longer than the bytes; growing it would copy it several times.
+        let raw: usize = (mls.iter().map(|(k, v)| k.0.len() + v.0.len()))
+            .chain(records.iter().map(|(k, v)| k.len() + v.0.len()))
+            .map(|n| n / 3 * 4 + 16)
+            .sum();
+        let mut out = Vec::with_capacity(raw + 64);
+        serde_json::to_writer(&mut out, &Borrowed { mls, records })
+            .map_err(|e| StorageError(e.to_string()))?;
+        Ok(out)
     }
 
     /// Restores a state written by [`MemoryStore::export`].

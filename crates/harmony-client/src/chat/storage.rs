@@ -67,6 +67,8 @@ mod file {
         /// The locked file beside the store's; the lock goes when it is closed. None also where
         /// the file system has no locks.
         lock: Option<std::fs::File>,
+        /// The hash of the state this store wrote last.
+        written: Option<u64>,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -237,6 +239,7 @@ mod file {
                 claim: Arc::new(Mutex::new(Claim {
                     stopped: None,
                     lock,
+                    written: None,
                 })),
             };
             if migrate {
@@ -272,7 +275,7 @@ mod file {
     impl Persist for FileStore {
         fn persist(&self) -> Result<(), StorageError> {
             // Held while it writes: a file is deleted before or after, not in between.
-            let claim = lock(&self.claim);
+            let mut claim = lock(&self.claim);
             match claim.stopped {
                 Some(Stopped::Discarded) => return Ok(()),
                 Some(Stopped::Closed) => return Err(StorageError(CLOSED.into())),
@@ -280,6 +283,14 @@ mod file {
             }
             let io = |e: std::io::Error| StorageError(format!("{}: {e}", self.path.display()));
             let mut bytes = self.inner.export()?;
+            // Reading a message saves too, mostly without a change.
+            let state = std::hash::BuildHasher::hash_one(
+                &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+                &bytes,
+            );
+            if claim.written == Some(state) && self.path.exists() {
+                return Ok(());
+            }
             if let Some(key) = &self.seal {
                 let context = self
                     .path
@@ -304,7 +315,9 @@ mod file {
                 file.write_all(&bytes).map_err(io)?;
                 file.sync_all().map_err(io)?;
             }
-            std::fs::rename(&tmp, &self.path).map_err(io)
+            std::fs::rename(&tmp, &self.path).map_err(io)?;
+            claim.written = Some(state);
+            Ok(())
         }
 
         fn saved(&self) -> Saved {
@@ -426,6 +439,24 @@ mod file {
                 "rewritten at once, not at the next change"
             );
             assert!(!raw.windows(13).any(|w| w == b"legacy-secret"));
+        }
+
+        #[test]
+        fn a_state_without_a_change_is_not_written_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileStore::open(dir.path().join("x.json")).unwrap();
+            store.put("k", b"one").unwrap();
+            store.persist().unwrap();
+            // Nobody else writes the file, so what is put here shows whether the store did.
+            std::fs::write(dir.path().join("x.json"), "mark").unwrap();
+            store.persist().unwrap();
+            assert_eq!(std::fs::read(dir.path().join("x.json")).unwrap(), b"mark");
+            store.put("k", b"two").unwrap();
+            store.persist().unwrap();
+            assert_ne!(std::fs::read(dir.path().join("x.json")).unwrap(), b"mark");
+            std::fs::remove_file(dir.path().join("x.json")).unwrap();
+            store.persist().unwrap();
+            assert!(dir.path().join("x.json").exists());
         }
 
         #[test]

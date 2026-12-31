@@ -3569,6 +3569,7 @@ impl<S: ClientStorage> Inner<S> {
     // ---- messages ------------------------------------------------------------
 
     pub(crate) async fn decrypt(&self, env: &Envelope) -> Decrypted {
+        crate::rt::breathe().await;
         let (decrypted, proven) = {
             let mut engine = self.engine.lock().await;
             let d = engine.decrypt(env, &*self.resolver);
