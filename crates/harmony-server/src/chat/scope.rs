@@ -777,8 +777,8 @@ pub async fn roster(state: &ChatState, group_id: &str) -> ChatResult<BTreeSet<De
 }
 
 /// Compares D(g) with R(g) and, if they differ, leases a roster device to commit the change
-/// (spec §4.4.2). Devices that are entitled but cannot be added by anyone are told to join
-/// by external commit (`mls.join_needed`).
+/// (spec §4.4.2). Devices that are entitled but cannot be added by anyone who is connected are
+/// told to join by external commit (`mls.join_needed`).
 pub async fn reconcile_group(state: &ChatState, group_id: &str) -> ChatResult<()> {
     // Each further round means that a commit landed meanwhile.
     while !reconcile_once(state, group_id).await? {}
@@ -827,8 +827,8 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
     if adds.is_empty() && removes.is_empty() && !rotate {
         return Ok(true);
     }
-    let pending: Vec<(String, sqlx::types::Json<Vec<Value>>)> = sqlx::query_as(
-        "SELECT id, adds FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
+    let pending: Vec<(String, String, String, sqlx::types::Json<Vec<Value>>)> = sqlx::query_as(
+        "SELECT id, device_fid, device_session, adds FROM chat_leases WHERE kind = 'reconcile' AND group_id = $1 \
          AND NOT used AND expires_at > $2",
     )
     .bind(group_id)
@@ -837,17 +837,23 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
     .await?;
     // A lease to add a device that has left D(g) since (it signed out before it was added) is
     // void: the commit would be refused. Waiting for it would hold up the removal of others.
-    let (live, void): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, adds)| {
+    let (live, void): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(.., adds)| {
         adds.iter().all(|d| {
             let part = |key: &str| d[key].as_str().unwrap_or_default().to_owned();
             desired.contains(&(part("fid"), part("session_id")))
         })
     });
     if !live.is_empty() {
+        for (_, fid, session, _) in &live {
+            if state.is_connected(fid, session).await {
+                return Ok(true);
+            }
+        }
+        ask_to_join(state, &group, &adds).await;
         return Ok(true);
     }
     if !void.is_empty() {
-        let ids: Vec<String> = void.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<String> = void.into_iter().map(|(id, ..)| id).collect();
         sqlx::query("UPDATE chat_leases SET used = true WHERE id = ANY($1)")
             .bind(&ids)
             .execute(pool)
@@ -878,11 +884,19 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
     .bind(group_id)
     .fetch_all(pool)
     .await?;
-    for (fid, session) in candidates(state, &[], None, Some(group_id), &let_expire).await? {
+    // Those that are connected first: one that lost its connection may never come back.
+    let (mut asked, mut away) = (Vec::new(), Vec::new());
+    for device in candidates(state, &[], None, Some(group_id), &let_expire).await? {
         // A device cannot commit its own removal; the lease would be wasted until it expires.
-        if !admitted(&fid) || removes.iter().any(|d| d.0 == fid && d.1 == session) {
+        if !admitted(&device.0) || removes.contains(&&device) {
             continue;
         }
+        let connected = state.is_connected(&device.0, &device.1).await;
+        let turn = if connected { &mut asked } else { &mut away };
+        turn.push((device, connected));
+    }
+    asked.append(&mut away);
+    for ((fid, session), connected) in asked {
         let id = lease_id();
         let expires_at = now + LEASE_MS;
         // The lock waits for a commit under way. A lease for an epoch that is over would be
@@ -919,6 +933,11 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
             .publish_session(&fid, &session, "mls.reconcile", data)
             .await
         {
+            // It is kept for a device that may resume. The added ones do not wait for that; if
+            // one joins, the lease is void.
+            if !connected {
+                ask_to_join(state, &group, &adds).await;
+            }
             return Ok(true);
         }
         sqlx::query("UPDATE chat_leases SET used = true WHERE id = $1")
@@ -926,14 +945,19 @@ async fn reconcile_once(state: &ChatState, group_id: &str) -> ChatResult<bool> {
             .execute(pool)
             .await?;
     }
-    // Nobody in the roster can commit: entitled devices join by external commit.
-    for (fid, session) in adds.into_iter().take(MAX_ADDS) {
-        let data = json!({ "group_id": group_id, "epoch": group.epoch });
+    // Nobody in the roster can commit.
+    ask_to_join(state, &group, &adds).await;
+    Ok(true)
+}
+
+/// Tells entitled devices that nobody connected can add to join by external commit.
+async fn ask_to_join(state: &ChatState, group: &GroupRow, adds: &[&Device]) {
+    for (fid, session) in adds.iter().take(MAX_ADDS) {
+        let data = json!({ "group_id": group.group_id, "epoch": group.epoch });
         state
             .publish_session(fid, session, "mls.join_needed", data)
             .await;
     }
-    Ok(true)
 }
 
 async fn has_content(state: &ChatState, group: &GroupRow) -> ChatResult<bool> {

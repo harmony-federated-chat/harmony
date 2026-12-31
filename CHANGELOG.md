@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Client library: a DM item that names a third server is shown as a message request; nothing connects there before the user accepts.
 
 ### Fixed
+- Server: a new member's device, or that of an account that has just moved, joins the encryption groups by itself when no other member is connected. It waited up to some minutes for a member whose app was closed a moment ago, and messages failed meanwhile. A connected member is also asked before one that is gone.
 - Client library: the prompt to approve a new device comes back when that device asks again, and after a time without a connection. It was only shown at the app's start and at the sign-in itself.
 - Server: a DM whose encryption group was not made is asked for again (on connect, on accept and by the sweep), instead of staying unusable for good.
 - Server: a second message request for the same conversation takes the place of the first instead of showing up beside it, and accepting or ignoring one does the same to older duplicates.

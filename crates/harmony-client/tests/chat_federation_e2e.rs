@@ -4786,6 +4786,81 @@ async fn communities_come_along_when_an_account_moves() {
     assert!(!spaces.iter().any(|s| s.id == away), "{spaces:?}");
 }
 
+/// The text channel a new community of `owner` starts with.
+async fn general_of(owner: &ChatClient<MemoryStore>, community: &str) -> String {
+    let view = owner.get_community(community).await.unwrap();
+    let general = view.channels.iter();
+    let mut general = general.filter(|c| c.name.as_deref() == Some("general"));
+    general.next().unwrap().id.clone()
+}
+
+/// How long a device that is alone may take to get into a group and send there.
+const ALONE: Duration = Duration::from_secs(15);
+
+async fn writes_alone(client: &ChatClient<MemoryStore>, channel: &str, what: &str) {
+    let since = std::time::Instant::now();
+    tokio::time::timeout(ALONE, client.send_text(channel, what))
+        .await
+        .unwrap_or_else(|_| panic!("{what}: not in the group after {ALONE:?}"))
+        .unwrap();
+    eprintln!("{what}: sent after {:?}", since.elapsed());
+}
+
+/// An account that moved writes where no other member is online: where it is the only one, and
+/// where the other member's app was closed a moment ago.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_account_writes_where_nobody_else_is_online() {
+    for old_stays in [true, false] {
+        let Some(trio) = trio().await else {
+            return;
+        };
+        let (alice, bob, carol) = (&trio.alice.0, &trio.bob.0, &trio.carol.0);
+        let solo_id = alice.create_community("Solo").await.unwrap().community.id;
+        let solo = general_of(alice, &solo_id).await;
+        let shared_id = joined(alice, bob, "a.test", "Shared").await;
+        let shared = general_of(alice, &shared_id).await;
+        alice.send_text(&solo, "before").await.unwrap();
+        alice.send_text(&shared, "before").await.unwrap();
+        bob.send_text(&shared, "me too").await.unwrap();
+        bob.close();
+        if !old_stays {
+            alice.close();
+        }
+        move_account(&trio.nodes.0, &trio.url_a, &trio.me, &trio.carol_actor).await;
+        let old: Fid = "alice@a.test".parse().unwrap();
+        let brought = carol.bring_communities(&old).await;
+        assert_eq!((brought.moved, brought.failed.len()), (2, 0), "{brought:?}");
+        // Opened, as in the apps.
+        for (id, general) in [(&solo_id, &solo), (&shared_id, &shared)] {
+            assert_eq!(general_of(carol, id).await, *general);
+        }
+        writes_alone(carol, &solo, &format!("solo, old online: {old_stays}")).await;
+        writes_alone(carol, &shared, &format!("shared, old online: {old_stays}")).await;
+    }
+}
+
+/// So does somebody who joins by an invitation while the members' apps are closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_member_writes_where_nobody_else_is_online() {
+    let Some(trio) = trio().await else {
+        return;
+    };
+    let (alice, carol) = (&trio.alice.0, &trio.carol.0);
+    let view = alice.create_community("Quiet").await.unwrap();
+    let general = general_of(alice, &view.community.id).await;
+    alice.send_text(&general, "before").await.unwrap();
+    let invite = alice
+        .create_invite(&view.community.id, &NewInvite::default())
+        .await
+        .unwrap();
+    alice.close();
+    carol
+        .accept_invite_on("a.test", &invite.code)
+        .await
+        .unwrap();
+    writes_alone(carol, &general, "joined by invitation").await;
+}
+
 /// The account `old` of `node` moves to `new`: both sides, as the apps do it.
 async fn move_account(node: &Node, url: &str, old: &Actor, new: &Actor) {
     let http = reqwest::Client::new();

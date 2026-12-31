@@ -696,6 +696,10 @@ reasoning.
   again cannot keep one. A new lease instead would void a commit that is on its way.
 - **Turns.** `chat_leases.expired` marks leases that ran out. Their devices are asked last, the
   latest at the end, until they commit to the group.
+- **Who is asked.** Connected devices come first. The gateway keeps a session for a while after its
+  connection is lost (`resume_window`); a lease to such a device is kept for it, but the devices to
+  add get `mls.join_needed` at once, also when the holder of a live lease goes away. If one joins,
+  the lease is void.
 - **After a restart** a pending commit is looked up in the host's log. If it is not there and a
   lease comes, a new commit is made with new key packages; the old one is not posted again. Should
   it still arrive first, the new one is refused and the group is joined again by resync.

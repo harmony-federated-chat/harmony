@@ -68,6 +68,10 @@ pub trait ChatEvents: Send + Sync + 'static {
         event: &'a ChatEvent,
     ) -> BoxFuture<'a, bool>;
 
+    /// Whether the device has a connection now. An event to one that lost it a moment ago is only
+    /// kept, in case it resumes.
+    fn is_connected<'a>(&'a self, fid: &'a str, session: &'a str) -> BoxFuture<'a, bool>;
+
     /// Closes the gateway connection of a device that was retired, so it hears no more events.
     fn drop_session<'a>(&'a self, _fid: &'a str, _session: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -104,6 +108,15 @@ impl ChatEvents for GatewayChatEvents {
         })
     }
 
+    fn is_connected<'a>(&'a self, fid: &'a str, session: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let (Ok(fid), Ok(session)) = (fid.parse::<Fid>(), session.parse::<SessionId>()) else {
+                return false;
+            };
+            self.0.is_connected(&SessionKey::new(fid, session)).await
+        })
+    }
+
     fn drop_session<'a>(&'a self, fid: &'a str, session: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let (Ok(fid), Ok(session)) = (fid.parse::<Fid>(), session.parse::<SessionId>()) {
@@ -131,6 +144,10 @@ impl ChatEvents for NoEvents {
     fn to_session<'a>(&'a self, _: &'a str, _: &'a str, _: &'a ChatEvent) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
     }
+
+    fn is_connected<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// Where a recorded event went.
@@ -148,6 +165,8 @@ pub struct RecordingEvents {
     log: Mutex<Vec<(Target, ChatEvent)>>,
     /// Devices whose gateway connection is "down": events to them are not recorded.
     unreachable: Mutex<Vec<(String, String)>>,
+    /// Devices that lost their connection a moment ago: events to them are kept.
+    away: Mutex<Vec<(String, String)>>,
     /// Events of this name to a session wait until it is cleared.
     held: Mutex<Option<String>>,
     waiting: std::sync::atomic::AtomicUsize,
@@ -186,6 +205,18 @@ impl RecordingEvents {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         list.retain(|(f, s)| (f.as_str(), s.as_str()) != (fid, session));
         if down {
+            list.push((fid.to_owned(), session.to_owned()));
+        }
+    }
+
+    /// Makes a device lose its connection (or get it back) while the gateway still knows it.
+    pub fn set_away(&self, fid: &str, session: &str, away: bool) {
+        let mut list = self
+            .away
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|(f, s)| (f.as_str(), s.as_str()) != (fid, session));
+        if away {
             list.push((fid.to_owned(), session.to_owned()));
         }
     }
@@ -261,6 +292,16 @@ impl ChatEvents for RecordingEvents {
             }
             !down
         })
+    }
+
+    fn is_connected<'a>(&'a self, fid: &'a str, session: &'a str) -> BoxFuture<'a, bool> {
+        let gone = [&self.unreachable, &self.away].into_iter().any(|list| {
+            list.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(f, s)| (f.as_str(), s.as_str()) == (fid, session))
+        });
+        Box::pin(async move { !gone })
     }
 }
 

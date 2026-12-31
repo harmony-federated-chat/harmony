@@ -421,6 +421,11 @@ impl ChatState {
             .await
     }
 
+    /// Whether a device has a gateway connection now, not only one it may still resume.
+    pub(crate) async fn is_connected(&self, fid: &str, session: &str) -> bool {
+        self.inner.events.is_connected(fid, session).await
+    }
+
     /// A device was retired: it hears no more events, and the groups it is in get a reconcile
     /// lease right away, so its leaf is removed and it can no longer read what follows.
     pub(crate) async fn device_retired(&self, fid: &str, session: &str) -> ChatResult<()> {

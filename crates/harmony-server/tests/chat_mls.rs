@@ -1209,6 +1209,51 @@ async fn after_an_expired_lease_another_device_is_asked_first() {
     );
 }
 
+/// Whether `u` was told to join `gid` by itself.
+fn told_to_join(w: &World, u: &User, gid: &str) -> bool {
+    let told = w.events.for_actor(&u.fid, "mls.join_needed");
+    told.iter().any(|e| e.data["group_id"] == gid)
+}
+
+#[tokio::test]
+async fn a_member_that_lost_its_connection_does_not_keep_a_new_one_out() {
+    let w = world!();
+    let (alice, bob) = (w.user(), w.user());
+    let phone = w.device_of(&alice);
+    let view = w.community(&alice, "Club").await;
+    let id = view["community"]["id"].as_str().unwrap();
+    let gid = w.make_group(&alice).await;
+    in_roster(&w, &gid, &phone).await;
+    w.get(&phone, "/mls/welcomes").await;
+    // Alice's first device is the one seen last, and gone a moment ago.
+    sqlx::query("UPDATE chat_devices SET last_seen = 9999999999999 WHERE session_id = $1")
+        .bind(&alice.session)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.set_away(&alice.fid, &alice.session, true);
+    w.join(&alice, id, &bob).await;
+    assert!(reconcile_lease(&w, &phone).is_some(), "it is connected");
+    assert!(reconcile_lease(&w, &alice).is_none());
+    assert!(!told_to_join(&w, &bob, &gid), "the phone adds him");
+
+    // The phone goes as well, with the lease.
+    w.events.set_away(&phone.fid, &phone.session, true);
+    w.handle.reconcile_actor(&bob.fid).await.unwrap();
+    assert!(told_to_join(&w, &bob, &gid));
+
+    // No lease under way: one is kept for a device that may resume, and Bob is told at once.
+    sqlx::query("UPDATE chat_leases SET used = true WHERE group_id = $1")
+        .bind(&gid)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.events.clear();
+    w.handle.reconcile_actor(&bob.fid).await.unwrap();
+    assert!(reconcile_lease(&w, &alice).is_some());
+    assert!(told_to_join(&w, &bob, &gid));
+}
+
 #[tokio::test]
 async fn a_commit_is_delivered_also_when_its_sender_is_gone() {
     let w = world!();
