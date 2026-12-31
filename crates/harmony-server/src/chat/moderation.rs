@@ -102,29 +102,42 @@ async fn apply_timeout(
     until: Option<i64>,
     by: &str,
     reason: Option<&str>,
-) -> ChatResult<()> {
-    match until {
-        Some(until) => {
+) -> ChatResult<bool> {
+    let mut tx = state.pool().begin().await?;
+    // Not while the member moves to another account (§8.4), and after it, it is gone.
+    super::members::hold_community(&mut tx, community_id).await?;
+    let member = access::member(&mut *tx, community_id, fid).await?.is_some();
+    let hit = if let Some(until) = until {
+        if member {
             sqlx::query(
                 "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by, reason) \
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (community_id, fid) DO UPDATE \
-                 SET until = EXCLUDED.until, set_by = EXCLUDED.set_by, reason = EXCLUDED.reason",
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (community_id, fid) DO UPDATE \
+                     SET until = EXCLUDED.until, set_by = EXCLUDED.set_by, \
+                     reason = EXCLUDED.reason",
             )
             .bind(community_id)
             .bind(fid)
             .bind(until)
             .bind(by)
             .bind(reason)
-            .execute(state.pool())
+            .execute(&mut *tx)
             .await?;
         }
-        None => {
+        member
+    } else {
+        // A timeout stays when the person leaves (§2.14).
+        let lifted =
             sqlx::query("DELETE FROM chat_member_timeouts WHERE community_id = $1 AND fid = $2")
                 .bind(community_id)
                 .bind(fid)
-                .execute(state.pool())
-                .await?;
-        }
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        member || lifted > 0
+    };
+    tx.commit().await?;
+    if !hit {
+        return Ok(false);
     }
     let members = access::member_fids(state, community_id).await?;
     state
@@ -147,7 +160,8 @@ async fn apply_timeout(
             ..Entry::default()
         },
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -179,7 +193,7 @@ async fn set_timeout(
         ));
     }
     let reason = util::optional_text("reason", body.reason.as_deref(), audit::MAX_REASON)?;
-    apply_timeout(
+    if !apply_timeout(
         &state,
         &id,
         &fid,
@@ -187,7 +201,10 @@ async fn set_timeout(
         &caller.fid,
         reason.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        return Err(ChatError::not_found());
+    }
     Ok(Json(
         json!({ "community_id": id, "fid": fid, "until": body.until }),
     ))
@@ -211,7 +228,9 @@ async fn clear_timeout(
             .ok_or_else(ChatError::not_found)?,
     }
     let reason = q.checked()?;
-    apply_timeout(&state, &id, &fid, None, &caller.fid, reason.as_deref()).await?;
+    if !apply_timeout(&state, &id, &fid, None, &caller.fid, reason.as_deref()).await? {
+        return Err(ChatError::not_found());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

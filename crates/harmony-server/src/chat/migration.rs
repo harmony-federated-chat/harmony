@@ -28,14 +28,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    access, approvals,
+    access, approvals, audit,
     auth::{Caller, ChatJson},
     certs::CertLookup,
     error::{ChatCode, ChatError, ChatResult},
     handle::ChatHandle,
     ids::now_ms,
+    members,
     model::CommunityRow,
-    perms, scope,
+    perms::{self, Overwrite},
+    scope,
     state::ChatState,
 };
 use crate::{
@@ -228,15 +230,20 @@ async fn transfer(
             refused.push(community);
             continue;
         }
-        // A role or the membership may be taken away at this moment: wait for that, so that
-        // what is copied is what is left. Roles first, as a role change holds those.
-        sqlx::query(
-            "SELECT 1 FROM chat_member_roles WHERE community_id = $1 AND fid = $2 FOR UPDATE",
+        // With the community held, joins and bans under way have finished.
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_members WHERE community_id = $1 AND fid = $2) \
+             OR EXISTS (SELECT 1 FROM chat_bans WHERE community_id = $1 AND fid = $2)",
         )
         .bind(&community)
-        .bind(old)
-        .execute(&mut *tx)
+        .bind(new)
+        .fetch_one(&mut *tx)
         .await?;
+        if taken {
+            continue;
+        }
+        // A role or the membership may be taken away at this moment: wait for that, so that
+        // what is copied is what is left.
         let member = sqlx::query(
             "SELECT 1 FROM chat_members WHERE community_id = $1 AND fid = $2 FOR UPDATE",
         )
@@ -244,12 +251,18 @@ async fn transfer(
         .bind(old)
         .fetch_optional(&mut *tx)
         .await?;
+        sqlx::query(
+            "SELECT 1 FROM chat_member_roles WHERE community_id = $1 AND fid = $2 FOR UPDATE",
+        )
+        .bind(&community)
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
         if member.is_some() {
-            moving.push(community);
+            moving.push((community, row.owner == old));
         }
     }
-    let communities = moving;
-    for community in &communities {
+    for (community, _) in &moving {
         sqlx::query(
             "INSERT INTO chat_members (community_id, fid, nick, joined_at) \
              SELECT community_id, $3, nick, joined_at FROM chat_members \
@@ -290,11 +303,15 @@ async fn transfer(
         .bind(new)
         .execute(&mut *tx)
         .await?;
+        move_restrictions(&mut tx, community, old, new).await?;
     }
-    // Timeouts go with the person, also those of communities it has left (§2.14).
+    // Timeouts go with the person, also those of communities it has left (§2.14). Where the old
+    // actor stays a member, its timeout stays too.
     sqlx::query(
         "INSERT INTO chat_member_timeouts (community_id, fid, until, set_by, reason) \
-         SELECT community_id, $2, until, set_by, reason FROM chat_member_timeouts WHERE fid = $1 \
+         SELECT community_id, $2, until, set_by, reason FROM chat_member_timeouts t \
+         WHERE fid = $1 AND NOT EXISTS (SELECT 1 FROM chat_members m \
+             WHERE m.community_id = t.community_id AND m.fid = $1) \
          ON CONFLICT (community_id, fid) DO UPDATE \
          SET until = GREATEST(chat_member_timeouts.until, EXCLUDED.until)",
     )
@@ -303,15 +320,130 @@ async fn transfer(
     .execute(&mut *tx)
     .await?;
     // Or moving again would bring back one that was lifted meanwhile.
-    sqlx::query("DELETE FROM chat_member_timeouts WHERE fid = $1")
+    sqlx::query(
+        "DELETE FROM chat_member_timeouts t WHERE fid = $1 AND NOT EXISTS \
+         (SELECT 1 FROM chat_members m WHERE m.community_id = t.community_id AND m.fid = $1)",
+    )
+    .bind(old)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for (community, owned) in &moving {
+        announce(state, community, old, new, *owned).await?;
+    }
+    let communities = moving.into_iter().map(|(community, _)| community).collect();
+    Ok((communities, refused))
+}
+
+/// Rewrites what restricts or admits `old` personally in `community`: channel overwrites of the
+/// member, and server mute and deafen. What `new` had left there from before can only restrict.
+async fn move_restrictions(
+    tx: &mut sqlx::PgConnection,
+    community: &str,
+    old: &str,
+    new: &str,
+) -> ChatResult<()> {
+    scope::lock_scopes(tx, community).await?;
+    let channels: Vec<(String, sqlx::types::Json<Vec<Overwrite>>)> = sqlx::query_as(
+        "SELECT id, overwrites FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE",
+    )
+    .bind(community)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut changed = false;
+    for (channel, overwrites) in channels {
+        let mut kept = overwrites.0;
+        let of = |fid: &str, kept: &[Overwrite]| {
+            kept.iter().position(|o| o.kind == "member" && o.id == fid)
+        };
+        let left = of(new, &kept).map(|at| kept.remove(at));
+        let Some(at) = of(old, &kept) else {
+            // A leftover of `new` alone stays as it is.
+            continue;
+        };
+        new.clone_into(&mut kept[at].id);
+        if let Some(left) = left {
+            let deny = kept[at].deny_bits() | left.deny_bits();
+            kept[at].allow = (kept[at].allow_bits() & !deny).to_string();
+            kept[at].deny = deny.to_string();
+        }
+        sqlx::query("UPDATE chat_channels SET overwrites = $2 WHERE id = $1")
+            .bind(&channel)
+            .bind(sqlx::types::Json(&kept))
+            .execute(&mut *tx)
+            .await?;
+        changed = true;
+    }
+    if changed {
+        scope::rescope(tx, community).await?;
+    }
+    sqlx::query(
+        "INSERT INTO voice_member_states (community_id, fid, server_mute, server_deaf) \
+         SELECT community_id, $3, server_mute, server_deaf FROM voice_member_states \
+         WHERE community_id = $1 AND fid = $2 ON CONFLICT (community_id, fid) DO UPDATE \
+         SET server_mute = voice_member_states.server_mute OR EXCLUDED.server_mute, \
+         server_deaf = voice_member_states.server_deaf OR EXCLUDED.server_deaf",
+    )
+    .bind(community)
+    .bind(old)
+    .bind(new)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM voice_member_states WHERE community_id = $1 AND fid = $2")
+        .bind(community)
         .bind(old)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    for community in &communities {
-        state.presence().unfocus(old, community);
+    Ok(())
+}
+
+/// Tells the members of `community` that `new` has taken the place of `old`, and writes it to
+/// the audit log.
+async fn announce(
+    state: &ChatState,
+    community: &str,
+    old: &str,
+    new: &str,
+    owned: bool,
+) -> ChatResult<()> {
+    // Not "left": the old account's client keeps its space list entry, by which the new one
+    // finds the community again should it not have been listed.
+    members::announce_removed(state, community, old, "moved").await?;
+    let access = access::community_access(state, new, community).await;
+    // A closed community serves nobody.
+    if let Ok(access) = access {
+        let others: Vec<String> = access::member_fids(state, community)
+            .await?
+            .into_iter()
+            .filter(|f| f != new)
+            .collect();
+        state
+            .publish(&others, "member.add", access.member.json(community))
+            .await;
+        if owned {
+            let count = access::member_count(state.pool(), community).await?;
+            let json = access.community.json(state.host(), count);
+            state.publish(&others, "community.update", json).await;
+        }
     }
-    Ok((communities, refused))
+    let pair = json!({ "old": old, "new": new });
+    let mut changes = json!({ "fid": pair });
+    if owned {
+        changes["owner"] = pair;
+    }
+    audit::record(
+        state,
+        community,
+        audit::Entry {
+            actor: new,
+            action: "member.move",
+            target_type: "member",
+            target_id: Some(old),
+            changes: Some(changes),
+            ..audit::Entry::default()
+        },
+    )
+    .await
 }
 
 /// What chat does for core migrations.

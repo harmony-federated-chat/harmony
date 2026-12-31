@@ -298,6 +298,8 @@ async fn delete(
     // Overwrites naming the role go with it.
     let mut changed = BTreeSet::new();
     let mut tx = state.pool().begin().await?;
+    // Not while a member with this role moves to another account (§8.4).
+    super::members::hold_community(&mut tx, &community_id).await?;
     scope::lock_scopes(&mut tx, &community_id).await?;
     for channel in sqlx::query_as::<_, ChannelRow>(&format!(
         "SELECT {CHANNEL_COLS} FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE"

@@ -406,7 +406,8 @@ impl<S: ClientStorage> Inner<S> {
             return Ok(());
         };
         self.forget_channels_of(id);
-        if data["reason"] == "closed" {
+        // Closed may open again. A moved one is how the new account finds it (§8.4).
+        if data["reason"] == "closed" || data["reason"] == "moved" {
             return Ok(());
         }
         let (host, id) = (self.host.clone(), id.to_owned());

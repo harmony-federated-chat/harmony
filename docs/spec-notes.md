@@ -921,12 +921,11 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
   - Not stored with an approval: whether the host knew the signing key before. The approval
     check covers it, and a server that has the key could make a session first and sign after.
   - **What remains.** A home server that resets its user to a new root (a root of its own) can
-    sign a move in its user's name at any host that has not pinned that actor's root: hosts pin
-    revocations and root dates only once there are revocations. It can sign in as that user
-    elsewhere today as well, and the reset is visible to members. Cheap ways to narrow it, not
-    built: a host pins the root it first saw for a foreign actor and refuses a move signed under
-    a newer one; or it requires the signing device in `chat_devices` for some days
-    (`created_at`).
+    sign a move in its user's name at any host: a root's date is pinned only once the actor has
+    revocations (`chat/approvals.rs`), and a newer root is accepted even then. It can sign in as
+    that user elsewhere today as well. Ways to narrow it, not built (the owner decides): a host
+    pins the root it first saw for a foreign actor and refuses a move signed under a newer one;
+    or it requires the signing device in `chat_devices` for some days (`created_at`).
   - A device that is signed out and revoked before the other side finishes makes its statement
     useless: the move has to be started again.
 - **Re-signing (§12.3).** The "list of keys to verify" is every certificate that signed a

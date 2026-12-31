@@ -174,6 +174,9 @@ async fn update(
         let mut tx = state.pool().begin().await?;
         // Not while the member moves to another account (§8.4).
         hold_community(&mut tx, &id).await?;
+        if access::member(&mut *tx, &id, &fid).await?.is_none() {
+            return Err(ChatError::not_found());
+        }
         sqlx::query("DELETE FROM chat_member_roles WHERE community_id = $1 AND fid = $2")
             .bind(&id)
             .bind(&fid)
@@ -241,18 +244,37 @@ async fn update(
     Ok(Json(member.json(&id)))
 }
 
-/// Removes a member and tells everyone (spec §6.3.2).
+/// Removes a member and tells everyone (spec §6.3.2). Whether it was still one.
 pub(crate) async fn remove_member(
     state: &ChatState,
     community_id: &str,
     fid: &str,
     reason: &str,
-) -> ChatResult<()> {
-    sqlx::query("DELETE FROM chat_members WHERE community_id = $1 AND fid = $2")
+) -> ChatResult<bool> {
+    let mut tx = state.pool().begin().await?;
+    // Not while the member moves to another account (§8.4).
+    hold_community(&mut tx, community_id).await?;
+    let removed = sqlx::query("DELETE FROM chat_members WHERE community_id = $1 AND fid = $2")
         .bind(community_id)
         .bind(fid)
-        .execute(state.pool())
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    // A ban has deleted it already.
+    if removed > 0 || reason == "banned" {
+        announce_removed(state, community_id, fid, reason).await?;
+    }
+    Ok(removed > 0)
+}
+
+/// What follows once `fid` is no member of `community_id` any more.
+pub(crate) async fn announce_removed(
+    state: &ChatState,
+    community_id: &str,
+    fid: &str,
+    reason: &str,
+) -> ChatResult<()> {
     state.presence().unfocus(fid, community_id);
     sqlx::query(
         "DELETE FROM chat_read_states WHERE fid = $2 AND channel_id IN \
@@ -306,7 +328,9 @@ async fn kick(
         return Err(ChatError::validation("fid", "use leave to remove yourself"));
     }
     check_target(&access, &target)?;
-    remove_member(&state, &id, &fid, "kicked").await?;
+    if !remove_member(&state, &id, &fid, "kicked").await? {
+        return Err(ChatError::not_found());
+    }
     audit::record(
         &state,
         &id,

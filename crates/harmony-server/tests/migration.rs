@@ -2223,3 +2223,231 @@ async fn only_the_target_of_a_confirmed_move_is_told_where_the_old_actor_is() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(ask(&token, &old_fid).await, before);
 }
+
+async fn count(host: &Node, query: &str, fid: &str) -> i64 {
+    sqlx::query_scalar(query)
+        .bind(fid)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap()
+}
+
+async fn taken(w: &Moved) -> (StatusCode, Value) {
+    let signed = statement(&w.old, &w.new, now_ms());
+    take(&w.b, &w.new.hsat, &w.old.fid, signed).await
+}
+
+#[tokio::test]
+async fn a_move_that_leaves_a_membership_behind_leaves_its_timeout() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    // c2: the new account is a member already, so the old one stays.
+    seed_community(
+        &w.b,
+        "c2",
+        "boss@b.test",
+        &[
+            ("boss@b.test", 1, true),
+            (&w.old_fid, 2, false),
+            (&w.new_fid, 3, false),
+        ],
+    )
+    .await;
+    for id in ["c1", "c2"] {
+        sql(&w.b, &format!("INSERT INTO chat_member_timeouts (community_id, fid, until, set_by) VALUES ('{id}', $1, 9999999999999, 'boss@b.test')"), &w.old_fid).await;
+    }
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let of = "SELECT count(*) FROM chat_member_timeouts WHERE fid = $1 AND community_id = 'c2'";
+    assert_eq!(count(&w.b, of, &w.old_fid).await, 1);
+    assert_eq!(count(&w.b, of, &w.new_fid).await, 0);
+    let of = "SELECT count(*) FROM chat_member_timeouts WHERE fid = $1 AND community_id = 'c1'";
+    assert_eq!(count(&w.b, of, &w.old_fid).await, 0);
+    assert_eq!(count(&w.b, of, &w.new_fid).await, 1);
+}
+
+#[tokio::test]
+async fn what_restricts_the_member_personally_moves_along() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let overwrites = json!([
+        { "type": "member", "id": w.old_fid, "allow": "0", "deny": "2048" },
+        // Left over from an earlier membership of the new account.
+        { "type": "member", "id": w.new_fid, "allow": "4096", "deny": "1024" },
+    ]);
+    sqlx::query("INSERT INTO chat_channels (id, community_id, type, name, overwrites, created_at) VALUES ('ch1', 'c1', 'text', 'x', $1, 1)")
+        .bind(&overwrites)
+        .execute(&w.b.pool)
+        .await
+        .unwrap();
+    sql(&w.b, "INSERT INTO voice_member_states (community_id, fid, server_mute, server_deaf) VALUES ('c1', $1, true, false)", &w.old_fid).await;
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let now: Value = sqlx::query_scalar("SELECT overwrites FROM chat_channels WHERE id = 'ch1'")
+        .fetch_one(&w.b.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        now,
+        json!([{ "type": "member", "id": w.new_fid, "allow": "0", "deny": "3072" }])
+    );
+    let muted = "SELECT count(*) FROM voice_member_states WHERE fid = $1 AND server_mute";
+    assert_eq!(count(&w.b, muted, &w.new_fid).await, 1);
+    assert_eq!(count(&w.b, muted, &w.old_fid).await, 0);
+}
+
+/// Holds `c1` as a join, a ban or a removal does, runs `queries` with `fid` and commits after
+/// a moment, while `during` runs.
+async fn while_held<T>(
+    host: &Node,
+    queries: &[&str],
+    fid: &str,
+    during: impl Future<Output = T>,
+) -> T {
+    let mut tx = host.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = 'c1' FOR NO KEY UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for query in queries {
+        sqlx::query(query)
+            .bind(fid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let later = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(during, later).0
+}
+
+#[tokio::test]
+async fn a_ban_or_a_join_of_the_new_account_during_a_move_holds() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let ban = "INSERT INTO chat_bans (community_id, fid, banned_by, created_at) VALUES ('c1', $1, 'boss@b.test', 1)";
+    let (s, body) = while_held(&w.b, &[ban], &w.new_fid, taken(&w)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!([]));
+    assert!(!member(&w.b, &w.new_fid).await);
+
+    sql(&w.b, "DELETE FROM chat_bans WHERE fid = $1", &w.new_fid).await;
+    let join = "INSERT INTO chat_members (community_id, fid, joined_at) VALUES ('c1', $1, 5)";
+    let (s, body) = while_held(&w.b, &[join], &w.new_fid, taken(&w)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!([]));
+    assert!(member(&w.b, &w.old_fid).await);
+}
+
+#[tokio::test]
+async fn a_move_is_written_to_the_audit_log() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    sql(
+        &w.b,
+        "UPDATE chat_communities SET owner = $1 WHERE id = 'c1'",
+        &w.old_fid,
+    )
+    .await;
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (actor, target, changes): (String, String, Value) = sqlx::query_as(
+        "SELECT actor, target_id, changes FROM chat_audit_log \
+         WHERE community_id = 'c1' AND action = 'member.move'",
+    )
+    .fetch_one(&w.b.pool)
+    .await
+    .unwrap();
+    assert_eq!((actor, target), (w.new_fid.clone(), w.old_fid.clone()));
+    let pair = json!({ "old": w.old_fid, "new": w.new_fid });
+    assert_eq!(changes, json!({ "fid": pair, "owner": pair }));
+}
+
+#[tokio::test]
+async fn removing_a_member_or_a_role_waits_for_the_community() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let boss = w.b.actor("boss").await;
+    let kick = format!("{CHAT}/communities/c1/members/{}", w.old_fid);
+    let role = format!("{CHAT}/roles/c1-admin");
+    for path in [kick, role] {
+        let mut tx = w.b.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM chat_communities WHERE id = 'c1' FOR NO KEY UPDATE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut request = std::pin::pin!(w.b.call("DELETE", &path, Some(&boss.hsat), None));
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(800), request.as_mut()).await;
+        assert!(early.is_err(), "{path} did not wait: {early:?}");
+        tx.commit().await.unwrap();
+        let (s, body) = request.await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_kick_or_timeout_that_comes_after_the_move_says_it_hit_nobody() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let boss = w.b.actor("boss").await;
+    let gone = "DELETE FROM chat_members WHERE community_id = 'c1' AND fid = $1";
+    let member_path = format!("{CHAT}/communities/c1/members/{}", w.old_fid);
+    let timeout = format!("{member_path}/timeout");
+    for (method, path, body) in [
+        (
+            "PUT",
+            &timeout,
+            Some(json!({ "until": now_ms() + 3_600_000 })),
+        ),
+        ("DELETE", &member_path, None),
+    ] {
+        sql(&w.b, "INSERT INTO chat_members (community_id, fid, joined_at) VALUES ('c1', $1, 2) ON CONFLICT DO NOTHING", &w.old_fid).await;
+        let request = w.b.call(method, path, Some(&boss.hsat), body);
+        let (s, answer) = while_held(&w.b, &[gone], &w.old_fid, request).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{method} {path}: {answer}");
+    }
+}
+
+/// What holds today, not what is wanted: the old home server can reset its user to a root of its
+/// own, and a host that has pinned none takes a move signed under it (spec §8.4).
+#[tokio::test]
+async fn today_a_new_root_from_the_old_server_is_taken() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let made = w.a.actor("alice").await;
+    let root = ApprovalStatement::sign(
+        &made.key,
+        &w.old_fid,
+        ApprovalKind::Root,
+        Some(made.session_id.as_str()),
+        &made.key.verifying_key(),
+        "first_device",
+        now_ms() + 1,
+    )
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_device_approvals (fid, kind, session_id, statement, signature_hash, \
+         issued_at, created_at) VALUES ($1, 'root', $2, $3, '\\x01', $4, $4)",
+    )
+    .bind(&w.old_fid)
+    .bind(made.session_id.as_str())
+    .bind(serde_json::to_string(&root).unwrap())
+    .bind(i64::try_from(now_ms()).unwrap())
+    .execute(&w.a.pool)
+    .await
+    .unwrap();
+    let signed = statement(&made, &w.new, now_ms());
+    let (s, body) = take(&w.b, &w.new.hsat, &w.old.fid, signed).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["communities"], json!(["c1"]));
+}
