@@ -1971,18 +1971,15 @@ impl<S: ClientStorage> ChatClient<S> {
                     };
                     host.note_expected(&engine, &expected);
                     let r = build(&mut engine, &gid, client_ref.as_ref(), &expected);
-                    // The message has used up its key: if that were forgotten, the next one would
-                    // use the same, and nobody could read it.
-                    r.map(|envelope| (envelope, Inner::save_for_good(&engine)))
+                    // Not waited for: the key comes from the epoch and the nonce is random, so
+                    // nothing is used up that a restart could forget.
+                    Inner::save(&engine);
+                    r
                 }
                 None => Err(E2eeError::GroupMismatch),
             };
             let envelope = match built {
-                Ok((envelope, saved)) => {
-                    sending.waits_for(sends::STORE);
-                    saved.await?;
-                    envelope
-                }
+                Ok(envelope) => envelope,
                 Err(
                     err @ (E2eeError::NotMember | E2eeError::UnknownGroup | E2eeError::KeyMissing),
                 ) => {

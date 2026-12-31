@@ -7897,10 +7897,10 @@ async fn a_commit_that_never_reached_the_host_is_posted_again() {
 
 // ---- a store that fails or never answers ---------------------------------------------
 
-/// A message leaves the device only once the key it used up is noted, and a send ends when
-/// something never lets go of the keys.
+/// A send does not depend on the device's storage, and ends when something never lets go of the
+/// keys.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_send_needs_its_keys_stored_and_free() {
+async fn a_send_ends_when_the_keys_are_never_free() {
     let Some(mut w) = World::new().await else {
         return;
     };
@@ -7912,7 +7912,7 @@ async fn a_send_needs_its_keys_stored_and_free() {
     let general = &view.channels.iter().find(|c| c.kind == "text").unwrap().id;
     alice.send_text(general, "first").await.unwrap();
     writes.store(FAILS, Ordering::SeqCst);
-    alice.send_text(general, "not stored").await.unwrap_err();
+    alice.send_text(general, "full disk").await.unwrap();
     writes.store(WRITES, Ordering::SeqCst);
     assert!(alice.waiting_sends().is_empty());
 
@@ -7937,7 +7937,7 @@ async fn a_send_needs_its_keys_stored_and_free() {
         .list_messages(general, &MessageQuery::default())
         .await
         .unwrap();
-    assert_eq!(page.items.len(), 1, "only the first was posted");
+    assert_eq!(page.items.len(), 2, "the one that waited was not posted");
     alice.send_text(general, "goes again").await.unwrap();
     alice.close();
 }

@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Client library and web bindings: reading a page of messages copied all keys of the device for every message, and kept every copy until the page was read. With many keys a phone was busy for seconds or ran out of memory; after that nothing more could be sent or read until the app was started again. The keys are copied once per write, and the page can be used while messages are read.
-- Client library: a message is sent only once the key that it used is stored, and a send that cannot get at the keys for 20 seconds fails instead of waiting for ever.
+- Client library: a send that cannot get at the keys for 20 seconds fails instead of waiting for ever.
 - Client library: the key file is not written again when nothing in it has changed.
 - Client library: the prompt to approve a new device comes back when that device asks again, and after a time without a connection. It was only shown at the app's start and at the sign-in itself.
 - Server: a DM whose encryption group was not made is asked for again (on connect, on accept and by the sweep), instead of staying unusable for good.
