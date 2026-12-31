@@ -1344,11 +1344,12 @@ chat_methods! {
     };
 
     /// What the client is waiting for, for a report of a hang: neither content nor ids.
-    "waiting" fn waiting() -> "Promise<{ keysInUse: boolean; sends: { ms: number; at: string }[] }>" = |c| {
+    "waiting" fn waiting() -> "Promise<{ keysInUse: boolean; sends: { ms: number; at: string; here: number }[] }>" = |c| {
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let sends: Vec<_> = c
             .waiting_sends()
             .iter()
-            .map(|s| serde_json::json!({"ms": u64::try_from(s.since.as_millis()).unwrap_or(u64::MAX), "at": s.at}))
+            .map(|s| serde_json::json!({"ms": ms(s.since), "at": s.at, "here": ms(s.here)}))
             .collect();
         json(&serde_json::json!({"keysInUse": c.keys_in_use(), "sends": sends}))
     };

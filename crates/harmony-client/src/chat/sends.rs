@@ -14,8 +14,6 @@ use crate::rt::Instant;
 pub(super) const KEYS: &str = "keys";
 /// The server's word on which group the channel has.
 pub(super) const GROUP: &str = "group";
-/// The write of the keys.
-pub(super) const STORE: &str = "store";
 /// The server's answer to the message.
 pub(super) const POST: &str = "post";
 /// The commits of the group.
@@ -26,16 +24,25 @@ pub(super) const COMMITS: &str = "commits";
 pub struct WaitingSend {
     /// How long ago it began.
     pub since: Duration,
-    /// What it waits for: `keys`, `group`, `store`, `post`, `commits` or the name of the error
+    /// What it waits for: `keys`, `group`, `post`, `commits` or the name of the error
     /// that it tries again after.
     pub at: &'static str,
+    /// For how long it has waited for that.
+    pub here: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Noted {
+    since: Instant,
+    at: &'static str,
+    here: Instant,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Sends(Mutex<(u64, BTreeMap<u64, (Instant, &'static str)>)>);
+pub(super) struct Sends(Mutex<(u64, BTreeMap<u64, Noted>)>);
 
 impl Sends {
-    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, (Instant, &'static str)>)> {
+    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Noted>)> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -44,14 +51,17 @@ impl Sends {
         let mut all = self.lock();
         all.0 += 1;
         let id = all.0;
-        all.1.insert(id, (Instant::now(), GROUP));
+        let since = Instant::now();
+        let (at, here) = (GROUP, since);
+        all.1.insert(id, Noted { since, at, here });
         Sending { all: self, id }
     }
 
     pub(super) fn waiting(&self) -> Vec<WaitingSend> {
-        let waiting = |(since, at): &(Instant, &'static str)| WaitingSend {
-            since: since.elapsed(),
-            at,
+        let waiting = |s: &Noted| WaitingSend {
+            since: s.since.elapsed(),
+            at: s.at,
+            here: s.here.elapsed(),
         };
         self.lock().1.values().map(waiting).collect()
     }
@@ -64,8 +74,10 @@ pub(super) struct Sending<'a> {
 
 impl Sending<'_> {
     pub(super) fn waits_for(&self, at: &'static str) {
-        if let Some(send) = self.all.lock().1.get_mut(&self.id) {
-            send.1 = at;
+        if let Some(send) = self.all.lock().1.get_mut(&self.id)
+            && send.at != at
+        {
+            (send.at, send.here) = (at, Instant::now());
         }
     }
 }
@@ -89,6 +101,13 @@ mod tests {
         assert_eq!(at(), [GROUP, KEYS]);
         drop(first);
         assert_eq!(at(), [KEYS]);
+        // The time counts from when it began to wait for this.
+        std::thread::sleep(Duration::from_millis(30));
+        second.waits_for(KEYS);
+        assert!(sends.waiting()[0].here >= Duration::from_millis(30));
+        second.waits_for(POST);
+        let send = &sends.waiting()[0];
+        assert!(send.here < send.since);
         drop(second);
         assert_eq!(at(), [""; 0]);
     }
