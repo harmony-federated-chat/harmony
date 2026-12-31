@@ -918,6 +918,9 @@ pinned). Harmony's routes, all below `/.p2/core/v1/` unless noted:
 - **Moving communities (harmony-chat §8.4).** `PUT /redirect` takes an optional `statement`,
   checked for its `from`, `to` and size only and kept in `redirects.statement`. The hosts do the
   checking (`chat/migration.rs`). The client is `ChatClient::bring_communities`.
+  - Timeouts are copied to the new account and kept by the old one. That a membership has moved
+    is read from the `member.move` audit entry, so that a lifted copy is not made again; with an
+    audit retention shorter than the 30 days of a statement, asking again could make it again.
   - Not stored with an approval: whether the host knew the signing key before. The approval
     check covers it, and a server that has the key could make a session first and sign after.
   - **What remains.** A home server that resets its user to a new root (a root of its own) can

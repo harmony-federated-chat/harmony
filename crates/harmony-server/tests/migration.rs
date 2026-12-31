@@ -2259,12 +2259,24 @@ async fn a_move_that_leaves_a_membership_behind_leaves_its_timeout() {
     }
     let (s, body) = taken(&w).await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    let of = "SELECT count(*) FROM chat_member_timeouts WHERE fid = $1 AND community_id = 'c2'";
-    assert_eq!(count(&w.b, of, &w.old_fid).await, 1);
-    assert_eq!(count(&w.b, of, &w.new_fid).await, 0);
+    // The new account gets them; the old one, which may come back, keeps them.
+    for id in ["c1", "c2"] {
+        let of = format!(
+            "SELECT count(*) FROM chat_member_timeouts WHERE fid = $1 AND community_id = '{id}'"
+        );
+        assert_eq!(count(&w.b, &of, &w.old_fid).await, 1, "{id}");
+        assert_eq!(count(&w.b, &of, &w.new_fid).await, 1, "{id}");
+    }
+    // Lifted where the membership moved: asking again does not bring it back.
+    sql(
+        &w.b,
+        "DELETE FROM chat_member_timeouts WHERE community_id = 'c1' AND fid = $1",
+        &w.new_fid,
+    )
+    .await;
+    assert_eq!(taken(&w).await.0, StatusCode::OK);
     let of = "SELECT count(*) FROM chat_member_timeouts WHERE fid = $1 AND community_id = 'c1'";
-    assert_eq!(count(&w.b, of, &w.old_fid).await, 0);
-    assert_eq!(count(&w.b, of, &w.new_fid).await, 1);
+    assert_eq!(count(&w.b, of, &w.new_fid).await, 0);
 }
 
 #[tokio::test]
@@ -2450,4 +2462,91 @@ async fn today_a_new_root_from_the_old_server_is_taken() {
     let (s, body) = take(&w.b, &w.new.hsat, &w.old.fid, signed).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["communities"], json!(["c1"]));
+}
+
+#[tokio::test]
+async fn an_allow_the_new_account_left_behind_does_not_add_to_what_moves() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let overwrites =
+        json!([{ "type": "member", "id": w.new_fid, "allow": "1024", "deny": "2048" }]);
+    sqlx::query("INSERT INTO chat_channels (id, community_id, type, name, overwrites, created_at) VALUES ('ch1', 'c1', 'text', 'x', $1, 1)")
+        .bind(&overwrites)
+        .execute(&w.b.pool)
+        .await
+        .unwrap();
+    let (s, body) = taken(&w).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let now: Value = sqlx::query_scalar("SELECT overwrites FROM chat_channels WHERE id = 'ch1'")
+        .fetch_one(&w.b.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        now,
+        json!([{ "type": "member", "id": w.new_fid, "allow": "0", "deny": "2048" }])
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_community_takes_the_community_before_its_channels() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let boss = w.b.actor("boss").await;
+    sqlx::query("INSERT INTO chat_channels (id, community_id, type, name, created_at) VALUES ('ch1', 'c1', 'text', 'x', 1)")
+        .execute(&w.b.pool)
+        .await
+        .unwrap();
+    let mut tx = w.b.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = 'c1' FOR NO KEY UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let path = format!("{CHAT}/communities/c1");
+    let delete =
+        w.b.raw("DELETE", &path, Some(&boss.hsat), &[SENSITIVE], Vec::new());
+    let mut delete = std::pin::pin!(delete);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(800), delete.as_mut()).await;
+    assert!(early.is_err(), "did not wait: {:?}", early.map(|r| r.0));
+    // As a move does next: it must not find them taken.
+    sqlx::query("SELECT id FROM chat_channels WHERE community_id = 'c1' FOR UPDATE NOWAIT")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(delete.await.0, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_move_and_its_audit_entry_are_one() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    for query in [
+        "CREATE FUNCTION no_audit() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN RAISE EXCEPTION ''no''; END'",
+        "CREATE TRIGGER no_audit BEFORE INSERT ON chat_audit_log EXECUTE FUNCTION no_audit()",
+    ] {
+        sqlx::query(query).execute(&w.b.pool).await.unwrap();
+    }
+    assert_eq!(taken(&w).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(member(&w.b, &w.old_fid).await && !member(&w.b, &w.new_fid).await);
+}
+
+#[tokio::test]
+async fn a_move_is_carried_through_when_the_caller_hangs_up() {
+    let Some(w) = moved().await else {
+        return;
+    };
+    let mut tx = w.b.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = 'c1' FOR NO KEY UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let hung_up = tokio::time::timeout(std::time::Duration::from_millis(800), taken(&w)).await;
+    assert!(hung_up.is_err(), "{hung_up:?}");
+    tx.commit().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(member(&w.b, &w.new_fid).await);
 }

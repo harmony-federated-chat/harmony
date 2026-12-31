@@ -4779,6 +4779,11 @@ async fn communities_come_along_when_an_account_moves() {
         .unwrap();
     let found = carol.bring_communities(&old).await;
     assert_eq!((found.moved, found.failed.len()), (2, 0), "{found:?}");
+
+    // The old account is no member there any more: leaving drops the entry it kept.
+    alice.leave_community(&away).await.unwrap();
+    let spaces = alice.list_spaces().await.unwrap();
+    assert!(!spaces.iter().any(|s| s.id == away), "{spaces:?}");
 }
 
 /// The account `old` of `node` moves to `new`: both sides, as the apps do it.

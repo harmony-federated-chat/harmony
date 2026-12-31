@@ -126,6 +126,18 @@ pub(crate) async fn record(
     community_id: &str,
     entry: Entry<'_>,
 ) -> ChatResult<()> {
+    let mut db = state.pool().acquire().await?;
+    let json = write(&mut db, community_id, entry).await?;
+    drop(db);
+    tell(state, community_id, json).await
+}
+
+/// Records an entry, as part of what `db` does; [`tell`] announces it once that is committed.
+pub(crate) async fn write(
+    db: &mut sqlx::PgConnection,
+    community_id: &str,
+    entry: Entry<'_>,
+) -> ChatResult<Value> {
     let id = ulid();
     let now = now_ms();
     sqlx::query(&format!(
@@ -141,14 +153,18 @@ pub(crate) async fn record(
     .bind(entry.changes.as_ref().map(sqlx::types::Json))
     .bind(entry.reason)
     .bind(now)
-    .execute(state.pool())
+    .execute(db)
     .await?;
-    let json = json!({
+    Ok(json!({
         "id": id, "community_id": community_id, "actor": entry.actor, "action": entry.action,
         "target_type": entry.target_type, "target_id": entry.target_id,
         "channel_id": entry.channel_id, "changes": entry.changes, "reason": entry.reason,
         "created_at": now,
-    });
+    }))
+}
+
+/// Tells the members who may read the log of an entry (`audit.create`).
+pub(crate) async fn tell(state: &ChatState, community_id: &str, json: Value) -> ChatResult<()> {
     let readers = members_with(state, community_id, perms::VIEW_AUDIT_LOG).await?;
     state.publish(&readers, "audit.create", json).await;
     Ok(())

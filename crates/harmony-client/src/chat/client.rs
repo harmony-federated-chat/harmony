@@ -1092,14 +1092,21 @@ impl<S: ClientStorage> ChatClient<S> {
     /// On any API error.
     pub async fn leave_community(&self, community_id: &str) -> ChatResult<()> {
         let host = self.on(community_id);
-        host.api
+        let left = host
+            .api
             .call(
                 Method::DELETE,
                 &api_path!("/communities/{}/members/@me", community_id),
                 &[],
                 None,
             )
-            .await?;
+            .await;
+        // Not a member, or no such community: the entry in the list is all that is left.
+        if let Err(err) = left
+            && err.code() != Some(&ChatErrorCode::NotFound)
+        {
+            return Err(err);
+        }
         self.registry
             .list_community(&host.host, community_id, false)
             .await;

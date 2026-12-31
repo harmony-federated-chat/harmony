@@ -429,8 +429,13 @@ pub(super) async fn remove(state: &ChatState, id: &str, members: &[String]) -> C
     .bind(id)
     .execute(state.pool())
     .await?;
-    // The channels go with it: locked first, in the order of their IDs.
+    // The community first, as a move of memberships does (§8.4); then its channels, which go
+    // with it, in the order of their IDs.
     let mut tx = state.pool().begin().await?;
+    sqlx::query("SELECT 1 FROM chat_communities WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT id FROM chat_channels WHERE community_id = $1 ORDER BY id FOR UPDATE")
         .bind(id)
         .execute(&mut *tx)
