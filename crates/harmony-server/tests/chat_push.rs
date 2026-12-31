@@ -501,13 +501,13 @@ async fn settings_decide_who_is_woken() {
     let comm = format!("/communities/{id}/notification-settings");
     let chan = format!("/channels/{general}/notification-settings");
 
-    // Level "all" on the community wakes for every message (urgency normal).
+    // Level "all" on the community wakes for every message, also a sleeping phone (urgency high).
     w.put(&carol, &comm, json!({ "level": "all" })).await;
     next(None).await;
     push.wait(1).await;
     let got = push.take_all().remove(0);
     assert_eq!(payload(&got, &k)["kind"], "message");
-    assert_eq!(got.headers["urgency"], "normal");
+    assert_eq!(got.headers["urgency"], "high");
 
     // A channel setting wins over the community: "none" is silent even for a mention.
     w.put(&carol, &chan, json!({ "level": "none" })).await;
@@ -779,7 +779,7 @@ async fn a_webhook_post_wakes_a_member_with_a_content_free_message() {
     assert_eq!(p["kind"], "message");
     assert_eq!(p["channel_id"], general.as_str());
     assert!(!p.to_string().contains("build"));
-    assert_eq!(got.headers["urgency"], "normal");
+    assert_eq!(got.headers["urgency"], "high");
 }
 
 #[tokio::test]

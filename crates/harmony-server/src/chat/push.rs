@@ -87,8 +87,7 @@ impl Kind {
         }
     }
 
-    /// Mentions and DMs interrupt: high urgency, and they pass the coalescing window of a
-    /// plain message.
+    /// Mentions and DMs pass the coalescing window of a plain message.
     const fn urgent(self) -> bool {
         !matches!(self, Self::Message)
     }
@@ -899,7 +898,9 @@ impl ChatState {
             p256dh,
             auth,
             payload: payload.to_string().into_bytes(),
-            urgent: kind.urgent(),
+            // Whatever the member asked to be told of: a sleeping phone gets nothing less than
+            // high until it is picked up (spec §2.21.4).
+            urgent: true,
             topic: B64.encode(&Sha256::digest(channel.id.as_bytes())[..24]),
             ttl: TTL_SECS,
         };
