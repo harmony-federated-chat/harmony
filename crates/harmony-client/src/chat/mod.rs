@@ -44,6 +44,7 @@ mod renew;
 mod revoke;
 mod scope;
 mod senders;
+mod sends;
 mod signed_profiles;
 mod spaces;
 mod status;
@@ -100,6 +101,7 @@ pub use revoke::{
     signed_out_by, signed_out_trace,
 };
 pub use senders::{set_max_marks, set_sender_wait};
+pub use sends::WaitingSend;
 pub use signed_profiles::{
     OwnProfile, ProfileEdit, ProfileField, ProfileProblem, ProfileState, ShownProfile,
     UploadedPicture,

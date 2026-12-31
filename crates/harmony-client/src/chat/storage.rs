@@ -15,6 +15,17 @@ pub trait Persist {
     /// If the write fails.
     fn persist(&self) -> Result<(), StorageError>;
 
+    /// As [`Persist::persist`], but the write may wait a little and be shared with others. Only
+    /// for changes that nothing outside this device depends on and that would be made again,
+    /// such as those of reading a message.
+    ///
+    /// # Errors
+    ///
+    /// If the write fails.
+    fn persist_soon(&self) -> Result<(), StorageError> {
+        self.persist()
+    }
+
     /// Waits until everything persisted so far is really stored. Await it before a public key
     /// is published: if the app stops in between, others use a key whose private part is gone.
     /// The default suits stores whose [`Persist::persist`] returns after the write.

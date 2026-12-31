@@ -442,7 +442,7 @@ struct Shared {
     stopped: AtomicBool,
     /// The state at the close, if it was not written yet, and the saves it has.
     closing: Mutex<Option<(u64, Result<Vec<u8>, StorageError>)>>,
-    /// Somebody waits for a write.
+    /// The next write is not to wait.
     wanted: Notify,
     #[cfg(test)]
     copies: AtomicU64,
@@ -611,6 +611,12 @@ impl EngineStore {
 
 impl Persist for EngineStore {
     fn persist(&self) -> Result<(), StorageError> {
+        self.persist_soon()?;
+        self.flusher.shared.wanted.notify_one();
+        Ok(())
+    }
+
+    fn persist_soon(&self) -> Result<(), StorageError> {
         if self.flusher.shared.stopped.load(Ordering::SeqCst) {
             return Err(StorageError("the engine store is closed".into()));
         }
@@ -1078,10 +1084,10 @@ pub(crate) mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let copies = |e: &EngineStore| e.flusher.shared.copies.load(Ordering::SeqCst);
         backend.never_rested.set(true);
-        engine.persist().unwrap();
+        engine.persist_soon().unwrap();
         assert!(writer.as_mut().poll(&mut cx).is_pending());
         assert_eq!(copies(&engine), 1, "the first is written at once");
-        engine.persist().unwrap();
+        engine.persist_soon().unwrap();
         assert!(writer.as_mut().poll(&mut cx).is_pending());
         assert_eq!(copies(&engine), 1, "the next waits");
         let mut saved = engine.saved();
@@ -1089,6 +1095,10 @@ pub(crate) mod tests {
         assert!(writer.as_mut().poll(&mut cx).is_pending());
         assert_eq!(copies(&engine), 2);
         assert!(matches!(saved.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        // What others may depend on does not wait.
+        engine.persist().unwrap();
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(copies(&engine), 3);
     }
 
     #[test]
