@@ -275,18 +275,8 @@ async fn a_moved_account_hears_no_more_presence_of_the_community() {
     let w = world!();
     let (alice, bob, new) = (w.user(), w.user(), w.user());
     club(&w, &alice, &bob).await;
-    sqlx::query(
-        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
-         VALUES ($1, $2, true, true)",
-    )
-    .bind(&bob.fid)
-    .bind(&new.fid)
-    .execute(&w.pool)
-    .await
-    .unwrap();
-    let (s, body) = w
-        .post(&new, "/migration/memberships", json!({ "from": bob.fid }))
-        .await;
+    let from = w.moved(&bob, &new).await;
+    let (s, body) = w.post(&new, "/migration/memberships", from).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["communities"].as_array().unwrap().len(), 1);
     let heard = w.events.for_actor(&bob.fid, "presence.update").len();

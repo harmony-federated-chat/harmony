@@ -512,20 +512,10 @@ async fn memberships_do_not_move_to_an_address_on_a_blocked_server() {
         .execute(&w.pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
-         VALUES ($1, $2, true, true)",
-    )
-    .bind(&old.fid)
-    .bind(&new.fid)
-    .execute(&w.pool)
-    .await
-    .unwrap();
+    let from = w.moved(&old, &new).await;
     block(&w, &evil).await;
     // The token of a test world outlives the block, as a request under way would.
-    let (status, body) = w
-        .post(&new, "/migration/memberships", json!({ "from": old.fid }))
-        .await;
+    let (status, body) = w.post(&new, "/migration/memberships", from).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 

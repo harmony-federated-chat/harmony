@@ -153,6 +153,45 @@ fn random_hex(n: usize) -> String {
 }
 
 impl World {
+    /// A confirmed redirect from `old` to `new`, and what `new` sends to take over the memberships:
+    /// the move statement of `old`'s device, which is approved.
+    pub async fn moved(&self, old: &User, new: &User) -> Value {
+        sqlx::query(
+            "INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed) \
+             VALUES ($1, $2, true, true)",
+        )
+        .bind(&old.fid)
+        .bind(&new.fid)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let at = u64::try_from(harmony_server::chat::now_ms()).unwrap();
+        let root = harmony_e2ee::approval::ApprovalStatement::sign(
+            &old.key,
+            &old.fid,
+            harmony_e2ee::approval::ApprovalKind::Root,
+            Some(&old.session),
+            &old.key.verifying_key(),
+            "first_device",
+            at,
+        )
+        .unwrap();
+        let (status, body) = self
+            .post(old, "/me/approvals", json!({ "statements": [root] }))
+            .await;
+        assert!(status.is_success(), "{body}");
+        let statement = harmony_e2ee::move_statement::MoveStatement::sign(
+            &old.key,
+            &old.fid.parse().unwrap(),
+            &new.fid.parse().unwrap(),
+            &old.session.parse().unwrap(),
+            &old.serial,
+            at,
+        )
+        .unwrap();
+        json!({ "from": old.fid, "statement": statement })
+    }
+
     pub async fn new() -> Option<Self> {
         Self::with(|_| {}).await
     }
